@@ -122,7 +122,7 @@ impl RuntimeCore {
             }
             let child_scroller_top_f64 = inner_y.map(|child| {
                 let csd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, child);
-                let ctop = f64::from(self.tree.nodes[child].target[1]) + csd[1];
+                let ctop = f64::from(self.node_target(child)[1]) + csd[1];
                 (self.tree.nodes[child].id, ctop - vy0)
             });
             if vn.scroll_axes.y() && inner_y.is_none() {
@@ -275,7 +275,7 @@ impl RuntimeCore {
                     && let Some(&ci) = self.tree.node_index.get(&child_id)
                 {
                     let csd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, ci);
-                    let new_child_top = f64::from(self.tree.nodes[ci].target[1]) + csd[1] - vy0;
+                    let new_child_top = f64::from(self.node_target(ci)[1]) + csd[1] - vy0;
                     (cur_y + (new_child_top - old_child_top)).clamp(0.0, max_y)
                 } else {
                     (cur_y + (caret_rel_y - vp.anchor_dy_f64)).clamp(0.0, max_y)
@@ -381,12 +381,12 @@ impl RuntimeCore {
     }
 
     fn viewport_visible_rect_f64(&self, v: usize) -> [f64; 4] {
-        let vn = &self.tree.nodes[v];
+        let vt = self.node_target(v);
         let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
-        let x0 = f64::from(vn.target[0]) + sd[0];
-        let x1 = x0 + f64::from(vn.target[2] - vn.target[0]);
-        let raw_y0 = f64::from(vn.target[1]) + sd[1];
-        let raw_y1 = raw_y0 + f64::from(vn.target[3] - vn.target[1]);
+        let x0 = f64::from(vt[0]) + sd[0];
+        let x1 = x0 + f64::from(vt[2] - vt[0]);
+        let raw_y0 = f64::from(vt[1]) + sd[1];
+        let raw_y1 = raw_y0 + f64::from(vt[3] - vt[1]);
         let (y0, y1) = self.clip_visible_y(raw_y0, raw_y1);
         [x0, y0, x1, y1]
     }
@@ -423,7 +423,7 @@ impl RuntimeCore {
         };
         let stack_dy = f64::from(self.stack_row_dy(&self.tree.nodes, i));
         let ins = self.node_inset(n);
-        let raw = n.target;
+        let raw = self.node_target(i);
         let (local_x0, local_x1) = (ins[0], (raw[2] - raw[0]) - ins[2]);
         let layout = laid.view();
         let tw = text_width(layout.full_width()) / s_f32;

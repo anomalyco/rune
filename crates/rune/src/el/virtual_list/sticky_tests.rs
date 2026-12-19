@@ -61,7 +61,7 @@ fn multi_depth_section_bounds_pinned_chain_and_zero_alloc_inline() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
     }
 
     // Builder normalization: unsorted input, duplicate rows keep shallowest depth, empty clears.

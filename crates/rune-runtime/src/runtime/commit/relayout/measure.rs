@@ -129,7 +129,7 @@ impl Measurement<'_> {
             Some(text_epoch),
         );
         if self.measure_virtuals(&nodes, &layout, false, Some(tx)) || self.windows_move(&nodes, &layout) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
             reused.clear();
             self.memo_reuse.reused_scratch = reused;
             nodes.clear();
@@ -146,7 +146,7 @@ impl Measurement<'_> {
             kind: CommitKind::Relayout,
             layout,
             owns_layout: true,
-            nodes, local_overrides: self.next_overrides,
+            nodes, root_origins: self.next_origins, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -198,7 +198,7 @@ impl Measurement<'_> {
             if !include(path.as_str()) { return; }
             let (scroll_idx, list_idx, held, raw) = anchor_lookup(self.nodes, self.path_ids, self.node_index, self.scrolls, path, v);
             let can_anchor = !v.nested || (raw.is_finite() && v.top.is_finite() && raw >= v.top);
-            apply_virtual_anchor(self.nodes, self.motion, v, list_idx, scroll_idx, raw, held, can_anchor);
+            apply_virtual_anchor(self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.motion, v, list_idx, scroll_idx, raw, held, can_anchor);
             return;
         }
         // Anchor outer lists before nested ones so nested lists observe their ancestors' anchors.
@@ -221,7 +221,7 @@ impl Measurement<'_> {
                 let (scroll_idx, list_idx, held, raw) = anchor_lookup(self.nodes, self.path_ids, self.node_index, self.scrolls, path, v);
                 let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, path, true, raw);
                 let Some(v) = self.virtuals.get_mut(path) else { continue };
-                apply_virtual_anchor(self.nodes, self.motion, v, list_idx, scroll_idx, raw, held, can_anchor);
+                apply_virtual_anchor(self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.motion, v, list_idx, scroll_idx, raw, held, can_anchor);
             }
             if paths.len() > 16 { paths.truncate(16); paths.shrink_to(16); }
             for s in paths.iter_mut() { s.clear(); if s.capacity() > 128 { s.shrink_to(128); } }
@@ -292,7 +292,7 @@ impl Measurement<'_> {
             );
             let (offset, pinned) = match (list_idx, scroll_idx) {
                 (Some(li), Some(si)) => virtual_list::enclosing_growth::at_in_tree(
-                    nodes, li, si, self.motion, v, raw, held,
+                    nodes, self.curr_geom(taffy), li, si, self.motion, v, raw, held,
                     virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
                         tx: None, first: self.commits == 0,
                         reduced_motion: self.reduced_motion, viewport: self.viewport, geom: self.curr_geom(taffy),
@@ -572,7 +572,7 @@ impl Measurement<'_> {
                     carried
                 };
                 if kept_valid {
-                    if has_inline { inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, i, scale, self.departing_glides); }
+                    if has_inline { inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, &mut self.next_origins, i, scale, self.departing_glides); }
                     continue;
                 }
                 let reflow_relaid = reflow.is_some();
@@ -588,7 +588,7 @@ impl Measurement<'_> {
                         nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                         if reused_old.is_some() { bumped_reused_epoch = true; }
                         if has_inline {
-                            inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, i, scale, self.departing_glides);
+                            inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, &mut self.next_origins, i, scale, self.departing_glides);
                             if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
                         }
                         continue;
@@ -610,7 +610,7 @@ impl Measurement<'_> {
                     if reused_old.is_some() { bumped_reused_epoch = true; }
                 }
                 if has_inline {
-                    inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, i, scale, self.departing_glides);
+                    inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, &mut self.next_origins, i, scale, self.departing_glides);
                     if reflow_relaid {
                         inline::bump_inline_descendant_epochs(&mut nodes, i);
                         if reused_old.is_some() { bumped_reused_epoch = true; }
@@ -782,12 +782,12 @@ fn anchor_lookup(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn apply_virtual_anchor(
-    nodes: &[Node], motion: Option<&tracks::MotionState>, v: &mut crate::el::virtual_list::VirtualList,
+    nodes: &[Node], geom: types::NodeGeom<'_>, motion: Option<&tracks::MotionState>, v: &mut crate::el::virtual_list::VirtualList,
     list_idx: Option<usize>, scroll_idx: Option<usize>, raw: f64, held: bool, can_anchor: bool,
 ) {
     let (offset, pinned) = match (list_idx, scroll_idx) {
         (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
-            nodes, li, si, motion, v, raw, held, virtual_list::enclosing_growth::TreeGrowthMode::Applied,
+            nodes, geom, li, si, motion, v, raw, held, virtual_list::enclosing_growth::TreeGrowthMode::Applied,
         ),
         _ => v.locate(raw, held),
     };

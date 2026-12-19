@@ -81,7 +81,7 @@ fn keyed_highlight_target_lays_out_only_matching_highlights() {
 
     let core = rt.core();
     let i = text_node_index(&rt);
-    let all_boxes = core.highlight_boxes_in(&core.tree.nodes, i, core.tree.nodes[i].target, 1.0);
+    let all_boxes = core.highlight_boxes_in(&core.tree.nodes, i, core.node_target(i), 1.0);
     let expected_for = |key: &str| {
         let spec = core.tree.nodes[i].text().unwrap();
         let wanted: Vec<usize> = spec.cold.highlights.iter().enumerate()
@@ -118,7 +118,7 @@ fn keyed_highlight_inline_target_lays_out_only_matching_highlights() {
     let i = text_node_index(&rt);
     let n = &core.tree.nodes[i];
     let spec = n.text().unwrap();
-    let all_inline = core.span_inline_boxes(n, n.target, 1.0, spec.cold.highlights.iter().map(|h| (h.start, h.end)));
+    let all_inline = core.span_inline_boxes(n, core.node_target(i), 1.0, spec.cold.highlights.iter().map(|h| (h.start, h.end)));
     let expected_for = |key: &str| {
         let wanted: Vec<usize> = spec.cold.highlights.iter().enumerate()
             .filter_map(|(k, h)| (h.key.as_deref() == Some(key)).then_some(k))

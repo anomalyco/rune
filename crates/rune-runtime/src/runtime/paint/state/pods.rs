@@ -331,6 +331,7 @@ impl AppDragPreviewState {
     #[doc(hidden)] pub nodes: Vec<Node>,
     #[doc(hidden)] pub tables: types::NodeTables,
     #[doc(hidden)] pub layout: LayoutEngine,
+    #[doc(hidden)] pub root_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub local_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub exiting_boxes: HashMap<NodeId, rune_layout::BoxLayout>,
     #[doc(hidden)] pub node_index: NodeIndex,

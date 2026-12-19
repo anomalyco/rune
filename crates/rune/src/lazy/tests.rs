@@ -689,7 +689,7 @@ fn pre_settled_frame_zero_suppresses_boot_and_replacement_slot_announces() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104);
     }
 }
 

@@ -239,7 +239,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || rt.paint.row_dy_at(next) != 0.0
             || rt.paint.row_dy_exact_at(next) != 0.0
             || rt.paint.row_phase_pt_at(next) != 0.0
-            || crate::runtime::commit::inline::is_elided_inline_child(&rt.tree.nodes, next)
+            || crate::runtime::commit::inline::is_elided_inline_child(&rt.tree.nodes, rt.tree.geom(&rt.commit.layout), next)
             || !f64_same(rt.virtual_child_sub_err(next), first_sub_err)
             || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
             || (tree_order && rt.paint.layer_paint_order.get(order_pos + (end - i)).copied() != Some(next as u32))

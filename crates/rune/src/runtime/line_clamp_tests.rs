@@ -27,8 +27,12 @@ fn clamp(content: &'static str, lines: usize, marked: Option<(usize, usize)>, wi
     rt
 }
 
+fn node_idx<S>(rt: &Runtime<S>, key: &str) -> usize {
+    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+}
+
 fn node(rt: &Runtime<S>) -> &Node {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
+    &rt.tree.nodes[node_idx(rt, "t")]
 }
 
 /// The string node "t" draws, its cut, its line count and its height in points.
@@ -39,7 +43,8 @@ fn drawn(rt: &Runtime<S>) -> (String, Option<Elision>, usize, f32) {
         Some(e) => [&content[..e.head], "…", &content[e.tail..]].concat(),
         None => content.to_string(),
     };
-    (shown, n.elided, n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), n.target[3] - n.target[1])
+    let nt = rt.core().node_target(node_idx(rt, "t"));
+    (shown, n.elided, n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), nt[3] - nt[1])
 }
 
 #[test]
@@ -106,7 +111,7 @@ fn cuts_fall_between_graphemes() {
 #[test]
 fn copying_a_clamped_text_copies_all_of_it() {
     let mut rt = clamp(TITLE, 2, None, 200.0);
-    let r = node(&rt).target;
+    let r = rt.core().node_target(node_idx(&rt, "t"));
     let (x, y) = (r[0] + 20.0, r[1] + 8.0);
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
@@ -140,7 +145,8 @@ const TOKEN: &str = "line_clamp_measures_the_whole_identifier_before_it_decides_
 /// The drawn last line's width and the element's, in points.
 fn widths(rt: &Runtime<S>) -> (f32, f32) {
     let n = node(rt);
-    (last_line_width(n.text_layout().and_then(crate::text::TextLayout::single).unwrap(), (n.text().unwrap().max_lines as usize).max(1)) / 2.0, n.target[2] - n.target[0])
+    let nt = rt.core().node_target(node_idx(rt, "t"));
+    (last_line_width(n.text_layout().and_then(crate::text::TextLayout::single).unwrap(), (n.text().unwrap().max_lines as usize).max(1)) / 2.0, nt[2] - nt[0])
 }
 
 #[test]
@@ -194,10 +200,11 @@ fn a_text_field_ignores_the_clamp_and_truncation() {
     let mut rt = Runtime::new(crate::TextEdit::new(TITLE), view, (200.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     for key in ["t", "u"] {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let idx = node_idx(&rt, key);
+        let n = &rt.tree.nodes[idx];
         let t = n.text().unwrap();
         assert!(n.elided.is_none() && t.max_lines == 0 && !t.truncate, "{key}");
-        let r = n.target;
+        let r = rt.core().node_target(idx);
         let (x, y) = (r[2] - 4.0, r[1] + 8.0);
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
@@ -229,8 +236,8 @@ fn narrow_clamped_text_clips_to_box_and_draws_nothing_at_zero_width() {
     assert_eq!(zero.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count(), 0);
 
     let narrow = clamp("Hello world", 1, None, 5.0);
-    let n = node(&narrow);
-    let (x0, x1) = (n.target[0] * 2.0, n.target[2] * 2.0);
+    let nt = narrow.core().node_target(node_idx(&narrow, "t"));
+    let (x0, x1) = (nt[0] * 2.0, nt[2] * 2.0);
     let glyphs: Vec<_> = narrow.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
     assert!(!glyphs.is_empty());
     for g in glyphs {
@@ -263,7 +270,8 @@ fn max_lines_elide_middle_keeps_extension_measures_n_lines_and_is_order_independ
         };
         let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         let max_line_w = l.lines().map(|line| (line.metrics().advance - line.metrics().hanging_advance) / 2.0).fold(0.0f32, f32::max);
-        (shown, n.elided, l.len(), n.target[3] - n.target[1], max_line_w)
+        let nt = rt.core().node_target(node_idx(rt, key));
+        (shown, n.elided, l.len(), nt[3] - nt[1], max_line_w)
     };
 
     let (end_shown, end_e, end_lines, end_h, _) = shown_of(&rt, "end");
@@ -290,7 +298,7 @@ fn max_lines_elide_middle_keeps_extension_measures_n_lines_and_is_order_independ
     assert_eq!(ak.value().or(ak.label()), Some(FILE_NAME));
 
     // Selecting all copies the whole string across the ellipsis.
-    let r = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mid_after")).unwrap().target;
+    let r = rt.core().node_target(node_idx(&rt, "mid_after"));
     rt.pointer_move(r[0] + 10.0, r[1] + 8.0);
     rt.pointer_down(r[0] + 10.0, r[1] + 8.0);
     rt.pointer_up(r[0] + 10.0, r[1] + 8.0);
@@ -335,7 +343,8 @@ fn max_lines_elide_head_keeps_end_and_is_order_independent() {
         let shown = [&content[..e.head], "…", &content[e.tail..]].concat();
         let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         let max_line_w = l.lines().map(|line| (line.metrics().advance - line.metrics().hanging_advance) / 2.0).fold(0.0f32, f32::max);
-        (shown, e, l.len(), n.target[3] - n.target[1], max_line_w)
+        let nt = rt.core().node_target(node_idx(&rt, key));
+        (shown, e, l.len(), nt[3] - nt[1], max_line_w)
     };
     let (sa, ea, la, ha, wa) = info("ha");
     let (sb, eb, lb, hb, wb) = info("hb");
@@ -554,7 +563,8 @@ fn huge_one_mb_single_line_and_multiline_clamp_stay_bounded_with_exact_parity() 
             None => c.to_string(),
         };
         let lines = n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len();
-        let h = n.target[3] - n.target[1];
+        let nt = rt.core().node_target(node_idx(&rt, "t"));
+        let h = nt[3] - nt[1];
         let a11y = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t")).and_then(|e| e.text);
         (shown, n.elided, lines, h, max_layout_bytes, max_cut_bytes, a11y)
     }
@@ -631,7 +641,7 @@ fn huge_one_mb_single_line_and_multiline_clamp_stay_bounded_with_exact_parity() 
     );
 
     // Selecting all still copies the full 1 MB string across the ellipsis.
-    let r = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().target;
+    let r = rt.core().node_target(node_idx(&rt, "t"));
     rt.pointer_move(r[0] + 10.0, r[1] + 8.0);
     rt.pointer_down(r[0] + 10.0, r[1] + 8.0);
     rt.pointer_up(r[0] + 10.0, r[1] + 8.0);

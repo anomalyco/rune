@@ -26,11 +26,11 @@ fn node_read_only_in(nodes: &[Node], i: usize) -> bool {
             .any(|k| nodes[k].a11y.more.as_ref().is_some_and(|m| m.read_only()))
 }
 
-fn node_hidden_in(nodes: &[Node], i: usize) -> bool {
+fn node_hidden_in(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> bool {
     let mut cur = Some(i);
     let mut layer_opacity = 1.0_f32;
     while let Some(j) = cur {
-        if is_elided_inline_child(nodes, j) {
+        if is_elided_inline_child(nodes, geom, j) {
             return true;
         }
         let n = &nodes[j];
@@ -391,7 +391,7 @@ impl RuntimeCore {
         affinity: crate::text::Affinity,
         live_tree: bool,
     ) -> HandleAnchor {
-        if if live_tree { self.is_text_hidden(i) } else { node_hidden_in(nodes, i) } {
+        if if live_tree { self.is_text_hidden(i) } else { node_hidden_in(nodes, self.geom(), i) } {
             return HandleAnchor::hidden();
         }
         let n = &nodes[i];

@@ -205,10 +205,10 @@ impl ScrollSlot {
 impl PaintCycleScrollCoreExt for RuntimeCore {
     /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x`.
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
-        let (view, flow, end_pad) = (self.tree.nodes[v].target, self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
+        let (view, flow, end_pad) = (self.node_target(v), self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
         let content_w = self.scroll_children(v)
             .map(|c| {
-                let r = self.tree.nodes[c].target;
+                let r = self.node_target(c);
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],

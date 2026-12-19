@@ -30,7 +30,7 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
             [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local mismatch at {i} ({:?})", a.path.as_str(),
         );
-        assert_eq!(a.target.map(f32::to_bits), b.target.map(f32::to_bits), "{label}: target mismatch at {i}");
+        assert_eq!(iso_core.node_target(i).map(f32::to_bits), full_core.node_target(i).map(f32::to_bits), "{label}: target mismatch at {i}");
         let (a_ins, b_ins) = (iso_core.node_inset(a), full_core.node_inset(b));
         assert_eq!(a_ins.map(f32::to_bits), b_ins.map(f32::to_bits), "{label}: inset mismatch at {i}");
         assert_eq!(a.text_layout().is_some(), b.text_layout().is_some(), "{label}: text_layout mismatch at {i}");
@@ -119,9 +119,10 @@ fn el_rect_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 }
 
 fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let left = n.target[0] + rt.core().node_inset(n)[0];
+    let n = &rt.core().tree.nodes[i];
+    let left = rt.core().node_target(i)[0] + rt.core().node_inset(n)[0];
     if byte == 0 { return left + 0.5; }
     let scale = rt.core().env.scale;
     let flow = n.text_layout().expect("laid-out text").view();

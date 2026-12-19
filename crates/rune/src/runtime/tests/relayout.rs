@@ -48,7 +48,7 @@ fn content<S>(rt: &Runtime<S>, key: &str) -> String {
 
 /// Every node's path, layout rect and text line count.
 fn layout<S>(rt: &Runtime<S>) -> Vec<(String, [f32; 4], usize)> {
-    rt.tree.nodes.iter().map(|n| (n.path.to_string(), n.target, n.text_layout().and_then(crate::text::TextLayout::single).map_or(0, |l| l.len()))).collect()
+    rt.tree.nodes.iter().enumerate().map(|(i, n)| (n.path.to_string(), rt.core().node_target(i), n.text_layout().and_then(crate::text::TextLayout::single).map_or(0, |l| l.len()))).collect()
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn crossing_a_breakpoint_runs_the_view_and_resizing_within_one_does_not() {
     let mut rt = Runtime::new(0, view, (700.0, 600.0), Env::new(true, 2.0));
     rt.frame(0.0);
     rt.frame(1.0 / 120.0);
-    let stacked = |rt: &Runtime<u32>| node(rt, "b").target[1] > node(rt, "a").target[1];
+    let stacked = |rt: &Runtime<u32>| rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("b")).unwrap())[1] > rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap())[1];
     assert!(!stacked(&rt));
     assert_eq!(resize(&mut rt, 600.0, 2.0), 0, "still wide");
     assert!(resize(&mut rt, 400.0, 2.0) >= 1, "crossed the breakpoint");
@@ -697,8 +697,9 @@ fn nested_virtual_rows_scroll_remounts_without_rebuilding_view_or_outer_row() {
         .tree
         .nodes
         .iter()
-        .filter(|n| n.path.starts_with(&inner_path))
-        .map(|n| (n.path.to_string(), n.target))
+        .enumerate()
+        .filter(|(_, n)| n.path.starts_with(&inner_path))
+        .map(|(i, n)| (n.path.to_string(), rt.node_target(i)))
         .collect();
     rt.invalidate();
     rt.frame(1.0 / 60.0);
@@ -706,8 +707,9 @@ fn nested_virtual_rows_scroll_remounts_without_rebuilding_view_or_outer_row() {
         .tree
         .nodes
         .iter()
-        .filter(|n| n.path.starts_with(&inner_path))
-        .map(|n| (n.path.to_string(), n.target))
+        .enumerate()
+        .filter(|(_, n)| n.path.starts_with(&inner_path))
+        .map(|(i, n)| (n.path.to_string(), rt.node_target(i)))
         .collect();
     for (path, rect) in &inner_nodes_remount {
         assert_eq!(inner_nodes_fresh.get(path), Some(rect), "remounted geometry for {path} must match full rebuild");

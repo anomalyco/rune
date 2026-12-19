@@ -95,12 +95,12 @@ fn el_and_node_hot_struct_sizes_stay_pinned() {
             160,
             "El must remain strictly 160 bytes"
         );
-        assert!(std::mem::size_of::<Node>() <= 120,
-            "Node must remain <= 120 bytes"
+        assert!(std::mem::size_of::<Node>() <= 104,
+            "Node must remain <= 104 bytes"
         );
     }
     assert!(std::mem::size_of::<El>() <= 160);
-    assert!(std::mem::size_of::<Node>() <= 120);
+    assert!(std::mem::size_of::<Node>() <= 104);
 }
 
 #[test]

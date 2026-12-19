@@ -51,6 +51,8 @@ pub struct NodeGeom<'a> {
     #[doc(hidden)]
     pub hidden: &'a [(NodeId, BoxLayout)],
     #[doc(hidden)]
+    pub origins: &'a [[f32; 2]],
+    #[doc(hidden)]
     pub prev: bool,
 }
 
@@ -62,8 +64,9 @@ impl<'a> NodeGeom<'a> {
         overrides: &'a HashMap<NodeId, MRect>,
         exiting: &'a HashMap<NodeId, BoxLayout>,
         hidden: &'a [(NodeId, BoxLayout)],
+        origins: &'a [[f32; 2]],
     ) -> Self {
-        Self { layout, overrides: Some(overrides), exiting: Some(exiting), hidden, prev: false }
+        Self { layout, overrides: Some(overrides), exiting: Some(exiting), hidden, origins, prev: false }
     }
 
     #[inline(always)]
@@ -73,14 +76,15 @@ impl<'a> NodeGeom<'a> {
         overrides: &'a HashMap<NodeId, MRect>,
         exiting: &'a HashMap<NodeId, BoxLayout>,
         hidden: &'a [(NodeId, BoxLayout)],
+        origins: &'a [[f32; 2]],
     ) -> Self {
-        Self { layout, overrides: Some(overrides), exiting: Some(exiting), hidden, prev: true }
+        Self { layout, overrides: Some(overrides), exiting: Some(exiting), hidden, origins, prev: true }
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub const fn from_layout(layout: &'a LayoutEngine) -> Self {
-        Self { layout, overrides: None, exiting: None, hidden: &[], prev: false }
+        Self { layout, overrides: None, exiting: None, hidden: &[], origins: &[], prev: false }
     }
 
     #[inline(always)]
@@ -89,7 +93,13 @@ impl<'a> NodeGeom<'a> {
         layout: &'a LayoutEngine,
         overrides: &'a HashMap<NodeId, MRect>,
     ) -> Self {
-        Self { layout, overrides: Some(overrides), exiting: None, hidden: &[], prev: false }
+        Self { layout, overrides: Some(overrides), exiting: None, hidden: &[], origins: &[], prev: false }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub const fn with_origins(self, origins: &'a [[f32; 2]]) -> Self {
+        Self { origins, ..self }
     }
 
     #[inline(always)]
@@ -259,6 +269,34 @@ impl<'a> NodeGeom<'a> {
         self.local_cold(n, parent, gf)
     }
 
+    /// Root-space `[x0, y0]` origin for node index `i` (`[0.0, 0.0]` when absent).
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn origin(self, i: usize) -> [f32; 2] {
+        self.origins.get(i).copied().unwrap_or([0.0, 0.0])
+    }
+
+    /// Reconstructs `n`'s root-space target `[x0, y0, x1, y1]` from `origin` and resolved size.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn target_of(self, n: &Node, origin: [f32; 2]) -> [f32; 4] {
+        if n.deferred_offscreen() {
+            return [origin[0], origin[1], origin[0], origin[1]];
+        }
+        if n.geom_flags.is_zero_target() {
+            return [0.0; 4];
+        }
+        let (w, h) = self.size(n);
+        [origin[0], origin[1], origin[0] + w, origin[1] + h]
+    }
+
+    /// Reconstructs node `i`'s root-space target `[x0, y0, x1, y1]` in logical points.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn target(self, nodes: &[Node], i: usize) -> [f32; 4] {
+        self.target_of(&nodes[i], self.origin(i))
+    }
+
     /// Snapshot of `n`'s resolved `(local, inset)` as a `BoxLayout`.
     #[inline]
     #[doc(hidden)]
@@ -278,6 +316,22 @@ pub fn set_local_override(overrides: &mut HashMap<NodeId, MRect>, n: &mut Node, 
     n.geom_flags.set(NodeGeomFlags::ZERO_BOX, false);
     n.geom_flags.set(NodeGeomFlags::RTL_MIRRORED_PARENT, false);
     n.geom_flags.set(NodeGeomFlags::HIDDEN_BOX, false);
+    n.geom_flags.set(NodeGeomFlags::ZERO_TARGET, false);
+}
+
+/// Forces `n`'s root-space `target` to `[0.0; 4]` while leaving its resolved `local` intact.
+#[inline(always)]
+#[doc(hidden)]
+pub fn set_zero_target(n: &mut Node, origin: &mut [f32; 2]) {
+    *origin = [0.0, 0.0];
+    n.geom_flags.set(NodeGeomFlags::ZERO_TARGET, true);
+}
+
+/// Reconstructs node `i`'s root-space target `[x0, y0, x1, y1]` via `geom`.
+#[inline(always)]
+#[doc(hidden)]
+pub fn node_target(geom: NodeGeom<'_>, nodes: &[Node], i: usize) -> [f32; 4] {
+    geom.target(nodes, i)
 }
 
 /// Marks `n` as placed directly from `LayoutStore::boxes[n.taffy]` (optionally RTL-mirrored).
@@ -365,13 +419,13 @@ impl TreeState {
     #[inline(always)]
     #[doc(hidden)]
     pub fn geom<'a>(&'a self, layout: &'a LayoutEngine) -> NodeGeom<'a> {
-        NodeGeom::curr(layout, &self.local_overrides, &self.exiting_boxes, &self.hidden_boxes)
+        NodeGeom::curr(layout, &self.local_overrides, &self.exiting_boxes, &self.hidden_boxes, &self.root_origins)
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn prev_geom<'a>(&'a self, layout: &'a LayoutEngine) -> NodeGeom<'a> {
-        NodeGeom::prev(layout, &self.local_overrides, &self.exiting_boxes, &self.hidden_boxes)
+        NodeGeom::prev(layout, &self.local_overrides, &self.exiting_boxes, &self.hidden_boxes, &self.root_origins)
     }
 
     /// Drops `exiting_boxes` entries for nodes removed by `prune_exited` or resurrected.
@@ -434,19 +488,31 @@ impl RuntimeCore {
     pub fn node_inset(&self, n: &Node) -> [f32; 4] {
         self.geom().inset(n)
     }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn node_target(&self, i: usize) -> [f32; 4] {
+        self.geom().target(&self.tree.nodes, i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn node_origin(&self, i: usize) -> [f32; 2] {
+        self.geom().origin(i)
+    }
 }
 
 impl Measurement<'_> {
     #[inline(always)]
     #[doc(hidden)]
     pub fn prev_geom<'b>(&'b self, layout: &'b LayoutEngine) -> NodeGeom<'b> {
-        NodeGeom::prev(layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes)
+        NodeGeom::prev(layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins)
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn curr_geom<'b>(&'b self, layout: &'b LayoutEngine) -> NodeGeom<'b> {
-        NodeGeom::curr(layout, &self.next_overrides, self.exiting_boxes, &[])
+        NodeGeom::curr(layout, &self.next_overrides, self.exiting_boxes, &[], &self.next_origins)
     }
 }
 
@@ -454,7 +520,7 @@ impl Measured {
     #[inline(always)]
     #[doc(hidden)]
     pub fn geom(&self) -> NodeGeom<'_> {
-        NodeGeom::with_overrides(&self.layout, &self.local_overrides)
+        NodeGeom::with_overrides(&self.layout, &self.local_overrides).with_origins(&self.root_origins)
     }
 }
 
@@ -487,5 +553,17 @@ impl<S: 'static> Runtime<S> {
     #[doc(hidden)]
     pub fn node_inset(&self, n: &Node) -> [f32; 4] {
         self.core().node_inset(n)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn node_target(&self, i: usize) -> [f32; 4] {
+        self.core().node_target(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn node_origin(&self, i: usize) -> [f32; 2] {
+        self.core().node_origin(i)
     }
 }

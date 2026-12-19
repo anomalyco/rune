@@ -31,9 +31,10 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
             [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), la, lb,
         );
+        let (ta, tb) = (iso_core.node_target(i), full_core.node_target(i));
         assert_eq!(
-            a.target.map(f32::to_bits), b.target.map(f32::to_bits),
-            "{label}: target mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), a.target, b.target,
+            ta.map(f32::to_bits), tb.map(f32::to_bits),
+            "{label}: target mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), ta, tb,
         );
         let (a_ins, b_ins) = (iso_core.node_inset(a), full_core.node_inset(b));
         assert_eq!(a_ins.map(f32::to_bits), b_ins.map(f32::to_bits), "{label}: inset mismatch at {i}");

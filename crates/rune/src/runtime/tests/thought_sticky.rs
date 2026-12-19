@@ -254,7 +254,8 @@ fn check_section_collapse(shape: CollapseShape) {
         let p = rt.tree.nodes[i].parent().unwrap();
         let outer = els.iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap();
         let a = rt.core().node_index(&outer.path).unwrap();
-        let outer_target_h = rt.tree.nodes[a].target[3] - rt.tree.nodes[a].target[1];
+        let at = rt.node_target(a);
+        let outer_target_h = at[3] - at[1];
         if rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold()
             || rt.paint.row_h_at(a) > outer_target_h + 0.5
         {
@@ -424,7 +425,8 @@ fn nested_thought_sticky_delegated_partial_reopen_does_not_keep_stale_section_sh
         let p = rt.tree.nodes[i].parent().unwrap();
         let outer = els.iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap();
         let a = rt.core().node_index(&outer.path).unwrap();
-        let outer_target_h = rt.tree.nodes[a].target[3] - rt.tree.nodes[a].target[1];
+        let at = rt.node_target(a);
+        let outer_target_h = at[3] - at[1];
         saw_delegated_closing |= !rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold()
             && rt.paint.row_h_at(a) > outer_target_h + 0.5;
         let bound = rt.scroll.sticky_frame[p][3].min(rt.scroll.sticky_frame[a][3]);

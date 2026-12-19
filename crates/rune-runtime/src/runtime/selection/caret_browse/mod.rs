@@ -359,8 +359,9 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let ins = self.node_inset(n);
-        let (x0, x1) = (n.target[0] + ins[0], n.target[2] - ins[2]);
-        let (y0, y1) = (n.target[1] + ins[1], n.target[3] - ins[3]);
+        let nt = self.node_target(i);
+        let (x0, x1) = (nt[0] + ins[0], nt[2] - ins[2]);
+        let (y0, y1) = (nt[1] + ins[1], nt[3] - ins[3]);
         let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / s, flow, 1.0 / s);
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         Some([ox, oy])
@@ -371,7 +372,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let spec = n.text()?;
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, self.node_target(i), 1.0);
             let c = pt.caret(byte)?;
             let h = (c[3] * tf.sy).max(1.0);
             return Some([tf.ox + c[0] * tf.sx, tf.oy + (c[1] + c[3] * 0.5) * tf.sy, h]);
@@ -391,7 +392,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(spec) = n.text() else { return (0, crate::text::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, self.node_target(i), 1.0);
             let Some([sx, sy]) = tf.to_source(x, y) else { return (0, crate::text::Affinity::Downstream) };
             return (pt.hit(sx, sy).0, crate::text::Affinity::Downstream);
         }
@@ -408,7 +409,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(spec) = n.text() else { return (0, crate::text::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, self.node_target(i), 1.0);
             let sx = if tf.sx > 1e-6 { (x - tf.ox) / tf.sx } else { 0.0 };
             return (pt.edge_line_hit(sx, first), crate::text::Affinity::Downstream);
         }
@@ -685,7 +686,7 @@ impl RuntimeCore {
                     .selectable
                     .goal_x
                     .or_else(|| self.caret_unscrolled_pos(focus_node, focus_byte, affinity).map(|p| p[0]))
-                    .unwrap_or_else(|| self.tree.nodes[focus_node].target[0]);
+                    .unwrap_or_else(|| self.node_target(focus_node)[0]);
                 match self.step_vertical(host, &texts, focus_pos, focus_byte, affinity, down, shift, gx) {
                     StepOut::Mounted(dn, db, da) => (dn, db, da, Some(gx)),
                     StepOut::Seek(target) => {
@@ -713,7 +714,7 @@ impl RuntimeCore {
                     .selectable
                     .goal_x
                     .or_else(|| self.caret_unscrolled_pos(focus_node, focus_byte, affinity).map(|p| p[0]))
-                    .unwrap_or_else(|| self.tree.nodes[focus_node].target[0]);
+                    .unwrap_or_else(|| self.node_target(focus_node)[0]);
                 if let Some(target) = self.virtual_page_target(host, &texts, focus_node, focus_byte, affinity, down, shift, gx) {
                     self.request_and_drive_pending_caret(app, target, scope);
                     one.live_only();

@@ -31,7 +31,7 @@ fn size_invariants_hold_with_hidden() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,

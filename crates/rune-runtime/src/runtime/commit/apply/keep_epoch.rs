@@ -168,7 +168,7 @@ fn same_node(
 ) -> bool {
     let Node {
         id, path: _, key,
-        handlers, cold, vis, target: _,
+        handlers, cold, vis,
         taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags,
         hover_within_idx: _, motion_idx: _, geom_flags: _, layout_flags, lang_idx: _,
     } = new;

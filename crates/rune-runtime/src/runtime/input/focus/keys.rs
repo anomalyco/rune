@@ -610,11 +610,12 @@ impl RuntimeCore {
     /// stopping at the ends. Without a scroll view around it, the last (or first).
     #[doc(hidden)] pub fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
         let at = &self.tree.nodes[items[pos]];
+        let at_t = self.node_target(items[pos]);
         let page = std::iter::successors(at.parent(), |&p| self.tree.nodes[p].parent())
             .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.node_h(&self.tree.nodes[v]));
         let within = |j: &usize| {
-            let n = &self.tree.nodes[items[*j]];
-            if down { n.target[3] - at.target[1] <= page + 0.5 } else { at.target[3] - n.target[1] <= page + 0.5 }
+            let nt = self.node_target(items[*j]);
+            if down { nt[3] - at_t[1] <= page + 0.5 } else { at_t[3] - nt[1] <= page + 0.5 }
         };
         let far = if down { (pos..items.len()).take_while(within).last() } else { (0..=pos).rev().take_while(within).last() };
         match far.filter(|&j| j != pos) {

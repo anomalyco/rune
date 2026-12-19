@@ -108,7 +108,7 @@ enum AfterLayout {
                 if v.horizontal { st.x.offset } else { st.offset }
             });
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
-                nodes, list_idx, scroll_idx, motion, v, off, held, mode,
+                nodes, input.geom, list_idx, scroll_idx, motion, v, off, held, mode,
             );
             v.viewport_uncovered(off, pinned)
                 || (allow_eager_overscan_retry
@@ -120,7 +120,7 @@ enum AfterLayout {
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
-                nodes, list_idx, scroll_idx, motion, v, off, false, mode,
+                nodes, input.geom, list_idx, scroll_idx, motion, v, off, false, mode,
             );
             v.viewport_uncovered(off, pinned)
                 || (!forced && v.needs_window(off, pinned))
@@ -426,7 +426,7 @@ impl ResizeProportions {
             return AfterLayout::Inactive;
         }
         entry.phase = Phase::Resized;
-        let actual_max = measured_scroll_max(input.nodes, input.scroll_idx, input.list_path, v.layout_extent_correction());
+        let actual_max = measured_scroll_max(input.nodes, input.geom, input.scroll_idx, input.list_path, v.layout_extent_correction());
         entry.last_measured_max = Some(actual_max);
         let target = scaled_offset(entry.old_max, entry.proportion, actual_max);
         if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -611,11 +611,12 @@ fn scaled_offset(old_max: f64, proportion: f64, new_max: f64) -> f64 {
     }
 }
 
-fn measured_scroll_max(nodes: &[Node], si: usize, list_path: &str, omitted: f64) -> f64 {
-    let view = nodes[si].target;
+fn measured_scroll_max(nodes: &[Node], geom: super::types::NodeGeom<'_>, si: usize, list_path: &str, omitted: f64) -> f64 {
+    let view = geom.target(nodes, si);
     let content_h = children(nodes, si)
         .map(|c| {
             let n = &nodes[c];
+            let nt = geom.target(nodes, c);
             let extra = if omitted != 0.0
                 && (list_path == n.path
                     || (list_path.len() > n.path.len()
@@ -626,7 +627,7 @@ fn measured_scroll_max(nodes: &[Node], si: usize, list_path: &str, omitted: f64)
             } else {
                 0.0
             };
-            f64::from(n.target[1] - view[1]) + f64::from(n.target[3] - n.target[1]) + extra
+            f64::from(nt[1] - view[1]) + f64::from(nt[3] - nt[1]) + extra
         })
         .fold(0.0f64, f64::max);
     (content_h - f64::from(view[3] - view[1])).max(0.0)

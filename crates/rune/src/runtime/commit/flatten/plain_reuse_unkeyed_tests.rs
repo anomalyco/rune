@@ -454,8 +454,8 @@ fn eager_grid_nchild_plain_rows_reuse_coalesce_and_match_fresh_parity() {
     for (i, (a, b)) in rt.tree.nodes.iter().zip(&fresh.tree.nodes).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "node {i} path");
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            rt.node_target(i).map(f32::to_bits),
+            fresh.node_target(i).map(f32::to_bits),
             "node {i} target"
         );
     }

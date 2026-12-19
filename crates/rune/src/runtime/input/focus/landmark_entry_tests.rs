@@ -480,7 +480,7 @@ fn landmark_entry_preserves_hot_sizes_updates_keep_epoch_and_respects_modal() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert!(std::mem::size_of::<super::Node>() <= 120);
+        assert!(std::mem::size_of::<super::Node>() <= 104);
     }
     assert!(el().cold.focus.is_empty());
 

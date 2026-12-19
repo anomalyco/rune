@@ -295,7 +295,7 @@ impl RuntimeCore {
             if n.ime_cursor()
                 && self.allowed(i)
                 && !self.subtree_exiting(i)
-                && !is_elided_inline_child(&self.tree.nodes, i)
+                && !is_elided_inline_child(&self.tree.nodes, self.geom(), i)
             {
                 return Some(KeyboardTarget::App {
                     path: n.path.to_string(),

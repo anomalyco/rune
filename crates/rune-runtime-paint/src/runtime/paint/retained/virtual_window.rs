@@ -367,6 +367,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         }
         if crate::runtime::virtual_list::enclosing_growth::has_unsettled_enclosing_growth_for_cert(
             &self.tree.nodes,
+            self.geom(),
             list_idx,
             viewport_idx,
             &self.motion,
@@ -567,8 +568,9 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         let vp_node = &self.tree.nodes[vi];
         let list_node = &self.tree.nodes[list_idx];
         let live_digest = self.scrollport_scoped_digest(vi, list_idx);
-        let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
-        let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
+        let vpt = self.node_target(vi);
+        let target_w = (vpt[2] - vpt[0]).max(0.0);
+        let target_h = (vpt[3] - vpt[1]).max(0.0);
         let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
             (d[0] - armed.base_bounds.x).abs() <= 0.5
                 && (d[1] - armed.base_bounds.y).abs() <= 0.5

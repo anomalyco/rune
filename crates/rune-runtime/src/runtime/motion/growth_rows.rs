@@ -25,8 +25,8 @@ impl commit::CommitState {
     /// Paint's inherited offset already restores the scene origin of each
     /// virtual growth list. Convert the layout target the same way as its
     /// row's frame in apply, or a flight adds that origin a second time.
-    #[doc(hidden)] pub fn flight_target_y(&self, nodes: &[Node], i: usize) -> f32 {
-        let mut y = f64::from(nodes[i].target[1]);
+    #[doc(hidden)] pub fn flight_target_y(&self, nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> f32 {
+        let mut y = f64::from(geom.target(nodes, i)[1]);
         for p in std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()) {
             let n = &nodes[p];
             if n.virtual_list() && let Some(v) = self.virtuals.get(n.path.as_str()) && v.uses_growth_rows() {
@@ -53,7 +53,8 @@ impl RuntimeCore {
         if !inside {
             return r[1];
         }
-        let inset = (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0);
+        let (ht, it) = (self.node_target(h), self.node_target(i));
+        let inset = (ht[1] - it[1]).max(0.0);
         let mut top = r[1] + inset * k;
         // When the header is stuck or held below the viewport's top edge (unscaled viewport),
         // align the top clip to the header's stuck top (never past its bottom-clamped stop
@@ -64,10 +65,10 @@ impl RuntimeCore {
             && sf[0].is_finite()
             && let Some((crate::el::StickyEdge::Top, st_inset, tail)) = self.scroll.sticky_y_of(&self.tree.nodes, h)
         {
-            let hdr_h = (self.tree.nodes[h].target[3] - self.tree.nodes[h].target[1]).max(0.0);
+            let hdr_h = (ht[3] - ht[1]).max(0.0);
             let eff_inset = if tail { st_inset - hdr_h } else { st_inset };
             let stuck_top = (sf[0] + eff_inset) * k;
-            let below_hdr = (self.tree.nodes[i].target[3] - self.tree.nodes[h].target[3]).max(0.0);
+            let below_hdr = (it[3] - ht[3]).max(0.0);
             let max_top = r[3] - (hdr_h + below_hdr) * k;
             if stuck_top > top {
                 top = stuck_top.min(max_top).max(top);
@@ -141,7 +142,7 @@ impl RuntimeCore {
                     self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
                         && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
                             || self.tree.node_index.get(row).is_some_and(|&ri| {
-                                self.paint.row_h_at(ri) > (self.tree.nodes[ri].target[3] - self.tree.nodes[ri].target[1]) + 0.5
+                                { let t = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, ri); self.paint.row_h_at(ri) > (t[3] - t[1]) + 0.5 }
                             }))
                 });
             }
@@ -215,7 +216,7 @@ impl RuntimeCore {
                 let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
                 let cur = y;
                 if let Some(&ri) = self.tree.node_index.get(id) {
-                    let target = self.tree.nodes[ri].target;
+                    let target = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, ri);
                     let row_unsettled = (presented_h - (target[3] - target[1])).abs() > 1e-4
                         || stack.row_margin_unsettled(id, g.h);
                     any_row_unsettled |= row_unsettled;
@@ -355,7 +356,7 @@ impl RuntimeCore {
                             let deficit = crate::runtime::commit::apply::compute_nested_growth_deficit(
                                 &self.tree.nodes,
                                 self.commit.memo.present_len,
-                                &self.commit.layout,
+                                self.tree.geom(&self.commit.layout),
                                 &self.commit.virtuals,
                                 &self.motion,
                                 |nid| self.is_exiting(nid),
@@ -400,7 +401,7 @@ impl RuntimeCore {
             self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
                 && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
                     || self.tree.node_index.get(row).is_some_and(|&ri| {
-                        self.paint.row_h_at(ri) > (self.tree.nodes[ri].target[3] - self.tree.nodes[ri].target[1]) + 0.5
+                        { let t = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, ri); self.paint.row_h_at(ri) > (t[3] - t[1]) + 0.5 }
                     }))
         });
         // A fold's lifted contents (`GrowTrack::hide_above`) draw that far up inside it, all but
@@ -480,7 +481,8 @@ impl RuntimeCore {
                     if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none()
                         && !self.tree.nodes[anc].cold.get().is_some_and(|c| c.ride_bottom == Some(RowBottom::Stretch))
                     {
-                        let layout_h = self.tree.nodes[anc].target[3] - self.tree.nodes[anc].target[1];
+                        let anct = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, anc);
+                        let layout_h = anct[3] - anct[1];
                         let delta = self.paint.row_h[anc] - layout_h;
                         let RowBottom::Move { min_top_bits } = ride else {
                             // Apply the row's actual displacement to the painted frame only.
@@ -498,7 +500,7 @@ impl RuntimeCore {
                         }
                         if any_row_unsettled {
                             let min_top = f32::from_bits(min_top_bits);
-                            let local_y = self.tree.nodes[i].target[1] - self.tree.nodes[anc].target[1];
+                            let local_y = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i)[1] - anct[1];
                             let deficit = self.nested_growth_height_delta(i);
                             let effective_layout_h = if deficit > 0.0 {
                                 (layout_h - deficit).max(self.paint.row_h[anc].min(layout_h)).max(0.0)
@@ -577,7 +579,8 @@ impl RuntimeCore {
         let Some(cp) = self.scene.presented(cn.id) else {
             return false;
         };
-        let c_layout_h = cn.target[3] - cn.target[1];
+        let ct = self.node_target(ci);
+        let c_layout_h = ct[3] - ct[1];
         if (cp.rect.h - c_layout_h).abs() > 1e-4 {
             return false;
         }
@@ -627,7 +630,8 @@ impl RuntimeCore {
             let Some(rp) = self.scene.presented(rn.id) else {
                 return false;
             };
-            let target_h = rn.target[3] - rn.target[1];
+            let rt = self.node_target(ri);
+            let target_h = rt[3] - rt[1];
             if (g.h - g.target).abs() > 1e-4
                 || (g.h - target_h).abs() > 1e-4
                 || (rp.rect.h - g.h).abs() > 1e-4
@@ -680,7 +684,7 @@ impl RuntimeCore {
         crate::runtime::commit::apply::compute_nested_growth_deficit(
             &self.tree.nodes,
             self.commit.memo.present_len,
-            &self.commit.layout,
+            self.geom(),
             &self.commit.virtuals,
             &self.motion,
             |nid| self.is_exiting(nid),

@@ -125,6 +125,7 @@ fn place_row_descendants(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     row_start: usize,
     row_end: usize,
 ) {
@@ -137,8 +138,8 @@ fn place_row_descendants(
             l.x = types::NodeGeom::with_overrides(taffy, overrides).w(&nodes[p]) - l.x - l.w;
         }
         types::set_placed_geom(overrides, &mut nodes[i], rtl_parent);
-        let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-        nodes[i].target = [px + l.x, py + l.y, px + l.x + l.w, py + l.y + l.h];
+        let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| origins[p]);
+        origins[i] = [px + l.x, py + l.y];
         nodes[i].set_deferred_offscreen(false);
     }
 }
@@ -224,10 +225,11 @@ impl RuntimeCore {
             &self.commit.layout,
             &mut self.tree.nodes[..present_len],
             &mut self.tree.local_overrides,
+            &mut self.tree.root_origins[..present_len],
             row_start,
             row_end,
         );
-        let row_target0 = self.tree.nodes[row_start].target;
+        let row_target0 = self.node_target(row_start);
         let [rx, ry] = if row_start < self.paint.drawn.len()
             && (self.paint.drawn[row_start][2] > 0.0 || self.paint.drawn[row_start][3] > 0.0)
         {
@@ -259,7 +261,7 @@ impl RuntimeCore {
             let has_inline = {
                 let n = &mut self.tree.nodes[j];
                 if let Some(has_inline) = n.text_spec().map(text_layout::needs_inline_placement) {
-                    let g = types::NodeGeom::curr(&self.commit.layout, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes);
+                    let g = types::NodeGeom::curr(&self.commit.layout, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes, &self.tree.root_origins);
                     let ins = g.inset(n);
                     let w = (g.w(n) - ins[0] - ins[2]).max(0.0);
                     relayout::lay_out_text(&mut self.text, n, &self.tree.tables, g, w, scale);
@@ -275,15 +277,16 @@ impl RuntimeCore {
                     &mut self.tree.nodes[..present_len],
                     &self.tree.tables,
                     &mut self.tree.local_overrides,
+                    &mut self.tree.root_origins[..present_len],
                     j,
                     scale,
                 );
             }
             let local = self.node_local(j);
+            let target = self.node_target(j);
             let n = &mut self.tree.nodes[j];
             n.epoch = crate::runtime::paint::state::next_epoch();
             let nid = n.id;
-            let target = n.target;
             if j < self.paint.drawn.len() {
                 let dx = target[0] - row_target0[0];
                 let dy = target[1] - row_target0[1];

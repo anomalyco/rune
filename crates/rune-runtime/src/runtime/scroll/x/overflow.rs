@@ -107,7 +107,7 @@ impl RuntimeCore {
     /// How far horizontal viewport `i`'s content reaches past its end edge (its right, or its
     /// left right to left), negative while it fits.
     #[doc(hidden)] pub fn scroll_overflow_x(&self, i: usize) -> f64 {
-        let view = self.tree.nodes[i].target;
+        let view = self.node_target(i);
         let flow = self.tree.nodes[i].flow();
         let end_pad = f64::from(self.scroll_end_inset_x(i));
         let s = self.env.scale;
@@ -125,7 +125,7 @@ impl RuntimeCore {
                         crate::el::Flow::Rtl => view[2] - view[0] - frame.x,
                     }) + end_pad;
                 }
-                let r = child.target;
+                let r = self.node_target(c);
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],
@@ -156,20 +156,21 @@ impl RuntimeCore {
                 && spec.cold.has_nowrap_line_layout()
             {
                 let ins = self.node_inset(n);
-                let inner_w = (n.target[2] - n.target[0] - ins[0] - ins[2]).max(0.0);
+                let nt = self.node_target(j);
+                let inner_w = (nt[2] - nt[0] - ins[0] - ins[2]).max(0.0);
                 let full_w = laid.view().full_width() / s;
                 let caret_pad = if n.input.is_some() { 2.0 } else { 0.0 };
                 match flow {
                     crate::el::Flow::Ltr if full_w > inner_w + 0.5 => {
                         let right =
-                            n.target[0] + ins[0] + full_w.ceil() + ins[2].max(caret_pad);
+                            nt[0] + ins[0] + full_w.ceil() + ins[2].max(caret_pad);
                         content_w = content_w.max(f64::from(right - view[0]) + end_pad);
                     }
                     crate::el::Flow::Rtl => {
                         if let Some((lo, _)) = laid.view().extent() {
                             let lo_pt = lo / s;
                             if lo_pt < -0.5 {
-                                let left = n.target[0] + ins[0] + lo_pt.floor()
+                                let left = nt[0] + ins[0] + lo_pt.floor()
                                     - ins[0].max(caret_pad);
                                 content_w = content_w.max(f64::from(view[2] - left) + end_pad);
                             }
@@ -241,7 +242,7 @@ impl RuntimeCore {
             let geometry = exact_virtual
                 .map_or_else(
                     || self.resolve_reveal_target(scope, key, highlight),
-                    |_| self.live(key).map(|i| (i, self.tree.nodes[i].target, true)),
+                    |_| self.live(key).map(|i| (i, self.node_target(i), true)),
                 )
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
@@ -253,9 +254,10 @@ impl RuntimeCore {
                         self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()
                     })?;
                     let view = &self.tree.nodes[v];
+                    let vt = self.node_target(v);
                     let start = match view.flow() {
-                        crate::el::Flow::Ltr => target_x - view.target[0],
-                        crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
+                        crate::el::Flow::Ltr => target_x - vt[0],
+                        crate::el::Flow::Rtl => vt[2] - (target_x + target_w),
                     };
                     Some((
                         v,

@@ -409,7 +409,7 @@ impl RuntimeCore {
         telemetry: crate::el::PointerTelemetry,
     ) -> Drag {
         let n = &self.tree.nodes[i];
-        let r = n.target;
+        let r = self.node_target(i);
         let [lx, ly] = self.to_local(i, x, y);
         let [sx, sy] = self.to_local(i, origin.0, origin.1);
         Drag {

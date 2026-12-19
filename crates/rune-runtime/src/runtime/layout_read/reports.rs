@@ -78,7 +78,7 @@ struct DrawnGate {
         n.id.0.hash(&mut h);
         n.epoch.hash(&mut h);
         if include_target {
-            n.target.map(f32::to_bits).hash(&mut h);
+            geom.target(nodes, i).map(f32::to_bits).hash(&mut h);
             let (w, nh) = geom.size(n); (w.to_bits(), nh.to_bits()).hash(&mut h);
         }
     }
@@ -220,7 +220,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) { return (None, false); }
         let Some(&drawn) = self.paint.drawn.get(i) else { return (None, false) };
         if self.rect_springing_memo(i, spring_memo, spring_touched) { return (old, true); }
-        let laid = self.tree.static_layout(i);
+        let laid = self.tree.static_layout(self.geom(), i);
         let rect_moved = moved(old.map(|o| o.0), Some(drawn));
         let scale_changed = old.is_some_and(|o| o.2 != scale);
         if !rect_moved && !scale_changed { return (Some(old.unwrap_or((drawn, laid, scale))), false); }
@@ -398,7 +398,7 @@ impl RuntimeCore {
                 // unrelated pending live value must not keep a settled frame awake.
                 wrote |= live.set(drawn) && live.source.has_active_subscribers();
                 if let Some(lw_live) = h.drawn_layout_width.as_ref() {
-                    let t = self.tree.nodes[i].target;
+                    let t = self.node_target(i);
                     wrote |= lw_live.set((t[2] - t[0]).max(0.0)) && lw_live.source.has_active_subscribers();
                 }
             }

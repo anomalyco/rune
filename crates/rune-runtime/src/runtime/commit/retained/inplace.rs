@@ -32,7 +32,7 @@ pub struct InPlaceRetainedPatch {
     #[doc(hidden)]
     pub total_len: usize,
     #[doc(hidden)]
-    pub old_interior: Vec<Node>,
+    pub old_interior: Vec<Node>, #[doc(hidden)] pub old_interior_origins: Vec<[f32; 2]>,
     #[doc(hidden)]
     pub inner_reused_start: usize,
     #[doc(hidden)]
@@ -178,7 +178,7 @@ fn el_matches_inplace_topology(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn restore_in_place_patch(
-    old_nodes: &mut [Node],
+    old_nodes: &mut [Node], old_origins: &mut [[f32; 2]],
     prev_overrides: &HashMap<NodeId, MRect>,
     new_overrides: &HashMap<NodeId, MRect>,
     exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
@@ -196,7 +196,7 @@ pub fn restore_in_place_patch(
                 .map(|p| old_nodes[p].taffy),
         );
     }
-    old_nodes[patch.start..patch.end].swap_with_slice(&mut patch.old_interior);
+    old_nodes[patch.start..patch.end].swap_with_slice(&mut patch.old_interior); old_origins[patch.start..patch.end].copy_from_slice(&patch.old_interior_origins); patch.old_interior_origins.clear();
     let inner = &memo_reused[patch.inner_reused_start..patch.inner_reused_end];
     if !inner.is_empty() {
         let adjusted: Vec<memo_reuse::ReusedSpan> = inner
@@ -209,7 +209,7 @@ pub fn restore_in_place_patch(
         memo_reuse::restore_moved_nodes(
             old_nodes,
             &mut patch.old_interior,
-            types::NodeGeom::prev(layout, prev_overrides, exiting_boxes, hidden_boxes),
+            types::NodeGeom::prev(layout, prev_overrides, exiting_boxes, hidden_boxes, old_origins),
             types::NodeGeom::with_overrides(layout, new_overrides),
             &adjusted,
             departing_glides,
@@ -524,7 +524,7 @@ impl Measurement<'_> {
         let start = container_idx + 1;
         let end = plans[0].subtree_end;
         let old_len = self.nodes.len();
-        if end <= start || end > old_len || self.memo.present_len != old_len {
+        if end <= start || end > old_len || end > self.prev_origins.len() || self.memo.present_len != old_len {
             return InPlaceAttempt::Skip;
         }
         let mode = subtree_solve_mode(taffy, self.nodes, container_idx);
@@ -667,7 +667,7 @@ impl Measurement<'_> {
             memo_reuse::restore_moved_nodes(
                 self.nodes,
                 &mut scratch,
-                types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes),
+                types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins),
                 types::NodeGeom::with_overrides(taffy, &self.next_overrides),
                 &inner_reused,
                 self.departing_glides,
@@ -696,7 +696,7 @@ impl Measurement<'_> {
             memo_reuse::restore_moved_nodes(
                 self.nodes,
                 &mut scratch,
-                types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes),
+                types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins),
                 types::NodeGeom::with_overrides(taffy, &self.next_overrides),
                 &inner_reused,
                 self.departing_glides,
@@ -725,7 +725,7 @@ impl Measurement<'_> {
                 RetainedFallbackReason::LayoutBoundsChanged
             };
             rollback_after_partial_finish(
-                self.nodes,
+                self.nodes, self.prev_origins, None,
                 self.prev_overrides,
                 self.exiting_boxes,
                 self.hidden_boxes,
@@ -762,7 +762,7 @@ impl Measurement<'_> {
             }
             m
         };
-        place_spliced_subtree(taffy, self.nodes, &mut self.next_overrides, container_idx, end);
+        let old_interior_origins = self.prev_origins[start..end].to_vec(); place_spliced_subtree(taffy, self.nodes, &mut self.next_overrides, self.prev_origins, container_idx, end);
         let bumped_reused_epoch = layout_in_place_interior_text(
             taffy,
             text,
@@ -772,7 +772,7 @@ impl Measurement<'_> {
             self.prev_overrides,
             self.exiting_boxes,
             self.hidden_boxes,
-            &mut self.next_overrides,
+            &mut self.next_overrides, self.prev_origins,
             self.departing_glides,
             start,
             end,
@@ -781,7 +781,7 @@ impl Measurement<'_> {
         );
         if text.text_epoch() != text_epoch {
             rollback_after_partial_finish(
-                self.nodes,
+                self.nodes, self.prev_origins, Some(&old_interior_origins),
                 self.prev_overrides,
                 self.exiting_boxes,
                 self.hidden_boxes,
@@ -801,14 +801,14 @@ impl Measurement<'_> {
         self.node_index
             .set_last_solve_meta(computed, bumped_reused_epoch);
 
-        let (old_g, new_g) = (self.prev_geom(taffy), self.curr_geom(taffy));
+        let (old_g, new_g) = (types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), types::NodeGeom::curr(taffy, &self.next_overrides, self.exiting_boxes, &[], self.prev_origins));
         let focus_ok = self.focused_controls_survived(plans, self.nodes, new_g);
         let c_parent = scratch[0].parent().map(|p| &self.nodes[p]);
         let bounds_ok = rect_close(old_g.local_with_parent(&scratch[0], c_parent), new_g.local(self.nodes, container_idx))
-            && arr_close(scratch[0].target, self.nodes[container_idx].target);
+            && arr_close(old_g.target_of(&scratch[0], self.prev_origins[container_idx]), new_g.target(self.nodes, container_idx));
         if !focus_ok || !bounds_ok {
             rollback_after_partial_finish(
-                self.nodes,
+                self.nodes, self.prev_origins, Some(&old_interior_origins),
                 self.prev_overrides,
                 self.exiting_boxes,
                 self.hidden_boxes,
@@ -865,7 +865,7 @@ impl Measurement<'_> {
                 start,
                 end,
                 total_len: old_len,
-                old_interior: scratch,
+                old_interior: scratch, old_interior_origins,
                 inner_reused_start,
                 inner_reused_end,
             },
@@ -892,7 +892,7 @@ fn recycle_scratch(
 
 #[allow(clippy::too_many_arguments)]
 fn rollback_after_partial_finish(
-    nodes: &mut [Node],
+    nodes: &mut [Node], prev_origins: &mut [[f32; 2]], saved_origins: Option<&[[f32; 2]]>,
     prev_overrides: &HashMap<NodeId, MRect>,
     exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
     hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
@@ -908,11 +908,11 @@ fn rollback_after_partial_finish(
     inner_reused: Vec<memo_reuse::ReusedSpan>,
 ) {
     mark_plans_dirty_to_root(taffy, nodes, plans, true);
-    nodes[start..end].swap_with_slice(&mut scratch[1..]);
+    nodes[start..end].swap_with_slice(&mut scratch[1..]); if let Some(saved) = saved_origins { prev_origins[start..end].copy_from_slice(saved); }
     memo_reuse::restore_moved_nodes(
         nodes,
         &mut scratch,
-        types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes),
+        types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes, prev_origins),
         types::NodeGeom::with_overrides(taffy, next_overrides),
         &inner_reused,
         departing_glides,

@@ -34,7 +34,7 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.label, b.label, "{step}: node[{idx}] label");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
-        assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
+        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(memo_rt.node_inset(a), fresh_rt.node_inset(b), "{step}: node[{idx}] inset ({})", a.path);
         assert_eq!(a.inert(), b.inert(), "{step}: node[{idx}] inert ({})", a.path);
         assert_eq!(a.scale_track(), b.scale_track(), "{step}: node[{idx}] scale_track ({})", a.path);

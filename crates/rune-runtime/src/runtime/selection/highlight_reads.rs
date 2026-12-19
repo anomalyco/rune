@@ -152,9 +152,10 @@ impl RuntimeCore {
             if ranges.is_empty() && carets.is_empty() {
                 return;
             }
+            let nt = self.geom().target(nodes, i);
             let node_win = self.placed(nodes, i, true);
-            let dx = node_win[0] - n.target[0];
-            let dy = node_win[1] - n.target[1];
+            let dx = node_win[0] - nt[0];
+            let dy = node_win[1] - nt[1];
             let field_scroll_x = self.single_line_field_scroll(n, spec);
             let mut absorb = |r: [f32; 4], extra_dx: f32| {
                 let wx0 = r[0] + dx + extra_dx;
@@ -166,12 +167,12 @@ impl RuntimeCore {
                 }));
             };
             if !ranges.is_empty() {
-                for (_, r) in self.span_boxes_indexed(n, n.target, 1.0, ranges) {
+                for (_, r) in self.span_boxes_indexed(n, nt, 1.0, ranges) {
                     absorb(r, -field_scroll_x);
                 }
             }
             for h in carets {
-                if let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, h) {
+                if let Some(r) = self.highlight_caret_box(n, spec, nt, 1.0, h) {
                     absorb(r, 0.0);
                 }
             }
@@ -309,13 +310,14 @@ impl RuntimeCore {
             if hits.is_empty() {
                 return;
             }
+            let nt = self.geom().target(nodes, i);
             let node_win = self.placed(nodes, i, true);
-            let dx = node_win[0] - n.target[0];
-            let dy = node_win[1] - n.target[1];
+            let dx = node_win[0] - nt[0];
+            let dy = node_win[1] - nt[1];
             let field_scroll_x = self.single_line_field_scroll(n, spec);
             let mut boxes = self.span_boxes_indexed(
                 n,
-                n.target,
+                nt,
                 1.0,
                 hits.iter().enumerate().filter_map(|(slot, hit)| {
                     (!hit.highlight.is_caret()).then_some((slot, hit.highlight.start, hit.highlight.end))
@@ -329,7 +331,7 @@ impl RuntimeCore {
             }
             for (slot, hit) in hits.iter().enumerate() {
                 if hit.highlight.is_caret()
-                    && let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, hit.highlight)
+                    && let Some(r) = self.highlight_caret_box(n, spec, nt, 1.0, hit.highlight)
                 {
                     boxes.push((slot, r));
                 }

@@ -490,7 +490,6 @@ fn reuse_flattened_slice(
     n.set_group_fade(false);
     n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
     n.set_parent(if k == 0 { parent } else { old.parent().map(|p| new_start + (p - flat_start)) });
-    n.target = [0.0; 4];
     n.geom_flags = types::NodeGeomFlags::ZERO;
     n.clear_run_layout();
     n
@@ -565,7 +564,7 @@ fn reuse_flattened_slice(
             let same_box = n.geom_flags.is_zero_box()
                 || (nw == 0.0 && nh == 0.0 && new_geom.has_zero_inset(n))
                 || (nw == sw && nh == sh && types::inset_bits_eq(new_geom.inset(n), old_geom.inset(stub)));
-            (n.parent_idx, n.target, n.geom_flags) = (stub.parent_idx, stub.target, stub.geom_flags);
+            (n.parent_idx, n.geom_flags) = (stub.parent_idx, stub.geom_flags);
             n.set_scale_track(stub.scale_track());
             n.set_group_fade(stub.group_fade());
             if let Some((layout, _, _)) = departing_glides.remove(&n.id) {

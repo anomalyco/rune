@@ -61,7 +61,7 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
-        assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
+        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(
             memo_rt.node_inset(a),
             fresh_rt.node_inset(b),

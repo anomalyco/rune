@@ -582,7 +582,6 @@ fn take_reused_node(slot: &mut Node, parent_idx: usize, virtual_mount: bool) -> 
     n.set_group_fade(false);
     n.set_virtual_mount(virtual_mount);
     n.set_parent(Some(parent_idx));
-    n.target = [0.0; 4];
     n.geom_flags = types::NodeGeomFlags::ZERO;
     n
 }

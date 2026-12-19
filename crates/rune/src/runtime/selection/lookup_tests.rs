@@ -457,7 +457,7 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
         assert!(sec_node.cold.get().is_none_or(|c| !c.a11y.secure));
         assert!(sec_node.in_secure());
         assert!(sec_node.text().is_some_and(|t| t.redacted && t.cold.secure_revealed));
-        let sec_target = sec_node.target;
+        let sec_target = core.node_target(sec_idx);
         // Clear `sec_child`'s own `IN_SECURE` and `redacted` bits on a cloned prefix so the
         // `*_in` slice helpers also exercise ancestor-only `node_is_secure_in` walking.
         let mut prefix = core.tree.nodes[..=sec_idx].to_vec();

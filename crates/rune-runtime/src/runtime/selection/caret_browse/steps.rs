@@ -251,13 +251,13 @@ impl RuntimeCore {
     /// nearest text in the band strictly below (`down`) or above (`!down`) `cur_node`.
     fn adjacent_band_text(&self, texts: &[usize], cur_pos: usize, down: bool, goal_x: f32) -> Option<usize> {
         let cur = texts[cur_pos];
-        let cur_r = self.tree.nodes[cur].target;
+        let cur_r = self.node_target(cur);
         let mut candidates: Vec<(usize, [f32; 4])> = texts
             .iter()
             .copied()
             .filter(|&j| j != cur)
             .filter_map(|j| {
-                let r = self.tree.nodes[j].target;
+                let r = self.node_target(j);
                 let ok = if down { r[1] >= cur_r[3] - 1.0 } else { r[3] <= cur_r[1] + 1.0 };
                 ok.then_some((j, r))
             })
@@ -298,7 +298,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let content = self.content_of(i);
         if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, self.node_target(i), 1.0);
             let gx = (tf.sx > 1e-6).then(|| (goal_x - tf.ox) / tf.sx);
             if let Some((next_byte, _)) = pt.move_line_strict(focus_byte, down, gx) {
                 return StepOut::Mounted(i, next_byte, crate::text::Affinity::Downstream);
@@ -416,7 +416,7 @@ impl RuntimeCore {
         let i = texts[focus_pos];
         let page_h = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(false))
-            .map(|v| (self.tree.nodes[v].target[3] - self.tree.nodes[v].target[1]).max(1.0));
+            .map(|v| { let vt = self.node_target(v); (vt[3] - vt[1]).max(1.0) });
         let last_text = texts.last().copied().unwrap_or(texts[0]);
         let Some(page_h) = page_h else {
             return if down {
@@ -427,32 +427,31 @@ impl RuntimeCore {
         };
         let cur_y = self
             .caret_unscrolled_pos(i, focus_byte, affinity)
-            .map_or_else(|| (self.tree.nodes[i].target[1] + self.tree.nodes[i].target[3]) * 0.5, |p| p[1]);
+            .map_or_else(|| { let it = self.node_target(i); (it[1] + it[3]) * 0.5 }, |p| p[1]);
         let target_y = cur_y + if down { page_h } else { -page_h };
 
-        let nodes = &self.tree.nodes;
         let cmp_x = |&a: &usize, &b: &usize| {
-            let (ra, rb) = (nodes[a].target, nodes[b].target);
+            let (ra, rb) = (self.node_target(a), self.node_target(b));
             horiz_dist(ra[0], ra[2], goal_x).total_cmp(&horiz_dist(rb[0], rb[2], goal_x))
         };
         let chosen = if let Some(hit) = texts
             .iter()
             .copied()
             .filter(|&j| {
-                let r = nodes[j].target;
+                let r = self.node_target(j);
                 target_y >= r[1] && target_y <= r[3]
             })
             .min_by(cmp_x)
         {
             hit
         } else if down {
-            if let Some(first_below) = texts.iter().copied().find(|&j| nodes[j].target[1] > target_y) {
-                let top = nodes[first_below].target[1];
+            if let Some(first_below) = texts.iter().copied().find(|&j| self.node_target(j)[1] > target_y) {
+                let top = self.node_target(first_below)[1];
                 texts
                     .iter()
                     .copied()
                     .filter(|&j| {
-                        let y = nodes[j].target[1];
+                        let y = self.node_target(j)[1];
                         y > target_y && y < top + 2.0
                     })
                     .min_by(cmp_x)
@@ -460,13 +459,13 @@ impl RuntimeCore {
             } else {
                 last_text
             }
-        } else if let Some(last_above) = texts.iter().rev().copied().find(|&j| nodes[j].target[3] < target_y) {
-            let bottom = nodes[last_above].target[3];
+        } else if let Some(last_above) = texts.iter().rev().copied().find(|&j| self.node_target(j)[3] < target_y) {
+            let bottom = self.node_target(last_above)[3];
             texts
                 .iter()
                 .copied()
                 .filter(|&j| {
-                    let y = nodes[j].target[3];
+                    let y = self.node_target(j)[3];
                     y < target_y && y > bottom - 2.0
                 })
                 .min_by(cmp_x)
@@ -475,7 +474,7 @@ impl RuntimeCore {
             texts[0]
         };
 
-        let r = self.tree.nodes[chosen].target;
+        let r = self.node_target(chosen);
         let (byte, aff) = if target_y < r[1] {
             self.edge_hit_unscrolled(chosen, goal_x, true)
         } else if target_y > r[3] {

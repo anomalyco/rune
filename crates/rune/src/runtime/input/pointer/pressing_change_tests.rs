@@ -19,7 +19,7 @@ fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
 #[test]
 fn pressing_change_keeps_el_node_and_tx_sizes_pinned() {
     assert_eq!(std::mem::size_of::<El>(), 160);
-    assert!(std::mem::size_of::<Node>() <= 120);
+    assert!(std::mem::size_of::<Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 
@@ -773,11 +773,10 @@ fn press_scale_inset_rejects_invalid_dims_and_clears_active_scale_track() {
         [0.0, 0.0, 0.0, 40.0],
         [20.0, 0.0, 10.0, 40.0],
     ] {
-        rt.core_mut().tree.nodes[idx].target = bad;
-        assert_eq!(rt.core().tree.nodes[idx].press_scale_opt(), None, "bad={bad:?}");
+        assert_eq!(rt.core().tree.nodes[idx].press_scale_opt(bad), None, "bad={bad:?}");
     }
     let mut active = vec![id];
-    rt.core_mut().tree.nodes[idx].target = [0.0, 0.0, f32::INFINITY, 40.0];
+    { let c = rt.core_mut(); c.tree.root_origins[idx] = [0.0, 0.0]; crate::runtime::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[idx], crate::runtime::MRect::new(0.0, 0.0, f32::INFINITY, 40.0)); }
     assert!(rt.core_mut().apply_node_press_tracks(idx, true, &mut active));
     assert_eq!(rt.core().scene.get(id, P_PRESS_SCALE).unwrap_or(1.0), 1.0);
     assert_eq!(rt.core().scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0), 1.0);

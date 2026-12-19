@@ -819,7 +819,7 @@ fn window_drag_only_never_double_clicks_preserves_drag_touch_menu_and_packing() 
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
         assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160, "NodeCold must remain <= 160 bytes");
     }
 }
@@ -991,7 +991,7 @@ fn window_drag_thresholded_stays_client_on_win32_and_preserves_drag_double_click
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
         assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160, "NodeCold must remain <= 160 bytes");
     }
 }

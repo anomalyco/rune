@@ -182,6 +182,7 @@ impl types::TreeState {
     #[inline]
     #[doc(hidden)] pub fn virtual_window_offset(
         &self,
+        geom: types::NodeGeom<'_>,
         scrolls: &HashMap<NodeId, ScrollState>,
         motion: &tracks::MotionState,
         list_path: &str,
@@ -197,6 +198,7 @@ impl types::TreeState {
         if let Some(li) = self.index_of_path(list_path) {
             enclosing_growth::at_in_tree(
                 &self.nodes,
+                geom,
                 li,
                 si,
                 Some(motion),
@@ -262,7 +264,7 @@ impl RuntimeCore {
     fn viewport_uncovered(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
-        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+        let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
         v.viewport_uncovered(offset, pinned)
             || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.col_window_uncovered(sx, vw))
     }
@@ -289,7 +291,7 @@ impl RuntimeCore {
             if !want_ov && !want_full && !want_detail { continue; }
             let path = self.tree.nodes[i].path.clone();
             let Some(v_ref) = self.commit.virtuals.get(path.as_str()) else { continue };
-            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path.as_str(), v_ref);
+            let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path.as_str(), v_ref);
             let uncovered = v_ref.viewport_uncovered(offset, pinned);
             let horizontal = v_ref.horizontal;
             let custom_inset = v_ref.visible_inset;
@@ -302,6 +304,7 @@ impl RuntimeCore {
                     } else {
                         let proj = enclosing_growth::project_in_tree(
                             &self.tree.nodes,
+                            self.tree.geom(&self.commit.layout),
                             i,
                             si,
                             &self.motion,
@@ -469,7 +472,7 @@ impl RuntimeCore {
     fn wants_window_raw(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
-        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+        let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
         v.needs_window(offset, pinned)
             || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw))
     }
@@ -480,7 +483,7 @@ impl RuntimeCore {
         if self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw)) {
             return true;
         }
-        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+        let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
         if !v.needs_window(offset, pinned) {
             return false;
         }
@@ -609,7 +612,7 @@ impl RuntimeCore {
                 || v.grid_scroll_x_path.as_deref().and_then(|p| self.tree.id_of_path(p)).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
             moved |= is_moving;
             if tail_only {
-                let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+                let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
                 let col_need = self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
                 tail_only = !is_moving
                     && !col_need
@@ -627,7 +630,7 @@ impl RuntimeCore {
         let mut unfilled = 0;
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
-            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+            let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
             let col_need = self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
             unfilled += v.unfilled(offset, pinned).max(usize::from(col_need));
         }

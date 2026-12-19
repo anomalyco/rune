@@ -238,7 +238,7 @@ impl RuntimeCore {
                 || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
-                || is_elided_inline_child(nodes, i);
+                || is_elided_inline_child(nodes, self.geom(), i);
             if skip_self {
                 flags[i] = SKIP_SUBTREE;
                 continue;
@@ -256,14 +256,15 @@ impl RuntimeCore {
                 && let Some(pi) = n.parent().filter(|&p| p < present_len)
             {
                 let parent = &nodes[pi];
-                if parent.scroll.is_none() && rect_finite(n.target) && rect_finite(parent.target) {
-                    let parent_w = parent.target[2] - parent.target[0];
-                    let child_w = n.target[2] - n.target[0];
-                    let child_h = n.target[3] - n.target[1];
+                let (nt, pt) = (self.node_target(i), self.node_target(pi));
+                if parent.scroll.is_none() && rect_finite(nt) && rect_finite(pt) {
+                    let parent_w = pt[2] - pt[0];
+                    let child_w = nt[2] - nt[0];
+                    let child_h = nt[3] - nt[1];
                     let is_small_mark = child_w <= MARK_MAX_PT && child_h <= MARK_MAX_PT;
                     if parent_w > ZERO_WIDTH_EPS_PT && !is_small_mark {
-                        let left_over = (parent.target[0] - n.target[0]).max(0.0);
-                        let right_over = (n.target[2] - parent.target[2]).max(0.0);
+                        let left_over = (pt[0] - nt[0]).max(0.0);
+                        let right_over = (nt[2] - pt[2]).max(0.0);
                         let overflow_pt = left_over.max(right_over);
                         if overflow_pt > OVERFLOW_THRESHOLD_PT {
                             my_flags |= ESCAPED_SUBTREE;
@@ -298,16 +299,17 @@ impl RuntimeCore {
                 || n.input.as_deref().is_some_and(|inp| inp.single_line)
                 || (spec.display_str(n.input.as_deref()).is_empty()
                     && spec.cold.inline_boxes.is_empty())
-                || !rect_finite(n.target)
+                || !rect_finite(self.node_target(i))
             {
                 continue;
             }
+            let nt = self.node_target(i);
             let ins = self.node_inset(n);
             let outer_w = self
                 .motion
                 .reflow_widths
                 .get(&n.id)
-                .map_or(n.target[2] - n.target[0], |reflow| reflow.width);
+                .map_or(nt[2] - nt[0], |reflow| reflow.width);
             let box_w = (outer_w - ins[0] - ins[2]).max(0.0);
             if !box_w.is_finite() {
                 continue;
@@ -376,7 +378,7 @@ impl RuntimeCore {
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || is_overlay_or_portal(n)
-                || is_elided_inline_child(nodes, i)
+                || is_elided_inline_child(nodes, self.geom(), i)
             {
                 skipped[i] = true;
                 continue;
@@ -422,7 +424,8 @@ impl RuntimeCore {
                 continue;
             };
             let parent = &nodes[pi];
-            if !rect_finite(parent.target) {
+            let pt = self.node_target(pi);
+            if !rect_finite(pt) {
                 continue;
             }
             let Some(parent_style) = self.commit.layout.mounted_style(parent.id.0, parent.taffy)
@@ -433,7 +436,7 @@ impl RuntimeCore {
                 continue;
             }
             let pins = self.node_inset(parent);
-            let parent_inner_w = (parent.target[2] - parent.target[0] - pins[0] - pins[2]).max(0.0);
+            let parent_inner_w = (pt[2] - pt[0] - pins[0] - pins[2]).max(0.0);
             let in_field_group = parent.explicit_group()
                 && (parent_inner_w - DEFAULT_FIELD_WIDTH_PT).abs() > OVERFLOW_THRESHOLD_PT;
             let in_wide_column = parent_inner_w >= WIDE_COLUMN_MIN_PT;

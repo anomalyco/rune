@@ -311,7 +311,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                     .get()
                     .and_then(|c| c.rare.get())
                     .is_some_and(|r| r.retired_size_frac != 0 || r.portal.is_some())
-                || crate::runtime::commit::inline::is_elided_inline_child(nodes, j)
+                || crate::runtime::commit::inline::is_elided_inline_child(nodes, self.tree.geom(&self.commit.layout), j)
                 || n.text_spec().is_some_and(|sp| {
                     sp.paint_bleed_pt() != 0.0 || !sp.cold.line_layouts.is_empty()
                 })

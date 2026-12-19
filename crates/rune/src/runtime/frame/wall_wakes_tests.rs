@@ -9,8 +9,8 @@ use crate::{App, AppSpec, ClockChangeKind, Cx, El, Env, Runtime, WakeKey, el, me
 #[test]
 fn el_and_node_64bit_sizes_remain_untouched() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El 64-bit size must remain 160 B");
-    assert!(std::mem::size_of::<crate::runtime::Node>() <= 120,
-        "Node 64-bit size must remain <= 120 bytes",
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 104,
+        "Node 64-bit size must remain <= 104 bytes",
     );
 }
 

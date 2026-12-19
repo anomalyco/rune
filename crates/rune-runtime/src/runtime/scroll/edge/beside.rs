@@ -318,7 +318,7 @@ impl RuntimeCore {
                         && p.transform.rotate == 0.0
                         && !has_presented_3d(&self.scene, n)
                         && !n.vis.has_layer_affine()
-                        && presented_press_scale_xy(&self.scene, n).is_none();
+                        && presented_press_scale_xy(&self.scene, n, self.node_target(c)).is_none();
                     let [snapped_left, _, snapped_right, _] =
                         if snap_base && (im.scale - 1.0).abs() <= 1e-5 {
                             let mut rigid = inh.rigid;

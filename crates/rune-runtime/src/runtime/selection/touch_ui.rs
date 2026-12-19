@@ -136,7 +136,7 @@ impl RuntimeCore {
             return None;
         }
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let clip = self.node_visible_clip(i, Some(rect));
         let zoom = self.host.zoom.k;
@@ -426,7 +426,7 @@ impl RuntimeCore {
         if valid && self.paint.drawn.get(i).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0) {
             return HandleAnchor::hidden();
         }
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let clip = self.node_visible_clip(i, None);
         let zoom = self.host.zoom.k;
@@ -465,7 +465,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(spec) = n.text_spec() else { return };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         if let Some(pt) = spec.positioned() {
             let len = pt.len();

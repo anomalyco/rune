@@ -285,11 +285,13 @@ impl RuntimeCore {
             return None;
         }
         let vp_node = self.live(&v.scroll_path)?;
-        let vp_h = (self.tree.nodes[vp_node].target[3] - self.tree.nodes[vp_node].target[1]).max(1.0);
+        let vpt = self.node_target(vp_node);
+        let vp_h = (vpt[3] - vpt[1]).max(1.0);
+        let ft = self.node_target(focus_node);
         let cur_y = self
             .caret_unscrolled_pos(focus_node, focus_byte, affinity)
-            .map_or_else(|| (self.tree.nodes[focus_node].target[1] + self.tree.nodes[focus_node].target[3]) * 0.5, |p| p[1]);
-        let list_top = self.tree.nodes[list_node].target[1];
+            .map_or_else(|| (ft[1] + ft[3]) * 0.5, |p| p[1]);
+        let list_top = self.node_target(list_node)[1];
         let target_y = cur_y + if down { vp_h } else { -vp_h };
         let target_in_list = f64::from(target_y - list_top) + v.layout_origin;
 
@@ -304,9 +306,9 @@ impl RuntimeCore {
 
         let mut target_row = v.row_at(target_in_list)?;
         if let Some(cr) = cur_row && target_row == cr {
-            if down && cr + 1 < v.keys.len() && self.tree.nodes[focus_node].target[3] < target_y {
+            if down && cr + 1 < v.keys.len() && ft[3] < target_y {
                 target_row = cr + 1;
-            } else if !down && cr > 0 && self.tree.nodes[focus_node].target[1] > target_y {
+            } else if !down && cr > 0 && ft[1] > target_y {
                 target_row = cr - 1;
             }
         }
@@ -372,7 +374,7 @@ impl RuntimeCore {
             CaretMove::PageDown | CaretMove::PageUp => {
                 let down = mov == CaretMove::PageDown;
                 let vp_h = self.live(&v.scroll_path)
-                    .map_or(v.viewport.max(1.0), |vp| (self.tree.nodes[vp].target[3] - self.tree.nodes[vp].target[1]).max(1.0));
+                    .map_or(v.viewport.max(1.0), |vp| { let vt = self.node_target(vp); (vt[3] - vt[1]).max(1.0) });
                 let cur_y = f64::from(v.pad_top) + v.prefix(cur_row) + f64::from(v.height(&t.row_key)) * 0.5;
                 let target_y = cur_y + if down { f64::from(vp_h) } else { -f64::from(vp_h) };
                 let r = v.row_at(target_y).unwrap_or(cur_row);
@@ -660,7 +662,7 @@ impl RuntimeCore {
                                 let gx = target
                                     .goal_x
                                     .or_else(|| self.caret_unscrolled_pos(chosen, cur_byte, aff).map(|p| p[0]))
-                                    .unwrap_or_else(|| self.tree.nodes[chosen].target[0]);
+                                    .unwrap_or_else(|| self.node_target(chosen)[0]);
                                 final_goal_x = Some(gx);
                                 self.step_vertical(host, &texts, focus_pos, cur_byte, aff, mov == CaretMove::Down, target.shift, gx)
                             }
@@ -705,19 +707,19 @@ impl RuntimeCore {
 
         let nearest_band = |top_band: bool, gx: f32| -> usize {
             let edge = if top_band {
-                row_texts.iter().map(|&j| self.tree.nodes[j].target[1]).fold(f32::INFINITY, f32::min)
+                row_texts.iter().map(|&j| self.node_target(j)[1]).fold(f32::INFINITY, f32::min)
             } else {
-                row_texts.iter().map(|&j| self.tree.nodes[j].target[3]).fold(f32::NEG_INFINITY, f32::max)
+                row_texts.iter().map(|&j| self.node_target(j)[3]).fold(f32::NEG_INFINITY, f32::max)
             };
             row_texts
                 .iter()
                 .copied()
                 .filter(|&j| {
-                    let r = self.tree.nodes[j].target;
+                    let r = self.node_target(j);
                     if top_band { r[1] < edge + 2.0 } else { r[3] > edge - 2.0 }
                 })
                 .min_by(|&a, &b| {
-                    let (ra, rb) = (self.tree.nodes[a].target, self.tree.nodes[b].target);
+                    let (ra, rb) = (self.node_target(a), self.node_target(b));
                     horiz_dist(ra[0], ra[2], gx).total_cmp(&horiz_dist(rb[0], rb[2], gx))
                 })
                 .unwrap_or(if top_band { first } else { last })
@@ -760,21 +762,21 @@ impl RuntimeCore {
                 (chosen, snap_out_of_pill(&pills, b, false), aff)
             }
             Landing::PageAt { goal_x, list_y, down } => {
-                let list_top = self.live(&target.list_path).map_or(0.0, |ln| self.tree.nodes[ln].target[1]);
+                let list_top = self.live(&target.list_path).map_or(0.0, |ln| self.node_target(ln)[1]);
                 let origin = self.commit.virtuals.get(&target.list_path).map_or(0.0, |v| v.layout_origin);
                 let target_y = (f64::from(list_top) + (list_y - origin)) as f32;
                 let chosen = row_texts
                     .iter()
                     .copied()
                     .min_by(|&a, &b| {
-                        let (ra, rb) = (self.tree.nodes[a].target, self.tree.nodes[b].target);
+                        let (ra, rb) = (self.node_target(a), self.node_target(b));
                         let dy = |r: [f32; 4]| (r[1] - target_y).max(target_y - r[3]).max(0.0);
                         dy(ra)
                             .total_cmp(&dy(rb))
                             .then_with(|| horiz_dist(ra[0], ra[2], goal_x).total_cmp(&horiz_dist(rb[0], rb[2], goal_x)))
                     })
                     .unwrap_or(if down { first } else { last });
-                let r = self.tree.nodes[chosen].target;
+                let r = self.node_target(chosen);
                 let (b, aff) = if target_y < r[1] {
                     self.edge_hit_unscrolled(chosen, goal_x, true)
                 } else if target_y > r[3] {

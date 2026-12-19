@@ -630,14 +630,8 @@ fn by_line_trailing_on_last_line_end_to_end_and_waiting_paragraph() {
             .and_then(|n| n.text_layout().cloned())
     };
     let target_of = |key: &str| {
-        let t = rt
-            .core()
-            .tree
-            .nodes
-            .iter()
-            .find(|n| n.key.as_deref() == Some(key))
-            .unwrap_or_else(|| panic!("missing node {key:?}"))
-            .target;
+        let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node {key:?}"));
+        let t = rt.core().node_target(i);
         [t[0], t[1], t[2] - t[0], t[3] - t[1]]
     };
 

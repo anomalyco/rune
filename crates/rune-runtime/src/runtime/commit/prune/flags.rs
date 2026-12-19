@@ -592,7 +592,6 @@ mod tests {
             handlers: Default::default(),
             cold: types::NodeColdSlot::NONE,
             vis: Visual::default(),
-            target: [0.0; 4],
             taffy: rune_layout::SlotId::default(),
             epoch: 1,
             flags: types::NodeFlags::default(),

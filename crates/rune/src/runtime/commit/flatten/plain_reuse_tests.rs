@@ -86,8 +86,8 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
         assert_eq!(la.w.to_bits(), lb.w.to_bits(), "{label}: local.w mismatch at {}", na.path);
         assert_eq!(la.h.to_bits(), lb.h.to_bits(), "{label}: local.h mismatch at {}", na.path);
         assert_eq!(
-            na.target.map(f32::to_bits),
-            nb.target.map(f32::to_bits),
+            a.node_target(idx).map(f32::to_bits),
+            b.node_target(idx).map(f32::to_bits),
             "{label}: target mismatch at {}",
             na.path
         );

@@ -66,9 +66,11 @@ impl IndexStamp {
     #[doc(hidden)] pub rows: Vec<usize>,
     #[doc(hidden)] pub resolved: Vec<(f32, f32)>,
     #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
+    #[doc(hidden)] pub next_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub place: crate::runtime::anchor::layout::PlaceScratch,
     #[doc(hidden)] pub released_text: text_layout::ReleasedTextMap,
     #[doc(hidden)] pub saved_flags: Vec<types::NodeGeomFlags>,
+    #[doc(hidden)] pub saved_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub has_trailing: bool,
     #[doc(hidden)] pub has_auto_line_widgets: bool,
     #[doc(hidden)] pub has_fit_above: bool,
@@ -98,7 +100,7 @@ impl LiveSizeScratch {
     #[inline]
     fn clear_transient(&mut self) {
         self.trailing_sizes.clear(); self.rows.clear(); self.resolved.clear();
-        self.next_overrides.clear(); self.place.clear(); self.released_text.clear(); self.saved_flags.clear();
+        self.next_overrides.clear(); self.next_origins.clear(); self.place.clear(); self.released_text.clear(); self.saved_flags.clear(); self.saved_origins.clear();
     }
 
     /// Clears all cached and per-pass contents while keeping allocated capacity warm.
@@ -345,6 +347,7 @@ impl LiveSizeScratch {
             .saturating_add(self.rows.capacity().saturating_mul(size_of::<usize>()))
             .saturating_add(self.resolved.capacity().saturating_mul(size_of::<(f32, f32)>()))
             .saturating_add(self.saved_flags.capacity().saturating_mul(size_of::<types::NodeGeomFlags>()))
+            .saturating_add(self.next_origins.capacity().saturating_add(self.saved_origins.capacity()).saturating_mul(size_of::<[f32; 2]>()))
             .saturating_add(self.next_overrides.capacity().saturating_mul(size_of::<(NodeId, MRect)>().saturating_add(1)))
             .saturating_add(self.released_text.capacity().saturating_mul(size_of::<(usize, text_layout::ReleasedText)>().saturating_add(1)))
             .saturating_add(self.place.retained_bytes())
@@ -360,6 +363,8 @@ impl LiveSizeScratch {
         shrink_clear(&mut self.trailing_nodes, 16); shrink_clear(&mut self.trailing_sizes, 16);
         shrink_clear(&mut self.rows, 32); shrink_clear(&mut self.resolved, 32);
         shrink_clear(&mut self.saved_flags, 64);
+        shrink_clear(&mut self.next_origins, 64);
+        shrink_clear(&mut self.saved_origins, 64);
         self.next_overrides.clear(); shrink_map(&mut self.next_overrides, 16);
         self.place.rest();
         self.released_text.clear();
@@ -604,6 +609,7 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
     tables: &types::NodeTables,
     prev_overrides: &HashMap<NodeId, MRect>,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     prev: &[(MRect, [f32; 4])],
     text_nodes: Option<&[usize]>,
     allow_fast_skip: bool,
@@ -647,7 +653,7 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
             }
             let (old_local, old_inset) = prev.get(i).copied().unwrap_or((MRect::ZERO, [0.0; 4]));
             any_kept |= super::reflow::relayout_text_node(
-                taffy, text, nodes, tables, overrides, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
+                taffy, text, nodes, tables, overrides, origins, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
             );
         }
     } else {
@@ -655,7 +661,7 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
             if nodes[i].has_text() {
                 let (old_local, old_inset) = prev.get(i).copied().unwrap_or((MRect::ZERO, [0.0; 4]));
                 any_kept |= super::reflow::relayout_text_node(
-                    taffy, text, nodes, tables, overrides, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
+                    taffy, text, nodes, tables, overrides, origins, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
                 );
             }
         }

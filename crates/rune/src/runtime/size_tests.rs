@@ -24,7 +24,7 @@ fn elements_and_nodes_stay_small() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(el, 160, "El must stay packed at 160 bytes");
-        assert_eq!(node, 120, "Node must stay packed at 120 bytes");
+        assert_eq!(node, 104, "Node must stay packed at 104 bytes");
         assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must stay packed at 32 bytes");
         assert_eq!(std::mem::size_of::<rune_layout::CompactStyle>(), 48, "CompactStyle must stay packed at 48 bytes");
         assert!(std::mem::size_of::<super::types::NodeCold>() <= 160, "NodeCold must stay compact (<= 160 bytes)");
@@ -34,7 +34,7 @@ fn elements_and_nodes_stay_small() {
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
         assert!(std::mem::size_of::<super::paint::keep::PaintRec>() <= 64, "PaintRec must stay packed to <= 64 bytes");
     }
-    assert!(el <= 160 && node <= 120, "El is {el} bytes and Node {node}");
+    assert!(el <= 160 && node <= 104, "El is {el} bytes and Node {node}");
 }
 
 #[test]
@@ -760,4 +760,44 @@ fn retained_splice_preserves_container_local_override() {
     let hi2 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("host")).unwrap();
     assert!(rt.tree.nodes[hi2].geom_flags.has_local_override());
     assert_eq!(rt.node_local(hi2), pinned);
+}
+
+#[test]
+fn root_origins_track_cleared_anchor_prune_and_rest_trim() {
+    fn view(count: &usize, _: &mut crate::Cx<usize>) -> El {
+        let mut root = col().key("root").size(400.0, 300.0);
+        for i in 0..*count {
+            root = root.child(
+                el().key(format!("r-{i}"))
+                    .size(40.0, 10.0)
+                    .exit_delay(0.1),
+            );
+        }
+        root.child(
+            el().key("missing-pop")
+                .size(24.0, 12.0)
+                .anchored("does-not-exist", crate::Side::Bottom, crate::Align::Start, 4.0),
+        )
+    }
+    let mut rt = Runtime::new(200usize, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
+    let pop_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("missing-pop")).unwrap();
+    let pop_l = rt.node_local(pop_i);
+    assert_eq!((pop_l.w, pop_l.h), (24.0, 12.0));
+    assert_eq!(rt.node_target(pop_i), [0.0; 4]);
+    let big_cap = rt.tree.root_origins.capacity();
+    rt.update(|n, _| *n = 2);
+    rt.frame(0.016);
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
+    for _ in 0..180 {
+        rt.frame(1.0 / 60.0);
+        if rt.tree.nodes.len() == 4 { break; }
+    }
+    rt.prune_exited();
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
+    let r1_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("r-1")).unwrap();
+    assert_eq!(rt.node_target(r1_i), [0.0, 10.0, 40.0, 20.0]);
+    rt.core_mut().tree.rest(true, None);
+    assert!(big_cap >= 200 && rt.tree.root_origins.capacity() <= 64);
 }

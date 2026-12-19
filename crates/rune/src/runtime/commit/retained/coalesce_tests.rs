@@ -96,8 +96,8 @@ fn assert_tree_parity<S: 'static>(
             na.path.as_str(),
         );
         assert_eq!(
-            na.target.map(f32::to_bits),
-            nb.target.map(f32::to_bits),
+            a.node_target(i).map(f32::to_bits),
+            b.node_target(i).map(f32::to_bits),
             "{label}: target rect mismatch at {i} ({:?})",
             na.path.as_str(),
         );

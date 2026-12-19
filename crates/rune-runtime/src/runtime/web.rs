@@ -62,7 +62,7 @@ pub mod page {
         #[inline]
         #[doc(hidden)]
         pub fn target_box_in_window(&self, i: usize) -> [f32; 4] {
-            let t = self.tree.nodes[i].target;
+            let t = self.node_target(i);
             let dy = self.root_y_offset();
             [t[0], t[1] + dy, t[2], t[3] + dy]
         }

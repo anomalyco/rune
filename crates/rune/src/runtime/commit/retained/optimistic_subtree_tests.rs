@@ -32,13 +32,14 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             la,
             lb,
         );
+        let (ta, tb) = (rt_iso.node_target(i), rt_full.node_target(i));
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            ta.map(f32::to_bits),
+            tb.map(f32::to_bits),
             "{label}: target mismatch at {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.target,
-            b.target,
+            ta,
+            tb,
         );
         assert_eq!(
             rt_iso.core().node_inset(a).map(f32::to_bits),
@@ -375,31 +376,13 @@ fn clamped_anchored_fit_refit_replaces_only_overlay_subtree() {
 
     let total = rt.core().tree.nodes.len();
     assert_eq!(rt.stats.layout_placed_nodes, total + 3);
-    let menu = rt
-        .core()
-        .tree
-        .nodes
-        .iter()
-        .find(|n| n.key.as_deref() == Some("menu"))
-        .unwrap();
-    let i0 = rt
-        .core()
-        .tree
-        .nodes
-        .iter()
-        .find(|n| n.key.as_deref() == Some("i0"))
-        .unwrap();
-    let i1 = rt
-        .core()
-        .tree
-        .nodes
-        .iter()
-        .find(|n| n.key.as_deref() == Some("i1"))
-        .unwrap();
-    let (mw, mh) = rt.node_size(menu); assert!(mw <= 240.0 && mh <= 160.0);
-    assert_eq!(i0.target[0], menu.target[0]);
-    assert_eq!(i0.target[1], menu.target[1]);
-    assert_eq!(i1.target[1], menu.target[1] + 20.0);
+    let idx_of = |k: &str| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let (mi, i0i, i1i) = (idx_of("menu"), idx_of("i0"), idx_of("i1"));
+    let (mw, mh) = rt.node_size(&rt.core().tree.nodes[mi]); assert!(mw <= 240.0 && mh <= 160.0);
+    let (mt, t0, t1) = (rt.node_target(mi), rt.node_target(i0i), rt.node_target(i1i));
+    assert_eq!(t0[0], mt[0]);
+    assert_eq!(t0[1], mt[1]);
+    assert_eq!(t1[1], mt[1] + 20.0);
 }
 
 #[test]

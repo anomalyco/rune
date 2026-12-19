@@ -436,7 +436,6 @@ pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>)
         handlers,
         cold: types::NodeColdSlot::from_parts(text.map(types::NodeText::new), cold),
         vis,
-        target: [0.0; 4],
         taffy: SlotId(0),
         epoch: crate::runtime::paint::state::next_epoch(),
         flags: node_flags,

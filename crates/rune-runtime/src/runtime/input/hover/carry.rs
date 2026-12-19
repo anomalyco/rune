@@ -343,7 +343,7 @@ impl RuntimeCore {
         active_tracks.retain(|&id| {
             self.tree.node_index.get(&id).copied().is_some_and(|i| {
                 let ex = self.subtree_exiting(i);
-                retain_active_track(&mut self.scene, &self.tree.nodes[i], ex, id, &mut changed)
+                retain_active_track(&mut self.scene, &self.tree.nodes[i], self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i), ex, id, &mut changed)
             })
         });
         let _ = changed;

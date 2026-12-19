@@ -204,7 +204,7 @@ impl WebExportHelpers for RuntimeCore {
         {
             return false;
         }
-        let [x0, y0, x1, y1] = n.target;
+        let [x0, y0, x1, y1] = self.node_target(i);
         (x1 - x0) > 0.0 || (y1 - y0) > 0.0 || has_positive_margin(style.margin())
     }
 
@@ -251,7 +251,7 @@ impl WebExportHelpers for RuntimeCore {
         let tag = if inline { "span" } else { "div" };
         let style = self.export_style(i);
         let mut decls = css::layout(&style, root_box);
-        let [x0, y0, x1, y1] = n.target;
+        let [x0, y0, x1, y1] = self.node_target(i);
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
         decls.push(("pointer-events", Cow::Borrowed("none")));
         ExportNode {
@@ -471,7 +471,7 @@ impl WebExportHelpers for RuntimeCore {
             .then(|| self.a11y_help_name(i))
             .flatten();
         if let Some(url) = pixels_url {
-            let [x0, y0, x1, y1] = n.target;
+            let [x0, y0, x1, y1] = self.node_target(i);
             let alt = label.or(help_label.as_deref()).unwrap_or("");
             attrs.push_str(" src=\"");
             write_escaped(&mut attrs, &url);
@@ -572,7 +572,7 @@ impl WebExportHelpers for RuntimeCore {
         };
         writer.reserve(export_shell_min_bytes(tag, depth, attrs.len()))?;
         let mut decls = css::layout(&self.export_style(i), root_box);
-        let [x0, y0, x1, y1] = n.target;
+        let [x0, y0, x1, y1] = self.node_target(i);
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
         if let Some(spec) = n.text_spec().filter(|t| !t.redacted && !n.is_secure()) {
             css::text(spec, &mut decls);

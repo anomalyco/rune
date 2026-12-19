@@ -424,7 +424,7 @@ impl RuntimeCore {
             return None;
         }
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid {
             self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
         } else {
@@ -475,7 +475,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
         let n = self.tree.nodes.get(i)?;
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (n.target, x, y) };
+        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         Some([(ux - rect[0]) / z, (uy - rect[1]) / z])
     }
@@ -749,7 +749,7 @@ impl RuntimeCore {
         let crate::text::TextLayout::Paragraphs(pl) = laid else { return None; };
         let layout_stamp = pl.unredacted_geometry_stamp()?;
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let (s, zoom, line_px) = (self.env.scale, self.host.zoom.k, spec.style.line_px());
         let [ox, oy] = links::origin(self.node_inset(n), spec, laid.view(), rect, s, z);

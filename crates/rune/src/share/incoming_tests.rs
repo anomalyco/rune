@@ -302,5 +302,5 @@ fn headless_script_share_parser_rejects_empty_and_invalid_payloads() {
 #[test]
 fn el_and_node_64bit_sizes_remain_untouched() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
 }

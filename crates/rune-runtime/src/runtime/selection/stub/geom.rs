@@ -190,7 +190,7 @@ impl RuntimeCore {
         let mut opacity = 1.0_f32;
         let mut layer_opacity = 1.0_f32;
         while let Some(j) = cur {
-            if is_elided_inline_child(&self.tree.nodes, j) {
+            if is_elided_inline_child(&self.tree.nodes, self.geom(), j) {
                 return true;
             }
             let n = &self.tree.nodes[j];

@@ -526,7 +526,7 @@ impl RuntimeCore {
     /// deepest stable row stack.
     #[doc(hidden)] pub fn scroll_snap_sample_into(&self, i: usize, pinned: bool, rows: &mut Vec<RowSample>) -> SnapSample {
         rows.clear();
-        let top = self.tree.nodes[i].target[1];
+        let top = self.node_target(i)[1];
         let mut container = self.scroll_stack(i).unwrap_or(i);
         let live_children = |p: usize| {
             (p + 1..self.tree.nodes.len())
@@ -584,7 +584,8 @@ impl RuntimeCore {
                 let y = base_y + f64::from(nr.y);
                 (y, y + f64::from(nr.h))
             } else {
-                (f64::from(n.target[1]) - top64, f64::from(n.target[3]) - top64)
+                let nt = self.node_target(j);
+                (f64::from(nt[1]) - top64, f64::from(nt[3]) - top64)
             };
             let edges = TailEdges { id: n.id, top: raw_top - cum_phase, bottom: raw_bottom - after_phase_pt };
             RowSample { edges, settled, h_settled, row_dy, after_phase_pt, bottom_dy }
@@ -694,8 +695,8 @@ impl RuntimeCore {
         // True when `container`'s direct-child branch is the tallest scroll child controlling overflow.
         let branch = std::iter::successors(Some(container), |&c| self.tree.nodes[c].parent().filter(|&p| p != i)).last();
         let child_end = |c: usize| {
-            let n = &self.tree.nodes[c];
-            f64::from(n.target[1] - top) + self.stack_extent(c).unwrap_or(f64::from(n.target[3] - n.target[1]))
+            let nt = self.node_target(c);
+            f64::from(nt[1] - top) + self.stack_extent(c).unwrap_or(f64::from(nt[3] - nt[1]))
         };
         let controls_scroll = branch.is_none_or(|b| {
             let be = child_end(b);

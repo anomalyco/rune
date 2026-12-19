@@ -47,13 +47,8 @@ fn node_local_size<S: 'static>(rt: &Runtime<S>, key: &str) -> (f32, f32) {
 }
 
 fn node_target_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
-    rt.core()
-        .tree
-        .nodes
-        .iter()
-        .find(|n| n.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("missing node with key {key:?}"))
-        .target
+    let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node with key {key:?}"));
+    rt.core().node_target(i)
 }
 
 fn surface_fill_rect(snap: &FrameSnapshot, key: &str) -> [f32; 4] {

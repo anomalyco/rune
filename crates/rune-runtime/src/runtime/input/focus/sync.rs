@@ -129,11 +129,12 @@ impl RuntimeCore {
         self.kbd.set_modal_scope(scope);
     }
 
-    #[doc(hidden)] pub fn sync_requested_focus(
+    #[allow(clippy::too_many_arguments)] #[doc(hidden)] pub fn sync_requested_focus(
         &mut self,
         app: &mut dyn AppDriver,
         nodes: &mut Vec<Node>,
         new_overrides: &mut HashMap<NodeId, MRect>,
+        new_origins: &mut Vec<[f32; 2]>,
         reused: &[crate::runtime::commit::memo_reuse::ReusedSpan],
         no_focus_rescue: bool,
         revalidating: bool,
@@ -206,7 +207,7 @@ impl RuntimeCore {
             path == root || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
         };
         let old_geom = self.tree.prev_geom(&self.commit.layout);
-        let new_geom = types::NodeGeom::curr(&self.commit.layout, new_overrides, &self.tree.exiting_boxes, &[]);
+        let new_geom = types::NodeGeom::curr(&self.commit.layout, new_overrides, &self.tree.exiting_boxes, &[], new_origins);
         let shown = |idx: usize| node_shown(nodes, new_geom, idx);
         let first_link = |j: usize| {
             (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
@@ -495,6 +496,7 @@ impl RuntimeCore {
         let saved_modal_scope = self.kbd.modal_scope.take();
         std::mem::swap(&mut self.tree.nodes, nodes);
         std::mem::swap(&mut self.tree.local_overrides, new_overrides);
+        std::mem::swap(&mut self.tree.root_origins, new_origins);
         self.nodes_replaced();
         let mut changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
         if let Some(link) = target_link {
@@ -510,9 +512,10 @@ impl RuntimeCore {
         }
         let cb = if moved { self.notify_focus_change(app, old_path.as_deref(), Some(nodes)) } else { None };
         let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() { self.disarm_space_collecting(app) } else { None };
-        let link_cb = self.notify_link_focus_change(app, Some(nodes));
+        let link_cb = self.notify_link_focus_change(app, Some((nodes, new_overrides, new_origins)));
         std::mem::swap(&mut self.tree.nodes, nodes);
         std::mem::swap(&mut self.tree.local_overrides, new_overrides);
+        std::mem::swap(&mut self.tree.root_origins, new_origins);
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
         self.nodes_replaced();

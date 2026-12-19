@@ -115,6 +115,7 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
 
     // Empty tree with both flags enabled.
     rt.core_mut().tree.nodes.clear();
+    rt.core_mut().tree.root_origins.clear();
     rt.core_mut().tree.has_paint_order = true;
     rt.core_mut().tree.has_sticky = true;
     rt.core_mut().tree.has_above = false;

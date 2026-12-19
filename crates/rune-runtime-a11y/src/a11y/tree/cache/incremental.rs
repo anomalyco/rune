@@ -209,7 +209,7 @@ use crate::runtime::semantic::SemanticView;
             || subtree_gone
             || is_exiting
             || !in_scene
-            || crate::runtime::is_elided_inline_child(nodes, i);
+            || crate::runtime::is_elided_inline_child(nodes, view.geom(), i);
         let modal_gone = (anc_s1 & S1_MODAL_GONE) != 0
             || (!gone && modal_mask.is_some_and(|m| !m.visible(i)));
         let is_sticky_own = has_sticky && view.has_sticky_at(i);

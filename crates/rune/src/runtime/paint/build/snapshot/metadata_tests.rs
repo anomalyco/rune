@@ -47,8 +47,8 @@ fn run_text(run: &PaintTextRun) -> &str {
 #[test]
 fn hot_struct_sizes_stay_within_budget() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 120,
-        "Node must remain <= 120 bytes"
+    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 104,
+        "Node must remain <= 104 bytes"
     );
     assert!(
         std::mem::size_of::<Tx>() <= 400,

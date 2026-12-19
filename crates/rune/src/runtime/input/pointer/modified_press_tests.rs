@@ -26,7 +26,7 @@ fn modified_press_preserves_el_and_node_sizes_and_cold_storage() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
     }
 
     // Empty Mods::NONE is a no-op and allocates neither Handlers nor HandlersRare.

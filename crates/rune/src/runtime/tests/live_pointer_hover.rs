@@ -422,6 +422,7 @@ fn collect_keyed_descendants_includes_leaf_in_non_preorder_tree() {
     let (leaf_idx, branch_idx) = (branch, leaf);
     let core = rt.core_mut();
     core.tree.nodes.swap(leaf_idx, branch_idx);
+    core.tree.root_origins.swap(leaf_idx, branch_idx);
     core.tree.nodes[leaf_idx].set_parent(Some(branch_idx));
     core.tree.nodes[branch_idx].set_parent(Some(root));
     core.paint.drawn.swap(leaf_idx, branch_idx);
@@ -502,6 +503,7 @@ fn collect_keyed_descendants_includes_leaf_in_bfs_topological_tree() {
     let (sibling_idx, leaf_idx) = (leaf, sibling);
     let core = rt.core_mut();
     core.tree.nodes.swap(sibling_idx, leaf_idx);
+    core.tree.root_origins.swap(sibling_idx, leaf_idx);
     core.tree.nodes[branch].set_parent(Some(root));
     core.tree.nodes[sibling_idx].set_parent(Some(root));
     core.tree.nodes[leaf_idx].set_parent(Some(branch));

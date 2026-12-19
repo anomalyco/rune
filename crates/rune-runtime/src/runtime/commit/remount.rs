@@ -162,9 +162,10 @@ impl Measurement<'_> {
             let old_scroll = self.scrolls.get(&scroll_id);
             let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
             let raw_offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
-            let sg = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes); v.viewport = if horizontal { sg.w(&self.nodes[scroll_idx]) } else { sg.h(&self.nodes[scroll_idx]) };
+            let sg = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins); v.viewport = if horizontal { sg.w(&self.nodes[scroll_idx]) } else { sg.h(&self.nodes[scroll_idx]) };
             let (mut offset, pinned) = virtual_list::enclosing_growth::locate_in_tree(
                 self.nodes,
+                sg,
                 old_list_idx,
                 scroll_idx,
                 self.motion,
@@ -214,14 +215,14 @@ impl Measurement<'_> {
                 if let Some(sx_idx) = sx_opt {
                     let sx_node = &self.nodes[sx_idx];
                     if !sx_node.hidden() {
-                        let vp_w = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).w(sx_node);
+                        let vp_w = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).w(sx_node);
                         let raw_x = if sx_node.scroll_axes.x() {
                             self.scrolls.get(&sx_node.id).map_or(0.0, |s| s.x.offset)
                         } else {
                             0.0
                         };
                         let left =
-                            f64::from(self.nodes[old_list_idx].target[0] - sx_node.target[0])
+                            f64::from(self.prev_origins[old_list_idx][0] - self.prev_origins[sx_idx][0])
                                 .max(0.0);
                         v.grid_viewport_w = vp_w;
                         v.grid_left = left;

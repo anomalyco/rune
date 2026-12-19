@@ -117,7 +117,7 @@ impl RuntimeCore {
     /// including any active `GrowthSpec` row shifts strictly inside `viewport`.
     fn presented_top_in_viewport(&self, viewport: usize, target: usize) -> f64 {
         let nodes = &self.tree.nodes;
-        let mut y = f64::from(nodes[target].target[1]) - f64::from(nodes[viewport].target[1])
+        let mut y = f64::from(self.node_target(target)[1]) - f64::from(self.node_target(viewport)[1])
             + self.virtual_layout_origin_between(target, viewport);
         if self.motion.stacks.is_empty() {
             return y;
@@ -148,7 +148,7 @@ impl RuntimeCore {
         }
         let nodes = &self.tree.nodes;
         let vp_path = nodes[viewport].path.as_str();
-        let vp_top = nodes[viewport].target[1];
+        let vp_top = self.node_target(viewport)[1];
         let scan = |descendant_pass: bool| -> Option<f64> {
             let mut skip_under: Option<usize> = None;
             for j in viewport + 1..nodes.len() {
@@ -180,7 +180,7 @@ impl RuntimeCore {
                             .filter(|&idx| !v.mounted_indices().any(|m| m == idx))
                     };
                     if let Some(idx) = row_idx {
-                        let list_top = f64::from((n.target[1] - vp_top).max(0.0));
+                        let list_top = f64::from((self.node_target(j)[1] - vp_top).max(0.0));
                         return Some(list_top + f64::from(v.pad_top) + v.item_offset(idx));
                     }
                 }

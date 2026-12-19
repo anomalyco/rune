@@ -218,7 +218,7 @@ impl RuntimeCore {
                 self.drawn_box(i)
             }
         } else {
-            n.target
+            self.node_target(i)
         };
         if let Some(inp) = n.input.as_deref()
             && let Some(g) = inp.geometry.as_deref().filter(|g| !g.is_empty())

@@ -149,12 +149,12 @@ impl RuntimeCore {
                     ranges.push((h.start, h.end));
                 }
             }
-            for (_, r) in self.span_inline_boxes(n, n.target, 1.0, ranges) {
+            for (_, r) in self.span_inline_boxes(n, self.geom().target(nodes, i), 1.0, ranges) {
                 first_node.get_or_insert(i);
                 union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
             }
             for h in carets {
-                if let Some(r) = self.highlight_caret_box(n, spec, n.target, 1.0, h) {
+                if let Some(r) = self.highlight_caret_box(n, spec, self.geom().target(nodes, i), 1.0, h) {
                     first_node.get_or_insert(i);
                     union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
                 }
@@ -183,7 +183,7 @@ impl RuntimeCore {
             if !super::in_scope(&n.path, scope) {
                 return;
             }
-            for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
+            for (_, r) in self.highlight_boxes_where(nodes, i, self.geom().target(nodes, i), 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
             }) {
                 first_node.get_or_insert(i);
@@ -212,7 +212,7 @@ impl RuntimeCore {
             let n = &nodes[i];
             if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !self.highlight_node_secure(nodes, i)) { return; }
             if !in_subtree(&n.path) || self.subtree_exiting(i) || self.subtree_unmounted(i) { return; }
-            for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
+            for (_, r) in self.highlight_boxes_where(nodes, i, self.geom().target(nodes, i), 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
             }) {
                 first_node.get_or_insert(i);
@@ -259,10 +259,10 @@ impl RuntimeCore {
             {
                 return Some((i, rect, false));
             }
-            return Some((row, self.tree.nodes[row].target, true));
+            return Some((row, self.node_target(row), true));
         }
         if let Some(i) = self.live_named(scope, key) {
-            return Some((i, self.tree.nodes[i].target, true));
+            return Some((i, self.node_target(i), true));
         }
         if let Some((i, rect)) = self.highlight_target_in(&self.tree.nodes, scope, key)
             && !self.subtree_exiting(i)
@@ -332,7 +332,7 @@ impl RuntimeCore {
             let Some(&at) = text_elements.get(n.path.as_str()) else { continue };
             let text = elements[at].clone();
             let boxes = self.highlight_boxes(i, self.drawn_box(i));
-            let targets = self.highlight_boxes_in(&self.tree.nodes, i, n.target, 1.0);
+            let targets = self.highlight_boxes_in(&self.tree.nodes, i, self.node_target(i), 1.0);
             let unions = |bs: &[(usize, [f32; 4])]| {
                 let mut out = vec![None; spec.cold.highlights.len()];
                 for &(k, r) in bs {

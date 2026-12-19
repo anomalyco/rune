@@ -499,7 +499,7 @@ impl A11yReusedTracker {
                     && nl.w.to_bits() == ol.w.to_bits()
                     && nl.h.to_bits() == ol.h.to_bits()
                     && types::inset_bits_eq(new_geom.inset(new_n), old_geom.inset(old_n))
-                    && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
+                    && (new_geom.target(nodes, ni) == [0.0; 4]) == (old_geom.target(old_nodes, oi) == [0.0; 4])
                     && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
                 let xy_clean = nl.x.to_bits() == ol.x.to_bits()
                     && nl.y.to_bits() == ol.y.to_bits();
@@ -650,7 +650,7 @@ impl A11yReusedTracker {
                     && nl.w.to_bits() == ol.w.to_bits()
                     && nl.h.to_bits() == ol.h.to_bits()
                     && types::inset_bits_eq(new_geom.inset(new_n), old_geom.inset(old_n))
-                    && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
+                    && (new_geom.target(nodes, ni) == [0.0; 4]) == (old_geom.target(old_interior, oi) == [0.0; 4])
                     && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
                 let xy_clean = nl.x.to_bits() == ol.x.to_bits()
                     && nl.y.to_bits() == ol.y.to_bits();

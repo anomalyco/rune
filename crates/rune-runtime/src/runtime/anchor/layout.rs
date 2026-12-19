@@ -105,12 +105,13 @@ pub(super) fn anchor_position_finite(
     n: &mut Node,
     taffy: &LayoutEngine,
     overrides: &mut HashMap<NodeId, MRect>,
+    origin: &mut [f32; 2],
 ) {
     let (mut w, mut h) = types::NodeGeom::with_overrides(taffy, overrides).size(n);
     if !w.is_finite() { w = 0.0; }
     if !h.is_finite() { h = 0.0; }
     types::set_local_override(overrides, n, MRect::new(0.0, 0.0, w, h));
-    n.target = [0.0; 4];
+    types::set_zero_target(n, origin);
     if let Some(rare) = n
         .cold
         .get_mut_if_some()
@@ -123,10 +124,12 @@ pub(super) fn anchor_position_finite(
 
 /// Stores a resolved anchored placement when its local offsets and all four target edges are
 /// finite; otherwise clears the overlay via [`clear_resolved_anchor`] and returns `false`.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn store_resolved_anchor(
     n: &mut Node,
     taffy: &LayoutEngine,
     overrides: &mut HashMap<NodeId, MRect>,
+    origin: &mut [f32; 2],
     (x, y): (f32, f32),
     (px, py): (f32, f32),
     (w, h): (f32, f32),
@@ -135,12 +138,12 @@ pub(super) fn anchor_position_finite(
     let (lx, ly) = (x - px, y - py);
     let target = [x, y, x + w, y + h];
     if !lx.is_finite() || !ly.is_finite() || !rect_all_finite(target) {
-        clear_resolved_anchor(n, taffy, overrides);
+        clear_resolved_anchor(n, taffy, overrides, origin);
         return false;
     }
     let (cw, ch) = types::NodeGeom::with_overrides(taffy, overrides).size(n);
     types::set_local_override(overrides, n, MRect::new(lx, ly, cw, ch));
-    n.target = target;
+    *origin = [x, y];
     n.cold_mut().rare_mut().resolved_anchor = Some(placement);
     true
 }
@@ -156,6 +159,7 @@ pub(super) fn anchor_position_finite(
     nodes: &mut [Node],
     taffy: &LayoutEngine,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     root: usize,
     on_cleared: &mut impl FnMut(usize),
 ) {
@@ -165,7 +169,7 @@ pub(super) fn anchor_position_finite(
         if p < root {
             break;
         }
-        let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
+        let [px, py] = origins[p];
         if nodes[c].above.is_some() {
             let resolved = nodes[c]
                 .cold
@@ -173,12 +177,13 @@ pub(super) fn anchor_position_finite(
                 .and_then(|cold| cold.rare.get())
                 .is_some_and(|r| r.resolved_anchor.is_some());
             if resolved {
-                let (lx, ly) = (nodes[c].target[0] - px, nodes[c].target[1] - py);
+                let [co_x, co_y] = origins[c];
+                let (lx, ly) = (co_x - px, co_y - py);
                 if lx.is_finite() && ly.is_finite() {
                     let (cw, ch) = types::NodeGeom::with_overrides(taffy, overrides).size(&nodes[c]);
                     types::set_local_override(overrides, &mut nodes[c], MRect::new(lx, ly, cw, ch));
                 } else {
-                    clear_resolved_anchor(&mut nodes[c], taffy, overrides);
+                    clear_resolved_anchor(&mut nodes[c], taffy, overrides, &mut origins[c]);
                     on_cleared(c);
                     c += 1;
                     continue;
@@ -192,19 +197,18 @@ pub(super) fn anchor_position_finite(
             continue;
         }
         if nodes[c].deferred_offscreen() {
-            nodes[c].target = [px, py, px, py];
+            origins[c] = [px, py];
         } else {
             let l = types::NodeGeom::with_overrides(taffy, overrides).local(nodes, c);
-            let (cx, cy) = (px + l.x, py + l.y);
-            nodes[c].target = [cx, cy, cx + l.w, cy + l.h];
+            origins[c] = [px + l.x, py + l.y];
         }
         c += 1;
     }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-#[doc(hidden)] pub fn propagate_placed_subtree(nodes: &mut [Node], taffy: &LayoutEngine, overrides: &mut HashMap<NodeId, MRect>, root: usize) {
-    propagate_placed_subtree_with(nodes, taffy, overrides, root, &mut |_| {});
+#[doc(hidden)] pub fn propagate_placed_subtree(nodes: &mut [Node], taffy: &LayoutEngine, overrides: &mut HashMap<NodeId, MRect>, origins: &mut [[f32; 2]], root: usize) {
+    propagate_placed_subtree_with(nodes, taffy, overrides, origins, root, &mut |_| {});
 }
 
 /// Computes the usable window bounds `[x0, y0, x1, y1]` in view points for non-backdrop anchored
@@ -340,6 +344,8 @@ impl Measurement<'_> {
         if text_check.is_none() { self.node_index.clear_solve_meta(); }
         if !reuse_index { self.node_index.rebuild(nodes.len()); }
         self.next_overrides.clear();
+        self.next_origins.clear();
+        self.next_origins.resize(nodes.len(), [0.0; 2]);
         scratch.clear();
         let PlaceScratch { clean_text_spans, deferred, span_y, moved_roots } = scratch;
         let (mut above_count, mut has_above_fit, mut span_idx, mut i) = (0usize, false, 0usize, 0usize);
@@ -357,10 +363,7 @@ impl Measurement<'_> {
             if nodes[i].deferred_offscreen() {
                 has_above_fit |= nodes[i].above.as_ref().is_some_and(|a| a.fit);
                 types::set_zero_geom(&mut self.next_overrides, &mut nodes[i]);
-                let (px, py) = nodes[i]
-                    .parent()
-                    .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                nodes[i].target = [px, py, px, py];
+                self.next_origins[i] = nodes[i].parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
                 i += 1;
                 continue;
             }
@@ -375,7 +378,7 @@ impl Measurement<'_> {
                 l.inset.swap(0, 2);
             }
             types::set_placed_geom(&mut self.next_overrides, &mut nodes[i], rtl_parent);
-            let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+            let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
             let (x, y) = (px + l.x, py + l.y);
             let mut deferred_anchor = false;
             if let Some(a) = &nodes[i].above {
@@ -389,14 +392,14 @@ impl Measurement<'_> {
                             let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
                             let bounds = anchor_bounds_zoomed(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, b, self.viewport, win);
                             if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
-                                clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                                clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
                             } else {
                                 let clean_a;
                                 let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
                                 if let Some((ax, ay, side, align)) = anchor_position_finite(a_base, target, (l.w, l.h), bounds) {
-                                    store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, (ax, ay), (px, py), (l.w, l.h), (side, align));
+                                    store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
                                 } else {
-                                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
                                 }
                             }
                         } else {
@@ -405,7 +408,7 @@ impl Measurement<'_> {
                         }
                     } else {
                         // Never leave an invalid explicit-rect overlay at (0, 0) of the window.
-                        clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                        clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
                     }
                 } else if let Some(j) = anchor_index(nodes, i, a) {
                     let b = boundary_index(nodes, i);
@@ -416,7 +419,7 @@ impl Measurement<'_> {
                         let target = sticky::anchored_target(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, j, self.viewport, inset_win);
                         let bounds = anchor_bounds(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, b, self.viewport, win);
                         if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
-                            clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                            clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
                         } else {
                             let clean_a;
                             let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
@@ -435,9 +438,9 @@ impl Measurement<'_> {
                                         (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
                                     }
                                 }
-                                store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, (ax, ay), (px, py), (l.w, l.h), (side, align));
+                                store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
                             } else {
-                                clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                                clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
                             }
                         }
                     } else {
@@ -446,14 +449,17 @@ impl Measurement<'_> {
                     }
                 } else {
                     // Never leave an unresolved anchored overlay at (0, 0) of the window.
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
                 }
             }
             if nodes[i].above.is_none() {
-                nodes[i].target = [x, y, x + l.w, y + l.h];
+                self.next_origins[i] = [x, y];
             } else if deferred_anchor {
-                let target = [x, y, x + l.w, y + l.h];
-                nodes[i].target = if rect_all_finite(target) { target } else { [0.0; 4] };
+                if rect_all_finite([x, y, x + l.w, y + l.h]) {
+                    self.next_origins[i] = [x, y];
+                } else {
+                    types::set_zero_target(&mut nodes[i], &mut self.next_origins[i]);
+                }
             }
             if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
                 span_y.push(i);
@@ -487,16 +493,15 @@ impl Measurement<'_> {
                     nodes[i].id == r_old.id
                         && nodes[i].taffy == r_old.taffy
                         && rect_bits_eq(new_g.local(nodes, i), old_g.local(self.nodes, span.old_start))
-                        && nodes[i].target.map(f32::to_bits) == r_old.target.map(f32::to_bits)
+                        && new_g.target(nodes, i).map(f32::to_bits) == old_g.target(self.nodes, span.old_start).map(f32::to_bits)
                         && types::inset_bits_eq(new_g.inset(&nodes[i]), old_g.inset(r_old))
                 }
             {
                 let (span_root, span_parent, r_old_parent) = (i, nodes[i].parent(), self.nodes[span.old_start].parent());
                 let sibling_parent_ok = span_parent.is_some_and(|p| {
-                    nodes[p].flow() != Flow::Rtl && r_old_parent.and_then(|op| self.nodes.get(op)).is_some_and(|old_p| {
+                    nodes[p].flow() != Flow::Rtl && r_old_parent.and_then(|op| self.nodes.get(op).map(|old_p| (op, old_p))).is_some_and(|(op, old_p)| {
                         old_p.id == nodes[p].id && old_p.flow() != Flow::Rtl
-                            && old_p.target[0].to_bits() == nodes[p].target[0].to_bits()
-                            && old_p.target[1].to_bits() == nodes[p].target[1].to_bits()
+                            && self.prev_origins[op].map(f32::to_bits) == self.next_origins[p].map(f32::to_bits)
                     })
                 });
                 let track_text = span.moved.then_some(text_check).flatten();
@@ -522,11 +527,11 @@ impl Measurement<'_> {
                         if !is_sibling { break; }
                         let sl = taffy.box_layout(n.taffy);
                         let p = span_parent.expect("is_sibling implies Some(span_parent)");
-                        let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
+                        let [px, py] = self.next_origins[p];
                         let target = [px + sl.x, py + sl.y, px + sl.x + sl.w, py + sl.y + sl.h];
                         let old_g = self.prev_geom(taffy);
                         if !rect_bits_eq(MRect::new(sl.x, sl.y, sl.w, sl.h), old_g.local(self.nodes, oi))
-                            || target.map(f32::to_bits) != old.target.map(f32::to_bits)
+                            || target.map(f32::to_bits) != old_g.target(self.nodes, oi).map(f32::to_bits)
                             || sl.inset.map(f32::to_bits) != old_g.inset(old).map(f32::to_bits)
                         {
                             break;
@@ -538,19 +543,12 @@ impl Measurement<'_> {
                     let id = n.id;
                     debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
                     if deferred_now {
-                        let (px, py) = n
-                            .parent()
-                            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                        let target = [px, py, px, py];
+                        let origin = n.parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
                         types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
-                        if nodes[ni].target.map(f32::to_bits) != target.map(f32::to_bits) {
-                            nodes[ni].target = target;
-                        }
+                        self.next_origins[ni] = origin;
                     } else {
                         types::copy_geom_from(&mut self.next_overrides, self.prev_overrides, &mut nodes[ni], old);
-                        if nodes[ni].target.map(f32::to_bits) != old.target.map(f32::to_bits) {
-                            nodes[ni].target = old.target;
-                        }
+                        self.next_origins[ni] = self.prev_origins[oi];
                     }
                     if !reuse_index {
                         self.node_index.insert(id, ni);
@@ -558,10 +556,10 @@ impl Measurement<'_> {
                     #[cfg(debug_assertions)]
                     if deferred_now {
                         let p = nodes[ni].parent().unwrap();
-                        let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
+                        let [px, py] = self.next_origins[p];
                         let cg = self.curr_geom(taffy);
                         debug_assert!(rect_bits_eq(cg.local(nodes, ni), MRect::new(0.0, 0.0, 0.0, 0.0)));
-                        debug_assert_eq!(nodes[ni].target.map(f32::to_bits), [px, py, px, py].map(f32::to_bits));
+                        debug_assert_eq!(cg.target(nodes, ni).map(f32::to_bits), [px, py, px, py].map(f32::to_bits));
                         debug_assert_eq!(cg.inset(&nodes[ni]).map(f32::to_bits), [0.0f32; 4].map(f32::to_bits));
                     } else {
                         let expected = taffy.box_layout(nodes[ni].taffy);
@@ -571,9 +569,9 @@ impl Measurement<'_> {
                             "reused span interior local mismatch at node {ni}"
                         );
                         let p = nodes[ni].parent().unwrap();
-                        let (ex, ey) = (nodes[p].target[0] + expected.x, nodes[p].target[1] + expected.y);
+                        let [ex, ey] = [self.next_origins[p][0] + expected.x, self.next_origins[p][1] + expected.y];
                         debug_assert_eq!(
-                            nodes[ni].target.map(f32::to_bits),
+                            cg.target(nodes, ni).map(f32::to_bits),
                             [ex, ey, ex + expected.w, ey + expected.h].map(f32::to_bits),
                             "reused span interior target mismatch at node {ni}"
                         );
@@ -612,11 +610,11 @@ impl Measurement<'_> {
                     .text_spec()
                     .is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
                 && {
-                    let r_old = &self.nodes[span.old_start + (i - span.new_start)];
+                    let oi = span.old_start + (i - span.new_start);
+                    let r_old = &self.nodes[oi];
                     nodes[i].id == r_old.id
                         && nodes[i].taffy == r_old.taffy
-                        && nodes[i].target[0].to_bits() == r_old.target[0].to_bits()
-                        && nodes[i].target[1].to_bits() == r_old.target[1].to_bits()
+                        && self.next_origins[i].map(f32::to_bits) == self.prev_origins[oi].map(f32::to_bits)
                 }
             {
                 let k = self.copy_deferred_span_children(
@@ -720,8 +718,8 @@ impl Measurement<'_> {
             if let Some((j, b)) = resolved {
                 deferred.push((fit_idx, j, b));
             } else {
-                clear_resolved_anchor(&mut nodes[fit_idx], taffy, &mut self.next_overrides);
-                propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, fit_idx, &mut |_| {});
+                clear_resolved_anchor(&mut nodes[fit_idx], taffy, &mut self.next_overrides, &mut self.next_origins[fit_idx]);
+                propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, fit_idx, &mut |_| {});
             }
         }
         if !deferred.is_empty() {
@@ -747,8 +745,8 @@ impl Measurement<'_> {
             j += 1;
         }
         let Some(j) = found else { return };
-        let py = nodes[parent].target[1];
-        let (y0, y1) = (nodes[j].target[1], nodes[j].target[3]);
+        let py = self.next_origins[parent][1];
+        let [_, y0, _, y1] = self.curr_geom(taffy).target(nodes, j);
         if !py.is_finite() || !y0.is_finite() || !y1.is_finite() {
             return;
         }
@@ -758,16 +756,15 @@ impl Measurement<'_> {
         if !h.is_finite() || !ly.is_finite() || !ny1.is_finite() {
             return;
         }
-        let prev_y0_bits = nodes[i].target[1].to_bits();
-        let prev_y1_bits = nodes[i].target[3].to_bits();
+        let [_, prev_y0, _, prev_y1] = self.curr_geom(taffy).target(nodes, i);
+        let (prev_y0_bits, prev_y1_bits) = (prev_y0.to_bits(), prev_y1.to_bits());
         let cur = types::NodeGeom::with_overrides(taffy, &self.next_overrides).local(nodes, i);
         types::set_local_override(&mut self.next_overrides, &mut nodes[i], MRect::new(cur.x, ly, cur.w, h));
-        nodes[i].target[1] = y0;
-        nodes[i].target[3] = ny1;
+        self.next_origins[i][1] = y0;
         let y0_changed = y0.to_bits() != prev_y0_bits;
         let y1_changed = ny1.to_bits() != prev_y1_bits;
         if y0_changed {
-            propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, &mut |cleared| moved_roots.push(cleared));
+            propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, &mut |cleared| moved_roots.push(cleared));
         }
         if y0_changed || y1_changed {
             moved_roots.push(i);

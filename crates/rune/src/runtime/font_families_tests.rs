@@ -668,14 +668,9 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
     }
 
     fn target_size(rt: &Runtime<State>) -> [f32; 2] {
-        let node = rt
-            .core()
-            .tree
-            .nodes
-            .iter()
-            .find(|n| n.key.as_deref() == Some("target"))
-            .expect("target node");
-        [node.target[2], node.target[3]]
+        let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("target")).expect("target node");
+        let t = rt.core().node_target(i);
+        [t[2], t[3]]
     }
 
     // 1. Deterministic bundled-font Pass 2 guard (zero host-font dependency, runs on every OS):

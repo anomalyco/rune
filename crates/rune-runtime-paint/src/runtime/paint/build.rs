@@ -145,7 +145,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let presented_y = p.rect.y;
             let parent_cold = pinh.cold;
             let parent_clip_id = pinh.clip_id;
-            if pinh.anchor_hidden() || super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
+            if pinh.anchor_hidden() || super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, self.tree.geom(&self.commit.layout), i) {
                 self.skip_hidden_paint_node(i, pinh);
                 continue;
             }
@@ -269,8 +269,9 @@ impl PaintBuildCoreExt for RuntimeCore {
                     && (has_children
                         || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                         || (n.vis.layer_opacity < 1.0 && own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id)) >= 2))));
-            let (press_k, state_scale_end, state_scale_anim) = pose::interaction_scales(&self.scene, n);
-            let press_xy = presented_press_scale_xy(&self.scene, n);
+            let nt = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i);
+            let (press_k, state_scale_end, state_scale_anim) = pose::interaction_scales(&self.scene, n, nt);
+            let press_xy = presented_press_scale_xy(&self.scene, n, nt);
             let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
             let press_off = if has_press_offset {
                 [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]

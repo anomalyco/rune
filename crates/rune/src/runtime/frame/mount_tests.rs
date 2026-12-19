@@ -491,7 +491,7 @@ fn unmount_fires_on_removal_for_typed_handler_and_any_without_size_growth() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
         assert!(std::mem::size_of::<crate::el::Handlers>() <= 128, "Handlers <= 128 B");
     }
 

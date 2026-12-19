@@ -33,14 +33,15 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 }
 
 fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
-    let n = rt
+    let i = rt
         .core()
         .tree
         .nodes
         .iter()
-        .find(|n| n.key.as_deref() == Some(key))
+        .position(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let left = n.target[0] + rt.core().node_inset(n)[0];
+    let n = &rt.core().tree.nodes[i];
+    let left = rt.core().node_target(i)[0] + rt.core().node_inset(n)[0];
     if byte == 0 {
         return left + 0.5;
     }

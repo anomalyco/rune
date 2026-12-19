@@ -136,7 +136,7 @@ impl RuntimeCore {
                 self.commit.virtuals.get(self.tree.nodes[c].path.as_str()).is_some_and(|v| !v.horizontal).then(|| (
                     self.tree.nodes[c].path.clone(),
                     self.tree.nodes[r].key.as_deref().unwrap_or_default().to_owned(),
-                    self.tree.nodes[i].target[1] - self.tree.nodes[r].target[1],
+                    self.node_target(i)[1] - self.node_target(r)[1],
                 ))
             })
     }
@@ -466,7 +466,7 @@ impl RuntimeCore {
                 (self.paint.drawn[i][1], self.paint.drawn[i][3])
             } else {
                 let scale = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-                let dy = (rect[1] - self.tree.nodes[i].target[1]) * scale;
+                let dy = (rect[1] - self.node_target(i)[1]) * scale;
                 (self.paint.drawn[i][1] + dy, (rect[3] - rect[1]).max(0.0) * scale)
             };
             let scale = self.paint.drawn_scale_at(s);

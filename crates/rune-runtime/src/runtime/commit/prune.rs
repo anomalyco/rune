@@ -585,7 +585,7 @@ impl RuntimeCore {
             );
             remap.clear();
             remap.resize(old_len - old_present_len, None);
-            let mut nodes = std::mem::take(&mut self.tree.nodes);
+            let (mut nodes, mut origins) = (std::mem::take(&mut self.tree.nodes), std::mem::take(&mut self.tree.root_origins));
             types::NodePath::without_retired_tracking(|| {
                 let mut write = old_present_len;
                 for read in old_present_len..old_len {
@@ -603,15 +603,15 @@ impl RuntimeCore {
                         nodes[read].set_parent(new_parent);
                     }
                     if write != read {
-                        nodes.swap(write, read);
+                        nodes.swap(write, read); if read < origins.len() { origins.swap(write, read); }
                         self.tree.node_index.insert(id, write);
                     }
                     remap[read - old_present_len] = Some(write);
                     write += 1;
                 }
-                nodes.truncate(write);
+                nodes.truncate(write); origins.truncate(write);
             });
-            self.tree.nodes = nodes;
+            self.tree.nodes = nodes; self.tree.root_origins = origins;
             self.commit.memo.present_len = old_present_len;
             self.commit.a11y_reused.on_prune_tail(prev_nodes_gen, self.tree.nodes_gen(), old_present_len, &remap);
             self.commit.apply_scratch.prefix_present_scene_gen = Some((self.tree.nodes_gen(), cur_scene_gen));
@@ -646,12 +646,12 @@ impl RuntimeCore {
                     if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
                         present_unchanged = false;
                     }
-                    remap[old_idx] = Some(idx);
+                    remap[old_idx] = Some(idx); if old_idx < self.tree.root_origins.len() && idx != old_idx { self.tree.root_origins[idx] = self.tree.root_origins[old_idx]; }
                     self.tree.node_index.insert(n.id, idx);
                     self.tree.nodes.push(n);
                 }
             });
-            self.tree.spare_nodes = old;
+            self.tree.root_origins.truncate(self.tree.nodes.len()); self.tree.spare_nodes = old;
             self.commit.memo.present_len = remap
                 .get(..old_present_len)
                 .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());

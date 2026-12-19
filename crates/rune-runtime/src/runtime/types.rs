@@ -11,8 +11,8 @@ use super::*;
 
 #[doc(hidden)] pub use flags::{NodeFlags, NodeGeomFlags, NodeLayoutFlags};
 #[doc(hidden)] pub use geom::{
-    NodeGeom, copy_geom_from, inset_bits_eq, rect_bits_eq, restore_local_override,
-    save_and_override_local, set_local_override, set_placed_geom, set_zero_geom,
+    NodeGeom, copy_geom_from, inset_bits_eq, node_target, rect_bits_eq, restore_local_override,
+    save_and_override_local, set_local_override, set_placed_geom, set_zero_geom, set_zero_target,
 };
 #[doc(hidden)] pub use node_cold::{NodeCold, NodeRare};
 #[doc(hidden)] pub use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
@@ -59,8 +59,6 @@ use super::*;
     /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
     #[doc(hidden)] pub cold: NodeColdSlot,
     pub vis: Visual,
-    /// Layout target in root space: x0, y0, x1, y1 in points.
-    pub target: [f32; 4],
     #[doc(hidden)] pub taffy: SlotId,
     /// A new one each time it's built from its element; a node a region keeps keeps it
     /// (`paint_keep`).
@@ -86,11 +84,11 @@ use super::*;
     #[doc(hidden)] pub lang_idx: u8,
 }
 
-// Keep `Node` packed at 120 bytes on 64-bit (down from 136 B after removing duplicated `local`
-// and replacing `inset_idx` with `geom_flags`, saving 16 B per node across `nodes` and
-// `spare_nodes`; geometry reads come from `LayoutStore::boxes` plus sparse overrides).
+// Keep `Node` packed at 104 bytes on 64-bit (down from 120 B after moving root-space `target`
+// origins into non-ping-ponged `TreeState::root_origins`, saving 32 B across `nodes` and
+// `spare_nodes` minus 8 B per node in `root_origins` = net 24 B/node).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 120);
+const _: () = assert!(std::mem::size_of::<Node>() == 104);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;

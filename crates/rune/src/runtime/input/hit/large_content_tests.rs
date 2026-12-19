@@ -21,7 +21,7 @@ fn el_and_node_sizes_unchanged_and_cold_allocation_discipline() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 B");
-        assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
         assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
         assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160);
     }

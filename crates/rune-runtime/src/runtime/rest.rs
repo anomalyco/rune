@@ -58,6 +58,7 @@ impl types::TreeState {
         let live = self.nodes.len();
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
+        shrink_vec(&mut self.root_origins, 64);
         // On periodic active trims with recent commits keep spare_nodes large enough to ping-pong
         // the current tree without reallocating on the next commit; on true idle rest or after a
         // 30 s sustained-trim window with zero commits release it completely.
@@ -239,7 +240,8 @@ impl RuntimeCore {
         }
         for node in &mut self.tree.nodes {
             if !node.geom_flags.is_exiting() {
-                node.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HIDDEN_BOX);
+                let zt = node.geom_flags.0 & types::NodeGeomFlags::ZERO_TARGET;
+                node.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HIDDEN_BOX | zt);
             }
             if node.has_text() {
                 node.set_text_layout(None);
@@ -248,6 +250,7 @@ impl RuntimeCore {
         }
         self.tree.hidden_boxes = hidden_boxes;
         self.tree.local_overrides = HashMap::default();
+        shrink_vec(&mut self.tree.root_origins, 64);
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
         self.tree.nodes_changed();

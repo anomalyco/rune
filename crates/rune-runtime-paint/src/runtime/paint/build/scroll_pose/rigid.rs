@@ -248,7 +248,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                 let c_top = rest_rect(self.tree.nodes[c].id)?.edges()[1];
                 let vp_bot = rest_rect(self.tree.nodes[i].id)?.edges()[3];
                 Some(f64::from(
-                    (c_top - self.tree.nodes[c].target[1]) - (vp_bot - self.tree.nodes[i].target[3]),
+                    (c_top - self.node_target(c)[1]) - (vp_bot - self.node_target(i)[3]),
                 ))
             })
             .filter(|l| l.is_finite())

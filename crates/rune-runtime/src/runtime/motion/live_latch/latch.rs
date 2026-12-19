@@ -41,6 +41,7 @@ impl timer_wake::FrameState {
         nodes: &mut [Node],
         tables: &mut types::NodeTables,
         local_overrides: &mut HashMap<NodeId, MRect>,
+        root_origins: &mut [[f32; 2]],
         exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
         hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
         present_len: usize,
@@ -211,7 +212,7 @@ impl timer_wake::FrameState {
                     }
                 }
                 if layout_text_in_place {
-                    crate::runtime::commit::relayout::lay_out_live_text_in_place(text, node, tables, types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes), scale);
+                    crate::runtime::commit::relayout::lay_out_live_text_in_place(text, node, tables, types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes, root_origins), scale);
                 }
             }
             if node_text_changed
@@ -226,6 +227,7 @@ impl timer_wake::FrameState {
                     &mut nodes[..present_len],
                     tables,
                     local_overrides,
+                    &mut root_origins[..present_len],
                     scene,
                     i,
                     scale,
@@ -262,7 +264,7 @@ impl timer_wake::FrameState {
             if !needs_mut {
                 continue;
             }
-            let node_size = types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes).size(node);
+            let node_size = types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes, root_origins).size(node);
             let Some(ex) = node.cold.extra_mut() else { continue };
             let Some(cold) = ex.cold.get_mut_if_some() else { continue };
             let Some(rare) = cold.rare.get_mut_if_some() else { continue };

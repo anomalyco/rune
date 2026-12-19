@@ -110,7 +110,6 @@ fn begin_plain_container_body<'e>(
         handlers,
         cold: types::NodeColdSlot::default(),
         vis: Visual::default(),
-        target: [0.0; 4],
         taffy: old_taffy,
         epoch: 0,
         flags: node_flags,

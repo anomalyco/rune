@@ -726,8 +726,8 @@ fn exterior_above_and_span_y_targeting_exterior_anchor_keep_subtree_layout() {
     let iso_nodes = &rt_iso.core().tree.nodes;
     let full_nodes = &rt_full.core().tree.nodes;
     assert_eq!(iso_nodes.len(), full_nodes.len());
-    for (a, b) in iso_nodes.iter().zip(full_nodes.iter()) {
-        assert_eq!(a.target.map(f32::to_bits), b.target.map(f32::to_bits));
+    for i in 0..iso_nodes.len() {
+        assert_eq!(rt_iso.node_target(i).map(f32::to_bits), rt_full.node_target(i).map(f32::to_bits));
     }
 }
 

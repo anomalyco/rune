@@ -304,7 +304,7 @@ fn is_descendant_path(candidate: &str, ancestor: &str) -> bool {
             anchor_offset: v.anchor_offset,
         };
         let (list_offset, list_pinned) = eg::locate_in_tree(
-            m.nodes, inner_idx, scroll_idx, m.motion, v, raw_offset, held, eg::TreeGrowthMode::Applied,
+            m.nodes, crate::runtime::types::NodeGeom::prev(m.layout, m.prev_overrides, m.exiting_boxes, m.hidden_boxes, m.prev_origins), inner_idx, scroll_idx, m.motion, v, raw_offset, held, eg::TreeGrowthMode::Applied,
         );
         let shown = std::mem::take(&mut v.shown);
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
@@ -546,13 +546,13 @@ fn ancestor_chain_valid(
     }
 }
 
-fn finish_nested_keep(
-    nodes: &[super::Node], motion: Option<&crate::runtime::tracks::MotionState>,
+#[allow(clippy::too_many_arguments)] fn finish_nested_keep(
+    nodes: &[super::Node], geom: crate::runtime::types::NodeGeom<'_>, motion: Option<&crate::runtime::tracks::MotionState>,
     v: &mut crate::el::virtual_list::VirtualList, snap: &NestedSnapshot,
     can_anchor: bool, commits: u64, tags: &mut Vec<u64>,
 ) -> Vec<bool> {
     let (list_offset, list_pinned) = match snap.indices {
-        Some((li, si)) => eg::locate_in_tree(nodes, li, si, motion, v, snap.raw_offset, snap.held, eg::TreeGrowthMode::Applied),
+        Some((li, si)) => eg::locate_in_tree(nodes, geom, li, si, motion, v, snap.raw_offset, snap.held, eg::TreeGrowthMode::Applied),
         None => v.locate(snap.raw_offset, snap.held),
     };
     v.hold(list_offset, list_pinned);
@@ -594,7 +594,7 @@ fn finish_nested_keep(
     for snap in nested {
         let can_anchor = super::nested_anchor::list_may_own_anchor(m.virtuals, &snap.path, true, snap.raw_offset);
         let v = m.virtuals.get_mut(&snap.path).expect("verified nested list");
-        let quiet = finish_nested_keep(m.nodes, m.motion, v, &snap, can_anchor, commits, &mut tags);
+        let quiet = finish_nested_keep(m.nodes, crate::runtime::types::NodeGeom::prev(m.layout, m.prev_overrides, m.exiting_boxes, m.hidden_boxes, m.prev_origins), m.motion, v, &snap, can_anchor, commits, &mut tags);
         m.kept_lists.push((snap.path, quiet));
     }
     crate::memo::keep_rows(tags.into_iter());
@@ -622,7 +622,7 @@ fn finish_nested_keep(
     for snap in nested {
         let can_anchor = super::nested_anchor::list_may_own_anchor(m.virtuals, &snap.path, true, snap.raw_offset);
         let v = m.virtuals.get_mut(&snap.path).expect("verified nested list");
-        let quiet = finish_nested_keep(m.nodes, m.motion, v, &snap, can_anchor, commits, &mut tags);
+        let quiet = finish_nested_keep(m.nodes, crate::runtime::types::NodeGeom::prev(m.layout, m.prev_overrides, m.exiting_boxes, m.hidden_boxes, m.prev_origins), m.motion, v, &snap, can_anchor, commits, &mut tags);
         m.kept_lists.push((snap.path, quiet));
     }
     crate::memo::keep_rows(tags.into_iter());
@@ -825,7 +825,7 @@ fn probe_parked_list(
         let prior_list_extent = v.extent();
         eg::locate_prelayout(
             enclosing, list_path, None, prev_scroll, prior_list_extent, m.pass.trusts_estimates(),
-            m.nodes, m.path_ids, m.node_index, m.motion, m.virtuals, raw_offset, pinned,
+            m.nodes, crate::runtime::types::NodeGeom::prev(m.layout, m.prev_overrides, m.exiting_boxes, m.hidden_boxes, m.prev_origins), m.path_ids, m.node_index, m.motion, m.virtuals, raw_offset, pinned,
             tx, m.commits == 0, m.reduced_motion, m.viewport,
         )
     };

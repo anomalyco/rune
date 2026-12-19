@@ -596,7 +596,7 @@ impl RuntimeCore {
             let cur_local = tree.geom(&commit.layout).local(&tree.nodes, i);
             let w = frame.map_or(cur_local.w, |f| f.w);
             if w != last.width || (!moving && last.live) {
-                let geom = types::NodeGeom::curr(&commit.layout, &tree.local_overrides, &tree.exiting_boxes, &tree.hidden_boxes);
+                let geom = types::NodeGeom::curr(&commit.layout, &tree.local_overrides, &tree.exiting_boxes, &tree.hidden_boxes, &tree.root_origins);
                 let n = &mut tree.nodes[i];
                 if !moving && n.text_spec().is_some_and(|s| s.cold.live.is_none()) {
                     text_layout::release_non_paragraph_layout(n);
@@ -616,6 +616,7 @@ impl RuntimeCore {
                         &mut tree.nodes[..present_len],
                         &tree.tables,
                         &mut tree.local_overrides,
+                        &mut tree.root_origins[..present_len],
                         scene,
                         i,
                         scale,

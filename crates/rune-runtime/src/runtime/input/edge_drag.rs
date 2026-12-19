@@ -74,7 +74,7 @@ impl RuntimeCore {
             if !self.node_disabled(i)
                 && let Some(drags) = n.handlers.edge_drags.as_deref()
             {
-                let t = n.target;
+                let t = self.node_target(i);
                 let [lx, ly] = self.to_local(i, x, y);
                 if (0.0..=t[2] - t[0]).contains(&lx) && (0.0..=t[3] - t[1]).contains(&ly) {
                     for edge in SwipeEdge::ALL {
@@ -108,7 +108,7 @@ impl RuntimeCore {
         time: f64,
     ) -> Drag {
         let n = &self.tree.nodes[i];
-        let r = n.target;
+        let r = self.node_target(i);
         let [lx, ly] = self.to_local(i, x, y);
         let [sx, sy] = self.to_local(i, origin.0, origin.1);
         Drag {

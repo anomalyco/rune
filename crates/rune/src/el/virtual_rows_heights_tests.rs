@@ -13,6 +13,10 @@ fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Option<&'a crat
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
 }
 
+fn target_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<[f32; 4]> {
+    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).map(|i| rt.node_target(i))
+}
+
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let n = node_by_key(rt, key).expect("scroll viewport");
     rt.core().semantic_view().scroll_state(n.id).map_or(0.0, |s| s.offset)
@@ -114,7 +118,7 @@ fn known_mixed_heights_are_exact_from_frame_one_for_extent_visible_rows_and_jump
         (after_jump - expected_p30).abs() < 0.5,
         "scroll_key_to(p30, 24) must land at exact offset {expected_p30}, got {after_jump}",
     );
-    let p30_top = node_by_key(&rt, "p30").expect("p30 mounted").target[1];
+    let p30_top = target_by_key(&rt, "p30").expect("p30 mounted")[1];
     assert!(
         (p30_top - (after_jump as f32 + 24.0)).abs() < 0.5,
         "p30 laid out at exact position: target={p30_top}, expected={}",
@@ -153,7 +157,7 @@ fn known_mixed_heights_are_exact_from_frame_one_for_extent_visible_rows_and_jump
     rt.frame(1.0 / 60.0);
     let p35 = node_by_key(&rt, "p35").expect("p35 mounted after scroll_into_view");
     let off = scroll_offset(&rt, "scroll") as f32;
-    let p35_bottom = p35.target[1] + rt.geom().h(p35);
+    let p35_bottom = target_by_key(&rt, "p35").unwrap()[1] + rt.geom().h(p35);
     assert!(
         (p35_bottom - (off + VIEWPORT_H)).abs() < 1.0,
         "tall p35 bottom must align with viewport bottom after scroll_into_view: bottom={p35_bottom}, vp_bottom={}",
@@ -219,13 +223,13 @@ fn zoom_change_invalidates_stale_offscreen_measurements_and_keeps_anchor_and_scr
         expected_total_2x - VIEWPORT_H,
     );
     let expected_p20_2x = expected_prefix(&scaled_2x, GAP, 20);
-    let p20_2x = node_by_key(&rt, "p20").expect("p20 remains mounted after 2x zoom");
+    let p20_2x = target_by_key(&rt, "p20").expect("p20 remains mounted after 2x zoom");
     assert!(
-        (p20_2x.target[1] - expected_p20_2x).abs() < 1.0,
+        (p20_2x[1] - expected_p20_2x).abs() < 1.0,
         "p20 top at 2x zoom must be exact {expected_p20_2x}, got {}",
-        p20_2x.target[1],
+        p20_2x[1],
     );
-    let screen_y_2x = p20_2x.target[1] - scroll_offset(&rt, "scroll") as f32;
+    let screen_y_2x = p20_2x[1] - scroll_offset(&rt, "scroll") as f32;
     assert!(
         screen_y_2x.abs() < 1.0,
         "p20 stays anchored at viewport top across 2x zoom, got {screen_y_2x}",
@@ -334,7 +338,7 @@ fn prepend_and_append_only_with_known_heights_preserve_anchor_and_extent() {
         false
     });
     rt.frame(1.0 / 60.0);
-    let r10_screen_before = node_by_key(&rt, "r10").expect("r10").target[1] - scroll_offset(&rt, "scroll") as f32;
+    let r10_screen_before = target_by_key(&rt, "r10").expect("r10")[1] - scroll_offset(&rt, "scroll") as f32;
     assert!((r10_screen_before - 40.0).abs() < 0.5);
 
     // Prepend 5 rows of mixed known heights (total = 50 + 120 + 70 + 200 + 60 = 500) and bump version.
@@ -346,7 +350,7 @@ fn prepend_and_append_only_with_known_heights_preserve_anchor_and_extent() {
         s.version += 1;
     });
     rt.frame(1.0 / 60.0);
-    let r10_screen_after = node_by_key(&rt, "r10").expect("r10 after prepend").target[1] - scroll_offset(&rt, "scroll") as f32;
+    let r10_screen_after = target_by_key(&rt, "r10").expect("r10 after prepend")[1] - scroll_offset(&rt, "scroll") as f32;
     assert!(
         (r10_screen_after - r10_screen_before).abs() < 0.5,
         "r10 must stay pixel-locked after prepending known mixed heights: before={r10_screen_before}, after={r10_screen_after}",

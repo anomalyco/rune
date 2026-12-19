@@ -120,7 +120,7 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
     win: [f32; 4],
     depth: usize,
 ) -> [f32; 4] {
-    let raw = nodes[j].target;
+    let raw = geom.target(nodes, j);
     let [sx, sy] = scrolled_delta_f64(nodes, scrolls, virtuals, j);
     let mut t = [
         (f64::from(raw[0]) + sx) as f32,
@@ -148,13 +148,14 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
             } else {
                 crate::runtime::anchor::anchor_bounds_depth(nodes, geom, scrolls, virtuals, b, viewport, anc_win, depth + 1)
             };
-            let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
+            let ant = geom.target(nodes, anc);
+            let (w, h) = (ant[2] - ant[0], ant[3] - ant[1]);
             if crate::runtime::anchor::rect_all_finite(at) && crate::runtime::anchor::rect_all_finite(bounds) && w.is_finite() && h.is_finite() {
                 let clean_a;
                 let a_base = if a.gap.is_finite() { a } else { clean_a = crate::runtime::anchor::zoomed_gap(a, 1.0); &clean_a };
                 let (ax, ay, _, _) = super::anchor_position(a_base, at, (w, h), bounds);
-                dx += ax - nodes[anc].target[0];
-                dy += ay - nodes[anc].target[1];
+                dx += ax - ant[0];
+                dy += ay - ant[1];
             }
         }
     }
@@ -368,7 +369,8 @@ impl RuntimeCore {
                                 && self.scroll.fold_sections.contains_key(&(nd.id, self.tree.nodes[p].id))))
                     {
                         let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
-                        let remaining = (row_h - (nd.target[3] - nd.target[1])).max(0.0);
+                        let ndt = self.node_target(a);
+                        let remaining = (row_h - (ndt[3] - ndt[1])).max(0.0);
                         if remaining > 0.0 {
                             frame[3] += lost.min(remaining);
                         }
@@ -394,7 +396,7 @@ impl RuntimeCore {
                 .take_while(|&a| Some(a) != viewport)
                 .find(|&a| self.paint.row_h_at(a) >= 0.0)
                 .unwrap_or(p);
-            let content_bottom = |a: usize| self.tree.nodes[a].target[3] - self.node_inset(&self.tree.nodes[a])[3];
+            let content_bottom = |a: usize| self.node_target(a)[3] - self.node_inset(&self.tree.nodes[a])[3];
             frame[2] = f32::NEG_INFINITY;
             frame[3] = self.scroll.sticky_frame[r][3] - (content_bottom(r) - content_bottom(p));
         }
@@ -459,7 +461,7 @@ impl RuntimeCore {
         let scrolls = &self.scroll.scrolls;
         let virtuals = &self.commit.virtuals;
         let s = scroll_idx;
-        let list_t = nodes[list_idx].target;
+        let list_t = geom.target(nodes, list_idx);
         let (list_cross_lo, list_cross_hi) = if horizontal { (list_t[1], list_t[3]) } else { (list_t[0], list_t[2]) };
         let check_cross = list_cross_hi > list_cross_lo;
         let (mut leading, mut trailing) = (0.0_f64, 0.0_f64);
@@ -472,9 +474,10 @@ impl RuntimeCore {
                     .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x())
                 else { return };
                 if vp != s { return; }
+                let at = geom.target(nodes, a);
                 if check_cross
-                    && nodes[a].target[3] > nodes[a].target[1]
-                    && (nodes[a].target[3] <= list_cross_lo || nodes[a].target[1] >= list_cross_hi)
+                    && at[3] > at[1]
+                    && (at[3] <= list_cross_lo || at[1] >= list_cross_hi)
                 {
                     return;
                 }
@@ -490,9 +493,10 @@ impl RuntimeCore {
                 if nodes[a].hidden() || self.subtree_exiting(a) { return; }
                 let Some(p) = nodes[a].parent() else { return };
                 if vertical_viewport(nodes, a) != Some(s) { return; }
+                let at = geom.target(nodes, a);
                 if check_cross
-                    && nodes[a].target[2] > nodes[a].target[0]
-                    && (nodes[a].target[2] <= list_cross_lo || nodes[a].target[0] >= list_cross_hi)
+                    && at[2] > at[0]
+                    && (at[2] <= list_cross_lo || at[0] >= list_cross_hi)
                 {
                     return;
                 }
@@ -606,7 +610,8 @@ impl RuntimeCore {
                 return Err(());
             }
             let row_h = self.paint.row_h_at(cur);
-            if row_h >= 0.0 && (row_h - (cn.target[3] - cn.target[1])).abs() > 1e-3 {
+            let cnt = self.node_target(cur);
+            if row_h >= 0.0 && (row_h - (cnt[3] - cnt[1])).abs() > 1e-3 {
                 return Err(());
             }
             if self.motion.grows.get(&cn.id).is_some_and(|g| g.moving() || g.shutting_fold()) {
@@ -620,7 +625,7 @@ impl RuntimeCore {
             cur = cn.parent().ok_or(())?;
         }
 
-        let st_y = f64::from(nodes[viewport_idx].target[1]);
+        let st_y = f64::from(self.node_target(viewport_idx)[1]);
         let p_origin = if p == viewport_idx {
             0.0
         } else {
@@ -635,7 +640,7 @@ impl RuntimeCore {
             } else {
                 0.0
             };
-        let t0 = f64::from(node.target[1]) - st_y + origin;
+        let t0 = f64::from(self.node_target(node_idx)[1]) - st_y + origin;
         let h = f64::from(self.node_h(node));
         if !t0.is_finite() || !h.is_finite() || h < 0.0 {
             return Err(());
@@ -654,7 +659,7 @@ impl RuntimeCore {
                 if !stack_inset.is_finite() { return Err(()); }
             }
             let pins = self.node_inset(&nodes[p]);
-            f64::from(nodes[p].target[1]) - st_y + f64::from(pins[1] - v.taffy_before())
+            f64::from(self.node_target(p)[1]) - st_y + f64::from(pins[1] - v.taffy_before())
                 + p_origin
                 + sec_end
         } else {
@@ -668,7 +673,7 @@ impl RuntimeCore {
             } else {
                 0.0
             };
-            f64::from(nodes[p].target[3]) - st_y - f64::from(pins[3]) + p_origin + p_extra
+            f64::from(self.node_target(p)[3]) - st_y - f64::from(pins[3]) + p_origin + p_extra
         };
         let mut anc = (p != viewport_idx).then(|| nodes[p].parent()).flatten();
         while let Some(a) = anc {
@@ -683,7 +688,7 @@ impl RuntimeCore {
                     Some(viewport_idx),
                 );
                 let a_pins = self.node_inset(&nodes[a]);
-                let a_bot = f64::from(nodes[a].target[3]) - st_y - f64::from(a_pins[3]) + a_origin;
+                let a_bot = f64::from(self.node_target(a)[3]) - st_y - f64::from(a_pins[3]) + a_origin;
                 b0 = b0.min(a_bot);
             }
             anc = nodes[a].parent();

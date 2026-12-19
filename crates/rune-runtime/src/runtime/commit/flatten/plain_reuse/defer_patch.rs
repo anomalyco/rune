@@ -262,7 +262,7 @@ pub(crate) fn restore_moved_and_undo(
     undo: &mut Vec<DeferredTextUndo>,
     taffy: &mut LayoutEngine,
 ) {
-    let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes);
+    let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes, &[]);
     let new_geom = types::NodeGeom::with_overrides(taffy, new_overrides);
     memo_reuse::restore_moved_nodes(old_nodes, nodes, old_geom, new_geom, reused, departing_glides);
     #[cfg(target_arch = "wasm32")]

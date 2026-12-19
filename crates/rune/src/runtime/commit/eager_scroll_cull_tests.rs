@@ -285,11 +285,12 @@ fn definite_height_wrapped_2k_list_parity_resize_scroll_and_deferred_text() {
         );
         assert!(title.deferred_offscreen());
         // Outer row geometry itself remains bit-exact!
-        let c_row = node_by_key(&culled, &format!("row-{i}"));
-        let r_row = node_by_key(&reference, &format!("row-{i}"));
+        let k = format!("row-{i}");
+        let ci = culled.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap();
+        let ri = reference.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap();
         assert_eq!(
-            c_row.target.map(f32::to_bits),
-            r_row.target.map(f32::to_bits)
+            culled.node_target(ci).map(f32::to_bits),
+            reference.node_target(ri).map(f32::to_bits)
         );
     }
 
@@ -731,8 +732,8 @@ fn fractional_vertical_margin_matches_taffy_zero_ulp() {
     for i in 0..300 {
         let k = format!("row-{i}");
         assert_eq!(
-            node_by_key(&culled, &k).target.map(f32::to_bits),
-            node_by_key(&reference, &k).target.map(f32::to_bits),
+            culled.node_target(culled.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
+            reference.node_target(reference.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
             "row {i} target must be 0-ULP bit-identical to Taffy"
         );
     }

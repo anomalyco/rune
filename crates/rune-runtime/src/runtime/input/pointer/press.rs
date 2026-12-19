@@ -7,7 +7,7 @@ impl RuntimeCore {
     /// window (x, y), with `clicks` presses so far.
     #[doc(hidden)] pub fn down_drag(&self, i: usize, x: f32, y: f32, clicks: u32, touch: bool) -> Drag {
         let n = &self.tree.nodes[i];
-        let r = n.target;
+        let r = self.node_target(i);
         let [lx, ly] = self.to_local(i, x, y);
         Drag {
             phase: Phase::Down,

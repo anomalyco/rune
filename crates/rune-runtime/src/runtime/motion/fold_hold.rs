@@ -26,7 +26,7 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
     let h = (j + 1..end).find(|&i| {
         nodes[i].in_flow() && nodes[i].sticky.as_ref().is_some_and(|st| st.is_top())
     })?;
-    let row_content_bottom = nodes[j].target[3] - geom.inset(&nodes[j])[3] - 0.5;
+    let row_content_bottom = geom.target(nodes, j)[3] - geom.inset(&nodes[j])[3] - 0.5;
     let valid_chain = std::iter::successors(nodes[h].parent(), |&p| nodes[p].parent())
         .take_while(|&p| p > j)
         .all(|p| {
@@ -36,7 +36,7 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
                 && !nodes[p].clips_y()
                 && nodes[p].vis.clip_radius.is_none()
                 && nodes[p].vis.clip_corners.is_none()
-                && nodes[p].target[3] >= row_content_bottom
+                && geom.target(nodes, p)[3] >= row_content_bottom
         });
     if !valid_chain {
         return None;
@@ -47,10 +47,10 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
             .any(|p| p == k)
     };
     let leading = (j + 1..h).all(|k| {
-        !nodes[k].in_flow() || nodes[k].target[3] - nodes[k].target[1] <= 0.5 || is_ancestor(k)
+        !nodes[k].in_flow() || { let t = geom.target(nodes, k); t[3] - t[1] <= 0.5 } || is_ancestor(k)
     });
     let inset = nodes[h].sticky.as_ref().and_then(|st| st.vertical()).map_or(0.0, |(_, inset, tail)| {
-        if tail { inset - (nodes[h].target[3] - nodes[h].target[1]) } else { inset }
+        if tail { let ht = geom.target(nodes, h); inset - (ht[3] - ht[1]) } else { inset }
     });
     leading.then_some((h, inset))
 }
@@ -59,7 +59,7 @@ impl RuntimeCore {
     /// Row `j` of the commit's `nodes`, a fold shutting to `to` points: how many of its points
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
     /// than that header shows.
-    #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], j: usize, to: f32) -> Option<(f32, String)> {
+    #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], geom: types::NodeGeom<'_>, j: usize, to: f32) -> Option<(f32, String)> {
         let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.nodes.len();
         let stuck_matches_built = !self.tree.built
             && !self.scroll.stuck.is_empty()
@@ -71,7 +71,8 @@ impl RuntimeCore {
         let mut end = j + 1;
         while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
         let header = (j + 1..end).find(|&i| nodes[i].path == hold.path)?;
-        if to > nodes[header].target[3] - nodes[j].target[1] + 0.5 { return None; }
+        let hdr_bot = geom.target(nodes, header)[3];
+        if to > hdr_bot - geom.target(nodes, j)[1] + 0.5 { return None; }
         // Only the innermost shutting fold owns `header`: when a nested fold is the last child
         // of an outer fold, both satisfy `to <= header_bottom + 0.5`, so defer to the inner
         // shutting fold here and let `cut_enclosing_shutting_folds` propagate its single cut up.
@@ -86,8 +87,9 @@ impl RuntimeCore {
                             && self.commit.virtuals.get(nodes[stack].path.as_str()).is_none_or(|v| v.uses_growth_rows())
                     })
                     && {
-                        let anc_to = nodes[anc].target[3] - nodes[anc].target[1];
-                        anc_to <= nodes[header].target[3] - nodes[anc].target[1] + 0.5
+                        let at = geom.target(nodes, anc);
+                        let anc_to = at[3] - at[1];
+                        anc_to <= hdr_bot - at[1] + 0.5
                             && self.motion.grows.get(&nodes[anc].id).is_some_and(|g| {
                                 anc_to < g.target - 1e-4 && g.h > anc_to + 0.01
                             })
@@ -110,7 +112,7 @@ impl RuntimeCore {
     /// and the part hidden above its held header. Subtract `cut` from every enclosing `shutting_fold()` track up
     /// to that viewport (without lifting its own contents, which the inner fold already lifted) so
     /// outer and inner fold heights stay locked 1:1 and rows below never jump.
-    #[doc(hidden)] pub fn cut_enclosing_shutting_folds(&mut self, nodes: &[Node], c: usize, cut: f32) {
+    #[doc(hidden)] pub fn cut_enclosing_shutting_folds(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, cut: f32) {
         if cut <= 0.0 {
             return;
         }
@@ -127,7 +129,8 @@ impl RuntimeCore {
                     // Bottom-up `apply_growth_stacks` cuts inner folds before outer stacks run:
                     // subtract the offscreen cut from the enclosing row now so outer delegation
                     // sees only the animated nested deficit.
-                    let new_h = (nodes[anc].target[3] - nodes[anc].target[1]).max(0.0);
+                    let at = geom.target(nodes, anc);
+                    let new_h = (at[3] - at[1]).max(0.0);
                     let take = cut.min((g_anc.h - new_h).max(0.0));
                     if take > 0.0 {
                         g_anc.set_exact_h((g_anc.exact_h() - f64::from(take)).max(0.0));
@@ -241,13 +244,13 @@ impl RuntimeCore {
             let Some(hi) = self.live_index(&h.path) else { continue };
             let Some(fi) = self.fold_row_for_header(&h.path, hi, i) else { continue };
             let Some(g) = self.motion.grows.get(&self.tree.nodes[fi].id) else { continue };
-            let hdr_doc_y = f64::from(self.tree.nodes[hi].target[1] - self.tree.nodes[i].target[1])
+            let hdr_doc_y = f64::from(self.node_target(hi)[1] - self.node_target(i)[1])
                 + self.virtual_layout_origin_between(hi, i);
             let deadband = f64::from(sticky::keeps::keep_deadband_pt(self.env.scale));
             if hdr_doc_y - st.offset > f64::from(h.inset) - deadband {
                 continue;
             }
-            let fold_doc_y = f64::from(self.tree.nodes[fi].target[1] - self.tree.nodes[i].target[1])
+            let fold_doc_y = f64::from(self.node_target(fi)[1] - self.node_target(i)[1])
                 + self.virtual_layout_origin_between(fi, i);
             let hdr_h = f64::from(self.node_h(&self.tree.nodes[hi]));
             if fold_doc_y + f64::from(g.h) <= st.offset + f64::from(h.inset) + hdr_h + 1e-3 {
@@ -335,16 +338,16 @@ impl RuntimeCore {
             .filter(|&k| nodes[k].parent() == Some(s) && nodes[k].in_flow() && !self.is_exiting(nodes[k].id))
             .map(|k| {
                 if k == c {
-                    nodes[c].target[1] + stack_h
+                    geom.target(nodes, c)[1] + stack_h
                 } else if let Some(ext) = self.motion.stack_extent(nodes, k) {
-                    nodes[k].target[1] + ext as f32
+                    geom.target(nodes, k)[1] + ext as f32
                 } else {
-                    nodes[k].target[3]
+                    geom.target(nodes, k)[3]
                 }
             })
             .reduce(f32::max)
-            .unwrap_or(nodes[c].target[1] + stack_h);
-        (nodes[s].target[3] - geom.inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
+            .unwrap_or(geom.target(nodes, c)[1] + stack_h);
+        (geom.target(nodes, s)[3] - geom.inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents
@@ -414,7 +417,7 @@ impl RuntimeCore {
         let leading_hdr = fold_leading_top_header(nodes, geom, j, end);
         let hdr_shown = match (raw_row_y, leading_hdr) {
             (Some(ry), Some((h, inset))) => {
-                (ry + (nodes[h].target[1] - nodes[j].target[1]).max(0.0) - inset).max(shown)
+                (ry + (geom.target(nodes, h)[1] - geom.target(nodes, j)[1]).max(0.0) - inset).max(shown)
             }
             _ => shown,
         };
@@ -432,7 +435,7 @@ impl RuntimeCore {
         let nested = nodes[j + 1..end].iter().any(|n| n.growth.is_some())
             || std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
                 .take_while(|&p| p != s).any(|p| nodes[p].growth.is_some());
-        let sweep = if already_lifted || nested { f32::INFINITY } else { hdr_shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
+        let sweep = if already_lifted || nested { f32::INFINITY } else { let st = geom.target(nodes, s); hdr_shown.max(max_end_sweep(st[3] - st[1])) };
         let consumed = if already_lifted { 0.0 } else { (g.target - g.h).max(0.0).min(spare) };
         g.ride_up_within(hdr_shown + below, sweep, spare);
         let lifts = g.has_lift();

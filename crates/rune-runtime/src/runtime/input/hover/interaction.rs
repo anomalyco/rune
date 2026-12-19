@@ -34,7 +34,7 @@ impl RuntimeCore {
     ) -> bool {
         let n = &self.tree.nodes[i];
         let tracks_press = n.vis.tracks_press();
-        let press_scale = n.press_scale_opt();
+        let press_scale = n.press_scale_opt(self.node_target(i));
         let press_offset = n.handlers.get().and_then(|h| h.press_offset);
         let snap_reduced = self.reduced_motion && n.press_snap_reduced();
         let id = n.id;
@@ -258,7 +258,7 @@ impl RuntimeCore {
             let i = idx as usize;
             let n = &self.tree.nodes[i];
             let (press_scale, press_offset) =
-                (n.press_scale_opt(), n.handlers.get().and_then(|h| h.press_offset));
+                (n.press_scale_opt(self.node_target(i)), n.handlers.get().and_then(|h| h.press_offset));
             if self.tree.has_group_motion
                 && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())
                 && self.member_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed)
@@ -418,7 +418,7 @@ impl RuntimeCore {
         }
         active_tracks.retain(|&id| self.tree.node_index.get(&id).copied().is_some_and(|i| {
             let ex = self.subtree_exiting(i);
-            retain_active_track(&mut self.scene, &self.tree.nodes[i], ex, id, &mut changed)
+            retain_active_track(&mut self.scene, &self.tree.nodes[i], self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i), ex, id, &mut changed)
         }));
         self.pointer.hover_hold.active_alone = if held {
             self.pointer.hover_hold.active_alone.filter(|&id| {

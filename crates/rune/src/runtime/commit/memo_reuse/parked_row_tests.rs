@@ -31,7 +31,7 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local");
-        assert_eq!(a.target, b.target, "{step}: node[{idx}] target");
+        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target");
         assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill");
     }
     let bytes_a: &[u8] = bytemuck::cast_slice::<Instance, u8>(&memo_rt.instances);

@@ -598,7 +598,7 @@ fn on_scroll_offset_state_receives_exact_scroll_pos_mutates_state_and_commits() 
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104);
         assert!(std::mem::size_of::<crate::el::Handlers>() <= 128);
     }
     assert!(el().on_press(|_: &mut ()| {}).handlers.get().unwrap().rare.is_empty());

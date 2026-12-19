@@ -490,11 +490,11 @@ impl RuntimeCore {
                         (s.pad_bottom - self.node_inset(&self.tree.nodes[k])[3])
                             .max(0.0)
                     });
-                f64::from(self.tree.nodes[k].target[3] - pad)
+                f64::from(self.node_target(k)[3] - pad)
                     + self.virtual_omitted_under(k, vp_path)
             })
             .reduce(f64::max)?;
-        let short = f64::from(n.target[3] - self.scroll_end_inset_y(i)) - content_bottom;
+        let short = f64::from(self.node_target(i)[3] - self.scroll_end_inset_y(i)) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
         let stack_growing = st.laid().is_some() && self.viewport_growing(i);
         let end = st
@@ -533,15 +533,15 @@ impl RuntimeCore {
 
     /// Scroll viewport `i`'s growth-stack child, or the child that supplies its content end.
     #[doc(hidden)] pub fn scroll_content(&self, i: usize) -> Option<usize> {
-        let view = self.tree.nodes[i].target;
+        let view = self.node_target(i);
         self.scroll_stack(i).or_else(|| {
             self.scroll_children(i).max_by(|&a, &b| {
                 let end = |c: usize| {
-                    let n = &self.tree.nodes[c];
-                    f64::from(n.target[1] - view[1])
+                    let nt = self.node_target(c);
+                    f64::from(nt[1] - view[1])
                         + self
                             .stack_extent(c)
-                            .unwrap_or(f64::from(n.target[3] - n.target[1]))
+                            .unwrap_or(f64::from(nt[3] - nt[1]))
                 };
                 end(a).total_cmp(&end(b))
             })
@@ -607,7 +607,7 @@ impl RuntimeCore {
     fn stuck_lag(&self, i: usize, c: usize, bottom: f32) -> Option<f64> {
         let top = self.scene.presented(self.tree.nodes[c].id)?.rect.edges()[1];
         Some(f64::from(
-            (top - self.tree.nodes[c].target[1]) - (bottom - self.tree.nodes[i].target[3]),
+            (top - self.node_target(c)[1]) - (bottom - self.node_target(i)[3]),
         ))
     }
 
@@ -704,14 +704,14 @@ impl RuntimeCore {
         let stack_pad_bottom = stack.pad_bottom;
         let pad = (stack_pad_bottom - self.node_inset(&self.tree.nodes[c])[3]).max(0.0);
         let vp_pad = self.scroll_end_inset_y(i);
-        let short = self.tree.nodes[i].target[3] - vp_pad - (self.tree.nodes[c].target[3] - pad);
+        let (target, ct) = (self.node_target(i), self.node_target(c));
+        let short = target[3] - vp_pad - (ct[3] - pad);
         let top_c = self
             .scene
             .presented(self.tree.nodes[c].id)
             .map_or(view[1], |p| p.rect.edges()[1]);
-        let limit = top_c + (self.tree.nodes[c].target[3] - self.tree.nodes[c].target[1] - pad) + vp_pad;
+        let limit = top_c + (ct[3] - ct[1] - pad) + vp_pad;
         let now = self.t;
-        let target = self.tree.nodes[i].target;
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             return false;
         };

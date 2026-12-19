@@ -211,7 +211,7 @@ fn verify_small_collapsed(
 
 #[inline]
 fn would_join_inline(
-    core: &RuntimeCore, n: &Node, prev_flags: u32, entering: WebInh,
+    core: &RuntimeCore, i: usize, n: &Node, prev_flags: u32, entering: WebInh,
     root_lang: Option<Language>, inline: Option<Inline>, new_items_len: usize,
 ) -> bool {
     (prev_flags & F_INLINE_CANDIDATE) != 0
@@ -224,7 +224,7 @@ fn would_join_inline(
                     let sel = spec.selectable || page_sel;
                     let nl = (!n.is_secure() && !n.in_secure())
                         .then(|| core.tree.tables.node_lang(n)).flatten().or(root_lang);
-                    l.gap(n.target, spec.style, spec.case(), sel, n.flow(), nl).is_some()
+                    l.gap(core.node_target(i), spec.style, spec.case(), sel, n.flow(), nl).is_some()
                 })
         })
 }
@@ -302,7 +302,7 @@ fn would_join_inline(
     } else {
         false
     };
-    if !interior_ok || would_join_inline(core, n, prev_r.flags, entering, ctx.root_lang, inline, new_items_len) {
+    if !interior_ok || would_join_inline(core, i, n, prev_r.flags, entering, ctx.root_lang, inline, new_items_len) {
         return SkipVerdict::No;
     }
     let prev_up_pose = if prev_r.up != 0 {

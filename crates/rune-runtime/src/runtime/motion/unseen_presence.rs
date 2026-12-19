@@ -615,15 +615,15 @@ impl RuntimeCore {
             } else {
                 (0.0, 0.0)
             };
-            let t = n.target;
+            let t = new_geom.target(nodes, i);
             let r = [
                 (f64::from(t[0]) - shift_max[0]) as f32,
                 (f64::from(t[1]) - shift_max[1]) as f32,
                 (f64::from(t[2]) - shift_min[0]) as f32,
                 (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
             ];
-            let drew = olds[i].filter(|&o| { let t = self.tree.nodes[o].target; t[2] > t[0] || t[3] > t[1] });
-            let swept = match drew.map(|o| self.offset_rect_for_presented(o, self.paint.drawn.get(o).map_or_else(|| { let t = self.tree.nodes[o].target; let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.nodes.first().map_or(0.0, |rt| self.fit_anchor_offset_for(old_geom.h(rt), self.host.resize_anchor)) }; [t[0], t[1] + dy, t[2], t[3] + dy] }, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]))) {
+            let drew = olds[i].filter(|&o| { let t = old_geom.target(&self.tree.nodes, o); t[2] > t[0] || t[3] > t[1] });
+            let swept = match drew.map(|o| self.offset_rect_for_presented(o, self.paint.drawn.get(o).map_or_else(|| { let t = old_geom.target(&self.tree.nodes, o); let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.nodes.first().map_or(0.0, |rt| self.fit_anchor_offset_for(old_geom.h(rt), self.host.resize_anchor)) }; [t[0], t[1] + dy, t[2], t[3] + dy] }, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]))) {
                 Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
                 None => r,
             };
@@ -673,8 +673,8 @@ impl RuntimeCore {
                                 cur_child = Some(j);
                                 if want_x {
                                     let span_x = match st.x.flow {
-                                        Flow::Ltr => f64::from(nodes[j].target[2] - n.target[2]) + end_x,
-                                        Flow::Rtl => f64::from(n.target[0] - nodes[j].target[0]) + end_x,
+                                        Flow::Ltr => f64::from(new_geom.target(nodes, j)[2] - t[2]) + end_x,
+                                        Flow::Rtl => f64::from(t[0] - new_geom.target(nodes, j)[0]) + end_x,
                                     };
                                     max_x = max_x.max(span_x);
                                 }
@@ -684,7 +684,7 @@ impl RuntimeCore {
                                     } else {
                                         0.0
                                     };
-                                    max_y = max_y.max(f64::from(nodes[j].target[3] - n.target[3]) + extra + end_y);
+                                    max_y = max_y.max(f64::from(new_geom.target(nodes, j)[3] - t[3]) + extra + end_y);
                                 }
                             }
                             j += 1;

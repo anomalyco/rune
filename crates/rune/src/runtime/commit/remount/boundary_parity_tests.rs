@@ -83,8 +83,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            cand_core.node_target(i).map(f32::to_bits),
+            ref_core.node_target(i).map(f32::to_bits),
             "{label}: target mismatch at {i} ({p:?})"
         );
         assert_eq!(
@@ -152,14 +152,14 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 cand_core.node_inset(a),
                 sa,
                 va,
-                { let (w, h) = cand_core.node_size(a); [a.target[0], a.target[1], w, h] },
+                { let (w, h) = cand_core.node_size(a); let [x, y] = cand_core.node_origin(i); [x, y, w, h] },
                 scale,
             );
             let (eb, ob) = text_layout::text_extent(
                 ref_core.node_inset(b),
                 sb,
                 vb,
-                { let (w, h) = ref_core.node_size(b); [b.target[0], b.target[1], w, h] },
+                { let (w, h) = ref_core.node_size(b); let [x, y] = ref_core.node_origin(i); [x, y, w, h] },
                 scale,
             );
             assert_eq!(

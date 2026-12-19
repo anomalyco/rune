@@ -389,7 +389,6 @@ fn build_parked_subtree(
         n.taffy = PARKED_TAFFY_SENTINEL;
         // Preserve `n.epoch = old.epoch` so `PaintBank` can match a remounted node on its
         // first warm switch back without collapsing entries onto sentinel epoch `0`.
-        n.target = [0.0; 4];
         n.geom_flags = types::NodeGeomFlags::ZERO;
         n.set_parent(rel_parent);
         n.set_scale_track(false);

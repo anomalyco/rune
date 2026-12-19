@@ -359,7 +359,7 @@ impl RuntimeCore {
         };
         let (id, r, has_drag) = (
             self.tree.nodes[i].id,
-            self.tree.nodes[i].target,
+            self.node_target(i),
             is_drag && !self.node_disabled(i) && self.drags_with(i, button),
         );
         // A hit rect is where the element was drawn (after scrolling); `target` is its

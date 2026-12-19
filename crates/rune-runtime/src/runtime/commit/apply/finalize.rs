@@ -36,7 +36,7 @@ fn retained_node_flags(
 #[doc(hidden)] pub struct FinalizeApply {
     #[doc(hidden)] pub kind: relayout::CommitKind,
     #[doc(hidden)] pub taffy: LayoutEngine,
-    #[doc(hidden)] pub nodes: Vec<Node>,
+    #[doc(hidden)] pub nodes: Vec<Node>, #[doc(hidden)] pub next_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub titlebar: crate::titlebar::TitlebarSet,
     #[doc(hidden)] pub memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
@@ -77,8 +77,7 @@ impl RuntimeCore {
         let FinalizeApply {
             kind,
             mut taffy,
-            mut nodes,
-            mut next_overrides,
+            mut nodes, mut next_origins, mut next_overrides,
             titlebar,
             memo_flattened,
             memo_reused,
@@ -132,7 +131,7 @@ impl RuntimeCore {
             self.commit.memo.present_len.min(old_nodes.len())
         };
         let old_geom = self.tree.prev_geom(&taffy);
-        let new_geom = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]);
+        let new_geom = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins);
         if in_place.is_some() {
             exits::carry_live_bindings(
                 &self.tree.node_index,
@@ -365,7 +364,7 @@ impl RuntimeCore {
                 &mut self.tree.node_index,
                 &mut self.tree.exit_slots,
                 &mut self.tree.exiting_boxes,
-                &self.tree.local_overrides,
+                &self.tree.root_origins, &mut next_origins, &self.tree.local_overrides,
                 &next_overrides,
                 &self.tree.hidden_boxes,
                 &self.tree.tables,
@@ -423,7 +422,7 @@ impl RuntimeCore {
                 next_overrides.remove(&ex.id);
             }
         }
-        self.tree.local_overrides = next_overrides;
+        self.tree.local_overrides = next_overrides; self.tree.root_origins = next_origins;
         if !self.tree.hidden_boxes.is_empty() {
             self.tree.hidden_boxes = Vec::new();
         }

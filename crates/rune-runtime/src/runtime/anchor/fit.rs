@@ -92,11 +92,12 @@ fn clamp_max_height(style: &mut rune_layout::CompactStyle, max_h: f32) {
     }
 }
 
-#[doc(hidden)] pub fn is_suppressed(n: &Node, nodes: &[Node], geom: crate::runtime::types::NodeGeom<'_>) -> bool {
+#[doc(hidden)] pub fn is_suppressed(i: usize, nodes: &[Node], geom: crate::runtime::types::NodeGeom<'_>) -> bool {
+    let n = &nodes[i];
     let l = geom.local_of(nodes, n);
     l.x.to_bits() == 0.0_f32.to_bits()
         && l.y.to_bits() == 0.0_f32.to_bits()
-        && n.target.map(f32::to_bits) == [0.0_f32.to_bits(); 4]
+        && geom.target(nodes, i).map(f32::to_bits) == [0.0_f32.to_bits(); 4]
         && n.cold
             .get()
             .and_then(|c| c.rare.get())
@@ -189,12 +190,12 @@ impl Measurement<'_> {
         };
         let (target, key_j) = if a.rect.is_some() {
             let Some(t) = a.explicit_target() else {
-                return is_suppressed(n, nodes, geom);
+                return is_suppressed(i, nodes, geom);
             };
             (t, None)
         } else {
             let Some(j) = j else {
-                return is_suppressed(n, nodes, geom);
+                return is_suppressed(i, nodes, geom);
             };
             let t = sticky::anchored_target(
                 nodes,
@@ -230,7 +231,7 @@ impl Measurement<'_> {
         };
         let nl = geom.local(nodes, i); let (w, h) = (nl.w, nl.h);
         if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
-            return is_suppressed(n, nodes, geom);
+            return is_suppressed(i, nodes, geom);
         }
         let clean_a;
         let a_base = if a.gap.is_finite() {
@@ -242,7 +243,7 @@ impl Measurement<'_> {
         let Some((ax, ay, mut side, mut align)) =
             anchor_position_finite(a_base, target, (w, h), bounds)
         else {
-            return is_suppressed(n, nodes, geom);
+            return is_suppressed(i, nodes, geom);
         };
         let k = if key_j.is_some() {
             sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale))
@@ -279,18 +280,16 @@ impl Measurement<'_> {
                 (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
             }
         }
-        let (px, py) = n
-            .parent()
-            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+        let [px, py] = n.parent().map_or([0.0, 0.0], |p| geom.origin(p));
         let lx = ax - px;
         let ly = ay - py;
         let expected_target = [ax, ay, ax + w, ay + h];
         if !lx.is_finite() || !ly.is_finite() || !rect_all_finite(expected_target) {
-            return is_suppressed(n, nodes, geom);
+            return is_suppressed(i, nodes, geom);
         }
         let resolved_ok = nl.x.to_bits() == lx.to_bits()
             && nl.y.to_bits() == ly.to_bits()
-            && n.target.map(f32::to_bits) == expected_target.map(f32::to_bits)
+            && geom.target(nodes, i).map(f32::to_bits) == expected_target.map(f32::to_bits)
             && n.cold
                 .get()
                 .and_then(|c| c.rare.get())

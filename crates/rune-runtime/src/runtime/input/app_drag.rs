@@ -264,9 +264,10 @@ impl RuntimeCore {
         if let Some(d) = self.paint.drawn.get(node_idx).copied() && (d[2] > 0.0 || d[3] > 0.0) {
             return Some(d);
         }
-        let n = self.tree.nodes.get(node_idx)?;
-        let (w, h) = ((n.target[2] - n.target[0]).max(0.0), (n.target[3] - n.target[1]).max(0.0));
-        (w > 0.0 || h > 0.0).then_some([n.target[0], n.target[1], w, h])
+        let _ = self.tree.nodes.get(node_idx)?;
+        let t = self.node_target(node_idx);
+        let (w, h) = ((t[2] - t[0]).max(0.0), (t[3] - t[1]).max(0.0));
+        (w > 0.0 || h > 0.0).then_some([t[0], t[1], w, h])
     }
 
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.

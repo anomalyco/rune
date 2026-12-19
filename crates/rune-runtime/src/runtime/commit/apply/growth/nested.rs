@@ -35,14 +35,14 @@ fn skip_subtree(nodes: &[Node], idx: usize, limit: usize) -> usize {
 
 fn combine_children<F: Fn(NodeId) -> bool + Copy>(
     nodes: &[Node],
-    taffy: &LayoutEngine,
+    geom: types::NodeGeom<'_>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     motion: &tracks::MotionState,
     is_exiting: F,
     parent_idx: usize,
     limit: usize,
 ) -> ((f64, bool, bool), usize) {
-    let vertical = node_stacks_vertically(taffy, &nodes[parent_idx]);
+    let vertical = node_stacks_vertically(geom.layout, &nodes[parent_idx]);
     let mut sum = 0.0f64;
     let mut max_layout_h = 0.0f64;
     let mut max_presented_h = 0.0f64;
@@ -53,11 +53,11 @@ fn combine_children<F: Fn(NodeId) -> bool + Copy>(
         let child = &nodes[k];
         let in_flow_live = child.in_flow() && !is_exiting(child.id);
         let child_layout_h = if !vertical && in_flow_live {
-            f64::from((child.target[3] - child.target[1]).max(0.0))
+            { let t = geom.target(nodes, k); f64::from((t[3] - t[1]).max(0.0)) }
         } else {
             0.0
         };
-        let ((u, mv, gr), next_k) = visit(nodes, taffy, virtuals, motion, is_exiting, k, limit);
+        let ((u, mv, gr), next_k) = visit(nodes, geom, virtuals, motion, is_exiting, k, limit);
         if vertical {
             sum += u;
         } else if in_flow_live {
@@ -76,7 +76,7 @@ fn combine_children<F: Fn(NodeId) -> bool + Copy>(
 
 fn visit<F: Fn(NodeId) -> bool + Copy>(
     nodes: &[Node],
-    taffy: &LayoutEngine,
+    geom: types::NodeGeom<'_>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     motion: &tracks::MotionState,
     is_exiting: F,
@@ -96,13 +96,13 @@ fn visit<F: Fn(NodeId) -> bool + Copy>(
     {
         // `stack_presented_h` already subtracts `stack.nested_deficits`, so bottom-up
         // traversal stops at the first enclosing descendant stack without double-counting.
-        let layout_h = f64::from((node.target[3] - node.target[1]).max(0.0));
+        let layout_h = { let t = geom.target(nodes, idx); f64::from((t[3] - t[1]).max(0.0)) };
         let presented_h = tracks::MotionState::stack_presented_h(stack, &stack.order, &motion.grows);
         let raw = layout_h - presented_h;
         let deficit = if raw.abs() <= 1e-6 { 0.0 } else { raw };
         return ((deficit, stack.moving, stack.growing), skip_subtree(nodes, idx, limit));
     }
-    combine_children(nodes, taffy, virtuals, motion, is_exiting, idx, limit)
+    combine_children(nodes, geom, virtuals, motion, is_exiting, idx, limit)
 }
 
 /// Computes `(deficit_pt, any_moving, any_growing)` for all live in-flow descendant growth stacks
@@ -116,7 +116,7 @@ fn visit<F: Fn(NodeId) -> bool + Copy>(
 #[doc(hidden)] pub fn compute_nested_growth_deficit(
     nodes: &[Node],
     present_len: usize,
-    taffy: &LayoutEngine,
+    geom: types::NodeGeom<'_>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     motion: &tracks::MotionState,
     is_exiting: impl Fn(NodeId) -> bool + Copy,
@@ -127,7 +127,7 @@ fn visit<F: Fn(NodeId) -> bool + Copy>(
     }
     let live_end = present_len.min(nodes.len());
     let limit = if root_idx < live_end { live_end } else { nodes.len() };
-    visit(nodes, taffy, virtuals, motion, is_exiting, root_idx, limit).0
+    visit(nodes, geom, virtuals, motion, is_exiting, root_idx, limit).0
 }
 
 /// Marks direct in-flow children of forward-vertical non-growth, non-scroll, non-virtual containers
@@ -137,7 +137,7 @@ fn visit<F: Fn(NodeId) -> bool + Copy>(
 #[doc(hidden)] pub fn mark_growth_shifted_siblings(
     growth_indices: &[usize],
     nodes: &[Node],
-    taffy: &LayoutEngine,
+    geom: types::NodeGeom<'_>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     motion: &tracks::MotionState,
     is_exiting: impl Fn(NodeId) -> bool + Copy,
@@ -157,7 +157,7 @@ fn visit<F: Fn(NodeId) -> bool + Copy>(
                 break;
             }
             if !pn.virtual_list()
-                && node_stacks_forward_vertically(taffy, pn)
+                && node_stacks_forward_vertically(geom.layout, pn)
                 && !ancestors.contains(&p)
             {
                 ancestors.push(p);
@@ -192,7 +192,7 @@ fn visit<F: Fn(NodeId) -> bool + Copy>(
                     cum_deficit += compute_nested_growth_deficit(
                         nodes,
                         nodes.len(),
-                        taffy,
+                        geom,
                         virtuals,
                         motion,
                         is_exiting,
