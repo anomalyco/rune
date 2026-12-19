@@ -157,8 +157,9 @@ function skipValtype(bytes, pos, end) {
   if ((t >= 0x69 && t <= 0x74) || (t >= 0x7b && t <= 0x7f)) return pos + 1;
   if (t === 0x63 || t === 0x64) {
     if (pos + 1 < end && bytes[pos + 1] >= 0x69 && bytes[pos + 1] <= 0x74) return pos + 2;
+    // Concrete heaptype is non-negative s33: 1..=5 bytes, 5th byte < 0x10 (readUleb), final bit 6 clear.
     const next = readUleb(bytes, pos + 1, end);
-    return next ? next[1] : -1;
+    return next && (bytes[next[1] - 1] & 0x40) === 0 ? next[1] : -1;
   }
   return -1;
 }

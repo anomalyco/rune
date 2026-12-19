@@ -520,7 +520,15 @@ fn skip_valtype(bytes: &[u8], pos: usize) -> Result<usize, WasmWorkerError> {
         0x69..=0x74 | 0x7B..=0x7F => Ok(pos + 1),
         0x63 | 0x64 => match bytes.get(pos + 1).copied() {
             Some(0x69..=0x74) => Ok(pos + 2),
-            _ => Ok(read_uleb128_u32(bytes, pos + 1)?.1),
+            _ => {
+                // Concrete heaptype is a non-negative s33 (1..=5 bytes, 5th byte < 0x10,
+                // final byte bit 6 clear); read_uleb128_u32 checks the first two bounds.
+                let (_, end) = read_uleb128_u32(bytes, pos + 1)?;
+                if (bytes[end - 1] & 0x40) != 0 {
+                    return Err(WasmWorkerError::InvalidModule("invalid wasm heap type"));
+                }
+                Ok(end)
+            }
         },
         _ => Err(WasmWorkerError::InvalidModule("unsupported wasm value type")),
     }

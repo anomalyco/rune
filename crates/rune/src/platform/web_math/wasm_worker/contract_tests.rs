@@ -284,6 +284,61 @@ fn validate_wasm_bytes_validates_rw_abi_signature() {
         );
     }
 
+    // Reference heap types accept single-byte abstract codes (0x69..=0x74) or non-negative s33
+    // LEB128 type indices (1..=5 bytes, 5th byte < 0x10, final byte bit 6 clear).
+    let with_ref_valtype = |vt: &[u8], complete: bool| {
+        let mut type_body = vec![0x02, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01];
+        type_body.extend_from_slice(vt);
+        if complete {
+            type_body.push(0x00);
+        }
+        let type_sec = section(0x01, &type_body);
+        let exp_sec = exp_rw_abi(0x00, 0);
+        with_sections(&[&type_sec[..], &valid_func[..], &exp_sec[..]].concat())
+    };
+    let valid_refs: &[&[u8]] = &[
+        &[0x63, 0x70], // (ref null func)
+        &[0x64, 0x6e], // (ref any)
+        &[0x63, 0x69], // (ref null exn)
+        &[0x64, 0x74], // (ref noexn)
+        &[0x63, 0x00], // (ref null 0)
+        &[0x63, 0x80, 0x00], // padded (ref null 0)
+        &[0x63, 0x3f], // max 1-byte non-negative s33 (63)
+        &[0x63, 0xff, 0x00], // non-negative s33 (127)
+        &[0x63, 0x80, 0x80, 0x80, 0x80, 0x00], // 5-byte padded (ref null 0)
+        &[0x63, 0xff, 0xff, 0xff, 0xff, 0x0f], // max non-negative s33 (u32::MAX)
+    ];
+    for vt in valid_refs {
+        assert!(
+            validate_wasm_bytes(&with_ref_valtype(vt, true), 128).is_ok(),
+            "expected ok for {vt:02x?}"
+        );
+    }
+    let invalid_refs: &[(&[u8], bool)] = &[
+        (&[0x63, 0x7f], true), // invalid absheaptype / s33 -1
+        (&[0x64, 0x7f], true), // non-null invalid absheaptype / s33 -1
+        (&[0x63, 0x40], true), // negative 1-byte s33 (-64)
+        (&[0x63, 0x68], true), // below absheaptype range
+        (&[0x63, 0x75], true), // above absheaptype range
+        (&[0x63, 0xf0, 0x7f], true), // padded negative s33 (-16)
+        (&[0x64, 0xff, 0x7f], true), // padded negative s33 (-1)
+        (&[0x63, 0x80, 0x80, 0x80, 0x80, 0x10], true), // 5th byte >= 0x10 (overflow)
+        (&[0x63, 0x80, 0x80, 0x80, 0x80, 0x70], true), // negative 5-byte s33 (-2^32)
+        (&[0x63, 0xff, 0xff, 0xff, 0xff, 0x7f], true), // padded negative 5-byte s33 (-1)
+        (&[0x63, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00], true), // 6-byte overlong s33
+        (&[0x63], false), // truncated after ref null
+        (&[0x63, 0x80], false), // truncated continuation
+    ];
+    for &(vt, complete) in invalid_refs {
+        assert!(
+            matches!(
+                validate_wasm_bytes(&with_ref_valtype(vt, complete), 128),
+                Err(WasmWorkerError::InvalidModule(_))
+            ),
+            "expected InvalidModule for {vt:02x?}"
+        );
+    }
+
     // Non-empty import section still takes precedence over an invalid rw_abi export.
     let import_and_bad_abi = with_sections(
         &[

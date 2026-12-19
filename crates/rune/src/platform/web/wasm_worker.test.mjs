@@ -1018,3 +1018,106 @@ test('worker script enforces zero-import, required-export, and optional rw_abi()
         terminateWorkerHandle(h2);
     });
 });
+
+test('worker script validates ref heaptype s33 encoding in rw_abi signature scan', async () => {
+    const script = buildWorkerScript({
+        alloc: 'alloc_input',
+        call: 'run',
+        outPtr: 'out_ptr',
+        memory: 'memory',
+        maxInputBytes: 64,
+        maxOutputBytes: 64,
+    });
+    const posted = [];
+    const fakeSelf = {
+        onmessage: null,
+        postMessage(msg, transfer) { posted.push({ msg, transfer }); },
+    };
+    new Function('self', script)(fakeSelf);
+
+    class FakeCompileError extends Error {}
+    class FakeMemory {}
+    const stubExports = [
+        { name: 'alloc_input', kind: 'function' },
+        { name: 'run', kind: 'function' },
+        { name: 'out_ptr', kind: 'function' },
+        { name: 'memory', kind: 'memory' },
+        { name: RW_ABI_EXPORT, kind: 'function' },
+    ];
+    let instantiateCalls = 0;
+    const stubWasm = {
+        CompileError: FakeCompileError,
+        Memory: FakeMemory,
+        Module: { imports: () => [], exports: () => stubExports },
+        compile: async () => ({}),
+        instantiate: async () => {
+            instantiateCalls += 1;
+            return {
+                exports: {
+                    alloc_input: () => 16,
+                    run: () => 0,
+                    out_ptr: () => 16,
+                    memory: new FakeMemory(),
+                    [RW_ABI_EXPORT]: () => RW_ABI_VERSION,
+                },
+            };
+        },
+    };
+    const wasmWithRefValtype = (vt, complete = true) => {
+        const typeBody = [0x02, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, ...vt, ...(complete ? [0x00] : [])];
+        const expName = [...RW_ABI_EXPORT].map((c) => c.charCodeAt(0));
+        const expBody = [0x01, expName.length, ...expName, 0x00, 0x00];
+        return new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, typeBody.length, ...typeBody,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, expBody.length, ...expBody,
+        ]);
+    };
+
+    await withGlobals({ WebAssembly: stubWasm }, async () => {
+        for (const vt of [
+            [0x63, 0x70],
+            [0x64, 0x6e],
+            [0x63, 0x69],
+            [0x64, 0x74],
+            [0x63, 0x00],
+            [0x63, 0x80, 0x00],
+            [0x63, 0x3f],
+            [0x63, 0xff, 0x00],
+            [0x63, 0x80, 0x80, 0x80, 0x80, 0x00],
+            [0x63, 0xff, 0xff, 0xff, 0xff, 0x0f],
+        ]) {
+            instantiateCalls = 0;
+            await fakeSelf.onmessage({ data: { kind: 'init', wasm: wasmWithRefValtype(vt).buffer } });
+            assert.deepEqual(
+                { msg: posted.shift().msg, instantiateCalls },
+                { msg: { kind: 'ready' }, instantiateCalls: 1 },
+                `expected ready for ${vt.map((b) => b.toString(16).padStart(2, '0')).join(' ')}`,
+            );
+        }
+        for (const [vt, complete] of [
+            [[0x63, 0x7f], true],
+            [[0x64, 0x7f], true],
+            [[0x63, 0x40], true],
+            [[0x63, 0x68], true],
+            [[0x63, 0x75], true],
+            [[0x63, 0xf0, 0x7f], true],
+            [[0x64, 0xff, 0x7f], true],
+            [[0x63, 0x80, 0x80, 0x80, 0x80, 0x10], true],
+            [[0x63, 0x80, 0x80, 0x80, 0x80, 0x70], true],
+            [[0x63, 0xff, 0xff, 0xff, 0xff, 0x7f], true],
+            [[0x63, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00], true],
+            [[0x63], false],
+            [[0x63, 0x80], false],
+        ]) {
+            instantiateCalls = 0;
+            await fakeSelf.onmessage({ data: { kind: 'init', wasm: wasmWithRefValtype(vt, complete).buffer } });
+            assert.deepEqual(
+                { msg: posted.shift().msg, instantiateCalls },
+                { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 0 },
+                `expected abi_invalid for ${vt.map((b) => b.toString(16).padStart(2, '0')).join(' ')}`,
+            );
+        }
+    });
+});
