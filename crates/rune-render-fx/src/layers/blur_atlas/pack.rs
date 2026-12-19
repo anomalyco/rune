@@ -296,6 +296,7 @@ fn emit_one_page_generic<T: PackBuf<PackedTile>, K: PackBuf<PackInput>>(
 
 /// Materializes one shelf-packed page for the winning `page_w` into caller-supplied scratch
 /// vectors, writing every unplaced item in order into `out_keep`.
+#[cfg(test)]
 #[inline]
 pub(super) fn emit_one_page_into(
     rem: &[PackInput],
