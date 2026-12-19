@@ -91,8 +91,9 @@ impl Renderer {
         });
         if let Ok(mut range) = spatial_raw.slice(..).get_mapped_range_mut() {
             let id_bytes = bytemuck::bytes_of(&SpatialNode::IDENTITY);
-            for slot in range.slice(..).chunks_exact_mut(std::mem::size_of::<SpatialNode>()) {
-                slot.copy_from_slice(id_bytes);
+            let stride = std::mem::size_of::<SpatialNode>();
+            for off in (0..SPATIAL_TABLE_BYTES).step_by(stride) {
+                range.slice(off..off + stride).copy_from_slice(id_bytes);
             }
         }
         spatial_raw.unmap();
