@@ -16,6 +16,7 @@ use crate::audio::linux::{
     SND_PCM_ACCESS_RW_INTERLEAVED, SND_PCM_FORMAT_FLOAT_LE, SND_PCM_STREAM_CAPTURE, alsa_error,
     alsa_fns, pa_error, pulse_fns, sanitize_c_string,
 };
+pub(in crate::audio) use introspect::query_pulse_sinks;
 use introspect::{query_pulse_default_source, query_pulse_sources};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use std::sync::Arc;
@@ -26,8 +27,8 @@ mod introspect;
 #[cfg(test)]
 pub(super) use introspect::{
     PA_CONTEXT_FAILED, PA_CONTEXT_READY, PA_OPERATION_CANCELLED, PA_OPERATION_RUNNING, PaCVolume,
-    PaChannelMap, PaServerInfo, PaServerInfoCb, PaSourceInfo, PaSourceInfoCb, PulseIntrospectFns,
-    query_pulse_with_api,
+    PaChannelMap, PaServerInfo, PaServerInfoCb, PaSinkInfoCb, PaSourceInfo, PaSourceInfoCb,
+    PulseIntrospectFns, query_pulse_with_api,
 };
 
 const ALSA_CAPTURE_LATENCY_US: c_uint = 40_000;
@@ -49,7 +50,7 @@ fn read_hint_string(
     Some(text)
 }
 
-fn list_alsa_devices() -> Vec<AudioInputDevice> {
+pub(in crate::audio) fn read_alsa_pcm_hints() -> Vec<AlsaHintRecord> {
     let Ok(api) = alsa_fns() else {
         return Vec::new();
     };
@@ -80,7 +81,11 @@ fn list_alsa_devices() -> Vec<AudioInputDevice> {
         }
         let _ = free_hint(hints);
     }
-    build_alsa_devices(records)
+    records
+}
+
+fn list_alsa_devices() -> Vec<AudioInputDevice> {
+    build_alsa_devices(read_alsa_pcm_hints())
 }
 
 pub(super) fn list_devices() -> Vec<AudioInputDevice> {

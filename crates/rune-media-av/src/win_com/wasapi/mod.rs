@@ -120,6 +120,13 @@ impl IMMDevice {
         unsafe { (self.vtbl().GetId)(self.as_raw(), &mut out) }.ok()?;
         Ok(out)
     }
+
+    pub(crate) unsafe fn GetState(&self) -> ComResult<DEVICE_STATE> {
+        let mut out = 0;
+        // SAFETY: Caller guarantees `self` is a valid live `IMMDevice` COM pointer.
+        unsafe { (self.vtbl().GetState)(self.as_raw(), &mut out) }.ok()?;
+        Ok(out)
+    }
 }
 
 impl IMMDeviceCollection {
@@ -305,11 +312,28 @@ impl IPropertyStore {
     }
 }
 
+/// Borrows a NUL-terminated UTF-16 `PCWSTR` without its trailing NUL, or `None` if null.
+///
+/// # Safety
+/// If non-null, `ptr` must point to a valid NUL-terminated UTF-16 string for `'a`.
+unsafe fn pcwstr_slice<'a>(ptr: PCWSTR) -> Option<&'a [u16]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    // SAFETY: Caller guarantees `ptr` points to a valid NUL-terminated UTF-16 string.
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `len` stops before the terminating NUL within the same allocation.
+    Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+}
+
 /// Lock-free callbacks invoked by Windows on `IMMNotificationClient` events.
 pub(crate) trait NotificationHandler: Send + Sync + 'static {
-    fn on_device_state_changed(&self, _state: DEVICE_STATE) {}
+    fn on_device_state_changed(&self, _device_id: Option<&[u16]>, _state: DEVICE_STATE) {}
     fn on_device_added(&self) {}
-    fn on_device_removed(&self) {}
+    fn on_device_removed(&self, _device_id: Option<&[u16]>) {}
     fn on_default_device_changed(&self, _flow: EDataFlow, _role: ERole) {}
 }
 
@@ -359,15 +383,17 @@ impl<H: NotificationHandler> NotificationClientCom<H> {
 
     unsafe extern "system" fn on_state(
         this: *mut c_void,
-        _: PCWSTR,
+        device_id: PCWSTR,
         state: DEVICE_STATE,
     ) -> HResult {
         if this.is_null() {
             return HResult::E_POINTER;
         }
         ffi_guard(|| {
-            let base = unsafe { &*base_from_slot::<Self, 0>(this) };
-            base.handler.on_device_state_changed(state);
+            // SAFETY: `this` is a live slot-0 COM server pointer and Windows guarantees
+            // `device_id` is null or NUL-terminated UTF-16 for the duration of this callback.
+            let (base, id) = unsafe { (&*base_from_slot::<Self, 0>(this), pcwstr_slice(device_id)) };
+            base.handler.on_device_state_changed(id, state);
             Ok(())
         })
     }
@@ -383,13 +409,15 @@ impl<H: NotificationHandler> NotificationClientCom<H> {
         })
     }
 
-    unsafe extern "system" fn on_removed(this: *mut c_void, _: PCWSTR) -> HResult {
+    unsafe extern "system" fn on_removed(this: *mut c_void, device_id: PCWSTR) -> HResult {
         if this.is_null() {
             return HResult::E_POINTER;
         }
         ffi_guard(|| {
-            let base = unsafe { &*base_from_slot::<Self, 0>(this) };
-            base.handler.on_device_removed();
+            // SAFETY: `this` is a live slot-0 COM server pointer and Windows guarantees
+            // `device_id` is null or NUL-terminated UTF-16 for the duration of this callback.
+            let (base, id) = unsafe { (&*base_from_slot::<Self, 0>(this), pcwstr_slice(device_id)) };
+            base.handler.on_device_removed(id);
             Ok(())
         })
     }

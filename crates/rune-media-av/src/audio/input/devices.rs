@@ -82,6 +82,9 @@ impl AudioInputDevice {
 /// Returns an empty list on web (`wasm32`), unsupported platforms, or headless hosts with no
 /// active audio capture hardware. Devices are normalized and sorted with the default input first.
 pub fn list_audio_input_devices() -> Vec<AudioInputDevice> {
+    if let Some(fake) = super::super::fake_devices::installed_fake_inputs() {
+        return fake;
+    }
     normalize_input_devices(platform::list_devices())
 }
 
@@ -95,6 +98,10 @@ pub fn list_audio_input_devices() -> Vec<AudioInputDevice> {
 pub fn list_audio_input_devices_async(
     callback: impl FnOnce(Result<Vec<AudioInputDevice>, AudioInputError>) + Send + 'static,
 ) {
+    if let Some(fake) = super::super::fake_devices::installed_fake_inputs() {
+        callback(Ok(fake));
+        return;
+    }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"))]
     {
         super::web::list_devices_async(Box::new(callback));
@@ -164,7 +171,7 @@ pub(crate) fn normalize_input_devices(raw: Vec<AudioInputDevice>) -> Vec<AudioIn
     out
 }
 
-pub(super) fn clean_device_string(raw: &str) -> String {
+pub(crate) fn clean_device_string(raw: &str) -> String {
     if !raw.as_bytes().contains(&0) {
         return raw.trim().to_owned();
     }

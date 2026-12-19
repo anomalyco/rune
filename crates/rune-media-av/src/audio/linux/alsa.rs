@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{dlopen_library, dlsym_fn, dlsym_opt};
+use super::{DlHandle, dlsym_fn, dlsym_opt, sanitize_c_string};
 use crate::audio::{AudioBackend, SampleFormat, SinkDevice, SinkError, ValidatedSpec};
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::sync::OnceLock;
@@ -80,11 +80,12 @@ pub(in crate::audio) fn alsa_fns() -> Result<AlsaFns, String> {
 }
 
 fn load_api() -> Result<AlsaFns, String> {
-    let handle = dlopen_library(c"libasound.so.2")?;
+    let lib = DlHandle::open(c"libasound.so.2")?;
+    let handle = lib.as_ptr();
     // SAFETY: `handle` was loaded from `libasound.so.2` and each symbol matches its documented
     // ALSA C ABI signature in `alsa/control.h`, `alsa/pcm.h`, and `alsa/error.h`.
-    unsafe {
-        Ok(AlsaFns {
+    let api = unsafe {
+        AlsaFns {
             open: dlsym_fn(handle, c"snd_pcm_open")?,
             close: dlsym_fn(handle, c"snd_pcm_close")?,
             set_params: dlsym_fn(handle, c"snd_pcm_set_params")?,
@@ -99,8 +100,10 @@ fn load_api() -> Result<AlsaFns, String> {
             free_hint: dlsym_opt(handle, c"snd_device_name_free_hint"),
             get_hint: dlsym_opt(handle, c"snd_device_name_get_hint"),
             strerror: dlsym_opt(handle, c"snd_strerror"),
-        })
-    }
+        }
+    };
+    lib.leak();
+    Ok(api)
 }
 
 pub(super) fn alsa_format(format: SampleFormat) -> c_int {
@@ -148,18 +151,28 @@ impl Drop for AlsaSink {
     }
 }
 
-pub(super) fn open(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, String> {
-    let api = alsa_fns()?;
-    AlsaSink::open_with_api(api, spec).map(|sink| Box::new(sink) as Box<dyn SinkDevice>)
+pub(super) fn open_with_code(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, (bool, String)> {
+    let api = alsa_fns().map_err(|msg| (false, msg))?;
+    AlsaSink::open_with_api_code(api, spec).map(|sink| Box::new(sink) as Box<dyn SinkDevice>)
 }
 
 impl AlsaSink {
+    #[cfg(test)]
     pub(super) fn open_with_api(api: AlsaFns, spec: &ValidatedSpec) -> Result<Self, String> {
+        Self::open_with_api_code(api, spec).map_err(|(_, msg)| msg)
+    }
+
+    pub(super) fn open_with_api_code(
+        api: AlsaFns,
+        spec: &ValidatedSpec,
+    ) -> Result<Self, (bool, String)> {
+        let dev = sanitize_c_string(spec.device_id.as_deref().unwrap_or("default"), "default");
         let mut handle: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `&mut handle` is a valid out-pointer and `"default"` is NUL-terminated.
-        let rc = unsafe { (api.open)(&mut handle, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) };
+        // SAFETY: `&mut handle` is a valid out-pointer and `dev` is NUL-terminated.
+        let rc = unsafe { (api.open)(&mut handle, dev.as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) };
         if rc < 0 || handle.is_null() {
-            return Err(alsa_error(api, rc));
+            let not_found = rc == -libc::ENOENT || rc == -libc::ENODEV;
+            return Err((not_found, alsa_error(api, rc)));
         }
         // SAFETY: `handle` was opened above and is closed immediately if `set_params` fails.
         let set_rc = unsafe {
@@ -178,7 +191,7 @@ impl AlsaSink {
             unsafe {
                 let _ = (api.close)(handle);
             }
-            return Err(alsa_error(api, set_rc));
+            return Err((false, alsa_error(api, set_rc)));
         }
         Ok(Self {
             api,

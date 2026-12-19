@@ -4,89 +4,26 @@
 #![allow(unsafe_code)]
 
 use super::super::coreaudio::{
-    AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
-    AudioObjectPropertyAddress, AudioObjectRemovePropertyListener, AudioQueueAllocateBuffer,
-    AudioQueueBuffer, AudioQueueDispose, AudioQueueEnqueueBuffer, AudioQueueNewInput,
-    AudioQueueSetProperty, AudioQueueStart, AudioQueueStop, AudioStreamBasicDescription,
-    K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE, K_AUDIO_FORMAT_FLAG_IS_FLOAT,
-    K_AUDIO_FORMAT_FLAG_IS_PACKED, K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE,
+    AudioObjectAddPropertyListener, AudioObjectPropertyAddress, AudioObjectRemovePropertyListener,
+    AudioQueueAllocateBuffer, AudioQueueBuffer, AudioQueueDispose, AudioQueueEnqueueBuffer,
+    AudioQueueNewInput, AudioQueueStart, AudioQueueStop, AudioStreamBasicDescription,
+    K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID,
+    K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED,
+    K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE, K_AUDIO_OBJECT_PROPERTY_NAME,
     K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT, K_AUDIO_OBJECT_SYSTEM_OBJECT, NUM_AUDIO_QUEUE_BUFFERS,
-    default_device_id, is_device_alive, read_nominal_sample_rate, read_stream_channels,
+    default_device_id, enumerate_audio_device_ids, find_device_id_by_uid, is_device_alive,
+    read_cfstring_property, read_nominal_sample_rate, read_stream_channels,
+    set_queue_current_device,
 };
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
-const K_AUDIO_DEVICE_PROPERTY_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
-const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = u32::from_be_bytes(*b"lnam");
-const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-const K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE: u32 = u32::from_be_bytes(*b"aqcd");
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(cf: *const c_void);
-    fn CFStringGetLength(s: *const c_void) -> isize;
-    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
-    fn CFStringGetCString(s: *const c_void, buf: *mut c_char, buf_size: isize, encoding: u32) -> u8;
-    fn CFStringCreateWithBytes(
-        alloc: *const c_void,
-        bytes: *const u8,
-        num_bytes: isize,
-        encoding: u32,
-        is_external: u8,
-    ) -> *const c_void;
-}
-
 thread_local! {
     static IN_AUDIO_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn cfstring_to_rust_and_release(cf: *const c_void) -> Option<String> {
-    if cf.is_null() {
-        return None;
-    }
-    // SAFETY: `cf` is a non-null owned `CFStringRef` returned by CoreAudio.
-    let result = unsafe {
-        let len = CFStringGetLength(cf);
-        let max_bytes = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
-        if max_bytes <= 0 {
-            None
-        } else {
-            let mut buf = vec![0u8; max_bytes as usize];
-            let ok = CFStringGetCString(
-                cf,
-                buf.as_mut_ptr().cast::<c_char>(),
-                max_bytes,
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            if ok != 0 {
-                CStr::from_ptr(buf.as_ptr().cast::<c_char>()).to_str().ok().map(str::to_owned)
-            } else {
-                None
-            }
-        }
-    };
-    // SAFETY: Balances the +1 retain count from `AudioObjectGetPropertyData`.
-    unsafe { CFRelease(cf) };
-    result
-}
-
-fn read_cfstring_property(object: u32, selector: u32) -> Option<String> {
-    let address = AudioObjectPropertyAddress::global(selector);
-    let mut cf: *const c_void = std::ptr::null();
-    let mut size = size_of::<*const c_void>() as u32;
-    // SAFETY: `address` is valid and `size` matches the pointer-sized out-buffer.
-    let status = unsafe {
-        AudioObjectGetPropertyData(object, &address, 0, std::ptr::null(), &mut size, (&raw mut cf).cast())
-    };
-    if status != 0 {
-        return None;
-    }
-    cfstring_to_rust_and_release(cf)
 }
 
 pub(crate) fn default_input_device_id() -> Option<u32> {
@@ -95,45 +32,7 @@ pub(crate) fn default_input_device_id() -> Option<u32> {
 
 /// Resolves a CoreAudio `AudioDeviceID` for an input device UID, if present and active.
 pub(crate) fn find_input_device_id(uid: &str) -> Option<u32> {
-    for device_id in enumerate_audio_device_ids() {
-        if read_stream_channels(device_id, K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT) == 0 {
-            continue;
-        }
-        if read_cfstring_property(device_id, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID).as_deref() == Some(uid) {
-            return Some(device_id);
-        }
-    }
-    None
-}
-
-fn enumerate_audio_device_ids() -> Vec<u32> {
-    let address = AudioObjectPropertyAddress::global(K_AUDIO_HARDWARE_PROPERTY_DEVICES);
-    let mut size = 0u32;
-    // SAFETY: Queries total byte size of the CoreAudio device ID array.
-    let status = unsafe {
-        AudioObjectGetPropertyDataSize(K_AUDIO_OBJECT_SYSTEM_OBJECT, &address, 0, std::ptr::null(), &mut size)
-    };
-    if status != 0 || size == 0 {
-        return Vec::new();
-    }
-    let count = (size as usize) / size_of::<u32>();
-    let mut ids = vec![0u32; count];
-    // SAFETY: `ids` has capacity for `count` `u32` device IDs (`size` bytes).
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            K_AUDIO_OBJECT_SYSTEM_OBJECT,
-            &address,
-            0,
-            std::ptr::null(),
-            &mut size,
-            ids.as_mut_ptr().cast::<c_void>(),
-        )
-    };
-    if status != 0 {
-        return Vec::new();
-    }
-    ids.truncate((size as usize) / size_of::<u32>());
-    ids
+    find_device_id_by_uid(uid, K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT)
 }
 
 pub(super) fn list_devices() -> Vec<AudioInputDevice> {
@@ -574,34 +473,19 @@ pub(super) fn open_stream(
     // Pin the queue to the exact resolved device UID (including default-device opens) so a
     // concurrent default-input switch before `AudioQueueNewInput` cannot bind a different device
     // than the one `InputDeviceListeners` monitors.
-    // SAFETY: Creates a temporary UTF-8 `CFStringRef` and assigns it as the queue's device.
-    let cf_uid = unsafe {
-        CFStringCreateWithBytes(
-            std::ptr::null(),
-            resolved_uid.as_ptr(),
-            resolved_uid.len() as isize,
-            K_CF_STRING_ENCODING_UTF8,
-            0,
-        )
-    };
-    if cf_uid.is_null() {
-        return Err(AudioInputError::OpenFailed("couldn't allocate CoreFoundation device UID".to_owned()));
-    }
-    // SAFETY: Sets `kAudioQueueProperty_CurrentDevice` using a pointer to the `CFStringRef`.
-    let prop_status = unsafe {
-        AudioQueueSetProperty(
-            queue,
-            K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE,
-            (&raw const cf_uid).cast::<c_void>(),
-            size_of::<*const c_void>() as u32,
-        )
-    };
-    // SAFETY: Releases the temporary `CFStringRef`.
-    unsafe { CFRelease(cf_uid) };
-    if prop_status != 0 {
-        return Err(AudioInputError::DeviceNotFound(format!(
-            "couldn't bind audio queue to device '{resolved_uid}' (OSStatus {prop_status})"
-        )));
+    // SAFETY: `queue` is a live `AudioQueueRef` owned by `opening`.
+    match unsafe { set_queue_current_device(queue, &resolved_uid) } {
+        Ok(()) => {}
+        Err(None) => {
+            return Err(AudioInputError::OpenFailed(
+                "couldn't allocate CoreFoundation device UID".to_owned(),
+            ));
+        }
+        Err(Some(prop_status)) => {
+            return Err(AudioInputError::DeviceNotFound(format!(
+                "couldn't bind audio queue to device '{resolved_uid}' (OSStatus {prop_status})"
+            )));
+        }
     }
 
     let buffer_bytes = frames_per_buf.saturating_mul(bytes_per_frame);
