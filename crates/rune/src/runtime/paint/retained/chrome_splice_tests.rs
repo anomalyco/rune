@@ -749,3 +749,224 @@ fn close_ineligible_memo_for_auto_matches_env_and_digest_across_unrelated_commit
     assert_ne!(rt.core().close_ineligible_memo_digest(vp_idx), digest);
     assert_eq!(rt.core().close_ineligible_memo_for_auto(vp_idx), None);
 }
+
+#[test]
+fn motion_blocks_open_skips_retained_retry_during_live_width_and_frame_springs() {
+    use super::keep::BASE_CAPTURE_SLOT;
+    use crate::runtime::AnimSource;
+    use crate::{ScrollFade, row};
+
+    const ID: RetainedLayerId = RetainedLayerId(47);
+    struct State {
+        side_w: Live<f32>,
+        open: bool,
+        use_live_width: bool,
+        overlap: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let side = if s.use_live_width {
+            el().key("side").live_width(s.side_w.smooth(Spring::new(0.15, 0.0))).h_full()
+        } else {
+            el().key("side").w(if s.open { 140.0 } else { 40.0 }).h_full()
+        };
+        let mut vp = col()
+            .key("vp")
+            .grow(1.0)
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(ScrollFade::strength(16.0))
+            .child(el().key("a").w_full().h(500.0).fill(BOX_BG));
+        if s.overlap {
+            vp = vp.child(
+                el().key("b").absolute(20.0, 10.0).size(120.0, 200.0).radius(8.0).fill(THUMB_C),
+            );
+        }
+        let spec = RetainedLayerSpec::new(ID)
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 800.0), 0.0));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(row().w_full().h_full().child(side).child(vp.retained_layer(spec)))
+    }
+    let has_memo = |rt: &Runtime<State>| {
+        rt.core()
+            .paint
+            .keep
+            .or_init()
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .any(|m| m.id == ID)
+    };
+    let retries = |rt: &Runtime<State>| rt.core().paint.keep.or_init().stats.retained_retry_frames;
+    let mk = |side_w, use_live_width, overlap| {
+        Runtime::new(
+            State { side_w, open: false, use_live_width, overlap },
+            view,
+            (360.0, 200.0),
+            Env::new(true, 1.0),
+        )
+    };
+
+    // 1. Overlapping rounded child under root `scroll_fade` triggers a single `RetainedRetry`
+    //    (`paintPasses = 2`) at rest, then stays on open-time pass-through (`paintPasses = 1`,
+    //    `0` additional retries, no stale memo) on every tick of a `live_width` spring.
+    let side_w = Live::new(40.0_f32);
+    let mut rt_bad = mk(side_w.clone(), true, true);
+    let _ = rt_bad.frame(0.0);
+    assert_eq!(rt_bad.core().last_frame_paint_passes(), 2);
+    assert_eq!(retries(&rt_bad), 1);
+
+    side_w.set(140.0);
+    let mut live_frames = 0usize;
+    for _ in 0..300 {
+        let animating = rt_bad.frame(1.0 / 60.0);
+        if rt_bad.core().frame.live_size_springs {
+            live_frames += 1;
+            assert_eq!(rt_bad.core().last_frame_paint_passes(), 1);
+            assert_eq!(retries(&rt_bad), 1);
+            assert!(rt_bad.present_layer_content(ID).is_none());
+            assert!(!has_memo(&rt_bad));
+        }
+        if !animating {
+            break;
+        }
+    }
+    assert!(live_frames >= 5, "expected live_width spring frames, got {live_frames}");
+
+    // 2. Layout `prop::FRAME` spring on the scrollport itself also skips `RetainedRetry`.
+    let mut rt_frame = mk(Live::new(40.0_f32), false, true);
+    let _ = rt_frame.frame(0.0);
+    assert_eq!(retries(&rt_frame), 1);
+    let vp_id =
+        rt_frame.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    rt_frame.update(|s, _| s.open = true);
+    let mut frame_ticks = 0usize;
+    for _ in 0..300 {
+        let animating = rt_frame.frame(1.0 / 60.0);
+        if rt_frame.core().scene.store().is_moving(vp_id, rune_motion::prop::FRAME) {
+            frame_ticks += 1;
+            assert_eq!(rt_frame.core().last_frame_paint_passes(), 1);
+            assert_eq!(retries(&rt_frame), 1);
+        }
+        if !animating {
+            break;
+        }
+    }
+    assert!(frame_ticks >= 3, "expected prop::FRAME spring ticks, got {frame_ticks}");
+
+    // 3. Eligible scrollport passes through on `BASE_CAPTURE_SLOT` during `live_width` spring
+    //    motion (disarming cleanly if already armed), writes no `close_ineligible` memo, and
+    //    immediately re-arms `PoseOnly` once the spring and `AnimSource::LIVE` settle.
+    let ok_w = Live::new(40.0_f32);
+    let mut rt_ok = mk(ok_w.clone(), true, false);
+    let _ = rt_ok.frame(0.0);
+    assert!(rt_ok.present_arm_pose_headless([360, 200]).is_ok());
+    let vp_idx =
+        rt_ok.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
+
+    ok_w.set(140.0);
+    let mut ok_frames = 0usize;
+    for _ in 0..300 {
+        let animating = rt_ok.frame(1.0 / 60.0);
+        if rt_ok.core().frame.live_size_springs {
+            ok_frames += 1;
+            assert_eq!(rt_ok.core().last_frame_paint_passes(), 1);
+            assert_eq!(retries(&rt_ok), 0);
+            assert!(rt_ok.present_layer_content(ID).is_none());
+            assert!(rt_ok.core().paint.present.as_deref().unwrap().armed_pose_layer().is_none());
+            assert_eq!(
+                rt_ok.core().paint.keep.or_init().recs[vp_idx].capture_slot(),
+                BASE_CAPTURE_SLOT
+            );
+            assert!(!has_memo(&rt_ok));
+        }
+        if !animating {
+            break;
+        }
+    }
+    assert!(ok_frames >= 5);
+    assert!(!rt_ok.core().frame.live_size_springs);
+    assert!(!has_memo(&rt_ok));
+    assert!(rt_ok.present_arm_pose_headless([360, 200]).is_ok());
+
+    rt_ok.core_mut().motion.add_anim_sources(AnimSource::LIVE);
+    rt_ok.core_mut().build();
+    assert!(rt_ok.present_layer_content(ID).is_none());
+    assert!(!has_memo(&rt_ok));
+    let cleared = rt_ok.core().motion.anim_sources() & !AnimSource::LIVE;
+    rt_ok.core_mut().motion.set_anim_sources(cleared);
+    rt_ok.core_mut().build();
+    assert!(rt_ok.present_arm_pose_headless([360, 200]).is_ok());
+    assert_eq!(retries(&rt_ok), 0);
+}
+
+#[test]
+fn open_motion_gate_preserves_overlay_chrome_opacity_track_exemption() {
+    use crate::present::{FallbackReason, LayerTraits};
+    use crate::runtime::AnimSource;
+
+    const ID: RetainedLayerId = RetainedLayerId(44);
+    let mut rt = Runtime::new(
+        ThumbOnlyBar::new(true),
+        thumb_only_view,
+        (260.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let node_id =
+        |k: &str| rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    let (track_id, row_id) = (node_id("scroll-bar"), node_id("to-r-0"));
+    let seed_stale_memo = |rt: &mut Runtime<Rc<ThumbOnlyBar>>| {
+        rt.core_mut().record_close_ineligible_memo(
+            ID,
+            [0.0, 0.0],
+            [200.0, 140.0],
+            LayerTraits::SUPPORTED_2D,
+            FallbackReason::StickyOverlap,
+        );
+        rt.core().record_close_memo_digest(ID, 0xdead, 0xbeef);
+    };
+    let linear = Anim::new(rune_motion::Curve::linear(0.2));
+
+    // Overlay scrollbar opacity fade alone stays exempt from `AnimSource::TRACKS` even when a
+    // stale `close_ineligible` memo is evicted on the same build.
+    rt.core_mut().scene.animate(track_id, rune_motion::prop::OPACITY, 1.0, linear);
+    seed_stale_memo(&mut rt);
+    rt.core_mut().motion.add_anim_sources(AnimSource::TRACKS);
+    rt.core_mut().paint.present.as_deref_mut().unwrap().request_lazy_pose_arm();
+    rt.core_mut().build();
+    assert!(rt.present_arm_pose_headless([260, 190]).is_ok());
+
+    // Any non-chrome opacity track breaks the exemption once a stale memo is evicted.
+    rt.core_mut().scene.animate(row_id, rune_motion::prop::OPACITY, 0.5, linear);
+    seed_stale_memo(&mut rt);
+    rt.core_mut().paint.present.as_deref_mut().unwrap().request_lazy_pose_arm();
+    rt.core_mut().build();
+    assert!(rt.present_layer_content(ID).is_none());
+    assert!(
+        rt.core()
+            .paint
+            .keep
+            .or_init()
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .all(|m| m.id != ID)
+    );
+
+    // `AnimSource::LIVE` still passes through even when only overlay chrome opacity is animating.
+    rt.core_mut().scene.snap(row_id, rune_motion::prop::OPACITY, 1.0);
+    rt.core_mut().motion.add_anim_sources(AnimSource::LIVE);
+    rt.core_mut().paint.present.as_deref_mut().unwrap().request_lazy_pose_arm();
+    rt.core_mut().build();
+    assert!(rt.present_layer_content(ID).is_none());
+
+    let cleared = rt.core().motion.anim_sources() & !(AnimSource::TRACKS | AnimSource::LIVE);
+    rt.core_mut().motion.set_anim_sources(cleared);
+    rt.core_mut().paint.present.as_deref_mut().unwrap().request_lazy_pose_arm();
+    rt.core_mut().build();
+    assert!(rt.present_arm_pose_headless([260, 190]).is_ok());
+}

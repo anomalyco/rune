@@ -10,14 +10,15 @@ use rune_paint::Kind;
 
 use super::keep::{ACTIVE_CAPTURE_SLOT, BASE_CAPTURE_SLOT, CloseIneligibleMemo};
 use super::virtual_window::auto_retained_layer_id;
+use super::wheel_pose::guard::{IMMEDIATE_ARM_BLOCK_ANIM_SOURCES, pose_blocking_anim_sources};
 use super::{stick_bottom_blocks_pose, stick_bottom_eval_y};
 use crate::el::ClipAxes;
 use crate::present::{
     CapturedLayer, ClipProvenance, FallbackPose, FallbackReason, LayerTraits, OpenRetainedCapture,
     PaintedCoverage, RetainedLayerId, RetainedLayerSpec,
 };
-use crate::runtime::RuntimeCore;
 use crate::runtime::motion::props::{P_BRIGHTNESS, P_ROTATE_X, P_ROTATE_Y, P_SCALE};
+use crate::runtime::{AnimSource, RuntimeCore};
 use crate::runtime::paint::keep::{
     RANGE_DROP, RANGE_HELP, RANGE_HITS, RANGE_OVERLAY, RANGE_WHEEL,
 };
@@ -50,6 +51,89 @@ fn scroll_chrome_sibling_tag(key: Option<&str>) -> Option<u64> {
     force_isolated: false,
     has_active_motion: false,
 };
+
+#[inline]
+fn has_close_ineligible_memo(rt: &RuntimeCore, id: RetainedLayerId) -> bool {
+    rt.paint
+        .keep
+        .get()
+        .is_some_and(|k| k.retained.close_ineligible.iter().flatten().any(|m| m.id == id))
+}
+
+#[inline]
+fn viewport_or_ancestor_frame_moving(rt: &RuntimeCore, node_index: usize) -> bool {
+    let store = rt.scene.store();
+    let mut cur = Some(node_index);
+    while let Some(idx) = cur {
+        let Some(node) = rt.tree.nodes.get(idx) else {
+            break;
+        };
+        if store.is_moving(node.id, prop::FRAME) {
+            return true;
+        }
+        cur = node.parent();
+    }
+    false
+}
+
+/// Returns `true` when active `PoseOnly`-blocking motion (a strict subset of
+/// `prepare_pose_arm_staging`'s `IMMEDIATE_ARM_BLOCK_ANIM_SOURCES` veto) ensures a stationary
+/// scrollport cannot arm on this frame, avoiding doomed speculative overscan captures and
+/// `RetainedRetry` second passes.
+///
+/// Because `step_motion` refreshes `motion.anim_sources()` after `build()`, this also reads the
+/// current frame's `live_size_springs` and moving `prop::FRAME` tracks on `node_index` or its
+/// ancestors (catching frame 1 of panel/layout springs without suppressing unrelated descendant or
+/// sibling tracks unless `close_ineligible_memo` was just evicted).
+#[inline]
+fn pose_arm_motion_blocks_open(
+    rt: &RuntimeCore,
+    node_index: usize,
+    evicted_close_memo: bool,
+) -> bool {
+    if rt.time_scale <= 0.0 {
+        return false;
+    }
+    let store = rt.scene.store();
+    let tracks_moving = store.running() && store.waiting_until().is_none();
+    if tracks_moving
+        && (rt.frame.live_size_springs || viewport_or_ancestor_frame_moving(rt, node_index))
+    {
+        return true;
+    }
+    let needed = if evicted_close_memo {
+        IMMEDIATE_ARM_BLOCK_ANIM_SOURCES
+    } else {
+        AnimSource::LIVE
+    };
+    let raw_sources = rt.motion.anim_sources();
+    if (raw_sources & needed) == 0 {
+        return false;
+    }
+    let now_clock = rt.now_clock();
+    let chrome_fade = evicted_close_memo && (raw_sources & AnimSource::TRACKS) != 0 && {
+        let vp_id = rt.tree.nodes.get(node_index).map(|n| n.id);
+        let armed_or_single = rt.paint.present.as_deref().and_then(|b| {
+            let vp_id = vp_id?;
+            b.pose_state()
+                .armed_or_pending()
+                .filter(|a| a.root_node == vp_id)
+                .and_then(|a| a.scroll_chrome)
+                .or_else(|| {
+                    (b.contents.len() == 1 && b.contents[0].root_node == vp_id)
+                        .then(|| b.contents[0].scroll_chrome)
+                        .flatten()
+                })
+        });
+        armed_or_single.is_some_and(|c| rt.only_chrome_opacity_tracks_active(c))
+            || super::chrome::fade::only_viewport_chrome_opacity_tracks_active(
+                rt, node_index, now_clock,
+            )
+    };
+    let blocking = pose_blocking_anim_sources(rt, now_clock, chrome_fade, true)
+        & IMMEDIATE_ARM_BLOCK_ANIM_SOURCES;
+    (blocking & needed) != 0
+}
 
 impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     /// Returns `true` when a real scrollport (`node.scroll.is_some()`) has no active presenter
@@ -607,7 +691,10 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             .present
             .as_deref()
             .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
+        let had_close_memo = has_close_ineligible_memo(self, spec.id);
         let close_memo = self.close_ineligible_memo(spec.id, baked_offset, node_index);
+        let evicted_close_memo =
+            had_close_memo && close_memo.is_none() && !has_close_ineligible_memo(self, spec.id);
         let scroll_delta_zero = early_fallback.is_none()
             || self
                 .paint
@@ -618,19 +705,33 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             || has_baked
             || !scroll_delta_zero
             || !self.retained_presenter_scroll_idle(spec)
-            || !(early_fallback.is_some()
-                || close_memo.is_some()
-                || forced_retry
-                || has_pose_blocking_descendants
-                || layer_depth > 0
-                || self.scroll_chrome_blocks_open(node_index)
-                || self.scroll_threshold_blocks_open(node_index))
+        {
+            return false;
+        }
+        let structurally_blocked = early_fallback.is_some()
+            || close_memo.is_some()
+            || forced_retry
+            || has_pose_blocking_descendants
+            || layer_depth > 0;
+        let motion_blocks = !structurally_blocked
+            && pose_arm_motion_blocks_open(self, node_index, evicted_close_memo);
+        if !structurally_blocked
+            && !motion_blocks
+            && !self.scroll_chrome_blocks_open(node_index)
+            && !self.scroll_threshold_blocks_open(node_index)
         {
             return false;
         }
         let (traits, reason) = match early_fallback {
             Some(reason) => (detected, reason),
-            None => close_memo.unwrap_or((LayerTraits::SUPPORTED_2D, FallbackReason::StickyOverlap)),
+            None => close_memo.unwrap_or((
+                LayerTraits::SUPPORTED_2D,
+                if motion_blocks {
+                    FallbackReason::LiveReflow
+                } else {
+                    FallbackReason::StickyOverlap
+                },
+            )),
         };
         let bridge = self.ensure_present_bridge_inner(false);
         bridge.frame_captures.push(CapturedLayer::Fallback {
