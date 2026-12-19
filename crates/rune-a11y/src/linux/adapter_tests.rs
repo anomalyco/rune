@@ -420,6 +420,8 @@ fn atspi_interfaces_expose_pascal_case_properties_and_skip_unsupported_in_get_al
 
     let val_iface = ValueInterface::new(adapter.platform_node(NodeId(1)));
     assert_eq!(val_iface.get_property("CurrentValue").unwrap().unwrap(), Value::F64(0.5));
+    assert_eq!(val_iface.get_property("Text").unwrap().unwrap(), Value::Str(String::new()));
+    assert!(val_iface.set_property("Text", Value::Str("50%".into())).is_none());
     val_iface.set_property("CurrentValue", Value::F64(0.75)).unwrap().unwrap();
 
     // ImageInterface & DocumentInterface omit NotSupported properties from GetAll.
@@ -446,6 +448,7 @@ fn atspi_interfaces_expose_pascal_case_properties_and_skip_unsupported_in_get_al
     val_iface.introspect_xml(&mut val_xml);
     assert!(val_xml.contains(r#"<property name="CurrentValue" type="d" access="readwrite"/>"#));
     assert!(val_xml.contains(r#"<property name="MinimumValue" type="d" access="read"/>"#));
+    assert!(val_xml.contains(r#"<property name="Text" type="s" access="read"/>"#));
 
     let mut node_xml = String::new();
     node_iface.introspect_xml(&mut node_xml);

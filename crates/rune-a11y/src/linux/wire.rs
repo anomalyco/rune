@@ -694,6 +694,7 @@ pub(crate) enum Property {
     Parent(NodeIdOrRoot),
     Role(AtspiRole),
     Value(f64),
+    ValueText(String),
 }
 
 #[derive(Debug)]

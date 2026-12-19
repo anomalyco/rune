@@ -27,5 +27,7 @@ mod long_text_tests;
 mod node_tests;
 #[cfg(test)]
 mod table_tests;
+#[cfg(test)]
+mod value_tests;
 
 pub use adapter::Adapter;

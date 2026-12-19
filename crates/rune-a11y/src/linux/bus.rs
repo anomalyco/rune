@@ -242,10 +242,12 @@ impl Bus {
                     Property::Description(_) => "accessible-description",
                     Property::Parent(_) => "accessible-parent",
                     Property::Role(_) => "accessible-role",
-                    Property::Value(_) => "accessible-value",
+                    Property::Value(_) | Property::ValueText(_) => "accessible-value",
                 };
                 let any_data = match property {
-                    Property::Name(value) | Property::Description(value) => Value::Str(value),
+                    Property::Name(value)
+                    | Property::Description(value)
+                    | Property::ValueText(value) => Value::Str(value),
                     Property::Parent(parent) => {
                         let parent = match parent {
                             NodeIdOrRoot::Node(node) => ObjectId::Node { adapter: adapter_id, node },

@@ -20,6 +20,18 @@ use super::wire::{
 
 pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
 
+fn is_range_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Meter
+            | Role::ProgressIndicator
+            | Role::ScrollBar
+            | Role::Slider
+            | Role::SpinButton
+            | Role::Splitter
+    )
+}
+
 impl NodeWrapper<'_> {
     pub(crate) fn name(&self) -> Option<String> {
         if self.0.label_comes_from_value() {
@@ -320,6 +332,9 @@ impl NodeWrapper<'_> {
                     .to_string(),
             );
         }
+        if let Some(value_text) = self.value_text() {
+            attributes.insert("valuetext", value_text.to_string());
+        }
         attributes
     }
 
@@ -509,6 +524,16 @@ impl NodeWrapper<'_> {
         self.0.numeric_value().filter(|v| v.is_finite())
     }
 
+    pub(crate) fn value_text(&self) -> Option<&str> {
+        if self.0.is_password_input() || self.0.label_comes_from_value() {
+            return None;
+        }
+        if !(self.supports_value() || (is_range_role(self.0.role()) && !self.supports_text())) {
+            return None;
+        }
+        self.0.raw_value().filter(|s| !s.is_empty())
+    }
+
     pub(crate) fn notify_changes(
         &self,
         window_bounds: &WindowBounds,
@@ -573,12 +598,21 @@ impl NodeWrapper<'_> {
         if role != old.role() {
             adapter.emit_object_event(self.id(), ObjectEvent::PropertyChanged(Property::Role(role)));
         }
-        if let Some(value) = self.current_value()
-            && Some(value) != old.current_value()
-        {
+        let value_text = self.value_text();
+        let value_text_changed = value_text != old.value_text();
+        if let Some(value) = self.current_value() {
+            if Some(value) != old.current_value() || value_text_changed {
+                adapter.emit_object_event(
+                    self.id(),
+                    ObjectEvent::PropertyChanged(Property::Value(value)),
+                );
+            }
+        } else if value_text_changed {
             adapter.emit_object_event(
                 self.id(),
-                ObjectEvent::PropertyChanged(Property::Value(value)),
+                ObjectEvent::PropertyChanged(Property::ValueText(
+                    value_text.unwrap_or_default().to_owned(),
+                )),
             );
         }
     }

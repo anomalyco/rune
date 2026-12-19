@@ -34,6 +34,7 @@ impl Interface for ValueInterface {
             "MaximumValue": "d" => self.node.maximum_value().map_err(self.map_err()),
             "MinimumIncrement": "d" => self.node.minimum_increment().map_err(self.map_err()),
             "CurrentValue": "d" => self.node.current_value().map_err(self.map_err()),
+            "Text": "s" => self.node.value_text().map_err(self.map_err()),
         },
         set: {
             "CurrentValue": Value::F64(value) => self.node.set_current_value(value).map_err(self.map_err()),
