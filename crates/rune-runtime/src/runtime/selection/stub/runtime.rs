@@ -139,6 +139,7 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        crate::runtime::api::clipboard::memory::register();
         self.edit.set_clipboard(clipboard.clone());
     }
 

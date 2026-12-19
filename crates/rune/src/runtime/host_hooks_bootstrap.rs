@@ -188,7 +188,9 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         #[cfg(any(not(target_arch = "wasm32"), feature = "headless", test))]
         url_scheme_dispatch_headless: crate::open_url::scheme::dispatch_headless,
         #[cfg(all(target_arch = "wasm32", not(any(feature = "headless", test))))]
-        url_scheme_dispatch_headless: |_, _| {},
+        url_scheme_dispatch_headless: |_, request| {
+            crate::open_url::scheme::dispatch_unsupported(request)
+        },
         #[cfg(feature = "desktop-shell")]
         open_path_native: crate::open_path::dispatch_path_native,
         #[cfg(feature = "desktop-shell")]

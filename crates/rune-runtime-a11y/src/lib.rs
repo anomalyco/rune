@@ -152,14 +152,6 @@ mod a11y_bootstrap {
         any(test, feature = "test-helpers"),
     ))]
     use rune_motion::NodeId;
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "accessibility",
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers"),
-    ))]
     use rune_runtime::runtime::hooks::grid::{
         GridA11yHooks, register_grid_a11y, register_grid_a11y_bootstrap,
     };
@@ -187,9 +179,9 @@ mod a11y_bootstrap {
             DEFAULT_EDIT_A11Y, EditA11yHooks, register_edit_a11y,
         };
 
-        // Keep `a11y_edit_set_value` on lean `wasm32` so browser-mirror `a11y_value` actions
-        // (`A11yAct::SetValue`) still edit focused fields; the remaining slots serve only
-        // native AccessKit-style tree walks, spelling, hashing, and fenced actions.
+        // Keep tree-snapshot and semantic-action slots active whenever `a11y-tree` is enabled
+        // (including `wasm32` without native `accessibility`); leave only the incremental
+        // OS-adapter fingerprint/hash slots at `DEFAULT_EDIT_A11Y` on lean `wasm32`.
         #[cfg_attr(
             all(
                 target_arch = "wasm32",
@@ -206,6 +198,21 @@ mod a11y_bootstrap {
         )]
         let mut hooks = EditA11yHooks {
             a11y_edit_set_value: crate::a11y::actions::edit_set_value,
+            a11y_edit_replace: crate::a11y::actions::edit_replace,
+            a11y_edit_select: crate::a11y::actions::edit_select,
+            a11y_field_display_misspelled: crate::a11y::text::field_display_misspelled,
+            a11y_field_display_misspelled_in_bands:
+                crate::a11y::text::field_display_misspelled_in_bands,
+            a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
+            a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
+            a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
+            a11y_field_selection: crate::a11y::text::field_selection_impl,
+            a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
+            a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
+            a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
+            a11y_input_props: crate::a11y::text::input_props_impl,
+            a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
+            a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
             ..DEFAULT_EDIT_A11Y
         };
         #[cfg(any(
@@ -217,25 +224,9 @@ mod a11y_bootstrap {
             any(test, feature = "test-helpers"),
         ))]
         {
-            hooks.a11y_edit_replace = crate::a11y::actions::edit_replace;
-            hooks.a11y_edit_select = crate::a11y::actions::edit_select;
-            hooks.a11y_field_display_misspelled = crate::a11y::text::field_display_misspelled;
-            hooks.a11y_field_display_misspelled_in_bands =
-                crate::a11y::text::field_display_misspelled_in_bands;
-            hooks.a11y_split_lines_for_spelling = crate::a11y::text::split_lines_for_spelling;
-            hooks.a11y_split_lines_for_spelling_with =
-                crate::a11y::text::split_lines_for_spelling_with;
-            hooks.a11y_field_select_bytes = crate::a11y::actions::field_select_bytes_impl;
             hooks.a11y_hash_input_node_print = crate::a11y::node::hash_input_node_print_impl;
             hooks.a11y_hash_input_text = crate::a11y::node::hash_input_text_impl;
-            hooks.a11y_field_selection = crate::a11y::text::field_selection_impl;
-            hooks.a11y_field_display_selection = crate::a11y::text::field_display_selection_impl;
-            hooks.a11y_input_drawn_text = crate::a11y::text::input_drawn_text_impl;
-            hooks.a11y_input_drawn_len = crate::a11y::text::input_drawn_len_impl;
-            hooks.a11y_input_props = crate::a11y::text::input_props_impl;
-            hooks.a11y_uses_long_field = crate::a11y::text::uses_long_field_impl;
             hooks.a11y_long_field_lines_box_print = crate::a11y::text::lines_box_print_impl;
-            hooks.a11y_long_field_build_lines_box = crate::a11y::text::build_lines_box_impl;
             hooks.a11y_hash_input_line_cache = crate::a11y::text::hash_input_line_cache_impl;
             hooks.a11y_focused_input_hash = crate::a11y::tree::focused_input_hash_impl;
             hooks.a11y_input_focus_hash = crate::a11y::tree::input_focus_hash_impl;
@@ -243,14 +234,6 @@ mod a11y_bootstrap {
         register_edit_a11y(hooks);
     }
 
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "accessibility",
-        feature = "headless",
-        feature = "devtools",
-        feature = "tooling",
-        any(test, feature = "test-helpers"),
-    ))]
     #[cold]
     #[inline(never)]
     fn install_grid_a11y_hooks() {
@@ -291,19 +274,13 @@ mod a11y_bootstrap {
         // Ensure companion sub-table bootstraps are published before `A11Y_HOOK`.
         #[cfg(feature = "text-edit")]
         rune_runtime::runtime::hooks::edit::register_edit_a11y_bootstrap(install_edit_a11y_hooks);
-        #[cfg(any(
-            not(target_arch = "wasm32"),
-            feature = "accessibility",
-            feature = "headless",
-            feature = "devtools",
-            feature = "tooling",
-            any(test, feature = "test-helpers"),
-        ))]
         register_grid_a11y_bootstrap(install_grid_a11y_hooks);
-        // Lean browser `wasm32` builds populate only the slots read by the web DOM mirror
-        // (`runtime::web::a11y`), live commit/input paths, and accessible-name/role queries,
-        // leaving native AccessKit-style tree sync/dump/audit/action and iOS text-line slots at
-        // `DEFAULT_A11Y` so LTO can dead-strip them.
+        // Whenever `a11y-tree` is enabled (including `wasm32` without native `accessibility`),
+        // keep platform-free tree snapshots, JSON serialization (when `json` is enabled), audits,
+        // semantic actions, and web DOM mirror hooks active. Only native OS-adapter activation,
+        // incremental sync/pacing, covered-window pacing, and iOS text-line slots stay at
+        // `DEFAULT_A11Y` on lean `wasm32` so LTO can dead-strip them; disabling `a11y-tree` skips
+        // this entire module and falls back to `DEFAULT_A11Y`.
         #[cfg_attr(
             all(
                 target_arch = "wasm32",
@@ -319,9 +296,18 @@ mod a11y_bootstrap {
             allow(unused_mut)
         )]
         let mut hooks = A11yHooks {
+            accessibility_tree: crate::a11y::tree::accessibility_tree,
+            #[cfg(any(feature = "json", any(test, feature = "test-helpers")))]
+            accessibility_json: crate::a11y::tree::accessibility_json,
+            audit: crate::a11y::audit::audit,
+            audit_redacted: crate::a11y::audit::audit_redacted,
+            action: crate::a11y::actions::action,
+            action_fenced: crate::a11y::actions::action_fenced,
+            set_scroll_offset_fenced: crate::a11y::actions::set_scroll_offset_fenced,
             verify_queued_fence: crate::a11y::actions::verify_queued_fence,
             action_ancestor: crate::a11y::actions::action_ancestor,
             queue_delegate: crate::a11y::actions::queue_delegate,
+            accessibility_action: crate::a11y::actions::accessibility_action,
             run_action: crate::a11y::actions::run,
             role: crate::a11y::node::role,
             #[cfg(any(
@@ -339,6 +325,12 @@ mod a11y_bootstrap {
             warn_nameless: crate::a11y::node::warn_nameless,
             keyed: crate::a11y::node::keyed,
             words: crate::a11y::node::words,
+            #[cfg(any(
+                target_arch = "wasm32",
+                feature = "headless",
+                any(test, feature = "test-helpers")
+            ))]
+            help_name: crate::a11y::node::help_name,
             help_description: crate::a11y::node::help_description,
             virtual_set_pos: crate::a11y::tree::virtual_set_pos,
             caret_active_descendant: crate::a11y::text::caret_active_descendant,
@@ -368,25 +360,6 @@ mod a11y_bootstrap {
             hooks.prepare_batch = crate::a11y::tree::prepare_batch;
             hooks.paced_bounds_mode = crate::a11y::paced_bounds_mode;
             hooks.log_enabled = crate::a11y::config::log;
-            hooks.accessibility_tree = crate::a11y::tree::accessibility_tree;
-            #[cfg(any(feature = "json", any(test, feature = "test-helpers")))]
-            {
-                hooks.accessibility_json = crate::a11y::tree::accessibility_json;
-            }
-            hooks.audit = crate::a11y::audit::audit;
-            hooks.audit_redacted = crate::a11y::audit::audit_redacted;
-            hooks.action = crate::a11y::actions::action;
-            hooks.action_fenced = crate::a11y::actions::action_fenced;
-            hooks.set_scroll_offset_fenced = crate::a11y::actions::set_scroll_offset_fenced;
-            hooks.accessibility_action = crate::a11y::actions::accessibility_action;
-            #[cfg(any(
-                target_arch = "wasm32",
-                feature = "headless",
-                any(test, feature = "test-helpers")
-            ))]
-            {
-                hooks.help_name = crate::a11y::node::help_name;
-            }
             hooks.text_lines = crate::a11y::text::runs::lines;
             hooks.text_piece_lines = crate::a11y::text::runs::slice::plain_piece_lines;
             hooks.has_text_piece_lines = crate::a11y::text::runs::slice::HAS_TEXT_PIECE_LINES;
@@ -413,14 +386,6 @@ mod a11y_bootstrap {
         // Publish companion sub-table bootstraps strictly before the primary `A11Y_HOOK` bootstrap.
         #[cfg(feature = "text-edit")]
         rune_runtime::runtime::hooks::edit::register_edit_a11y_bootstrap(install_edit_a11y_hooks);
-        #[cfg(any(
-            not(target_arch = "wasm32"),
-            feature = "accessibility",
-            feature = "headless",
-            feature = "devtools",
-            feature = "tooling",
-            any(test, feature = "test-helpers"),
-        ))]
         register_grid_a11y_bootstrap(install_grid_a11y_hooks);
         register_a11y_bootstrap(install_a11y_hooks);
     }

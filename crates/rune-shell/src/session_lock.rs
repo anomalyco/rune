@@ -184,10 +184,11 @@ mod lean_web {
     use std::sync::{Arc, Mutex, Weak};
 
     use crate::app::shell_hooks::{
-        AppShellHooks, ErasedShellCore, MenuError, MenuGuard, NativeMenuGuardHost, ShortcutsCore,
-        ShortcutsGuard, ShortcutsGuardHost, ShortcutsReceiving,
+        AppShellHooks, ErasedShellCore, MenuError, MenuGuard, NativeMenuGuardHost,
     };
     use crate::runtime::RuntimeCore;
+
+    use super::lean_shortcuts;
 
     #[derive(Default)]
     struct LeanMenuTitle {
@@ -199,8 +200,6 @@ mod lean_web {
         core: Weak<LeanMenuTitle>,
         synced_generation: u64,
     }
-
-    struct NoopShortcutsGuard;
 
     impl NativeMenuGuardHost for LeanMenuGuard {
         #[inline]
@@ -240,16 +239,6 @@ mod lean_web {
         ))]
         #[inline]
         fn drain(&mut self) {}
-    }
-
-    impl ShortcutsGuardHost for NoopShortcutsGuard {
-        #[inline]
-        fn drain(&self) {}
-
-        #[inline]
-        fn receiving(&self) -> ShortcutsReceiving {
-            ShortcutsReceiving::none()
-        }
     }
 
     fn new_menu_core() -> ErasedShellCore {
@@ -305,26 +294,313 @@ mod lean_web {
             menu_attach: attach_menu,
             #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
             menu_push_playground: |_, _, _| {},
-            shortcut_new_core: ShortcutsCore::noop,
-            shortcut_new_hub: |_| Arc::new(()),
-            shortcut_pending: |_, _, _, _| {},
-            shortcut_register: |_, _, _, _| Err(rune_el::shortcuts::ShortcutError::Unsupported),
+            shortcut_new_core: lean_shortcuts::new_core,
+            shortcut_new_hub: lean_shortcuts::new_hub,
+            shortcut_pending: lean_shortcuts::pending,
+            shortcut_register: lean_shortcuts::register,
             shortcut_unregister: |_, _| Err(rune_el::shortcuts::ShortcutError::Unsupported),
-            shortcut_allow_unmodified: |_| {},
+            shortcut_allow_unmodified: lean_shortcuts::allow_unmodified,
             shortcut_owner: |_, _| None,
-            shortcut_errors: |_| Vec::new(),
-            shortcut_attach: |_, _, _, _, _| {
-                ShortcutsGuard::from_host(Box::new(NoopShortcutsGuard))
-            },
+            shortcut_errors: lean_shortcuts::errors,
+            shortcut_attach: lean_shortcuts::attach,
         });
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod lean_shortcuts {
+    use std::any::Any;
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    use rune_el::shortcuts::ShortcutModifier;
+    use rune_el::shortcuts::{Shortcut, ShortcutError, ShortcutId, ShortcutPhase, Trigger};
+
+    use crate::app::shell_hooks::{
+        ErasedShellCore, ErasedShortcutHandler, QueueStateUpdate, ShortcutsCore, ShortcutsCoreHost,
+        ShortcutsGuard, ShortcutsGuardHost, ShortcutsReceiving,
+    };
+    use crate::runtime::Waker;
+
+    #[derive(Default)]
+    struct LeanShortcutsCore {
+        errors: Mutex<Vec<ShortcutError>>,
+        unmodified: AtomicBool,
+    }
+
+    impl ShortcutsCoreHost for LeanShortcutsCore {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn fire(&self, _shortcut: &Shortcut) -> Result<(), ShortcutError> {
+            Err(ShortcutError::NotRunning)
+        }
+
+        fn fire_phase(
+            &self,
+            _shortcut: &Shortcut,
+            _phase: ShortcutPhase,
+        ) -> Result<(), ShortcutError> {
+            Err(ShortcutError::NotRunning)
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        fn fire_double_press(
+            &self,
+            _modifier: ShortcutModifier,
+            _phase: ShortcutPhase,
+        ) -> Result<(), ShortcutError> {
+            Err(ShortcutError::NotRunning)
+        }
+
+        fn named(&self, _title: Cow<'static, str>) {}
+    }
+
+    struct LeanShortcutsHub {
+        core: Arc<ShortcutsCore>,
+        pending: Mutex<Vec<Result<Trigger, ShortcutError>>>,
+    }
+
+    struct NoopShortcutsGuard;
+
+    impl ShortcutsGuardHost for NoopShortcutsGuard {
+        #[inline]
+        fn drain(&self) {}
+
+        #[inline]
+        fn receiving(&self) -> ShortcutsReceiving {
+            ShortcutsReceiving::none()
+        }
+    }
+
+    fn validate_trigger(trigger: &Trigger, allow_unmodified: bool) -> Result<(), ShortcutError> {
+        match trigger {
+            Trigger::Chord(shortcut) => {
+                if !allow_unmodified {
+                    shortcut.require_modifier()?;
+                }
+                Ok(())
+            }
+            Trigger::DoublePress(double_press) => double_press.validate(),
+        }
+    }
+
+    pub(super) fn new_core() -> Arc<ShortcutsCore> {
+        Arc::new(ShortcutsCore::from_host(Box::new(
+            LeanShortcutsCore::default(),
+        )))
+    }
+
+    pub(super) fn new_hub(core: Arc<ShortcutsCore>) -> ErasedShellCore {
+        Arc::new(LeanShortcutsHub {
+            core,
+            pending: Mutex::default(),
+        })
+    }
+
+    pub(super) fn pending(
+        hub: &ErasedShellCore,
+        trigger: Result<Trigger, ShortcutError>,
+        _named: Option<(String, String)>,
+        _handler: ErasedShortcutHandler,
+    ) {
+        if let Some(hub) = hub.downcast_ref::<LeanShortcutsHub>() {
+            crate::sync::lock_unpoisoned(&hub.pending).push(trigger);
+        }
+    }
+
+    pub(super) fn allow_unmodified(core: &Arc<ShortcutsCore>) {
+        if let Some(core) = core.as_any().downcast_ref::<LeanShortcutsCore>() {
+            core.unmodified.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn register(
+        hub: &ErasedShellCore,
+        trigger: Trigger,
+        _named: Option<(String, String)>,
+        _handler: ErasedShortcutHandler,
+    ) -> Result<ShortcutId, ShortcutError> {
+        let unmodified = hub
+            .downcast_ref::<LeanShortcutsHub>()
+            .and_then(|hub| hub.core.as_any().downcast_ref::<LeanShortcutsCore>())
+            .is_some_and(|core| core.unmodified.load(Ordering::Relaxed));
+        validate_trigger(&trigger, unmodified)?;
+        Err(ShortcutError::Unsupported)
+    }
+
+    pub(super) fn errors(core: &Arc<ShortcutsCore>) -> Vec<ShortcutError> {
+        let Some(core) = core.as_any().downcast_ref::<LeanShortcutsCore>() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut *crate::sync::lock_unpoisoned(&core.errors))
+    }
+
+    pub(super) fn attach(
+        hub: &ErasedShellCore,
+        _queue_update: QueueStateUpdate,
+        _wake: Waker,
+        _headless: bool,
+        _wayland: bool,
+    ) -> ShortcutsGuard {
+        if let Some(hub) = hub.downcast_ref::<LeanShortcutsHub>()
+            && let Some(core) = hub.core.as_any().downcast_ref::<LeanShortcutsCore>()
+        {
+            let pending = std::mem::take(&mut *crate::sync::lock_unpoisoned(&hub.pending));
+            if !pending.is_empty() {
+                let unmodified = core.unmodified.load(Ordering::Relaxed);
+                let mut accepted: Vec<Trigger> = Vec::new();
+                let mut recorded = Vec::with_capacity(pending.len());
+                for item in pending {
+                    let error = match item.and_then(|trigger| {
+                        validate_trigger(&trigger, unmodified).map(|()| trigger)
+                    }) {
+                        Err(error) => error,
+                        Ok(trigger) => {
+                            if accepted
+                                .iter()
+                                .any(|existing| existing.conflicts_with(&trigger))
+                            {
+                                ShortcutError::Conflict
+                            } else {
+                                accepted.push(trigger);
+                                ShortcutError::Unsupported
+                            }
+                        }
+                    };
+                    eprintln!("rune: {error}");
+                    recorded.push(error);
+                }
+                crate::sync::lock_unpoisoned(&core.errors).extend(recorded);
+            }
+        }
+        ShortcutsGuard::from_host(Box::new(NoopShortcutsGuard))
     }
 }
 
 /// Lean `wasm32` bootstrap for [`crate::app::shell_hooks`] that preserves
 /// `App::app_menu_title` / `AppHandle::set_app_menu_title` syncing (used by in-window fallback
-/// menu bars) while omitting `crate::native_menu` and `crate::shortcuts` when `headless` and
-/// `desktop-shell` are disabled.
+/// menu bars) and startup shortcut error reporting while omitting the full native menu and
+/// shortcut services when `headless` and `desktop-shell` are disabled.
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)] pub fn ensure_lean_web_app_shell_hooks() {
     lean_web::register();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use rune_el::shortcuts::{
+        DoublePress, Shortcut, ShortcutError, ShortcutModifier, ShortcutPhase, Trigger,
+    };
+
+    use crate::app::shell_hooks::ErasedShortcutHandler;
+
+    use super::lean_shortcuts;
+
+    fn noop_handler() -> ErasedShortcutHandler {
+        ErasedShortcutHandler::Press(Arc::new(|_, _| {}))
+    }
+
+    #[test]
+    fn lean_shortcuts_preserves_validates_and_drains_startup_errors() {
+        let core = lean_shortcuts::new_core();
+        core.named(Cow::Borrowed("LeanApp"));
+        let hub = lean_shortcuts::new_hub(Arc::clone(&core));
+
+        lean_shortcuts::pending(
+            &hub,
+            "not-a-valid-key".parse::<Shortcut>().map(Trigger::Chord),
+            None,
+            noop_handler(),
+        );
+        lean_shortcuts::pending(
+            &hub,
+            "space".parse::<Shortcut>().map(Trigger::Chord),
+            None,
+            noop_handler(),
+        );
+        lean_shortcuts::pending(
+            &hub,
+            Ok(Trigger::DoublePress(
+                DoublePress::new(ShortcutModifier::Alt).within(Duration::ZERO),
+            )),
+            None,
+            noop_handler(),
+        );
+        lean_shortcuts::pending(
+            &hub,
+            "ctrl+shift+k".parse::<Shortcut>().map(Trigger::Chord),
+            None,
+            noop_handler(),
+        );
+        lean_shortcuts::pending(
+            &hub,
+            "ctrl+shift+k".parse::<Shortcut>().map(Trigger::Chord),
+            None,
+            noop_handler(),
+        );
+
+        assert!(
+            lean_shortcuts::errors(&core).is_empty(),
+            "startup errors wait until attach, matching the full hub",
+        );
+
+        let guard = lean_shortcuts::attach(&hub, Arc::new(|_| {}), Arc::new(|| {}), false, false);
+        guard.drain();
+        drop(guard.receiving());
+
+        let reported = lean_shortcuts::errors(&core);
+        assert_eq!(reported.len(), 5, "unexpected errors: {reported:?}");
+        assert!(matches!(reported[0], ShortcutError::InvalidAccelerator(_)));
+        assert!(matches!(reported[1], ShortcutError::InvalidAccelerator(_)));
+        assert!(matches!(reported[2], ShortcutError::InvalidAccelerator(_)));
+        assert_eq!(reported[3], ShortcutError::Unsupported);
+        assert_eq!(reported[4], ShortcutError::Conflict);
+        assert!(
+            lean_shortcuts::errors(&core).is_empty(),
+            "errors must drain on take",
+        );
+
+        let chord: Shortcut = "ctrl+shift+k".parse().unwrap();
+        assert_eq!(core.fire(&chord), Err(ShortcutError::NotRunning));
+        assert_eq!(
+            core.fire_phase(&chord, ShortcutPhase::Pressed),
+            Err(ShortcutError::NotRunning),
+        );
+        assert_eq!(
+            core.fire_double_press(ShortcutModifier::Alt, ShortcutPhase::Pressed),
+            Err(ShortcutError::NotRunning),
+        );
+        let bare: Shortcut = "space".parse().unwrap();
+        assert!(matches!(
+            lean_shortcuts::register(&hub, Trigger::Chord(bare.clone()), None, noop_handler()),
+            Err(ShortcutError::InvalidAccelerator(_)),
+        ));
+        assert_eq!(
+            lean_shortcuts::register(&hub, Trigger::Chord(chord), None, noop_handler()),
+            Err(ShortcutError::Unsupported),
+        );
+
+        let core_unmod = lean_shortcuts::new_core();
+        let hub_unmod = lean_shortcuts::new_hub(Arc::clone(&core_unmod));
+        lean_shortcuts::pending(&hub_unmod, Ok(Trigger::Chord(bare.clone())), None, noop_handler());
+        lean_shortcuts::allow_unmodified(&core_unmod);
+        let _guard =
+            lean_shortcuts::attach(&hub_unmod, Arc::new(|_| {}), Arc::new(|| {}), false, false);
+        assert_eq!(
+            lean_shortcuts::errors(&core_unmod),
+            vec![ShortcutError::Unsupported],
+        );
+        assert_eq!(
+            lean_shortcuts::register(&hub_unmod, Trigger::Chord(bare), None, noop_handler()),
+            Err(ShortcutError::Unsupported),
+        );
+    }
 }
