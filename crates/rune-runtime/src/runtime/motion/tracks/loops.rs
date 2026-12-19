@@ -167,6 +167,9 @@ impl MotionState {
     #[doc(hidden)] pub fn sync_loops(
         &mut self,
         nodes: &[Node],
+        node_index: &NodeIndex,
+        matched_or_loop: &[usize],
+        present_len: usize,
         scene: &Scene,
         t: f64,
         clock: f64,
@@ -178,38 +181,87 @@ impl MotionState {
         reduced_motion: bool,
     ) {
         self.catch_loops_up(scene, t, clock, time_scale);
-        if any_loop || !self.loops.is_empty() {
-            for n in nodes {
-                let t = if time_scaled {
+        if !any_loop && self.loops.is_empty() {
+            return;
+        }
+        let tail_start = present_len.min(nodes.len());
+        debug_assert!(
+            matched_or_loop.windows(2).all(|w| w[0] < w[1]),
+            "sync_loops expects matched_or_loop sorted strictly ascending",
+        );
+        debug_assert!(
+            matched_or_loop.iter().all(|&i| i < tail_start),
+            "sync_loops expects matched_or_loop indices within 0..present_len",
+        );
+        debug_assert!(
+            if any_loop {
+                nodes[..tail_start]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, n)| n.looping.is_none() || matched_or_loop.binary_search(&i).is_ok())
+            } else {
+                nodes.iter().all(|n| n.looping.is_none())
+            },
+            "sync_loops: matched_or_loop or any_loop missed a looping node",
+        );
+        if any_loop {
+            for i in matched_or_loop.iter().copied().chain(tail_start..nodes.len()) {
+                let Some(n) = nodes.get(i) else {
+                    continue;
+                };
+                if n.hidden() {
+                    continue;
+                }
+                let Some(&spec) = n.looping.as_deref() else {
+                    continue;
+                };
+                let nt = if time_scaled {
                     scene.store().node_time(n.id)
                 } else {
                     t
                 };
                 let toggle_snap = instant || n.instant_changes();
-                if !n.hidden()
-                    && let Some(&spec) = n.looping.as_deref()
-                {
-                    let times = n.cold.get().and_then(|c| c.loop_times);
-                    let start = self.loop_start(scene, n.id, t);
-                    let track = self
-                        .loops
-                        .entry(n.id)
-                        .and_modify(|l| {
-                            let toggled = !l.is_enabled();
-                            l.retime_with_times_at(spec, times, t, start);
-                            l.set_enabled(true, t, lands || (toggle_snap && toggled) || l.held(reduced_motion));
-                        })
-                        .or_insert_with(|| match times {
-                            Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
-                            None => rune_motion::LoopTrack::new(spec, start),
-                        });
-                    if lands || track.held(reduced_motion) {
-                        track.finish();
-                    }
-                } else if let Some(l) = self.loops.get_mut(&n.id) {
-                    let toggled = l.is_enabled();
-                    l.set_enabled(false, t, lands || (toggle_snap && toggled) || l.held(reduced_motion));
+                let times = n.cold.get().and_then(|c| c.loop_times);
+                let start = self.loop_start(scene, n.id, nt);
+                let track = self
+                    .loops
+                    .entry(n.id)
+                    .and_modify(|l| {
+                        let toggled = !l.is_enabled();
+                        l.retime_with_times_at(spec, times, nt, start);
+                        l.set_enabled(
+                            true,
+                            nt,
+                            lands || (toggle_snap && toggled) || l.held(reduced_motion),
+                        );
+                    })
+                    .or_insert_with(|| match times {
+                        Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
+                        None => rune_motion::LoopTrack::new(spec, start),
+                    });
+                if lands || track.held(reduced_motion) {
+                    track.finish();
                 }
+            }
+        }
+        if !self.loops.is_empty() {
+            for (&id, l) in &mut self.loops {
+                let node = node_index.get(&id).and_then(|&i| nodes.get(i));
+                if node.is_some_and(|n| !n.hidden() && n.looping.is_some()) {
+                    continue;
+                }
+                let nt = if time_scaled {
+                    scene.store().node_time(id)
+                } else {
+                    t
+                };
+                let toggle_snap = instant || node.is_some_and(|n| n.instant_changes());
+                let toggled = l.is_enabled();
+                l.set_enabled(
+                    false,
+                    nt,
+                    lands || (toggle_snap && toggled) || l.held(reduced_motion),
+                );
             }
         }
     }
@@ -425,4 +477,90 @@ fn shadow_loop_pose_in(
     shadow_loop_pose_in(scene, motion, reduced_motion, id, k).map_or(1.0, |(beat, w)| {
         (1.0 + (beat.alpha - 1.0) * w).clamp(0.0, 1.0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_node(id: u64, looping: bool, hidden: bool) -> Node {
+        let mut n = Node {
+            id: NodeId(id),
+            path: types::NodePath::empty(),
+            key: types::NodeKey::NONE,
+            handlers: Default::default(),
+            cold: types::NodeColdSlot::NONE,
+            vis: Visual::default(),
+            target: [0.0; 4],
+            local: MRect::ZERO,
+            taffy: rune_layout::SlotId::default(),
+            epoch: 1,
+            flags: types::NodeFlags::default(),
+            parent_idx: types::ParentIdx::NONE,
+            role_tag: crate::el::RoleTag::GROUP,
+            vis_flags: crate::el::VisualFlags::default(),
+            hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+            motion_idx: types::NodeTables::DEFAULT_MOTION,
+            inset_idx: types::NodeTables::ZERO_INSET,
+            layout_flags: types::NodeLayoutFlags::default(),
+            lang_idx: types::NodeTables::NO_LANG,
+        };
+        if looping {
+            n.cold.rare.looping = Some(Box::new(rune_motion::LoopSpec::rotation(1.0)));
+        }
+        if hidden {
+            n.flags.set(types::NodeFlags::HIDDEN, true);
+        }
+        n
+    }
+
+    fn index_for(nodes: &[Node]) -> NodeIndex {
+        let mut idx = NodeIndex::default();
+        for (i, n) in nodes.iter().enumerate() {
+            idx.insert(n.id, i);
+        }
+        idx
+    }
+
+    #[test]
+    fn sync_loops_tracks_present_exiting_hidden_dropped_and_removed_nodes() {
+        let scene = Scene::new();
+        let mut motion = MotionState::new();
+
+        // Present: plain (0), active loop (1), hidden loop (2), active loop (3); exiting tail: loop (4).
+        let nodes = vec![
+            test_node(10, false, false),
+            test_node(11, true, false),
+            test_node(12, true, true),
+            test_node(13, true, false),
+            test_node(14, true, false),
+        ];
+        let idx = index_for(&nodes);
+        motion.sync_loops(&nodes, &idx, &[0, 1, 2, 3], 4, &scene, 0.0, 0.0, 1.0, false, true, false, false, false);
+        assert!(motion.loop_track(NodeId(10)).is_none());
+        assert!(motion.loop_track(NodeId(11)).is_some_and(|l| l.is_enabled()));
+        assert!(motion.loop_track(NodeId(12)).is_none());
+        assert!(motion.loop_track(NodeId(13)).is_some_and(|l| l.is_enabled()));
+        assert!(motion.loop_track(NodeId(14)).is_some_and(|l| l.is_enabled()));
+
+        // Hide 11, unhide 12, drop loop from 13, remove 14 from nodes/node_index.
+        let nodes = vec![
+            test_node(10, false, false),
+            test_node(11, true, true),
+            test_node(12, true, false),
+            test_node(13, false, false),
+        ];
+        let idx = index_for(&nodes);
+        motion.sync_loops(&nodes, &idx, &[1, 2], 4, &scene, 0.1, 0.1, 1.0, false, true, false, true, false);
+        assert!(motion.loop_track(NodeId(11)).is_some_and(|l| !l.is_enabled()));
+        assert!(motion.loop_track(NodeId(12)).is_some_and(|l| l.is_enabled()));
+        assert!(motion.loop_track(NodeId(13)).is_some_and(|l| !l.is_enabled()));
+        assert!(motion.loop_track(NodeId(14)).is_some_and(|l| !l.is_enabled()));
+
+        // Removing the last looping node disables 12 even when any_loop is false.
+        let nodes = vec![test_node(10, false, false)];
+        let idx = index_for(&nodes);
+        motion.sync_loops(&nodes, &idx, &[], 1, &scene, 0.2, 0.2, 1.0, false, false, false, false, false);
+        assert!(motion.loop_track(NodeId(12)).is_some_and(|l| !l.is_enabled()));
+    }
 }
