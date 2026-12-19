@@ -828,7 +828,7 @@ fn mixed_sibling_and_root_promotion_preserves_eager_bfs_order() {
 #[test]
 fn presented_stationary_top_down_preserves_f64_active_origin_and_fails_closed() {
     let delta = 2.0_f64.powi(-15);
-    let child_off = -1023.9921875_f32;
+    let child_off: f32 = -1023.0 - 127.0 / 128.0;
     let build = |ox: f64| {
         let mut s = Scene::new();
         s.set_pixel_scale(1.0);

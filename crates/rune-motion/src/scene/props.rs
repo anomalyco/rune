@@ -190,7 +190,6 @@ impl Scene {
     /// keep calling [`Self::is_resting`]. Evaluates `id`'s own last-presented state; call after
     /// [`Self::frame_at`] so ancestor mutations have cascaded.
     #[inline]
-    #[inline]
     pub(in crate::scene) fn is_active_pose_settled(&self, i: usize, id: NodeId) -> bool {
         let n = &self.nodes[i];
         let r = &self.rests[i];

@@ -1,6 +1,5 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
-use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::PaintBuildUploadPrefixCoreExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, memo, text};
 
@@ -18,7 +17,7 @@ fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
         .key("unsnapped-head")
         .w(10.0)
         .h(10.0)
-        .no_pixel_snap()
+        .pixel_snap(false)
         .child(col().key("unsnapped-child").child(text("u").font(style)));
     let panel = memo(format!("bank-tab-{active}"), active, || {
         col().w_full().gap(2.0).children((0..72).map(|i| {
