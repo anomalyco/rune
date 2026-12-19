@@ -10,6 +10,8 @@
     inner: rune_present::timing::worker::PresentWorker,
     #[cfg(target_os = "android")]
     tid: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg_attr(
@@ -33,6 +35,8 @@ impl PresentWorker {
             inner,
             #[cfg(target_os = "android")]
             tid,
+            #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+            in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -48,7 +52,33 @@ impl PresentWorker {
     /// Runs `job` on the thread once the job before it has finished.
     #[inline]
     #[doc(hidden)] pub fn run(&mut self, job: impl FnOnce() + Send + 'static) {
+        #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+        {
+            struct ClearInFlight(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ClearInFlight {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            self.inner.wait();
+            self.in_flight.store(true, std::sync::atomic::Ordering::Release);
+            let guard = ClearInFlight(std::sync::Arc::clone(&self.in_flight));
+            self.inner.run(move || {
+                let _guard = guard;
+                job();
+            });
+        }
+        #[cfg(not(any(target_os = "windows", test, feature = "test-hooks")))]
         self.inner.run(job);
+    }
+
+    /// Returns `true` while the worker thread has not yet finished executing the current job.
+    /// Unlike [`Self::is_busy`], clears as soon as the job finishes (even before [`Self::wait`]).
+    #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[inline]
+    #[doc(hidden)] pub fn is_in_flight(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns `true` while an off-thread job is in flight and has not yet been awaited.
@@ -70,6 +100,149 @@ impl PresentWorker {
     #[doc(hidden)] pub fn wait(&mut self) {
         self.inner.wait();
     }
+}
+
+/// Environment variable (`RUNE_SYNC_PRESENT=1|true|on|yes`) forcing synchronous UI-thread DX12
+/// `Present1` on Windows instead of dispatching to the per-window [`PresentWorker`].
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[doc(hidden)] pub const SYNC_PRESENT_ENV: &str = "RUNE_SYNC_PRESENT";
+
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn parse_sync_present(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let t = v.trim();
+        t == "1"
+            || t.eq_ignore_ascii_case("true")
+            || t.eq_ignore_ascii_case("on")
+            || t.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Returns `true` when `RUNE_SYNC_PRESENT` disables off-thread Windows DX12 presentation.
+#[cfg(target_os = "windows")]
+#[inline]
+#[doc(hidden)] pub fn win32_sync_present_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| parse_sync_present(rune_core::env::var(SYNC_PRESENT_ENV).as_deref()))
+}
+
+/// Explicit gate deciding whether a Windows DX12 frame may run `queue.present(frame)` off the UI
+/// thread on the per-window [`PresentWorker`].
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct Win32PresentOffload {
+    #[doc(hidden)] pub sync_env_forced: bool,
+    #[doc(hidden)] pub is_dx12: bool,
+    #[doc(hidden)] pub uncovered: bool,
+    #[doc(hidden)] pub minimized: bool,
+    #[doc(hidden)] pub first_frame_ready: bool,
+    #[doc(hidden)] pub cloak_held: bool,
+    #[doc(hidden)] pub materials_active: bool,
+    #[doc(hidden)] pub compositor_pace_enabled: bool,
+    #[doc(hidden)] pub rebinding: bool,
+    #[doc(hidden)] pub under_dcomp_commit_pending: bool,
+    #[doc(hidden)] pub resize_sync_leaving: bool,
+    #[doc(hidden)] pub feedback_needs_sync_seed: bool,
+}
+
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Win32PresentOffload {
+    #[inline]
+    #[doc(hidden)] pub const fn eligible(self) -> bool {
+        !self.sync_env_forced
+            && self.is_dx12
+            && self.uncovered
+            && !self.minimized
+            && self.first_frame_ready
+            && !self.cloak_held
+            && !self.materials_active
+            && !self.compositor_pace_enabled
+            && !self.rebinding
+            && !self.under_dcomp_commit_pending
+            && !self.resize_sync_leaving
+            && !self.feedback_needs_sync_seed
+    }
+}
+
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[derive(Default)]
+enum LazyWorkerState {
+    #[default]
+    Unspawned,
+    Live(PresentWorker),
+    Failed,
+}
+
+/// Lazily spawned per-window [`PresentWorker`] slot. Never retries `thread::spawn` after failure.
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Default)]
+#[doc(hidden)] pub struct LazyPresentWorker {
+    state: LazyWorkerState,
+}
+
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl LazyPresentWorker {
+    #[doc(hidden)] pub fn try_get_or_spawn(&mut self) -> Option<&mut PresentWorker> {
+        if matches!(self.state, LazyWorkerState::Unspawned) {
+            self.state = match PresentWorker::spawn() {
+                Some(worker) => LazyWorkerState::Live(worker),
+                None => LazyWorkerState::Failed,
+            };
+        }
+        match &mut self.state {
+            LazyWorkerState::Live(worker) => Some(worker),
+            LazyWorkerState::Unspawned | LazyWorkerState::Failed => None,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_in_flight(&self) -> bool {
+        match &self.state {
+            LazyWorkerState::Live(worker) => worker.is_in_flight(),
+            LazyWorkerState::Unspawned | LazyWorkerState::Failed => false,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn wait(&mut self) {
+        if let LazyWorkerState::Live(worker) = &mut self.state {
+            worker.wait();
+        }
+    }
+
+    /// Waits for any in-flight present job and joins the worker thread.
+    #[inline]
+    #[doc(hidden)] pub fn shutdown(&mut self) {
+        self.state = LazyWorkerState::Unspawned;
+    }
+}
+
+/// Presents `frame` off-thread on `slot` when `offload` is `true` and the worker is live; returns
+/// `true` when dispatched asynchronously and `false` when executed synchronously on the caller's
+/// thread.
+#[cfg(target_os = "windows")]
+#[doc(hidden)] pub fn dispatch_win32_present(
+    queue: &rune_gpu::Queue,
+    frame: rune_gpu::SurfaceTexture,
+    slot: &mut LazyPresentWorker,
+    offload: bool,
+) -> bool {
+    if offload
+        && let Some(worker) = slot.try_get_or_spawn()
+        && !worker.is_inline()
+    {
+        let queue = queue.clone();
+        worker.run(move || queue.present(frame));
+        return true;
+    }
+    queue.present(frame);
+    false
 }
 
 /// Presents keep pace with the display only at the main thread's priority.
@@ -249,5 +422,95 @@ mod tests {
         assert!(!should_raise_win32_priority(2));
         assert!(!should_raise_win32_priority(15));
         assert!(!should_raise_win32_priority(i32::MAX));
+    }
+
+    #[test]
+    fn parse_sync_present_accepts_truthy_tokens_only() {
+        assert_eq!(SYNC_PRESENT_ENV, "RUNE_SYNC_PRESENT");
+        for off in [None, Some(""), Some(" "), Some("0"), Some("false"), Some("off"), Some("no"), Some("2")] {
+            assert!(!parse_sync_present(off), "expected false for {off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some("on"), Some("Yes")] {
+            assert!(parse_sync_present(on), "expected true for {on:?}");
+        }
+    }
+
+    #[test]
+    fn win32_present_offload_gate_rejects_every_blocking_condition() {
+        let base = Win32PresentOffload {
+            sync_env_forced: false,
+            is_dx12: true,
+            uncovered: true,
+            minimized: false,
+            first_frame_ready: true,
+            cloak_held: false,
+            materials_active: false,
+            compositor_pace_enabled: false,
+            rebinding: false,
+            under_dcomp_commit_pending: false,
+            resize_sync_leaving: false,
+            feedback_needs_sync_seed: false,
+        };
+        assert!(base.eligible());
+        let blocked = [
+            Win32PresentOffload { sync_env_forced: true, ..base },
+            Win32PresentOffload { is_dx12: false, ..base },
+            Win32PresentOffload { uncovered: false, ..base },
+            Win32PresentOffload { minimized: true, ..base },
+            Win32PresentOffload { first_frame_ready: false, ..base },
+            Win32PresentOffload { cloak_held: true, ..base },
+            Win32PresentOffload { materials_active: true, ..base },
+            Win32PresentOffload { compositor_pace_enabled: true, ..base },
+            Win32PresentOffload { rebinding: true, ..base },
+            Win32PresentOffload { under_dcomp_commit_pending: true, ..base },
+            Win32PresentOffload { resize_sync_leaving: true, ..base },
+            Win32PresentOffload { feedback_needs_sync_seed: true, ..base },
+        ];
+        for (idx, case) in blocked.into_iter().enumerate() {
+            assert!(!case.eligible(), "expected blocked case {idx} to return false");
+        }
+    }
+
+    #[test]
+    fn lazy_present_worker_tracks_in_flight_drains_and_clears_on_panic() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let mut slot = LazyPresentWorker::default();
+        assert!(!slot.is_in_flight());
+        slot.wait();
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let worker = slot.try_get_or_spawn().expect("spawn present worker");
+        worker.run(move || {
+            let (lock, cv) = &*worker_gate;
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            cv.notify_all();
+            while !state.1 {
+                state = cv.wait(state).unwrap();
+            }
+        });
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while !state.0 {
+                state = cv.wait(state).unwrap();
+            }
+            assert!(slot.is_in_flight());
+            state.1 = true;
+            cv.notify_all();
+        }
+        slot.wait();
+        assert!(!slot.is_in_flight());
+
+        let worker = slot.try_get_or_spawn().expect("reuse present worker");
+        worker.run(|| panic!("simulated present panic"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot.wait())).is_err());
+        assert!(!slot.is_in_flight());
+        assert!(slot.try_get_or_spawn().expect("inline worker").is_inline());
+
+        slot.shutdown();
+        assert!(!slot.is_in_flight());
     }
 }

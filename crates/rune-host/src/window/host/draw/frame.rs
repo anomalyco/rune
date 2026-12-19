@@ -522,6 +522,10 @@ impl FrameHost for WindowFrame<'_> {
     fn on_quiet_will_draw(&mut self) { self.prepare_quiet_draw(); }
 
     fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
+        #[cfg(target_os = "windows")]
+        if let Some(l) = self.host.win.as_mut() {
+            l.wait_present_worker();
+        }
         if self.host.poll_gpu_loss() {
             return Acquire::Missed(Missed::Unconfigured);
         }

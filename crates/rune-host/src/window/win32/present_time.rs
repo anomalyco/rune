@@ -300,6 +300,9 @@ impl DxgiStatsSeam for SwapChainSeam<'_> {
     #[doc(hidden)] pub last_present_raw: Option<(u32, u64)>,
     /// Highest unwrapped `PresentCount` already resolved from `GetFrameStatistics`.
     #[doc(hidden)] pub last_stats_count: Option<u64>,
+    /// Whether `last_present_raw` tracks DXGI's current `PresentCount` with zero intervening
+    /// untracked/failed/occluded presents or settle timeouts.
+    #[doc(hidden)] pub predictable: bool,
     /// Scratch buffer for `waiting_drawables`, reused to avoid per-frame allocations.
     #[doc(hidden)] pub pending_scratch: Vec<u64>,
     /// Scratch buffer for completions, reused to avoid per-frame allocations.
@@ -307,6 +310,63 @@ impl DxgiStatsSeam for SwapChainSeam<'_> {
 }
 
 impl DxgiPresentTracker {
+    /// Whether [`Self::record_pending_present`] can predict the next monotonic `PresentCount`
+    /// without synchronously querying `IDXGISwapChain::GetLastPresentCount` after an off-thread
+    /// present (true on `Unsupported`, or once a synchronous `record_present` seeded
+    /// `last_present_raw` with no intervening untracked/failed present or settle timeout).
+    #[inline]
+    #[doc(hidden)] pub fn can_record_pending_present(&self) -> bool {
+        matches!(self.state, State::Unsupported)
+            || (self.predictable && self.last_present_raw.is_some())
+    }
+
+    /// Invalidates optimistic `PresentCount` prediction while preserving `last_present_raw` for
+    /// `u32` wraparound continuity, so the next tracked frame re-seeds synchronously.
+    #[inline]
+    #[doc(hidden)] pub fn note_untracked_present(&mut self) {
+        self.predictable = false;
+    }
+
+    /// Pushes an expired `next_poll` forward by `poll_interval` (capped at `SETTLE_TIMEOUT`) when
+    /// polling is deferred because an off-thread `Present1` is still running, avoiding a busy-spin
+    /// on [`Self::next_deadline`].
+    #[doc(hidden)] pub fn defer_poll_while_in_flight(
+        &mut self,
+        now: Instant,
+        refresh_hz: Option<f64>,
+    ) {
+        if let State::Waiting { last_submitted, next_poll } = self.state
+            && now >= next_poll
+        {
+            let expire = last_submitted + SETTLE_TIMEOUT;
+            self.state = State::Waiting {
+                last_submitted,
+                next_poll: (now + poll_interval(refresh_hz)).min(expire),
+            };
+        }
+    }
+
+    /// Advances the tracked `PresentCount` by one for an off-thread present queued after
+    /// `last_present_raw` was seeded by a prior synchronous frame.
+    #[doc(hidden)] pub fn record_pending_present(
+        &mut self,
+        now: Instant,
+        refresh_hz: Option<f64>,
+    ) -> Option<u64> {
+        if matches!(self.state, State::Unsupported) || !self.predictable {
+            return None;
+        }
+        let (prev_raw, prev_u64) = self.last_present_raw?;
+        let raw = prev_raw.wrapping_add(1);
+        let unwrapped = prev_u64 + 1;
+        self.last_present_raw = Some((raw, unwrapped));
+        self.state = State::Waiting {
+            last_submitted: now,
+            next_poll: now + poll_interval(refresh_hz),
+        };
+        Some(unwrapped)
+    }
+
     /// Records the `PresentCount` of a just-presented frame on `surface`.
     #[doc(hidden)] pub fn record_present(
         &mut self,
@@ -317,7 +377,10 @@ impl DxgiPresentTracker {
         if matches!(self.state, State::Unsupported) {
             return None;
         }
-        let swap_chain = surface.swap_chain()?;
+        let Some(swap_chain) = surface.swap_chain() else {
+            self.predictable = false;
+            return None;
+        };
         self.record_present_with(&SwapChainSeam(&swap_chain), now, refresh_hz)
     }
 
@@ -331,10 +394,14 @@ impl DxgiPresentTracker {
         if matches!(self.state, State::Unsupported) {
             return None;
         }
-        let raw = seam.last_present_count()?;
+        let Some(raw) = seam.last_present_count() else {
+            self.predictable = false;
+            return None;
+        };
         let unwrapped = match self.last_present_raw {
             None => {
                 if raw == 0 {
+                    self.predictable = false;
                     return None;
                 }
                 u64::from(raw)
@@ -342,12 +409,14 @@ impl DxgiPresentTracker {
             Some((prev_raw, prev_u64)) => {
                 let delta = raw.wrapping_sub(prev_raw);
                 if delta == 0 || delta > MAX_COUNT_WINDOW {
+                    self.predictable = false;
                     return None;
                 }
                 prev_u64 + u64::from(delta)
             }
         };
         self.last_present_raw = Some((raw, unwrapped));
+        self.predictable = true;
         self.state = State::Waiting {
             last_submitted: now,
             next_poll: now + poll_interval(refresh_hz),
@@ -479,6 +548,7 @@ impl DxgiPresentTracker {
             let expire = last_submitted + SETTLE_TIMEOUT;
             if now >= expire {
                 self.state = State::Idle;
+                self.predictable = false;
                 return PollAction::StopWaiting;
             }
             if now >= next_poll {
@@ -539,6 +609,7 @@ impl DxgiPresentTracker {
         self.state = State::Idle;
         self.last_present_raw = None;
         self.last_stats_count = None;
+        self.predictable = false;
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

@@ -183,6 +183,7 @@ impl SurfaceTexture {
                         queue.submit([cb])
                     });
                 if let Err(err) = transition_res {
+                    st.mark_present_count_untracked();
                     drop(st);
                     self.report_transition_error(&err);
                     return;
@@ -281,6 +282,15 @@ impl<'window> Surface<'window> {
 
     pub fn set_present_rects(&self, rects: &[RECT]) {
         self.raw.set_present_rects(rects);
+    }
+
+    pub fn set_prefer_flip_discard(&self, prefer: bool) {
+        self.raw.set_prefer_flip_discard(prefer);
+    }
+
+    #[must_use]
+    pub fn take_present_count_untracked(&self) -> bool {
+        self.raw.take_present_count_untracked()
     }
 
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {

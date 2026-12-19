@@ -236,6 +236,8 @@ impl Prime {
     #[doc(hidden)] pub compositor_pace: crate::window::win32::compositor_pace::CompositorPace,
     /// Whether its swap chain can take the next frame (`slot`).
     #[doc(hidden)] pub slot: crate::window::win32::slot::Slot,
+    /// Per-window off-thread DX12 present worker, lazily spawned on steady-state frames.
+    #[doc(hidden)] pub present: crate::frame::present_worker::LazyPresentWorker,
     /// DXGI swap-chain presentation timestamp tracker for `App::on_frame_presented`.
     #[doc(hidden)] pub dxgi_present: crate::window::win32::present_time::DxgiPresentTracker,
     /// Paces sub-frame `poll` wakes onto the display's vblank grid (`poll_pace`).

@@ -139,6 +139,7 @@ impl Host {
         let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else {
             return Err("window has no Win32 HWND".into());
         };
+        w.wait_present_worker();
         let mut swap_chain = w.native.resize_sync.take_swap_chain();
         let mut seam = Win32DragSeam {
             hwnd,
@@ -158,6 +159,7 @@ impl Host {
         }
         l.presented = None;
         l.damage.reset();
+        l.wait_present_worker();
         if let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) {
             let configured = configure(surface, gpu, &l.config);
             l.native.slot.reconfigured(configured.is_ok());
@@ -293,6 +295,7 @@ impl Host {
         l.presented = None;
         l.damage.reset();
         l.native.resize_sync.surface_size_before_drag = None;
+        l.wait_present_worker();
         if let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) {
             let configured = configure(surface, gpu, &l.config);
             l.native.slot.reconfigured(configured.is_ok());

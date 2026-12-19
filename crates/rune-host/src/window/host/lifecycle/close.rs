@@ -105,6 +105,7 @@ impl Host {
                     native.materials.teardown(native.mode.handover_mut());
                 }
                 w.shutdown_cpu_presenter();
+                w.shutdown_present_worker();
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
@@ -224,6 +225,7 @@ impl Host {
             #[cfg(target_os = "windows")]
             {
                 w.shutdown_cpu_presenter();
+                w.shutdown_present_worker();
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
