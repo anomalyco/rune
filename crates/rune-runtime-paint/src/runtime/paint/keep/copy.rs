@@ -471,9 +471,15 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[inline]
     fn can_coalesce_keep_siblings(&self, i: usize, o: usize, r: PaintRec, inh: u64, layer: u32, vp_changed: bool, tree_order: bool) -> bool {
         let (k, slot, node_i, has_sticky) = (self.paint.keep.or_init(), r.capture_slot(), &self.tree.nodes[i], self.tree.has_sticky);
-        if tree_order || !k.last_same_topo || o != i || layer != 0 || vp_changed || inh == 0
+        if (tree_order
+            && (!k.same_layer_order
+                || self.paint.layer_paint_order.len() != self.tree.nodes.len()
+                || self.paint.layer_paint_order.get(k.cur_paint_index).copied() != Some(i as u32)))
+            || !k.last_same_topo || o != i || layer != 0 || vp_changed || inh == 0
             || (r.range_mask & (RANGE_HELP | RANGE_DROP)) != 0 || (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
-            || k.has_lifted || !k.prev_dot_cycles.is_empty() || k.cycles.has_open_cycle() || k.cycles.open.is_some()
+            || k.in_lifted || (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0
+            || k.has_prev_dot_cycle_in(o, r.end as usize)
+            || k.cycles.has_open_cycle() || k.cycles.open.is_some()
             || !self.motion.flying.is_empty() || self.paint.paint_rank.is_some() || self.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some())
             || if slot == 0 { self.paint.has_open_retained_capture() } else { !self.paint.is_capturing_retained() }
             || node_i.sticky.is_some() || node_i.scroll.is_some() || node_i.cold.get().is_some_and(|c| c.retained_layer.is_some())
@@ -586,13 +592,15 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let cap_budget_rem = (slot != 0).then(|| self.paint.present.as_deref().and_then(|p| p.open_capture.as_ref()).and_then(|c| {
             c.spec.scroll.map(|_| rune_present::POSE_MAX_RETAINED_INSTANCES.saturating_sub(self.instances.len().saturating_sub(c.inst_start)))
         })).flatten();
+        let (tree_order, order_pos) = (!self.paint.layer_paint_order.is_empty(), self.paint.keep.or_init().cur_paint_index);
         while end < n {
             let (next, node_next, k) = (end, &self.tree.nodes[end], self.paint.keep.or_init());
             if node_next.parent() != Some(parent) || node_next.hidden() || node_next.vis_flags.raise()
                 || node_next.above.is_some() || node_next.material.is_some() || node_next.vis.has_surface()
                 || node_next.virtual_list() || node_next.scroll.is_some() || node_next.sticky.is_some()
                 || node_next.cold.get().is_some_and(|c| c.retained_layer.is_some())
-                || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
+                || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
+                || (tree_order && self.paint.layer_paint_order.get(order_pos + (end - i)).copied() != Some(next as u32))
                 || (has_sticky && (self.scroll.sticky_frame.is_ancestor(next) || k.sticky_frame.raw_idx(next) != first_sticky))
                 || self.paint.row_dy_at(next) != 0.0 || self.paint.row_dy_exact_at(next) != 0.0 || self.paint.row_phase_pt_at(next) != 0.0
             { break; }
@@ -602,6 +610,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 || (r_next.range_mask & (RANGE_HELP | RANGE_DROP | RANGE_IMAGES)) != 0
                 || (sr_next.flags & shift::HAS_OUTLINE_GLYPH) != 0
                 || next_end <= next || next_end > n || r_next.end as usize != next_end
+                || k.has_prev_dot_cycle_in(next, next_end)
                 || r_next_inst[0] != inst_hi || self.scene.presented(node_next.id).is_none()
             { break; }
             let (mut cand, mut rem, mut contiguous) = (merged_ranges, r_next.range_mask & RANGE_STD_MASK, true);

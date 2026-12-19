@@ -257,7 +257,6 @@ impl InhBaseKey {
     let plain_own = (!has_dissolve
         && !has_modal
         && !rt.tree.has_cache
-        && !has_versioned_shape
         && rt.paint.row_dy.is_empty()
         && rt.paint.row_h.is_empty()
         && rt.paint.row_phase_pt.is_empty()
@@ -299,7 +298,7 @@ impl InhBaseKey {
 /// commit knows whether Paint N used uniform `default_own`.
 #[doc(hidden)] pub fn compute_plain_own(rt: &RuntimeCore) -> Option<u64> {
     (!rt.tree.has_dissolve && rt.active_modal().is_none() && !rt.tree.has_cache
-        && !rt.tree.has_versioned_shapes() && rt.paint.row_dy.is_empty()
+        && rt.paint.row_dy.is_empty()
         && rt.paint.row_h.is_empty() && rt.paint.row_phase_pt.is_empty()
         && rt.paint.row_mask.is_empty())
         .then(|| {
@@ -359,6 +358,16 @@ impl PaintKeep {
             return None;
         };
         Some(end as usize)
+    }
+
+    /// Returns whether any previously recorded `DotCycle` node index lies in `[lo, hi)`.
+    /// `prev_dot_cycles` is kept in paint order (not sorted by `node` under `tree_order`), so
+    /// scan linearly after the empty check (typically 0–5 active spinners).
+    #[inline]
+    #[doc(hidden)] pub fn has_prev_dot_cycle_in(&self, lo: usize, hi: usize) -> bool {
+        !self.prev_dot_cycles.is_empty()
+            && lo < hi
+            && self.prev_dot_cycles.iter().any(|kd| kd.node >= lo && kd.node < hi)
     }
 
     #[inline]
@@ -430,13 +439,21 @@ impl PaintKeep {
     #[cfg(debug_assertions)]
     for idx in s..e {
         let (dbg_own, dbg_fit) = own_and_dynamic(rt, ctx, idx);
-        let r = &rt.paint.keep.or_init().prev[idx];
+        let k = rt.paint.keep.or_init();
+        let flags = k.scan_flags[idx];
+        let r = &k.prev[idx];
         let up = rt.tree.nodes[idx].parent().map_or(0, |p| (idx - p) as u32);
         debug_assert_eq!(dbg_own, default_own, "clean span own mismatch at node {idx}");
         debug_assert_eq!(r.epoch, rt.tree.nodes[idx].epoch, "clean span epoch mismatch at node {idx}");
-        debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
-        debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
-        debug_assert_eq!(dbg_fit, (rt.paint.keep.or_init().scan_flags[idx] & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS, "clean span fit mismatch at node {idx}");
+        if (flags & SCAN_LIFTED_EXCL) == 0 {
+            debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
+            debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
+        }
+        debug_assert_eq!(
+            dbg_fit,
+            (flags & (SCAN_FITS | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL)) == SCAN_FITS,
+            "clean span fit mismatch at node {idx}"
+        );
     }
     #[cfg(not(debug_assertions))]
     let _ = ctx;
@@ -445,7 +462,7 @@ impl PaintKeep {
     for f in &mut k.scan_flags[s..e] {
         let flags = *f;
         let mut next = flags & !SCAN_LAYOUT_CAND;
-        if (flags & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS {
+        if (flags & (SCAN_FITS | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL)) == SCAN_FITS {
             next |= SCAN_KEEP;
             if (flags & SCAN_LAYOUT_CAND) == 0 {
                 next |= SCAN_LAYOUT_CAND;
@@ -504,7 +521,9 @@ impl PaintKeep {
         };
         if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
         if nodes[i].vis.screen_box() { k.prev_any_screen_box = true; }
+        if nodes[i].virtual_list() { k.virtual_list_nodes.push(i as u32); }
     };
+    k.virtual_list_nodes.clear();
     if reuse_clean_fits {
         let (mut cur, mut si) = (0usize, 0usize);
         while si < k.same_topo.clean_spans.len() {
@@ -515,6 +534,7 @@ impl PaintKeep {
             for i in cs..ce {
                 debug_assert_eq!((k.scan_flags[i] & SCAN_FITS) != 0, static_ok(&nodes[i]), "preserved SCAN_FITS mismatch at node {i}");
                 debug_assert!(!nodes[i].vis.screen_box() || k.prev_any_screen_box, "clean span missed screen_box at node {i}");
+                debug_assert!(!nodes[i].virtual_list(), "clean span contained virtual_list at node {i}");
             }
             cur = ce;
         }
@@ -564,8 +584,16 @@ fn own_key_with(
 #[inline]
 #[doc(hidden)] pub fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
     const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
+    let is_versioned =
+        ctx.has_versioned_shape && rt.tree.versioned_shape_nodes.binary_search(&i).is_ok();
     let own = match ctx.plain_own {
-        Some(default_own) if !rt.tree.nodes[i].virtual_list() && !rt.tree.nodes[i].vis.screen_box() => default_own,
+        Some(default_own)
+            if !is_versioned
+                && !rt.tree.nodes[i].virtual_list()
+                && !rt.tree.nodes[i].vis.screen_box() =>
+        {
+            default_own
+        }
         _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
     };
     let flags = rt.paint.keep.or_init().scan_flags[i];
