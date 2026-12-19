@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use rune_font::{F2Dot14, Feature};
+use rune_font::{F2Dot14, Feature, FontRef, Tag};
 
 use super::super::Variation;
 
@@ -36,18 +36,98 @@ impl LookupKey<DataKey> for DataKey {
     }
 }
 
+const INLINE_VAR_SETTINGS: usize = 16;
+const INLINE_VAR_COORDS: usize = 8;
+
+/// Stack-backed canonical normalized `F2Dot14` coordinates (empty for static faces or all-zero
+/// default instances), keeping warmed hits allocation-free for faces with `<= 8` axes and
+/// `<= 16` combined variation settings.
+pub(super) struct NormalizedCoords {
+    inline: [F2Dot14; INLINE_VAR_COORDS],
+    heap: Vec<F2Dot14>,
+    len: usize,
+}
+
+impl NormalizedCoords {
+    /// Normalizes `synth` followed by `vars` (last-wins on duplicate tags, unknown tags ignored,
+    /// applying `avar` when present) against `font`'s `fvar` table.
+    pub(super) fn resolve(
+        font: Option<&FontRef<'_>>,
+        synth: &[([u8; 4], f32)],
+        vars: &[Variation],
+    ) -> Self {
+        let mut out = Self { inline: [F2Dot14::ZERO; INLINE_VAR_COORDS], heap: Vec::new(), len: 0 };
+        let total = synth.len() + vars.len();
+        if total == 0 {
+            return out;
+        }
+        let Some(font) = font else {
+            return out;
+        };
+        let Ok(Some(fvar)) = font.fvar() else {
+            return out;
+        };
+        let axis_count = usize::from(fvar.axis_count());
+        if axis_count == 0 {
+            return out;
+        }
+        let Ok(avar) = font.avar() else {
+            return out;
+        };
+        let mut inline_settings = [(Tag::new([0; 4]), 0.0_f32); INLINE_VAR_SETTINGS];
+        let mut heap_settings = Vec::new();
+        let settings: &[(Tag, f32)] = if total <= INLINE_VAR_SETTINGS {
+            let mut i = 0;
+            for &(tag, val) in synth {
+                inline_settings[i] = (Tag::new(tag), val);
+                i += 1;
+            }
+            for v in vars {
+                inline_settings[i] = (Tag::new(v.tag), v.value);
+                i += 1;
+            }
+            &inline_settings[..i]
+        } else {
+            heap_settings.reserve(total);
+            heap_settings.extend(synth.iter().map(|&(tag, val)| (Tag::new(tag), val)));
+            heap_settings.extend(vars.iter().map(|v| (Tag::new(v.tag), v.value)));
+            &heap_settings
+        };
+        if axis_count <= INLINE_VAR_COORDS {
+            let written = fvar.normalize_coords_into_slice(
+                avar.as_ref(),
+                settings,
+                &mut out.inline[..axis_count],
+            );
+            if written == axis_count && out.inline[..written].iter().any(|c| c.to_raw() != 0) {
+                out.len = written;
+            }
+        } else if rune_font::normalize_coords(&fvar, avar.as_ref(), settings, &mut out.heap).is_ok()
+            && out.heap.iter().any(|c| c.to_raw() != 0)
+        {
+            out.len = out.heap.len();
+        } else {
+            out.heap.clear();
+        }
+        out
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[F2Dot14] {
+        if self.heap.is_empty() { &self.inline[..self.len] } else { &self.heap[..self.len] }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct InstanceKey {
     pub(super) blob_id: u64,
     pub(super) index: u32,
-    pub(super) synth_bits: Vec<([u8; 4], u32)>,
-    pub(super) var_bits: Vec<([u8; 4], u32)>,
+    pub(super) coords: Vec<i16>,
 }
 
 impl InstanceKey {
     pub(super) fn heap_bytes(&self) -> usize {
-        (self.synth_bits.capacity() + self.var_bits.capacity())
-            * std::mem::size_of::<([u8; 4], u32)>()
+        self.coords.capacity() * std::mem::size_of::<i16>()
     }
 }
 
@@ -55,8 +135,7 @@ impl InstanceKey {
 pub(super) struct InstanceKeyRef<'a> {
     pub(super) blob_id: u64,
     pub(super) index: u32,
-    pub(super) synth: &'a [([u8; 4], f32)],
-    pub(super) vars: &'a [Variation],
+    pub(super) coords: &'a [F2Dot14],
 }
 
 impl LookupKey<InstanceKey> for InstanceKeyRef<'_> {
@@ -64,18 +143,12 @@ impl LookupKey<InstanceKey> for InstanceKeyRef<'_> {
     fn matches(self, stored: &InstanceKey) -> bool {
         self.blob_id == stored.blob_id
             && self.index == stored.index
-            && self.synth.len() == stored.synth_bits.len()
-            && self.vars.len() == stored.var_bits.len()
+            && self.coords.len() == stored.coords.len()
             && self
-                .synth
+                .coords
                 .iter()
-                .zip(stored.synth_bits.iter())
-                .all(|(&(tag, val), &(st, sb))| tag == st && val.to_bits() == sb)
-            && self
-                .vars
-                .iter()
-                .zip(stored.var_bits.iter())
-                .all(|(v, &(st, sb))| v.tag == st && v.value.to_bits() == sb)
+                .zip(stored.coords.iter())
+                .all(|(c, &st)| c.to_raw() == st)
     }
 
     fn to_owned_key(self) -> InstanceKey {
@@ -84,8 +157,7 @@ impl LookupKey<InstanceKey> for InstanceKeyRef<'_> {
         InstanceKey {
             blob_id: self.blob_id,
             index: self.index,
-            synth_bits: self.synth.iter().map(|&(t, v)| (t, v.to_bits())).collect(),
-            var_bits: self.vars.iter().map(|v| (v.tag, v.value.to_bits())).collect(),
+            coords: self.coords.iter().map(|c| c.to_raw()).collect(),
         }
     }
 }

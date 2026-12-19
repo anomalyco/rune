@@ -20,8 +20,8 @@ use super::super::unicode::{
     is_cjk_common_char, is_cjk_script, is_neutral_script, script_to_iso15924, script_to_opentype,
 };
 use super::super::{BidiLevel, InlineBox};
-use super::cache::{DataKey, InstanceKeyRef, PlanKeyRef};
-use super::{AsciiTableState, Shaper, build_shaper_features, variations_iter};
+use super::cache::{DataKey, InstanceKeyRef, NormalizedCoords, PlanKeyRef};
+use super::{AsciiTableState, Shaper, build_shaper_features};
 
 /// Policy governing face admission and contextual-face `AsciiShapeTable` certification during
 /// windowed Stage-1 shaping.
@@ -336,12 +336,12 @@ impl Shaper {
         };
         build_shaper_features(style, blob_data, face_index, &mut self.features_scratch);
         let script = Script::from_bytes(*b"Latn");
-        let inst_key = InstanceKeyRef {
-            blob_id,
-            index: face_index,
-            synth: synthesis.variation_settings(),
-            vars: style.variations,
-        };
+        let synth = synthesis.variation_settings();
+        let font_ref = (!synth.is_empty() || !style.variations.is_empty())
+            .then(|| FontRef::from_index(blob_data, face_index).ok())
+            .flatten();
+        let norm_coords = NormalizedCoords::resolve(font_ref.as_ref(), synth, style.variations);
+        let inst_key = InstanceKeyRef { blob_id, index: face_index, coords: norm_coords.as_slice() };
         let plan_key = PlanKeyRef {
             instance: inst_key,
             dir: 0,
@@ -382,7 +382,8 @@ impl Shaper {
         let Some(old_mask) = scan_plain_ascii(old_bytes) else {
             return AsciiCert::Rejected;
         };
-        let Ok(font_ref) = FontRef::from_index(blob_data, face_index) else {
+        let Some(font_ref) = font_ref.or_else(|| FontRef::from_index(blob_data, face_index).ok())
+        else {
             return AsciiCert::Rejected;
         };
         let hb_script = script_to_opentype(script);
@@ -392,7 +393,7 @@ impl Shaper {
             || ShaperData::new(&font_ref),
         );
         let (instance, _) = self.instance_cache.get_or_insert_with(inst_key, || {
-            ShaperInstance::from_variations(&font_ref, variations_iter(synthesis, style.variations))
+            ShaperInstance::from_coords(&font_ref, inst_key.coords)
         });
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
         let Ok((plan, _)) = self.plan_cache.try_get_or_insert_with(plan_key, || {

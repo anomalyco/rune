@@ -16,8 +16,8 @@ use crate::fonts::locale::{FontWeight, GenericFamily, Language};
 
 use super::cache::test_counters::{KeyMaterializations, delta, snapshot};
 use super::cache::{
-    InstanceKey, InstanceKeyRef, LookupKey, MetricsKey, MetricsKeyRef, PlanKey, PlanKeyRef,
-    SmallLru,
+    InstanceKey, InstanceKeyRef, LookupKey, MetricsKey, MetricsKeyRef, NormalizedCoords, PlanKey,
+    PlanKeyRef, SmallLru,
 };
 
 const INTER_REG: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
@@ -105,52 +105,25 @@ fn borrowed_vs_owned_key_equivalence_matrix_500_plus() {
     let nan_a = f32::from_bits(0x7fc0_0001);
     let nan_b = f32::from_bits(0x7fc0_0002);
 
-    let synth_pool: &[&[([u8; 4], f32)]] = &[
-        &[],
-        &[(*b"wght", 0.0)],
-        &[(*b"wght", -0.0)],
-        &[(*b"wght", nan_a)],
-        &[(*b"wght", nan_b)],
-        &[(*b"wght", 400.0), (*b"slnt", -10.0)],
-        &[(*b"slnt", -10.0), (*b"wght", 400.0)],
-        &[(*b"wght", 400.0), (*b"wght", 700.0)],
-        &[(*b"wght", 700.0), (*b"wght", 400.0)],
-    ];
-    let vars_pool: &[&[Variation]] = &[
-        &[],
-        &[Variation::new(*b"opsz", 0.0)],
-        &[Variation::new(*b"opsz", -0.0)],
-        &[Variation::new(*b"opsz", nan_a)],
-        &[Variation::new(*b"opsz", nan_b)],
-        &[Variation::new(*b"wght", 600.0), Variation::new(*b"opsz", 14.0)],
-        &[Variation::new(*b"opsz", 14.0), Variation::new(*b"wght", 600.0)],
-        &[Variation::new(*b"wght", 600.0), Variation::new(*b"wght", 600.0)],
-    ];
+    let c_empty: &[rune_font::F2Dot14] = &[];
+    let c_zero = [coord(0)];
+    let c_pos = [coord(16384)];
+    let c_neg = [coord(-16384)];
+    let c_pair_a = [coord(0), coord(8192)];
+    let c_pair_b = [coord(8192), coord(0)];
+    let c_dup = [coord(4096), coord(4096)];
+    let c_single = [coord(4096)];
+    let c_wide =
+        [coord(1), coord(2), coord(3), coord(4), coord(5), coord(6), coord(7), coord(8), coord(9)];
+    let coord_pool: &[&[rune_font::F2Dot14]] =
+        &[c_empty, &c_zero, &c_pos, &c_neg, &c_pair_a, &c_pair_b, &c_dup, &c_single, &c_wide];
 
     let mut inst_refs = Vec::new();
     for &(blob_id, index) in &[(1, 0), (1, 1), (2, 0)] {
-        for &synth in synth_pool {
-            inst_refs.push(InstanceKeyRef { blob_id, index, synth, vars: vars_pool[0] });
-        }
-        for &vars in &vars_pool[1..] {
-            inst_refs.push(InstanceKeyRef { blob_id, index, synth: synth_pool[0], vars });
+        for &coords in coord_pool {
+            inst_refs.push(InstanceKeyRef { blob_id, index, coords });
         }
     }
-    // Cross-boundary synth vs vars split must stay distinct.
-    let split_a = InstanceKeyRef {
-        blob_id: 9,
-        index: 0,
-        synth: &[(*b"wght", 500.0)],
-        vars: &[],
-    };
-    let split_b = InstanceKeyRef {
-        blob_id: 9,
-        index: 0,
-        synth: &[],
-        vars: &[Variation::new(*b"wght", 500.0)],
-    };
-    inst_refs.push(split_a);
-    inst_refs.push(split_b);
 
     let inst_owned: Vec<InstanceKey> = inst_refs.iter().map(|k| k.to_owned_key()).collect();
     let mut checked = 0_usize;
@@ -164,12 +137,9 @@ fn borrowed_vs_owned_key_equivalence_matrix_500_plus() {
             checked += 1;
         }
     }
-    // Explicit signed-zero, NaN, duplicate, and split invariants.
-    assert!(!inst_refs[1].matches(&inst_owned[2]), "+0.0 and -0.0 must not match");
-    assert!(inst_refs[3].matches(&inst_owned[3]), "identical NaN bit pattern must match");
-    assert!(!inst_refs[3].matches(&inst_owned[4]), "distinct NaN payloads must not match");
-    assert!(!inst_refs[7].matches(&inst_owned[8]), "reordered duplicate tags must not match");
-    assert!(!split_a.matches(&split_b.to_owned_key()), "synth vs vars split must not match");
+    assert!(inst_refs[0].matches(&inst_owned[0]), "empty coords must match");
+    assert!(!inst_refs[4].matches(&inst_owned[5]), "swapped axis order must not match");
+    assert!(inst_refs[8].matches(&inst_owned[8]), "wide (>8) coords must match");
 
     let f_empty: &[rune_font::Feature] = &[];
     let f_kern0 = [feat(b"kern", 0)];
@@ -221,16 +191,6 @@ fn borrowed_vs_owned_key_equivalence_matrix_500_plus() {
         }
     }
 
-    let c_empty: &[rune_font::F2Dot14] = &[];
-    let c_zero = [coord(0)];
-    let c_pos = [coord(16384)];
-    let c_neg = [coord(-16384)];
-    let c_pair_a = [coord(0), coord(8192)];
-    let c_pair_b = [coord(8192), coord(0)];
-    let c_dup = [coord(4096), coord(4096)];
-    let c_single = [coord(4096)];
-    let coord_pool: &[&[rune_font::F2Dot14]] =
-        &[c_empty, &c_zero, &c_pos, &c_neg, &c_pair_a, &c_pair_b, &c_dup, &c_single];
     let size_pool: &[u32] = &[
         0.0_f32.to_bits(),
         (-0.0_f32).to_bits(),
@@ -321,7 +281,7 @@ impl<K: Eq, V> OracleLru<K, V> {
 
 #[test]
 fn small_lru_mru_eviction_and_upgrade_matches_oracle_with_zero_hit_materializations() {
-    let vars = [Variation::new(*b"wght", 600.0)];
+    let coords_nonempty = [coord(0), coord(6554)];
     let feats_a = [feat(b"kern", 1)];
     let feats_b = [feat(b"liga", 0), feat(b"kern", 1)];
     let keys: Vec<PlanKeyRef<'_>> = (0..8_u64)
@@ -329,8 +289,7 @@ fn small_lru_mru_eviction_and_upgrade_matches_oracle_with_zero_hit_materializati
             instance: InstanceKeyRef {
                 blob_id: 100 + (i / 2),
                 index: (i % 2) as u32,
-                synth: &[],
-                vars: if i % 2 == 0 { &vars } else { &[] },
+                coords: if i % 2 == 0 { &coords_nonempty } else { &[] },
             },
             dir: (i % 2) as u8,
             script: if i < 4 { *b"Latn" } else { *b"Arab" },
@@ -540,4 +499,143 @@ fn all_three_shaping_paths_zero_key_materializations_and_bit_identical_output() 
         "warmed mixed-script hit must keep retained_bytes bit-identical"
     );
     assert_shaped_bit_identical(&cold_shaped, &warm_shaped, "mixed-script variable-font");
+}
+
+#[test]
+fn instance_key_normalizes_and_deduplicates_clamped_opsz_and_static_fonts() {
+    let var_font = rune_font::FontRef::from_data(INTER_VAR).expect("InterVariable");
+    let static_font = rune_font::FontRef::from_data(INTER_REG).expect("Inter-Regular");
+
+    for opsz in [11.0_f32, 12.0, 13.0, 14.0] {
+        assert!(
+            NormalizedCoords::resolve(Some(&var_font), &[], &[Variation::new(*b"opsz", opsz)])
+                .as_slice()
+                .is_empty(),
+            "clamped default opsz={opsz} must canonicalize to empty"
+        );
+    }
+    let w600_11 = NormalizedCoords::resolve(
+        Some(&var_font),
+        &[(*b"wght", 600.0)],
+        &[Variation::new(*b"opsz", 11.0)],
+    );
+    let w600_14 = NormalizedCoords::resolve(
+        Some(&var_font),
+        &[(*b"wght", 600.0)],
+        &[Variation::new(*b"opsz", 14.0)],
+    );
+    let w600_18 = NormalizedCoords::resolve(
+        Some(&var_font),
+        &[(*b"wght", 600.0)],
+        &[Variation::new(*b"opsz", 18.0)],
+    );
+    assert_eq!(w600_11.as_slice().len(), 2);
+    assert_eq!(w600_11.as_slice(), w600_14.as_slice());
+    assert_ne!(w600_14.as_slice(), w600_18.as_slice());
+
+    let dup_last = NormalizedCoords::resolve(
+        Some(&var_font),
+        &[],
+        &[Variation::new(*b"wght", 700.0), Variation::new(*b"wght", 500.0)],
+    );
+    let w500 =
+        NormalizedCoords::resolve(Some(&var_font), &[], &[Variation::new(*b"wght", 500.0)]);
+    let w500_synth = NormalizedCoords::resolve(Some(&var_font), &[(*b"wght", 500.0)], &[]);
+    assert_eq!(dup_last.as_slice(), w500.as_slice());
+    assert_eq!(w500_synth.as_slice(), w500.as_slice());
+
+    let vars_override = NormalizedCoords::resolve(
+        Some(&var_font),
+        &[(*b"wght", 500.0)],
+        &[Variation::new(*b"wght", 700.0)],
+    );
+    let w700 =
+        NormalizedCoords::resolve(Some(&var_font), &[], &[Variation::new(*b"wght", 700.0)]);
+    assert_eq!(vars_override.as_slice(), w700.as_slice());
+
+    let reordered = NormalizedCoords::resolve(
+        Some(&var_font),
+        &[],
+        &[Variation::new(*b"opsz", 18.0), Variation::new(*b"wght", 600.0)],
+    );
+    assert_eq!(reordered.as_slice(), w600_18.as_slice());
+
+    assert!(
+        NormalizedCoords::resolve(
+            Some(&var_font),
+            &[],
+            &[Variation::new(*b"xxxx", 42.0), Variation::new(*b"opsz", 12.0)],
+        )
+        .as_slice()
+        .is_empty()
+    );
+    assert!(
+        NormalizedCoords::resolve(
+            Some(&var_font),
+            &[],
+            &[Variation::new(*b"wght", f32::NAN), Variation::new(*b"opsz", f32::INFINITY)],
+        )
+        .as_slice()
+        .is_empty()
+    );
+    for (tag, val) in [(*b"opsz", 11.0_f32), (*b"opsz", 24.0), (*b"wght", 700.0)] {
+        assert!(
+            NormalizedCoords::resolve(Some(&static_font), &[], &[Variation::new(tag, val)])
+                .as_slice()
+                .is_empty()
+        );
+    }
+
+    let (var_col, var_inter) = make_variable_collection();
+    let mut eng = EngineScratch::new();
+    let mut ref_eng = EngineScratch::new();
+    ref_eng.shaper.ascii_fast_path = false;
+    for size in [11.0_f32, 12.0, 13.0, 14.0] {
+        let vars = [Variation::new(*b"opsz", size)];
+        let mut span = SpanInput::plain(FamilyStack::from_slice(&[var_inter]), size);
+        span.weight = FontWeight::new(600.0);
+        span.variations = &vars;
+        let got = eng.shape_paragraph(
+            CLEAN_GAP, &span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+            LineBreakConfig::default(), true, &var_col,
+        );
+        let exp = ref_eng.shape_paragraph(
+            CLEAN_GAP, &span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+            LineBreakConfig::default(), true, &var_col,
+        );
+        assert_shaped_bit_identical(&exp, &got, &format!("InterVariable size={size}"));
+    }
+    assert_eq!(eng.shaper.instance_cache.entries.len(), 1);
+    assert_eq!(eng.shaper.plan_cache.entries.len(), 1);
+    assert_eq!(eng.shaper.ascii_cache.entries.len(), 1);
+    assert_eq!(eng.shaper.ascii_hits, 4);
+
+    let vars_18 = [Variation::new(*b"opsz", 18.0)];
+    let mut span_18 = SpanInput::plain(FamilyStack::from_slice(&[var_inter]), 18.0);
+    span_18.weight = FontWeight::new(600.0);
+    span_18.variations = &vars_18;
+    let _ = eng.shape_paragraph(
+        CLEAN_GAP, &span_18, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &var_col,
+    );
+    assert_eq!(eng.shaper.instance_cache.entries.len(), 2);
+    assert_eq!(eng.shaper.plan_cache.entries.len(), 2);
+    assert_eq!(eng.shaper.ascii_cache.entries.len(), 2);
+    assert_eq!(eng.shaper.ascii_hits, 5);
+
+    let (static_col, static_inter) = make_static_collection();
+    let mut s_eng = EngineScratch::new();
+    for size in [11.0_f32, 12.0, 13.0, 14.0, 24.0] {
+        let vars = [Variation::new(*b"opsz", size)];
+        let mut span = SpanInput::plain(FamilyStack::from_slice(&[static_inter]), size);
+        span.variations = &vars;
+        let _ = s_eng.shape_paragraph(
+            CLEAN_GAP, &span, &[], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+            LineBreakConfig::default(), true, &static_col,
+        );
+    }
+    assert_eq!(s_eng.shaper.instance_cache.entries.len(), 1);
+    assert_eq!(s_eng.shaper.plan_cache.entries.len(), 1);
+    assert_eq!(s_eng.shaper.ascii_cache.entries.len(), 1);
+    assert_eq!(s_eng.shaper.ascii_hits, 5);
 }

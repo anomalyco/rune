@@ -73,7 +73,7 @@ pub trait AuditSubtable<'a>: Sized {
 pub struct Gdef<'a> {
     glyph_class_def: Option<ClassDef<'a>>,
     mark_attach_class_def: Option<ClassDef<'a>>,
-    has_item_var_store: bool,
+    item_var_store: Option<ItemVariationStore<'a>>,
 }
 
 impl<'a> Gdef<'a> {
@@ -117,19 +117,18 @@ impl<'a> Gdef<'a> {
                 }
             }
         }
-        let mut has_item_var_store = false;
+        let mut item_var_store = None;
         if minor >= 3 {
             let ivs_off = u32_at(data, 14).ok_or(err)?;
             if ivs_off != 0 {
                 let ivs = req_subtable_u32(data, ivs_off, tags::GDEF)?;
-                ItemVariationStore::parse_with_tag(ivs, tags::GDEF)?;
-                has_item_var_store = true;
+                item_var_store = Some(ItemVariationStore::parse_with_tag(ivs, tags::GDEF)?);
             }
         }
         Ok(Self {
             glyph_class_def,
             mark_attach_class_def,
-            has_item_var_store,
+            item_var_store,
         })
     }
 
@@ -171,6 +170,12 @@ impl<'a> Gdef<'a> {
 
     #[inline]
     pub const fn has_item_var_store(&self) -> bool {
-        self.has_item_var_store
+        self.item_var_store.is_some()
+    }
+
+    /// Returns the validated `GDEF` 1.3 [`ItemVariationStore`], if present.
+    #[inline]
+    pub const fn item_var_store(&self) -> Option<ItemVariationStore<'a>> {
+        self.item_var_store
     }
 }
