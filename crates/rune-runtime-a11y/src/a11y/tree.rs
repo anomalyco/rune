@@ -129,6 +129,8 @@ pub(super) fn remove_sent_subtree(
     sent_sub_children: rune_core::fx::FxHashMap<u64, Vec<AkId>>,
     /// Last emitted slot metadata per top-level element id (`id.0`) for lock-free pre-build defer.
     pub(crate) sent_slot_meta: rune_core::fx::FxHashMap<u64, update::SentSlotMeta>,
+    /// Last emitted drawn-text hash per selectable delegated `text_input` id (`id.0`), lock-free.
+    sent_text_hashes: rune_core::fx::FxHashMap<u64, u64>,
     /// Last emitted `(bounds, transform)` per sticky element id (`id.0`) for lock-free scrolls.
     sticky_geom: rune_core::fx::FxHashMap<u64, (Option<AkRect>, Option<rune_a11y::Affine>)>,
     /// Latest canonical `CanonicalTree::heap_bytes()` published by the worker or sync commit.
@@ -242,6 +244,7 @@ impl A11yTree {
     #[doc(hidden)] pub fn contains_sent(&self, id: AkId) -> bool {
         self.sent_prints.contains_key(&id)
     }
+    #[inline] pub(crate) fn sent_text_hash(&self, id: AkId) -> Option<u64> { self.sent_text_hashes.get(&id.0).copied() }
 
     #[inline]
     #[doc(hidden)] pub fn prev_walk_nodes_gen(&self) -> u64 {
@@ -268,6 +271,8 @@ impl A11yTree {
         if self.sent_sub_children.capacity() > crate::runtime::hash_usable_cap(ssc) { self.sent_sub_children.shrink_to(ssc); }
         let ssm = cache::target_cap(self.sent_slot_meta.len(), 64);
         if self.sent_slot_meta.capacity() > crate::runtime::hash_usable_cap(ssm) { self.sent_slot_meta.shrink_to(ssm); }
+        let sth = cache::target_cap(self.sent_text_hashes.len(), 8);
+        if self.sent_text_hashes.capacity() > crate::runtime::hash_usable_cap(sth) { self.sent_text_hashes.shrink_to(sth); }
         let sg = cache::target_cap(self.sticky_geom.len(), 8);
         if self.sticky_geom.capacity() > crate::runtime::hash_usable_cap(sg) { self.sticky_geom.shrink_to(sg); }
         let sp = cache::target_cap(self.sub_prints.len(), 16);
@@ -322,6 +327,7 @@ impl A11yTree {
             + self.sent_top_ids.capacity() * std::mem::size_of::<u64>()
             + self.sent_sub_children.capacity() * std::mem::size_of::<(u64, Vec<AkId>)>()
             + self.sent_slot_meta.capacity() * std::mem::size_of::<(u64, update::SentSlotMeta)>()
+            + self.sent_text_hashes.capacity() * std::mem::size_of::<(u64, u64)>()
             + self.sticky_geom.capacity()
                 * std::mem::size_of::<(u64, (Option<AkRect>, Option<rune_a11y::Affine>))>()
             + self.sub_prints.capacity() * std::mem::size_of::<(u64, u64)>()
@@ -489,6 +495,7 @@ thread_local! {
     tree.sent_top_ids.clear();
     tree.sent_sub_children.clear();
     tree.sent_slot_meta.clear();
+    tree.sent_text_hashes.clear();
     tree.sticky_geom.clear();
     tree.shared_heap_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     tree.deferred_reconcile = std::sync::Arc::new(rune_runtime::a11y::batch::DeferredReconcile::default());

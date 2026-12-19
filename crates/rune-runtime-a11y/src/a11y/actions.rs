@@ -24,7 +24,12 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
 
 mod text_delegate;
-#[doc(hidden)] pub use text_delegate::{push_text_actions, queue_web_value as queue_delegate_text_value};
+pub(crate) use text_delegate::{
+    delegates_text_edit, emitted_text_hash as emitted_delegated_text_hash,
+};
+#[doc(hidden)] pub use text_delegate::{
+    MAX_DELEGATED_TEXT_BYTES, push_text_actions, queue_web_value as queue_delegate_text_value,
+};
 #[doc(hidden)]
 pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, DelegateTextAct, DelegateTextPayload, SelectTextAct};
 

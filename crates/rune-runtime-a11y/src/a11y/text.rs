@@ -743,5 +743,5 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
             node.set_value(input.edit.text.as_str());
         }
     }
-    if (input.access.is_none() && !n.delegates_a11y_text_edit()) || view.is_node_read_only(i) { node.set_read_only(); }
+    if (input.access.is_none() && !super::actions::delegates_text_edit(view, i)) || view.is_node_read_only(i) { node.set_read_only(); }
 }

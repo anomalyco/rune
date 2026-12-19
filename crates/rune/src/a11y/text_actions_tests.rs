@@ -7,14 +7,15 @@ use rune_a11y::{
 };
 use rune_json::json;
 
-use super::actions::{A11yAct, DelegateTextAct, DelegateTextPayload};
+use super::actions::{A11yAct, DelegateTextAct, DelegateTextPayload, MAX_DELEGATED_TEXT_BYTES};
+use super::semantic::{SemanticActionFence, SemanticActionRejection};
 use super::tests_support::{ak_node, press_key};
-use super::tree::split_id;
+use super::tree::{element_id, split_id};
 use super::{Actions, Activation, Deactivation};
 use crate::edit::Key;
 use crate::{
-    A11yTextAction, AccessibilityLink, Cursor, Cx, El, Env, Runtime, TextEdit, TextStyle, Tx, col,
-    el, text_input,
+    A11yTextAction, AccessibilityLink, Cursor, Cx, El, Env, OverlayTarget, Runtime, TextEdit,
+    TextStyle, Tx, col, el, text_input,
 };
 
 fn style() -> TextStyle {
@@ -140,7 +141,8 @@ fn action_bits_implicit_read_only_and_incremental_updates() {
         ]);
     });
     rt.frame(0.0);
-    let (_, ed) = ak_node(&rt.accessibility_tree(), "ed");
+    let snap = rt.accessibility_tree();
+    let (_, ed) = ak_node(&snap, "ed");
     assert!(ed.is_read_only());
     assert!(!ed.supports_action(Ak::SetTextSelection));
     assert!(!ed.supports_action(Ak::ReplaceSelectedText));
@@ -153,7 +155,8 @@ fn action_bits_implicit_read_only_and_incremental_updates() {
         s.with_handler = true;
     });
     rt.frame(0.0);
-    let (_, ed) = ak_node(&rt.accessibility_tree(), "ed");
+    let snap = rt.accessibility_tree();
+    let (_, ed) = ak_node(&snap, "ed");
     assert!(ed.is_read_only());
     assert!(!ed.supports_action(Ak::SetTextSelection));
 
@@ -162,7 +165,8 @@ fn action_bits_implicit_read_only_and_incremental_updates() {
         s.declared = Some(vec![Ak::SetTextSelection, Ak::Click, Ak::Expand]);
     });
     rt.frame(0.0);
-    let (_, ed) = ak_node(&rt.accessibility_tree(), "ed");
+    let snap = rt.accessibility_tree();
+    let (_, ed) = ak_node(&snap, "ed");
     assert!(ed.is_read_only());
     assert!(ed.supports_action(Ak::SetTextSelection));
     assert!(!ed.supports_action(Ak::ReplaceSelectedText));
@@ -179,7 +183,8 @@ fn action_bits_implicit_read_only_and_incremental_updates() {
         .expect("incremental update on text_actions change");
     let (_, inc_ed) = ak_node(&inc, "ed");
     assert!(!inc_ed.is_read_only() && inc_ed.supports_action(Ak::ReplaceSelectedText));
-    let (_, ed) = ak_node(&rt.accessibility_tree(), "ed");
+    let snap = rt.accessibility_tree();
+    let (_, ed) = ak_node(&snap, "ed");
     assert!(!ed.is_read_only());
     assert!(ed.supports_action(Ak::ReplaceSelectedText));
     assert!(!ed.supports_action(Ak::SetValue));
@@ -189,7 +194,8 @@ fn action_bits_implicit_read_only_and_incremental_updates() {
     // while preserving SetTextSelection.
     rt.update(|s, _| s.declared = Some(vec![Ak::SetTextSelection, Ak::SetValue]));
     rt.frame(0.0);
-    let (_, ed) = ak_node(&rt.accessibility_tree(), "ed");
+    let snap = rt.accessibility_tree();
+    let (_, ed) = ak_node(&snap, "ed");
     assert!(!ed.is_read_only() && ed.supports_action(Ak::SetValue));
 
     for (self_ro, parent_ro) in [(true, false), (false, true)] {
@@ -198,7 +204,8 @@ fn action_bits_implicit_read_only_and_incremental_updates() {
             s.read_only_parent = parent_ro;
         });
         rt.frame(0.0);
-        let (_, ed) = ak_node(&rt.accessibility_tree(), "ed");
+        let snap = rt.accessibility_tree();
+        let (_, ed) = ak_node(&snap, "ed");
         assert!(ed.is_read_only(), "self={self_ro} parent={parent_ro}");
         assert!(ed.supports_action(Ak::SetTextSelection));
         assert!(!ed.supports_action(Ak::SetValue));
@@ -633,7 +640,8 @@ fn rejects_invalid_utf8_out_of_bounds_and_stale_requests() {
     // Empty text allows only (0, 0).
     rt.update(|s, _| s.edit = TextEdit::new(""));
     rt.frame(0.0);
-    let (empty_id, _) = ak_node(&rt.accessibility_tree(), "ed");
+    let snap = rt.accessibility_tree();
+    let (empty_id, _) = ak_node(&snap, "ed");
     assert!(rt.accessibility_action(
         "ed",
         Ak::SetTextSelection,
@@ -859,4 +867,115 @@ fn pointer_cursor_passthrough_and_web_value_dispatch() {
     rt.frame(0.0);
     press_key(&mut rt, Key::Tab);
     assert_eq!(rt.presented_focus_key(), Some("ed"));
+}
+struct EdState {
+    edit: TextEdit,
+    acts: &'static [Ak],
+    log: Vec<A11yTextAction>,
+}
+
+fn ed_view(s: &EdState, _: &mut Cx<EdState>) -> El {
+    text_input(&s.edit, style())
+        .key("ed")
+        .label("Doc")
+        .size(160.0, 28.0)
+        .a11y_text_actions(s.acts)
+        .on_a11y_text_action(|s: &mut EdState, act, _| {
+            s.log.push(act);
+            true
+        })
+}
+
+fn key_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
+    rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
+}
+
+fn drain_del<S: 'static>(rt: &mut Runtime<S>, path: &str, nid: rune_motion::NodeId, payload: DelegateTextPayload) -> bool {
+    let (core, mut app) = rt.split_mut();
+    core.run_a11y(&mut app, path.to_owned(), A11yAct::DelegateText(Box::new(DelegateTextAct { node_id: nid, text_hash: None, payload })), &mut Tx::default())
+}
+
+#[test]
+fn rejects_oversized_payloads_and_stale_published_selections() {
+    // Oversized payloads (> MAX_DELEGATED_TEXT_BYTES) fail on native and web; exact cap succeeds.
+    let mut rt = Runtime::new(
+        EdState { edit: TextEdit::new("abcd"), acts: &[Ak::SetTextSelection, Ak::ReplaceSelectedText, Ak::SetValue], log: Vec::new() },
+        ed_view, (200.0, 60.0), Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let path = key_path(&rt, "ed");
+    let over = "x".repeat(MAX_DELEGATED_TEXT_BYTES + 1);
+    assert!(!rt.accessibility_action("ed", Ak::SetValue, Some(ActionData::Value(over.as_str().into()))));
+    assert!(!rt.accessibility_action("ed", Ak::ReplaceSelectedText, Some(ActionData::Value(over.as_str().into()))));
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_value", "path": &path, "text": over.as_str() })));
+    let exact = "a".repeat(MAX_DELEGATED_TEXT_BYTES);
+    assert!(rt.accessibility_action("ed", Ak::SetValue, Some(ActionData::Value(exact.as_str().into()))));
+    assert!(rt.web_a11y_action(&json!({ "kind": "a11y_value", "path": &path, "text": exact.as_str() })));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log.len(), 2);
+    rt.state.log.clear();
+
+    // Stale SetTextSelection after publishing "abcd" and drifting live text to "wxyz".
+    rt.a11y_activate("Win");
+    let snap = rt.a11y_update().expect("r1");
+    let r1 = rt.a11y_revision();
+    let (ed_id, _) = ak_node(&snap, "ed");
+    let run_id = first_run_id(&snap, "ed");
+    let sel_req = |node| ActionRequest { action: Ak::SetTextSelection, target_tree: TreeId::ROOT, target_node: ed_id, data: sel_data(node, 1, node, 3) };
+    assert_eq!(rt.a11y_action_fenced(&sel_req(ed_id), SemanticActionFence::Generation(r1)), Ok(()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log.len(), 1);
+    rt.update(|s, _| s.edit = TextEdit::new("wxyz"));
+    rt.frame(0.0);
+    for t in [ed_id, run_id] {
+        assert!(!rt.a11y_action(&sel_req(t)));
+        assert!(rt.a11y_action_fenced(&sel_req(t), SemanticActionFence::Generation(r1)).is_err());
+    }
+    assert!(!drain_del(&mut rt, &path, split_id(ed_id).0, DelegateTextPayload::SetTextSelection { anchor: 1, focus: 3 }));
+    assert!(rt.a11y_update().is_some());
+    let r2 = rt.a11y_revision();
+    assert_eq!(rt.a11y_action_fenced(&sel_req(ed_id), SemanticActionFence::Generation(r1)), Err(SemanticActionRejection::StaleRevision { requested: r1, current: r2 }));
+    assert_eq!(rt.a11y_action_fenced(&sel_req(ed_id), SemanticActionFence::Generation(r2)), Ok(()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log.len(), 2);
+}
+
+#[test]
+fn rejects_delegated_text_actions_in_secure_owned_portal() {
+    const POP: OverlayTarget = OverlayTarget::new("pop");
+    fn view(s: &EdState, cx: &mut Cx<EdState>) -> El {
+        col()
+            .size(240.0, 100.0)
+            .child(col().key("vault").secure().portal(POP, col().key("sp").child(ed_view(s, cx))))
+            .child(el().key("host").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).overlay_target(POP))
+    }
+    let mut rt = Runtime::new(
+        EdState { edit: TextEdit::new("secret"), acts: &[Ak::SetTextSelection, Ak::ReplaceSelectedText, Ak::SetValue], log: Vec::new() },
+        view, (240.0, 100.0), Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let ppath = key_path(&rt, "ed");
+    let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("ed")).unwrap();
+    assert!(node.in_secure() && !node.is_secure());
+    let (nid, pid) = (node.id, element_id(node.id));
+    let snap = rt.accessibility_tree();
+    if let Some((_, ak)) = snap.nodes.iter().find(|(_, n)| n.author_id() == Some("ed")) {
+        assert!(ak.is_read_only() && !ak.supports_action(Ak::SetTextSelection) && !ak.supports_action(Ak::ReplaceSelectedText) && !ak.supports_action(Ak::SetValue));
+    }
+    for (action, data) in [
+        (Ak::SetTextSelection, sel_data(pid, 0, pid, 2)),
+        (Ak::ReplaceSelectedText, Some(ActionData::Value("x".into()))),
+        (Ak::SetValue, Some(ActionData::Value("x".into()))),
+    ] {
+        assert!(!rt.a11y_action(&ActionRequest { action, target_tree: TreeId::ROOT, target_node: pid, data }));
+    }
+    assert!(!rt.web_a11y_action(&json!({ "kind": "a11y_value", "path": &ppath, "text": "x" })));
+    for payload in [
+        DelegateTextPayload::SetTextSelection { anchor: 0, focus: 2 },
+        DelegateTextPayload::ReplaceSelectedText(rune_core::zeroize::Zeroizing::new("x".into())),
+        DelegateTextPayload::SetValue(rune_core::zeroize::Zeroizing::new("x".into())),
+    ] {
+        assert!(!drain_del(&mut rt, &ppath, nid, payload));
+    }
+    assert!(rt.state.log.is_empty());
 }

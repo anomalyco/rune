@@ -4,7 +4,8 @@
 #![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 
 use rune_a11y::{
-    Action as Ak, ActionData, ActionRequest, Node as AkNode, TextPosition, TextSelection, TreeId,
+    Action as Ak, ActionData, ActionRequest, Node as AkNode, NodeId as AkId, TextPosition,
+    TextSelection, TreeId,
 };
 use rune_el::a11y::{A11yTextAction, actions::TEXT};
 
@@ -12,10 +13,15 @@ use super::super::node;
 use super::super::semantic::{QueuedActionFence, SemanticActionFence, SemanticActionRejection};
 use super::super::text;
 use super::super::tree::{self, element_id, split_id};
-use crate::el::Tx;
-use crate::runtime::AppDriver;
+use crate::a11y_ext::SemanticViewA11yExt;
+use crate::el::{PortalMeta, Tx};
 use crate::runtime::semantic::hooks::{A11yAct, DelegateTextAct, DelegateTextPayload};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
+use crate::runtime::{AppDriver, Node};
+
+/// Maximum UTF-8 byte length accepted for delegated `ReplaceSelectedText` and `SetValue` payloads.
+#[doc(hidden)]
+pub const MAX_DELEGATED_TEXT_BYTES: usize = 1024 * 1024;
 
 /// Whether `action` is one of the delegated text actions managed by `El::a11y_text_actions`.
 #[inline]
@@ -26,6 +32,50 @@ pub(super) const fn is_text_action(action: Ak) -> bool {
     )
 }
 
+/// Whether `i` is secure itself or inherits security from an ancestor or relocated portal owner
+/// (`NodeFlags::IN_SECURE` / `PortalMeta::owner_in_secure`).
+#[inline]
+fn is_effective_secure(view: SemanticView<'_>, i: usize) -> bool {
+    let n = &view.nodes()[i];
+    n.in_secure()
+        || n.is_secure()
+        || view.node_is_secure(i)
+        || n.portal_meta().is_some_and(PortalMeta::owner_in_secure)
+}
+
+/// Whether `i` inherits security from an enclosing `.secure()` ancestor or relocated portal owner
+/// rather than being marked `.secure()` only on itself (matching `in_tree` suppression of
+/// descendants while still permitting edits on a standalone `.secure()` field).
+#[inline]
+fn has_secure_ancestry(view: SemanticView<'_>, i: usize) -> bool {
+    let n = &view.nodes()[i];
+    n.portal_meta().is_some_and(PortalMeta::owner_in_secure)
+        || (!n.is_secure() && (n.in_secure() || view.node_is_secure(i)))
+        || n.parent().is_some_and(|p| is_effective_secure(view, p))
+}
+
+/// Whether `i` is an unbound `text_input` whose delegated edit actions are currently permitted.
+#[inline]
+pub(crate) fn delegates_text_edit(view: SemanticView<'_>, i: usize) -> bool {
+    view.nodes()[i].delegates_a11y_text_edit() && !has_secure_ancestry(view, i)
+}
+
+/// Computes the published drawn-text hash for a delegated `text_input` emitting
+/// `Action::SetTextSelection`, returning `None` for all other or secure nodes.
+#[inline]
+pub(crate) fn emitted_text_hash(n: &Node, ak: &AkNode) -> Option<u64> {
+    if !n.is_delegated_text_provider()
+        || n.is_secure()
+        || n.in_secure()
+        || !ak.supports_action(Ak::SetTextSelection)
+    {
+        return None;
+    }
+    let input = n.input.as_deref()?;
+    let text = crate::runtime::hooks::a11y_input_drawn_text(input)?;
+    Some(tree::hash_str(&text))
+}
+
 /// Whether `action` is both declared and permitted by `read_only` / `.secure()` rules on `i`.
 #[inline]
 fn action_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
@@ -33,11 +83,12 @@ fn action_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
     if !n.is_delegated_text_provider()
         || !n.has_a11y_text_action()
         || !n.a11y_text_actions().contains(action)
+        || has_secure_ancestry(view, i)
     {
         return false;
     }
     match action {
-        Ak::SetTextSelection => !n.is_secure(),
+        Ak::SetTextSelection => !is_effective_secure(view, i),
         Ak::ReplaceSelectedText | Ak::SetValue => !view.is_node_read_only(i),
         _ => false,
     }
@@ -71,8 +122,36 @@ fn strict_byte_at(lines: &[text::Line], k: usize, c: usize) -> Option<usize> {
     })
 }
 
+/// Verifies `live_hash` against the UI-thread-owned published text hash (no `SharedA11yTree`
+/// lock), rejecting when live text has drifted since the last emitted snapshot.
+fn published_text_hash(
+    view: SemanticView<'_>,
+    target: AkId,
+    fence: SemanticActionFence,
+    live_hash: u64,
+) -> Option<u64> {
+    match fence {
+        SemanticActionFence::Generation(_) => view
+            .a11y()?
+            .sent_text_hash(target)
+            .filter(|&h| h == live_hash),
+        SemanticActionFence::Unfenced => {
+            if let Some(active) = view.a11y()
+                && !active.is_full_pending()
+                && !active.revision().is_none()
+            {
+                return match active.sent_text_hash(target) {
+                    Some(pub_hash) => (pub_hash == live_hash).then_some(pub_hash),
+                    None => (!active.contains_sent(target)).then_some(live_hash),
+                };
+            }
+            Some(live_hash)
+        }
+    }
+}
+
 /// Resolves a `SetTextSelection` payload to directed UTF-8 byte offsets and a hash of the
-/// published drawn text, rejecting out-of-bounds, cross-node, or mid-UTF-8-codepoint offsets.
+/// live drawn text, rejecting out-of-bounds, cross-node, or mid-UTF-8-codepoint offsets.
 fn resolve_selection(
     view: SemanticView<'_>,
     i: usize,
@@ -81,12 +160,12 @@ fn resolve_selection(
 ) -> Option<(usize, usize, u64)> {
     let input = view.nodes()[i].input.as_deref()?;
     if split_id(sel.anchor.node) == (id, 0) && split_id(sel.focus.node) == (id, 0) {
-        let published = crate::runtime::hooks::a11y_input_drawn_text(input)?;
+        let drawn = crate::runtime::hooks::a11y_input_drawn_text(input)?;
         let (a, b) = (sel.anchor.character_index, sel.focus.character_index);
-        if !published.is_char_boundary(a) || !published.is_char_boundary(b) {
+        if !drawn.is_char_boundary(a) || !drawn.is_char_boundary(b) {
             return None;
         }
-        return Some((a, b, tree::hash_str(&published)));
+        return Some((a, b, tree::hash_str(&drawn)));
     }
     let (content, lines) = text::node_lines_local(view, i)?;
     let byte = |p: TextPosition| {
@@ -135,7 +214,26 @@ pub(super) fn queue(
             let Some(ActionData::SetTextSelection(sel)) = &request.data else {
                 return Err(SemanticActionRejection::Unsupported);
             };
-            let Some((anchor, focus, hash)) = resolve_selection(view, i, id, sel) else {
+            if let SemanticActionFence::Generation(requested) = fence.fence {
+                let Some(active) = view.a11y() else {
+                    return Err(SemanticActionRejection::InactiveTree);
+                };
+                if active.is_full_pending() || tree::view_changed(view) {
+                    return Err(SemanticActionRejection::ResetPending);
+                }
+                let current = active.revision();
+                if requested != current {
+                    return Err(SemanticActionRejection::StaleRevision { requested, current });
+                }
+                if !active.contains_sent(sel.anchor.node) || !active.contains_sent(sel.focus.node) {
+                    return Err(SemanticActionRejection::Unsupported);
+                }
+            }
+            let Some((anchor, focus, live_hash)) = resolve_selection(view, i, id, sel) else {
+                return Err(SemanticActionRejection::Unsupported);
+            };
+            let Some(hash) = published_text_hash(view, element_id(id), fence.fence, live_hash)
+            else {
                 return Err(SemanticActionRejection::Unsupported);
             };
             (
@@ -144,7 +242,7 @@ pub(super) fn queue(
             )
         }
         Ak::ReplaceSelectedText => match &request.data {
-            Some(ActionData::Value(v)) => (
+            Some(ActionData::Value(v)) if v.len() <= MAX_DELEGATED_TEXT_BYTES => (
                 DelegateTextPayload::ReplaceSelectedText(rune_core::zeroize::Zeroizing::new(
                     v.to_string(),
                 )),
@@ -153,7 +251,7 @@ pub(super) fn queue(
             _ => return Err(SemanticActionRejection::Unsupported),
         },
         Ak::SetValue => match &request.data {
-            Some(ActionData::Value(v)) => (
+            Some(ActionData::Value(v)) if v.len() <= MAX_DELEGATED_TEXT_BYTES => (
                 DelegateTextPayload::SetValue(rune_core::zeroize::Zeroizing::new(v.to_string())),
                 None,
             ),
@@ -181,6 +279,9 @@ pub(super) fn queue(
 )]
 #[doc(hidden)]
 pub fn queue_web_value(host: &mut SemanticHost<'_>, i: usize, value: &str) -> bool {
+    if value.len() > MAX_DELEGATED_TEXT_BYTES {
+        return false;
+    }
     let view = host.view();
     if !can_dispatch(view, i, Ak::SetValue) {
         return false;
@@ -220,6 +321,11 @@ pub(super) fn run(
         text_hash,
         payload,
     } = act;
+    if let DelegateTextPayload::ReplaceSelectedText(s) | DelegateTextPayload::SetValue(s) = &payload
+        && s.len() > MAX_DELEGATED_TEXT_BYTES
+    {
+        return false;
+    }
     let kind = match &payload {
         DelegateTextPayload::SetTextSelection { .. } => Ak::SetTextSelection,
         DelegateTextPayload::ReplaceSelectedText(_) => Ak::ReplaceSelectedText,
@@ -238,12 +344,20 @@ pub(super) fn run(
             let Some(input) = n.input.as_deref() else {
                 return false;
             };
-            let Some(published) = crate::runtime::hooks::a11y_input_drawn_text(input) else {
+            let Some(live) = crate::runtime::hooks::a11y_input_drawn_text(input) else {
                 return false;
             };
-            if !published.is_char_boundary(*anchor)
-                || !published.is_char_boundary(*focus)
-                || text_hash.is_some_and(|h| h != tree::hash_str(&published))
+            let live_hash = tree::hash_str(&live);
+            if published_text_hash(
+                view,
+                element_id(node_id),
+                SemanticActionFence::Unfenced,
+                live_hash,
+            )
+            .is_none()
+                || !live.is_char_boundary(*anchor)
+                || !live.is_char_boundary(*focus)
+                || text_hash.is_some_and(|h| h != live_hash)
             {
                 return false;
             }
