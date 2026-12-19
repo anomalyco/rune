@@ -184,10 +184,12 @@ struct PendingHostFrame {
 
 /// One captured layer from the current paint pass awaiting commit into [`PresentBridge`].
 #[derive(Clone, Debug)]
+// Stored inline in `frame_captures` (typically 1-2 reused entries) to avoid per-frame `Box` allocs.
+#[allow(clippy::large_enum_variant)]
 pub enum CapturedLayer {
     Eligible {
-        spec: Box<RetainedLayerSpec>,
-        content: Box<RetainedLayerContent>,
+        spec: RetainedLayerSpec,
+        content: RetainedLayerContent,
     },
     Fallback {
         id: RetainedLayerId,

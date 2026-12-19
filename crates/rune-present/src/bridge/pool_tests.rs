@@ -105,8 +105,8 @@ fn push_pooled_capture(
         content_hash: (frame_idx as u64).wrapping_add(1),
     };
     bridge.frame_captures.push(CapturedLayer::Eligible {
-        spec: Box::new(RetainedLayerSpec::new(layer_id)),
-        content: Box::new(content),
+        spec: RetainedLayerSpec::new(layer_id),
+        content,
     });
 }
 
@@ -120,6 +120,7 @@ fn pooled_instance_arcs_and_capture_vecs_reuse_capacity_and_clear_on_rest() {
     let mut inst_ptrs = HashSet::new();
     let mut mark_ptrs = HashSet::new();
     let mut target_ptrs = HashSet::new();
+    let mut occluder_ptrs = HashSet::new();
     let mut scratch_hit_ptrs = HashSet::new();
 
     for frame in 0..12 {
@@ -131,6 +132,7 @@ fn pooled_instance_arcs_and_capture_vecs_reuse_capacity_and_clear_on_rest() {
             inst_ptrs.insert(live.instances.as_ptr() as usize);
             mark_ptrs.insert(live.marks.as_ref().unwrap().as_ptr() as usize);
             target_ptrs.insert(live.targets.as_ptr() as usize);
+            occluder_ptrs.insert(live.overlay_occluders.as_ptr() as usize);
             scratch_hit_ptrs.insert(bridge.capture_pool.scratch_hit_regions.as_ptr() as usize);
             assert_eq!(
                 bridge.pooled_instance_arc_count(),
@@ -155,6 +157,15 @@ fn pooled_instance_arcs_and_capture_vecs_reuse_capacity_and_clear_on_rest() {
         target_ptrs.len(),
         2,
         "steady-state frames must ping-pong across 2 pooled targets Vecs"
+    );
+    assert_eq!(
+        occluder_ptrs.len(),
+        2,
+        "steady-state frames must ping-pong across 2 pooled overlay_occluders Vecs"
+    );
+    assert!(
+        core::mem::size_of::<CapturedLayer>() >= core::mem::size_of::<RetainedLayerContent>(),
+        "CapturedLayer::Eligible must store RetainedLayerContent inline without boxing"
     );
     assert_eq!(
         scratch_hit_ptrs.len(),

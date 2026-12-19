@@ -31,6 +31,30 @@ use crate::runtime::rect::intersect;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use fallback::repack_fade_for_clip;
 
+/// Converts viewport-space hit edges `[left, top, right, bottom]` into retained-layer
+/// content-local points, accumulating in `f64` and quantizing onto the `1/64 pt` grid so `f32`
+/// cancellation across fractional-DPI scroll offsets does not churn
+/// `CommittedLayerMeta::hit_regions`.
+#[inline]
+#[doc(hidden)]
+pub fn retained_local_rect(
+    rect: [f32; 4],
+    base_bounds: PresentRect,
+    base_scroll_offset: rune_motion::Vec2,
+) -> PresentRect {
+    let axis = |edge: f32, base: f32, offset: f32| {
+        crate::runtime::paint::inh::quantize_px_f64(
+            (f64::from(edge) - f64::from(base)) + f64::from(offset),
+        )
+    };
+    PresentRect::from_edges(
+        axis(rect[0], base_bounds.x, base_scroll_offset.x),
+        axis(rect[1], base_bounds.y, base_scroll_offset.y),
+        axis(rect[2], base_bounds.x, base_scroll_offset.x),
+        axis(rect[3], base_bounds.y, base_scroll_offset.y),
+    )
+}
+
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct RetainedOpenArgs {
@@ -466,14 +490,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
             &self.instances[inst_start..],
         );
 
-        let to_local_rect = |rect: [f32; 4]| {
-            PresentRect::from_edges(
-                rect[0] - cap.base_bounds.x + base_scroll_offset.x,
-                rect[1] - cap.base_bounds.y + base_scroll_offset.y,
-                rect[2] - cap.base_bounds.x + base_scroll_offset.x,
-                rect[3] - cap.base_bounds.y + base_scroll_offset.y,
-            )
-        };
+        let to_local_rect =
+            |rect: [f32; 4]| retained_local_rect(rect, cap.base_bounds, base_scroll_offset);
         let hit_start = cap.hit_start.min(self.hit.hits.len());
         let wheel_start = cap.wheel_start.min(self.hit.wheel_hits.len());
         let help_start = cap.help_start.min(self.hit.help_hits.len());
@@ -578,8 +596,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
         }
         let layer_id = cap.spec.id;
         bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: Box::new(cap.spec),
-            content: Box::new(RetainedLayerContent {
+            spec: cap.spec,
+            content: RetainedLayerContent {
                 key,
                 layer_id,
                 root_node: cap.root_node,
@@ -607,7 +625,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 virtual_window,
                 scroll_chrome: None,
                 content_hash,
-            }),
+            },
         });
     }
 }

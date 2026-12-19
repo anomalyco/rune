@@ -508,10 +508,9 @@ fn bridge_wake_deadline_and_advance_to_handle_large_timestamps() {
         let spec = RetainedLayerSpec::new(RetainedLayerId(7))
             .with_scroll(ScrollConfig::vertical(pop, 1_000.0))
             .with_scroll_impulse(1, Vec2::new(0.0, 1_200.0));
-        bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: Box::new(spec),
-            content: Box::new(content),
-        });
+        bridge
+            .frame_captures
+            .push(CapturedLayer::Eligible { spec, content });
         let _ = bridge.commit_captures(vp, 1.0, t);
         assert_eq!(bridge.next_wake_deadline(), None);
     }

@@ -180,7 +180,7 @@ impl PresentBridge {
         next_fallback_poses.clear();
         for cap in self.frame_captures.drain(..) {
             match cap {
-                CapturedLayer::Eligible { spec, content } => eligible.push((*spec, *content)),
+                CapturedLayer::Eligible { spec, content } => eligible.push((spec, content)),
                 CapturedLayer::Fallback {
                     id,
                     traits,

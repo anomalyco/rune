@@ -755,3 +755,152 @@ fn pose_chrome_effect_rects_clear_scopes_system_materials_and_backdrop_filters()
         rt.present_shutdown();
     }
 }
+
+#[test]
+fn retained_local_rect_is_invariant_across_1_25x_scroll_offsets() {
+    use crate::present::PresentRect;
+
+    let scale = 1.25_f32;
+    let base_bounds = PresentRect::new(12.0, 48.0, 400.0, 600.0);
+    for &(local_x, local_y, w, h) in &[
+        (0.0_f32, 0.0_f32, 80.0_f32, 24.0_f32),
+        (16.0, 48.0, 200.0, 36.0),
+        (24.0, 1_234.0, 180.0, 44.0),
+        (8.0, 12_345.0, 120.0, 28.0),
+    ] {
+        let expected = PresentRect::new(local_x, local_y, w, h);
+        for px in 0..=400 {
+            let offset = Vec2::new((px as f32) * 0.8, (px as f32) / scale);
+            let round_dpi = |v: f32| (v * scale) / scale;
+            let rect = [
+                round_dpi(base_bounds.x + local_x - offset.x),
+                round_dpi(base_bounds.y + local_y - offset.y),
+                round_dpi(base_bounds.x + local_x + w - offset.x),
+                round_dpi(base_bounds.y + local_y + h - offset.y),
+            ];
+            assert_eq!(
+                super::retained_local_rect(rect, base_bounds, offset),
+                expected,
+                "px={px} local=({local_x}, {local_y}) offset={offset:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overlay_occluders_and_drawn_rects_reuse_buffers_across_frames() {
+    use std::collections::HashSet;
+
+    use crate::Live;
+    #[allow(unused_imports)]
+    use crate::runtime::paint::PaintSlotExt as _;
+
+    struct ReuseState {
+        tick: u32,
+        row_rect: Live<[f32; 4]>,
+        show_empty_second: bool,
+    }
+
+    const ID_A: RetainedLayerId = RetainedLayerId(95);
+    const ID_B: RetainedLayerId = RetainedLayerId(96);
+    fn view(s: &ReuseState, _: &mut Cx<ReuseState>) -> El {
+        let mut root = el().w_full().h_full().fill(BG).child(
+            col()
+                .key("ret-a")
+                .absolute(0.0, 0.0)
+                .size(120.0, 80.0)
+                .fill(BG)
+                .child(
+                    el().key("row-a")
+                        .size(100.0, 20.0)
+                        .fill(FG_A)
+                        .drawn_rect_into(&s.row_rect),
+                )
+                .child(
+                    el().key("tick-a")
+                        .size(10.0 + (s.tick % 4) as f32, 4.0)
+                        .fill(FG_B),
+                )
+                .retained_layer(RetainedLayerSpec::new(ID_A)),
+        );
+        if s.show_empty_second {
+            root = root.child(
+                col()
+                    .key("ret-b")
+                    .absolute(0.0, 90.0)
+                    .size(120.0, 40.0)
+                    .fill(BG)
+                    .retained_layer(RetainedLayerSpec::new(ID_B)),
+            );
+        }
+        for i in 0..4usize {
+            root = root.child(
+                el().key(format!("occ-{i}"))
+                    .absolute(200.0, i as f32 * 10.0)
+                    .size(10.0, 8.0)
+                    .hit(),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        ReuseState {
+            tick: 0,
+            row_rect: Live::new([0.0; 4]),
+            show_empty_second: false,
+        },
+        view,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+
+    let mut occluder_ptrs = HashSet::new();
+    let mut drawn_ptrs = HashSet::new();
+    for frame in 0..10 {
+        if frame > 0 {
+            rt.update(|s, _| s.tick += 1);
+        }
+        let _ = rt.frame(1.0 / 60.0);
+        let content = rt.present_layer_content(ID_A).expect("eligible layer A");
+        assert_eq!(content.overlay_occluders.len(), 4);
+        let keep = rt.core().paint.keep.get().expect("paint keep");
+        let groups = keep.retained.drawn_rect_groups();
+        assert_eq!(groups.len(), 1);
+        let slice = keep.retained.drawn_rect_slice(&groups[0]);
+        assert_eq!(slice.len(), 1);
+        if frame >= 1 {
+            drawn_ptrs.insert(slice.as_ptr() as usize);
+        }
+        if frame >= 2 {
+            occluder_ptrs.insert(content.overlay_occluders.as_ptr() as usize);
+        }
+    }
+    assert_eq!(
+        occluder_ptrs.len(),
+        2,
+        "populate_overlay_occluders must reuse the 2 pooled overlay_occluders buffers"
+    );
+    assert_eq!(
+        drawn_ptrs.len(),
+        1,
+        "capture_retained_drawn_rects must reuse drawn_rect_entries capacity in place"
+    );
+
+    // Closing a second eligible layer with zero drawn_rect descendants preserves layer A's slice.
+    let expected_drawn_ptr = *drawn_ptrs.iter().next().unwrap();
+    rt.update(|s, _| {
+        s.show_empty_second = true;
+        s.tick += 1;
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(rt.present_layer_content(ID_B).is_some());
+    let keep = rt.core().paint.keep.get().expect("paint keep");
+    let groups = keep.retained.drawn_rect_groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].layer_id, ID_A);
+    let slice = keep.retained.drawn_rect_slice(&groups[0]);
+    assert_eq!(slice.len(), 1);
+    assert_eq!(slice.as_ptr() as usize, expected_drawn_ptr);
+    rt.present_shutdown();
+}
