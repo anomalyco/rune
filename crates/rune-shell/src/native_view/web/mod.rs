@@ -15,6 +15,7 @@
 //! live in [`plan`] so they compile and run under deterministic unit tests on all targets.
 
 #[doc(hidden)] pub mod plan;
+#[doc(hidden)] pub mod rounded_clip;
 
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)] pub mod backend;
