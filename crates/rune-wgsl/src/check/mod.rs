@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::ast::*;
 use super::lexer::Span;
 mod body;
+mod enable;
+#[cfg(test)]
+mod enable_tests;
 mod eval;
 mod io;
 mod matrix;
@@ -288,23 +291,7 @@ pub fn validate_module(
     mut ast: Module,
     caps: WgslCapabilities,
 ) -> Result<ValidatedModule, WgslError> {
-    let mut dual_enabled = false;
-    for ext in &ast.enables {
-        match ext.as_str() {
-            "dual_source_blending" => {
-                if !caps.contains(WgslCapabilities::DUAL_SOURCE_BLENDING) {
-                    return Err(WgslError::msg(
-                        "shader requires `enable dual_source_blending;` capability",
-                    ));
-                }
-                dual_enabled = true;
-            }
-            "f16" | "clip_distances" | "subgroups" => {}
-            other => {
-                return Err(WgslError::msg(format!("unsupported WGSL enable extension '{other}'")));
-            }
-        }
-    }
+    let dual_enabled = enable::validate_enables(&ast.enables, caps)?;
 
     let mut ctx = CheckCtx {
         aliases: HashMap::new(),
