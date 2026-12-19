@@ -213,3 +213,113 @@ fn scoped_anchor_capture_restores_exterior_keeps_on_retained_fallback() {
     assert!(!rt2.core().scroll.scoped_anchors_skipped);
     assert!(!rt2.core().commit.retained.has_pending_live());
 }
+
+#[test]
+fn scoped_anchor_capture_restores_exterior_keeps_on_focus_followup_rebuild() {
+    struct FocusFollowState {
+        select_inner: bool,
+        grow_ext: bool,
+        extra_nodes: bool,
+        dirty_inner: RetainedRegion,
+    }
+
+    fn view(s: &FocusFollowState, _: &mut Cx<FocusFollowState>) -> El {
+        let group = col()
+            .key("grp")
+            .size(100.0, 50.0)
+            .focus_group()
+            .focus_follows()
+            .child(
+                el().key("item-a")
+                    .size(100.0, 20.0)
+                    .focusable(true)
+                    .fill(Color::WHITE),
+            )
+            .child(
+                s.dirty_inner
+                    .view("dirty-inner", |s: &FocusFollowState, _| {
+                        let mut wrap = col().key("di-wrap").size(100.0, 30.0).child(
+                            el().key("item-b")
+                                .size(100.0, 20.0)
+                                .focusable(true)
+                                .focus_selected(s.select_inner)
+                                .on_focus_change(|st: &mut FocusFollowState, focused, _| {
+                                    if focused {
+                                        st.grow_ext = true;
+                                    }
+                                })
+                                .fill(Color::BLACK),
+                        );
+                        if s.extra_nodes {
+                            wrap = wrap
+                                .child(el().key("pad-1").size(100.0, 5.0))
+                                .child(el().key("pad-2").size(100.0, 5.0));
+                        }
+                        wrap
+                    })
+                    .size(100.0, 30.0),
+            );
+        let vp_ext = col()
+            .key("vp-ext")
+            .size(100.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .scroll_anchor()
+            .child(
+                col()
+                    .w_full()
+                    .child(el().key("ext-spacer").size(100.0, if s.grow_ext { 60.0 } else { 0.0 }))
+                    .child(rows("ext")),
+            );
+        row().key("root").size(220.0, 120.0).child(group).child(vp_ext)
+    }
+
+    let mut rt = Runtime::new(
+        FocusFollowState {
+            select_inner: false,
+            grow_ext: false,
+            extra_nodes: false,
+            dirty_inner: RetainedRegion::new(),
+        },
+        view,
+        (220.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.focus("item-a", true);
+        tx.scroll_to_instant("vp-ext", 0.0, 60.0);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.core_mut().scroll.requests.step(Event::Cancel);
+    assert_eq!(rt.core().kbd.focus.path(), Some("root/grp/item-a"));
+    let ext_id = rt.core().tree.id_of_path("root/vp-ext").unwrap();
+    let ext_idx0 = rt.core().tree.index_of_path("root/vp-ext").unwrap();
+    assert!((rt.core().scroll.scrolls[&ext_id].offset - 60.0).abs() < 0.5);
+
+    // Splicing `dirty-inner` shifts `vp-ext` by +2 indices and lets `sync_follows` move focus to
+    // `item-b`, whose callback mutates exterior content and triggers a follow-up full rebuild.
+    let rebuilds0 = rt.core().stats.rebuilds;
+    rt.update_retained(|s, tx| {
+        s.select_inner = true;
+        s.extra_nodes = true;
+        tx.instant();
+        s.dirty_inner.invalidate();
+    });
+    rt.core_mut().capture_keeps_scoped(&mut Tx::default(), true);
+    assert_eq!(rt.core().scroll.requests.keeps().count(), 0);
+    assert!(rt.core().scroll.scoped_anchors_skipped);
+
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(rt.retained_stats().fallbacks, 0);
+    assert_eq!(rt.core().stats.rebuilds, rebuilds0 + 1);
+    assert!(rt.state.grow_ext);
+    assert_eq!(rt.core().kbd.focus.path(), Some("root/grp/dirty-inner/di-wrap/item-b"));
+    assert_eq!(rt.core().tree.index_of_path("root/vp-ext"), Some(ext_idx0 + 2));
+    assert!(!rt.core().scroll.scoped_anchors_skipped);
+    assert!(rt.core().scroll.scoped_anchor_skips.is_empty());
+    let ext_off = rt.core().scroll.scrolls[&ext_id].offset;
+    assert!((ext_off - 120.0).abs() < 0.5, "expected exterior viewport anchored at 120, got {ext_off}");
+}

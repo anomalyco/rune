@@ -76,6 +76,7 @@ use crate::machine::{Attempt, Effects};
     #[doc(hidden)] pub has_tx_watch: bool,
     #[doc(hidden)] pub tell_followups: u8,
     #[doc(hidden)] pub scoped_anchors_skipped: bool,
+    #[doc(hidden)] pub scoped_anchor_skips: Vec<usize>,
 }
 
 impl ScrollTables {
@@ -106,6 +107,7 @@ impl ScrollTables {
             has_tx_watch: false,
             tell_followups: 0,
             scoped_anchors_skipped: false,
+            scoped_anchor_skips: Vec::new(),
         }
     }
 
@@ -294,10 +296,7 @@ impl ScrollTables {
     }
 
     /// A user or explicit scroll ends the holds and reveals that would pull the view back.
-    #[inline]
-    #[doc(hidden)] pub fn drop_holds(&mut self) {
-        self.requests.step(Event::Cancel);
-    }
+    #[inline] #[doc(hidden)] pub fn drop_holds(&mut self) { self.requests.step(Event::Cancel); self.clear_scoped_anchor_skips(); }
 
     /// Whether a `Tx::keep_on_screen` holds a stuck header (`Hold`).
     #[inline]

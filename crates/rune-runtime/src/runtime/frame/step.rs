@@ -423,7 +423,6 @@ impl RuntimeCore {
                     | flag(ran_layout, CommitWhy::LAYOUT)
                     | flag(read_moved, CommitWhy::READ),
             );
-            self.scroll.scoped_anchors_skipped = false;
             #[cfg(debug_assertions)]
             {
                 let check = self.frame.take_live_check();
@@ -450,6 +449,9 @@ impl RuntimeCore {
         );
         if mount_shared {
             app.notify_state_changed();
+        }
+        if self.scroll.scoped_anchors_skipped {
+            self.scroll.clear_scoped_anchor_skips();
         }
         if std::mem::take(&mut tx.request_poll) {
             self.schedule_wakes([std::time::Duration::ZERO]);

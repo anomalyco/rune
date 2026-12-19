@@ -15,6 +15,13 @@ impl requests::ScrollTables {
             st.offset > 0.5 && !st.pinned() && !st.scrolling() && !st.direct() && st.coast() == 0.0 && !st.coast_elastic[1] && st.glide().is_none()
         })
     }
+
+    /// Clears deferred anchor captures recorded by a scoped retained pass.
+    #[inline]
+    #[doc(hidden)] pub fn clear_scoped_anchor_skips(&mut self) {
+        self.scoped_anchors_skipped = false;
+        self.scoped_anchor_skips.clear();
+    }
 }
 
 /// Bounded fallback chain per `El::scroll_anchor` viewport so removing the primary candidate
@@ -31,7 +38,23 @@ enum VirtualDepth {
     InsideRow,
 }
 
-/// Fixed-capacity stack scratch for `anchor_candidates` (bounded by `MAX_ANCHOR_CANDIDATES`).
+#[derive(Clone, Copy)]
+struct AnchorWindow {
+    s: usize,
+    old_s: usize,
+    limit: usize,
+    top: f32,
+    bottom: f32,
+}
+
+impl AnchorWindow {
+    #[inline]
+    fn drawn_idx(self, j: usize) -> usize {
+        self.old_s + (j - self.s)
+    }
+}
+
+/// Fixed-capacity stack scratch for `anchor_candidates_shifted` (bounded by `MAX_ANCHOR_CANDIDATES`).
 struct AnchorCandidates {
     buf: [usize; MAX_ANCHOR_CANDIDATES],
     len: usize,
@@ -62,9 +85,10 @@ impl RuntimeCore {
     /// from any `RetainedRegion` in a single snapshotted live batch when `scope_retained` holds
     /// alongside `!self.commit.relayout`. Later invalidations remain queued for the next frame;
     /// if any viewport is skipped, [`Self::restore_scoped_anchor_keeps`] recaptures it before any
-    /// non-retained commit or fallback rebuild.
+    /// non-retained commit, fallback rebuild, or same-frame follow-up commit (including after a
+    /// retained splice clears `tree.built`, mapping through `tree.built_ids` into `paint.drawn`).
     #[doc(hidden)] pub fn capture_anchor_keeps_scoped(&mut self, scope_retained: bool) {
-        self.scroll.scoped_anchors_skipped = false;
+        self.scroll.clear_scoped_anchor_skips();
         if !self.tree.built
             || self.paint.drawn.len() != self.tree.nodes.len()
             || self.scroll.scrolls.is_empty()
@@ -78,6 +102,7 @@ impl RuntimeCore {
         let scope_retained = scope_retained
             && !self.commit.relayout
             && self.commit.retained.snapshot_live_order();
+        let limit = self.tree.nodes.len();
         let mut candidates = AnchorCandidates::new();
         for &s in &lists.scrolls {
             {
@@ -92,35 +117,102 @@ impl RuntimeCore {
                     && !self.commit.retained.path_overlaps_pending_batch(n.path.as_str())
                 {
                     self.scroll.scoped_anchors_skipped = true;
+                    self.scroll.scoped_anchor_skips.push(s);
                     continue;
                 }
             }
-            self.anchor_candidates(s, &mut candidates);
-            let Some((&first, rest)) = candidates.as_slice().split_first() else {
-                continue;
-            };
-            let fallbacks = rest
-                .iter()
-                .map(|&i| self.build_keep_candidate(i, s))
-                .collect();
-            let keep = self.build_keep(first, s, fallbacks);
-            self.scroll
-                .requests
-                .step(requests::Event::Arrive(requests::Request::Capture(keep)));
+            self.capture_viewport_anchor_keep(s, s, limit, &mut candidates);
         }
+    }
+
+    fn capture_viewport_anchor_keep(
+        &mut self,
+        s: usize,
+        old_s: usize,
+        limit: usize,
+        candidates: &mut AnchorCandidates,
+    ) {
+        self.anchor_candidates_shifted(s, old_s, limit, candidates);
+        let Some((&first, rest)) = candidates.as_slice().split_first() else {
+            return;
+        };
+        let fallbacks = rest
+            .iter()
+            .map(|&i| self.build_keep_candidate_shifted(i, s, old_s))
+            .collect();
+        let keep = self.build_keep_shifted(first, s, old_s, fallbacks);
+        self.scroll
+            .requests
+            .step(requests::Event::Arrive(requests::Request::Capture(keep)));
     }
 
     /// Captures any `El::scroll_anchor` viewports skipped by a scoped retained capture against
-    /// the intact pre-commit tree and drawn rects before a fallback rebuild or non-retained pass.
+    /// the last built tree and drawn rects before a fallback rebuild or follow-up commit.
     #[inline]
     #[doc(hidden)] pub fn restore_scoped_anchor_keeps(&mut self) {
         if self.scroll.scoped_anchors_skipped {
-            self.capture_anchor_keeps_scoped(false);
+            if self.tree.built {
+                self.capture_anchor_keeps_scoped(false);
+            } else {
+                self.restore_scoped_anchor_keeps_from_built();
+            }
         }
     }
 
-    fn anchor_candidate_ok(&self, j: usize, top: f32, bottom: f32) -> bool {
-        let [_, y, w, h] = self.paint.drawn[j];
+    /// Recaptures skipped exterior viewports after a retained splice replaced `tree.nodes` and
+    /// cleared `tree.built`, while `tree.built_ids`, `paint.drawn`, and `scroll.stuck` still hold
+    /// the pre-splice frame. Untouched exterior subtrees move as contiguous slices with intact ids.
+    #[cold]
+    #[inline(never)]
+    fn restore_scoped_anchor_keeps_from_built(&mut self) {
+        self.scroll.scoped_anchors_skipped = false;
+        let mut skips = std::mem::take(&mut self.scroll.scoped_anchor_skips);
+        let drawn_len = self.paint.drawn.len();
+        if !skips.is_empty()
+            && drawn_len > 0
+            && self.tree.built_ids.len() == drawn_len
+            && !self.scroll.scrolls.is_empty()
+        {
+            let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+            let mut candidates = AnchorCandidates::new();
+            for &old_s in &skips {
+                let Some(&id) = self.tree.built_ids.get(old_s) else { continue };
+                let Some(&s) = self.tree.node_index.get(&id).filter(|&&s| s < present_len) else {
+                    continue;
+                };
+                let n = &self.tree.nodes[s];
+                if !n.scroll_edges.viewport_anchor()
+                    || n.scroll_edges.no_anchor
+                    || !n.scroll_axes.y()
+                    || !self.scroll.anchor_holds(&self.tree.nodes, s)
+                {
+                    continue;
+                }
+                let mut sub_end = s + 1;
+                while sub_end < present_len
+                    && self.tree.nodes[sub_end].parent().is_some_and(|p| p >= s)
+                {
+                    sub_end += 1;
+                }
+                let Some(old_end) = old_s.checked_add(sub_end - s).filter(|&e| e <= drawn_len) else {
+                    continue;
+                };
+                if !self.tree.nodes[s..sub_end]
+                    .iter()
+                    .zip(&self.tree.built_ids[old_s..old_end])
+                    .all(|(node, &built_id)| node.id == built_id)
+                {
+                    continue;
+                }
+                self.capture_viewport_anchor_keep(s, old_s, sub_end, &mut candidates);
+            }
+        }
+        skips.clear();
+        self.scroll.scoped_anchor_skips = skips;
+    }
+
+    fn anchor_candidate_ok(&self, j: usize, old_j: usize, top: f32, bottom: f32) -> bool {
+        let [_, y, w, h] = self.paint.drawn[old_j];
         w > 0.0
             && h > 0.0
             && y + h > top + 0.5
@@ -130,18 +222,24 @@ impl RuntimeCore {
             && !self.subtree_exiting(j)
     }
 
-    /// Ordered visible anchor candidates inside viewport `s` (CSS Scroll Anchoring §2.2).
-    /// Descends into partially scrolled containers, including tall mounted `virtual_rows` rows
-    /// whose top lies above the viewport top, while leaving whole-row virtual lists to
-    /// `VirtualList`'s own anchor path.
-    fn anchor_candidates(&self, s: usize, out: &mut AnchorCandidates) {
+    /// Ordered visible anchor candidates inside viewport `s` (CSS Scroll Anchoring §2.2), reading
+    /// drawn geometry from the contiguous pre-splice slice starting at `old_s`. Descends into
+    /// partially scrolled containers, including tall mounted `virtual_rows` rows whose top lies
+    /// above the viewport top, while leaving whole-row virtual lists to `VirtualList`'s own anchor.
+    fn anchor_candidates_shifted(
+        &self,
+        s: usize,
+        old_s: usize,
+        limit: usize,
+        out: &mut AnchorCandidates,
+    ) {
         out.clear();
         if self.commit.virtuals.contains_key(self.tree.nodes[s].path.as_str()) {
             return;
         }
-        let top = self.paint.drawn[s][1];
-        let bottom = top + self.paint.drawn[s][3];
-        self.collect_anchor_candidates(s, top, bottom, VirtualDepth::Outside, MAX_ANCHOR_DEPTH, out);
+        let top = self.paint.drawn[old_s][1];
+        let win = AnchorWindow { s, old_s, limit, top, bottom: top + self.paint.drawn[old_s][3] };
+        self.collect_anchor_candidates(s, win, VirtualDepth::Outside, MAX_ANCHOR_DEPTH, out);
     }
 
     /// Walks `parent`'s direct children in tree order. Returns `true` when the first visible
@@ -150,32 +248,32 @@ impl RuntimeCore {
     fn collect_anchor_candidates(
         &self,
         parent: usize,
-        top: f32,
-        bottom: f32,
+        win: AnchorWindow,
         depth: VirtualDepth,
         depth_left: usize,
         out: &mut AnchorCandidates,
     ) -> bool {
         let mut j = parent + 1;
-        while j < self.tree.nodes.len() && self.tree.nodes[j].parent().is_some_and(|p| p >= parent) {
+        while j < win.limit && self.tree.nodes[j].parent().is_some_and(|p| p >= parent) {
             let child = j;
             j += 1;
-            while j < self.tree.nodes.len() && self.tree.nodes[j].parent().is_some_and(|p| p >= child) {
+            while j < win.limit && self.tree.nodes[j].parent().is_some_and(|p| p >= child) {
                 j += 1;
             }
             if self.tree.nodes[child].parent() != Some(parent) { continue; }
-            if !self.anchor_candidate_ok(child, top, bottom) { continue; }
+            let old_child = win.drawn_idx(child);
+            if !self.anchor_candidate_ok(child, old_child, win.top, win.bottom) { continue; }
 
             let is_virtual = self.commit.virtuals.contains_key(self.tree.nodes[child].path.as_str());
             let inner_scroller = self.tree.nodes[child].scroll.is_some() && self.tree.nodes[child].scroll_axes.y();
             let has_children = depth_left > 0 && !inner_scroller && child + 1 < j;
-            let starts_above = self.paint.drawn[child][1] < top - 0.5;
+            let starts_above = self.paint.drawn[old_child][1] < win.top - 0.5;
 
             if is_virtual {
                 if starts_above && has_children {
                     let before = out.len();
                     let owned_by_virtual = self.collect_anchor_candidates(
-                        child, top, bottom, VirtualDepth::InList, depth_left - 1, out,
+                        child, win, VirtualDepth::InList, depth_left - 1, out,
                     );
                     if out.len() > before {
                         return false;
@@ -193,7 +291,7 @@ impl RuntimeCore {
                 if starts_above && has_children {
                     let before = out.len();
                     self.collect_anchor_candidates(
-                        child, top, bottom, VirtualDepth::InsideRow, depth_left - 1, out,
+                        child, win, VirtualDepth::InsideRow, depth_left - 1, out,
                     );
                     if out.len() > before {
                         return false;
@@ -205,7 +303,7 @@ impl RuntimeCore {
             if starts_above && has_children {
                 let before = out.len();
                 let owned_by_virtual = self.collect_anchor_candidates(
-                    child, top, bottom, depth, depth_left - 1, out,
+                    child, win, depth, depth_left - 1, out,
                 );
                 if owned_by_virtual && out.len() == before {
                     return true;

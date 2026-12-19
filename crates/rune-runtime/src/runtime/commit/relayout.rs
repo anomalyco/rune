@@ -365,7 +365,7 @@ impl RuntimeCore {
             .layout_seen
             .flush_cold_if_env_changed(self.viewport, self.env.scale);
         let (kind, blocker) = self.commit_kind_with_blocker(tx);
-        if kind != CommitKind::Retained { self.restore_scoped_anchor_keeps(); }
+        if kind != CommitKind::Retained || !self.tree.built { self.restore_scoped_anchor_keeps(); }
         if kind == CommitKind::Rebuild && let Some((path, blocker)) = blocker {
             blocker.warn_virtual_fallback(self.commit.watch.cause, &path);
         }

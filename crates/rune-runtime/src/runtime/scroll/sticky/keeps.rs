@@ -142,24 +142,37 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn build_keep_candidate(&self, i: usize, s: usize) -> KeepCandidate {
+        self.build_keep_candidate_shifted(i, s, s)
+    }
+
+    #[doc(hidden)] pub fn build_keep_candidate_shifted(&self, i: usize, s: usize, old_s: usize) -> KeepCandidate {
+        let old_i = old_s + (i - s);
         KeepCandidate {
             path: self.tree.nodes[i].path.clone(),
-            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s),
+            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
         }
     }
 
     #[doc(hidden)] pub fn build_keep(&self, i: usize, s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
-        let hold = self.scroll.stuck_header(&self.tree.nodes, self.tree.has_sticky, i, s).map(|h| Hold {
-            path: self.tree.nodes[h].path.clone(),
-            inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, h, s),
-            just_finished_give: false,
-            just_finished_shut_frames: 0,
-        });
+        self.build_keep_shifted(i, s, s, fallbacks)
+    }
+
+    #[doc(hidden)] pub fn build_keep_shifted(&self, i: usize, s: usize, old_s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
+        let old_i = old_s + (i - s);
+        let hold = (self.tree.has_sticky && self.scroll.stuck.len() == self.paint.drawn.len())
+            .then(|| self.scroll.stuck_header_shifted(&self.tree.nodes, i, s, old_s))
+            .flatten()
+            .map(|h| Hold {
+                path: self.tree.nodes[h].path.clone(),
+                inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_s + (h - s), old_s),
+                just_finished_give: false,
+                just_finished_shut_frames: 0,
+            });
         Keep {
             path: self.tree.nodes[i].path.clone(),
             viewport: self.tree.nodes[s].path.clone(),
-            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s),
+            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
             hold,
             fallbacks,
@@ -179,7 +192,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn capture_keeps_scoped(&mut self, tx: &mut Tx, scope_retained: bool) {
         // The last frame's rects describe these nodes only until a commit replaces them.
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
-            self.scroll.scoped_anchors_skipped = false;
+            self.scroll.clear_scoped_anchor_skips();
             if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
             return;
         }
@@ -293,6 +306,11 @@ impl RuntimeCore {
                 moved = true;
             }
             if !moved || !self.virtual_window_changed() { break; }
+            if self.scroll.scoped_anchors_skipped {
+                self.scroll.requests.restore_keeps(keeps);
+                self.restore_scoped_anchor_keeps();
+                keeps = self.scroll.requests.take_keeps();
+            }
             self.commit_virtual_scroll(app, &Tx::default());
         }
         self.scroll.requests.restore_keeps(keeps);
