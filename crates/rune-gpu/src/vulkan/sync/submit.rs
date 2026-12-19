@@ -22,6 +22,7 @@ use crate::vulkan::{
     VulkanError, check_same_device, lock_unpoison, state_for_layout, texture_aspect_flags,
 };
 
+use super::pending_init::{self, InitTouch, SkippedPendingInits};
 use super::{RetainedObject, SubmitSignal, fixup, release_retained_one};
 
 const ZERO_INIT_STRIP_BYTES: u64 = 256 * 1024;
@@ -210,8 +211,36 @@ impl VulkanQueue {
                 pending_inits.extend(guard.drain(..).filter_map(|w| w.upgrade()));
             }
         }
-        if !pending_inits.is_empty() {
-            match build_pending_texture_init_cb(&self.shared, &pending_inits, &mut init_encoder) {
+        let has_image_transitions =
+            command_buffers.iter().any(|cb| !cb.uses.image_transitions.is_empty());
+        let skipped_inits = if !pending_inits.is_empty() && has_image_transitions {
+            pending_init::collect_skipped_pending_inits(
+                pending_inits.iter().map(|t| Arc::as_ptr(t).addr()),
+                command_buffers.iter().map(|cb| {
+                    (
+                        cb.uses.has_raw_vk_cmd(),
+                        cb.uses.image_transitions.iter().map(|tr| InitTouch {
+                            tex_key: Arc::as_ptr(&tr.texture.inner).addr(),
+                            first_use_full_overwrite: tr.first_use_full_overwrite,
+                        }),
+                    )
+                }),
+            )
+        } else {
+            SkippedPendingInits::empty()
+        };
+        let needs_init_cb = !pending_inits.is_empty()
+            && (skipped_inits.is_empty()
+                || pending_inits
+                    .iter()
+                    .any(|t| !skipped_inits.contains(Arc::as_ptr(t).addr())));
+        if needs_init_cb {
+            match build_pending_texture_init_cb(
+                &self.shared,
+                &pending_inits,
+                &skipped_inits,
+                &mut init_encoder,
+            ) {
                 Ok(cb) => init_cb = Some(cb),
                 Err(err) => {
                     restore_pending_inits(&self.shared, &pending_inits);
@@ -224,10 +253,11 @@ impl VulkanQueue {
         // P1-1: build per-CB interleaved preamble fixups reconciling both pre-submit global state
         // and intra-batch transitions across command buffers. Skip when no command buffer records
         // transitions so `preambles` stays empty without invoking `build_interleaved_layout_fixups`.
-        if command_buffers.iter().any(|cb| !cb.uses.image_transitions.is_empty()) {
+        if has_image_transitions {
             if let Err(err) = fixup::build_interleaved_layout_fixups(
                 &self.shared,
                 command_buffers,
+                &skipped_inits,
                 &mut preambles,
                 &mut deferred_encoders,
             ) {
@@ -455,12 +485,16 @@ fn fail_cbs(command_buffers: &mut [VulkanCommandBuffer]) -> DeferredCallbacks {
 fn build_pending_texture_init_cb(
     shared: &Arc<VulkanDeviceShared>,
     textures: &SmallBuf<Arc<VulkanTextureInner>, INLINE_SUBMIT_SCRATCH>,
+    skipped: &SkippedPendingInits,
     deferred_encoder: &mut Option<VulkanCommandEncoder>,
 ) -> Result<VulkanCommandBuffer, VulkanError> {
     debug_assert!(deferred_encoder.is_none());
     let enc = deferred_encoder.insert(VulkanCommandEncoder::new(shared)?);
     let mut zero_buf: Option<UploadRef> = None;
     for tex in textures {
+        if !skipped.is_empty() && skipped.contains(Arc::as_ptr(tex).addr()) {
+            continue;
+        }
         let range = vk::ImageSubresourceRange {
             aspect_mask: texture_aspect_flags(tex.format, TextureAspect::All),
             base_mip_level: 0,

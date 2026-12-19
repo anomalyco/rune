@@ -421,6 +421,20 @@ impl VulkanTextureInner {
         }
     }
 
+    /// Lock-free recording-time hint indicating this owned non-transient texture has not yet been
+    /// stamped by any successful submission and is likely still awaiting lazy zero-init.
+    ///
+    /// Submission-time `pending_init_textures` remains the sole source of truth; if a concurrent
+    /// submission initializes this texture first, layout fixup synchronizes any recorded
+    /// `UNDEFINED` transition with a global `VkMemoryBarrier`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_pending_init_hint(&self) -> bool {
+        matches!(self.memory, TextureMemoryKind::Owned(_))
+            && !self.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT)
+            && self.last_used_serial.load(Ordering::Acquire) == 0
+    }
+
     pub(crate) fn mark_used(&self, serial: u64) {
         self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
         if let Some((generation, _)) = &self.swapchain_frame {

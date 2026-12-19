@@ -15,7 +15,9 @@ use crate::types::{
 };
 
 use super::VulkanQuerySet;
+use crate::vulkan::copy_check::CopyTextureMeta;
 use crate::vulkan::descriptors::VulkanTextureView;
+use crate::vulkan::sync::pending_init::is_full_attachment_clear;
 use crate::vulkan::device::{VulkanDeviceShared, VulkanTexture};
 use crate::vulkan::vk_ffi as vk;
 use crate::vulkan::{VulkanError, check_same_device, texture_aspect_flags, validate_buffer_span};
@@ -574,16 +576,30 @@ pub(crate) fn check_resolve_attachment(
 pub(crate) const INLINE_PASS_ATTACHMENTS: usize = 5;
 
 /// Subresource transition staged during `begin_render_pass` validation and emitted after creation.
-pub(crate) type StagedViewTransition = (VulkanTexture, u32, u32, u32, u32, vk::ImageLayout, bool);
+pub(crate) type StagedViewTransition =
+    (VulkanTexture, u32, u32, u32, u32, vk::ImageLayout, bool, bool);
 
 /// Stages a subresource layout transition for an attachment view's backing texture, if owned/known.
 pub(crate) fn stage_view_transition(
     view: &VulkanTextureView,
     layout: vk::ImageLayout,
     preserve_contents: bool,
+    clears_all_aspects: bool,
     out: &mut SmallBuf<StagedViewTransition, INLINE_PASS_ATTACHMENTS>,
 ) {
     if let Some(tex) = view.texture() {
+        let full_overwrite = clears_all_aspects
+            && !preserve_contents
+            && is_full_attachment_clear(
+                CopyTextureMeta::from_texture(&tex),
+                view.format(),
+                view.inner.base_mip_level,
+                view.inner.mip_level_count,
+                view.inner.base_array_layer,
+                view.inner.array_layer_count,
+                view.extent(),
+                true,
+            );
         // Framebuffers are created with `layers: 1` (single mip, single layer).
         out.push((
             tex,
@@ -593,6 +609,7 @@ pub(crate) fn stage_view_transition(
             view.inner.array_layer_count.min(1),
             layout,
             preserve_contents,
+            full_overwrite,
         ));
     }
 }

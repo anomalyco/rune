@@ -23,7 +23,9 @@ use super::command::{VulkanCommandEncoder, VulkanComputePass, VulkanRenderPass};
 use super::descriptors::VulkanTextureView;
 use super::device::{TextureMemoryKind, VulkanDeviceShared, VulkanTexture};
 use super::readback::VulkanBuffer;
+use super::copy_check::CopyTextureMeta;
 use super::sync::RetainedObject;
+use super::sync::pending_init::{is_full_texture_clear_range, is_full_texture_copy_overwrite};
 use super::{VulkanError, check_same_device, state_for_layout, validate_buffer_span};
 
 /// Live atomic resource counters reported via `Device::get_internal_counters`.
@@ -314,9 +316,11 @@ impl VulkanCommandEncoder {
                 src, src_mip, 1, src_base_layer, src_layer_count,
                 state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
             );
-            self.transition_subresources(
+            let full_dst = !Arc::ptr_eq(&src.inner, &dst.inner)
+                && is_full_texture_copy_overwrite(src.format(), src_aspect, CopyTextureMeta::from_texture(dst), dst_mip, dst_origin, extent, dst_aspect);
+            self.transition_subresources_overwrite(
                 dst, dst_mip, 1, dst_base_layer, dst_layer_count,
-                state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+                state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL), full_dst,
             );
             (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         };
@@ -426,9 +430,13 @@ impl VulkanCommandEncoder {
         };
         let (mip_count, layer_count) = (vk_range.level_count, vk_range.layer_count);
         self.flush_pending_transfer_barrier();
-        self.transition_subresources(
+        let full_clear = is_full_texture_clear_range(
+            CopyTextureMeta::from_texture(texture),
+            range.base_mip_level, mip_count, range.base_array_layer, layer_count, range.aspect,
+        );
+        self.transition_subresources_overwrite(
             texture, range.base_mip_level, mip_count, range.base_array_layer, layer_count,
-            state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+            state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL), full_clear,
         );
         if texture.format().is_depth_stencil_format() {
             let val = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
@@ -600,6 +608,7 @@ impl VulkanCommandEncoder {
         f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
     ) -> R {
         self.flush_pending_transfer_barrier();
+        self.uses.mark_raw_vk_cmd();
         self.record_cmd(1);
         f(&self.shared.raw, self.active)
     }
