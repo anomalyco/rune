@@ -116,7 +116,7 @@ fn tagged_waker(
 fn tagged_on_panic<S: 'static>(
     log: &std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
     label: &'static str,
-) -> std::rc::Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Tx)> {
+) -> std::rc::Rc<dyn Fn(&mut S, &crate::PanicReport, &mut crate::Tx)> {
     let tag = DropTag { label, log: std::sync::Arc::clone(log) };
     std::rc::Rc::new(move |_, _, _| {
         let _ = &tag;
