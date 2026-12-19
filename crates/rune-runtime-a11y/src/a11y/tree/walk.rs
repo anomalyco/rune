@@ -9,9 +9,9 @@ use super::super::{roles, text};
 use super::{Found, ROOT, Slot, Walk, WalkFlags, element_id, hash_str, link_id, mix, scroll};
 
 mod build;
+use build::{item_set_size, virtual_container_set_size, virtual_row_index};
 #[doc(hidden)] pub use build::{build, build_with_deferred, build_with_reuse, virtual_set_pos};
 use crate::runtime::Node;
-use crate::a11y_ext::SemanticViewA11yExt;
 use crate::runtime::semantic::SemanticView;
 
 /// Own-node text/label hash folded bottom-up by `node::content_prints`.

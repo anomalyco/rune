@@ -345,7 +345,7 @@ impl A11yWorkerHandle {
             running.mailbox.condvar.notify_one();
         }
         if let Some(handle) = running.thread.take() {
-            let _ = handle.join();
+            drop(handle.join());
         }
     }
 }

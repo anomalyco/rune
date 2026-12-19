@@ -261,7 +261,7 @@ pub fn build_with_deferred(
 }
 
 /// Row `i`'s 0-based index in the virtual list it is a direct row of (for table `row_index`).
-fn virtual_row_index(view: SemanticView<'_>, i: usize) -> Option<usize> {
+pub(super) fn virtual_row_index(view: SemanticView<'_>, i: usize) -> Option<usize> {
     let nodes = view.nodes();
     let n = &nodes[i];
     let list = view.virtual_list(&nodes[n.parent()?].path)?;
@@ -270,7 +270,7 @@ fn virtual_row_index(view: SemanticView<'_>, i: usize) -> Option<usize> {
 
 /// Container-level fallback `size_of_set` for a virtual list: suppressed when
 /// `El::virtual_row_set_pos` is set so unknown totals do not leak the loaded row count.
-fn virtual_container_set_size(
+pub(super) fn virtual_container_set_size(
     list: &crate::el::virtual_list::VirtualList,
     role: Role,
 ) -> Option<usize> {
@@ -312,7 +312,7 @@ pub fn virtual_set_pos(
 /// or callback-supplied size, and items whose container does not own the set size (such as
 /// `article` rows in a `log`, `region`, or omitted virtual wrapper) carry their explicit or
 /// virtual list count.
-fn item_set_size(
+pub(super) fn item_set_size(
     view: SemanticView<'_>,
     i: usize,
     is_set_item: bool,

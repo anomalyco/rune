@@ -8,7 +8,6 @@
 use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
 use std::borrow::Cow;
 
-use super::node;
 use super::tree::{LINK_BASE, Walk, block_id, element_id, icon_id, line_id, lines_box_id, round};
 use crate::el::{Extract, TextSpec};
 use crate::a11y_ext::SemanticViewA11yExt;
