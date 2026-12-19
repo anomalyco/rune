@@ -153,20 +153,31 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             return;
         }
         k.cur_nodes_gen = Some(self.tree.nodes_gen());
-        k.cur_bank_stamps.clear();
         if super::bank::ENABLED && n >= super::bank::MIN_BANK_NODES && !k.has_lifted && !k.retained.has_cur() && !self.paint.spatial.is_active_entries() {
             let geom = self.tree.geom(&self.commit.layout);
             let (keep_slot, inh) = (&mut self.paint.keep, &self.paint.inh_scratch);
             let k = keep_slot.or_insert();
-            super::bank::capture_all(
-                &mut k.cur_bank_stamps,
-                &mut k.bank,
-                &self.scene,
-                &self.tree.nodes,
-                geom,
-                &self.text,
-                inh,
-            );
+            if k.cur_bank_stamps.len() == n {
+                super::bank::mask_snap_off(&mut k.cur_bank_stamps, &self.tree.nodes, inh);
+                #[cfg(debug_assertions)]
+                {
+                    let mut expected = Vec::new();
+                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree.nodes, geom, &self.text, inh);
+                    debug_assert!(k.cur_bank_stamps == expected, "pre-captured BankStamp diverged from capture_all");
+                }
+            } else {
+                super::bank::capture_all(
+                    &mut k.cur_bank_stamps,
+                    &mut k.bank,
+                    &self.scene,
+                    &self.tree.nodes,
+                    geom,
+                    &self.text,
+                    inh,
+                );
+            }
+        } else {
+            k.cur_bank_stamps.clear();
         }
         let k = self.paint.keep.or_insert();
         debug_assert!(k.open.is_empty() && k.open_starts.is_empty(), "paint closed every subtree");
