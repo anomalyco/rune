@@ -1,3 +1,5 @@
+#![cfg(feature = "tt-hinting")]
+
 mod common;
 
 use common::{Cmd, Sink, base_tables, build_sfnt, pi16, pi32, pu16, pu32};

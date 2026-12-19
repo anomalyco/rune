@@ -2,8 +2,10 @@ mod common;
 
 use common::{
     approx, base_tables, build_layout, build_lookup, build_sfnt, classdef1, cov1, gsub_multiple,
-    gsub_single2, pi16, pu16, pu32,
+    gsub_single2, pi16, pu16,
 };
+#[cfg(feature = "aat")]
+use common::pu32;
 use rune_font::{
     Direction, FontRef, GlyphId, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, tags,
 };
@@ -65,6 +67,7 @@ fn build_gdef_classes(classes: &[u16]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "aat")]
 fn morx_single(from: u16, to: u16) -> Vec<u8> {
     let mut nc = Vec::new();
     for v in [8u16, from, 1, to] {
@@ -85,6 +88,7 @@ fn morx_single(from: u16, to: u16) -> Vec<u8> {
     morx
 }
 
+#[cfg(feature = "aat")]
 fn kerx_pair(left: u16, right: u16, delta: i16) -> Vec<u8> {
     let mut kerx = Vec::new();
     pu16(&mut kerx, 2);
@@ -256,6 +260,7 @@ fn indic_ccmp_runs_before_initial_reorder_and_liga_crosses_cleared_syllables() {
     assert_eq!(gids(&buf), vec![30]);
 }
 
+#[cfg(feature = "aat")]
 #[test]
 fn hybrid_aat_morx_and_kerx_precedence_and_composed_matra() {
     let cmap = [
@@ -346,6 +351,7 @@ fn hybrid_aat_morx_and_kerx_precedence_and_composed_matra() {
     assert!(approx(buf.glyphs()[0].x_advance, 455.0));
 }
 
+#[cfg(feature = "aat")]
 #[test]
 fn use_early_mark_zeroing_skipped_when_kerx_replaces_gpos() {
     let cmap = [('\u{A98F}', 1), ('\u{A9B6}', 2)];

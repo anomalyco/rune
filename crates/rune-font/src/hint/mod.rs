@@ -5,44 +5,91 @@
 //! backward-compatibility semantics (preserving horizontal widths and linear metrics in
 //! [`HintMode::Vertical`] and [`HintMode::SmoothLcd`]).
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod autohint;
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod blues;
+#[cfg(feature = "tt-hinting")]
 mod composite;
+#[cfg(feature = "tt-hinting")]
 mod delta;
+#[cfg(feature = "tt-hinting")]
 mod exec;
 mod gasp;
+#[cfg(feature = "tt-hinting")]
 mod glyph;
 mod math;
+#[cfg(feature = "tt-hinting")]
 mod misc;
+#[cfg(feature = "tt-hinting")]
 mod ops_math;
+#[cfg(feature = "tt-hinting")]
 mod ops_point;
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod record;
+#[cfg(feature = "tt-hinting")]
 mod state;
+#[cfg(feature = "tt-hinting")]
 mod zone;
 
+#[cfg(not(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+#[path = "autohint_stub.rs"]
+mod autohint;
+
+#[cfg(feature = "tt-hinting")]
 use alloc::vec::Vec;
 use core::fmt;
 
 use rune_alloc::SmallVec;
 
-use crate::be::{i16_at, tags, try_reserve, try_resize_fill, u16_at, u32_at, vec_bytes};
+#[cfg(feature = "tt-hinting")]
+use crate::be::{i16_at, try_reserve, try_resize_fill, vec_bytes};
+use crate::be::{tags, u16_at, u32_at};
 use crate::error::FontError;
+#[cfg(feature = "tt-hinting")]
 use crate::gvar::PHANTOM_POINTS;
 use crate::sfnt::FontRef;
 
 pub use autohint::{AutoHintMetrics, BlueZone, MAX_BLUE_ZONES, autohint_points};
 pub use gasp::{Gasp, GaspRange, gasp_behavior, gasp_flags};
+#[cfg(feature = "tt-hinting")]
 pub use glyph::outline_glyph_hinted;
 pub use math::{
     F2Dot14, F26Dot6, ONE_14, Point26, PointI32, RoundMode, RoundState, ceil_26, compute_hinted_scale,
     compute_rounded_ppem, div_16dot16, div_26dot6, dot14, floor_26, mul_16dot16, mul_26dot6,
     mul_div, mul_div_no_round, mul14, normalize14, round_26, scale_funit,
 };
+#[cfg(feature = "tt-hinting")]
 pub use misc::getinfo_bits;
+#[cfg(feature = "tt-hinting")]
 pub use state::{GraphicsState, MAX_CALL_DEPTH, MAX_INSTRUCTIONS, RetainedState, Vm};
+#[cfg(feature = "tt-hinting")]
 pub use zone::{CoordAxis, DefTable, FuncDef, ON_CURVE, ProgramKind, TOUCH_BOTH, TOUCH_X, TOUCH_Y, Zone, ZoneId};
 
+/// Emits a scaled glyph outline when `tt-hinting` is disabled, delegating to light autohinting if
+/// active on `instance` and otherwise emitting unhinted scaled outlines.
+#[cfg(not(feature = "tt-hinting"))]
+pub fn outline_glyph_hinted(
+    font: &FontRef<'_>,
+    instance: &HintInstance,
+    gid: crate::be::GlyphId,
+    scratch: &mut crate::glyf::GlyphScratch,
+    sink: &mut dyn crate::outline::OutlineSink,
+) -> Result<crate::outline::GlyphMetrics, HintError> {
+    #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    if let Some(metrics) = instance.autohint_metrics() {
+        return autohint::outline_glyph_autohinted(
+            font, instance.ppem(), instance.units_per_em(), instance.coords(), metrics, gid,
+            scratch, sink,
+        );
+    }
+    let scale = instance.ppem() / instance.units_per_em().max(1) as f32;
+    crate::outline::outline_glyph_scaled(font, gid, instance.coords(), scale, scratch, sink)
+        .map_err(HintError::Font)
+}
+
 /// Extra stack slots reserved above `maxp.maxStackElements` (FreeType heuristic).
+#[cfg(feature = "tt-hinting")]
 const STACK_SLACK: usize = 32;
 /// Largest `ppem` accepted so `ppem * 64.0` fits cleanly inside `i32`.
 const MAX_PPEM: f32 = 16_777_216.0;
@@ -295,21 +342,33 @@ pub fn has_hinting(font: &FontRef<'_>) -> bool {
 /// [`HintMode`].
 #[derive(Clone, Debug)]
 pub struct HintInstance {
+    #[cfg(feature = "tt-hinting")]
     pub(crate) fdefs: Vec<FuncDef>,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) idefs: Vec<FuncDef>,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) cvt: Vec<i32>,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) storage: Vec<i32>,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) twilight_orig: Vec<Point26>,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) twilight_cur: Vec<Point26>,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) twilight_tags: Vec<u8>,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) retained: RetainedState,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) max_stack: usize,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) axis_count: u16,
     pub(crate) units_per_em: u16,
     pub(crate) ppem: f32,
     pub(crate) coords: SmallVec<F2Dot14, 8>,
+    #[cfg(feature = "tt-hinting")]
     pub(crate) has_glyf: bool,
     pub(crate) requested_mode: HintMode,
+    #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(crate) autohint: Option<AutoHintMetrics>,
 }
 
@@ -322,7 +381,11 @@ impl HintInstance {
         mode: HintMode,
     ) -> Result<Self, HintError> {
         let program = HintProgram::parse(font)?;
+        #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
         let mut inst = Self::from_program(&program, ppem, coords, mode)?;
+        #[cfg(not(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        let inst = Self::from_program(&program, ppem, coords, mode)?;
+        #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
         if inst.autohint.is_some() {
             inst.autohint = Some(AutoHintMetrics::from_font(font, ppem, coords));
         }
@@ -344,65 +407,86 @@ impl HintInstance {
             .try_reserve(coords.len())
             .map_err(|_| FontError::OutOfMemory)?;
         owned_coords.extend_from_slice(coords);
+        let fallback_auto = cfg!(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))));
         let resolved_mode = match mode {
-            HintMode::AutoFallback => {
-                if program.has_hinting() {
-                    HintMode::Vertical
-                } else {
-                    HintMode::AutoLight
-                }
-            }
-            HintMode::AutoFallbackLcd => {
-                if program.has_hinting() {
-                    HintMode::SmoothLcd
-                } else {
-                    HintMode::AutoLight
-                }
-            }
+            HintMode::AutoFallback if cfg!(feature = "tt-hinting") && program.has_hinting() => HintMode::Vertical,
+            HintMode::AutoFallbackLcd if cfg!(feature = "tt-hinting") && program.has_hinting() => HintMode::SmoothLcd,
+            HintMode::AutoFallback | HintMode::AutoFallbackLcd if fallback_auto => HintMode::AutoLight,
+            HintMode::AutoFallback | HintMode::AutoFallbackLcd => HintMode::None,
             other => other,
         };
+        #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
         if resolved_mode == HintMode::AutoLight {
-            return Ok(Self {
-                fdefs: Vec::new(),
-                idefs: Vec::new(),
-                cvt: Vec::new(),
-                storage: Vec::new(),
-                twilight_orig: Vec::new(),
-                twilight_cur: Vec::new(),
-                twilight_tags: Vec::new(),
-                retained: RetainedState::new(resolved_mode, 0, 0),
-                max_stack: 0,
-                axis_count: program.axis_count,
-                units_per_em: program.units_per_em,
-                ppem,
-                coords: owned_coords,
-                has_glyf: program.has_glyf,
-                requested_mode: mode,
-                autohint: Some(AutoHintMetrics::from_units_per_em(
-                    program.units_per_em,
-                    ppem,
-                )),
-            });
+            return Ok(Self::empty(
+                program, ppem, owned_coords, mode, resolved_mode,
+                Some(AutoHintMetrics::from_units_per_em(program.units_per_em, ppem)),
+            ));
         }
-        if resolved_mode == HintMode::None || !program.has_glyf {
-            return Ok(Self {
-                fdefs: Vec::new(),
-                idefs: Vec::new(),
-                cvt: Vec::new(),
-                storage: Vec::new(),
-                twilight_orig: Vec::new(),
-                twilight_cur: Vec::new(),
-                twilight_tags: Vec::new(),
-                retained: RetainedState::new(resolved_mode, 0, 0),
-                max_stack: 0,
-                axis_count: program.axis_count,
-                units_per_em: program.units_per_em,
-                ppem,
-                coords: owned_coords,
-                has_glyf: program.has_glyf,
-                requested_mode: mode,
-                autohint: None,
-            });
+        #[cfg(not(feature = "tt-hinting"))]
+        {
+            let _ = resolved_mode;
+            Ok(Self::empty(program, ppem, owned_coords, mode, HintMode::None, None))
+        }
+        #[cfg(feature = "tt-hinting")]
+        Self::from_program_tt(program, ppem, coords, owned_coords, mode, resolved_mode)
+    }
+
+    fn empty(
+        program: &HintProgram<'_>,
+        ppem: f32,
+        coords: SmallVec<F2Dot14, 8>,
+        requested_mode: HintMode,
+        effective_mode: HintMode,
+        autohint: Option<AutoHintMetrics>,
+    ) -> Self {
+        #[cfg(not(feature = "tt-hinting"))]
+        let _ = effective_mode;
+        #[cfg(not(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        let _ = autohint;
+        Self {
+            #[cfg(feature = "tt-hinting")]
+            fdefs: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
+            idefs: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
+            cvt: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
+            storage: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
+            twilight_orig: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
+            twilight_cur: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
+            twilight_tags: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
+            retained: RetainedState::new(effective_mode, 0, 0),
+            #[cfg(feature = "tt-hinting")]
+            max_stack: 0,
+            #[cfg(feature = "tt-hinting")]
+            axis_count: program.axis_count,
+            units_per_em: program.units_per_em,
+            ppem,
+            coords,
+            #[cfg(feature = "tt-hinting")]
+            has_glyf: program.has_glyf,
+            requested_mode,
+            #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+            autohint,
+        }
+    }
+
+    #[cfg(feature = "tt-hinting")]
+    fn from_program_tt(
+        program: &HintProgram<'_>,
+        ppem: f32,
+        coords: &[F2Dot14],
+        owned_coords: SmallVec<F2Dot14, 8>,
+        mode: HintMode,
+        resolved_mode: HintMode,
+    ) -> Result<Self, HintError> {
+        if matches!(resolved_mode, HintMode::None | HintMode::AutoLight) || !program.has_glyf {
+            let effective = if resolved_mode == HintMode::AutoLight { HintMode::None } else { resolved_mode };
+            return Ok(Self::empty(program, ppem, owned_coords, mode, effective, None));
         }
 
         let scale = compute_hinted_scale(ppem, program.units_per_em, program.head_flags)
@@ -485,109 +569,143 @@ impl HintInstance {
             coords: owned_coords,
             has_glyf: true,
             requested_mode: mode,
+            #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
             autohint: None,
         })
     }
 
     /// Returns the requested [`HintMode`] passed when constructing this instance.
     #[inline]
-    pub const fn mode(&self) -> HintMode {
-        self.requested_mode
-    }
+    pub const fn mode(&self) -> HintMode { self.requested_mode }
 
     /// Returns the resolved [`HintMode`] after evaluating [`HintMode::AutoFallback`] or
     /// [`HintMode::AutoFallbackLcd`].
     #[inline]
     pub const fn effective_mode(&self) -> HintMode {
-        self.retained.mode
+        #[cfg(feature = "tt-hinting")]
+        { self.retained.mode }
+        #[cfg(not(feature = "tt-hinting"))]
+        if self.uses_autohint() { HintMode::AutoLight } else { HintMode::None }
     }
 
     /// Returns `true` when this instance uses light vertical autohinting rather than TrueType
     /// bytecode.
     #[inline]
     pub const fn uses_autohint(&self) -> bool {
-        self.autohint.is_some()
+        #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        { self.autohint.is_some() }
+        #[cfg(not(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        { false }
     }
 
     /// Returns the cached [`AutoHintMetrics`] when light autohinting is active.
     #[inline]
     pub const fn autohint_metrics(&self) -> Option<&AutoHintMetrics> {
-        self.autohint.as_ref()
+        #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        { self.autohint.as_ref() }
+        #[cfg(not(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        { None }
     }
 
     #[inline]
-    pub const fn ppem(&self) -> f32 {
-        self.ppem
-    }
+    pub const fn ppem(&self) -> f32 { self.ppem }
 
     #[inline]
     pub const fn rounded_ppem(&self) -> i32 {
-        self.retained.ppem
+        #[cfg(feature = "tt-hinting")]
+        { self.retained.ppem }
+        #[cfg(not(feature = "tt-hinting"))]
+        { 0 }
     }
 
     #[inline]
     pub const fn scale(&self) -> i32 {
-        self.retained.scale
+        #[cfg(feature = "tt-hinting")]
+        { self.retained.scale }
+        #[cfg(not(feature = "tt-hinting"))]
+        { 0 }
     }
 
     #[inline]
-    pub const fn units_per_em(&self) -> u16 {
-        self.units_per_em
-    }
+    pub const fn units_per_em(&self) -> u16 { self.units_per_em }
 
     #[inline]
-    pub fn coords(&self) -> &[F2Dot14] {
-        &self.coords
-    }
+    pub fn coords(&self) -> &[F2Dot14] { &self.coords }
 
     /// Returns `true` when glyph-level bytecode execution is enabled (neither [`HintMode::None`]
     /// nor disabled by `prep` via `INSTCTRL`).
     #[inline]
     pub const fn is_enabled(&self) -> bool {
-        self.autohint.is_some()
-            || (self.has_glyf
-                && !matches!(self.retained.mode, HintMode::None)
-                && (self.retained.instruct_control & 1) == 0)
+        #[cfg(feature = "tt-hinting")]
+        {
+            self.uses_autohint()
+                || (self.has_glyf
+                    && !matches!(self.retained.mode, HintMode::None)
+                    && (self.retained.instruct_control & 1) == 0)
+        }
+        #[cfg(not(feature = "tt-hinting"))]
+        { self.uses_autohint() }
     }
 
     /// Returns `true` when TrueType v40 backward-compatibility mode is active.
     #[inline]
     pub const fn backward_compatibility(&self) -> bool {
-        self.retained
-            .mode
-            .backward_compatibility(self.retained.instruct_control)
+        #[cfg(feature = "tt-hinting")]
+        { self.retained.mode.backward_compatibility(self.retained.instruct_control) }
+        #[cfg(not(feature = "tt-hinting"))]
+        { self.effective_mode().backward_compatibility(0) }
     }
 
     #[inline]
     pub fn cvt(&self) -> &[i32] {
-        &self.cvt
+        #[cfg(feature = "tt-hinting")]
+        { &self.cvt }
+        #[cfg(not(feature = "tt-hinting"))]
+        { &[] }
     }
 
     #[inline]
     pub fn storage(&self) -> &[i32] {
-        &self.storage
+        #[cfg(feature = "tt-hinting")]
+        { &self.storage }
+        #[cfg(not(feature = "tt-hinting"))]
+        { &[] }
     }
 
     /// Returns the number of active `FDEF` entries populated by `fpgm`/`prep`.
     #[inline]
     pub fn function_count(&self) -> usize {
-        self.fdefs.iter().filter(|d| d.active).count()
+        #[cfg(feature = "tt-hinting")]
+        { self.fdefs.iter().filter(|d| d.active).count() }
+        #[cfg(not(feature = "tt-hinting"))]
+        { 0 }
     }
 }
 
 /// Reusable scratch storage embedded inside [`crate::glyf::GlyphScratch`] for hinted decoding.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HintScratch {
+    #[cfg(feature = "tt-hinting")]
     pub out_scaled: Vec<Point26>,
+    #[cfg(feature = "tt-hinting")]
     pub out_tags: Vec<u8>,
+    #[cfg(feature = "tt-hinting")]
     pub out_contours: Vec<u16>,
+    #[cfg(feature = "tt-hinting")]
     pub stack: Vec<i32>,
+    #[cfg(feature = "tt-hinting")]
     pub cvt: Vec<i32>,
+    #[cfg(feature = "tt-hinting")]
     pub storage: Vec<i32>,
+    #[cfg(feature = "tt-hinting")]
     pub twilight: Zone,
+    #[cfg(feature = "tt-hinting")]
     pub glyph: Zone,
+    #[cfg(feature = "tt-hinting")]
     pub components: Vec<composite::HintComponent>,
+    #[cfg(feature = "tt-hinting")]
     pub comp_deltas: Vec<(i32, i32)>,
+    #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub auto: autohint::AutoHintScratch,
 }
 
@@ -595,20 +713,32 @@ impl HintScratch {
     #[inline]
     pub const fn new() -> Self {
         Self {
+            #[cfg(feature = "tt-hinting")]
             out_scaled: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
             out_tags: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
             out_contours: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
             stack: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
             cvt: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
             storage: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
             twilight: Zone::new(),
+            #[cfg(feature = "tt-hinting")]
             glyph: Zone::new(),
+            #[cfg(feature = "tt-hinting")]
             components: Vec::new(),
+            #[cfg(feature = "tt-hinting")]
             comp_deltas: Vec::new(),
+            #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
             auto: autohint::AutoHintScratch::new(),
         }
     }
 
+    #[cfg(feature = "tt-hinting")]
     pub fn reset(&mut self) {
         self.out_scaled.clear();
         self.out_tags.clear();
@@ -619,33 +749,28 @@ impl HintScratch {
 
     #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let Self {
-            out_scaled,
-            out_tags,
-            out_contours,
-            stack,
-            cvt,
-            storage,
-            twilight,
-            glyph,
-            components,
-            comp_deltas,
-            auto,
-        } = self;
-        vec_bytes(out_scaled)
-            .saturating_add(vec_bytes(out_tags))
-            .saturating_add(vec_bytes(out_contours))
-            .saturating_add(vec_bytes(stack))
-            .saturating_add(vec_bytes(cvt))
-            .saturating_add(vec_bytes(storage))
-            .saturating_add(twilight.allocated_bytes())
-            .saturating_add(glyph.allocated_bytes())
-            .saturating_add(vec_bytes(components))
-            .saturating_add(vec_bytes(comp_deltas))
-            .saturating_add(auto.allocated_bytes())
+        #[cfg(feature = "tt-hinting")]
+        let tt = vec_bytes(&self.out_scaled)
+            .saturating_add(vec_bytes(&self.out_tags))
+            .saturating_add(vec_bytes(&self.out_contours))
+            .saturating_add(vec_bytes(&self.stack))
+            .saturating_add(vec_bytes(&self.cvt))
+            .saturating_add(vec_bytes(&self.storage))
+            .saturating_add(self.twilight.allocated_bytes())
+            .saturating_add(self.glyph.allocated_bytes())
+            .saturating_add(vec_bytes(&self.components))
+            .saturating_add(vec_bytes(&self.comp_deltas));
+        #[cfg(not(feature = "tt-hinting"))]
+        let tt = 0;
+        #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        let auto = self.auto.allocated_bytes();
+        #[cfg(not(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        let auto = 0;
+        tt.saturating_add(auto)
     }
 }
 
+#[cfg(feature = "tt-hinting")]
 #[inline]
 pub(crate) fn copy_into<T: Copy>(dst: &mut Vec<T>, src: &[T]) -> Result<(), FontError> {
     dst.clear();
