@@ -69,6 +69,14 @@ use crate::window::surface::Win;
         if let Some(cmd) = rt.take_native_view_focus_command() {
             l.native.native_views.schedule_focus(cmd);
         }
+        if !rt.help_instances().is_empty() || l.native.tooltip.is_initialized() {
+            let has_child_hwnds = !rt.native_views().is_empty()
+                || crate::platform::win32::tooltip::has_child_hwnds(&l.window);
+            let visible_owner = !l.minimized() && crate::platform::win32::is_visible(&l.window);
+            if l.native.tooltip.sync_window(&l.window, rt, has_child_hwnds, visible_owner) {
+                l.request_redraw();
+            }
+        }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {

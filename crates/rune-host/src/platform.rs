@@ -88,6 +88,9 @@
 #[path = "platform/win32/layered.rs"]
 #[doc(hidden)] pub mod win32_layered;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_os = "windows")))]
+#[path = "platform/win32/tooltip.rs"]
+#[doc(hidden)] pub mod win32_tooltip;
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "windows")))]
 #[path = "platform/win32/paint_wake.rs"]
 #[doc(hidden)] pub mod win32_paint_wake;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_os = "windows")))]
