@@ -823,3 +823,175 @@ fn window_drag_only_never_double_clicks_preserves_drag_touch_menu_and_packing() 
         assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160, "NodeCold must remain <= 160 bytes");
     }
 }
+
+#[test]
+fn window_drag_thresholded_stays_client_on_win32_and_preserves_drag_double_click_menu_and_packing() {
+    use super::{DRAG_THRESHOLD, WindowMenu, WindowMenuTrigger};
+    use crate::el::{WindowDrag, col, el, row};
+    use crate::runtime::{Runtime, TitlebarAction, TouchPhase};
+    use crate::{Cx, El, Env, ResizeEdge};
+
+    #[derive(Default)]
+    struct S { clicks: usize, ctx_clicks: usize }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(400.0, 120.0).child(
+            row().key("bar").size(400.0, 44.0)
+                .child(
+                    row().key("thresh").size(240.0, 44.0).window_drag_thresholded()
+                        .child(el().key("btn").size(40.0, 44.0).on_press(|s: &mut S| s.clicks += 1))
+                        .child(el().key("nodrag").size(40.0, 44.0).no_window_drag())
+                        .child(el().key("ctx").size(40.0, 44.0).on_secondary_press(|s: &mut S, _, _| s.ctx_clicks += 1))
+                        .child(el().key("only").size(40.0, 44.0).window_drag_only()),
+                )
+                .child(el().key("normal").size(160.0, 44.0).window_drag()),
+        )
+    }
+
+    for defer in [false, true] {
+        let mut rt = Runtime::new(S::default(), view, (400.0, 120.0), Env::new(true, 1.0));
+        rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+        rt.double_click_interval = 0.5;
+        rt.core_mut().set_defer_titlebar_drag(defer);
+        rt.frame(0.0);
+
+        // 1. Double-press on bare .window_drag_thresholded() [160..240] emits DoubleClick.
+        rt.pointer_down(200.0, 22.0);
+        let a1 = rt.take_titlebar_action();
+        rt.pointer_up(200.0, 22.0);
+        rt.frame.test_clock_mut().unwrap().seek(0.1);
+        rt.pointer_down(200.0, 22.0);
+        let a2 = rt.take_titlebar_action();
+        rt.pointer_up(200.0, 22.0);
+        let expected = if defer { [None, Some(TitlebarAction::DoubleClick)] } else { [Some(TitlebarAction::Drag), Some(TitlebarAction::DoubleClick)] };
+        assert_eq!([a1, a2], expected, "defer={defer}: double-press on window_drag_thresholded");
+
+        // 2. Deferred drag waits until pointer travel reaches DRAG_THRESHOLD (8 pt).
+        if defer {
+            rt.frame.test_clock_mut().unwrap().seek(1.0);
+            rt.pointer_down(200.0, 22.0);
+            assert_eq!(rt.take_titlebar_action(), None);
+            rt.pointer_move(200.0 + DRAG_THRESHOLD - 1.0, 22.0);
+            assert_eq!(rt.take_titlebar_action(), None, "below drag threshold");
+            rt.pointer_move(200.0 + DRAG_THRESHOLD, 22.0);
+            assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag), "at drag threshold");
+            rt.pointer_up(200.0 + DRAG_THRESHOLD, 22.0);
+        }
+
+        // 3. Cross-region pairing: never pairs with DragOnly; pairs with Drag.
+        let click = |rt: &mut Runtime<S>, t: f64, x: f32| {
+            rt.frame.test_clock_mut().unwrap().seek(t);
+            rt.pointer_down(x, 22.0);
+            let act = rt.take_titlebar_action();
+            rt.pointer_up(x, 22.0);
+            act
+        };
+        let _ = click(&mut rt, 2.0, 159.0);
+        assert_ne!(click(&mut rt, 2.1, 161.0), Some(TitlebarAction::DoubleClick), "defer={defer}: DragOnly -> Thresholded");
+        assert_ne!(click(&mut rt, 2.2, 159.0), Some(TitlebarAction::DoubleClick), "defer={defer}: Thresholded -> DragOnly");
+        let _ = click(&mut rt, 3.0, 239.0);
+        assert_eq!(click(&mut rt, 3.1, 241.0), Some(TitlebarAction::DoubleClick), "defer={defer}: Thresholded -> Drag");
+
+        // 4. Interactive child [0..40] and .no_window_drag() [40..80] keep presses.
+        assert_eq!(click(&mut rt, 4.0, 20.0), None);
+        rt.frame(4.016);
+        assert_eq!(rt.state.clicks, 1, "defer={defer}: button inside window_drag_thresholded clicks");
+        assert_eq!(click(&mut rt, 4.1, 60.0), None, "defer={defer}: no_window_drag inside window_drag_thresholded");
+
+        // 5. Touch: double-tap zooms, drag past slop drags, long-press opens window menu.
+        rt.set_window_menu_trigger(WindowMenuTrigger::OnRelease);
+        rt.frame.test_clock_mut().unwrap().seek(5.0);
+        rt.touch(1, TouchPhase::Started, 200.0, 22.0, 5.0);
+        assert_eq!(rt.take_titlebar_action(), None);
+        rt.touch(1, TouchPhase::Ended, 200.0, 22.0, 5.05);
+        rt.frame.test_clock_mut().unwrap().seek(5.15);
+        rt.touch(2, TouchPhase::Started, 200.0, 22.0, 5.15);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick), "defer={defer}: touch double-tap");
+        rt.touch(2, TouchPhase::Ended, 200.0, 22.0, 5.2);
+
+        rt.frame.test_clock_mut().unwrap().seek(6.0);
+        rt.touch(3, TouchPhase::Started, 200.0, 22.0, 6.0);
+        rt.touch(3, TouchPhase::Moved, 215.0, 22.0, 6.02);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag), "defer={defer}: touch drag past slop");
+        rt.touch(3, TouchPhase::Ended, 215.0, 22.0, 6.05);
+
+        rt.frame.test_clock_mut().unwrap().seek(7.0);
+        rt.touch(4, TouchPhase::Started, 200.0, 22.0, 7.0);
+        rt.frame.test_clock_mut().unwrap().seek(7.55);
+        rt.frame(7.55);
+        assert_eq!(rt.take_window_menu(), Some(WindowMenu::Pointer), "defer={defer}: touch long-press menu");
+        rt.touch(4, TouchPhase::Ended, 200.0, 22.0, 7.6);
+
+        // 6. Secondary click opens window menu on bare area; child on_secondary_press wins.
+        for trigger in [WindowMenuTrigger::OnPress, WindowMenuTrigger::OnRelease] {
+            rt.set_window_menu_trigger(trigger);
+            rt.secondary_down(200.0, 22.0);
+            let on_down = rt.take_window_menu();
+            rt.secondary_up(200.0, 22.0);
+            let on_up = rt.take_window_menu();
+            assert_eq!(
+                (on_down, on_up),
+                match trigger {
+                    WindowMenuTrigger::OnPress => (Some(WindowMenu::Pointer), None),
+                    WindowMenuTrigger::OnRelease => (None, Some(WindowMenu::Pointer)),
+                    WindowMenuTrigger::None => unreachable!(),
+                },
+                "defer={defer} trigger={trigger:?}: secondary menu on window_drag_thresholded",
+            );
+            rt.secondary_down(100.0, 22.0);
+            assert_eq!(rt.take_window_menu(), None);
+            rt.secondary_up(100.0, 22.0);
+            assert_eq!(rt.take_window_menu(), None);
+        }
+        rt.frame(7.7);
+        assert_eq!(rt.state.ctx_clicks, 2, "defer={defer}: child on_secondary_press preserved");
+    }
+
+    // 7. Windows bare hit-test excludes Thresholded while keeping Drag and DragOnly.
+    #[cfg(target_os = "windows")]
+    {
+        let mut rt = Runtime::new(S::default(), view, (400.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let thresh_i = rt.core().primary_target(200.0, 22.0).unwrap();
+        let only_i = rt.core().primary_target(140.0, 22.0).unwrap();
+        let normal_i = rt.core().primary_target(320.0, 22.0).unwrap();
+        assert!(rt.core().bare_drag_region(thresh_i));
+        assert!(!rt.core().win32_bare_drag_region(thresh_i), "Thresholded must stay HTCLIENT");
+        assert!(rt.core().win32_bare_drag_region(only_i), "DragOnly stays HTCAPTION");
+        assert!(rt.core().win32_bare_drag_region(normal_i), "Drag stays HTCAPTION");
+        let hits = rt.core().window_drag_hits();
+        assert_eq!(super::drag_hit_at(&hits, 200.0, 22.0), super::DragHitKind::Client);
+        assert_eq!(super::drag_hit_at(&hits, 140.0, 22.0), super::DragHitKind::Caption { double_click: false });
+        assert_eq!(super::drag_hit_at(&hits, 320.0, 22.0), super::DragHitKind::Caption { double_click: true });
+
+        let mut solo = Runtime::new(
+            (),
+            |_: &(), _: &mut Cx<()>| el().key("bar").size(400.0, 44.0).window_drag_thresholded(),
+            (400.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        solo.frame(0.0);
+        assert!(solo.core().window_drag_hits().is_empty(), "thresholded-only tree emits no caption hits");
+    }
+
+    // 8. Packing, predicates, round-trip overwrites, and strict El/Node/WindowDrag sizes.
+    assert!(el().window_drag().cold.is_empty(), "window_drag must not allocate ElCold");
+    assert!(el().no_window_drag().cold.is_empty(), "no_window_drag must not allocate ElCold");
+    assert_eq!(el().window_drag_thresholded().window_drag_mode(), WindowDrag::Thresholded);
+    assert!(WindowDrag::Thresholded.is_drag() && WindowDrag::Thresholded.allows_double_click());
+    assert!(WindowDrag::Drag.is_drag() && WindowDrag::Drag.allows_double_click());
+    assert!(WindowDrag::DragOnly.is_drag() && !WindowDrag::DragOnly.allows_double_click());
+    assert!(!WindowDrag::NoDrag.is_drag() && !WindowDrag::NoDrag.allows_double_click());
+    assert_eq!(el().window_drag_thresholded().window_drag().window_drag_mode(), WindowDrag::Drag);
+    assert_eq!(el().window_drag_thresholded().no_window_drag().window_drag_mode(), WindowDrag::NoDrag);
+    assert_eq!(el().window_drag_thresholded().window_drag_only().window_drag_mode(), WindowDrag::DragOnly);
+    assert_eq!(el().window_drag_only().window_drag_thresholded().window_drag_mode(), WindowDrag::Thresholded);
+    assert_eq!(el().window_drag_thresholded().window_resize(ResizeEdge::SouthEast).window_drag_mode(), WindowDrag::Resize(ResizeEdge::SouthEast));
+    assert_eq!(el().window_resize(ResizeEdge::North).window_drag_thresholded().window_drag_mode(), WindowDrag::Thresholded);
+    assert_eq!(std::mem::size_of::<WindowDrag>(), 1);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain strictly 136 bytes");
+        assert!(std::mem::size_of::<crate::runtime::types::NodeCold>() <= 160, "NodeCold must remain <= 160 bytes");
+    }
+}

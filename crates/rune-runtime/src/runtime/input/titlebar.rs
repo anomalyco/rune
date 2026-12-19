@@ -305,8 +305,9 @@ impl RuntimeCore {
         self.host.titlebar.act(Event::SecondaryUp { region });
     }
 
-    /// A `.window_drag()` or `.window_drag_only()` element with nothing of its own to do with a
-    /// press: a press there moves the window, and a secondary click opens the window menu.
+    /// A `.window_drag()`, `.window_drag_only()`, or `.window_drag_thresholded()` element with
+    /// nothing of its own to do with a press: a press there moves the window, and a secondary
+    /// click opens the window menu.
     #[doc(hidden)] pub fn bare_drag_region(&self, t: usize) -> bool {
         let n = &self.tree.nodes[t];
         n.window_drag().is_drag() && n.handlers.on_press.is_none() && n.handlers.on_double_press.is_none() && n.handlers.on_drag.is_none()
@@ -334,13 +335,15 @@ impl RuntimeCore {
         self.commit.commits
     }
 
-    /// A `.window_drag()` element that Windows may answer `HTCAPTION` for directly: bare as
-    /// [`Self::bare_drag_region`] defines it, with no secondary, middle, hover, pointer-move or
-    /// gesture handler of its own that needs client messages over it.
+    /// A `.window_drag()` or `.window_drag_only()` element that Windows may answer `HTCAPTION` for
+    /// directly: bare as [`Self::bare_drag_region`] defines it, not `El::window_drag_thresholded`,
+    /// and with no secondary, middle, hover, pointer-move or gesture handler of its own that needs
+    /// client messages over it.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn win32_bare_drag_region(&self, t: usize) -> bool {
         let n = &self.tree.nodes[t];
         self.bare_drag_region(t)
+            && n.window_drag() != crate::el::WindowDrag::Thresholded
             && n.handlers.on_secondary_press.is_none()
             && n.handlers.on_middle_press.is_none()
             && n.handlers.on_hover.is_none()
@@ -391,7 +394,7 @@ impl RuntimeCore {
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { return; }
                 let drag = self.win32_bare_drag_region(i);
-                let double_click = drag && self.tree.nodes[i].window_drag() == crate::el::WindowDrag::Drag;
+                let double_click = drag && self.tree.nodes[i].window_drag().allows_double_click();
                 out.push(DragHit { rect, drag, double_click });
             },
         );
