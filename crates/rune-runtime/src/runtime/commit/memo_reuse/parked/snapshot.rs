@@ -299,7 +299,12 @@ fn build_parked_subtree(
         n.set_elided(None);
         n.clear_run_layout();
         n.clear_tabular_layout();
-        if let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+        if n.cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .is_some_and(|r| !r.live.is_empty())
+            && let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+        {
             for b in &mut rare.live {
                 b.seen = None;
             }

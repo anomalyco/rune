@@ -246,7 +246,9 @@ fn el_splice_blocker_inner(
 
 /// Moves `range` out of `old_nodes` into `nodes`, cloning only `input.is_some()` slots so
 /// `sync_requested_focus`, IME composition, and `apply` keep access to the prior commit's
-/// `old.input` (matching `memo_reuse::reuse_flattened_slice`).
+/// `old.input` (matching `memo_reuse::reuse_flattened_slice`). Preserves `local`, `target`, and
+/// inset so the subtree-layout splice path avoids zeroing and re-copying untouched nodes (the cold
+/// `Measurement::solve` fallback clears them before re-placement).
 #[doc(hidden)] pub fn move_slice_preserving_inputs(
     old_nodes: &mut [Node],
     range: Range<usize>,
@@ -254,7 +256,7 @@ fn el_splice_blocker_inner(
     old_to_new: &mut [u32],
     taffy: &mut LayoutEngine,
     reused: &mut Vec<memo_reuse::ReusedSpan>,
-    scan: &mut UntouchedScan,
+    mut scan: Option<&mut UntouchedScan>,
 ) {
     if range.is_empty() {
         return;
@@ -288,9 +290,6 @@ fn el_splice_blocker_inner(
             copy.set_group_fade(false);
             copy.set_virtual_mount(false);
             copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-            copy.target = [0.0; 4];
-            copy.local = MRect::ZERO;
-            copy.clear_inset();
             copy.clear_run_layout();
             copy
         } else {
@@ -304,12 +303,17 @@ fn el_splice_blocker_inner(
             moved.set_group_fade(false);
             moved.set_virtual_mount(false);
             moved.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-            moved.target = [0.0; 4];
-            moved.local = MRect::ZERO;
-            moved.clear_inset();
             moved
         };
-        scan.record(&n, new_idx);
+        let drop_scan = if let Some(active_scan) = scan.as_deref_mut() {
+            active_scan.record(&n, new_idx);
+            active_scan.has_external_dep
+        } else {
+            false
+        };
+        if drop_scan {
+            scan = None;
+        }
         nodes.push(n);
     }
     reused.push(memo_reuse::ReusedSpan {

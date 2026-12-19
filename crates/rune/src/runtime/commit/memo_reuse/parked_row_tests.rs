@@ -469,3 +469,105 @@ fn parked_subtrees_entry_index_stays_exact_across_churn_eviction_and_rest() {
     assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
     assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), 0);
 }
+
+#[test]
+fn build_parked_subtree_preserves_cold_and_rare_rc_when_live_empty_and_detaches_when_non_empty() {
+    struct State {
+        tab: usize,
+        alpha: crate::Live<f32>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let body = if s.tab == 0 {
+            let alpha = s.alpha.clone();
+            memo("park-rare-tab-0", 1u32, move || {
+                col().w_full().h(120.0).children([
+                    el().key("cold-only").size(20.0, 20.0).help("Hint"),
+                    el().key("rare-empty").size(20.0, 20.0).role("custom-tab"),
+                    el().key("rare-live").size(20.0, 20.0).fill(Color::WHITE).live_opacity(&alpha),
+                    el().key("plain").size(20.0, 20.0),
+                ])
+            })
+        } else {
+            el().key("tab-1").size(20.0, 20.0)
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt = Runtime::new(
+        State { tab: 0, alpha: crate::Live::new(0.5_f32) },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let find = |nodes: &[crate::runtime::types::Node], key: &str| {
+        nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key}"))
+            .clone()
+    };
+    let old_cold = find(&rt.tree.nodes, "cold-only");
+    let old_rare_empty = find(&rt.tree.nodes, "rare-empty");
+    let old_rare_live = find(&rt.tree.nodes, "rare-live");
+    assert!(old_cold.cold.get().is_some_and(|c| c.rare.get().is_none()));
+    assert!(old_rare_empty.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.live.is_empty()));
+    assert!(
+        old_rare_live
+            .cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .is_some_and(|r| !r.live.is_empty() && r.live.iter().all(|b| b.seen.is_some()))
+    );
+    let (&memo_id, _) = rt.commit.memo_reuse.flattened.iter().next().expect("tab 0 memo flattened");
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tab = 1;
+    });
+    rt.frame(1.0 / 60.0);
+
+    let parked = rt
+        .commit
+        .memo_reuse
+        .parked
+        .get(super::ParkedKey::Memo(memo_id))
+        .expect("tab 0 memo must park");
+    let parked_cold = find(&parked.core.nodes, "cold-only");
+    let parked_rare_empty = find(&parked.core.nodes, "rare-empty");
+    let parked_rare_live = find(&parked.core.nodes, "rare-live");
+
+    assert!(crate::runtime::types::NodeColdSlot::cold_ptr_eq(&old_cold.cold, &parked_cold.cold));
+    assert!(crate::runtime::types::NodeColdSlot::cold_ptr_eq(
+        &old_rare_empty.cold,
+        &parked_rare_empty.cold,
+    ));
+    assert!(crate::cold::Cold::ptr_eq(
+        &old_rare_empty.cold.get().unwrap().rare,
+        &parked_rare_empty.cold.get().unwrap().rare,
+    ));
+    assert!(!crate::runtime::types::NodeColdSlot::cold_ptr_eq(
+        &old_rare_live.cold,
+        &parked_rare_live.cold,
+    ));
+    assert!(!crate::cold::Cold::ptr_eq(
+        &old_rare_live.cold.get().unwrap().rare,
+        &parked_rare_live.cold.get().unwrap().rare,
+    ));
+    assert!(
+        parked_rare_live
+            .cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .is_some_and(|r| !r.live.is_empty() && r.live.iter().all(|b| b.seen.is_none()))
+    );
+    assert!(
+        old_rare_live
+            .cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .is_some_and(|r| r.live.iter().all(|b| b.seen.is_some()))
+    );
+}

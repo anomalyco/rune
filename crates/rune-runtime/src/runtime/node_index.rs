@@ -53,12 +53,42 @@ impl NodeIndex {
         let slot = &mut self.slots[at];
         if slot.1 == usize::MAX {
             *slot = (id, i);
-            self.len += 1;
+            // A prior `remove` may have vacated `slots[at]` while `id` was still in `overflow`;
+            // drop the stale overflow copy so `slots` and `overflow` remain strictly disjoint.
+            if self.overflow.is_empty() || self.overflow.remove(&id).is_none() {
+                self.len += 1;
+            }
         } else if slot.0 == id {
             slot.1 = i;
         } else if self.overflow.insert(id, i).is_none() {
             self.len += 1;
         }
+    }
+
+    /// Removes `id` from `slots` or `overflow`, returning its previous index if present.
+    #[doc(hidden)] pub fn remove(&mut self, id: &NodeId) -> Option<usize> {
+        self.synced_len = None;
+        let slot = self.slots.get_mut(id.0 as usize & self.slots.len().wrapping_sub(1))?;
+        if slot.1 != usize::MAX && slot.0 == *id {
+            let prev = slot.1;
+            *slot = (NodeId(0), usize::MAX);
+            self.len -= 1;
+            return Some(prev);
+        }
+        if self.overflow.is_empty() {
+            return None;
+        }
+        let prev = self.overflow.remove(id)?;
+        self.len -= 1;
+        Some(prev)
+    }
+
+    /// Returns whether the direct-mapped `slots` table is sized for `nodes_len` without growing
+    /// into excessive overflow or retaining more than twice the target power-of-two capacity.
+    #[inline(always)]
+    #[doc(hidden)] pub fn fits_len(&self, nodes_len: usize) -> bool {
+        let target = nodes_len.max(1).next_power_of_two();
+        self.slots.len() >= target && self.slots.len() <= target.saturating_mul(2).max(64)
     }
 
     /// Marks this index as synchronized with the newly committed `TreeState::nodes` of length
@@ -264,5 +294,63 @@ impl std::ops::Index<&NodeId> for NodeIndex {
     #[track_caller]
     fn index(&self, id: &NodeId) -> &usize {
         self.get(id).expect("node not indexed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_and_reinsert_keep_slots_and_overflow_disjoint() {
+        let mut idx = NodeIndex::default();
+        assert_eq!(idx.remove(&NodeId(1)), None);
+        assert_eq!(idx.len(), 0);
+        assert!(!idx.fits_len(1));
+
+        // Ids 1, 5, and 9 all share slot `1` in a 4-slot table.
+        idx.rebuild(4);
+        assert!(idx.fits_len(4));
+        assert!(!idx.fits_len(5));
+        idx.insert(NodeId(1), 0);
+        idx.insert(NodeId(5), 1);
+        idx.insert(NodeId(9), 2);
+        idx.mark_synced(3);
+        assert!(idx.is_synced_len(3));
+        assert_eq!(idx.overflow.len(), 2);
+
+        // Removing the direct-slot occupant invalidates `synced_len` and leaves overflow live.
+        assert_eq!(idx.remove(&NodeId(1)), Some(0));
+        assert!(!idx.is_synced_len(3));
+        assert!(!idx.is_synced_len(2));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.get(&NodeId(1)), None);
+        assert_eq!(idx.get(&NodeId(5)), Some(&1));
+        assert_eq!(idx.get(&NodeId(9)), Some(&2));
+
+        // Updating an overflow key promotes it into the vacated slot without duplicating `len`.
+        idx.insert(NodeId(5), 10);
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.overflow.len(), 1);
+        assert_eq!(idx.get(&NodeId(5)), Some(&10));
+        assert_eq!(idx.get(&NodeId(9)), Some(&2));
+
+        // Removing the promoted key must not resurrect a stale overflow entry.
+        assert_eq!(idx.remove(&NodeId(5)), Some(10));
+        assert_eq!(idx.get(&NodeId(5)), None);
+        assert_eq!(idx.len(), 1);
+        assert_eq!(idx.remove(&NodeId(9)), Some(2));
+        assert_eq!(idx.len(), 0);
+        assert_eq!(idx.remove(&NodeId(99)), None);
+    }
+
+    #[test]
+    fn fits_len_applies_power_of_two_hysteresis() {
+        let mut idx = NodeIndex::default();
+        idx.rebuild(4096);
+        assert!(idx.fits_len(4096));
+        assert!(!idx.fits_len(4097));
+        assert!(idx.fits_len(2048));
+        assert!(!idx.fits_len(1024));
     }
 }

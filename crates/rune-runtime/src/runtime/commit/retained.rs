@@ -353,7 +353,10 @@ impl Measurement<'_> {
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
         let mut can_subtree = taffy.supports_subtree_layout()
             && !self.content_sizing.fits_any()
-            && text_epoch == prev_text_epoch;
+            && text_epoch == prev_text_epoch
+            && plans
+                .iter()
+                .all(|p| is_independent_subtree_container(&taffy, self.nodes, p.old_idx));
         let mut scan = UntouchedScan::new(text_epoch, scale.to_bits());
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
@@ -392,9 +395,7 @@ impl Measurement<'_> {
                 container.set_group_fade(false);
                 container.set_virtual_mount(false);
                 container.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-                container.target = [0.0; 4];
-                container.local = MRect::ZERO;
-                container.clear_inset();
+                // Keep prior target/local/inset intact for subtree-layout placement (cleared on full-solve fallback).
                 let container_id = container.id;
                 let container_taffy = container.taffy;
                 let container_motion = self.tables.node_motion(&container);
@@ -515,6 +516,14 @@ impl Measurement<'_> {
                 old_idx = plan.subtree_end;
             } else if on_spine[old_idx] {
                 spine_nodes.push((old_idx, nodes.len()));
+                let active_scan = if post_flatten_blocker.is_none()
+                    && can_subtree
+                    && !scan.has_external_dep
+                {
+                    Some(&mut scan)
+                } else {
+                    None
+                };
                 move_slice_preserving_inputs(
                     self.nodes,
                     old_idx..old_idx + 1,
@@ -522,7 +531,7 @@ impl Measurement<'_> {
                     &mut old_to_new,
                     &mut taffy,
                     &mut reused,
-                    &mut scan,
+                    active_scan,
                 );
                 old_idx += 1;
             } else {
@@ -539,6 +548,14 @@ impl Measurement<'_> {
                         too_many_siblings = true;
                     }
                 }
+                let active_scan = if post_flatten_blocker.is_none()
+                    && can_subtree
+                    && !scan.has_external_dep
+                {
+                    Some(&mut scan)
+                } else {
+                    None
+                };
                 move_slice_preserving_inputs(
                     self.nodes,
                     old_idx..sub_end,
@@ -546,7 +563,7 @@ impl Measurement<'_> {
                     &mut old_to_new,
                     &mut taffy,
                     &mut reused,
-                    &mut scan,
+                    active_scan,
                 );
                 old_idx = sub_end;
             }
@@ -581,11 +598,15 @@ impl Measurement<'_> {
             return SpliceOutcome::Fallback;
         }
         let root_id = nodes[0].taffy;
-        let can_subtree = can_subtree
-            && !scan.has_external_dep
-            && plans
-                .iter()
-                .all(|p| is_independent_subtree_container(&taffy, &nodes, p.new_idx));
+        let can_subtree = can_subtree && !scan.has_external_dep;
+        #[cfg(debug_assertions)]
+        if can_subtree {
+            debug_assert!(
+                plans
+                    .iter()
+                    .all(|p| is_independent_subtree_container(&taffy, &nodes, p.new_idx))
+            );
+        }
         let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_subtree
             && self.try_solve_retained_subtrees(
                 text,
@@ -599,6 +620,11 @@ impl Measurement<'_> {
         {
             (taffy, nodes, Vec::new(), false)
         } else {
+            for n in &mut nodes {
+                n.target = [0.0; 4];
+                n.local = MRect::ZERO;
+                n.clear_inset();
+            }
             mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, can_subtree);
             if text.text_epoch() != text_epoch {
                 for n in nodes.iter().filter(|n| n.text().is_some()) {

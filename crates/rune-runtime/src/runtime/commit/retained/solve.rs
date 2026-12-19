@@ -204,25 +204,25 @@ impl Measurement<'_> {
         }
         self.stats.layout_nodes = total_computed;
 
-        self.node_index.rebuild(nodes.len());
-        for (i, n) in nodes.iter_mut().enumerate() {
-            let id = if n.id != NodeId(0) {
-                debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(n.id));
-                n.id
-            } else {
-                self.node_id(&n.path)
-            };
-            n.id = id;
-            self.node_index.insert(id, i);
-        }
-        for span in reused {
-            for k in 0..span.len {
-                let old = &self.nodes[span.old_start + k];
-                let n = &mut nodes[span.new_start + k];
-                n.local = old.local;
-                n.target = old.target;
-                n.copy_inset_from(old);
-            }
+        self.sync_node_index_after_splice(nodes, plans, reused);
+        #[cfg(debug_assertions)]
+        for plan in plans {
+            let old = &self.nodes[plan.old_idx];
+            let cur = &nodes[plan.new_idx];
+            debug_assert_eq!(
+                [cur.local.x.to_bits(), cur.local.y.to_bits(), cur.local.w.to_bits(), cur.local.h.to_bits()],
+                [old.local.x.to_bits(), old.local.y.to_bits(), old.local.w.to_bits(), old.local.h.to_bits()],
+                "spliced container local must remain preserved",
+            );
+            debug_assert_eq!(
+                cur.target.map(f32::to_bits),
+                old.target.map(f32::to_bits),
+                "spliced container target must remain preserved",
+            );
+            debug_assert!(
+                cur.same_inset_bits(old),
+                "spliced container inset must remain preserved",
+            );
         }
         for plan in plans {
             place_spliced_subtree(taffy, nodes, self.tables, plan.new_idx, plan.new_subtree_end);
@@ -276,9 +276,117 @@ impl Measurement<'_> {
             }
         }
         if text.text_epoch() != text_epoch {
+            self.node_index.rebuild(0);
             return false;
         }
         true
+    }
+
+    /// Synchronizes `self.node_index` after a retained splice without rebuilding the entire table
+    /// on the common path:
+    /// 1. Reuses the existing index untouched when lengths and all `NodeId`s match in place.
+    /// 2. Otherwise, when synchronized and the direct-mapped `slots` table still fits, removes
+    ///    every replaced old plan interior first (so an id re-emitted in the same or a later plan
+    ///    is never deleted after insertion), then updates only spliced interiors and exterior runs
+    ///    whose indices shifted (`new_subtree_end != subtree_end`).
+    /// 3. Falls back to a full `rebuild` when unsynchronized or crossing a capacity band.
+    fn sync_node_index_after_splice(
+        &mut self,
+        nodes: &mut [Node],
+        plans: &[SplicePlan],
+        reused: &[memo_reuse::ReusedSpan],
+    ) {
+        fn intern_id(
+            path: &str,
+            path_ids: &mut HashMap<types::NodePath, NodeId>,
+            next_id: &mut u64,
+        ) -> NodeId {
+            if let Some(&id) = path_ids.get(path) {
+                return id;
+            }
+            let id = NodeId(*next_id);
+            *next_id += 1;
+            path_ids.insert(types::NodePath::from(path), id);
+            id
+        }
+
+        fn resolve_id(
+            n: &mut Node,
+            path_ids: &mut HashMap<types::NodePath, NodeId>,
+            next_id: &mut u64,
+        ) -> NodeId {
+            if n.id != NodeId(0) {
+                debug_assert_eq!(path_ids.get(n.path.as_str()).copied(), Some(n.id));
+                n.id
+            } else {
+                let id = intern_id(n.path.as_str(), path_ids, next_id);
+                n.id = id;
+                id
+            }
+        }
+
+        let (node_index, old_nodes, path_ids, next_id) =
+            (&mut *self.node_index, &*self.nodes, &mut *self.path_ids, &mut *self.next_id);
+        if node_index.reuse_if_same_ids(old_nodes, nodes, reused, |path| {
+            intern_id(path, path_ids, next_id)
+        }) {
+            return;
+        }
+        if node_index.is_synced_len(old_nodes.len())
+            && node_index.fits_len(nodes.len())
+            && plans.first().is_some_and(|p| p.old_idx == p.new_idx)
+        {
+            for plan in plans {
+                for old in &old_nodes[(plan.old_idx + 1)..plan.subtree_end] {
+                    node_index.remove(&old.id);
+                }
+            }
+            let mut cur_new = plans[0].new_idx;
+            let mut shifted = false;
+            for plan in plans {
+                if shifted {
+                    for (offset, n) in nodes[cur_new..plan.new_idx].iter_mut().enumerate() {
+                        let id = resolve_id(n, path_ids, next_id);
+                        node_index.insert(id, cur_new + offset);
+                    }
+                    let id = resolve_id(&mut nodes[plan.new_idx], path_ids, next_id);
+                    node_index.insert(id, plan.new_idx);
+                } else {
+                    debug_assert_eq!(plan.new_idx, plan.old_idx);
+                    debug_assert_eq!(nodes[plan.new_idx].id, old_nodes[plan.old_idx].id);
+                }
+                let body_start = plan.new_idx + 1;
+                for (offset, n) in nodes[body_start..plan.new_subtree_end].iter_mut().enumerate() {
+                    let id = resolve_id(n, path_ids, next_id);
+                    node_index.insert(id, body_start + offset);
+                }
+                cur_new = plan.new_subtree_end;
+                shifted = plan.new_subtree_end != plan.subtree_end;
+            }
+            if shifted {
+                for (offset, n) in nodes[cur_new..].iter_mut().enumerate() {
+                    let id = resolve_id(n, path_ids, next_id);
+                    node_index.insert(id, cur_new + offset);
+                }
+            }
+            #[cfg(debug_assertions)]
+            {
+                for (i, n) in nodes.iter().enumerate() {
+                    debug_assert!(
+                        n.id != NodeId(0) && node_index.get(&n.id).copied() == Some(i),
+                        "incremental node_index mismatch at node {i} (id={:?})",
+                        n.id,
+                    );
+                }
+                debug_assert_eq!(node_index.len(), nodes.len(), "incremental node_index len mismatch");
+            }
+            return;
+        }
+        node_index.rebuild(nodes.len());
+        for (i, n) in nodes.iter_mut().enumerate() {
+            let id = resolve_id(n, path_ids, next_id);
+            node_index.insert(id, i);
+        }
     }
 }
 
@@ -389,34 +497,49 @@ impl UntouchedScan {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)] pub fn record(&mut self, n: &Node, new_idx: usize) {
-        if node_has_external_layout_dep(n) {
+        if self.has_external_dep {
+            return;
+        }
+        let Some(extra) = n.cold.extra() else {
+            return;
+        };
+        let cold = extra.cold.get();
+        let rare = cold.and_then(|c| c.rare.get());
+        if rare.is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some())
+        {
             self.has_external_dep = true;
+            return;
         }
         if n.deferred_offscreen() {
             return;
         }
-        if let Some(spec) = n.text_spec() {
-            if n.text_epoch() != self.text_epoch {
-                self.has_external_dep = true;
-            } else {
-                let can_keep = if spec.cold.live.is_some() {
-                    n.text_layout().is_some()
-                } else {
-                    n.text_layout().is_some()
-                        // Inputs defer to `can_keep_reused_text_layout` in `try_solve_retained_subtrees`
-                        // once `tables`, box width, and `reflow_widths` are available.
-                        && n.input.is_none()
-                        && !spec.redacted
-                        && !n.is_secure()
-                        && spec.cold.advance_in.is_none()
-                        && spec.shape().is_some_and(|(sb, _)| sb == self.scale_bits)
-                };
-                if !can_keep {
-                    self.relayout_text.push(new_idx);
-                }
-            }
+        let Some(nt) = extra.text.as_ref() else {
+            return;
+        };
+        if nt.epoch != self.text_epoch {
+            self.has_external_dep = true;
+            return;
+        }
+        if nt.layout.is_none() {
+            self.relayout_text.push(new_idx);
+            return;
+        }
+        let spec = &*nt.spec;
+        let text_rare = spec.cold.get().and_then(|c| c.rare.get());
+        if text_rare.is_some_and(|r| r.live.is_some()) {
+            return;
+        }
+        // Inputs defer to `can_keep_reused_text_layout` in `try_solve_retained_subtrees`
+        // once `tables`, box width, and `reflow_widths` are available.
+        let can_keep = rare.is_none_or(|r| r.input.is_none())
+            && !spec.redacted
+            && cold.is_none_or(|c| !c.a11y.secure)
+            && text_rare.is_none_or(|r| r.advance_in.is_none())
+            && spec.shape().is_some_and(|(sb, _)| sb == self.scale_bits);
+        if !can_keep {
+            self.relayout_text.push(new_idx);
         }
     }
 }
