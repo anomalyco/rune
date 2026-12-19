@@ -212,6 +212,12 @@ impl SurfaceRenderer {
     pub fn encode_waits(&self, _: &mut rune_gpu::CommandEncoder) {
         match self.0 {}
     }
+    pub fn set_collect_sampled_surfaces(&self, _: bool) {
+        match self.0 {}
+    }
+    pub fn collect_sampled_surfaces(&self, _: &mut Vec<SampledSurfaceFrame>) {
+        match self.0 {}
+    }
     pub fn submit(&self, _: &rune_gpu::Queue, _: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         match self.0 {}
     }
@@ -265,6 +271,10 @@ struct Prepared {
     uniform_cache: std::sync::Mutex<frame::UniformCache>,
     imported: Arc<Imported>,
     surface: NativeSurface,
+    surface_id: NativeSurfaceId,
+    rect: [f32; 4],
+    clip: [f32; 4],
+    visible: std::sync::atomic::AtomicBool,
     /// Sampling filter currently bound in `bind`.
     filter: ImageFilter,
     /// Bind groups this draw made for other textures/filters, newest last: a decoder cycles a
@@ -404,6 +414,8 @@ pub struct SurfaceRenderer {
     sampler_nearest: rune_gpu::Sampler,
     importer: SurfaceImporter,
     draws: Vec<Prepared>,
+    collect_samples: std::sync::atomic::AtomicBool,
+    sampled_surfaces: std::sync::Mutex<submit::SampledSurfaceLog>,
     /// Surfaces whose place is punched out (by key), and the pipeline that does it: the video's
     /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
     punched: Vec<usize>,
@@ -647,6 +659,7 @@ impl SurfaceRenderer {
     /// Advances the importer's frame generation after a plain submission that bypassed [`Self::submit`].
     #[doc(hidden)]
     pub fn note_frame_submitted(&self) {
+        self.commit_sampled_surfaces();
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }

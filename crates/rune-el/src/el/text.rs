@@ -121,6 +121,106 @@ impl El {
         }
     }
 
+    /// Align text horizontally inside text elements only (`text(..)`, `rich(..)`, `text_input(..)`; no effect on containers — use `items_*` / `justify_*`).
+    ///
+    /// Does not propagate to child elements. In debug builds, calling this on a non-text element
+    /// logs a once-per-call-site warning on stderr (silenced by `RUNE_PERF_WARN=0`).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn align(mut self, a: Align) -> Self {
+        if let Some(t) = &mut self.text {
+            t.align = a;
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_align_ignored(
+                ".align(..)",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
+    /// [`El::align`] in place.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`) and does not
+    /// propagate to child elements. In debug builds, calling this on a non-text element logs a
+    /// once-per-call-site warning on stderr (silenced by `RUNE_PERF_WARN=0`).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn set_align(&mut self, a: Align) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            t.align = a;
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_align_ignored(
+                ".set_align(..)",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
+    /// Align text lines vertically inside a taller text element only (`text(..)`, `rich(..)`, `text_input(..)`; no effect on containers — use `items_*` / `justify_*`).
+    ///
+    /// Matches CSS Box Alignment `align-content` (`Align::Center` matches HTML `<input type="text">`
+    /// vertical centring) and defaults to [`Align::Start`] (top of the content box). Does not
+    /// propagate to child elements; in debug builds, calling this on a non-text element logs a
+    /// once-per-call-site warning on stderr (silenced by `RUNE_PERF_WARN=0`).
+    ///
+    /// Moves glyphs, placeholder, selection highlight, caret, IME candidate area, inline links,
+    /// pills, pointer hit-testing, [`Runtime::text_offset_at`](crate::Runtime::text_offset_at),
+    /// [`Cx::caret`](crate::Cx::caret), [`Cx::field_selection_rects`](crate::Cx::field_selection_rects),
+    /// and accessibility text-run bounds together. Auto-height fields and boxes no taller than the
+    /// text receive zero vertical shift.
+    ///
+    /// ```no_run
+    /// # use rune::{Align, TextEdit, TextStyle, text_input};
+    /// let edit = TextEdit::new("Search");
+    /// let field = text_input(&edit, TextStyle::new(14.0, 400.0).lh(20.0))
+    ///     .single_line()
+    ///     .h(56.0)
+    ///     .px(12.0)
+    ///     .align_y(Align::Center);
+    /// ```
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn align_y(mut self, a: Align) -> Self {
+        if let Some(t) = &mut self.text {
+            if t.cold.align_y != a {
+                t.cold.align_y = a;
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_align_ignored(
+                ".align_y(..)",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
+    /// [`El::align_y`] in place.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`) and does not
+    /// propagate to child elements. In debug builds, calling this on a non-text element logs a
+    /// once-per-call-site warning on stderr (silenced by `RUNE_PERF_WARN=0`).
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn set_align_y(&mut self, a: Align) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            if t.cold.align_y != a {
+                t.cold.align_y = a;
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_align_ignored(
+                ".set_align_y(..)",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
     el_setter_pairs! {
         [fn(e)] font / set_font(s: TextStyle) => {
             if e.text.as_deref().is_some_and(|t| !t.style_ref.matches(s)) {
@@ -187,36 +287,6 @@ impl El {
                 if text_changed {
                     e.sync_input_rich();
                 }
-            }
-        };
-        [fn(e)] align / set_align(a: Align) => {
-            if let Some(t) = &mut e.text {
-                t.align = a;
-            }
-        };
-        /// Vertically aligns a text element's or [`text_input`]'s laid-out lines
-        /// inside its content box when the box is taller than the text, as CSS Box Alignment
-        /// `align-content` does (`Align::Center` matches HTML `<input type="text">` vertical
-        /// centring). Defaults to [`Align::Start`] (top of the content box).
-        ///
-        /// Moves glyphs, placeholder, selection highlight, caret, IME candidate area, inline links,
-        /// pills, pointer hit-testing, [`Runtime::text_offset_at`](crate::Runtime::text_offset_at),
-        /// [`Cx::caret`](crate::Cx::caret), [`Cx::field_selection_rects`](crate::Cx::field_selection_rects),
-        /// and accessibility text-run bounds together. Auto-height fields and boxes no taller than the
-        /// text receive zero vertical shift.
-        ///
-        /// ```no_run
-        /// # use rune::{Align, TextEdit, TextStyle, text_input};
-        /// let edit = TextEdit::new("Search");
-        /// let field = text_input(&edit, TextStyle::new(14.0, 400.0).lh(20.0))
-        ///     .single_line()
-        ///     .h(56.0)
-        ///     .px(12.0)
-        ///     .align_y(Align::Center);
-        /// ```
-        [fn(e)] align_y / set_align_y(a: Align) => {
-            if let Some(t) = &mut e.text && t.cold.align_y != a {
-                t.cold.align_y = a;
             }
         };
         /// Indents the first formatted line of a [`text`](crate::text()), [`rich`], or
@@ -408,8 +478,9 @@ impl El {
         /// ranges stay byte ranges of it. Casing follows `str::to_uppercase`, so "ß" draws "SS".
         /// Text fields draw what is typed and ignore it.
         [text(t)] text_case(case: crate::TextCase) => t.set_case(Some(case));
-        /// Spread each wrapped line but the last to fill the width; the last line and unwrapped text
-        /// keep [`El::align`].
+        /// Spread each wrapped text line except the last to fill the width (text elements only; for flex containers use [`El::justify_center`] / `justify_*`).
+        ///
+        /// The last line and unwrapped text keep [`El::align`].
         [text(t)] justify() => t.justify = true;
         /// [`El::justify`] with every line break of a paragraph chosen together, as TeX sets
         /// paragraphs (Knuth and Plass's total fit), and spaces that shrink as well as stretch, so

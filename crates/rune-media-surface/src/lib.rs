@@ -8,14 +8,12 @@ mod dxbc_archive;
 mod dxbc_archive_tests;
 pub mod frame;
 pub mod native_surface;
-#[cfg(feature = "wgsl-compiler")]
-mod wgsl_bridge;
 
 #[doc(hidden)]
 #[inline]
 pub fn register_wgsl_compiler() {
     #[cfg(feature = "wgsl-compiler")]
-    wgsl_bridge::install();
+    rune_wgsl_gpu::install();
 }
 
 pub use clock::AudioPosition;
@@ -35,5 +33,7 @@ pub use frame::VideoFrame;
 pub use frame::VideoFrameBuilder;
 pub use frame::WeakVideoFrame;
 pub use native_surface::NativeSurface;
+pub use native_surface::NativeSurfaceId;
+pub use native_surface::SampledSurfaceFrame;
 pub use native_surface::SurfaceFit;
 pub use native_surface::SurfacePlace;

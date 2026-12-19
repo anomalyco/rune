@@ -51,7 +51,7 @@ pub use keymap::{KeymapSnapshot, KeymapTxOp};
 pub use keys::InputCause;
 #[doc(hidden)] pub use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
-pub use scroll::{ScrollFling, ScrollGlide};
+pub use scroll::{ScrollFling, ScrollGlide, WheelForward};
 pub use wake::WakeKey;
 #[doc(hidden)] pub use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub use window::FullScreenRequest;

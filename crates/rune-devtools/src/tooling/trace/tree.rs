@@ -33,6 +33,7 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
     let videos = rt.videos();
     let shadows = rt.presented_shadows_by_path();
     let baselines = rt.presented_baselines_by_path();
+    let ink_bounds = rt.presented_ink_bounds_by_path();
     // The pointer's shape (`Runtime::cursor`) and the element it is read from.
     let cursor = rt.cursor().css_name();
     let cursor_path = rt.cursor_path();
@@ -123,6 +124,18 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
             }
             if let Some(&b) = baselines.get(&e.path) && !secure {
                 v["baseline"] = r2(e.rect[1] + b * e.scale).into();
+            }
+            if let Some(&ib) = ink_bounds.get(&e.path) && !secure {
+                let k = e.scale;
+                v["inkBounds"] = [
+                    e.rect[0] + ib[0] * k,
+                    e.rect[1] + ib[1] * k,
+                    ib[2] * k,
+                    ib[3] * k,
+                ]
+                .map(r2)
+                .to_vec()
+                .into();
             }
             if e.truncate {
                 v["truncate"] = true.into();

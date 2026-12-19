@@ -1,9 +1,13 @@
 mod common;
 
-use common::{Cmd, Sink, approx, base_tables, build_sfnt, load_repo, pi16, pi32, pu16, pu32};
+#[cfg(all(feature = "tt-hinting", feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+use common::{base_tables, load_repo};
+use common::{Cmd, Sink, approx, build_sfnt, pi16, pi32, pu16, pu32};
+#[cfg(all(feature = "tt-hinting", feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+use rune_font::SFNT_OPENTYPE;
 use rune_font::{
     Avar, F2Dot14, FontError, FontRef, Fvar, GlyphId, GlyphScratch, HintInstance, HintMode, Rect,
-    SFNT_OPENTYPE, SFNT_TRUETYPE, Tag, outline_glyph_hinted, tags,
+    SFNT_TRUETYPE, Tag, outline_glyph_hinted, tags,
 };
 
 fn build_head(upem: u16, flags: u16) -> Vec<u8> {
@@ -604,6 +608,7 @@ fn glyph_scratch_allocated_bytes_tracks_heap_capacity() {
     assert!(scratch.allocated_bytes() >= after_unhinted);
 }
 
+#[cfg(all(feature = "tt-hinting", feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn hint_mode_auto_fallback_lcd_resolves_smooth_lcd_or_auto_light() {
     assert!(HintMode::AutoFallbackLcd.is_smooth());

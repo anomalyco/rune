@@ -1,0 +1,1 @@
+- Narrow the restored Windows custom-frame `HTTOP` hit-test band from `SM_CYFRAME + SM_CXPADDEDBORDER` (8 px at 96 DPI) to `SM_CYFRAME` (4 px at 96 DPI) via `top_resize_thickness(dpi)`, keeping maximized `WM_NCCALCSIZE` inset at full `frame_thickness(dpi)` so controls inside compact 36 pt titlebars stay clickable without losing the top resize edge.

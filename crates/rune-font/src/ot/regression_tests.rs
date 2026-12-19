@@ -1,19 +1,27 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(feature = "aat")]
 use super::aat_tests::{aat_lookup8, aat_lookup10_u32, wrap_kerx, wrap_morx};
-use super::parity_tests::{
-    base_tables, build_layout_langs, build_lookup, build_sfnt, cov1, gsub_single2, pi16, pi32,
-    pu16, pu32, shape_buf,
-};
 use super::context::OuterContext;
+#[cfg(feature = "aat")]
+use super::parity_tests::pi32;
+use super::parity_tests::{
+    base_tables, build_layout_langs, build_lookup, build_sfnt, cov1, gsub_single2, pi16, pu16,
+    pu32, shape_buf,
+};
 use crate::be::{F2Dot14, GlyphId, tags};
+#[cfg(feature = "aat")]
 use crate::ot::aat::state::{lookup_u16, lookup_u32};
+#[cfg(feature = "aat")]
 use crate::ot::aat::{TAG_KERX, TAG_MORX, TAG_TRAK};
 use crate::ot::buffer::{BufferClusterLevel, UnicodeBuffer};
-use crate::ot::features::{Feature, TAG_DNOM, TAG_FRAC, TAG_NUMR, globals_match};
+#[cfg(feature = "aat")]
+use crate::ot::features::globals_match;
+use crate::ot::features::{Feature, TAG_DNOM, TAG_FRAC, TAG_NUMR};
 use crate::ot::gpos::Gpos;
 use crate::ot::layout::GlyphInfo;
+#[cfg(feature = "aat")]
 use crate::ot::shape::FeatureSetting;
 use crate::ot::shape::{Direction, ShapePlan};
 use crate::ot::shaper::{ShapeOptions, ShaperData, ShaperInstance};
@@ -273,6 +281,7 @@ fn review_regressions_deletion_hvar_fractions_fallback_and_cache() {
     assert_eq!(out.glyph_positions()[0].x_advance, 499);
 }
 
+#[cfg(feature = "aat")]
 #[test]
 fn aat_review_regressions_lookups_morx_kerx_and_trak() {
     // Format 8 always stores u16; format 10 decodes declared unitSize (1, 2, 4).
@@ -473,6 +482,7 @@ fn aat_review_regressions_lookups_morx_kerx_and_trak() {
     );
 }
 
+#[cfg(feature = "aat")]
 #[test]
 fn rtl_cross_stream_aat_order_ranged_eot_and_decreasing_clusters() {
     // Cached global feature ordering: mutually exclusive AAT pairs must not collide.

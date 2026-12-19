@@ -55,6 +55,7 @@ EXPECTED_CRATES = [
     ("crates/rune-vk-ffi", "rune-vk-ffi", "rune-ui-vk-ffi", "rune_ui_vk_ffi", "MIT"),
     ("crates/rune-win-com", "rune-win-com", "rune-ui-win-com", "rune_ui_win_com", "MIT"),
     ("crates/rune-gpu", "rune-gpu", "rune-ui-gpu", "rune_ui_gpu", "MIT"),
+    ("crates/rune-wgsl-gpu", "rune-wgsl-gpu", "rune-ui-wgsl-gpu", "rune_ui_wgsl_gpu", "MIT"),
     ("crates/rune-staging", "rune-staging", "rune-ui-staging", "rune_ui_staging", "MIT"),
     ("crates/rune-image", "rune-image", "rune-ui-image", "rune_ui_image", "MIT"),
     ("crates/rune-hunspell", "rune-hunspell", "rune-ui-hunspell", "rune_ui_hunspell", "MIT"),
@@ -95,7 +96,7 @@ EXPECTED_CRATES = [
     ("crates/rune-kit", "rune-kit", "rune-ui-kit", "rune_kit", "MIT"),
 ]
 
-COMPANIONS = EXPECTED_CRATES[63:]
+COMPANIONS = EXPECTED_CRATES[64:]
 
 FAKE_CARGO_PY = """\
 import io
@@ -217,10 +218,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_69_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_70_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 69)
+        self.assertEqual(len(expected_dirs), 70)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 

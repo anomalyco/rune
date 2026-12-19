@@ -145,6 +145,9 @@ pub struct Uploads {
     pub batch_runs: u64,
     #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
     pub surface_format_compiles: u64,
+    /// Whether the active frame's native-surface draws record sampled `(surface_id, frame_id)`s.
+    #[cfg(feature = "media")]
+    pub(crate) collect_sampled_surfaces: bool,
     /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
     #[doc(hidden)]
     pub block_images: compressed::BlockImageState,
@@ -217,6 +220,8 @@ impl Default for Uploads {
             batch_runs: 0,
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
             surface_format_compiles: 0,
+            #[cfg(feature = "media")]
+            collect_sampled_surfaces: false,
             block_images: compressed::BlockImageState::default(),
             pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
             retain_cpu_for_handover: false,
