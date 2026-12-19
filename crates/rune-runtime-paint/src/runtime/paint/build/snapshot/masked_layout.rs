@@ -83,8 +83,8 @@ fn apply_masked_span_y(nodes: &mut [Node], layout: &LayoutEngine, overrides: &mu
     let y0 = nodes[j].target[1];
     let h = (nodes[j].target[3] - y0).max(0.0);
     let dy = y0 - nodes[i].target[1];
-    let cur = types::NodeGeom::with_overrides(layout, overrides).local(nodes, i);
-    types::set_local_override(overrides, &mut nodes[i], MRect::new(cur.x, y0 - py, cur.w, h));
+    let cur = crate::runtime::types::NodeGeom::with_overrides(layout, overrides).local(nodes, i);
+    crate::runtime::types::set_local_override(overrides, &mut nodes[i], MRect::new(cur.x, y0 - py, cur.w, h));
     nodes[i].target[1] = y0;
     nodes[i].target[3] = y0 + h;
     if dy != 0.0 {
@@ -106,7 +106,7 @@ struct SavedNodeText {
 
 struct MaskedSnapshotGuard<'a> {
     core: &'a mut RuntimeCore,
-    saved_geom: Vec<(types::NodeGeomFlags, [f32; 4], MRect, [f32; 4])>,
+    saved_geom: Vec<(crate::runtime::types::NodeGeomFlags, [f32; 4], MRect, [f32; 4])>,
     saved_layout: LayoutEngine,
     saved_overrides: HashMap<NodeId, MRect>,
     saved_hidden: Vec<(NodeId, rune_layout::BoxLayout)>,
@@ -369,7 +369,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             .unwrap_or_default();
 
         let cur_geom = self.geom();
-        let saved_geom: Vec<(types::NodeGeomFlags, [f32; 4], MRect, [f32; 4])> = self.tree.nodes[..present_len]
+        let saved_geom: Vec<(crate::runtime::types::NodeGeomFlags, [f32; 4], MRect, [f32; 4])> = self.tree.nodes[..present_len]
             .iter()
             .enumerate()
             .map(|(i, n)| (n.geom_flags, n.target, cur_geom.local(&self.tree.nodes, i), cur_geom.inset(n)))
@@ -461,10 +461,10 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
                     .parent()
                     .is_some_and(|p| tree.nodes[p].flow() == crate::el::Flow::Rtl && tree.nodes[i].pin() == crate::el::Pin::Flowing);
                 if rtl_parent && let Some(p) = tree.nodes[i].parent() {
-                    let pw = types::NodeGeom::with_overrides(taffy, &tree.local_overrides).w(&tree.nodes[p]);
+                    let pw = crate::runtime::types::NodeGeom::with_overrides(taffy, &tree.local_overrides).w(&tree.nodes[p]);
                     l.x = pw - l.x - l.w;
                 }
-                types::set_placed_geom(&mut tree.local_overrides, &mut tree.nodes[i], rtl_parent);
+                crate::runtime::types::set_placed_geom(&mut tree.local_overrides, &mut tree.nodes[i], rtl_parent);
                 let (px, py) = tree.nodes[i]
                     .parent()
                     .map_or((0.0, 0.0), |p| (tree.nodes[p].target[0], tree.nodes[p].target[1]));
@@ -506,7 +506,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
                     epoch: n.text_epoch(),
                 });
                 let RuntimeCore { text, tree, commit, .. } = &mut *guard.core;
-                let g = types::NodeGeom::curr(&commit.layout, &tree.local_overrides, &tree.exiting_boxes, &tree.hidden_boxes);
+                let g = crate::runtime::types::NodeGeom::curr(&commit.layout, &tree.local_overrides, &tree.exiting_boxes, &tree.hidden_boxes);
                 crate::runtime::commit::relayout::lay_out_text(
                     text,
                     &mut tree.nodes[i],
