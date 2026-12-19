@@ -6,6 +6,7 @@ use crate::icon::Icon;
 
 mod boxes;
 mod decoration;
+mod highlight_key;
 mod link;
 #[doc(hidden)]
 pub mod map;
@@ -16,6 +17,7 @@ mod style;
 pub use boxes::SPAN_BOX;
 pub use boxes::{INLINE_BOX, InlineAlign, InlineBox, InlineBoxRun, LineWidgetHeight, LineWidgetRun, SpanBox, SpanBoxRun};
 pub use decoration::{DecorationLine, DecorationStyle, SPAN_RADIUS, TextDecoration};
+pub use highlight_key::HighlightKey;
 pub use link::{Link, LinkPaint};
 pub use proof::{
     CertifiedSpans, SpanProof, SpanProofStats, record_spans_converted, reset_span_proof_stats,
@@ -477,7 +479,7 @@ pub struct TextHighlight {
     #[doc(hidden)]
     pub vpad: f32,
     #[doc(hidden)]
-    pub key: Option<String>,
+    pub key: Option<HighlightKey>,
     #[doc(hidden)]
     pub caret_width: f32,
     #[doc(hidden)]
@@ -619,7 +621,7 @@ impl TextHighlight {
     }
     /// Optional key for `Tx::scroll_into_view`, `Tx::read_layout`,
     /// `Tx::read_highlights_after_layout`, `Cx::layout` and `Runtime::find`.
-    pub fn key(mut self, key: impl Into<String>) -> Self {
+    pub fn key(mut self, key: impl Into<HighlightKey>) -> Self {
         self.key = Some(key.into());
         self
     }

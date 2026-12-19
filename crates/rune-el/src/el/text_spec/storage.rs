@@ -222,6 +222,7 @@ impl TextRare {
             bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
         }
         for h in &self.helps { bytes = bytes.saturating_add(h.text.capacity()); }
+        for h in &self.highlights { bytes = bytes.saturating_add(h.key.as_ref().map_or(0, crate::text::HighlightKey::heap_bytes)); }
         for l in &self.links {
             bytes = bytes.saturating_add(l.id.capacity())
                 .saturating_add(l.href.as_ref().map_or(0, String::capacity))
