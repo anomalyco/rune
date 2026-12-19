@@ -81,7 +81,7 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SHIFT_INSTANCES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
