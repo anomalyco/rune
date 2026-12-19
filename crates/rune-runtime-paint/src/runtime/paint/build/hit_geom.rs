@@ -350,11 +350,11 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         let hover_cached = self.pointer.pos.is_some()
             && self.pointer.hover_cache.borrow().basis.is_some();
 
+        let spatial_active = self.paint.spatial.is_active_entries() || self.paint.spatial.prev_had_spatial;
+        let spatial_geom = spatial_active && self.paint.spatial.geom_changed();
         #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-helpers"))), allow(unused_variables))]
         let (hit_changed, drag_changed, carry_hits_ptr) = {
             let prev = self.paint.keep.or_init().prev_hit_geom();
-            let spatial_active = self.paint.spatial.is_active_entries() || self.paint.spatial.prev_had_spatial;
-            let spatial_geom = spatial_active && self.paint.spatial.geom_changed();
             let base_changed = !was_built
                 || prev_meta.scale_bits != cur_meta.scale_bits
                 || (prev_meta.flags & META_COMPARE_MASK) != (cur_meta.flags & META_COMPARE_MASK)
@@ -417,8 +417,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             let drawn_changed = {
                 let prev = self.paint.keep.or_init().prev_hit_geom();
                 !was_built
-                    || self.paint.spatial.is_active_entries()
-                    || self.paint.spatial.prev_had_spatial
+                    || spatial_geom
                     || self.paint.drawn.len() != prev.drawn.len()
                     || !self
                         .paint

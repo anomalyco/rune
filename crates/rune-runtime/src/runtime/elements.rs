@@ -736,19 +736,15 @@ rune_core::tls::thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> =
 #[inline(always)]
 pub(crate) fn spatial_offset_xywh_from(
     paint: &crate::runtime::paint::state::PaintState,
-    scale: f32,
+    _scale: f32,
     i: usize,
     r: [f32; 4],
 ) -> [f32; 4] {
-    let nodes = paint.spatial.nodes();
-    if nodes.is_empty() { return r; }
+    if !paint.spatial.is_active() { return r; }
     let sid = paint.spatial.cur_sid_of(i);
     if sid == 0 { return r; }
-    let s = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
-    match nodes.get(usize::from(sid)) {
-        Some(sn) => [r[0] + sn.offset[0] / s, r[1] + sn.offset[1] / s, r[2], r[3]],
-        None => r,
-    }
+    let [dx, dy] = paint.spatial.exact_offset_pt(sid);
+    [r[0] + dx, r[1] + dy, r[2], r[3]]
 }
 
 /// Converts node `i`'s parent clip `clip_px` (`[x0, y0, x1, y1]`, device pixels) into window

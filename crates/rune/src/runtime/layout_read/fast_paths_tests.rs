@@ -197,9 +197,9 @@ fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
     );
     rt.frame(0.0);
     // Let initial visible + margin fill settle while off-screen lines stay deferred.
-    for _ in 0..8 {
-        rt.frame(1.0 / 60.0);
-    }
+    assert!((0..256).any(|_| {
+        rt.frame(1.0 / 60.0); !rt.core().tree.text_fill_due(&rt.core().paint.text_rows)
+    }));
     assert!(!rt.core().paint.text_rows.is_empty(), "lazy by_line block keeps paint.text_rows non-empty");
 
     rt.pointer_move(20.0, 48.0);

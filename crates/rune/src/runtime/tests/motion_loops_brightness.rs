@@ -239,7 +239,7 @@ fn motion_brightness_filter_clamps_inherits_hovers_presses_and_renders_cpu_pixel
     rt.set_srgb_blend(true);
     rt.frame(0.0);
     let mut pixels = vec![0u8; 64 * 96 * 4];
-    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 96), [0.0, 0.0, 0.0, 1.0]);
+    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 96), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     let mut target = cpu_boot::Target::new(&mut pixels, 64, 96);
     cpu_boot::paint(&scene, &mut target, 1).expect("CPU painter renders brightness scene");
 

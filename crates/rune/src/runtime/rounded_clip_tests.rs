@@ -792,7 +792,7 @@ fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
         use crate::render::cpu_boot::{CpuPainter, Scene, Target};
         let mut bgra = vec![0u8; (W * H * 4) as usize];
         let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (W, H), [0.0, 0.0, 0.0, 1.0])
-            .srgb_blend(true);
+            .srgb_blend(true).spatial_nodes(rt.spatial_nodes());
         CpuPainter::new(1).paint(&scene, &mut Target::new(&mut bgra, W, H)).expect("cpu_boot paints");
         bgra
     }

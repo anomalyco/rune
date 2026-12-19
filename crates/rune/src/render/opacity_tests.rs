@@ -102,7 +102,7 @@ fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_and_cpu_boot
 
     // CPU boot painter parity on the flattened 0.5-opacity wrapped/tiled scene.
     let scene = cpu_boot::Scene::new(&rt_half.instances, &rt_half.text.atlas, &rt_half.images, (w, h), clear)
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_half.spatial_nodes());
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_px, w, h), 1).expect("cpu_boot paints");
 

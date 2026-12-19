@@ -54,7 +54,7 @@ fn cpu_render<S: 'static>(rt: &Runtime<S>, w: f32, h: f32, scale: f32) -> Vec<u8
     let (dw, dh) = ((w * scale).round() as u32, (h * scale).round() as u32);
     let mut buf = vec![0u8; (dw * dh * 4) as usize];
     let mut painter = CpuPainter::new(1);
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (dw, dh), rt.clear_color());
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (dw, dh), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
     painter.paint(&scene, &mut Target::new(&mut buf, dw, dh)).expect("CPU paint succeeds");
     buf
 }

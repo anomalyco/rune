@@ -99,7 +99,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
 
             // 1. CPU reference (`cpu_boot::paint`) filters in premultiplied sRGB encoding.
             let scene = cpu_boot::Scene::new(&rt_srgb.instances, &rt_srgb.text.atlas, &rt_srgb.images, (W, H), clear)
-                .srgb_blend(true);
+                .srgb_blend(true).spatial_nodes(rt_srgb.spatial_nodes());
             assert_eq!(scene.needs_gpu(), None, "{label}/{kind_label}: CPU paintable");
             let mut cpu_bgra = vec![0u8; (W * H * 4) as usize];
             cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_bgra, W, H), 1)
@@ -288,7 +288,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
     rt_vec.frame(0.0);
     let mut vec_cpu = vec![0u8; (DW * DH * 4) as usize];
     let vec_scene = cpu_boot::Scene::new(&rt_vec.instances, &rt_vec.text.atlas, &rt_vec.images, (DW, DH), clear)
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_vec.spatial_nodes());
     cpu_boot::paint(&vec_scene, &mut cpu_boot::Target::new(&mut vec_cpu, DW, DH), 1)
         .expect("CPU paints vector line");
     let vec_cpu_mean = mean_col_red(&vec_cpu, DW, DH, false);
@@ -313,7 +313,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
     rt_src.frame(0.0);
     let mut src_bgra = vec![0u8; (SW * SH * 4) as usize];
     let src_scene = cpu_boot::Scene::new(&rt_src.instances, &rt_src.text.atlas, &rt_src.images, (SW, SH), clear)
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_src.spatial_nodes());
     cpu_boot::paint(&src_scene, &mut cpu_boot::Target::new(&mut src_bgra, SW, SH), 1)
         .expect("CPU rasterizes source line");
     let mut src_rgba = Vec::with_capacity(src_bgra.len());
@@ -354,7 +354,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
 
         let mut img_cpu = vec![0u8; (DW * DH * 4) as usize];
         let img_scene = cpu_boot::Scene::new(&rt_img.instances, &rt_img.text.atlas, &rt_img.images, (DW, DH), clear)
-            .srgb_blend(true);
+            .srgb_blend(true).spatial_nodes(rt_img.spatial_nodes());
         cpu_boot::paint(&img_scene, &mut cpu_boot::Target::new(&mut img_cpu, DW, DH), 1)
             .expect("CPU paints scaled image");
         let img_cpu_mean = mean_col_red(&img_cpu, DW, DH, false);
