@@ -511,6 +511,25 @@ def brotli_size(data: bytes) -> int | None:
     return None
 
 
+def gzip_size(data: bytes) -> int:
+    return len(gzip.compress(data, compresslevel=9, mtime=0))
+
+
+def transfer_size(data: bytes, metric: str | None = None) -> tuple[str, int, int] | None:
+    raw = len(data)
+    if metric == "gzip":
+        return ("gzip", gzip_size(data), raw)
+    if metric == "brotli":
+        br = brotli_size(data)
+        return ("brotli", br, raw) if br is not None else None
+    if metric is not None:
+        raise ValueError(f"invalid --metric: {metric} (expected brotli or gzip)")
+    br = brotli_size(data)
+    if br is not None:
+        return ("brotli", br, raw)
+    return ("gzip", gzip_size(data), raw)
+
+
 def _validate_safe_filename(name: object) -> str:
     if (
         not isinstance(name, str)
@@ -635,6 +654,80 @@ def main(argv: list[str]) -> int:
             sys.stderr.write("error: brotli compression requires node, bun, python brotli package, or brotli CLI\n")
             return 1
         print(br_val)
+        return 0
+    if argv and argv[0] == "--transfer-size":
+        strip_flag = False
+        metric_arg: str | None = None
+        file_arg = None
+        idx = 1
+        while idx < len(argv):
+            tok = argv[idx]
+            if tok == "--strip":
+                strip_flag = True
+                idx += 1
+            elif tok == "--metric":
+                if idx + 1 >= len(argv):
+                    sys.stderr.write("error: --metric requires brotli or gzip\n")
+                    return 2
+                metric_arg = argv[idx + 1]
+                idx += 2
+            elif tok.startswith("--metric="):
+                metric_arg = tok.split("=", 1)[1]
+                idx += 1
+            elif tok.startswith("--"):
+                sys.stderr.write(f"unknown option: {tok}\n")
+                return 2
+            elif file_arg is None:
+                file_arg = tok
+                idx += 1
+            else:
+                sys.stderr.write(f"unknown option: {tok}\n")
+                return 2
+        if metric_arg is not None and metric_arg not in ("brotli", "gzip"):
+            sys.stderr.write(f"invalid --metric: {metric_arg} (expected brotli or gzip)\n")
+            return 2
+        if not file_arg:
+            sys.stderr.write("usage: wasm-size-report.py --transfer-size [--strip] [--metric brotli|gzip] FILE\n")
+            return 2
+        data = pathlib.Path(file_arg).read_bytes()
+        if strip_flag:
+            try:
+                data = strip_name_section(data)
+            except ValueError as err:
+                sys.stderr.write(f"error: {err}\n")
+                return 1
+        measured = transfer_size(data, metric_arg)
+        if measured is None:
+            sys.stderr.write("error: brotli compression requires node, bun, python brotli package, or brotli CLI\n")
+            return 1
+        chosen_metric, comp_val, raw_val = measured
+        print(f"{chosen_metric} {comp_val} {raw_val}")
+        return 0
+    if argv and argv[0] == "--raw-size":
+        strip_flag = False
+        file_arg = None
+        for tok in argv[1:]:
+            if tok == "--strip":
+                strip_flag = True
+            elif tok.startswith("--"):
+                sys.stderr.write(f"unknown option: {tok}\n")
+                return 2
+            elif file_arg is None:
+                file_arg = tok
+            else:
+                sys.stderr.write(f"unknown option: {tok}\n")
+                return 2
+        if not file_arg:
+            sys.stderr.write("usage: wasm-size-report.py --raw-size [--strip] FILE\n")
+            return 2
+        data = pathlib.Path(file_arg).read_bytes()
+        if strip_flag:
+            try:
+                data = strip_name_section(data)
+            except ValueError as err:
+                sys.stderr.write(f"error: {err}\n")
+                return 1
+        print(len(data))
         return 0
     wasm_path = named_path = manifest_path = None
     webgl_wasm_path = webgl_named_path = webgl_manifest_path = None

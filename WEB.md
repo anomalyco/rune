@@ -23,12 +23,19 @@ Release builds content-address each `snippets/<crate>-<sha256>/` folder by the S
 files and stamp 16-hex `?v=<sha256>` query strings into the generated `index.html` (and
 `loader.js` under `--dual-gpu`), so CDNs and browser caches pick up updated JS, Wasm, and
 `wasm-bindgen` snippets as soon as `index.html` refreshes.
-`--opt` additionally runs an installed `wasm-opt -Oz`; the default build does not need it.
+`--opt` additionally runs an installed `wasm-opt -Oz` (1x pass) and compares it against the
+unoptimized module by Brotli-11 size (falling back to gzip-9 when Brotli is unavailable; ties
+break by raw size), keeping whichever transfers fewer bytes. Because `-Oz` can shrink raw bytes
+while growing the compressed payload, `web-build.sh` keeps the unoptimized module and prints a note
+to `stderr` when `-Oz` makes transfer size worse; the default build does not need `wasm-opt`.
 `--size` selects the slower, smaller release preset (`CARGO_PROFILE_RELEASE_OPT_LEVEL=z`,
 `CARGO_PROFILE_RELEASE_LTO=fat`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`,
-`CARGO_PROFILE_RELEASE_PANIC=abort`) and runs `wasm-opt -Oz` whenever `wasm-opt` is on `PATH`
-(default builds remain unchanged and each `CARGO_PROFILE_RELEASE_*` variable can still be
-overridden in the environment).
+`CARGO_PROFILE_RELEASE_PANIC=abort`) and runs that same transfer-size-guarded `wasm-opt -Oz`
+whenever `wasm-opt` is on `PATH` (default builds remain unchanged and each
+`CARGO_PROFILE_RELEASE_*` variable can still be overridden in the environment).
+Pass `--opt-by brotli` to trial `-Oz`, `-Os`, `-O3`, and the unoptimized module (~3x `wasm-opt`
+passes) for the smallest Brotli output, `--opt-by raw` to run 1x `-Oz` and keep the smaller raw
+byte count, or `--opt-level z|s|3|none` to force a level or skip `wasm-opt`.
 A release build drops the wasm's function-name section, so a panic's stack shows offsets
 instead of Rust names; `--names` keeps it for profiling, and `--dev` builds always keep it.
 `--size-report` (or `--report`, and `--report-json` for machine-readable output) keeps the
@@ -39,7 +46,7 @@ the script prints raw and gzip wasm sizes. Configure gzip or Brotli on the stati
 the corresponding transfer size.
 
 ```text
-usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
+usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
 ```
 
 The script builds with the toolchain's own cargo (`rustup which cargo`), not a `cargo` wrapper
@@ -154,11 +161,12 @@ scripts/web-build.sh web-split --split --out target/web-split
 node scripts/check-web-split.mjs
 ```
 
-`--split` is a release-only build that runs `rune split`, optimizes `app_bg.wasm` and each chunk
-independently, stamps `split-manifest.json` into `chunk-loader.js`, and exposes
-`window.__runeSplitLoad`, `window.__runeSplitPrefetch`, and `window.__runeSplitChunks` so
-chunks share `main`'s linear memory, indirect function table, and stack pointer without duplicating
-`wasm-bindgen` glue.
+`--split` is a release-only build that implies `--size`, runs `rune split`, optimizes `app_bg.wasm`
+and each chunk independently (comparing 1x `wasm-opt -Oz` against the unoptimized module by
+Brotli-11 size, or gzip-9 fallback, unless `--opt-by` or `--opt-level` overrides it), stamps
+`split-manifest.json` into `chunk-loader.js`, and exposes `window.__runeSplitLoad`,
+`window.__runeSplitPrefetch`, and `window.__runeSplitChunks` so chunks share `main`'s linear
+memory, indirect function table, and stack pointer without duplicating `wasm-bindgen` glue.
 
 ### Wiring a split entrypoint with `rune::split::slot`
 

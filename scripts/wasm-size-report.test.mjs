@@ -829,3 +829,60 @@ test('CLI runs --strip-name, --brotli-size, and reports when invoked via symlink
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('CLI supports --transfer-size and --raw-size with --strip and --metric', async () => {
+    const { measureBrotliSize, measureGzipSize, measureTransferSize } = await import('./wasm-size-report.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'rune-wasm-transfer-cli-'));
+    try {
+        const namedWasm = buildSyntheticWasm({ includeNameSection: true });
+        const strippedWasm = stripNameSection(namedWasm);
+        assert.ok(strippedWasm.length < namedWasm.length);
+        const namedPath = join(dir, 'named.wasm');
+        const badPath = join(dir, 'bad.wasm');
+        writeFileSync(namedPath, namedWasm);
+        writeFileSync(badPath, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0, 16, 4, 0x6e, 0x61, 0x6d, 0x65]));
+
+        const brNamed = measureBrotliSize(namedWasm);
+        const brStripped = measureBrotliSize(strippedWasm);
+        const gzNamed = measureGzipSize(namedWasm);
+        const gzStripped = measureGzipSize(strippedWasm);
+        assert.ok(brNamed > 0 && brStripped > 0 && gzNamed > 0 && gzStripped > 0);
+        assert.deepEqual(measureTransferSize(namedWasm), { metric: 'brotli', compressed: brNamed, raw: namedWasm.length });
+        assert.deepEqual(measureTransferSize(namedWasm, 'gzip'), { metric: 'gzip', compressed: gzNamed, raw: namedWasm.length });
+
+        const run = (args) => execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8' }).trim();
+        assert.equal(run(['--raw-size', namedPath]), String(namedWasm.length));
+        assert.equal(run(['--raw-size', '--strip', namedPath]), String(strippedWasm.length));
+        assert.equal(run(['--transfer-size', namedPath]), `brotli ${brNamed} ${namedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--strip', namedPath]), `brotli ${brStripped} ${strippedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--metric', 'brotli', namedPath]), `brotli ${brNamed} ${namedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--metric', 'gzip', namedPath]), `gzip ${gzNamed} ${namedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--strip', '--metric=gzip', namedPath]), `gzip ${gzStripped} ${strippedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--metric', 'gzip', '--strip', namedPath]), `gzip ${gzStripped} ${strippedWasm.length}`);
+        assert.equal(run(['--transfer-size', namedPath, '--strip', '--metric', 'gzip']), `gzip ${gzStripped} ${strippedWasm.length}`);
+        assert.equal(run(['--brotli-size', namedPath]), String(brNamed));
+
+        for (const badArgs of [
+            ['--transfer-size'],
+            ['--transfer-size', '--metric'],
+            ['--transfer-size', '--metric', 'zstd', namedPath],
+            ['--transfer-size', '--metric=zstd', namedPath],
+            ['--transfer-size', '--unknown', namedPath],
+            ['--raw-size'],
+            ['--raw-size', '--unknown', namedPath],
+        ]) {
+            const res = spawnSync(process.execPath, [CLI, ...badArgs], { encoding: 'utf8' });
+            assert.equal(res.status, 2, `expected exit 2 for ${badArgs.join(' ')}, got ${res.status}: ${res.stderr}`);
+        }
+
+        for (const malformedArgs of [
+            ['--transfer-size', '--strip', badPath],
+            ['--raw-size', '--strip', badPath],
+        ]) {
+            const res = spawnSync(process.execPath, [CLI, ...malformedArgs], { encoding: 'utf8' });
+            assert.equal(res.status, 1, `expected exit 1 for ${malformedArgs.join(' ')}, got ${res.status}: ${res.stderr}`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
