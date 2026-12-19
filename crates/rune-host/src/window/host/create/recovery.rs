@@ -297,9 +297,14 @@ impl Host {
     /// visuals mark the surface invalid and request a redraw (or remain suspended while `0x0` /
     /// minimized) so normal bounded recovery rebuilds them cleanly.
     #[doc(hidden)] pub fn revalidate_surface(&mut self) {
-        if let Some(w) = self.win.as_mut() {
+        let had_deferred = if let Some(w) = self.win.as_mut() {
+            let pending = w.native.settle_pace.get().deadline().is_some();
             w.invalidate_display_hz();
-        }
+            w.on_settle_pace_display_changed();
+            pending
+        } else {
+            false
+        };
         let terminal_latched = self.poll_gpu_loss();
         let gpu_lost = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost());
         let (cpu_draws, minimized, inner_size, handover_valid, surface_ok) = match self.win.as_ref()
@@ -343,12 +348,17 @@ impl Host {
                 }
             }
             RevalidateAction::KeepHealthy => {
-                if self.life.covered_by(crate::window::state::Cover::Surface) {
+                let uncovered_now = self.life.covered_by(crate::window::state::Cover::Surface);
+                if uncovered_now {
                     self.life.cover(crate::window::state::Cover::Surface, false);
-                    if let Some(w) = self.win.as_mut() {
+                }
+                if (uncovered_now || (had_deferred && self.life.uncovered()))
+                    && let Some(w) = self.win.as_mut()
+                {
+                    if uncovered_now {
                         w.backoff_step(BackoffEvent::Uncovered);
-                        w.request_redraw();
                     }
+                    w.request_redraw();
                 }
             }
             RevalidateAction::InvalidateAndRedraw => {

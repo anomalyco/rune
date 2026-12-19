@@ -115,6 +115,8 @@ use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
         #[doc(hidden)] pub last_submitted: Option<Instant>,
         #[doc(hidden)] pub grid: Option<VSyncGrid>,
         #[doc(hidden)] pub grid_sampled_at: Option<Instant>,
+        /// Earliest instant for a non-urgent, non-input redraw after an unpaced unchanged drop.
+        #[doc(hidden)] pub unchanged_cooldown_until: Option<Instant>,
     }
 
     impl UnpacedPresent {
@@ -172,6 +174,7 @@ use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
         #[doc(hidden)] pub fn take_due(&mut self, now: Instant) -> bool {
             if self.pending_deadline.is_some_and(|at| now >= at) {
                 self.pending_deadline = None;
+                if self.unchanged_cooldown_until.is_some_and(|at| now >= at) { self.unchanged_cooldown_until = None; }
                 self.scheduled_wake = FrameWakeKind::SelfDeferred { fired_at: now };
                 true
             } else {
@@ -183,6 +186,7 @@ use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
         /// self-redraw deadline (for example when user input or a timer woke the window early).
         #[doc(hidden)] pub fn on_frame_begin(&mut self, external_wake: bool) {
             self.pending_deadline = None;
+            self.unchanged_cooldown_until = None;
             self.current_wake = if external_wake {
                 FrameWakeKind::External
             } else {
@@ -194,6 +198,7 @@ use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
         /// Clears pending self-redraw state when settling idle, hidden, covered, or missed.
         #[doc(hidden)] pub fn on_idle(&mut self) {
             self.pending_deadline = None;
+            self.unchanged_cooldown_until = None;
             self.scheduled_wake = FrameWakeKind::External;
             self.current_wake = FrameWakeKind::External;
             self.immediate_streak = 0;
@@ -221,6 +226,7 @@ use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
         /// immediately request a redraw; returns `false` when idle or no deadline was pending.
         #[doc(hidden)] pub fn on_compositor_feedback(&mut self) -> bool {
             let was_deferred = self.pending_deadline.take().is_some();
+            self.unchanged_cooldown_until = None;
             self.mode = UnpacedMode::Authoritative;
             self.scheduled_wake = FrameWakeKind::External;
             self.current_wake = FrameWakeKind::External;
@@ -239,27 +245,38 @@ use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
 
         /// No buffer was submitted to supply a compositor tick. Arm a cancellable
         /// self-redraw deadline without changing the feedback mode or gating other wakes.
-        #[cfg_attr(
-            not(any(
-                target_os = "windows",
-                all(
-                    unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
-                    not(target_os = "android")
-                ),
-            )),
-            allow(dead_code)
-        )]
+        #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
         #[doc(hidden)] pub fn on_keep_active_unchanged(&mut self, now: Instant, fallback_grid: VSyncGrid) {
             let grid = self.grid.unwrap_or(fallback_grid);
             self.pending_deadline = Some(poll_pace::next_tick(now, grid));
             self.scheduled_wake = FrameWakeKind::External;
         }
 
+        /// Arms a silent cooldown until the next refresh tick after an unpaced unchanged drop.
+        #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows")), allow(dead_code))]
+        #[doc(hidden)] pub fn arm_unchanged_cooldown(&mut self, now: Instant, fallback_grid: VSyncGrid) {
+            let grid = self.grid.unwrap_or(fallback_grid);
+            self.unchanged_cooldown_until = Some(poll_pace::next_tick(now, grid));
+        }
+
+        /// Clears any active post-unchanged-drop cooldown (e.g. fresh input, resize, dirty commit).
+        #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows")), allow(dead_code))]
+        #[doc(hidden)] pub fn clear_unchanged_cooldown(&mut self) { self.unchanged_cooldown_until = None; }
+
+        /// Defers an early redraw to the active cooldown deadline without extending it.
+        #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows")), allow(dead_code))]
+        #[doc(hidden)] pub fn defer_unchanged_cooldown(&mut self, now: Instant) -> bool {
+            let Some(until) = self.unchanged_cooldown_until else { return false };
+            if now >= until { self.unchanged_cooldown_until = None; return false; }
+            self.pending_deadline = Some(self.pending_deadline.map_or(until, |d| d.min(until)));
+            self.scheduled_wake = FrameWakeKind::External;
+            true
+        }
+
         /// Updates feedback detection and chooses whether the next non-idle frame requests
         /// immediately or waits for one future deadline on the validated refresh grid.
         #[doc(hidden)] pub fn on_present_non_idle(&mut self, sample: PresentTiming) -> SettlePaceAction {
+            self.unchanged_cooldown_until = None;
             if sample.compositor_wait_armed {
                 self.on_compositor_wait(sample.submitted);
                 return SettlePaceAction::ImmediateRedraw;
@@ -382,39 +399,14 @@ use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
     }
 }
 
-#[cfg(any(
-    target_os = "windows",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ),
-))]
+#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 #[doc(hidden)] pub use machine::UnpacedPresent;
-#[cfg(any(
-    target_os = "windows",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ),
-))]
+#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 use machine::{PresentTiming, SettlePaceAction};
 
 /// Converts a display refresh rate in Hz to rounded millihertz, rejecting non-finite,
 /// non-positive, or out-of-range values.
-#[cfg(any(
-    test, feature = "test-hooks",
-    target_os = "windows",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ),
-))]
+#[cfg(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 #[doc(hidden)] pub fn hz_to_millihertz(hz: f64) -> Option<u32> {
     if !hz.is_finite() || hz <= 0.0 {
         return None;
@@ -426,15 +418,13 @@ use machine::{PresentTiming, SettlePaceAction};
     Some(mhz as u32)
 }
 
-#[cfg(any(
-    target_os = "windows",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ),
-))]
+#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+#[inline]
+fn cached_refresh_grid(win: &Win, timebase: Instant) -> VSyncGrid {
+    VSyncGrid { timebase, interval: poll_pace::validated_refresh_interval(win.cached_display_hz().and_then(hz_to_millihertz)) }
+}
+
+#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn sample_desktop_settle_grid(
     win: &Win,
@@ -460,37 +450,22 @@ fn sample_desktop_settle_grid(
     }
 }
 
-#[cfg(any(
-    target_os = "windows",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ),
-))]
+#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 const fn present_mode_vsync_enabled(mode: rune_gpu::PresentMode) -> bool {
-    !matches!(
-        mode,
-        rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
-    )
+    !matches!(mode, rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate)
+}
+
+/// Whether `mode` uses a vsync swap interval on Windows (excludes `Mailbox`, `Immediate`, `AutoNoVsync`).
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+#[inline]
+#[doc(hidden)] pub const fn win32_unchanged_cooldown_present_mode(mode: rune_gpu::PresentMode) -> bool {
+    matches!(mode, rune_gpu::PresentMode::AutoVsync | rune_gpu::PresentMode::Fifo | rune_gpu::PresentMode::FifoRelaxed)
 }
 
 impl WindowFrame<'_> {
     /// Latches whether this frame was woken externally (input, timer, app wake, resize) rather
     /// than purely by a prior self-redraw, cancelling any superseded future self-redraw deadline.
-    #[cfg_attr(
-        not(any(
-            target_os = "windows",
-            all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
-            ),
-        )),
-        allow(unused_variables)
-    )]
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(unused_variables))]
     #[doc(hidden)] pub fn note_settle_pace_begin(&mut self, external_wake: bool) {
         #[cfg(any(
             target_os = "windows",
@@ -523,18 +498,7 @@ impl WindowFrame<'_> {
     /// - Linux/BSD checks `FrameCap` deferral first, then runs `UnpacedPresent` so real Wayland
     ///   callbacks and vsynced X11 stay unthrottled while Xvfb/llvmpipe/headless Wayland settle
     ///   onto one validated refresh deadline.
-    #[cfg_attr(
-        not(any(
-            target_os = "windows",
-            all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
-            ),
-        )),
-        allow(unused_variables)
-    )]
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(unused_variables))]
     #[doc(hidden)] pub fn schedule_non_idle_redraw(&mut self, now: Instant, submitted: Instant) {
         let Some(l) = self.host.win.as_mut() else {
             return;
@@ -626,12 +590,7 @@ impl WindowFrame<'_> {
         let grid = if pace.needs_grid_sample(submitted) {
             sample_desktop_settle_grid(l, submitted, frame_start, pace.cached_grid())
         } else {
-            pace.cached_grid().unwrap_or(VSyncGrid {
-                timebase: frame_start,
-                interval: poll_pace::validated_refresh_interval(
-                    l.cached_display_hz().and_then(hz_to_millihertz),
-                ),
-            })
+            pace.cached_grid().unwrap_or_else(|| cached_refresh_grid(l, frame_start))
         };
         let action = pace.on_present_non_idle(PresentTiming {
             frame_start,
@@ -706,11 +665,7 @@ impl WindowFrame<'_> {
                 return;
             }
             let mut pace = l.native.settle_pace.get();
-            let fallback = VSyncGrid {
-                timebase: now,
-                interval: crate::window::surface::TIMER_FRAME,
-            };
-            pace.on_keep_active_unchanged(now, fallback);
+            pace.on_keep_active_unchanged(now, cached_refresh_grid(l, now));
             l.native.settle_pace.set(pace);
         }
         #[cfg(not(any(
@@ -719,6 +674,48 @@ impl WindowFrame<'_> {
             all(unix, not(target_os = "ios"), not(target_os = "android")),
         )))]
         l.request_redraw();
+    }
+
+    /// Arms a silent cooldown on unpaced Windows vsync unchanged drops (e.g. `AutoVsync`) so
+    /// non-input wakes do not re-enter `acquire` + `paint::build` faster than `refresh_hz`.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn arm_win32_unchanged_cooldown(&self, now: Instant) {
+        let Some(l) = self.host.win.as_ref() else { return };
+        if self.state.hidden || l.native.compositor_pace.is_enabled()
+            || !win32_unchanged_cooldown_present_mode(l.config.present_mode)
+            || !self.host.life.uncovered() || l.minimized() || l.frame_cap_would_defer(now)
+        { return; }
+        let mut pace = l.native.settle_pace.get();
+        pace.arm_unchanged_cooldown(now, cached_refresh_grid(l, now));
+        l.native.settle_pace.set(pace);
+    }
+
+    /// Defers early non-urgent, non-input Windows redraws until the active unchanged-drop cooldown
+    /// elapses, immediately bypassing and clearing it on input, resize, dirty commits, or due polls.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn defer_win32_unchanged_cooldown(&self, now: Instant, bypass_visibility: bool, urgent_req: bool) -> bool {
+        let Some(l) = self.host.win.as_ref() else { return false };
+        let mut pace = l.native.settle_pace.get();
+        if pace.unchanged_cooldown_until.is_none() { return false; }
+        let (h, rt) = (&self.host, self.host.app.rt());
+        let bypass = bypass_visibility || urgent_req || self.resizing || self.from_display_tick
+            || l.native.compositor_pace.is_enabled() || !win32_unchanged_cooldown_present_mode(l.config.present_mode)
+            || l.has_urgent_admission() || l.has_pending_surface_resize() || l.native.cloak.held()
+            || !l.first_frame.ready() || l.native.slot.probing()
+            || l.native.under_dcomp_pending_commit.is_some()
+            || matches!(l.native.mode, crate::window::win32::handover::SurfaceMode::Rebinding { .. })
+            || !Presented::has_shown(&l.presented) || h.in_unsolicited_os_paint()
+            || crate::platform::win32::repaint_owed(&l.window) || h.virtual_clock_enabled()
+            || h.is_tracing() || h.window_motion_moving() || h.window_motion_pending()
+            || h.opacity_moving() || !h.after_presented.is_empty() || !h.subtree_readbacks.is_empty()
+            || rt.stale() || rt.has_input_waiting() || rt.has_pending_input() || rt.keys_queued()
+            || rt.drag_ends_pending() || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures() || rt.has_pending_after_presented()
+            || rt.has_uncomposited_retained_frame() || rt.wants_pending_pose_arm()
+            || h.poll_deadline().is_some_and(|d| d <= now);
+        let deferred = if bypass { pace.clear_unchanged_cooldown(); false } else { pace.defer_unchanged_cooldown(now) };
+        l.native.settle_pace.set(pace);
+        deferred
     }
 
     /// Whether an active input gesture should keep the platform display pacer active at `at`.
