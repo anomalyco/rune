@@ -28,6 +28,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::AtomicI32;
+#[cfg(windows)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Environment variable naming the directory where a Rune process writes its atomic readiness
@@ -53,6 +55,8 @@ static ENTERED: AtomicBool = AtomicBool::new(false);
 static READY_FD: AtomicI32 = AtomicI32::new(-1);
 static PREV_PID: AtomicU32 = AtomicU32::new(0);
 static UPDATE_WARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static WARMED_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static READY_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Reads update-handoff environment variables while single-threaded at process startup, caches
@@ -254,6 +258,25 @@ pub fn signal_ready() {
 pub fn is_update_warmed() -> bool {
     UPDATE_WARMED.load(Ordering::Acquire)
         || crate::env::var_os("RUNE_UPDATE_WARMED").is_some_and(|v| v == "1")
+}
+
+/// Records the mapped base address of a Windows PE module already queued for standby
+/// `PrefetchVirtualMemory` in this process so `rune-update` skips prefetching it a second time.
+/// Returns `true` for the first caller that claims `base`.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn mark_image_base_warmed(base: usize) -> bool {
+    base != 0
+        && WARMED_IMAGE_BASE
+            .compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+}
+
+/// Returns `true` if `base` was previously registered with [`mark_image_base_warmed`].
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn is_image_base_warmed(base: usize) -> bool {
+    base != 0 && WARMED_IMAGE_BASE.load(Ordering::Acquire) == base
 }
 
 /// Atomically takes and clears the previous process's PID recorded from `*_PREV_PID` (`0` if

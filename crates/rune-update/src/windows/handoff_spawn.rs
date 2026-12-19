@@ -10,7 +10,9 @@
 //!   to a live instance of the exact swapped executable `root\<exe>`.
 
 use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::MetadataExt as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,8 +21,12 @@ use std::time::Duration;
 
 use rune_core::handoff::{READY_DIR_ENV, without_relaunch_drops};
 use rune_core::time::now;
-use rune_win32::Win32::Foundation::{HWND, LPARAM};
+use rune_win32::Win32::Foundation::{
+    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_FAILED, WAIT_OBJECT_0,
+};
+use rune_win32::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use rune_win32::Win32::System::Threading::WaitForMultipleObjects;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
@@ -41,6 +47,50 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+const READY_WAIT_CAP_MS: u32 = 50;
+const READY_WAIT_FALLBACK_MS: u32 = 15;
+
+#[allow(unsafe_code)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FindFirstChangeNotificationW(
+        path_name: *const u16,
+        watch_subtree: BOOL,
+        notify_filter: u32,
+    ) -> HANDLE;
+    fn FindNextChangeNotification(change_handle: HANDLE) -> BOOL;
+    fn FindCloseChangeNotification(change_handle: HANDLE) -> BOOL;
+}
+
+struct DirChangeGuard(HANDLE);
+
+impl DirChangeGuard {
+    #[allow(unsafe_code)]
+    fn open(dir: &Path) -> Option<Self> {
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path alive for the call; `Drop` closes it.
+        let handle =
+            unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME) };
+        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+    }
+
+    #[allow(unsafe_code)]
+    fn arm_next(&mut self) -> bool {
+        // SAFETY: `self.0` is an owned live handle from `FindFirstChangeNotificationW`.
+        unsafe { FindNextChangeNotification(self.0) != 0 }
+    }
+}
+
+impl Drop for DirChangeGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned live change-notification handle closed once on drop.
+        unsafe {
+            let _ = FindCloseChangeNotification(self.0);
+        }
+    }
+}
 
 static READY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -323,6 +373,9 @@ pub(super) fn wait_new_ready(
     let pid = child.id();
     let pid_suffix = format!(".{pid}");
     let began = now();
+    // Arm the directory watch before the first scan so a receipt written concurrently cannot be
+    // missed between `read_ready_receipt_source` and `WaitForMultipleObjects`.
+    let mut dir_watch = DirChangeGuard::open(ready_dir);
     let receipt_ok = |source| ReadyOutcome {
         launched_via: "ready_receipt",
         source,
@@ -359,7 +412,8 @@ pub(super) fn wait_new_ready(
             Ok(None) => {}
             Err(e) => return Err(format!("checking replacement status: {e}")),
         }
-        if now().saturating_duration_since(began) >= timeout {
+        let remaining = timeout.saturating_sub(now().saturating_duration_since(began));
+        if remaining.is_zero() {
             if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
                 return Ok(receipt_ok(source));
             }
@@ -371,7 +425,41 @@ pub(super) fn wait_new_ready(
                 timeout.as_millis()
             ));
         }
-        std::thread::sleep(Duration::from_millis(15));
+        let cap_ms = if dir_watch.is_some() {
+            READY_WAIT_CAP_MS
+        } else {
+            READY_WAIT_FALLBACK_MS
+        };
+        let wait_ms = u32::try_from(remaining.as_millis().min(u128::from(cap_ms)))
+            .unwrap_or(cap_ms)
+            .max(1);
+        wait_for_child_or_dir(child.as_raw_handle(), &mut dir_watch, wait_ms);
+    }
+}
+
+#[allow(unsafe_code)]
+fn wait_for_child_or_dir(
+    child_handle: HANDLE,
+    dir_watch: &mut Option<DirChangeGuard>,
+    wait_ms: u32,
+) {
+    let (handles, count) = match dir_watch.as_ref() {
+        Some(watch) => ([child_handle, watch.0], 2u32),
+        None => ([child_handle, core::ptr::null_mut()], 1u32),
+    };
+    // SAFETY: `child_handle` belongs to the live `Child`, and `watch.0` (when `count == 2`)
+    // belongs to the live `DirChangeGuard`.
+    let res = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms) };
+    if count == 2
+        && res == WAIT_OBJECT_0 + 1
+        && let Some(watch) = dir_watch.as_mut()
+        && !watch.arm_next()
+    {
+        *dir_watch = None;
+    } else if res == WAIT_FAILED {
+        std::thread::sleep(Duration::from_millis(u64::from(
+            wait_ms.min(READY_WAIT_FALLBACK_MS),
+        )));
     }
 }
 
@@ -392,8 +480,23 @@ fn is_excluded_window_class(class: &str) -> bool {
         || class.eq_ignore_ascii_case("PseudoConsoleWindow")
 }
 
-/// Returns `true` if `target_pid` currently owns any visible unowned non-console top-level Win32
-/// window.
+#[allow(unsafe_code)]
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `DWMWA_CLOAKED` writes one `u32` into `cloaked`.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr >= 0 && cloaked != 0
+}
+
+/// Returns `true` if `target_pid` currently owns any visible, uncloaked, unowned, non-console
+/// top-level Win32 window.
 ///
 /// Ensures `v2 -> v1` downgrades (where an older `v1` binary never writes `$RUNE_READY_DIR`) are
 /// recognized as healthy once their main window becomes visible, while excluding console windows.
@@ -413,6 +516,7 @@ pub(crate) fn has_visible_top_level_window(target_pid: u32) -> bool {
             if pid == walk.target_pid
                 && IsWindowVisible(hwnd) != 0
                 && GetWindow(hwnd, GW_OWNER).is_null()
+                && !is_window_cloaked(hwnd)
             {
                 let mut class_buf = [0u16; 128];
                 let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
@@ -510,5 +614,61 @@ mod tests {
         assert!(envs.contains(&(OsStr::new(VERIFY_QUICK_US_ENV), None)));
         assert!(envs.contains(&(OsStr::new(super::READY_DIR_ENV), None)));
         assert_eq!(crate::apply::handoff_click_epoch_us(false), None);
+    }
+
+    #[test]
+    fn wait_new_ready_wakes_on_receipt_and_releases_watch() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "rune-update-wait-ready-unit-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        let ready_dir = root.join("ready");
+        std::fs::create_dir_all(&ready_dir).unwrap();
+
+        let mut child = Command::new("findstr")
+            .arg("^$")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn waiting child");
+        let pid = child.id();
+        let ready_bg = ready_dir.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let receipt =
+                rune_core::handoff::ReadyReceipt::new(pid, "com.example.ready", 12, "2.0.0");
+            receipt
+                .write_in_with_source(Some(ready_bg.as_os_str()), Some("presented"))
+                .unwrap()
+                .unwrap();
+        });
+
+        let began = rune_core::time::now();
+        let outcome = super::wait_new_ready(
+            &mut child,
+            &ready_dir,
+            &root.join("missing.exe"),
+            Duration::from_secs(5),
+        )
+        .expect("ready receipt must wake wait_new_ready");
+        let elapsed = rune_core::time::now().saturating_duration_since(began);
+
+        writer.join().unwrap();
+        child.kill().ok();
+        child.wait().ok();
+
+        assert_eq!(outcome.launched_via, "ready_receipt");
+        assert_eq!(outcome.source, "presented");
+        assert!(elapsed < Duration::from_secs(2), "slow wake: {elapsed:?}");
+        // Removing `ready_dir` immediately fails on Windows if `FindCloseChangeNotification` leaked.
+        std::fs::remove_dir_all(&ready_dir).expect("watch handle must be closed on return");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

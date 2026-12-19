@@ -467,6 +467,11 @@ pub(crate) struct TimingExtra<'a> {
     pub(crate) ready_wait_us: Option<u64>,
     pub(crate) ready_source: Option<&'a str>,
     pub(crate) apply_done_epoch_us: Option<u64>,
+    /// Optional Windows pre-wait/warm/lock breakdown fields (omitted when `None` so Linux and
+    /// macOS output stay byte-for-byte unchanged).
+    pub(crate) pre_wait_us: Option<u64>,
+    pub(crate) warm_us: Option<u64>,
+    pub(crate) lock_us: Option<u64>,
 }
 
 fn write_opt_u64<S: JsonSink + ?Sized>(
@@ -599,6 +604,15 @@ fn encode_timing_json_pretty_inner(
         write_opt_u64(&mut w, "ready_wait_us", extra.ready_wait_us)?;
         write_opt_str(&mut w, "ready_source", extra.ready_source)?;
         write_opt_u64(&mut w, "apply_done_epoch_us", extra.apply_done_epoch_us)?;
+        if let Some(v) = extra.pre_wait_us {
+            w.field_u64("pre_wait_us", v)?;
+        }
+        if let Some(v) = extra.warm_us {
+            w.field_u64("warm_us", v)?;
+        }
+        if let Some(v) = extra.lock_us {
+            w.field_u64("lock_us", v)?;
+        }
     }
     w.key("marks_realtime_us")?;
     w.begin_object()?;
@@ -675,6 +689,9 @@ mod tests {
             ready_wait_us: Some(12_000),
             ready_source: Some("presented"),
             apply_done_epoch_us: Some(1_700_000_000_140_000),
+            pre_wait_us: Some(330),
+            warm_us: Some(110),
+            lock_us: Some(220),
         };
         let bytes = encode_timing_json_pretty_with(
             10,
@@ -719,6 +736,9 @@ mod tests {
             parsed["apply_done_epoch_us"].as_u64(),
             Some(1_700_000_000_140_000)
         );
+        assert_eq!(parsed["pre_wait_us"].as_u64(), Some(330));
+        assert_eq!(parsed["warm_us"].as_u64(), Some(110));
+        assert_eq!(parsed["lock_us"].as_u64(), Some(220));
         assert_eq!(parsed["marks_delta_us"]["helper.entered"].as_u64(), Some(0));
 
         const EXTRA_KEYS: &[&str] = &[
@@ -788,6 +808,17 @@ mod tests {
             assert!(
                 default_doc.root().get(key).is_some_and(Node::is_null),
                 "encode_timing_json_pretty_with(default) must emit null '{key}'"
+            );
+        }
+        // Windows-only optional breakdown keys are omitted when None so macOS/Linux stay identical.
+        for key in ["pre_wait_us", "warm_us", "lock_us"] {
+            assert!(
+                legacy_doc.root().get(key).is_none(),
+                "encode_timing_json_pretty must omit '{key}'"
+            );
+            assert!(
+                default_doc.root().get(key).is_none(),
+                "encode_timing_json_pretty_with(default) must omit '{key}'"
             );
         }
 
