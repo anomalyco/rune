@@ -7,6 +7,7 @@ mod add_font;
 mod alignment;
 mod android_main_forbid_unsafe;
 mod app_spec_compat;
+mod apple_private_apis_feature;
 mod auto_grow;
 mod backdrop_blur;
 mod backdrop_blur_cost;

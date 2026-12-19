@@ -177,6 +177,17 @@ macos-background-cursor = ["desktop-shell", "rune-host/macos-background-cursor"]
 # built with it. Off by default: no private QuartzCore class or selector names are compiled in, and
 # `SystemMaterial::Backdrop` falls back cleanly to `SystemMaterial::Popover`.
 macos-backdrop = ["desktop-shell", "rune-shell/macos-backdrop"]
+# macOS/iOS: opt-in non-public Apple APIs in `rune-window` and `rune-text` (private `NSCursor`
+# selectors and `HIServices.framework` cursor assets, `CGSMainConnectionID` /
+# `CGSSetWindowBackgroundBlurRadius` for `Window::set_blur`, `-[NSView _wantsKeyDownForEvent:]`,
+# and `libicucore.A.dylib` `ubrk_*` break iterators for Chromium/`cjdict`-compatible Japanese
+# compound segmentation such as `日本語`). Private API: App Store review may reject an app built
+# with it. Off by default so default Apple builds are App Store clean: `rune-window` uses public
+# `NSCursor` APIs (macOS 15+ `frameResizeCursorFromPosition:inDirections:` with public fallbacks
+# on older macOS), a no-op `Window::set_blur`, and standard public `NSResponder` keyboard
+# delivery; `rune-text` uses public `CoreFoundation` `CFStringTokenizer` (note: Apple's MeCab
+# splitter splits Japanese compounds such as `日本語` into `日本` + `語`).
+apple-private-apis = ["rune-text/apple-private-apis", "rune-window/apple-private-apis"]
 # Windows 11 Build 22000+: opt-in per-element behind-window blur for `El::system_material` on
 # transparent DirectComposition windows and overlays using documented `DWMWA_USE_HOSTBACKDROPBRUSH`
 # and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live

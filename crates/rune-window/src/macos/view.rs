@@ -125,6 +125,7 @@ unsafe fn view_ref<'a>(this: *mut AnyObject) -> Option<&'a RuneView> {
 }
 
 unsafe extern "C-unwind" fn imp_yes(_this: *mut AnyObject, _cmd: Sel) -> BOOL { YES }
+#[cfg(feature = "apple-private-apis")]
 unsafe extern "C-unwind" fn imp_yes_ev(_this: *mut AnyObject, _cmd: Sel, _e: *mut NSEvent) -> BOOL { YES }
 unsafe extern "C-unwind" fn imp_null(_this: *mut AnyObject, _cmd: Sel) -> *mut NSObject { ptr::null_mut() }
 unsafe extern "C-unwind" fn imp_zero_pt(_this: *mut AnyObject, _cmd: Sel, _p: NSPoint) -> NSUInteger { 0 }
@@ -618,6 +619,7 @@ impl RuneView {
                     add_m!(b, sel!(rotateWithEvent:), imp_rotate, FnVEv, ENC_VOID_1);
                     add_m!(b, sel!(swipeWithEvent:), imp_swipe, FnVEv, ENC_VOID_1);
                     add_m!(b, sel!(pressureChangeWithEvent:), imp_pressure, FnVEv, ENC_VOID_1);
+                    #[cfg(feature = "apple-private-apis")]
                     add_m!(b, sel!(_wantsKeyDownForEvent:), imp_yes_ev, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSEvent) -> BOOL, ENC_BOOL_OBJ);
                     add_m!(b, sel!(acceptsFirstMouse:), imp_accepts_first_mouse, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSEvent) -> BOOL, ENC_BOOL_OBJ);
                     add_m!(b, sel!(quickLookWithEvent:), imp_quick_look, FnVEv, ENC_VOID_1);

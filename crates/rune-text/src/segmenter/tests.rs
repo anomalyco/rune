@@ -1,5 +1,5 @@
 //! Unit tests for platform segmenter helpers and Windows lazy-loader state machine
-//! (cross-platform), Apple `libicucore` delegation (`#[cfg(target_vendor = "apple")]`), and Windows
+//! (cross-platform), Apple `CFStringTokenizer` / `libicucore` delegation (`#[cfg(target_vendor = "apple")]`), and Windows
 //! `icu.dll` delegation (`#[cfg(target_os = "windows")]`).
 
 use super::*;
@@ -68,6 +68,36 @@ fn utf16_to_utf8_surrogate_pairs_and_invalid_offsets() {
         utf16_to_utf8_offsets(emoji, &[flag_units, flag_units + 1, fam_end_units, total_units]),
         vec!["🇯🇵".len(), "🇯🇵a".len(), "🇯🇵a👩‍👩‍👧‍👦".len(), emoji.len()]
     );
+}
+
+#[test]
+fn push_cf_token_boundaries_handles_contiguous_gaps_invalid_and_surrogates() {
+    let collect = |ranges: &[(isize, isize)], max_unit: usize| -> Vec<usize> {
+        let mut units = Vec::new();
+        let mut last = 0usize;
+        for &(loc, len) in ranges {
+            push_cf_token_boundaries(loc, len, max_unit, &mut last, &mut units);
+        }
+        if last < max_unit {
+            units.push(max_unit);
+        }
+        units
+    };
+
+    // Contiguous Thai tokens ("ภาษาไทย" = 7 UTF-16 units).
+    assert_eq!(collect(&[(0, 4), (4, 3)], 7), vec![4, 7]);
+    // Gap between tokens and trailing gap are both separated.
+    assert_eq!(collect(&[(0, 2), (3, 2)], 6), vec![2, 3, 5, 6]);
+    // Invalid (kCFNotFound = -1), empty, negative, overlapping, and overflowing ranges.
+    assert_eq!(
+        collect(&[(-1, 2), (0, 0), (1, -3), (0, 4), (2, 1), (2, 3), (isize::MAX, isize::MAX)], 6),
+        vec![4, 5, 6]
+    );
+    // Surrogate pairs mapped through `utf16_to_utf8_offsets`: "😀日𠮷a" (6 UTF-16 units, 12 bytes).
+    let text = "😀日𠮷a";
+    let units = collect(&[(0, 2), (2, 1), (3, 2), (5, 1)], 6);
+    assert_eq!(utf16_to_utf8_offsets(text, &units), vec![4, 7, 11, 12]);
+    assert_eq!(slices(text, &[4, 7, 11, 12]), vec!["😀", "日", "𠮷", "a"]);
 }
 
 #[test]
@@ -827,9 +857,20 @@ mod macos_live {
 
     #[test]
     fn japanese_and_chinese_word_boundaries() {
-        // Matches `rune-edit`'s `TextEdit` expectation (`日本語` is a single word).
         let jp_single = "xx 日本語 yy";
+        #[cfg(feature = "apple-private-apis")]
         assert_eq!(slices(jp_single, &words(jp_single)), vec!["xx", " ", "日本語", " ", "yy"]);
+        #[cfg(not(feature = "apple-private-apis"))]
+        {
+            // `CFStringTokenizer` uses Apple's MeCab splitter for Japanese, which splits
+            // compounds such as `日本語` into `["日本", "語"]`.
+            let parts = slices(jp_single, &words(jp_single));
+            assert!(
+                parts == ["xx", " ", "日本語", " ", "yy"]
+                    || parts == ["xx", " ", "日本", "語", " ", "yy"],
+                "unexpected Japanese word split for {jp_single:?}: {parts:?}"
+            );
+        }
 
         assert_dictionary_segments("私は日本語を話します", "Japanese");
         assert_dictionary_segments("東京大阪名古屋の天気予報", "Japanese CJK+kana");
