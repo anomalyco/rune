@@ -17,10 +17,10 @@ use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq, tri_area2_f64};
 /// Snapping before `triangulate_compound` ensures dashes or edges that touch or overlap after
 /// final `f32` rounding at any coordinate scale are already overlapping in the arrangement input
 /// and resolve cleanly in one pass. If any Steiner intersection vertex shifts when converted back
-/// to world `f32` or any triangle flips/collapses, runs up to two snapped-boundary re-triangulation
-/// passes. If the third pass still shifted a vertex or dropped a flipped triangle, verifies via a
-/// bounded X-sweep SAT check that the remaining positive-area triangles are interior-disjoint,
-/// failing closed (`false`) rather than silently emitting overlapping triangles.
+/// to world `f32` while every triangle keeps strictly positive area, accepts the pass immediately
+/// when a bounded X-sweep SAT check proves the positive-area triangles are interior-disjoint;
+/// otherwise (or if any triangle flips/collapses) runs up to two snapped-boundary re-triangulation
+/// passes, failing closed (`false`) rather than silently emitting overlapping triangles.
 ///
 /// Returns `false` (clearing both output buffers) if any coordinate overflows to non-finite or
 /// the final snapped pass cannot be proven overlap-free.
@@ -144,14 +144,22 @@ pub(super) fn triangulate_snapped_contours(
                 any_non_positive = true;
             }
         }
-        if !any_shifted && !any_non_positive {
+        if !any_non_positive {
+            let tris_before = out_tris.len();
             out_tris.reserve(re_tris.len());
             for &([a, b, c], aa) in &re_tris {
                 out_tris.push(([a + base, b + base, c + base], aa));
             }
-            return true;
-        }
-        if pass == 2 {
+            if !any_shifted || positive_tris_are_disjoint(out_verts, &out_tris[tris_before..]) {
+                return true;
+            }
+            if pass == 2 {
+                out_verts.clear();
+                out_tris.clear();
+                return false;
+            }
+            out_tris.truncate(tris_before);
+        } else if pass == 2 {
             let tris_before = out_tris.len();
             out_tris.reserve(re_tris.len());
             for &([a, b, c], aa) in &re_tris {

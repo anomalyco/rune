@@ -486,3 +486,282 @@ fn usize_fallback_matches_legacy() {
         );
     }
 }
+
+fn point_in_tri_f64(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let owns = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| {
+        let swap = u[0] > v[0] || (u[0] == v[0] && u[1] > v[1]);
+        let (lo, hi) = if swap { (v, u) } else { (u, v) };
+        let e = [hi[0] - lo[0], hi[1] - lo[1]];
+        let side = e[0] * (w[1] - lo[1]) - e[1] * (w[0] - lo[0]);
+        let val = e[0] * (p[1] - lo[1]) - e[1] * (p[0] - lo[0]);
+        if side > 0.0 { val >= 0.0 } else { val < 0.0 }
+    };
+    owns(a, b, c) && owns(b, c, a) && owns(c, a, b)
+}
+
+fn hits_at_f64(verts: &[[f64; 2]], tris: &[([usize; 3], u32)], p: [f64; 2]) -> usize {
+    tris.iter().filter(|([a, b, c], _)| point_in_tri_f64(p, verts[*a], verts[*b], verts[*c])).count()
+}
+
+fn mesh_stats_f64(verts: &[[f64; 2]], tris: &[([usize; 3], u32)]) -> (f64, usize, f64) {
+    let (mut area, mut aa_count, mut aa_len) = (0.0f64, 0usize, 0.0f64);
+    for &([a, b, c], mask) in tris {
+        let (pa, pb, pc) = (verts[a], verts[b], verts[c]);
+        let a2 = cross2(pa, pb, pc);
+        assert!(a2.is_finite() && a2 > 0.0, "non-positive triangle ({a},{b},{c}) area2={a2}");
+        area += 0.5 * a2;
+        for (bit, u, v) in [(0b001u32, pa, pb), (0b010, pb, pc), (0b100, pc, pa)] {
+            if (mask & bit) != 0 {
+                aa_count += 1;
+                aa_len += (v[0] - u[0]).hypot(v[1] - u[1]);
+            }
+        }
+    }
+    (area, aa_count, aa_len)
+}
+
+fn subdivide_polygon_f32(corners: &[[f32; 2]], per_edge: usize) -> Vec<[f32; 2]> {
+    let mut out = Vec::with_capacity(corners.len() * per_edge);
+    for i in 0..corners.len() {
+        let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+        for s in 0..per_edge {
+            let t = (s as f32) / (per_edge as f32);
+            out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+    }
+    out
+}
+
+fn make_bridged_annulus_f64(
+    half: usize,
+    r_out: f64,
+    r_in: f64,
+    amp: f64,
+) -> (Vec<[f64; 2]>, Vec<usize>, FxHashSet<(usize, usize)>, f64) {
+    let tau = std::f64::consts::TAU;
+    let mut verts = Vec::with_capacity(half * 2);
+    for i in 0..half {
+        let a = tau * (i as f64) / (half as f64);
+        let r = r_out + if i % 2 == 0 { amp } else { -amp };
+        verts.push([r * a.cos(), r * a.sin()]);
+    }
+    for i in 0..half {
+        let a = -tau * (i as f64) / (half as f64);
+        let r = r_in + if i % 2 == 0 { amp } else { -amp };
+        verts.push([r * a.cos(), r * a.sin()]);
+    }
+    let outer: Vec<usize> = (0..half).collect();
+    let hole: Vec<usize> = (half..half * 2).collect();
+    let expected_area = 0.5 * (loop_area2(&verts, &outer) + loop_area2(&verts, &hole));
+    let mut boundary = FxHashSet::default();
+    insert_loop_edges(&mut boundary, &outer);
+    insert_loop_edges(&mut boundary, &hole);
+    let mut ring = Vec::with_capacity(half * 2 + 2);
+    ring.push(0);
+    for i in 0..=half {
+        ring.push(half + (i % half));
+    }
+    ring.push(0);
+    ring.extend(1..half);
+    (verts, ring, boundary, expected_area)
+}
+
+#[test]
+fn flat_bvh_handles_empty_singleton_zero_span_and_updates() {
+    let empty = bvh::FlatBvh::new(&[]);
+    assert_eq!(empty.find_first(bvh::FULL_AABB, |_| true), None);
+
+    let mut single = bvh::FlatBvh::new(&[[1.0, 2.0, 3.0, 4.0]]);
+    assert_eq!(single.find_first([1.5, 1.5, 3.5, 3.5], |_| true), Some(0));
+    single.remove(0);
+    assert_eq!(single.find_first(bvh::FULL_AABB, |_| true), None);
+
+    // Zero-span identical boxes across a non-power-of-two count (padding leaves remain empty).
+    let mut zero = bvh::FlatBvh::new(&[[5.0, 5.0, 5.0, 5.0]; 17]);
+    assert!(zero.find_first(bvh::FULL_AABB, |_| true).is_some());
+    zero.set_box(9, [20.0, 22.0, -4.0, -2.0]);
+    assert_eq!(zero.find_first([21.0, 21.0, -3.0, -3.0], |_| true), Some(9));
+    assert_eq!(zero.find_first([10.0, 15.0, 0.0, 10.0], |_| true), None);
+    for i in 0..17 {
+        zero.remove(i);
+    }
+    assert_eq!(zero.find_first(bvh::FULL_AABB, |_| true), None);
+}
+
+#[test]
+fn compound_bridged_rings_preserve_area_coverage_and_aa_masks() {
+    // 1. Threshold boundaries (m = 31, 32, 33) and larger concentric rings (130, 514).
+    for &(n_out, n_in) in &[(15usize, 14usize), (15, 15), (16, 15), (64, 64), (256, 256)] {
+        let outer = regular_polygon(n_out, 120.0, 120.0, 0.0, [200.0, 200.0]);
+        let hole = regular_polygon(n_in, 70.0, 70.0, 0.0, [200.0, 200.0]);
+        let poly_area = |pts: &[[f32; 2]]| -> f64 {
+            let v: Vec<[f64; 2]> = pts.iter().map(|&[x, y]| [f64::from(x), f64::from(y)]).collect();
+            0.5 * signed_area2(&v).abs()
+        };
+        let expected = poly_area(&outer) - poly_area(&hole);
+        let (verts, tris) = triangulate_compound(&[outer, hole], FillRule::EvenOdd);
+        let v64: Vec<[f64; 2]> = verts.iter().map(|&[x, y]| [f64::from(x), f64::from(y)]).collect();
+        let (area, aa_count, _) = mesh_stats_f64(&v64, &tris);
+        assert!(
+            (area - expected).abs() < 1e-1,
+            "annulus ({n_out},{n_in}): expected area {expected}, got {area}"
+        );
+        assert_eq!(aa_count, n_out + n_in, "annulus ({n_out},{n_in}): bridges/diagonals got AA");
+        assert_eq!(hits_at_f64(&v64, &tris, [200.0, 200.0]), 0);
+        assert_eq!(hits_at_f64(&v64, &tris, [350.0, 200.0]), 0);
+        for k in 0..8 {
+            let a = std::f64::consts::TAU * (k as f64 + 0.37) / 8.0;
+            let p = [200.0 + 95.0 * a.cos(), 200.0 + 95.0 * a.sin()];
+            assert_eq!(hits_at_f64(&v64, &tris, p), 1, "annulus ({n_out},{n_in}) probe {k}");
+        }
+    }
+
+    // 2. Concave notched outer (> 32 verts) with 3 disjoint holes.
+    let u_outer = subdivide_polygon_f32(
+        &[
+            [0.0, 0.0], [80.0, 0.0], [80.0, 80.0], [120.0, 80.0],
+            [120.0, 0.0], [200.0, 0.0], [200.0, 160.0], [0.0, 160.0],
+        ],
+        4,
+    );
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let (uv, ut) = triangulate_compound(
+        &[u_outer, rect(20.0, 20.0, 60.0, 60.0), rect(140.0, 20.0, 180.0, 60.0), rect(60.0, 100.0, 140.0, 140.0)],
+        FillRule::EvenOdd,
+    );
+    let uv64: Vec<[f64; 2]> = uv.iter().map(|&[x, y]| [f64::from(x), f64::from(y)]).collect();
+    let (u_area, _, u_aa_len) = mesh_stats_f64(&uv64, &ut);
+    assert!((u_area - 22_400.0).abs() < 1e-1, "notched area {u_area}");
+    assert!((u_aa_len - 1_440.0).abs() < 1e-1, "notched AA perimeter {u_aa_len}");
+    for empty_pt in [[40.0, 40.0], [160.0, 40.0], [100.0, 120.0], [100.0, 40.0]] {
+        assert_eq!(hits_at_f64(&uv64, &ut, empty_pt), 0);
+    }
+    assert_eq!(hits_at_f64(&uv64, &ut, [10.0, 80.0]), 1);
+    assert_eq!(hits_at_f64(&uv64, &ut, [100.0, 90.0]), 1);
+
+    // 3. Tiny hole inside a huge box (exercises Morton quantization & large-span query padding).
+    let big = subdivide_polygon_f32(&[[0.0, 0.0], [10_000.0, 0.0], [10_000.0, 10_000.0], [0.0, 10_000.0]], 8);
+    let tiny_hole = subdivide_polygon_f32(&[[4999.0, 4999.0], [5001.0, 4999.0], [5001.0, 5001.0], [4999.0, 5001.0]], 8);
+    let (bv, bt) = triangulate_compound(&[big, tiny_hole], FillRule::EvenOdd);
+    let bv64: Vec<[f64; 2]> = bv.iter().map(|&[x, y]| [f64::from(x), f64::from(y)]).collect();
+    let (b_area, _, _) = mesh_stats_f64(&bv64, &bt);
+    assert!((b_area - 99_999_996.0).abs() < 1.0, "tiny-hole area {b_area}");
+    assert_eq!(hits_at_f64(&bv64, &bt, [5000.0, 5000.0]), 0);
+    assert_eq!(hits_at_f64(&bv64, &bt, [100.0, 100.0]), 1);
+
+    // 4. Long collinear runs preserve exact area and full AA perimeter across dropped vertices.
+    let col_outer = subdivide_polygon_f32(&[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], 32);
+    let col_hole = regular_polygon(32, 20.0, 20.0, 0.0, [50.0, 50.0]);
+    let hole_v64: Vec<[f64; 2]> = col_hole.iter().map(|&[x, y]| [f64::from(x), f64::from(y)]).collect();
+    let hole_perim: f64 = (0..hole_v64.len())
+        .map(|i| {
+            let (a, b) = (hole_v64[i], hole_v64[(i + 1) % hole_v64.len()]);
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .sum();
+    let col_expected = 10_000.0 - 0.5 * signed_area2(&hole_v64).abs();
+    let (cv, ct) = triangulate_compound(&[col_outer, col_hole], FillRule::EvenOdd);
+    let cv64: Vec<[f64; 2]> = cv.iter().map(|&[x, y]| [f64::from(x), f64::from(y)]).collect();
+    let (c_area, _, c_aa_len) = mesh_stats_f64(&cv64, &ct);
+    assert!((c_area - col_expected).abs() < 1e-1, "collinear area {c_area}");
+    assert!((c_aa_len - (400.0 + hole_perim)).abs() < 1e-1, "collinear AA len {c_aa_len}");
+
+    // 5. Explicit duplicate bridge vertices, collapsed flap (A -> B -> A), and duplicate vertex.
+    let sub_sq = |x0: f64, y0: f64, x1: f64, y1: f64, steps: usize, cw: bool| -> Vec<[f64; 2]> {
+        let mut pts = Vec::with_capacity(steps * 4);
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            for s in 0..steps {
+                let t = (s as f64) / (steps as f64);
+                pts.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+            }
+        }
+        if cw {
+            pts.reverse();
+        }
+        pts
+    };
+    let mut verts = sub_sq(0.0, 0.0, 100.0, 100.0, 10, false); // idx 15 = (100, 50)
+    let mut inner = sub_sq(20.0, 20.0, 80.0, 80.0, 10, true);
+    let m_off = inner.iter().position(|&p| (p[0] - 80.0).abs() < 1e-9 && (p[1] - 50.0).abs() < 1e-9).unwrap();
+    inner.rotate_left(m_off); // idx 40 = (80, 50)
+    verts.extend(inner);
+    let mut bnd = FxHashSet::default();
+    insert_loop_edges(&mut bnd, &(0..40).collect::<Vec<_>>());
+    insert_loop_edges(&mut bnd, &(40..80).collect::<Vec<_>>());
+    let mut bridged = Vec::new();
+    bridged.extend(0..=15);
+    bridged.extend(40..80);
+    bridged.push(40);
+    bridged.push(15);
+    bridged.extend([16, 15, 15]); // collapsed bridge flap + consecutive duplicate
+    bridged.extend(16..40);
+    let mut out = Vec::new();
+    ear_clip_ring(&verts, bridged, &mut bnd, true, 1e-4, &mut out);
+    let (d_area, _, d_aa_len) = mesh_stats_f64(&verts, &out);
+    assert!((d_area - 6_400.0).abs() < 1e-3, "bridged dup area {d_area}");
+    assert!((d_aa_len - 640.0).abs() < 1e-3, "bridged dup AA len {d_aa_len}");
+    assert_eq!(hits_at_f64(&verts, &out, [50.0, 50.0]), 0);
+    assert_eq!(hits_at_f64(&verts, &out, [90.0, 50.0]), 1);
+    assert_eq!(hits_at_f64(&verts, &out, [10.0, 50.0]), 1);
+    for &([a, b, c], mask) in &out {
+        for (bit, u, v) in [(0b001u32, a, b), (0b010, b, c), (0b100, c, a)] {
+            if (u == 15 && v == 40) || (u == 40 && v == 15) {
+                assert_eq!(mask & bit, 0, "bridge edge must stay unmarked");
+            }
+        }
+    }
+
+    // 6. All-collinear 40-vertex ring & non-finite 40-vertex ring terminate cleanly.
+    let col40: Vec<[f64; 2]> = (0..40).map(|i| [i as f64, 0.0]).collect();
+    let mut col_out = Vec::new();
+    ear_clip_ring(&col40, (0..40).collect(), &mut FxHashSet::default(), false, 1e-3, &mut col_out);
+    assert!(col_out.is_empty());
+
+    let mut nf40 = col40;
+    nf40[10][0] = f64::NAN;
+    nf40[20][1] = f64::INFINITY;
+    ear_clip_ring(&nf40, (0..40).collect(), &mut FxHashSet::default(), true, 1e-3, &mut col_out);
+}
+
+#[test]
+fn ear_clip_ring_scales_subquadratically_on_large_bridged_rings() {
+    for (label, r500, r2000, amp, check_probes) in [
+        ("constant_pitch_annulus", 250.0, 1000.0, 0.0, true),
+        ("fixed_radius_serrated", 200.0, 200.0, 15.0, false),
+    ] {
+        let gap = if amp == 0.0 { 6.0 } else { 50.0 };
+        let (v5, r5, mut b5, exp5) = make_bridged_annulus_f64(250, r500, r500 - gap, amp);
+        let mut t5 = Vec::new();
+        ring::reset_ring_stats();
+        ear_clip_ring(&v5, r5, &mut b5, true, (r500 * 2.0) * 1e-6, &mut t5);
+        let (tests_500, probes_500) = ring::ring_stats();
+        let (area5, aa5, _) = mesh_stats_f64(&v5, &t5);
+        assert!((area5 - exp5).abs() < 1e-1, "{label} 500 area {area5} vs {exp5}");
+        assert_eq!(aa5, 500);
+
+        let (v20, r20, mut b20, exp20) = make_bridged_annulus_f64(1000, r2000, r2000 - gap, amp);
+        let mut t20 = Vec::new();
+        ring::reset_ring_stats();
+        ear_clip_ring(&v20, r20, &mut b20, true, (r2000 * 2.0) * 1e-6, &mut t20);
+        let (tests_2000, probes_2000) = ring::ring_stats();
+        let (area20, aa20, _) = mesh_stats_f64(&v20, &t20);
+        assert!((area20 - exp20).abs() < 1e-1, "{label} 2000 area {area20} vs {exp20}");
+        assert_eq!(aa20, 2000);
+
+        assert!(tests_500 > 0 && probes_500 > 0);
+        assert!(
+            tests_2000 <= 8 * tests_500,
+            "{label}: ear tests scaled too fast ({tests_500} -> {tests_2000}, limit <= {})",
+            8 * tests_500
+        );
+        if check_probes {
+            assert!(
+                probes_2000 <= 8 * probes_500,
+                "{label}: BVH probes scaled too fast ({probes_500} -> {probes_2000}, limit <= {})",
+                8 * probes_500
+            );
+        }
+    }
+}
