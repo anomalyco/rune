@@ -119,6 +119,33 @@ impl<'a> Coverage<'a> {
         self.format
     }
 
+    /// Returns `true` when the table contains zero glyph entries or ranges.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Inclusive `(min, max)` glyph IDs when `parse` verified monotonic order (Format 2, or
+    /// single-entry Format 1). Returns `None` when empty or unsorted cannot be ruled out.
+    #[inline]
+    pub fn sorted_bounds(&self) -> Option<(u16, u16)> {
+        if self.count == 0 {
+            return None;
+        }
+        match self.format {
+            1 if self.count == 1 => {
+                let g = u16_at(self.data, 4)?;
+                Some((g, g))
+            }
+            2 => {
+                let lo = u16_at(self.data, 4)?;
+                let hi = u16_at(self.data, 4 + (self.count - 1) * 6 + 2)?;
+                Some((lo, hi))
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the coverage index for `gid`, or `None` if absent.
     #[inline]
     pub fn get(&self, gid: GlyphId) -> Option<u16> {

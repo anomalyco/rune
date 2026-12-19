@@ -274,17 +274,25 @@ impl GposSnapshot {
             for &base in base_x_advance {
                 advs.resize(advs.len() + ASCII_COUNT, base as f32);
             }
+            let mut ivs_cache = [(u64::MAX, 0.0_f32); 256];
             for &p in &*self.pair_steps {
                 let vd = match p.var_index() {
                     Some((outer, inner)) => {
-                        let Some(ivs) = var.ivs else {
-                            return false;
-                        };
-                        let d = ivs.compute_delta(outer, inner, var.coords);
-                        if !d.is_finite() {
-                            return false;
+                        let key = (u64::from(outer) << 16) | u64::from(inner);
+                        let h = (usize::from(outer).wrapping_mul(31) ^ usize::from(inner)) & 255;
+                        if ivs_cache[h].0 == key {
+                            ivs_cache[h].1
+                        } else {
+                            let Some(ivs) = var.ivs else {
+                                return false;
+                            };
+                            let d = ivs.compute_delta(outer, inner, var.coords);
+                            if !d.is_finite() {
+                                return false;
+                            }
+                            ivs_cache[h] = (key, d);
+                            d
                         }
-                        d
                     }
                     None => 0.0,
                 };
