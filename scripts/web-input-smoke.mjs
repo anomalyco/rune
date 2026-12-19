@@ -27,7 +27,7 @@ export async function inputSmoke(page, url) {
     // prevented pointerdown; bridge.js must prevent it so the canvas does not steal focus back.
     const compatMousedownPrevented = await page.evaluate(() => {
         const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: 100, clientY: 36 });
-        document.querySelector('canvas').dispatchEvent(event);
+        document.querySelector('canvas[data-rune-canvas]').dispatchEvent(event);
         return event.defaultPrevented;
     });
     assert.equal(compatMousedownPrevented, true, 'compatibility mousedown on canvas must be prevented');
@@ -133,7 +133,7 @@ export async function inputSmoke(page, url) {
     // Dispatch a burst in one JS turn: movement/wheels must wait for rAF, not run frames.
     const polls = await page.evaluate(() => {
         const before = window.__inputProof.polls;
-        const canvas = document.querySelector('canvas');
+        const canvas = document.querySelector('canvas[data-rune-canvas]');
         for (let i = 0; i < 20; i++) {
             canvas.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', pointerId: 1,
                 button: -1, buttons: 0, clientX: 100 + i, clientY: 500 }));
