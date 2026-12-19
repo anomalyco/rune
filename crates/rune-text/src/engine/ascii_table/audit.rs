@@ -13,6 +13,7 @@ use rune_font::{F2Dot14, Feature, FontError, FontRef, GlyphId, ItemVariationStor
 use super::context::{
     ContextRule, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST, compute_adj_mask, push_or_merge_rule,
 };
+use super::face_cache::PairRecorder;
 use super::{ALL_AUDITED_MASK, ASCII_COUNT, PRINTABLE_MASK, TOTAL_SLOTS, has_byte, slot_to_byte};
 
 pub(super) struct AuditState {
@@ -451,9 +452,18 @@ pub(super) fn audit_gsub(
     reachable: &mut [Vec<GlyphId>],
     st: &mut AuditState,
 ) -> Option<()> {
+    let active = resolve_gsub_active(gsub, active_tags, has_language)?;
+    audit_gsub_lookups(gsub, active, is_mark, reachable, st)
+}
+
+pub(super) fn resolve_gsub_active(
+    gsub: &Gsub<'_>,
+    active_tags: &[Tag],
+    has_language: bool,
+) -> Option<Vec<u16>> {
     if gsub.has_feature_variations() { return None; }
-    let Some(script) = select_latin(&gsub.script_list().ok()?)? else { return Some(()) };
-    let (fl, lookups) = (gsub.feature_list().ok()?, gsub.lookup_list().ok()?);
+    let Some(script) = select_latin(&gsub.script_list().ok()?)? else { return Some(Vec::new()) };
+    let fl = gsub.feature_list().ok()?;
     let mut active = Vec::new();
     let mut add_ls = |ls: &LangSys<'_>| -> Option<()> {
         let res = lang_sys_lookups(ls, &fl, active_tags)?;
@@ -468,6 +478,18 @@ pub(super) fn audit_gsub(
     }
     rune_core::sort::small_sort_unstable_by(&mut active, |a, b| a < b);
     active.dedup();
+    Some(active)
+}
+
+pub(super) fn audit_gsub_lookups(
+    gsub: &Gsub<'_>,
+    active: Vec<u16>,
+    is_mark: &impl Fn(GlyphId) -> bool,
+    reachable: &mut [Vec<GlyphId>],
+    st: &mut AuditState,
+) -> Option<()> {
+    if active.is_empty() { return Some(()); }
+    let lookups = gsub.lookup_list().ok()?;
 
     let mut audit_nested = |records: SeqLookupArray<'_>, st: &mut AuditState| -> Option<()> {
         for rec in records.iter() {
@@ -606,17 +628,21 @@ fn record_pair(
     false
 }
 
-pub(super) fn audit_gpos(
+pub(super) struct ResolvedGpos {
+    pub(super) active: Vec<u16>,
+    pub(super) has_optional_kern: bool,
+    pub(super) has_any_kern: bool,
+}
+
+pub(super) fn resolve_gpos_active(
     gpos: &Gpos<'_>,
     active_tags: &[Tag],
     has_language: bool,
-    var: GposVar<'_>,
-    slot_gid: &[GlyphId; TOTAL_SLOTS],
-    base_x_advance: &[i32; ASCII_COUNT],
-    st: &mut AuditState,
-) -> Option<(bool, bool)> {
+) -> Option<ResolvedGpos> {
     if gpos.has_feature_variations() { return None; }
-    let Some(script) = select_latin(&gpos.script_list().ok()?)? else { return Some((false, false)) };
+    let Some(script) = select_latin(&gpos.script_list().ok()?)? else {
+        return Some(ResolvedGpos { active: Vec::new(), has_optional_kern: false, has_any_kern: false });
+    };
     let (fl, lookups) = (gpos.feature_list().ok()?, gpos.lookup_list().ok()?);
     let dflt = match select_default_lang_sys(&script)? {
         Some(ls) => {
@@ -646,6 +672,21 @@ pub(super) fn audit_gpos(
         rune_core::sort::small_sort_unstable_by(&mut active, |a, b| a < b);
         active.dedup();
     }
+    Some(ResolvedGpos { active, has_optional_kern: dflt.has_optional_kern, has_any_kern })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn audit_gpos_lookups(
+    gpos: &Gpos<'_>,
+    active: Vec<u16>,
+    var: GposVar<'_>,
+    slot_gid: &[GlyphId; TOTAL_SLOTS],
+    base_x_advance: &[i32; ASCII_COUNT],
+    st: &mut AuditState,
+    mut rec: Option<&mut PairRecorder>,
+) -> Option<(u128, u128)> {
+    if active.is_empty() { return Some((st.eligible, 0)); }
+    let lookups = gpos.lookup_list().ok()?;
 
     let sets: Vec<Vec<GlyphId>> = slot_gid.iter().map(|&g| vec![g]).collect();
     let mut audit_nested = |records: SeqLookupArray<'_>, st: &mut AuditState| -> Option<()> {
@@ -698,7 +739,7 @@ pub(super) fn audit_gpos(
                     v
                 });
                 let mut matched = vec![0_u128; TOTAL_SLOTS];
-                for sub in subs.iter() { audit_pair_subtable(sub.ok()?, var, slot_gid, &mut matched, &mut st.eligible, advs, &mut pair_first_mask)?; }
+                for sub in subs.iter() { audit_pair_subtable(sub.ok()?, var, slot_gid, &mut matched, &mut st.eligible, advs, &mut pair_first_mask, rec.as_deref_mut())?; }
             }
             PositionSubtables::Cursive(subs) => { for sub in subs.iter() { st.eligible &= !covered_mask(&sets, &sub.ok()?.coverage(), st.eligible); } }
             PositionSubtables::MarkToBase(subs) => { for sub in subs.iter() { st.eligible &= !covered_mask(&sets, &sub.ok()?.mark_coverage(), st.eligible); } }
@@ -709,9 +750,10 @@ pub(super) fn audit_gpos(
         }
     }
     // Evict paired bytes whose probe-rounded or post-pair SinglePos advance could skew f32 rounding.
+    let eligible_after_loop = st.eligible;
     st.eligible &= !(var_single_mask & pair_first_mask);
     st.gpos_active = active;
-    Some((dflt.has_optional_kern, has_any_kern))
+    Some((eligible_after_loop, var_single_mask))
 }
 
 #[inline]
@@ -727,20 +769,37 @@ pub(super) fn pair_vf_mode(vf1: ValueFormat, vf2: ValueFormat, var: GposVar<'_>)
 
 #[inline]
 pub(super) fn resolve_var_x_advance(parent: &[u8], offset: u16, var: GposVar<'_>) -> Option<f32> {
-    if offset == 0 { return Some(0.0); }
+    resolve_var_x_advance_idx(parent, offset, var, &mut None).map(|(d, _)| d)
+}
+
+#[inline]
+fn resolve_var_x_advance_idx(
+    parent: &[u8],
+    offset: u16,
+    var: GposVar<'_>,
+    non_finite: &mut Option<bool>,
+) -> Option<(f32, Option<(u16, u16)>)> {
+    if offset == 0 { return Some((0.0, None)); }
     match parse_device_table(parent, offset).ok()? {
-        None => Some(0.0),
+        None => Some((0.0, None)),
         Some(DeviceOrVariationIndex::VariationIndex { outer, inner }) => {
             let d = var.ivs?.compute_delta(outer, inner, var.coords);
-            d.is_finite().then_some(d)
+            if d.is_finite() {
+                Some((d, Some((outer, inner))))
+            } else {
+                *non_finite = Some(true);
+                None
+            }
         }
         Some(DeviceOrVariationIndex::Device { .. }) => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audit_pair_subtable(
     sub: PairPos<'_>, var: GposVar<'_>, slot_gid: &[GlyphId; TOTAL_SLOTS],
     matched: &mut [u128], eligible: &mut u128, advances: &mut [f32], pair_first_mask: &mut u128,
+    mut recorder: Option<&mut PairRecorder>,
 ) -> Option<()> {
     match sub {
         PairPos::Format1(f1) => {
@@ -753,15 +812,29 @@ fn audit_pair_subtable(
                 let pair_set = f1.pair_set(usize::from(ci)).ok()?;
                 let parent = pair_set.data();
                 for rec in pair_set.iter() {
-                    let (g2, mut drop_b1, mut var_x_adv) = (rec.second_glyph, false, (!has_var).then_some(0.0_f32));
+                    let (g2, mut drop_b1, mut var_x_adv) = (rec.second_glyph, false, (!has_var).then_some((0.0_f32, None)));
                     for (s2, &sg2) in slot_gid.iter().enumerate() {
                         let b2 = slot_to_byte(s2);
                         if sg2 != g2 || !has_byte(*eligible, b2) || has_byte(matched[s1], b2) { continue; }
-                        let vd = if let Some(v) = var_x_adv { v }
-                        else if let Some(v) = resolve_var_x_advance(parent, rec.value1.x_advance_device, var) { var_x_adv = Some(v); v }
-                        else { drop_b1 = true; break; };
+                        let mut nf = None;
+                        let (vd, vidx) = if let Some(v) = var_x_adv { v }
+                        else if let Some(v) = resolve_var_x_advance_idx(parent, rec.value1.x_advance_device, var, &mut nf) { var_x_adv = Some(v); v }
+                        else {
+                            if nf.is_some() && let Some(r) = recorder.as_deref_mut() { r.cacheable = false; }
+                            drop_b1 = true; break;
+                        };
                         matched[s1] |= 1_u128 << b2;
-                        if record_pair(s1, s2, rec.value1, vd, eligible, advances, pair_first_mask) { drop_b1 = true; break; }
+                        if record_pair(s1, s2, rec.value1, vd, eligible, advances, pair_first_mask) {
+                            if rec.value1.x_placement == 0 && rec.value1.y_placement == 0
+                                && let Some(r) = recorder.as_deref_mut()
+                            {
+                                r.cacheable = false;
+                            }
+                            drop_b1 = true; break;
+                        }
+                        if let Some(r) = recorder.as_deref_mut() {
+                            r.record(s1, s2, rec.value1.x_advance, vidx);
+                        }
                     }
                     if drop_b1 { *eligible &= !(1_u128 << b1); break; }
                 }
@@ -786,11 +859,23 @@ fn audit_pair_subtable(
                     if !has_byte(*eligible, b2) || has_byte(matched[s1], b2) { continue; }
                     if c2 >= c2_count { return None; }
                     let [val1, _] = f2.values(c1, c2).ok()?;
-                    let Some(vd) = (if has_var { resolve_var_x_advance(parent, val1.x_advance_device, var) } else { Some(0.0) }) else {
+                    let mut nf = None;
+                    let Some((vd, vidx)) = (if has_var { resolve_var_x_advance_idx(parent, val1.x_advance_device, var, &mut nf) } else { Some((0.0, None)) }) else {
+                        if nf.is_some() && let Some(r) = recorder.as_deref_mut() { r.cacheable = false; }
                         *eligible &= !(1_u128 << b1); break;
                     };
                     matched[s1] |= 1_u128 << b2;
-                    if record_pair(s1, s2, val1, vd, eligible, advances, pair_first_mask) { *eligible &= !(1_u128 << b1); break; }
+                    if record_pair(s1, s2, val1, vd, eligible, advances, pair_first_mask) {
+                        if val1.x_placement == 0 && val1.y_placement == 0
+                            && let Some(r) = recorder.as_deref_mut()
+                        {
+                            r.cacheable = false;
+                        }
+                        *eligible &= !(1_u128 << b1); break;
+                    }
+                    if let Some(r) = recorder.as_deref_mut() {
+                        r.record(s1, s2, val1.x_advance, vidx);
+                    }
                 }
             }
         }

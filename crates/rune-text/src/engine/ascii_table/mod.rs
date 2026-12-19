@@ -11,6 +11,7 @@ mod audit;
 mod bounds;
 mod bounds_exact;
 mod context;
+mod face_cache;
 mod latin1;
 mod latin1_ctx;
 mod punct;
@@ -35,6 +36,7 @@ use rune_font::{
 pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
 pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
+pub(crate) use face_cache::FaceAuditCache;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub(crate) use punct::{
     PUNCT_CHARS, PUNCT_VIRTUAL_MASK, PunctSeed, decode_ui_punct_at, punct_tok,
@@ -489,6 +491,7 @@ impl AsciiShapeTable {
             language,
             features,
             true,
+            None,
             &mut buffer,
         )
         .map(|(t, _)| t);
@@ -506,6 +509,7 @@ impl AsciiShapeTable {
         language: Option<&Language>,
         features: &[Feature],
         include_punct: bool,
+        audit_cache: Option<(u64, &mut FaceAuditCache)>,
         mut buffer: UnicodeBuffer,
     ) -> (Option<(Box<Self>, Option<Box<PunctSeed>>)>, UnicodeBuffer) {
         let built = build_inner(
@@ -516,6 +520,7 @@ impl AsciiShapeTable {
             language,
             features,
             include_punct,
+            audit_cache,
             &mut buffer,
         );
         (built, buffer)
@@ -592,6 +597,7 @@ fn build_inner(
     language: Option<&Language>,
     features: &[Feature],
     include_punct: bool,
+    mut audit_cache: Option<(u64, &mut FaceAuditCache)>,
     buffer: &mut UnicodeBuffer,
 ) -> Option<(Box<AsciiShapeTable>, Option<Box<PunctSeed>>)> {
     if features.iter().any(|f| !f.is_global()) {
@@ -675,14 +681,37 @@ fn build_inner(
 
     let gsub = Gsub::from_font(&font).ok()?;
     if let Some(gsub_ref) = gsub.as_ref() {
-        audit::audit_gsub(
-            gsub_ref,
-            &active_tags,
-            language.is_some(),
-            &is_mark,
-            &mut reachable,
-            &mut st,
-        )?;
+        let active = audit::resolve_gsub_active(gsub_ref, &active_tags, language.is_some())?;
+        if !active.is_empty() {
+            let init_eligible = st.eligible;
+            let hit = match audit_cache.as_mut() {
+                Some((blob_id, cache)) => cache.apply_gsub(
+                    *blob_id, font_index, init_eligible, &slot_gid, &active, &mut st, &mut reachable,
+                ),
+                None => None,
+            };
+            match hit {
+                Some(true) => {}
+                Some(false) => return None,
+                None => {
+                    let active_key = active.clone();
+                    let ok = audit::audit_gsub_lookups(gsub_ref, active, &is_mark, &mut reachable, &mut st).is_some();
+                    if let Some((blob_id, cache)) = audit_cache.as_mut() {
+                        cache.insert_gsub(
+                            *blob_id,
+                            font_index,
+                            init_eligible,
+                            slot_gid,
+                            &active_key,
+                            ok.then_some((&st, reachable.as_slice())),
+                        );
+                    }
+                    if !ok {
+                        return None;
+                    }
+                }
+            }
+        }
     }
     if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
@@ -691,15 +720,123 @@ fn build_inner(
     let gpos_var = build_gpos_var(&font, item_var_store, coords);
     let gpos = Gpos::from_font(&font).ok()?;
     let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos_ref) = gpos.as_ref() {
-        audit::audit_gpos(
-            gpos_ref,
-            &active_tags,
-            language.is_some(),
-            gpos_var,
-            &slot_gid,
-            &base_x_advance,
-            &mut st,
-        )?
+        let resolved = audit::resolve_gpos_active(gpos_ref, &active_tags, language.is_some())?;
+        if !resolved.active.is_empty() {
+            let var_mode = if !gpos_var.has_nonzero_coords {
+                0_u8
+            } else if gpos_var.ivs.is_some() {
+                1_u8
+            } else {
+                2_u8
+            };
+            let in_eligible = st.eligible;
+            let hit = match audit_cache.as_mut() {
+                Some((blob_id, cache)) => cache.apply_gpos(
+                    *blob_id,
+                    font_index,
+                    var_mode,
+                    in_eligible,
+                    &slot_gid,
+                    &resolved.active,
+                    gpos_var,
+                    &base_x_advance,
+                    &mut st,
+                ),
+                None => None,
+            };
+            match hit {
+                Some(true) => {}
+                Some(false) => return None,
+                None => {
+                    if let Some((blob_id, cache)) = audit_cache.as_mut() {
+                        let active_key = resolved.active.clone();
+                        let mut gpos_st = audit::AuditState::new();
+                        gpos_st.eligible = in_eligible;
+                        let mut recorder = face_cache::PairRecorder::new();
+                        let res = audit::audit_gpos_lookups(
+                            gpos_ref,
+                            resolved.active,
+                            gpos_var,
+                            &slot_gid,
+                            &base_x_advance,
+                            &mut gpos_st,
+                            Some(&mut recorder),
+                        );
+                        match res {
+                            Some((eligible_after_loop, var_single_mask)) => {
+                                let fits_rules = gpos_st.context_rules.is_empty()
+                                    || (gpos_st.context_rules.len() < context::MAX_CONTEXT_RULES
+                                        && st.context_rules.len().saturating_add(gpos_st.context_rules.len())
+                                            <= context::MAX_CONTEXT_RULES);
+                                if recorder.cacheable && gpos_st.context_rules.len() < context::MAX_CONTEXT_RULES {
+                                    cache.insert_gpos(
+                                        *blob_id,
+                                        font_index,
+                                        var_mode,
+                                        in_eligible,
+                                        slot_gid,
+                                        &active_key,
+                                        Some((&gpos_st, eligible_after_loop, var_single_mask, recorder.steps)),
+                                    );
+                                }
+                                if fits_rules {
+                                    st.eligible = gpos_st.eligible;
+                                    st.ctx_unsafe |= gpos_st.ctx_unsafe;
+                                    st.edge_unsafe |= gpos_st.edge_unsafe;
+                                    for (dst, &src) in st.fallback_next_mask.iter_mut().zip(&gpos_st.fallback_next_mask) {
+                                        *dst |= src;
+                                    }
+                                    for rule in gpos_st.context_rules {
+                                        let pushed = context::push_or_merge_rule(&mut st.context_rules, rule);
+                                        debug_assert!(pushed);
+                                    }
+                                    st.any_skip_non_marks |= gpos_st.any_skip_non_marks;
+                                    st.nested_unsafe |= gpos_st.nested_unsafe;
+                                    st.max_back = st.max_back.max(gpos_st.max_back);
+                                    st.max_look = st.max_look.max(gpos_st.max_look);
+                                    st.max_input_tail = st.max_input_tail.max(gpos_st.max_input_tail);
+                                    st.pair_advances = gpos_st.pair_advances;
+                                    st.gpos_active = gpos_st.gpos_active;
+                                } else {
+                                    audit::audit_gpos_lookups(
+                                        gpos_ref,
+                                        gpos_st.gpos_active,
+                                        gpos_var,
+                                        &slot_gid,
+                                        &base_x_advance,
+                                        &mut st,
+                                        None,
+                                    )?;
+                                }
+                            }
+                            None => {
+                                cache.insert_gpos(
+                                    *blob_id,
+                                    font_index,
+                                    var_mode,
+                                    in_eligible,
+                                    slot_gid,
+                                    &active_key,
+                                    None,
+                                );
+                                return None;
+                            }
+                        }
+                    } else {
+                        audit::audit_gpos_lookups(
+                            gpos_ref,
+                            resolved.active,
+                            gpos_var,
+                            &slot_gid,
+                            &base_x_advance,
+                            &mut st,
+                            None,
+                        )?;
+                    }
+                }
+            }
+        }
+        (resolved.has_optional_kern, resolved.has_any_kern)
     } else {
         (false, false)
     };

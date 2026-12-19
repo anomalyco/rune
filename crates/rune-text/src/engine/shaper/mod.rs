@@ -21,7 +21,7 @@ use crate::fonts::collection::{FamilyId, FontCollection};
 use crate::fonts::locale::{Language, Script};
 
 use super::analyze::Analysis;
-use super::ascii_table::{AsciiShapeTable, PUNCT_VIRTUAL_MASK, PunctSeed, scan_run_ascii};
+use super::ascii_table::{AsciiShapeTable, FaceAuditCache, PUNCT_VIRTUAL_MASK, PunctSeed, scan_run_ascii};
 use super::shaped::ShapedParagraphBuilder;
 use super::spans::{FlattenedSpans, SpanInput};
 use super::unicode::script_to_opentype;
@@ -85,6 +85,7 @@ pub struct Shaper {
     plan_cache: SmallLru<PlanKey, ShapePlan>,
     metrics_cache: SmallLru<MetricsKey, (FontMetrics, f32)>,
     ascii_cache: SmallLru<PlanKey, AsciiTableState>,
+    pub(super) face_audit_cache: FaceAuditCache,
     buffer: Option<UnicodeBuffer>,
     seg_scratch: segmented::SegmentedAsciiScratch,
     features_scratch: Vec<FontFeature>,
@@ -129,6 +130,7 @@ impl Shaper {
             plan_cache: SmallLru::new(PLAN_CACHE_CAP),
             metrics_cache: SmallLru::new(METRICS_CACHE_CAP),
             ascii_cache: SmallLru::new(ASCII_CACHE_CAP),
+            face_audit_cache: FaceAuditCache::new(),
             buffer: Some(UnicodeBuffer::new()),
             seg_scratch: segmented::SegmentedAsciiScratch::new(),
             features_scratch: Vec::new(),
@@ -203,6 +205,7 @@ impl Shaper {
         self.plan_cache.clear();
         self.metrics_cache.clear();
         self.ascii_cache.clear();
+        self.face_audit_cache.clear();
         self.last_ascii_table = None;
         self.last_certified_ascii_table = None;
         self.seg_scratch.clear_and_shrink();
@@ -499,7 +502,7 @@ impl Shaper {
         if build_ascii {
             let include_punct = run_ascii_mask.is_some_and(|m| (m & PUNCT_VIRTUAL_MASK) != 0);
             let (built, returned) = AsciiShapeTable::build_deferred(
-                blob.data(), face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, include_punct, buffer,
+                blob.data(), face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, include_punct, Some((blob.id(), &mut self.face_audit_cache)), buffer,
             );
             buffer = returned;
             self.ascii_cache.insert(

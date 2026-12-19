@@ -672,7 +672,7 @@ fn deferred_punct_matches_eager_build() {
     let (eager, buf) = AsciiShapeTable::build(INTER_VAR, 0, &shaper, &plan, None, &[], UnicodeBuffer::new());
     let eager = eager.expect("eager table");
     let (deferred, mut buf) =
-        AsciiShapeTable::build_deferred(INTER_VAR, 0, &shaper, &plan, None, &[], false, buf);
+        AsciiShapeTable::build_deferred(INTER_VAR, 0, &shaper, &plan, None, &[], false, None, buf);
     let (deferred, seed) = deferred.expect("deferred table");
     let seed = seed.expect("deferred seed");
     assert!(!deferred.is_punct_initialized(), "deferred table must skip punct audit until requested");
@@ -694,4 +694,81 @@ fn deferred_punct_matches_eager_build() {
         assert_eq!(deferred.punct_glyph_id(slot), eager.punct_glyph_id(slot));
         assert_eq!(deferred.punct_base_x_advance(slot), eager.punct_base_x_advance(slot));
     }
+}
+
+#[test]
+fn cached_face_audit_matches_uncached_across_weights_and_features() {
+    use rune_font::Feature;
+    use super::FaceAuditCache;
+
+    let font = FontRef::from_index(INTER_VAR, 0).expect("InterVariable");
+    let data = ShaperData::new(&font);
+    let weights = [400.0_f32, 440.0, 500.0, 600.0, 700.0];
+    let feature_sets: [&[Feature]; 5] = [
+        &[],
+        &[
+            Feature::new(Tag::new(*b"liga"), 0),
+            Feature::new(Tag::new(*b"clig"), 0),
+            Feature::new(Tag::new(*b"dlig"), 0),
+            Feature::new(Tag::new(*b"hlig"), 0),
+        ],
+        &[Feature::new(Tag::new(*b"tnum"), 1)],
+        &[
+            Feature::new(Tag::new(*b"liga"), 0),
+            Feature::new(Tag::new(*b"clig"), 0),
+            Feature::new(Tag::new(*b"dlig"), 0),
+            Feature::new(Tag::new(*b"hlig"), 0),
+            Feature::new(Tag::new(*b"tnum"), 1),
+        ],
+        &[Feature::new(Tag::new(*b"cv05"), 1)],
+    ];
+
+    let mut cache = FaceAuditCache::new();
+    let mut buf = UnicodeBuffer::new();
+    assert_eq!(cache.heap_bytes(), 0);
+    for &wght in &weights {
+        let inst = ShaperInstance::from_variations(
+            &font,
+            [
+                FontVariation { tag: Tag::new(*b"opsz"), value: 13.0 },
+                FontVariation { tag: Tag::new(*b"wght"), value: wght },
+            ],
+        );
+        let shaper = data.shaper(&font).instance(Some(&inst)).build();
+        for &feats in &feature_sets {
+            let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, feats)
+                .expect("plan");
+            let (uncached, b1) = AsciiShapeTable::build_deferred(
+                INTER_VAR, 0, &shaper, &plan, None, feats, false, None, buf,
+            );
+            let (cached, b2) = AsciiShapeTable::build_deferred(
+                INTER_VAR, 0, &shaper, &plan, None, feats, false, Some((1, &mut cache)), b1,
+            );
+            buf = b2;
+            let (u, _) = uncached.expect("uncached table");
+            let (c, _) = cached.expect("cached table");
+            assert_eq!(c.eligible_mask, u.eligible_mask, "wght={wght} feats={}", feats.len());
+            assert_eq!(c.non_ascii_context_unsafe_mask, u.non_ascii_context_unsafe_mask);
+            assert_eq!(c.edge_context_unsafe_mask, u.edge_context_unsafe_mask);
+            assert_eq!(c.fallback_first_mask, u.fallback_first_mask);
+            assert_eq!(c.fallback_second_mask, u.fallback_second_mask);
+            assert_eq!(c.pair_first_mask, u.pair_first_mask);
+            assert_eq!(c.pair_second_mask, u.pair_second_mask);
+            assert_eq!(c.fallback_next_mask, u.fallback_next_mask);
+            assert_eq!(c.segment_guard(), u.segment_guard());
+            assert_eq!(c.segment_pad, u.segment_pad);
+            assert_eq!(c.heap_bytes(), u.heap_bytes());
+            for s1 in 0..super::ASCII_COUNT {
+                assert_eq!(c.kern_row(s1), u.kern_row(s1), "kern_row mismatch wght={wght} s1={s1}");
+            }
+        }
+    }
+    assert!(cache.gsub_hits >= 15, "expected GSUB cache hits across weights, got {}", cache.gsub_hits);
+    assert!(cache.gpos_hits >= 15, "expected GPOS cache hits across weights/features, got {}", cache.gpos_hits);
+    assert!(cache.heap_bytes() > 0);
+    assert!(cache.take_dirty());
+    cache.clear();
+    assert_eq!(cache.heap_bytes(), 0);
+    assert!(cache.take_dirty());
+    assert!(!cache.take_dirty());
 }

@@ -416,6 +416,7 @@ impl Shaper {
             hb_lang.as_ref(),
             &self.features_scratch,
             false,
+            Some((inst_key.blob_id, &mut self.face_audit_cache)),
             buffer,
         );
         self.buffer = Some(returned);
