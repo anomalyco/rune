@@ -33,6 +33,8 @@ use super::{HashMap, Node, NodeId};
     /// on this pass (cleared on multiple grids so multi-grid trees fall back conservatively).
     same_grid_id: Option<NodeId>,
     same_grid_multi: bool,
+    #[cfg(any(test, feature = "test-helpers"))]
+    rebuilds: u64,
 }
 
 impl NodeIndex {
@@ -44,6 +46,10 @@ impl NodeIndex {
         self.synced_len = None;
         self.committed_scan_flags = 0;
         self.clear_solve_meta();
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            self.rebuilds = self.rebuilds.wrapping_add(1);
+        }
     }
 
     #[doc(hidden)] pub fn insert(&mut self, id: NodeId, i: usize) {
@@ -279,6 +285,9 @@ impl NodeIndex {
 
     #[doc(hidden)] pub fn contains_key(&self, id: &NodeId) -> bool { self.get(id).is_some() }
     #[doc(hidden)] pub fn len(&self) -> usize { self.len }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn rebuilds(&self) -> u64 { self.rebuilds }
 
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {

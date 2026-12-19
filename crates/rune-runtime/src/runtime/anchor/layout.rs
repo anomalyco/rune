@@ -1,6 +1,7 @@
 //! Places anchored overlays during layout and constrains them to their boundary.
 
 #[doc(hidden)] pub mod deferred;
+#[doc(hidden)] pub use deferred::PlaceScratch;
 
 use super::{
     Align, Anchor, CompactStyle, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId,
@@ -324,37 +325,24 @@ impl Measurement<'_> {
     /// Places every node from `taffy`'s layout: ids, local and window rects, insets, and
     /// anchored overlays beside their anchors.
     #[doc(hidden)] pub fn place(&mut self, taffy: &LayoutEngine, nodes: &mut [Node]) {
-        let _ = self.place_with_reused_inner(taffy, nodes, &[], None);
+        let _ = self.place_with_reused_inner(taffy, nodes, &[], None, false, &mut PlaceScratch::default());
     }
 
     /// Places every node from `taffy`'s layout, skipping `taffy.box_layout` and
     /// `geom_flags` / override updates on unchanged `same_path` [`ReusedSpan`] interiors/siblings whose
     /// geometry/inset is bit-identical, and reporting `above.fit` presence and clean text spans.
     #[doc(hidden)] pub fn place_with_reused_for_solve(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], reused: &[ReusedSpan], text_epoch: u64, scale_bits: u32) -> PlaceSummary {
-        self.place_with_reused_inner(taffy, nodes, reused, Some((text_epoch, scale_bits)))
+        self.place_with_reused_inner(taffy, nodes, reused, Some((text_epoch, scale_bits)), false, &mut PlaceScratch::default())
     }
 
-    fn place_with_reused_inner(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], reused: &[ReusedSpan], text_check: Option<(u64, u32)>) -> PlaceSummary {
-        let reuse_index = {
-            let (node_index, old_nodes, path_ids, next_id) = (&*self.node_index, &*self.nodes, &mut *self.path_ids, &mut *self.next_id);
-            node_index.reuse_if_same_ids(old_nodes, nodes, reused, |path| {
-                if let Some(&id) = path_ids.get(path) { return id; }
-                let id = NodeId(*next_id);
-                *next_id += 1;
-                path_ids.insert(types::NodePath::from(path), id);
-                id
-            })
-        };
+    fn place_with_reused_inner(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], reused: &[ReusedSpan], text_check: Option<(u64, u32)>, preserve_index: bool, scratch: &mut PlaceScratch) -> PlaceSummary {
+        let reuse_index = self.resolve_reuse_index(nodes, reused, preserve_index);
         if text_check.is_none() { self.node_index.clear_solve_meta(); }
         if !reuse_index { self.node_index.rebuild(nodes.len()); }
         self.next_overrides.clear();
-        let mut above_count = 0usize;
-        let mut has_above_fit = false;
-        let mut clean_text_spans = Vec::new();
-        let mut deferred = Vec::new();
-        let mut span_y = Vec::new();
-        let mut span_idx = 0usize;
-        let mut i = 0usize;
+        scratch.clear();
+        let PlaceScratch { clean_text_spans, deferred, span_y, moved_roots } = scratch;
+        let (mut above_count, mut has_above_fit, mut span_idx, mut i) = (0usize, false, 0usize, 0usize);
         while i < nodes.len() {
             let id = if nodes[i].id != NodeId(0) {
                 debug_assert_eq!(self.path_ids.get(nodes[i].path.as_str()).copied(), Some(nodes[i].id));
@@ -599,7 +587,7 @@ impl Measurement<'_> {
                 }
                 if interior_text_clean && k > 1 {
                     let start = if root_text_clean { span_root } else { span_root + 1 };
-                    deferred::push_clean_text_span(&mut clean_text_spans, start, span_root + k);
+                    deferred::push_clean_text_span(clean_text_spans, start, span_root + k);
                 }
                 i = span_root + k;
                 if i >= span.new_start + span.len {
@@ -637,7 +625,7 @@ impl Measurement<'_> {
                     i,
                     reuse_index,
                     text_check.is_some(),
-                    &mut clean_text_spans,
+                    clean_text_spans,
                 );
                 i += k;
                 if i >= span.new_start + span.len {
@@ -648,23 +636,22 @@ impl Measurement<'_> {
             i += 1;
         }
         if !deferred.is_empty() {
-            self.place_deferred(taffy, nodes, &mut deferred);
+            self.place_deferred(taffy, nodes, deferred);
         }
         let has_span_y = !span_y.is_empty();
         if has_span_y {
-            let mut moved_roots = Vec::new();
-            for i in span_y {
-                self.apply_span_y(taffy, nodes, i, &mut moved_roots);
+            for &i in span_y.iter() {
+                self.apply_span_y(taffy, nodes, i, moved_roots);
             }
             if above_count > 0 && !moved_roots.is_empty() {
-                self.re_resolve_moved_overlays(taffy, nodes, &moved_roots);
+                self.re_resolve_moved_overlays(taffy, nodes, moved_roots);
             }
         }
         PlaceSummary {
             has_above_fit,
             has_span_y,
             above_count,
-            clean_text_spans,
+            clean_text_spans: std::mem::take(clean_text_spans),
         }
     }
 
