@@ -113,6 +113,12 @@ pub(in crate::video) fn created(shared: &Arc<Shared>) {
     // Media Foundation's network source sends no headers of ours.
     if !shared.headers.is_empty() {
         lock(&shared.ctl).fail("request headers aren't supported for clips on Windows yet".into());
+        return;
+    }
+    if let MediaSource::Url(url) = &shared.source
+        && super::target::is_remote_hls_url(url)
+    {
+        lock(&shared.ctl).fail(super::target::HLS_UNSUPPORTED_ERROR.to_owned());
     }
 }
 
