@@ -388,6 +388,7 @@ impl Measurement<'_> {
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
+        let mut parked_prev: Vec<(usize, Node)> = Vec::new();
         let mut spine_nodes: Vec<(usize, usize)> = Vec::new();
         let mut spine_siblings: Vec<(usize, usize)> = Vec::new();
         let mut too_many_siblings = false;
@@ -397,6 +398,7 @@ impl Measurement<'_> {
         let mut old_idx = 0usize;
         while old_idx < old_len {
             if plan_cursor < plans.len() && plans[plan_cursor].old_idx == old_idx {
+                let has_more_plans = plan_cursor + 1 < plans.len();
                 let plan = &mut plans[plan_cursor];
                 plan_cursor += 1;
 
@@ -432,13 +434,26 @@ impl Measurement<'_> {
                 );
                 path_buf.clear();
                 path_buf.push_str(&nodes[new_container_idx].path);
+                // Bound reuse strictly to `plan.old_idx + 1..plan.subtree_end`: earlier exterior
+                // nodes already marked their Taffy slots used, earlier dirty plans' unclaimed slots
+                // are parked as `Node::moved_stub` in `parked_prev`, `plan.old_idx` itself is a
+                // `moved_stub` whenever `container_moved` is true, and `plan_old_limit` caps the
+                // upper bound below trailing exterior nodes and later dirty plans.
+                let plan_old_limit = self.memo.present_len.min(plan.subtree_end);
+                let allow_memo_reuse = container_moved && post_flatten_blocker.is_none();
+                #[cfg(debug_assertions)]
+                let reused_before = reused.len();
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
-                    old_present_len: self.memo.present_len,
+                    old_present_len: plan_old_limit,
                     old_node_index: self.node_index,
-                    old_cursor: 0,
+                    old_cursor: (plan.old_idx + 1).min(plan_old_limit),
                     committing: self.committing,
-                    committed: &empty_committed,
+                    committed: if allow_memo_reuse {
+                        &self.memo_reuse.flattened
+                    } else {
+                        &empty_committed
+                    },
                     committed_lists: &empty_committed,
                     committed_siblings: None,
                     parked: None,
@@ -478,6 +493,17 @@ impl Measurement<'_> {
                 };
                 pending = memo_ctx.pending;
                 reused = memo_ctx.reused;
+                #[cfg(debug_assertions)]
+                for span in &reused[reused_before..] {
+                    debug_assert!(
+                        span.old_start > plan.old_idx && span.old_start + span.len <= plan.subtree_end,
+                        "retained splice reused span {}..{} outside dirty plan {}..{}",
+                        span.old_start,
+                        span.old_start + span.len,
+                        plan.old_idx + 1,
+                        plan.subtree_end,
+                    );
+                }
 
                 let child_mark = taffy.begin_children();
                 taffy.push_child(kid_slot);
@@ -502,6 +528,14 @@ impl Measurement<'_> {
                     || post_flatten_blocker.is_none())
                 {
                     post_flatten_blocker = Some(reason);
+                }
+                if has_more_plans && post_flatten_blocker.is_none() {
+                    for k in (plan.old_idx + 1)..plan.subtree_end {
+                        if !self.nodes[k].is_moved_stub() {
+                            let stub = Node::moved_stub(&self.nodes[k]);
+                            parked_prev.push((k, std::mem::replace(&mut self.nodes[k], stub)));
+                        }
+                    }
                 }
                 old_idx = plan.subtree_end;
             } else if on_spine[old_idx] {
@@ -589,6 +623,9 @@ impl Measurement<'_> {
             }
         }
 
+        for (k, orig) in parked_prev.drain(..) {
+            self.nodes[k] = orig;
+        }
         on_spine.clear();
         self.memo_reuse.remount_spine = on_spine;
         old_to_new.clear();
@@ -618,7 +655,15 @@ impl Measurement<'_> {
             return SpliceOutcome::Fallback;
         }
         let root_id = nodes[0].taffy;
-        let can_subtree = can_subtree && !scan.has_external_dep;
+        let can_subtree = can_subtree
+            && !scan.has_external_dep
+            && (scan.external_dep_nodes.is_empty()
+                || !solve::external_deps_touch_plans(
+                    &scan.external_dep_nodes,
+                    self.nodes,
+                    &nodes,
+                    &plans,
+                ));
         #[cfg(debug_assertions)]
         if can_subtree {
             debug_assert!(
