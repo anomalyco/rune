@@ -499,7 +499,7 @@ fn trailing_layout_uses_last_paragraph_metrics_for_paragraph_flow() {
     let mut ts = TextSystem::default();
     let style = body_style();
     let make_para = |ts: &mut TextSystem, content: &str, max_w: Option<f32>, dir: TextDir| {
-        let spec = text(content).font(style).wrap().text.unwrap();
+        let spec = text(content).font(style).wrap().text.take().unwrap();
         let input = TextInput { by_paragraph: true, dir, ..TextInput::plain(content, &[], style) };
         let laid = ts.layout_text(&input, false, 1.0, max_w, Alignment::Start, None);
         assert!(matches!(laid, TextLayout::Paragraphs(_)), "expected ParagraphLayout for {content:?}");
