@@ -964,3 +964,31 @@ fn text_field_and_edit_acts_forward_physical_input_and_drop_when_disabled() {
     }
     assert_eq!(rt.state.hits, vec!["fn", "handler", "acts"]);
 }
+
+#[test]
+fn indent_with_tab_survives_with_edits_and_defaults_true() {
+    struct S { prev: TextEdit, ed: TextEdit, next: TextEdit, opt: Option<bool> }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut acts = EditActs::new();
+        acts.edit(|s: &mut S| &mut s.ed);
+        let mut mid = TextField::area(&s.ed, style()).key("ed");
+        if let Some(on) = s.opt { mid = mid.indent_with_tab(on); }
+        col().size(240.0, 120.0)
+            .child(TextField::input(&s.prev, style()).key("prev").on_edit(|s: &mut S| &mut s.prev).build().size(200.0, 24.0))
+            .child(mid.with_edits(acts).build().size(200.0, 48.0))
+            .child(TextField::input(&s.next, style()).key("next").on_edit(|s: &mut S| &mut s.next).build().size(200.0, 24.0))
+    }
+    let mut ed = TextEdit::from_parts("x", vec![], vec![rune::Block::Code]).rich();
+    ed.set_caret(0);
+    ed.focused = true;
+    let mut rt = Runtime::new(S { prev: TextEdit::default(), ed, next: TextEdit::default(), opt: Some(false) }, view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.next.focused && !rt.state.ed.focused && rt.state.ed.text == "x");
+    rt.update(|s, tx| { s.opt = None; tx.focus("ed", true); });
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.ed.focused && rt.state.ed.text == "\tx");
+}

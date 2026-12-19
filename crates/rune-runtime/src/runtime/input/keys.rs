@@ -261,7 +261,8 @@ impl RuntimeCore {
         let read_only = self.focused_input_read_only();
         let key_platform = self.kbd.key_platform;
         let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
-        // Inside a list item or code block, Tab (and Shift+Tab in nested lists) edits by default.
+        // Inside a list item or code block, Tab (and Shift+Tab in nested lists) edits unless
+        // the field opts out via `El::indent_with_tab(false)`.
         if !ext_mod && self.try_focused_tab_edit(app, ev, read_only, key_platform, one) {
             return Handled;
         }
@@ -365,7 +366,7 @@ impl RuntimeCore {
         if ev.key != crate::edit::Key::Tab || ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || read_only || self.focused_input_disabled() {
             return false;
         }
-        let Some(i) = self.focused_input().filter(|i| !i.single_line && !i.edit.is_secure()) else {
+        let Some(i) = self.focused_input().filter(|i| i.indent_with_tab && !i.single_line && !i.edit.is_secure()) else {
             return false;
         };
         #[cfg(feature = "text-edit")]

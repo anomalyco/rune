@@ -91,6 +91,11 @@ pub enum ImePurpose {
 ///     .return_inserts_newline(true)
 ///     .on_edit(|s: &mut App| &mut s.body);
 /// ```
+///
+/// In rich multi-line fields, unmodified `Tab` indents list items and inserts `\t` inside code
+/// blocks by default, and `Shift+Tab` outdents nested list items (releasing at depth `0` and
+/// outside lists). Call [`.indent_with_tab(false)`](El::indent_with_tab) when `Tab` and
+/// `Shift+Tab` should always move focus (WCAG 2.1.2).
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     crate::el::used::mark_edit();
     let model_flags = InputModelFlags::of(edit);
@@ -229,6 +234,19 @@ impl El {
             i.edit.set_return_inserts_newline(on);
             i.return_inserts_newline_override = Some(on);
         };
+        /// Whether unmodified `Tab` indents rich list items (`Block::Bullet` / `Block::Numbered`)
+        /// and inserts `\t` inside `Block::Code`, and `Shift+Tab` outdents nested list items,
+        /// instead of moving focus. On by default (`true`); in plain paragraphs, plain-text fields,
+        /// and single-line fields `Tab` and `Shift+Tab` always move focus, `Shift+Tab` also exits
+        /// backward from `Block::Code` and depth-`0` list items, and `Escape` blurs the field when
+        /// no composition, extra caret, popover, or modal claims it.
+        ///
+        /// Set to `false` so `Tab` and `Shift+Tab` always fall through to focus navigation
+        /// (matching `CodeEditor::indent_with_tab(false)` and avoiding keyboard traps under WCAG
+        /// 2.1.2). Callers can still indent programmatically via [`TextEdit::indent_list`] and
+        /// [`TextEdit::outdent_list`], or intercept `Tab` earlier via [`El::on_key_preview`] or
+        /// [`El::on_input_key`].
+        [input(i)] indent_with_tab(on: bool) => i.indent_with_tab = on;
         /// Scroll enclosing scroll viewports to bring this text field's caret into view when it gains
         /// focus (via Tab, F6, [`Tx::focus`](crate::Tx::focus), `TextEdit::focused`, modal focus, a
         /// click on a clipped line, or assistive technology), matching Chrome's focus scroll for

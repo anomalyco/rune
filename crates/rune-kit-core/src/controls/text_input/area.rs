@@ -172,6 +172,10 @@ impl TextArea {
         /// # ;
         /// ```
         [vis] return_inserts_newline(on: bool);
+        /// Whether unmodified `Tab` / `Shift+Tab` indent or outdent rich list items and code blocks
+        /// instead of moving focus ([`El::indent_with_tab`](rune::El::indent_with_tab)). On by
+        /// default (`true`); set to `false` so `Tab` and `Shift+Tab` always move focus.
+        [vis] indent_with_tab(on: bool);
         /// The accessible name, as [`TextInput::label`](super::TextInput::label).
         [some_into] label(l: impl Into<String>) => label;
         /// Help or a validation error for the inner editor, separate from its name, as

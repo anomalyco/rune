@@ -295,6 +295,11 @@ text_input(&state.body, type_::BODY)
     .on_edit(|s: &mut State| &mut s.body)
 ```
 
+In rich multi-line fields, unmodified `Tab` inserts `\t` inside code blocks and indents list items
+by default, while `Shift+Tab` outdents nested list items (and exits backward at depth `0` or outside
+lists); `Escape` blurs the field when no composition, extra caret, popover, or modal claims it. Set
+`.indent_with_tab(false)` so `Tab` and `Shift+Tab` always move focus (WCAG 2.1.2).
+
 ### Key routing
 
 OS keys (after global shortcuts and native menu key equivalents) route to the first step that
@@ -317,8 +322,11 @@ consumes them:
 7. **Field `on_input_key` & popovers:** runs on the focused editor; then unmodified `Escape`
    closes the topmost `El::on_escape` surface not behind a modal.
 8. **Unfocused `App::on_key`:** runs when `tx.focused()` is `None`.
-9. **Built-in focus navigation:** `Escape` dismisses the active modal (whole-window or
-   `.modal_scope(host)`); `Tab`/`Shift+Tab` (and opt-in `Option+Tab`) move focus; arrows/Home/End/Page
+9. **Built-in focus navigation:** before moving focus, an editable multi-line rich field consumes
+   unmodified `Tab` in code blocks and list items (and `Shift+Tab` in nested lists above depth `0`)
+   unless `.indent_with_tab(false)` is set; otherwise `Escape` dismisses the active modal
+   (whole-window or `.modal_scope(host)`), `Tab`/`Shift+Tab` (and opt-in `Option+Tab`) move focus,
+   arrows/Home/End/Page
    keys drive sliders and `focus_group`s; `Space` activates controls; `Return` activates
    `press_on_return()` items, rows, and links.
 10. **Focused `TextEdit` editor:** handles typing, caret motion, selection, and clipboard shortcuts.
