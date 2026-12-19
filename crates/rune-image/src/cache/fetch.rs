@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::Mutex;
 
-use super::{Image, ImageCache, ImageId, ImageLimits, Input, Pixels, ReloadSpec};
+use super::{Image, ImageCache, ImageId, ImageLimits, Input, Pixels, ReloadSpec, SvgFontSnapshot};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::decode::{Job, JobTarget, decode_later, wanted};
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
@@ -41,6 +41,7 @@ enum FetchWork {
         fetcher: FetchFn,
         max_px: Option<u32>,
         limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
     },
     Custom(Box<dyn FnOnce() + Send + 'static>),
 }
@@ -313,8 +314,8 @@ fn fetch_jobs() {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn run_fetch_job(job: FetchJob, live_guard: &mut LiveFetchGuard) {
     let FetchJob { state, work, waker, .. } = job;
-    let (fetcher, max_px, limits) = match work {
-        FetchWork::Bytes { fetcher, max_px, limits } => (fetcher, max_px, limits),
+    let (fetcher, max_px, limits, svg_fonts) = match work {
+        FetchWork::Bytes { fetcher, max_px, limits, svg_fonts } => (fetcher, max_px, limits, svg_fonts),
         FetchWork::Custom(run) => {
             if wanted(&state) {
                 run();
@@ -352,12 +353,13 @@ fn run_fetch_job(job: FetchJob, live_guard: &mut LiveFetchGuard) {
         && let Some(reload_input) = crate::gpu_only::ReloadInput::from_input(&input)
     {
         *strong.reload.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(ReloadSpec { input: reload_input, waker: waker.clone() });
+            Some(ReloadSpec { input: reload_input, svg_fonts: svg_fonts.clone(), waker: waker.clone() });
     }
     drop(strong);
     if decode_later(Job {
         target: JobTarget::Image(state.clone()),
         input,
+        svg_fonts,
         waker: waker.clone(),
         ktx2_register: None,
     }) {
@@ -419,7 +421,7 @@ fn validate_fetched(
     Ok(build_fetched_input(bytes, max_px, limits))
 }
 
-pub(super) fn keyed_id(key: ImageId, limits: ImageLimits) -> ImageId {
+pub(super) fn keyed_id(key: ImageId, limits: ImageLimits, svg_fonts: &SvgFontSnapshot) -> ImageId {
     let mut hash = rune_core::blake3::Hasher::new();
     if limits.is_default() {
         hash.update(b"rune-keyed\0");
@@ -428,10 +430,11 @@ pub(super) fn keyed_id(key: ImageId, limits: ImageLimits) -> ImageId {
         hash_limits(&mut hash, limits);
     }
     hash.update(&key);
+    svg_fonts.mix_hash(&mut hash);
     *hash.finalize().as_bytes()
 }
 
-pub(super) fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits) -> ImageId {
+pub(super) fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits, svg_fonts: &SvgFontSnapshot) -> ImageId {
     let mut hash = rune_core::blake3::Hasher::new();
     if limits.is_default() {
         hash.update(b"rune-keyed-scaled\0");
@@ -442,6 +445,7 @@ pub(super) fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits) ->
         hash_limits(&mut hash, limits);
     }
     hash.update(&key);
+    svg_fonts.mix_hash(&mut hash);
     *hash.finalize().as_bytes()
 }
 
@@ -471,8 +475,9 @@ impl ImageCache {
     where
         F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
     {
-        let id = keyed_id(key, limits);
-        self.fetch_request(id, None, limits, fetcher)
+        let svg_fonts = SvgFontSnapshot::capture();
+        let id = keyed_id(key, limits, &svg_fonts);
+        self.fetch_request(id, None, limits, svg_fonts, fetcher)
     }
 
     /// Like [`ImageCache::fetch_keyed`], downsampling the fetched image to fit `size_pt` points
@@ -501,8 +506,9 @@ impl ImageCache {
         F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
     {
         let max_px = scaled_pixels(size_pt, scale);
-        let id = keyed_scaled_id(key, max_px, limits);
-        self.fetch_request(id, Some(max_px), limits, fetcher)
+        let svg_fonts = SvgFontSnapshot::capture();
+        let id = keyed_scaled_id(key, max_px, limits, &svg_fonts);
+        self.fetch_request(id, Some(max_px), limits, svg_fonts, fetcher)
     }
 
     fn fetch_request<F>(
@@ -510,6 +516,7 @@ impl ImageCache {
         id: ImageId,
         max_px: Option<u32>,
         limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
         fetcher: F,
     ) -> Image
     where
@@ -532,6 +539,7 @@ impl ImageCache {
                     fetcher: Box::new(fetcher),
                     max_px,
                     limits,
+                    svg_fonts,
                 },
                 waker: self.waker.clone(),
                 enqueued_seq: 0,
@@ -568,9 +576,9 @@ impl ImageCache {
                     && let Some(state) = weak.upgrade()
                 {
                     *state.reload.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(ReloadSpec { input: reload_input, waker: wake.clone() });
+                        Some(ReloadSpec { input: reload_input, svg_fonts: svg_fonts.clone(), waker: wake.clone() });
                 }
-                let Some(decoded) = decode_input_web(input, &weak, &alive).await else {
+                let Some(decoded) = decode_input_web(input, svg_fonts, &weak, &alive).await else {
                     return;
                 };
                 let Some(state) = weak.upgrade() else {
@@ -590,9 +598,9 @@ impl ImageCache {
                         && let Some(reload_input) = crate::gpu_only::ReloadInput::from_input(&input)
                     {
                         *image.state().reload.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(ReloadSpec { input: reload_input, waker: self.waker.clone() });
+                            Some(ReloadSpec { input: reload_input, svg_fonts: svg_fonts.clone(), waker: self.waker.clone() });
                     }
-                    if let Some(decoded) = input.decode(&|| true) {
+                    if let Some(decoded) = input.decode(&svg_fonts, &|| true) {
                         image.finish(decoded);
                         (self.waker)();
                     }
@@ -610,28 +618,29 @@ impl ImageCache {
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(crate) async fn decode_input_web(
     input: Input,
+    svg_fonts: SvgFontSnapshot,
     weak: &Weak<State>,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, DecodeFailure>> {
     match input {
-        Input::Url(url, px) => from_url::fetch_and_land_in_slices(&url, px, weak, alive)
+        Input::Url(url, px) => from_url::fetch_and_land_in_slices(&url, px, &svg_fonts, weak, alive)
             .await
             .map(|res| res.map_err(DecodeFailure::from)),
         Input::UrlLimited(limited) => {
             let (url, px, limits) = *limited;
-            from_url::fetch_and_land_with_limits_in_slices(&url, px, limits, weak, alive)
+            from_url::fetch_and_land_with_limits_in_slices(&url, px, limits, &svg_fonts, weak, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
         Input::UrlScaled(scaled) => {
             let (url, max_px, limits) = *scaled;
-            from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, weak, alive)
+            from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &svg_fonts, weak, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
         Input::UrlResized(resized) => {
             let (url, target, limits) = *resized;
-            from_url::fetch_and_land_scaled_in_slices(&url, target.max_px(), limits, weak, alive)
+            from_url::fetch_and_land_scaled_in_slices(&url, target.max_px(), limits, &svg_fonts, weak, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
@@ -691,7 +700,7 @@ pub(crate) async fn decode_input_web(
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
-        input => input.decode(alive),
+        input => input.decode(&svg_fonts, alive),
     }
 }
 

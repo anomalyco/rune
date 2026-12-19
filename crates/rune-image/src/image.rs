@@ -7,9 +7,8 @@ use std::sync::mpsc;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::app_icon;
-use crate::decode::{
-    decode_resized_with_limits_alive, decode_scaled_with_limits_alive, decode_with_limits_alive,
-};
+use crate::cache::{SvgFontSnapshot, svg_fonts};
+use crate::decode::decode_alive;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::decode::{has_svg_extension, is_svg};
 use crate::freedesktop;
@@ -17,7 +16,6 @@ use crate::freedesktop;
 use crate::from_url;
 use crate::mips::{ResizeTarget, mip_chain_with_options_alive};
 use crate::pixels::Pixels;
-use crate::svg::svg_mip_chain_alive;
 use crate::ColorGamut;
 use crate::{DecodeFailure, Decoded, DecodedSlot, ImageError, ImageId, ImageLimits, State};
 
@@ -474,24 +472,25 @@ pub(crate) enum DecodeOutcome {
 }
 
 impl Input {
-    /// Decodes this input, returning `None` if `alive` becomes false before or during decode.
-    pub(crate) fn decode(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
+    /// Decodes this input using `fonts`, returning `None` if `alive` becomes false before or during decode.
+    pub(crate) fn decode(self, fonts: &SvgFontSnapshot, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            match self.decode_with_ktx2_hook(alive, &|_, _| crate::ktx2::Ktx2PreBodyDecision::DecodeBody)? {
+            match self.decode_with_ktx2_hook(fonts, alive, &|_, _| crate::ktx2::Ktx2PreBodyDecision::DecodeBody)? {
                 DecodeOutcome::Decoded(res) => Some(res),
                 DecodeOutcome::Followed(_) => None,
             }
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            self.decode_with_ktx2_hook(alive)
+            self.decode_with_ktx2_hook(fonts, alive)
         }
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fn decode_with_ktx2_hook(
         self,
+        fonts: &SvgFontSnapshot,
         alive: &dyn Fn() -> bool,
     ) -> Option<Result<Decoded, DecodeFailure>> {
         const URL_MSG: &str = if cfg!(feature = "web-browser") {
@@ -501,23 +500,23 @@ impl Input {
         };
         if !alive() { return None; }
         match self {
-            Input::Encoded(bytes) => decode_with_limits_alive(bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(bytes, *limits, alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(bytes, max_px, *limits, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::Encoded(bytes) => decode_alive(bytes, None, ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedLimited(bytes, limits) => decode_alive(bytes, None, *limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaled(bytes, max_px) => decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), *limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::EncodedResized(resized) => {
                 let (bytes, target, limits) = *resized;
-                decode_resized_with_limits_alive(bytes, target, limits, alive).map(|r| r.map_err(DecodeFailure::from))
+                decode_alive(bytes, Some(target), limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from))
             }
             Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::Blocks(blocks) => Some(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()).map_err(DecodeFailure::from)),
-            Input::Svg(bytes, px) => svg_mip_chain_alive(&bytes, px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::Svg(bytes, px) => svg_fonts::mip_chain_alive(&bytes, px, ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::SvgLimited(svg) => {
                 let (bytes, px, limits) = *svg;
-                svg_mip_chain_alive(&bytes, px, limits, alive).map(|r| r.map_err(DecodeFailure::from))
+                svg_fonts::mip_chain_alive(&bytes, px, limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from))
             }
             Input::Icon(_) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
-            Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
+            Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req, fonts)),
             Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: {URL_MSG}"))))),
             Input::UrlLimited(limited) => Some(Err(DecodeFailure::from(ImageError(format!("{}: {URL_MSG}", limited.0))))),
             Input::UrlScaled(scaled) => Some(Err(DecodeFailure::from(ImageError(format!("{}: {URL_MSG}", scaled.0))))),
@@ -530,6 +529,7 @@ impl Input {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn decode_with_ktx2_hook(
         self,
+        fonts: &SvgFontSnapshot,
         alive: &dyn Fn() -> bool,
         on_ktx2: &dyn Fn(crate::ktx2::Ktx2FileHeader, usize) -> crate::ktx2::Ktx2PreBodyDecision,
     ) -> Option<DecodeOutcome> {
@@ -538,34 +538,34 @@ impl Input {
         }
         let wrap = |r: Result<Decoded, ImageError>| DecodeOutcome::Decoded(r.map_err(DecodeFailure::from));
         match self {
-            Input::Encoded(bytes) => decode_with_limits_alive(bytes, ImageLimits::new(), alive).map(wrap),
-            Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(bytes, *limits, alive).map(wrap),
-            Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), alive).map(wrap),
-            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(bytes, max_px, *limits, alive).map(wrap),
+            Input::Encoded(bytes) => decode_alive(bytes, None, ImageLimits::new(), fonts, alive).map(wrap),
+            Input::EncodedLimited(bytes, limits) => decode_alive(bytes, None, *limits, fonts, alive).map(wrap),
+            Input::EncodedScaled(bytes, max_px) => decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), fonts, alive).map(wrap),
+            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), *limits, fonts, alive).map(wrap),
             Input::EncodedResized(resized) => {
                 let (bytes, target, limits) = *resized;
-                decode_resized_with_limits_alive(bytes, target, limits, alive).map(wrap)
+                decode_alive(bytes, Some(target), limits, fonts, alive).map(wrap)
             }
             Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(wrap),
             Input::Blocks(blocks) => Some(wrap(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()))),
-            Input::Svg(bytes, px) => svg_mip_chain_alive(&bytes, px, ImageLimits::new(), alive).map(wrap),
+            Input::Svg(bytes, px) => svg_fonts::mip_chain_alive(&bytes, px, ImageLimits::new(), fonts, alive).map(wrap),
             Input::SvgLimited(svg) => {
                 let (bytes, px, limits) = *svg;
-                svg_mip_chain_alive(&bytes, px, limits, alive).map(wrap)
+                svg_fonts::mip_chain_alive(&bytes, px, limits, fonts, alive).map(wrap)
             }
             Input::Icon(icon) => {
                 let (path, nominal_px, scale, raster_px) = *icon;
-                Some(DecodeOutcome::Decoded(app_icon::app_icon_decoded(&path, nominal_px, scale, raster_px)))
+                Some(DecodeOutcome::Decoded(app_icon::app_icon_decoded(&path, nominal_px, scale, raster_px, fonts)))
             }
-            Input::ThemedIcon(req) => Some(DecodeOutcome::Decoded(freedesktop::decode_themed_request(*req))),
-            Input::File(path, px) => decode_file_with_limits(&path, px, None, ImageLimits::new(), alive, on_ktx2),
+            Input::ThemedIcon(req) => Some(DecodeOutcome::Decoded(freedesktop::decode_themed_request(*req, fonts))),
+            Input::File(path, px) => decode_file_with_limits(&path, px, None, ImageLimits::new(), fonts, alive, on_ktx2),
             Input::FileLimited(limited) => {
                 let (path, px, limits) = *limited;
-                decode_file_with_limits(&path, px, None, limits, alive, on_ktx2)
+                decode_file_with_limits(&path, px, None, limits, fonts, alive, on_ktx2)
             }
             Input::FileScaled(scaled) => {
                 let (path, max_px, limits) = *scaled;
-                decode_file_with_limits(&path, max_px, Some(max_px), limits, alive, on_ktx2)
+                decode_file_with_limits(&path, max_px, Some(max_px), limits, fonts, alive, on_ktx2)
             }
             Input::FileResized(resized) => {
                 let (path, target, limits) = *resized;
@@ -590,9 +590,9 @@ impl Input {
                 };
                 if !alive() { return None; }
                 if has_svg_extension(&path) || is_svg(&bytes) {
-                    crate::scaled::decode_svg_resized_alive(&bytes, target, limits, alive).map(wrap)
+                    crate::scaled::decode_svg_resized_alive(&bytes, target, limits, fonts, alive).map(wrap)
                 } else {
-                    decode_resized_with_limits_alive(Arc::from(bytes), target, limits, alive).map(wrap)
+                    decode_alive(Arc::from(bytes), Some(target), limits, fonts, alive).map(wrap)
                 }
             }
             Input::Url(url, px) => {
@@ -600,7 +600,7 @@ impl Input {
                     Ok(p) => p,
                     Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                 };
-                Input::File(path, px).decode(alive).map(DecodeOutcome::Decoded)
+                Input::File(path, px).decode(fonts, alive).map(DecodeOutcome::Decoded)
             }
             #[cfg(test)]
             Input::Panic => panic!("decoder bug"),
@@ -610,7 +610,7 @@ impl Input {
                     return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(ImageError("test gate dropped".into())))));
                 }
                 if !alive() { return None; }
-                input.decode_with_ktx2_hook(alive, on_ktx2)
+                input.decode_with_ktx2_hook(fonts, alive, on_ktx2)
             }
             #[cfg(test)]
             Input::Hook(f) => Some(DecodeOutcome::Decoded(f())),
@@ -620,8 +620,8 @@ impl Input {
     /// `decode`, with a panic in a codec (a malformed file can still trip one) failing this
     /// image instead of unwinding the worker, which would leave it pending and fail every later one.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn decode_caught(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
-        match self.decode_caught_with_ktx2_hook(alive, &|_, _| crate::ktx2::Ktx2PreBodyDecision::DecodeBody)? {
+    pub(crate) fn decode_caught(self, fonts: &SvgFontSnapshot, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
+        match self.decode_caught_with_ktx2_hook(fonts, alive, &|_, _| crate::ktx2::Ktx2PreBodyDecision::DecodeBody)? {
             DecodeOutcome::Decoded(res) => Some(res),
             DecodeOutcome::Followed(_) => None,
         }
@@ -630,11 +630,12 @@ impl Input {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn decode_caught_with_ktx2_hook(
         self,
+        fonts: &SvgFontSnapshot,
         alive: &dyn Fn() -> bool,
         on_ktx2: &dyn Fn(crate::ktx2::Ktx2FileHeader, usize) -> crate::ktx2::Ktx2PreBodyDecision,
     ) -> Option<DecodeOutcome> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.decode_with_ktx2_hook(alive, on_ktx2)
+            self.decode_with_ktx2_hook(fonts, alive, on_ktx2)
         }))
         .unwrap_or_else(|panic| {
             let why = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
@@ -657,6 +658,7 @@ fn decode_file_with_limits(
     svg_px: u32,
     scaled_px: Option<u32>,
     limits: ImageLimits,
+    fonts: &SvgFontSnapshot,
     alive: &dyn Fn() -> bool,
     on_ktx2: &dyn Fn(crate::ktx2::Ktx2FileHeader, usize) -> crate::ktx2::Ktx2PreBodyDecision,
 ) -> Option<DecodeOutcome> {
@@ -674,11 +676,11 @@ fn decode_file_with_limits(
     };
     if !alive() { return None; }
     let res = if has_svg_extension(path) || is_svg(&bytes) {
-        svg_mip_chain_alive(&bytes, svg_px, limits, alive)?
+        svg_fonts::mip_chain_alive(&bytes, svg_px, limits, fonts, alive)?
     } else if let Some(max_px) = scaled_px {
-        decode_scaled_with_limits_alive(Arc::from(bytes), max_px, limits, alive)?
+        decode_alive(Arc::from(bytes), Some(ResizeTarget::max_square(max_px)), limits, fonts, alive)?
     } else {
-        decode_with_limits_alive(Arc::from(bytes), limits, alive)?
+        decode_alive(Arc::from(bytes), None, limits, fonts, alive)?
     };
     Some(DecodeOutcome::Decoded(res.map_err(DecodeFailure::from)))
 }

@@ -49,6 +49,7 @@ impl BlockedDecoders {
                 id[2] = i as u8;
                 let img = cache.request(
                     id,
+                    crate::cache::SvgFontSnapshot::empty(),
                     Input::Hook(Box::new(move || {
                         stx.send(()).ok();
                         rel_rx.recv().ok();
@@ -187,6 +188,7 @@ fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     let (release, gate) = mpsc::channel();
     let pending = cache.request(
         [0xA1; 32],
+        crate::cache::SvgFontSnapshot::empty(),
         Input::Gated(Box::new(Input::Rgba(4, 4, vec![255; 4 * 4 * 4].into())), gate),
     );
     assert_eq!(pending.decoded_bytes(), 0);
@@ -292,6 +294,7 @@ fn dropped_handle_skips_queued_decode_without_waking() {
 
     let img = cache.request(
         [0xD1; 32],
+        crate::cache::SvgFontSnapshot::empty(),
         Input::Hook(Box::new(move || {
             let _keep_guard = guard;
             decode_ran_c.store(true, Ordering::SeqCst);
@@ -407,6 +410,7 @@ fn animation_decode_stops_between_frames_when_handle_drops() {
     let guard = DropSignal(Some(done_tx));
     let img = cache.request(
         [0xD2; 32],
+        crate::cache::SvgFontSnapshot::empty(),
         Input::Gated(
             Box::new(Input::Hook(Box::new(move || {
                 let _keep_guard = guard;
@@ -432,6 +436,7 @@ fn decode_queue_pops_highest_recency_lifo_promotes_touched_skips_dead_and_ages()
         DecodeWork::Job(Job {
             target: JobTarget::Image(Arc::downgrade(state)),
             input: Input::Rgba(1, 1, vec![255, 255, 255, 255].into()),
+            svg_fonts: crate::cache::SvgFontSnapshot::empty(),
             waker: Arc::new(|| {}),
             ktx2_register: None,
         })
@@ -533,9 +538,9 @@ fn decode_workers_pop_newest_requested_job_first_across_scroll_burst() {
     let (g1_tx, g1_rx) = mpsc::channel();
     let (g2_tx, g2_rx) = mpsc::channel();
     let (g3_tx, g3_rx) = mpsc::channel();
-    let img_old = cache.request([0xF1; 32], make_hook(1, started.clone(), step_tx.clone(), g1_rx));
-    let img_mid = cache.request([0xF2; 32], make_hook(2, started.clone(), step_tx.clone(), g2_rx));
-    let img_new = cache.request([0xF3; 32], make_hook(3, started.clone(), step_tx, g3_rx));
+    let img_old = cache.request([0xF1; 32], crate::cache::SvgFontSnapshot::empty(), make_hook(1, started.clone(), step_tx.clone(), g1_rx));
+    let img_mid = cache.request([0xF2; 32], crate::cache::SvgFontSnapshot::empty(), make_hook(2, started.clone(), step_tx.clone(), g2_rx));
+    let img_new = cache.request([0xF3; 32], crate::cache::SvgFontSnapshot::empty(), make_hook(3, started.clone(), step_tx, g3_rx));
 
     // Releasing exactly one blocked worker drains jobs strictly one at a time in priority order.
     let one = blockers.releases.pop().expect("at least one worker");
@@ -603,6 +608,7 @@ fn reentrant_wait_inside_waker_and_pixel_subscriber_does_not_deadlock() {
     let (release, gate) = mpsc::channel();
     let img = cache.request(
         [0xE9; 32],
+        crate::cache::SvgFontSnapshot::empty(),
         Input::Gated(Box::new(Input::Rgba(2, 2, vec![255; 2 * 2 * 4].into())), gate),
     );
     *slot.lock().unwrap() = Some(img.clone());

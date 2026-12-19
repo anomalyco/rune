@@ -22,6 +22,7 @@ pub(crate) enum JobTarget {
 pub(crate) struct Job {
     pub(crate) target: JobTarget,
     pub(crate) input: Input,
+    pub(crate) svg_fonts: crate::cache::SvgFontSnapshot,
     pub(crate) waker: rune_core::Waker,
     pub(crate) ktx2_register: Option<Ktx2LevelRegister>,
 }

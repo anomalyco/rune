@@ -305,7 +305,7 @@ fn decode_jobs() {
                     }
                     crate::ktx2::Ktx2PreBodyDecision::DecodeBody
                 };
-                let Some(outcome) = job.input.decode_caught_with_ktx2_hook(&alive, &on_ktx2) else {
+                let Some(outcome) = job.input.decode_caught_with_ktx2_hook(&job.svg_fonts, &alive, &on_ktx2) else {
                     continue;
                 };
                 let Some(state) = state.upgrade() else {
@@ -356,7 +356,7 @@ fn decode_jobs() {
                 if !alive() {
                     continue;
                 }
-                match job.input.decode_caught(&alive) {
+                match job.input.decode_caught(&job.svg_fonts, &alive) {
                     Some(Ok(decoded)) => {
                         if target.store_mips_if_current(ticket, Arc::new(decoded)) {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
@@ -380,7 +380,7 @@ fn decode_jobs() {
                 if !alive() {
                     continue;
                 }
-                let Some(Ok(decoded)) = job.input.decode_caught(&alive) else {
+                let Some(Ok(decoded)) = job.input.decode_caught(&job.svg_fonts, &alive) else {
                     continue;
                 };
                 if decoded.motion.is_none() && decoded.is_non_empty() {
@@ -530,33 +530,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn decode_scaled(bytes: &[u8], max_px: u32) -> Result<Decoded, ImageError> {
-    decode_scaled_with_limits_alive(Arc::from(bytes), max_px, ImageLimits::new(), &|| true).expect("always alive")
+    decode_alive(Arc::from(bytes), Some(ResizeTarget::max_square(max_px)), ImageLimits::new(), &crate::cache::SvgFontSnapshot::empty(), &|| true).expect("always alive")
 }
 
-pub(crate) fn decode_with_limits_alive(
-    bytes: Arc<[u8]>,
-    limits: ImageLimits,
-    alive: &dyn Fn() -> bool,
-) -> Option<Result<Decoded, ImageError>> {
-    decode_alive(bytes, None, limits, alive)
-}
-
-pub(crate) fn decode_scaled_with_limits_alive(
-    bytes: Arc<[u8]>,
-    max_px: u32,
-    limits: ImageLimits,
-    alive: &dyn Fn() -> bool,
-) -> Option<Result<Decoded, ImageError>> {
-    decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), limits, alive)
-}
-
-pub(crate) fn decode_resized_with_limits_alive(
-    bytes: Arc<[u8]>,
-    resize: ResizeTarget,
-    limits: ImageLimits,
-    alive: &dyn Fn() -> bool,
-) -> Option<Result<Decoded, ImageError>> {
-    decode_alive(bytes, Some(resize), limits, alive)
+pub(crate) fn decode_with_limits_alive(bytes: Arc<[u8]>, limits: ImageLimits, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, ImageError>> {
+    decode_alive(bytes, None, limits, &crate::cache::SvgFontSnapshot::empty(), alive)
 }
 
 fn finish_rgba_decoded_alive(
@@ -589,10 +567,11 @@ fn finish_rgba_decoded_alive(
     }
 }
 
-fn decode_alive(
+pub(crate) fn decode_alive(
     bytes: Arc<[u8]>,
     resize: Option<ResizeTarget>,
     limits: ImageLimits,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     if !alive() { return None; }
@@ -614,9 +593,9 @@ fn decode_alive(
     }
     if is_svg(&bytes) {
         if let Some(target) = resize {
-            return crate::scaled::decode_svg_resized_alive(&bytes, target, limits, alive);
+            return crate::scaled::decode_svg_resized_alive(&bytes, target, limits, svg_fonts, alive);
         }
-        return crate::svg::svg_mip_chain_alive(&bytes, 0, limits, alive);
+        return crate::cache::svg_fonts::mip_chain_alive(&bytes, 0, limits, svg_fonts, alive);
     }
     let src_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
     if bmff::is_avif(&bytes) {
@@ -769,6 +748,7 @@ mod unwind_tests {
             id[1] = i as u8;
             let img = cache.request(
                 id,
+                crate::cache::SvgFontSnapshot::empty(),
                 Input::Hook(Box::new(|| crate::mips::mip_chain(1, 1, &[10, 20, 30, 255]).map_err(DecodeFailure::from))),
             );
             let (wtx, wrx) = mpsc::channel();
@@ -789,6 +769,7 @@ mod unwind_tests {
         }));
         let img = cache.request(
             [0xE8; 32],
+            crate::cache::SvgFontSnapshot::empty(),
             Input::Hook(Box::new(|| crate::mips::mip_chain(1, 1, &[40, 50, 60, 255]).map_err(DecodeFailure::from))),
         );
         assert!(

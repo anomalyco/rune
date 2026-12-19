@@ -101,7 +101,7 @@ fn decode_caught_panic_emits_image_decode_panic_diagnostic() {
         }
     });
 
-    let result = Input::Panic.decode_caught(&|| true);
+    let result = Input::Panic.decode_caught(&crate::cache::SvgFontSnapshot::empty(), &|| true);
     assert!(matches!(result, Some(Err(_))));
 
     let list = rune_core::sync::lock_unpoisoned(&seen);

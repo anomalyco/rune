@@ -683,3 +683,210 @@ fn rejects_empty_invalid_over_budget_fonts_and_respects_image_limits() {
     assert_eq!((w, h), (64, 64));
     assert!(count_opaque_red_pixels(&rgba) > 50);
 }
+
+#[test]
+fn default_svg_fonts_hash_is_deterministic_and_domain_separated() {
+    let font_a = make_synthetic_ttf("HashFontA", 400, (100, 0, 300, 600));
+    let font_b = make_synthetic_ttf("HashFontB", 400, (150, 0, 350, 600));
+
+    assert!(
+        SvgRasterOptions::new(0)
+            .build_default_svg_fonts()
+            .expect("empty options succeed")
+            .is_none()
+    );
+    assert!(
+        SvgRasterOptions::new(0)
+            .fallback_family("HashFontA")
+            .build_default_svg_fonts()
+            .expect("fallback without font blobs clears to None")
+            .is_none()
+    );
+
+    let a1 = SvgRasterOptions::new(0)
+        .font_bytes(font_a.clone())
+        .fallback_family("HashFontA")
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let a2 = SvgRasterOptions::new(64)
+        .font_bytes(font_a.clone())
+        .fallback_family("  HashFontA  ")
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let a_no_fb = SvgRasterOptions::new(0)
+        .font_bytes(font_a.clone())
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let a_other_fb = SvgRasterOptions::new(0)
+        .font_bytes(font_a.clone())
+        .fallback_family("HashFontB")
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let ab = SvgRasterOptions::new(0)
+        .font_bytes(font_a.clone())
+        .font_bytes(font_b.clone())
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    let ba = SvgRasterOptions::new(0)
+        .font_bytes(font_b)
+        .font_bytes(font_a)
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+
+    assert_ne!(a1.hash(), super::options::NO_SVG_FONTS_HASH);
+    assert_eq!(a1.hash(), a2.hash(), "max_side and whitespace around fallback do not change hash");
+    assert_ne!(a1.hash(), a_no_fb.hash());
+    assert_ne!(a1.hash(), a_other_fb.hash());
+    assert_ne!(ab.hash(), ba.hash(), "font blob ordering affects digest");
+}
+
+#[test]
+fn build_default_from_slices_skips_invalid_and_matches_options_hash() {
+    let valid = make_synthetic_ttf("SeedFont", 400, (100, 0, 350, 700));
+    assert!(super::options::build_default_from_slices(&[], Some("SeedFont")).is_none());
+    assert!(
+        super::options::build_default_from_slices(&[b"", b"not-a-font"], Some("SeedFont"))
+            .is_none()
+    );
+
+    let seeded = super::options::build_default_from_slices(
+        &[b"", b"wOF2-unsupported", &valid, b"corrupt"],
+        Some("SeedFont"),
+    )
+    .expect("valid slice survives alongside invalid blobs");
+    let expected = SvgRasterOptions::new(0)
+        .font_bytes(valid.clone())
+        .fallback_family("SeedFont")
+        .build_default_svg_fonts()
+        .unwrap()
+        .unwrap();
+    assert_eq!(seeded.hash(), expected.hash());
+
+    // Extra blobs beyond MAX_SVG_FONT_BLOBS are silently skipped rather than rejected.
+    let many: Vec<&[u8]> = vec![valid.as_slice(); MAX_SVG_FONT_BLOBS + 4];
+    let capped = super::options::build_default_from_slices(&many, Some("SeedFont"))
+        .expect("over-cap slice list keeps first MAX_SVG_FONT_BLOBS faces");
+    assert!(!capped.font_set().is_empty());
+}
+
+#[test]
+fn compiled_svg_cache_separates_entries_by_fonts_hash() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+        <text x="8" y="48" font-size="32" fill="#ff0000">A</text>
+    </svg>"##;
+    let limits = ImageLimits::new();
+    let base_key = super::CompiledSvgKey {
+        bytes_hash: *rune_core::blake3::hash(svg).as_bytes(),
+        fonts_hash: super::options::NO_SVG_FONTS_HASH,
+        bytes_len: svg.len(),
+        max_side: limits.max_side(),
+        max_pixels: limits.max_pixels(),
+        max_alloc_bytes: limits.max_alloc(),
+        decode_rasters: true,
+    };
+    let font_key = super::CompiledSvgKey {
+        fonts_hash: [0x5Au8; 32],
+        ..base_key
+    };
+    let opts = super::build_options(limits, true, None);
+    let compiled = Arc::new(rune_svg::compile_svg(svg, &opts).expect("compile"));
+    let mut cache = super::CompiledSvgCache::default();
+    cache.insert(base_key, Arc::clone(&compiled));
+    assert!(cache.get(base_key).is_some());
+    assert!(cache.get(font_key).is_none());
+}
+
+#[test]
+fn svg_font_snapshot_pins_decode_and_reload_against_different_snapshots() {
+    use crate::cache::SvgFontSnapshot;
+    use crate::gpu_only::ReloadInput;
+    use crate::image::Input;
+    use crate::mips::ResizeTarget;
+    use crate::place::SurfaceFit;
+
+    let narrow = make_synthetic_ttf("SnapFontNarrow", 400, (100, 0, 220, 700));
+    let wide = make_synthetic_ttf("SnapFontWide", 400, (50, 0, 850, 700));
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+        <text x="4" y="52" font-family="sans-serif" font-size="48" fill="#ff0000">A</text>
+    </svg>"##;
+
+    let snap_a = SvgFontSnapshot::from_default(
+        SvgRasterOptions::new(0)
+            .font_bytes(narrow)
+            .fallback_family("SnapFontNarrow")
+            .build_default_svg_fonts()
+            .unwrap(),
+    );
+    let snap_b = SvgFontSnapshot::from_default(
+        SvgRasterOptions::new(0)
+            .font_bytes(wide)
+            .fallback_family("SnapFontWide")
+            .build_default_svg_fonts()
+            .unwrap(),
+    );
+    let snap_empty = SvgFontSnapshot::empty();
+
+    let mut hash_a = rune_core::blake3::Hasher::new();
+    let mut hash_b = rune_core::blake3::Hasher::new();
+    snap_a.mix_hash(&mut hash_a);
+    snap_b.mix_hash(&mut hash_b);
+    assert_ne!(hash_a.finalize().as_bytes(), hash_b.finalize().as_bytes());
+
+    let limits = ImageLimits::new();
+    let (_, _, _, pm_a) = super::svg_pixmap_with_fonts(svg, 64, limits, &snap_a).unwrap();
+    let (_, _, _, pm_b) = super::svg_pixmap_with_fonts(svg, 64, limits, &snap_b).unwrap();
+    let ink_a = count_opaque_red_pixels(&pm_a.into_straight_rgba());
+    let ink_b = count_opaque_red_pixels(&pm_b.into_straight_rgba());
+    assert!(ink_b > ink_a && ink_a > 0, "wide ({ink_b}) > narrow ({ink_a}) > 0");
+
+    // Decoding under snap_a after snap_b warmed COMPILED_SVG_CACHE still renders snap_a's ink.
+    let dec_a = Input::Svg(Arc::from(svg.as_slice()), 64)
+        .decode(&snap_a, &|| true)
+        .expect("alive")
+        .ok()
+        .expect("decode under snap_a");
+    let (_, _, rgba_a) = crate::readback::decoded_to_rgba(&dec_a).unwrap();
+    let dec_ink_a = count_opaque_red_pixels(&rgba_a);
+    assert!(dec_ink_a > 0 && dec_ink_a < ink_b, "snap_a decoded ink ({dec_ink_a}) must stay distinct from snap_b ({ink_b})");
+
+    // Decoding under snap_empty renders zero text pixels.
+    let dec_empty = Input::Encoded(Arc::from(svg.as_slice()))
+        .decode(&snap_empty, &|| true)
+        .expect("alive")
+        .ok()
+        .expect("decode under snap_empty");
+    let (_, _, rgba_empty) = crate::readback::decoded_to_rgba(&dec_empty).unwrap();
+    assert_eq!(count_non_transparent_pixels(&rgba_empty), 0);
+
+    // Resized SVG decode honors the captured snapshot directly.
+    let dec_resized = crate::scaled::decode_svg_resized_alive(
+        svg,
+        ResizeTarget::exact(64, 64, SurfaceFit::Fit),
+        limits,
+        &snap_a,
+        &|| true,
+    )
+    .expect("alive")
+    .expect("resized decode under snap_a");
+    let (_, _, rgba_resized) = crate::readback::decoded_to_rgba(&dec_resized).unwrap();
+    assert_eq!(count_opaque_red_pixels(&rgba_resized), dec_ink_a);
+
+    // GPU-only reload preserves snap_a when paired with ReloadSpec.svg_fonts.
+    let gpu_limits = limits.with_gpu_only(true);
+    let orig = Input::SvgLimited(Box::new((Arc::from(svg.as_slice()), 64, gpu_limits)));
+    let reload = ReloadInput::from_input(&orig).expect("gpu_only SVG captures ReloadInput");
+    let reloaded = reload
+        .into_input()
+        .decode(&snap_a, &|| true)
+        .expect("alive")
+        .ok()
+        .expect("reloaded decode under snap_a");
+    let (_, _, rgba_reloaded) = crate::readback::decoded_to_rgba(&reloaded).unwrap();
+    assert_eq!(rgba_reloaded, rgba_a);
+}

@@ -562,11 +562,16 @@ pub(crate) fn web_resize_target(
 /// Computes the SVG rasterization longest-side target for `resize`, covering both axes on
 /// `SurfaceFit::Fill` / `SurfaceFit::Stretch` and fitting inside the target box on
 /// `SurfaceFit::Fit`.
-fn svg_target_px(bytes: &[u8], target: crate::mips::ResizeTarget, limits: ImageLimits) -> u32 {
+fn svg_target_px(
+    bytes: &[u8],
+    target: crate::mips::ResizeTarget,
+    limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
+) -> u32 {
     if !target.preserve_intrinsic {
         return target.max_px();
     }
-    let Ok((iw, ih)) = crate::svg::svg_preflight_dimensions(bytes, limits) else {
+    let Ok((iw, ih)) = crate::cache::svg_fonts::preflight_dimensions(bytes, limits, fonts) else {
         return target.max_px();
     };
     if iw == 0 || ih == 0 {
@@ -590,11 +595,12 @@ pub(crate) fn decode_svg_resized_alive(
     bytes: &[u8],
     target: crate::mips::ResizeTarget,
     limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<crate::Decoded, ImageError>> {
-    let svg_px = svg_target_px(bytes, target, limits);
+    let svg_px = svg_target_px(bytes, target, limits, fonts);
     let (mut w, mut h, intrinsic, mut rgba) =
-        match crate::svg::svg_rgba_with_size_and_limits(bytes, svg_px, limits) {
+        match crate::cache::svg_fonts::rgba_with_size_and_limits(bytes, svg_px, limits, fonts) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };

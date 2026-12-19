@@ -553,6 +553,7 @@ fn compiled_svg_cache_hits_across_resizes_and_clears_on_rest() {
     );
     let key = super::CompiledSvgKey {
         bytes_hash: *rune_core::blake3::hash(svg).as_bytes(),
+        fonts_hash: [0u8; 32],
         bytes_len: svg.len(),
         max_side: limits.max_side(),
         max_pixels: limits.max_pixels(),

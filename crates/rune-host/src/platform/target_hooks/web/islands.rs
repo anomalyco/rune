@@ -133,6 +133,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         live_wake: Waker,
     ) -> Self {
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
+        crate::app::runtime_init::seed_default_svg_fonts(defaults.fonts, defaults.families);
         let mut core = RuntimeCore::new(viewport, env, text);
         core.enable_motion_needs_cause();
         core.set_live_waker(live_wake);

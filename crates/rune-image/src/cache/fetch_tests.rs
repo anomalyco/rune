@@ -433,6 +433,7 @@ fn fetch_queue_aging_uses_immutable_enqueued_seq_even_when_touched() {
                 fetcher: Box::new(|_| Err(ImageError("unused".into()))),
                 max_px: None,
                 limits: ImageLimits::new(),
+                svg_fonts: super::SvgFontSnapshot::empty(),
             },
             waker: Arc::clone(&waker),
             enqueued_seq: 0,

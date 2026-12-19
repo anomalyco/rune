@@ -104,6 +104,11 @@ impl ImageCache {
     }
 
     #[inline]
+    pub fn set_default_svg_fonts(_options: &crate::SvgRasterOptions) -> Result<(), ImageError> {
+        Err(ImageError("SVG images need rune's `svg` feature".into()))
+    }
+
+    #[inline]
     pub fn rgba(&self, _width: u32, _height: u32, _bytes: impl Into<Arc<[u8]>>) -> Image {
         Image::disabled()
     }
