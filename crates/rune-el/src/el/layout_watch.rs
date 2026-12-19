@@ -517,7 +517,7 @@ impl El {
     #[track_caller]
     pub fn on_drawn_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_drawn_layout_inner(
-            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            super::handlers::zst_cache::cached_drawn_layout_tx::<S, _>(f),
             #[cfg(debug_assertions)]
             std::panic::Location::caller(),
         )

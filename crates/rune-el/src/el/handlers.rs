@@ -501,3 +501,7 @@ impl El {
         self
     }
 }
+
+pub(crate) mod zst_cache;
+#[cfg(test)]
+mod zst_cache_tests;

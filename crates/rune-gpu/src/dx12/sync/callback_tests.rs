@@ -11,7 +11,7 @@ use crate::types::{
     MapMode, PollStatus, PollType, RequestAdapterOptions, SubmissionIndex,
 };
 
-use super::{PendingMapCallback, PendingWorkCallback};
+use super::{PendingMapCallback, PendingMapKind, PendingWorkCallback};
 
 fn open_warp_device() -> (Dx12Instance, Dx12Device, Dx12Queue) {
     let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
@@ -64,7 +64,7 @@ fn submit_drains_ready_callbacks_outside_locks_and_skips_locks_when_empty() {
     let reentrant_queue = queue.clone();
     sync.push_map_callback(PendingMapCallback {
         submission: done_serial,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             assert!(sync_map.submit_lock.try_lock().is_ok());
             assert!(sync_map.reap_lock.try_lock().is_ok());
@@ -74,7 +74,7 @@ fn submit_drains_ready_callbacks_outside_locks_and_skips_locks_when_empty() {
             reentrant_queue
                 .submit(std::iter::empty())
                 .expect("reentrant submit inside map callback");
-        }),
+        })),
     });
 
     let sync_work = Arc::clone(sync);
@@ -93,10 +93,10 @@ fn submit_drains_ready_callbacks_outside_locks_and_skips_locks_when_empty() {
     let log_future_map = Arc::clone(&log);
     sync.push_map_callback(PendingMapCallback {
         submission: future_serial,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             log_future_map.lock().unwrap().push("future_map");
-        }),
+        })),
     });
 
     let log_future_work = Arc::clone(&log);
@@ -238,10 +238,10 @@ fn published_serial_gates_concurrent_callback_dispatch() {
     let log_m2 = Arc::clone(&log);
     sync.push_map_callback(PendingMapCallback {
         submission: s2,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             log_m2.lock().unwrap().push("m2");
-        }),
+        })),
     });
 
     assert!(sync.try_drain_completed_callbacks());
@@ -281,16 +281,16 @@ fn panic_in_callback_requeues_remaining_callbacks_without_stranding() {
 
     sync.push_map_callback(PendingMapCallback {
         submission: s1,
-        callback: Box::new(|_| panic!("boom in first map callback")),
+        kind: PendingMapKind::Callback(Box::new(|_| panic!("boom in first map callback"))),
     });
     let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
     let log_m2 = Arc::clone(&log);
     sync.push_map_callback(PendingMapCallback {
         submission: s2,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             log_m2.lock().unwrap().push("m2");
-        }),
+        })),
     });
     let log_w2 = Arc::clone(&log);
     sync.push_work_callback(PendingWorkCallback {
@@ -338,10 +338,10 @@ fn on_submitted_work_done_respects_pending_maps_and_active_retire_guards() {
     let log_map = Arc::clone(&log);
     sync.push_map_callback(PendingMapCallback {
         submission: serial,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             log_map.lock().unwrap().push("map");
-        }),
+        })),
     });
     let log_work = Arc::clone(&log);
     queue.on_submitted_work_done(move || log_work.lock().unwrap().push("work"));
@@ -391,21 +391,21 @@ fn recursive_drain_inside_map1_runs_work_after_map2_without_reentrant_poll_spin(
     let sync_m1 = Arc::clone(sync);
     sync.push_map_callback(PendingMapCallback {
         submission: s1,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             log_m1.lock().unwrap().push("map1");
             q_m1.on_submitted_work_done(move || log_w.lock().unwrap().push("work"));
             // Recursive drain while this batch is active must NOT dispatch `work` ahead of `map2`.
             sync_m1.try_drain_completed_callbacks();
             assert_eq!(*log_m1.lock().unwrap(), vec!["map1"]);
-        }),
+        })),
     });
 
     let log_m2 = Arc::clone(&log);
     let dev_m2 = device.clone();
     sync.push_map_callback(PendingMapCallback {
         submission: s2,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             // Reentrant Wait on the active dispatcher thread must exit immediately (not spin)
             // while `work` remains queued for the post-batch follow-up drain.
@@ -417,7 +417,7 @@ fn recursive_drain_inside_map1_runs_work_after_map2_without_reentrant_poll_spin(
                 .expect("reentrant poll must not time out");
             assert_eq!(status, PollStatus::WaitSucceeded);
             log_m2.lock().unwrap().push("map2");
-        }),
+        })),
     });
 
     assert!(sync.try_drain_completed_callbacks());

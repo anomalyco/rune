@@ -167,7 +167,7 @@ fn in_flight_entries_before_fence_completion_are_never_recycled_or_dropped_by_tr
         .unwrap_or_else(|e| e.into_inner())
         .push_back(super::InFlightSubmission {
             serial: pending_serial,
-            buffers: vec![pending_cb],
+            buffers: std::iter::once(pending_cb).collect(),
         });
 
     // Reaping before `pending_serial` must not retire or recycle the in-flight entry.

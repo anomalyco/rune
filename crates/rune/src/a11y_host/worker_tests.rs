@@ -13,38 +13,40 @@ use crate::a11y_host::worker::{
 };
 
 #[derive(Default)]
+struct GateState {
+    entered: usize,
+    open: bool,
+}
+
+#[derive(Default)]
 struct Gate {
-    open: Mutex<bool>,
-    entered: Mutex<usize>,
+    state: Mutex<GateState>,
     cv: Condvar,
 }
 
 impl Gate {
     fn wait_until_entered(&self, target: usize) {
-        let mut g = self.entered.lock().unwrap();
-        while *g < target {
-            let (next, res) = self.cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+        let mut state = self.state.lock().unwrap();
+        while state.entered < target {
+            let (next, res) = self.cv.wait_timeout(state, Duration::from_secs(5)).unwrap();
             assert!(!res.timed_out(), "timed out waiting for worker to enter gate {target}");
-            g = next;
+            state = next;
         }
     }
 
     fn release(&self) {
-        *self.open.lock().unwrap() = true;
+        self.state.lock().unwrap().open = true;
         self.cv.notify_all();
     }
 
     fn pass(&self) {
-        {
-            let mut g = self.entered.lock().unwrap();
-            *g += 1;
-            self.cv.notify_all();
-        }
-        let mut open = self.open.lock().unwrap();
-        while !*open {
-            let (next, res) = self.cv.wait_timeout(open, Duration::from_secs(5)).unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.entered += 1;
+        self.cv.notify_all();
+        while !state.open {
+            let (next, res) = self.cv.wait_timeout(state, Duration::from_secs(5)).unwrap();
             assert!(!res.timed_out(), "timed out waiting for test gate release");
-            open = next;
+            state = next;
         }
     }
 }

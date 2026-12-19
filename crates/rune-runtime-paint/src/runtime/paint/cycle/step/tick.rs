@@ -115,10 +115,10 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
         if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }
-        // A passive `El::shape_with_rev` bump splices in place as `loop_step` does, but `Rewind`
-        // records a tick unchanged, so only an ordinary frame may move the tape.
+        // A passive `El::shape_with_rev` bump splices in place as `loop_step` does; `Rewind`
+        // records only `(x, y, w, h, opacity)` per keyed node, which a fixed-arity leaf splice
+        // leaves unchanged (`rewind_can_record_unchanged` above, `record_cycle_rewind` below).
         let shape_plan = if self.has_dirty_shape_for_mode() {
-            if self.motion.has_rewind() { return false; }
             match crate::runtime::paint::hooks::plan_loop_shape_splices(self) {
                 Ok(plan) => Some(plan),
                 Err(_) => return false,

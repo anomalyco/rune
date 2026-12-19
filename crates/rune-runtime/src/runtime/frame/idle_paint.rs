@@ -451,8 +451,7 @@ impl RuntimeCore {
     /// image, versioned shape, or scene node changed, avoiding a full `RuntimeCore::build` walk.
     fn try_skip_direct_live_fill_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
         let mode = self.paint.passive_shape_mode;
-        if self.motion.rewind_recording()
-            || !self.images.all_shown_current()
+        if !self.images.all_shown_current()
             || !matches!(
                 mode,
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
@@ -475,6 +474,12 @@ impl RuntimeCore {
             self.schedule_wakes([after]);
         }
         self.motion.set_anim_sources(0);
+        self.motion.record_rewind_unchanged(
+            self.clock,
+            self.viewport,
+            &self.tree.nodes,
+            &self.paint,
+        );
         let next_stamp = self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix));
         hooks::paint::set_idle_stamp(&mut self.paint, Some(next_stamp));
         IdleBuildSkip::Skipped { animating: false }

@@ -11,6 +11,54 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
     [rect[0] + d[0], rect[1] + d[1], rect[2] + d[0], rect[3] + d[1]]
 }
 
+#[inline(always)]
+fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
+    if idx == 0 {
+        Some(&InhCold::DEFAULT)
+    } else {
+        inh_cold.get(idx as usize - 1)
+    }
+}
+
+/// True when two siblings' recorded outgoing `InhCold` entries agree bit-for-bit on every field
+/// read by `shift::plan`, `copy_shifted_or_siblings`, or `replay::rebase_shifted_metadata` across
+/// a coalesced sibling run. Per-row fields such as `group_rect` (`.hover(...)` / `.hover_group()`)
+/// and rigid-local `snap_parent` may differ because `replay` shifts or preserves each node's own
+/// `old_cold` entry independently.
+#[inline(always)]
+#[doc(hidden)] pub fn shift_cold_compatible(a: &InhCold, b: &InhCold) -> bool {
+    a.snap_layer == b.snap_layer
+        && a.snap_shift_int == b.snap_shift_int
+        && a.rigid_gliding == b.rigid_gliding
+        && a.in_scroll == b.in_scroll
+        && a.group_hidden == b.group_hidden
+        && a.first_fade.to_bits() == b.first_fade.to_bits()
+        && a.snap_phase.to_bits() == b.snap_phase.to_bits()
+        && a.snap_phase_err.to_bits() == b.snap_phase_err.to_bits()
+        && a.snap_phase_exact.to_bits() == b.snap_phase_exact.to_bits()
+        && a.scroll_dy_err.to_bits() == b.scroll_dy_err.to_bits()
+        && a.scroll_rigid_err.to_bits() == b.scroll_rigid_err.to_bits()
+        && a.rigid_corr[0].to_bits() == b.rigid_corr[0].to_bits()
+        && a.rigid_corr[1].to_bits() == b.rigid_corr[1].to_bits()
+        && contain::opt_f32_bits_eq(a.growth_bottom, b.growth_bottom)
+        && a.fade.map(f32::to_bits) == b.fade.map(f32::to_bits)
+        && a.paint_fade.map(f32::to_bits) == b.paint_fade.map(f32::to_bits)
+        && a.fade_origin.map(f32::to_bits) == b.fade_origin.map(f32::to_bits)
+        && a.paint_fade_origin.map(f32::to_bits) == b.paint_fade_origin.map(f32::to_bits)
+        && a.snap_steady.map(f32::to_bits) == b.snap_steady.map(f32::to_bits)
+        && a.snap_contain.map(f32::to_bits) == b.snap_contain.map(f32::to_bits)
+}
+
+/// Resolves 1-based `Inh::cold` indices (`0` = [`InhCold::DEFAULT`]) against `inh_cold` and checks
+/// [`shift_cold_compatible`], failing closed on out-of-bounds indices.
+#[inline(always)]
+#[doc(hidden)] pub fn shift_cold_indices_compatible(inh_cold: &[InhCold], first: u32, next: u32) -> bool {
+    let (Some(a), Some(b)) = (cold_or_default(inh_cold, first), cold_or_default(inh_cold, next)) else {
+        return false;
+    };
+    shift_cold_compatible(a, b)
+}
+
 /// Copies scroll-shifted subtree `i..first_end` (from `o`), greedily coalescing immediately
 /// following contiguous clean siblings under the same parent when safe, or delegating to
 /// [`copy_shifted`] otherwise. Returns one past the last copied node index.
@@ -65,13 +113,21 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
         copy_shifted(rt, i, o, first_end, plan, glyph_count);
         return first_end;
     };
+    let n = rt.tree.nodes.len();
+    if first_end >= n
+        || rt.tree.nodes[first_end].parent() != Some(parent)
+        || (tree_order
+            && rt.paint.layer_paint_order.get(order_pos + (first_end - i)).copied()
+                != Some(first_end as u32))
+    {
+        copy_shifted(rt, i, o, first_end, plan, glyph_count);
+        return first_end;
+    }
     let parent_inh = rt.paint.inh_scratch[parent];
     if parent_inh.cold != 0 && rt.paint.inh_cold_of(&parent_inh).first_fade < 1.0 {
         copy_shifted(rt, i, o, first_end, plan, glyph_count);
         return first_end;
     }
-
-    let n = rt.tree.nodes.len();
     let s = rt.env.scale;
     let first_sub_err = rt.virtual_child_sub_err(i);
     let is_int_shift = plan.shift_x == plan.shift_x.trunc() && plan.shift_y == plan.shift_y.trunc();
@@ -212,14 +268,14 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
             || sr_next.contain != 0
             || (sr_next.flags & HAS_OUTLINE_GLYPH) != 0
             || k.prev_origin_of(sr_next).map(f32::to_bits) != first_origin_bits
-            || rt.scene.presented(node_next.id).is_none()
         {
             break;
         }
         let next_old_h = k.inh[next_o];
-        if next_old_h.cold != first_old_h.cold
-            || !f32_same(next_old_h.dy, first_old_h.dy)
+        if !f32_same(next_old_h.dy, first_old_h.dy)
             || !f32_same(next_old_h.rigid[1], first_old_h.rigid[1])
+            || (next_old_h.cold != first_old_h.cold
+                && !shift_cold_indices_compatible(&k.inh_cold, first_old_h.cold, next_old_h.cold))
             || (plan.has_scroll_err && (sr_next.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)
             || (!is_int_shift
                 && ((sr_next.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0
@@ -227,6 +283,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
             || ((sr_next.extra_flags & HAS_SUB_HALF_PX) != 0
                 && (plan.shift_x != plan.ddx_px || plan.shift_y != plan.ddy_px))
             || (block_atlas_glide && (sr_next.flags & HAS_ATLAS_GLYPH) != 0)
+            || rt.scene.presented(node_next.id).is_none()
         {
             break;
         }
@@ -240,6 +297,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
         }
         if plan.mode == ShiftMode::Offscreen {
             if (sr_next.flags & ANY_SEEN) != 0
+                || (!group_rect_rigid && (sr_next.flags & INNER_GROUP_HIDDEN) != 0)
                 || !offscreen_still_hidden(
                     rt, next, r_next, sr_next, plan.outer_paint_clip, cur_vp, vp_edges, plan.fade_origin_changed, plan.ddx_px, plan.ddy_px,
                 )
