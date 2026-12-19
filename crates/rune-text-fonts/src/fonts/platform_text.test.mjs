@@ -539,3 +539,112 @@ test('measureRun preserves decreasing short-word prefixes and tracks outIdx acro
         else delete globalThis.OffscreenCanvas;
     }
 });
+
+test('measureRun with 1-grapheme spans matches isolated rasterizeBatch widths under CJK chws narrowing', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const narrowed = new Map([
+        ['（主', 24],
+        ['點）', 24],
+        ['點）：', 40],
+        ['）：', 24],
+    ]);
+    const measured = [];
+    const draws = [];
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        fillStyle: '',
+        measureText(text) {
+            measured.push(text);
+            const width = narrowed.get(text) ?? text.length * 16;
+            return {
+                width,
+                actualBoundingBoxLeft: 0,
+                actualBoundingBoxRight: width,
+                actualBoundingBoxAscent: 14,
+                actualBoundingBoxDescent: 2,
+            };
+        },
+        clearRect() { draws.length = 0; },
+        fillText(text, x, y) { draws.push({ text, x, y }); },
+        getImageData(_x, _y, w, h) {
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (const d of draws) {
+                const px = Math.max(0, Math.min(w - 1, Math.floor(d.x)));
+                const off = px * 4;
+                data[off] = 255;
+                data[off + 1] = 255;
+                data[off + 2] = 255;
+                data[off + 3] = 220;
+            }
+            return { data };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const font = '400 16px system-ui, sans-serif';
+        const text = '（主論點）：';
+
+        // Contextual prefix spans under `chws` narrow `（主` to 24px (leaving only 8px for `主`).
+        const prefixWidths = measureRun(
+            font,
+            text,
+            false,
+            'zh-Hant',
+            new Uint32Array([0, 2, 2, 2, 3, 1, 3, 6, 3]),
+            new Uint32Array([1, 2, 1, 1, 2, 3]),
+        );
+        assert.deepEqual(Array.from(prefixWidths), [16, 24, 16, 16, 24, 40]);
+
+        // Batched 1-grapheme spans measure every grapheme in isolation (matching `rasterizeBatch`).
+        measured.length = 0;
+        const isoWidths = measureRun(
+            font,
+            text,
+            false,
+            'zh-Hant',
+            new Uint32Array([0, 1, 1, 1, 2, 1, 2, 3, 1, 3, 4, 1, 4, 5, 1, 5, 6, 1]),
+            new Uint32Array([1, 1, 1, 1, 1, 1]),
+        );
+        assert.deepEqual(Array.from(isoWidths), [16, 16, 16, 16, 16, 16]);
+        assert.deepEqual(measured, ['（', '主', '論', '點', '）', '：']);
+
+        const packed = rasterizeBatch(
+            font,
+            false,
+            'zh-Hant',
+            text,
+            new Uint32Array([1, 2, 3, 4, 5, 6]),
+            new Float64Array(6),
+        );
+        const view = new DataView(packed.buffer);
+        let off = 0;
+        for (let i = 0; i < 6; i++) {
+            const w = view.getInt32(off, true);
+            const h = view.getInt32(off + 4, true);
+            const left = view.getInt32(off + 8, true);
+            const color = view.getInt32(off + 16, true);
+            off += 20;
+            assert.equal(color, 0);
+            assert.equal(left, -1);
+            assert.equal(w - 2, isoWidths[i], `glyph ${i} isolated raster width matches advance`);
+            off += w * h;
+        }
+        assert.equal(off, packed.length);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});

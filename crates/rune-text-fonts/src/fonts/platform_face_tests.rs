@@ -1,4 +1,4 @@
-use super::{CachedWidths, SCRATCH_CAP, ShapeScratchGuard, UnitPlan, WidthSource};
+use super::{CachedWidths, SCRATCH_CAP, ShapeScratchGuard, UnitMode, UnitPlan, WidthSource};
 
 #[test]
 fn shape_scratch_reuses_and_trims_capacity_across_reentry() {
@@ -25,7 +25,7 @@ fn shape_scratch_reuses_and_trims_capacity_across_reentry() {
                 first: 0,
                 last: 0,
                 inked: 1,
-                word_widths: Some(WidthSource::Measured(i)),
+                mode: UnitMode::Prefix(WidthSource::Measured(i)),
             });
             s.spans.push(i as u32);
             s.prefix_ends.push(i as u32);
