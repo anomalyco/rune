@@ -15,13 +15,13 @@ use crate::runtime::CGPoint;
 use crate::runtime::{CGAffineTransform, CGFloat, CGRect, CGSize};
 
 use super::sys::{
-    CTFont, CTFontCopyAttribute, CTFontCopyDefaultCascadeListForLanguages, CTFontCopyDisplayName,
-    CTFontCopyFamilyName, CTFontCopyFontDescriptor, CTFontCopyFullName, CTFontCopyPostScriptName,
-    CTFontCopyTraits, CTFontCopyVariationAxes, CTFontCreateCopyWithAttributes,
-    CTFontCreateCopyWithFamily, CTFontCreateCopyWithSymbolicTraits, CTFontCreateForString,
-    CTFontCreateForStringWithLanguage, CTFontCreateUIFontForLanguage,
-    CTFontCreateWithFontDescriptor, CTFontCreateWithName, CTFontDescriptor,
-    CTFontGetAdvancesForGlyphs, CTFontGetAscent, CTFontGetBoundingBox,
+    CTFont, CTFontCopyAttribute, CTFontCopyAvailableTables,
+    CTFontCopyDefaultCascadeListForLanguages, CTFontCopyDisplayName, CTFontCopyFamilyName,
+    CTFontCopyFontDescriptor, CTFontCopyFullName, CTFontCopyPostScriptName, CTFontCopyTraits,
+    CTFontCopyVariationAxes, CTFontCreateCopyWithAttributes, CTFontCreateCopyWithFamily,
+    CTFontCreateCopyWithSymbolicTraits, CTFontCreateForString, CTFontCreateForStringWithLanguage,
+    CTFontCreateUIFontForLanguage, CTFontCreateWithFontDescriptor, CTFontCreateWithName,
+    CTFontDescriptor, CTFontGetAdvancesForGlyphs, CTFontGetAscent, CTFontGetBoundingBox,
     CTFontGetBoundingRectsForGlyphs, CTFontGetCapHeight, CTFontGetDescent, CTFontGetGlyphCount,
     CTFontGetGlyphsForCharacters, CTFontGetLeading, CTFontGetMatrix, CTFontGetSize,
     CTFontGetSlantAngle, CTFontGetSymbolicTraits, CTFontGetTypeID, CTFontGetUnderlinePosition,
@@ -29,7 +29,10 @@ use super::sys::{
 };
 #[cfg(feature = "core-graphics")]
 use super::sys::{CTFontCopyGraphicsFont, CTFontCreatePathForGlyph, CTFontDrawGlyphs};
-use super::types::{CGGlyph, CTFontOrientation, CTFontSymbolicTraits, CTFontUIFontType};
+use super::types::{
+    CGGlyph, CTFontOrientation, CTFontSymbolicTraits, CTFontTableOptions, CTFontUIFontType,
+    has_supported_outline_tags,
+};
 
 fn check_string_range(utf16_len: usize, range: CFRange) {
     assert!(
@@ -273,6 +276,33 @@ impl CTFont {
         let raw = unsafe { CTFontCopyVariationAxes(ptr::from_ref(self)) };
         // SAFETY: `raw` is `+1` retained per the Copy Rule.
         unsafe { CfRef::from_create_rule(raw) }
+    }
+
+    /// Copies the font's available SFNT table tags (`CTFontCopyAvailableTables`).
+    ///
+    /// Each element of the returned `CFArray` is a raw `CTFontTableTag` cast directly to
+    /// `const void *` (not a CoreFoundation object pointer); inspect entries with
+    /// `CFArray::get_raw` and do not pass them to `CFGetTypeID` or `CfRef`.
+    #[inline]
+    pub fn copy_available_tables(&self, options: CTFontTableOptions) -> Option<CfRef<CFArray>> {
+        // SAFETY: `self` is valid and `options` is a `CTFontTableOptions` bitfield.
+        let raw = unsafe { CTFontCopyAvailableTables(ptr::from_ref(self), options) };
+        // SAFETY: `raw` is `+1` retained per the Copy Rule (nullable when absent); `CfRef`
+        // releases it with `CFRelease` on drop.
+        unsafe { CfRef::from_create_rule(raw) }
+    }
+
+    /// Returns `true` if this font exposes at least one standard SFNT outline table
+    /// (`glyf`, `CFF `, or `CFF2`) via `CTFontCopyAvailableTables`.
+    #[inline]
+    pub fn has_supported_outlines(&self) -> bool {
+        let Some(tables) = self.copy_available_tables(CTFontTableOptions::NoOptions) else {
+            return false;
+        };
+        has_supported_outline_tags((0..tables.len()).filter_map(|i| {
+            // `CTFontCopyAvailableTables` packs `u32` table tags zero-extended into pointer slots.
+            u32::try_from(tables.get_raw(i)?.addr()).ok()
+        }))
     }
 
     /// Copies the default fallback cascade list (`CFArray` of `CTFontDescriptor`).
@@ -552,5 +582,47 @@ impl CTFont {
                 ptr::from_ref(context),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_text::{
+        CTFontTableTag, is_supported_outline_table_tag, kCTFontTableCFF, kCTFontTableCFF2,
+        kCTFontTableGlyf,
+    };
+
+    const HVGL: CTFontTableTag = u32::from_be_bytes(*b"hvgl");
+    const CMAP: CTFontTableTag = u32::from_be_bytes(*b"cmap");
+    const HEAD: CTFontTableTag = u32::from_be_bytes(*b"head");
+
+    #[test]
+    fn supported_outline_table_tags_match_glyf_cff_and_cff2_only() {
+        assert!(is_supported_outline_table_tag(kCTFontTableGlyf));
+        assert!(is_supported_outline_table_tag(kCTFontTableCFF));
+        assert!(is_supported_outline_table_tag(kCTFontTableCFF2));
+        assert!(!is_supported_outline_table_tag(HVGL));
+        assert!(!is_supported_outline_table_tag(CMAP));
+        assert!(!is_supported_outline_table_tag(0));
+
+        assert!(has_supported_outline_tags([CMAP, kCTFontTableGlyf, HEAD]));
+        assert!(has_supported_outline_tags([kCTFontTableCFF]));
+        assert!(has_supported_outline_tags([HEAD, kCTFontTableCFF2]));
+        assert!(has_supported_outline_tags([HVGL, kCTFontTableGlyf]));
+        assert!(!has_supported_outline_tags([HVGL]));
+        assert!(!has_supported_outline_tags([CMAP, HEAD, HVGL]));
+        assert!(!has_supported_outline_tags(core::iter::empty()));
+    }
+
+    #[test]
+    fn system_ui_font_reports_available_tables_and_supported_outlines() {
+        let font = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 16.0, None)
+            .expect("system UI font");
+        let tables = font
+            .copy_available_tables(CTFontTableOptions::NoOptions)
+            .expect("available tables");
+        assert!(!tables.is_empty());
+        assert!(font.has_supported_outlines());
     }
 }
