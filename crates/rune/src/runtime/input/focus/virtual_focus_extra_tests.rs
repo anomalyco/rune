@@ -107,7 +107,7 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
     rt.frame(0.0);
     assert_eq!(rt.state.pressed, 0);
     assert_eq!(rt.state.pressing, vec![true]);
-    assert!(rt.wants_key_up());
+    assert!(rt.core().kbd.armed_space.is_held() && rt.wants_key_up());
 
     rt.repeat_key(space_ev());
     rt.frame(0.0);
@@ -122,7 +122,7 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
     rt.frame(0.0);
     assert_eq!(rt.state.pressed, 0);
     assert_eq!(rt.state.pressing, vec![true, false]);
-    assert!(!rt.wants_key_up());
+    assert!(!rt.core().kbd.armed_space.is_held());
     rt.key_up(space_ev());
     rt.frame(0.0);
     assert_eq!(rt.state.pressed, 0);
@@ -140,7 +140,7 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
         "sibling on_key_up must not steal offscreen Space release"
     );
     assert_eq!(rt.state.pressing, vec![true, false]);
-    assert!(!rt.wants_key_up());
+    assert!(!rt.core().kbd.armed_space.is_held());
 
     // Armed offscreen with pruned path_ids (UNMAPPED_VIRTUAL_NODE) -> remount -> Space up activates once.
     rt.state.pressed = 0;
@@ -150,10 +150,10 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
     rt.key(space_ev());
     rt.frame(0.0);
     assert_eq!(rt.state.pressed, 0);
-    assert!(rt.wants_key_up());
+    assert!(rt.core().kbd.armed_space.is_held() && rt.wants_key_up());
     scroll_to_y(&mut rt, "pane", 0.0);
     assert!(rt.find("r2").is_some());
-    assert!(rt.wants_key_up());
+    assert!(rt.core().kbd.armed_space.is_held() && rt.wants_key_up());
     assert!(rt.key_up(space_ev()));
     rt.frame(0.0);
     assert_eq!(rt.state.pressed, 1);
@@ -168,7 +168,7 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
     assert_eq!(rt.state.pressed, 0);
     scroll_bottom(&mut rt, "pane");
     assert!(rt.find("r2").is_none());
-    assert!(rt.wants_key_up());
+    assert!(rt.core().kbd.armed_space.is_held() && rt.wants_key_up());
     assert!(rt.key_up(space_ev()));
     rt.frame(0.0);
     assert_eq!(rt.state.pressed, 1);
@@ -183,7 +183,7 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
     rt.update(|s, _| s.ids.retain(|&id| id != 2));
     settle(&mut rt);
     assert_eq!(rt.state.pressing, vec![true, false]);
-    assert!(!rt.wants_key_up());
+    assert!(!rt.core().kbd.armed_space.is_held());
     rt.key_up(space_ev());
     rt.frame(0.0);
     assert_eq!(rt.state.pressed, 0);
