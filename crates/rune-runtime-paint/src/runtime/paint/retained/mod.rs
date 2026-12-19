@@ -34,7 +34,8 @@ use crate::runtime::rect::intersect;
 /// Converts viewport-space hit edges `[left, top, right, bottom]` into retained-layer
 /// content-local points, accumulating in `f64` and quantizing onto the `1/64 pt` grid so `f32`
 /// cancellation across fractional-DPI scroll offsets does not churn
-/// `CommittedLayerMeta::hit_regions`.
+/// `CommittedLayerMeta::hit_regions`. Positive spans narrower than `1/64 pt` (or collapsed by
+/// quantization) keep unquantized `f32` edges so tiny hit rects are neither dropped nor inflated.
 #[inline]
 #[doc(hidden)]
 pub fn retained_local_rect(
@@ -42,17 +43,35 @@ pub fn retained_local_rect(
     base_bounds: PresentRect,
     base_scroll_offset: rune_motion::Vec2,
 ) -> PresentRect {
-    let axis = |edge: f32, base: f32, offset: f32| {
-        crate::runtime::paint::inh::quantize_px_f64(
-            (f64::from(edge) - f64::from(base)) + f64::from(offset),
-        )
+    let axis = |lo: f32, hi: f32, base: f32, offset: f32| {
+        let base = f64::from(base);
+        let offset = f64::from(offset);
+        let raw0 = (f64::from(lo) - base) + offset;
+        let raw1 = (f64::from(hi) - base) + offset;
+        let q0 = crate::runtime::paint::inh::quantize_px_f64(raw0);
+        let q1 = crate::runtime::paint::inh::quantize_px_f64(raw1);
+        if hi > lo
+            && lo.is_finite()
+            && hi.is_finite()
+            && raw0.is_finite()
+            && raw1.is_finite()
+            && (q1 <= q0 || raw1 - raw0 < 1.0 / 64.0)
+        {
+            let f0 = raw0 as f32 + 0.0;
+            let raw1_f32 = raw1 as f32 + 0.0;
+            let f1 = if raw1_f32 > f0 || !f0.is_finite() || f0 == f32::MAX {
+                raw1_f32
+            } else {
+                f0.next_up()
+            };
+            (f0, f1)
+        } else {
+            (q0, q1)
+        }
     };
-    PresentRect::from_edges(
-        axis(rect[0], base_bounds.x, base_scroll_offset.x),
-        axis(rect[1], base_bounds.y, base_scroll_offset.y),
-        axis(rect[2], base_bounds.x, base_scroll_offset.x),
-        axis(rect[3], base_bounds.y, base_scroll_offset.y),
-    )
+    let (l, r) = axis(rect[0], rect[2], base_bounds.x, base_scroll_offset.x);
+    let (t, b) = axis(rect[1], rect[3], base_bounds.y, base_scroll_offset.y);
+    PresentRect::from_edges(l, t, r, b)
 }
 
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.

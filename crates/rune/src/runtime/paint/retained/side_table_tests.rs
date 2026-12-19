@@ -788,6 +788,35 @@ fn retained_local_rect_is_invariant_across_1_25x_scroll_offsets() {
 }
 
 #[test]
+fn retained_local_rect_preserves_narrow_positive_extents() {
+    use crate::present::PresentRect;
+
+    let zero_base = PresentRect::ZERO;
+    let narrow_x = super::retained_local_rect([0.0, 0.0, 0.005, 10.0], zero_base, Vec2::ZERO);
+    assert_eq!(narrow_x, PresentRect::new(0.0, 0.0, 0.005, 10.0));
+    assert!(!narrow_x.is_empty());
+
+    let narrow_y = super::retained_local_rect([0.0, 0.0, 10.0, 0.005], zero_base, Vec2::ZERO);
+    assert_eq!(narrow_y, PresentRect::new(0.0, 0.0, 10.0, 0.005));
+    assert!(!narrow_y.is_empty());
+
+    for (base, offset) in [
+        (PresentRect::new(12.0, 48.0, 400.0, 600.0), Vec2::new(100.8, 250.4)),
+        (PresentRect::ZERO, Vec2::new(1_000_000.0, 1_000_000.0)),
+    ] {
+        let got = super::retained_local_rect([0.0, 0.0, 0.005, 10.0], base, offset);
+        assert!(
+            got.w > 0.0 && got.h > 0.0 && !got.is_empty(),
+            "base={base:?} offset={offset:?} got={got:?}"
+        );
+    }
+
+    let empty = super::retained_local_rect([4.0, 4.0, 4.0, 10.0], zero_base, Vec2::ZERO);
+    assert_eq!(empty.w, 0.0);
+    assert!(empty.is_empty());
+}
+
+#[test]
 fn overlay_occluders_and_drawn_rects_reuse_buffers_across_frames() {
     use std::collections::HashSet;
 
