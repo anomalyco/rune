@@ -633,14 +633,8 @@ fn overflow_scan_matches_baseline_across_scales_and_boundaries() {
             ControlFlow::<()>::Continue(())
         });
         assert!(flow.is_continue());
-        assert_eq!(
-            got.lines, want.lines,
-            "scale={scale} mw={mw:?} line={line:?}: lines"
-        );
-        assert_eq!(
-            got.has_tab, want.has_tab,
-            "scale={scale} mw={mw:?} line={line:?}: has_tab"
-        );
+        assert_eq!(got.lines, want.lines, "scale={scale} mw={mw:?} line={line:?}: lines");
+        assert_eq!(got.has_tab, want.has_tab, "scale={scale} mw={mw:?} line={line:?}: has_tab");
         assert_eq!(
             got.height.to_bits(),
             want.height.to_bits(),
@@ -670,16 +664,11 @@ fn overflow_scan_matches_baseline_across_scales_and_boundaries() {
             got.w_hi,
             want.w_hi
         );
-        assert_eq!(
-            got_breaks, want_breaks,
-            "scale={scale} mw={mw:?} line={line:?}: breaks"
-        );
+        assert_eq!(got_breaks, want_breaks, "scale={scale} mw={mw:?} line={line:?}: breaks");
     };
 
     for &scale in &[1.0_f32, 1.1, 1.25, 1.333, 1.5, 1.75, 2.0] {
-        let ascii = ts
-            .ascii_line_with(style, scale, true, &[])
-            .expect("inter ascii");
+        let ascii = ts.ascii_line_with(style, scale, true, &[]).expect("inter ascii");
         let warm = AsciiPairCache::default();
         warm.add_scan_bytes(PAIR_TABLE_MIN_BYTES);
         for &line in &corpus {
@@ -718,13 +707,10 @@ fn overflow_scan_rejects_ineligible_and_non_positive_inputs() {
     let tab = NonZeroU8::new(4).unwrap();
     let ascii_rc = {
         let mut ts = local_text_system();
-        ts.ascii_line_with(style, 1.333, true, &[])
-            .expect("inter ascii")
+        ts.ascii_line_with(style, 1.333, true, &[]).expect("inter ascii")
     };
     let mut ts = local_text_system();
-    let mono = ts
-        .ascii_line_with(mono_style, 1.333, true, &[])
-        .expect("mono ascii");
+    let mono = ts.ascii_line_with(mono_style, 1.333, true, &[]).expect("mono ascii");
     let fw_wa = FixedWrapCfg::from_ascii(&ascii_rc, style.family, 1.333, Some(240.0), tab, true)
         .expect("fw_wa");
     let fw_nowa = FixedWrapCfg::from_ascii(&ascii_rc, style.family, 1.333, Some(240.0), tab, false)
@@ -742,40 +728,20 @@ fn overflow_scan_rejects_ineligible_and_non_positive_inputs() {
     let fresh = AsciiPairCache::default();
     fresh.add_scan_bytes(PAIR_TABLE_MIN_BYTES);
     let _ = take_pair_table_builds();
-    for bad in [
-        too_short.as_str(),
-        too_long.as_str(),
-        with_tab.as_str(),
-        non_ascii.as_str(),
-    ] {
+    for bad in [too_short.as_str(), too_long.as_str(), with_tab.as_str(), non_ascii.as_str()] {
         assert!(
-            measure_overflow_wrap_anywhere_with_breaks(
-                fw_wa,
-                &ascii_rc,
-                bad.as_bytes(),
-                Some(&fresh)
-            )
-            .is_none(),
+            measure_overflow_wrap_anywhere_with_breaks(fw_wa, &ascii_rc, bad.as_bytes(), Some(&fresh))
+                .is_none(),
             "must reject {bad:?}"
         );
     }
     assert!(
-        measure_overflow_wrap_anywhere_with_breaks(
-            fw_nowa,
-            &ascii_rc,
-            valid_line.as_bytes(),
-            Some(&fresh)
-        )
-        .is_none()
+        measure_overflow_wrap_anywhere_with_breaks(fw_nowa, &ascii_rc, valid_line.as_bytes(), Some(&fresh))
+            .is_none()
     );
     assert!(
-        measure_overflow_wrap_anywhere_with_breaks(
-            fw_mono,
-            &mono,
-            valid_line.as_bytes(),
-            Some(&fresh)
-        )
-        .is_none()
+        measure_overflow_wrap_anywhere_with_breaks(fw_mono, &mono, valid_line.as_bytes(), Some(&fresh))
+            .is_none()
     );
     assert!(
         measure_overflow_wrap_anywhere_with_breaks(fw_wa, &ascii_rc, valid_line.as_bytes(), None)
@@ -784,39 +750,20 @@ fn overflow_scan_rejects_ineligible_and_non_positive_inputs() {
     let cold = AsciiPairCache::default();
     cold.add_scan_bytes(PAIR_TABLE_MIN_BYTES - 1);
     assert!(
-        measure_overflow_wrap_anywhere_with_breaks(
-            fw_wa,
-            &ascii_rc,
-            valid_line.as_bytes(),
-            Some(&cold)
-        )
-        .is_none()
+        measure_overflow_wrap_anywhere_with_breaks(fw_wa, &ascii_rc, valid_line.as_bytes(), Some(&cold))
+            .is_none()
     );
-    assert_eq!(
-        take_pair_table_builds(),
-        0,
-        "rejected/cold calls must not allocate pair table"
-    );
+    assert_eq!(take_pair_table_builds(), 0, "rejected/cold calls must not allocate pair table");
 
     // `all_positive = false`, zero pair advance, and negative pair advance must all fail closed.
     let mut synth = Rc::try_unwrap(ascii_rc).ok().expect("unique ascii");
     synth.all_positive = false;
     assert!(
-        measure_overflow_wrap_anywhere_with_breaks(
-            fw_wa,
-            &synth,
-            valid_line.as_bytes(),
-            Some(&fresh)
-        )
-        .is_none()
+        measure_overflow_wrap_anywhere_with_breaks(fw_wa, &synth, valid_line.as_bytes(), Some(&fresh))
+            .is_none()
     );
     synth.all_positive = true;
-    let a_base = synth
-        .shape_plan
-        .as_ref()
-        .expect("shape_plan")
-        .table
-        .base_x_advance(b'A');
+    let a_base = synth.shape_plan.as_ref().expect("shape_plan").table.base_x_advance(b'A');
     let av_line = "AV alpha beta gamma delta epsilon zeta eta theta";
     for delta in [-a_base, -a_base - 10_000] {
         let sp = synth.shape_plan.as_mut().expect("shape_plan");
@@ -826,13 +773,8 @@ fn overflow_scan_rejects_ineligible_and_non_positive_inputs() {
         let warm = AsciiPairCache::default();
         warm.add_scan_bytes(PAIR_TABLE_MIN_BYTES);
         assert!(
-            measure_overflow_wrap_anywhere_with_breaks(
-                fw_wa,
-                &synth,
-                av_line.as_bytes(),
-                Some(&warm)
-            )
-            .is_none(),
+            measure_overflow_wrap_anywhere_with_breaks(fw_wa, &synth, av_line.as_bytes(), Some(&warm))
+                .is_none(),
             "non-positive pair delta {delta} must fall back"
         );
     }
@@ -846,12 +788,7 @@ fn overflow_rebreak_fractional_resize_roundtrip_matches_cold_and_drained() {
     let doc = build_doc(EAGER_START + deferred + EAGER_END, row_63);
     assert!(doc.len() > PAIR_TABLE_MIN_BYTES * 2);
     let spec = editor_input(&doc, style, true);
-    let samples = [
-        0usize,
-        64 * EAGER_START,
-        64 * (EAGER_START + 600),
-        64 * (EAGER_START + deferred - 1),
-    ];
+    let samples = [0usize, 64 * EAGER_START, 64 * (EAGER_START + 600), 64 * (EAGER_START + deferred - 1)];
 
     for &(scale, expect_plan) in &[
         (1.1_f32, false),
@@ -864,43 +801,18 @@ fn overflow_rebreak_fractional_resize_roundtrip_matches_cold_and_drained() {
         let mut ts = local_text_system();
         let mut cold_ts = local_text_system();
         let ascii = ts.ascii_line_with(style, scale, true, &[]).expect("ascii");
-        let row_w = ascii
-            .one_line(&row_63(0), None, 0.0, false)
-            .expect("row_w")
-            .1
-            / scale;
-        let fw_probe = FixedWrapCfg::from_ascii(
-            &ascii,
-            style.family,
-            scale,
-            Some(row_w * 0.78 * scale),
-            tab,
-            true,
-        )
-        .expect("fw_probe");
-        assert_eq!(
-            BreakGroupPlan::from_ascii_cfg(&ascii, fw_probe).is_some(),
-            expect_plan,
-            "scale={scale}"
-        );
+        let row_w = ascii.one_line(&row_63(0), None, 0.0, false).expect("row_w").1 / scale;
+        let fw_probe = FixedWrapCfg::from_ascii(&ascii, style.family, scale, Some(row_w * 0.78 * scale), tab, true)
+            .expect("fw_probe");
+        assert_eq!(BreakGroupPlan::from_ascii_cfg(&ascii, fw_probe).is_some(), expect_plan, "scale={scale}");
 
         let w1 = row_w * 0.78;
         let w2 = row_w * 0.55;
-        let pl0 = unwrap_pl(ts.layout_text_owned(
-            &spec,
-            true,
-            scale,
-            Some(1100.0 * scale),
-            Alignment::Start,
-            None,
-        ));
+        let pl0 = unwrap_pl(ts.layout_text_owned(&spec, true, scale, Some(1100.0 * scale), Alignment::Start, None));
         assert!(pl0.paragraphs.iter().all(|p| !p.is_fixed_wrap()));
 
         // First narrowing (1100 -> w1) folds fit check + wrap on non-group scales once pair table warms.
-        let _ = (
-            WrapCacheLookup::take_overflow_keying_hits(),
-            WrapCacheLookup::take_overflow_scan_hits(),
-        );
+        let _ = (WrapCacheLookup::take_overflow_keying_hits(), WrapCacheLookup::take_overflow_scan_hits());
         let pl1 = unwrap_pl(ts.layout_text_owned(
             &spec,
             true,
@@ -910,38 +822,16 @@ fn overflow_rebreak_fractional_resize_roundtrip_matches_cold_and_drained() {
             Some(TextLayout::Paragraphs(pl0)),
         ));
         if !expect_plan {
-            assert!(
-                WrapCacheLookup::take_overflow_keying_hits() > 0,
-                "s={scale}: expected single-pass keying hits"
-            );
+            assert!(WrapCacheLookup::take_overflow_keying_hits() > 0, "s={scale}: expected single-pass keying hits");
         } else {
-            assert_eq!(
-                WrapCacheLookup::take_overflow_keying_hits(),
-                0,
-                "s={scale}: group plan must bypass overflow keying"
-            );
+            assert_eq!(WrapCacheLookup::take_overflow_keying_hits(), 0, "s={scale}: group plan must bypass overflow keying");
         }
-        assert_eq!(
-            wc_of(&pl1).borrow().row_count(),
-            deferred,
-            "s={scale}: all deferred rows cached"
-        );
+        assert_eq!(wc_of(&pl1).borrow().row_count(), deferred, "s={scale}: all deferred rows cached");
 
-        let cold1 = unwrap_pl(cold_ts.layout_text(
-            &spec,
-            true,
-            scale,
-            Some(w1 * scale),
-            Alignment::Start,
-            None,
-        ));
+        let cold1 = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(w1 * scale), Alignment::Start, None));
         assert_layout_bits_eq(&pl1, &cold1, &format!("s={scale}-w1"));
         if scale == 1.333 || scale == 1.25 {
-            assert_layout_bits_eq(
-                &drain_clone(&pl1),
-                &drain_clone(&cold1),
-                &format!("s={scale}-w1-drain"),
-            );
+            assert_layout_bits_eq(&drain_clone(&pl1), &drain_clone(&cold1), &format!("s={scale}-w1-drain"));
         }
 
         // Second narrowing (w1 -> w2) hits overflow scan in `try_rebreak_fixed_wrap_run` on non-group scales.
@@ -962,46 +852,16 @@ fn overflow_rebreak_fractional_resize_roundtrip_matches_cold_and_drained() {
             Alignment::Start,
             Some(TextLayout::Paragraphs(pl1)),
         ));
-        assert_eq!(
-            layout::take_rebreak_run_rescans(),
-            0,
-            "s={scale}: 0 rescans on second narrowing"
-        );
-        assert_eq!(
-            take_wrap_cache_run_rehashes(),
-            0,
-            "s={scale}: 0 rehashes on second narrowing"
-        );
-        assert_eq!(
-            WrapCacheLookup::take_overflow_keying_hits(),
-            0,
-            "s={scale}: 0 keying hits on cached rebreak"
-        );
+        assert_eq!(layout::take_rebreak_run_rescans(), 0, "s={scale}: 0 rescans on second narrowing");
+        assert_eq!(take_wrap_cache_run_rehashes(), 0, "s={scale}: 0 rehashes on second narrowing");
+        assert_eq!(WrapCacheLookup::take_overflow_keying_hits(), 0, "s={scale}: 0 keying hits on cached rebreak");
         if !expect_plan {
-            assert_eq!(
-                take_wrap_cache_group_hits(),
-                0,
-                "s={scale}: 0 group hits on non-group scale"
-            );
-            assert!(
-                WrapCacheLookup::take_overflow_scan_hits() > 0,
-                "s={scale}: expected overflow scan hits"
-            );
+            assert_eq!(take_wrap_cache_group_hits(), 0, "s={scale}: 0 group hits on non-group scale");
+            assert!(WrapCacheLookup::take_overflow_scan_hits() > 0, "s={scale}: expected overflow scan hits");
         } else {
-            assert_eq!(
-                take_wrap_cache_group_hits(),
-                deferred,
-                "s={scale}: group plan must stay active"
-            );
+            assert_eq!(take_wrap_cache_group_hits(), deferred, "s={scale}: group plan must stay active");
         }
-        let cold2 = unwrap_pl(cold_ts.layout_text(
-            &spec,
-            true,
-            scale,
-            Some(w2 * scale),
-            Alignment::Start,
-            None,
-        ));
+        let cold2 = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(w2 * scale), Alignment::Start, None));
         assert_layout_bits_eq(&pl2, &cold2, &format!("s={scale}-w2"));
         for &at in &samples {
             assert_eq!(
@@ -1011,11 +871,7 @@ fn overflow_rebreak_fractional_resize_roundtrip_matches_cold_and_drained() {
             );
         }
         if scale == 1.333 || scale == 1.25 {
-            assert_layout_bits_eq(
-                &drain_clone(&pl2),
-                &drain_clone(&cold2),
-                &format!("s={scale}-w2-drain"),
-            );
+            assert_layout_bits_eq(&drain_clone(&pl2), &drain_clone(&cold2), &format!("s={scale}-w2-drain"));
         }
 
         // Subsequent narrow/widen transitions including emergency-cut width 30 pt and return to 1100 pt.
@@ -1031,25 +887,12 @@ fn overflow_rebreak_fractional_resize_roundtrip_matches_cold_and_drained() {
                 Alignment::Start,
                 Some(TextLayout::Paragraphs(cur)),
             ));
-            let cold = unwrap_pl(cold_ts.layout_text(
-                &spec,
-                true,
-                scale,
-                Some(lw * scale),
-                Alignment::Start,
-                None,
-            ));
+            let cold = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(lw * scale), Alignment::Start, None));
             assert_layout_bits_eq(&cur, &cold, &format!("s={scale}-lw={lw}"));
             if expect_plan && lw == 30.0 {
-                assert!(
-                    wc_of(&cur).borrow().row_has_groups_at(0),
-                    "s={scale}: emergency cut keeps cached groups"
-                );
+                assert!(wc_of(&cur).borrow().row_has_groups_at(0), "s={scale}: emergency cut keeps cached groups");
             }
         }
-        assert!(
-            cur.paragraphs.iter().all(|p| !p.is_fixed_wrap()),
-            "s={scale}: 1100 pt must unwrap"
-        );
+        assert!(cur.paragraphs.iter().all(|p| !p.is_fixed_wrap()), "s={scale}: 1100 pt must unwrap");
     }
 }
