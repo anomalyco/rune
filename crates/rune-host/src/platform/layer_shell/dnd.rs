@@ -35,6 +35,7 @@ use crate::platform::wayland::drag_source::machine::{
     self as src_machine, DragId, Event as SrcEvent, FdId,
 };
 use crate::platform::wayland::drag_source::report_done;
+use crate::platform::wayland::drop::types::DropInterest;
 use crate::platform::wayland::drop::wire::overlay::{self as overlay_drop, OverlayRegistration};
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 use crate::runtime::Waker;
@@ -60,6 +61,7 @@ pub struct LiveSource {
 #[doc(hidden)]
 pub struct DndState {
     reg: Option<OverlayRegistration>,
+    interest: DropInterest,
     drag_serial: DragSerial,
     source_state: src_machine::State,
     next_drag_id: DragId,
@@ -80,6 +82,7 @@ impl Default for DndState {
         let (writer_done_tx, writer_done_rx) = mpsc::channel();
         Self {
             reg: None,
+            interest: DropInterest::NONE,
             drag_serial: DragSerial::default(),
             source_state: src_machine::State::Idle,
             next_drag_id: 1,
@@ -220,6 +223,25 @@ impl LayerSurface {
         self.state.dnd.set_wake(wake);
     }
 
+    /// Updates which incoming drop payload classes this layer surface inspects on the shared
+    /// Wayland `wl_data_device` controller, preserving the value across `set_input` cycles.
+    #[doc(hidden)]
+    pub fn set_drop_interest(&mut self, interest: DropInterest) {
+        if self.state.dnd.interest == interest {
+            return;
+        }
+        self.state.dnd.interest = interest;
+        if let Some(reg) = &self.state.dnd.reg {
+            overlay_drop::set_interest(reg, interest);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn drop_interest(&self) -> DropInterest {
+        self.state.dnd.interest
+    }
+
     /// Registers or unregisters this layer surface with the display's shared `wl_data_device`
     /// controller to match its input policy and live seat.
     #[doc(hidden)]
@@ -245,8 +267,9 @@ impl LayerSurface {
                 let surface = self.surface.id().protocol_id();
                 let wake = self.state.dnd.wake.clone();
                 let muted = self.state.dnd.mutes_drop_in();
+                let interest = self.state.dnd.interest;
                 if let Some(reg) =
-                    overlay_drop::register(self.globals.display, surface, wake, muted)
+                    overlay_drop::register(self.globals.display, surface, wake, muted, interest)
                 {
                     self.state.dnd.reg = Some(reg);
                 }

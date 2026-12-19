@@ -377,6 +377,10 @@ fn route_enter_leaves_unmatching_offers_as_foreign_without_rejecting() {
     let mut windows = WindowMap::default();
     let tok = windows.register(10);
     assert_eq!(windows.entry_info(10), Some((tok, DropInterest::ALL)));
+    let tok_text = windows.register_with_interest(11, DropInterest { files: false, text: true });
+    assert_eq!(windows.entry_info(11), Some((tok_text, DropInterest { files: false, text: true })));
+    let tok_none = windows.register_with_interest(12, DropInterest::NONE);
+    assert_eq!(windows.entry_info(12), Some((tok_none, DropInterest::NONE)));
 
     // Text-only window (e.g. mounted text_input without on_drop_files): pure text/uri-list file
     // drag stays Foreign so a sibling wl_data_device keeps it unmolested across Drop and Leave.

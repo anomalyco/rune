@@ -300,12 +300,22 @@ impl DropInterest {
 }
 
 impl WindowMap {
-    /// Registers `surface` and returns its unique token. Replaces any stale entry for the same
-    /// surface ID.
+    /// Registers `surface` with [`DropInterest::ALL`] and returns its unique token. Replaces any
+    /// stale entry for the same surface ID.
     #[doc(hidden)] pub fn register(&mut self, surface: SurfaceId) -> WindowToken {
+        self.register_with_interest(surface, DropInterest::ALL)
+    }
+
+    /// Registers `surface` with the given initial [`DropInterest`] and returns its unique token.
+    /// Replaces any stale entry for the same surface ID.
+    #[doc(hidden)] pub fn register_with_interest(
+        &mut self,
+        surface: SurfaceId,
+        interest: DropInterest,
+    ) -> WindowToken {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let token = self.next_token;
-        self.windows.insert(surface, WindowEntry { token, interest: DropInterest::ALL, steps: Vec::new() });
+        self.windows.insert(surface, WindowEntry { token, interest, steps: Vec::new() });
         token
     }
 

@@ -16,11 +16,13 @@ use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push
 use crate::window::FileStep;
 use crate::{DragOperation, DragOperations, DropFeedback, OverlayInput, OverlayOptions};
 
-fn send_uri_enter(
+#[allow(clippy::too_many_arguments)]
+fn send_offer_enter(
     tx: &mut UnixStream,
     dev_id: u32,
     surface_id: u32,
     offer: u32,
+    mime_str: &str,
     serial: u32,
     x: f32,
     y: f32,
@@ -28,7 +30,7 @@ fn send_uri_enter(
     let copy_move = 1u32 | 2u32;
     send_msg(tx, dev_id, 0, &offer.to_ne_bytes()).unwrap(); // data_offer
     let mut mime = Vec::new();
-    push_str(&mut mime, "text/uri-list");
+    push_str(&mut mime, mime_str);
     send_msg(tx, offer, 0, &mime).unwrap(); // offer
     send_msg(tx, offer, 1, &copy_move.to_ne_bytes()).unwrap(); // source_actions(Copy|Move)
     send_msg(tx, offer, 2, &1u32.to_ne_bytes()).unwrap(); // action(Copy)
@@ -39,6 +41,18 @@ fn send_uri_enter(
     push_u32(&mut enter, fixed_u32(y));
     push_u32(&mut enter, offer);
     send_msg(tx, dev_id, 1, &enter).unwrap(); // enter
+}
+
+fn send_uri_enter(
+    tx: &mut UnixStream,
+    dev_id: u32,
+    surface_id: u32,
+    offer: u32,
+    serial: u32,
+    x: f32,
+    y: f32,
+) {
+    send_offer_enter(tx, dev_id, surface_id, offer, "text/uri-list", serial, x, y);
 }
 
 fn arm_move_hover(
@@ -497,6 +511,188 @@ fn layer_shell_shares_data_device_and_routing_with_regular_window_controller() {
 
     drop(q);
     drop(win_surface);
+    drop(conn);
+    drop(tx);
+    handle.join().ok();
+}
+
+#[test]
+fn layer_shell_overlay_drop_interest_matches_targets_and_updates_on_sync_key_change() {
+    use crate::overlay::{AppOverlayDefaults, OverlayCore, OverlayHost};
+    use crate::platform::wayland::drop::types::DropInterest;
+    use crate::{AppSpec, Cx, El, Env, OverlaySpec, Runtime, TextEdit, TextStyle, col, el, text_input};
+
+    struct S {
+        edit: TextEdit,
+        allow_files: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(200.0, 60.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .single_line()
+                .size(160.0, 24.0)
+                .on_edit(|a: &mut S| &mut a.edit),
+        );
+        if s.allow_files {
+            root = root.child(el().size(40.0, 40.0).on_drop_files(|_: &mut S, _, _| {}));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        S { edit: TextEdit::new("hi"), allow_files: false },
+        view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let initial_interest = OverlayCore::layer_drop_interest(rt.core());
+    assert_eq!(initial_interest, DropInterest { files: false, text: true });
+
+    let (client, server) = UnixStream::pair().expect("socketpair");
+    let (log, mut tx, handle) =
+        spawn_dnd_compositor(server, 3, Some(b"file:///tmp/overlay.png\r\n".to_vec()));
+    let conn = Connection::from_socket(client).expect("wayland conn");
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
+    ));
+    let opts = OverlayOptions { input: OverlayInput::All, ..Default::default() };
+    let layer = LayerSurface::new_anchored(
+        display,
+        "dnd-interest",
+        placement(),
+        true,
+        &opts,
+        Default::default(),
+        Default::default(),
+        None,
+        false,
+        None,
+        None,
+        initial_interest,
+    )
+    .unwrap();
+    // Sibling surface keeps the shared wl_data_device alive across set_input(None -> All).
+    let keepalive = LayerSurface::new_anchored(
+        display,
+        "dnd-keepalive",
+        placement(),
+        true,
+        &opts,
+        Default::default(),
+        Default::default(),
+        None,
+        false,
+        None,
+        None,
+        DropInterest::NONE,
+    )
+    .unwrap();
+
+    let mut q = conn.new_event_queue::<()>();
+    q.roundtrip(&mut ()).ok();
+    log.wait_for(|s| s.data_device_id != 0 && s.surface_ids.len() >= 2);
+    let (dev_id, surface_id) = {
+        let s = log.shared.lock().unwrap();
+        (s.data_device_id, s.surface_ids[0])
+    };
+
+    let (mut host, _handle) = OverlayHost::new(
+        OverlaySpec::new("dnd-interest", (200.0, 60.0), |_: &(), _| el()),
+        (),
+        &AppSpec::new("dnd-app", (200.0, 60.0), || (), |_: &(), _| el()),
+        AppOverlayDefaults::default(),
+    );
+    host.core.pending_layer.layer = Some(layer);
+    host.core.layer_drop_sync = Some(OverlayCore::layer_drop_sync_key(rt.core()));
+
+    // 1. Text-only overlay leaves pure text/uri-list file offers untouched (no accept/set_actions).
+    let uri_ignored = 0xff00_0000u32;
+    send_offer_enter(&mut tx, dev_id, surface_id, uri_ignored, "text/uri-list", 10, 10.0, 10.0);
+    send_msg(&mut tx, dev_id, 2, &[]).unwrap(); // leave
+    host_read_once(&conn);
+    assert!(
+        !host.core.active_layer_mut().unwrap().dispatch().input.iter().any(|i| matches!(i, Input::FileDrop(_)))
+    );
+    let events = log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == uri_ignored))
+    });
+    assert!(!events.iter().any(|e| matches!(e, DndWire::OfferAccept { offer_id, .. } if *offer_id == uri_ignored)));
+    assert!(!events.iter().any(|e| matches!(e, DndWire::OfferSetActions { offer_id, .. } if *offer_id == uri_ignored)));
+    assert!(!events.iter().any(|e| matches!(e, DndWire::OfferReceive { offer_id, .. } if *offer_id == uri_ignored)));
+
+    // 2. Text-only overlay still accepts text/plain offers.
+    let text_ok = 0xff00_0001u32;
+    send_offer_enter(&mut tx, dev_id, surface_id, text_ok, "text/plain", 11, 10.0, 10.0);
+    host_read_once(&conn);
+    let changes = host.core.active_layer_mut().unwrap().dispatch();
+    assert!(changes.input.iter().any(|i| matches!(i, Input::FileDrop(FileStep::EnterTextWith { .. }))));
+    log.wait_for(|s| {
+        s.events.iter().any(|e| {
+            matches!(e, DndWire::OfferAccept { offer_id, mime: Some(m), .. } if *offer_id == text_ok && m == "text/plain")
+        })
+    });
+    send_msg(&mut tx, dev_id, 2, &[]).unwrap(); // leave
+    host_read_once(&conn);
+    let _ = host.core.active_layer_mut().unwrap().dispatch();
+    log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == text_ok))
+    });
+
+    // 3. Disabling text_drag_and_drop without a tree commit updates interest to NONE via SyncKey.
+    let commit = rt.core().commit.commits;
+    rt.set_text_drag_and_drop(false);
+    assert_eq!(rt.core().commit.commits, commit);
+    host.core.sync_layer_drop_interest(rt.core());
+    assert_eq!(host.core.active_layer().unwrap().drop_interest(), DropInterest::NONE);
+    let text_ignored = 0xff00_0002u32;
+    send_offer_enter(&mut tx, dev_id, surface_id, text_ignored, "text/plain", 12, 10.0, 10.0);
+    send_msg(&mut tx, dev_id, 2, &[]).unwrap(); // leave
+    host_read_once(&conn);
+    assert!(
+        !host.core.active_layer_mut().unwrap().dispatch().input.iter().any(|i| matches!(i, Input::FileDrop(_)))
+    );
+    let events = log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == text_ignored))
+    });
+    assert!(!events.iter().any(|e| matches!(e, DndWire::OfferAccept { offer_id, .. } if *offer_id == text_ignored)));
+    assert!(!events.iter().any(|e| matches!(e, DndWire::OfferSetActions { offer_id, .. } if *offer_id == text_ignored)));
+
+    // 4. Mounting a file drop target updates interest to files-only and survives re-registration.
+    rt.update(|s, _| s.allow_files = true);
+    rt.frame(1.0 / 60.0);
+    host.core.sync_layer_drop_interest(rt.core());
+    let files_only = DropInterest { files: true, text: false };
+    assert_eq!(host.core.active_layer().unwrap().drop_interest(), files_only);
+    {
+        let layer = host.core.active_layer_mut().unwrap();
+        layer.set_input(OverlayInput::None);
+        layer.set_input(OverlayInput::All);
+        assert_eq!(layer.drop_interest(), files_only);
+    }
+    let uri_ok = 0xff00_0003u32;
+    send_offer_enter(&mut tx, dev_id, surface_id, uri_ok, "text/uri-list", 13, 10.0, 10.0);
+    host_read_once(&conn);
+    let _ = host.core.active_layer_mut().unwrap().dispatch();
+    log.wait_for(|s| {
+        s.events.iter().any(|e| {
+            matches!(e, DndWire::OfferAccept { offer_id, mime: Some(m), .. } if *offer_id == uri_ok && m == "text/uri-list")
+        }) && s.events.iter().any(|e| {
+            matches!(e, DndWire::OfferReceive { offer_id, mime } if *offer_id == uri_ok && mime == "text/uri-list")
+        })
+    });
+    send_msg(&mut tx, dev_id, 2, &[]).unwrap(); // leave
+    host_read_once(&conn);
+    let _ = host.core.active_layer_mut().unwrap().dispatch();
+    log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == uri_ok))
+    });
+
+    // Drop every foreign-display LayerSurface before disconnecting the Wayland connection.
+    drop(host.core.pending_layer.layer.take());
+    drop(keepalive);
+    drop(host);
+    drop(q);
     drop(conn);
     drop(tx);
     handle.join().ok();

@@ -356,8 +356,9 @@ impl Host {
     }
 
     /// Wayland: lazily binds or schedules teardown of `wl_data_device` (and the unwatched
-    /// press/touch serial listener for `drag_out`) when `(commit_generation, active_modal)` or
-    /// active-drag state changes. Zero work before frame 1 or on steady/animation frames.
+    /// press/touch serial listener for `drag_out`) when `(commit_generation, active_modal)`,
+    /// active-drag state, or `text_drag_and_drop` changes. Zero work before frame 1 or on
+    /// steady/animation frames.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn sync_wayland_drop(&mut self) {
         if !self.wayland { return; }
@@ -371,6 +372,7 @@ impl Host {
                 commit: rt.commit_generation(),
                 modal: rt.active_modal(),
                 active_drag,
+                text_drag_and_drop: rt.text_drag_and_drop(),
             }
         };
         if !self.win.as_ref().is_some_and(|w| w.native.drop_binding.needs_sync(key)) {

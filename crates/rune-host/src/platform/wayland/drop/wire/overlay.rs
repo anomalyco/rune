@@ -11,6 +11,7 @@ use rune_wayland::Proxy;
 use rune_wayland::protocol::wl_data_device::WlDataDevice;
 
 use super::super::machine::{self, Event, OfferId, SurfaceId, WindowToken};
+use super::super::types::DropInterest;
 use super::{CONTROLLERS, Controller, QueueState};
 use crate::runtime::Waker;
 use crate::window::FileStep;
@@ -201,9 +202,10 @@ impl Controller {
         surface: SurfaceId,
         wake: Option<Waker>,
         muted: bool,
+        interest: DropInterest,
     ) -> OverlayRegistration {
         self.replace_surface_token(surface);
-        let token = self.state.windows.register(surface);
+        let token = self.state.windows.register_with_interest(surface, interest);
         let step_pending = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(muted));
         self.state.overlays.insert(
@@ -281,6 +283,7 @@ pub fn register(
     surface: SurfaceId,
     wake: Option<Waker>,
     muted: bool,
+    interest: DropInterest,
 ) -> Option<OverlayRegistration> {
     if display_ptr == 0 {
         return None;
@@ -300,7 +303,7 @@ pub fn register(
                     entry.insert(Controller::new(display_ptr as *mut std::ffi::c_void)?)
                 }
             };
-            Some(controller.register_overlay(surface, wake, muted))
+            Some(controller.register_overlay(surface, wake, muted, interest))
         })
         .ok()
         .flatten()
@@ -320,6 +323,26 @@ pub fn set_wake(reg: &OverlayRegistration, wake: Waker) {
             {
                 c.state.wakers.remove(reg.token);
                 c.state.wakers.add(reg.token, wake);
+            }
+        })
+        .ok();
+}
+
+/// Updates which incoming drop payload classes `reg`'s registered surface inspects.
+#[doc(hidden)]
+pub fn set_interest(reg: &OverlayRegistration, interest: DropInterest) {
+    if !super::has_any_controller() {
+        return;
+    }
+    CONTROLLERS
+        .try_with(|map| {
+            let Ok(mut map) = map.try_borrow_mut() else {
+                return;
+            };
+            if let Some(c) = map.get_mut(&reg.display)
+                && c.state.windows.token(reg.surface) == Some(reg.token)
+            {
+                c.state.windows.set_interest(reg.surface, interest);
             }
         })
         .ok();
