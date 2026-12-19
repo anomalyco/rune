@@ -582,6 +582,7 @@ mod damage_tests {
         ) -> Self {
             let mut renderer = Renderer::new(&gpu.device, format);
             renderer.attach_gpu(&gpu);
+            renderer.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
             renderer.set_srgb_blend(srgb_blend);
             let texture = Self::make_texture(&gpu.device, size, format, usage);
             let view = texture.create_view(&Default::default());
@@ -879,6 +880,7 @@ mod damage_tests {
             let Some(gpu) = Gpu::test_headless().filter(|g| !g.forces_whole_frames()) else { return };
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
             renderer.attach_gpu(&gpu);
+            renderer.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
             let mut damage = EmbedDamage::default();
             let tex = HeadlessEmbedSurface::make_texture(&gpu.device, size, OFFSCREEN_FORMAT, usage);
             let view = tex.create_view(&Default::default());

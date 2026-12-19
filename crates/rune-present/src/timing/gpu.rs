@@ -20,7 +20,7 @@ pub struct DamageWholeReasons {
     /// redraw (`"layer"`, `"backdrop blur"`, `"effect"`, `"surface"`).
     pub layer_or_effect: u64,
     /// Surface, adapter, environment, or composition policy forced whole frames
-    /// (`"surface forces whole"`, `"legacy intel dx12"`, `"dx12 warp"`, `"whole frames"`,
+    /// (`"surface forces whole"`, `"legacy intel dx12"`, `"dx12 warp"`, `"discrete gpu"`, `"whole frames"`,
     /// `"not in place"`, `"alpha"`, `"compositor"`, `"translucent clear"`).
     pub surface_forces_whole: u64,
     /// Retained kept frame was behind, priming, resized, cleared, or missing
@@ -66,6 +66,7 @@ impl DamageWholeReasons {
             "surface forces whole"
             | "legacy intel dx12"
             | "dx12 warp"
+            | "discrete gpu"
             | "whole frames"
             | "not in place"
             | "alpha"

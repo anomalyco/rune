@@ -387,6 +387,7 @@ fn capacited_drag_target_matches_normal_across_overlay_layer_blur_cache_and_arme
     ] {
         let mut renderer = Renderer::new(&gpu.device, format);
         renderer.attach_gpu(&gpu);
+        renderer.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
         renderer.set_srgb_blend(srgb_blend);
 
         let mut rt = Runtime::new(OverlayScene::default(), overlay_view, (240.0, 160.0), Env::new(true, 1.0));
