@@ -44,7 +44,9 @@ impl PaintRec {
 #[inline(never)]
 #[doc(hidden)] pub fn clear_layout_cand(scan_flags: &mut [u8]) { for f in scan_flags { *f &= !SCAN_LAYOUT_CAND; } }
 
-/// Propagates missing `SCAN_CLEAN` and `SCAN_LAYOUT_CAND` bits bottom-up across `0..n`.
+/// Propagates missing `SCAN_CLEAN` and `SCAN_LAYOUT_CAND` bottom-up across `0..n`, then strips
+/// both when `!prev[o].keep()` *after* notifying `parent` so folded-layer descendants cleared by
+/// `unmark_after` do not poison their keepable owner (`keep_close` already propagated real `!keep()`).
 #[doc(hidden)] pub fn propagate_scan_flags(same_topo_and_end: bool, nodes: &[Node], prev: &[PaintRec], old: &[u32], end: &[u32], flags: &mut [u8]) {
     const PAIR: u8 = SCAN_CLEAN | SCAN_LAYOUT_CAND;
     let n = nodes.len();
@@ -52,20 +54,24 @@ impl PaintRec {
         for i in (0..n).rev() {
             #[cfg(debug_assertions)]
             debug_assert_eq!(prev[i].end, end[i]);
-            let clear = !flags[i] & PAIR;
+            let f = flags[i];
+            let clear = !f & PAIR;
             if clear != 0 && let Some(p) = nodes[i].parent() { flags[p] &= !clear; }
+            if (f & PAIR) != 0 && !prev[i].keep() { flags[i] = f & !PAIR; }
         }
         return;
     }
     for i in (0..n).rev() {
         let o = old[i];
-        if (flags[i] & PAIR) != 0 && prev[o as usize].end - o != end[i] - i as u32 { flags[i] &= !PAIR; }
+        let mut f = flags[i];
+        if (f & PAIR) != 0 && prev[o as usize].end - o != end[i] - i as u32 { f &= !PAIR; flags[i] = f; }
         if let Some(p) = nodes[i].parent() {
             let up = (i - p) as u32;
             let same_slot = o != NONE && prev[o as usize].up == up && old[p] != NONE && o >= up && o - up == old[p];
-            let clear = if same_slot { !flags[i] & PAIR } else { PAIR };
+            let clear = if same_slot { !f & PAIR } else { PAIR };
             if clear != 0 { flags[p] &= !clear; }
         }
+        if (f & PAIR) != 0 && !prev[o as usize].keep() { flags[i] = f & !PAIR; }
     }
 }
 
