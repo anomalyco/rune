@@ -567,6 +567,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         if ca_caret_eligible
+            && !self.paint.spatial.has_open()
             && loop_vis
             && self.edit.text_drag.drop_caret().is_none()
             && c.a.is_finite()
