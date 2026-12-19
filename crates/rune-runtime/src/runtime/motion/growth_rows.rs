@@ -7,6 +7,11 @@ fn settled_top_tol(y: f64, top_rel: f64) -> f32 {
     (1e-3_f32).max((y.abs().max(top_rel.abs()) as f32) * (8.0 * f32::EPSILON))
 }
 
+#[inline]
+fn is_within_settled_top_tol(diff: f32, y: f64, top_rel: f64) -> bool {
+    diff.is_finite() && y.is_finite() && top_rel.is_finite() && diff.abs() <= settled_top_tol(y, top_rel)
+}
+
 /// Split-borrow variant of [`RuntimeCore::virtual_growth_origin`] for callers holding `&mut rt.paint`.
 #[inline]
 #[doc(hidden)] pub fn virtual_growth_origin_in(
@@ -226,7 +231,7 @@ impl RuntimeCore {
                     any_row_unsettled |= row_unsettled;
                     let diff64 = cur - top_rel;
                     let diff = diff64 as f32;
-                    if !(settled_prefix && diff.abs() <= settled_top_tol(cur, top_rel)) {
+                    if !(settled_prefix && is_within_settled_top_tol(diff, cur, top_rel)) {
                         self.paint.row_dy[ri] += diff;
                         if diff64 != 0.0 || !self.paint.row_dy_exact.is_empty() {
                             self.paint.ensure_row_phases(n_nodes);
@@ -638,7 +643,7 @@ impl RuntimeCore {
             }
             let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
             let diff = (y - top_rel) as f32;
-            if diff.abs() > settled_top_tol(y, top_rel) {
+            if !is_within_settled_top_tol(diff, y, top_rel) {
                 return false;
             }
             let rel_y = f64::from(rp.rect.y) - f64::from(cp.rect.y);

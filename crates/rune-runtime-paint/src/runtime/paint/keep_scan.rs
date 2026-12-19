@@ -513,6 +513,7 @@ impl PaintKeep {
 /// Fills `SCAN_FITS` (`static_ok` per node) in `k.scan_flags`, reusing cached bits across
 /// non-committing frames and across proven unchanged-epoch `same_topo.clean_spans`.
 #[doc(hidden)] pub fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool) {
+    invalidation::mark_row_pose_ancestors(rt);
     let n = rt.tree.nodes.len();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = rt.paint.keep.or_insert();
@@ -700,7 +701,14 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     let k = rt.paint.keep.or_init();
     let flags = k.scan_flags[i];
     if !k.on {
-        return (own_key(rt, i), (flags & SCAN_FITS) != 0 && dynamic_ok(rt, i, flags));
+        let dyn_ok = dynamic_ok(rt, i, flags);
+        #[cfg(any(test, feature = "test-helpers"))]
+        debug_assert!(
+            (!invalidation::has_descendant_row_pose(rt, i) || (flags & SCAN_DYNAMIC_EXCL) != 0)
+                && ((flags & SCAN_DYNAMIC_EXCL) == 0 || !dyn_ok),
+            "paint keep: node {i} SCAN_DYNAMIC_EXCL diverged from dynamic_ok on recording-only frame",
+        );
+        return (own_key(rt, i), (flags & SCAN_FITS) != 0 && dyn_ok);
     }
     let found = (k.own_at[i], (flags & SCAN_KEEP) != 0);
     #[cfg(any(test, feature = "test-helpers"))]
@@ -774,7 +782,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
         && (rt.motion.fold_headers.is_empty()
             || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
-        && !invalidation::has_descendant_row_pose(rt, i)
+        && invalidation::row_pose_ancestor_ok(rt, i, flags)
 }
 
 #[path = "build/upload_prefix.rs"]

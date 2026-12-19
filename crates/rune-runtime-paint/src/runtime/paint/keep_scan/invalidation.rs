@@ -168,13 +168,13 @@ use crate::runtime::paint::PaintSlotExt;
     }
 }
 
-/// Marks every strict ancestor (stopping before the nearest vertical scroll viewport) of any node
-/// with non-zero `row_dy_exact` or `row_phase_pt` in `SCAN_DYNAMIC_EXCL`, so a wrapper above a
-/// row carrying exact sub-pixel growth pose is never copied as a whole subtree while the row
-/// itself stays eligible when its own keys match.
+/// Marks every strict ancestor (stopping before the nearest scroll viewport,
+/// `nodes[p].scroll.is_some()`) of any node with non-zero `row_dy_exact` or `row_phase_pt` in
+/// `SCAN_DYNAMIC_EXCL`, so a wrapper above a row carrying exact sub-pixel growth pose is never
+/// copied as a whole subtree while the row itself stays eligible when its own keys match.
 ///
-/// Must run before any other `SCAN_DYNAMIC_EXCL` writer in `prepare_scan_ctx` so stopping on an
-/// already-set `SCAN_DYNAMIC_EXCL` bit stays exact and `O(N)`.
+/// Idempotent; must run before any other `SCAN_DYNAMIC_EXCL` writer in the frame so stopping on
+/// an already-set `SCAN_DYNAMIC_EXCL` bit stays exact and `O(N)`.
 pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
     let state::PaintState { row_dy_exact, row_phase_pt, keep, .. } = &mut rt.paint;
     if row_dy_exact.is_empty() && row_phase_pt.is_empty() {
@@ -192,7 +192,7 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
         }
         let mut cur = nodes[j].parent();
         while let Some(p) = cur {
-            if nodes[p].scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
+            if p >= n || nodes[p].scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
                 break;
             }
             scan_flags[p] |= SCAN_DYNAMIC_EXCL;
@@ -201,10 +201,29 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
     }
 }
 
-/// Exact predicate mirror of [`mark_row_pose_ancestors`] used by `dynamic_ok` (and by
-/// `own_and_keep`'s debug consistency check): returns `true` iff `i` is not a vertical scroll
-/// viewport and has a strict descendant `j` with non-zero `row_dy_exact` or `row_phase_pt`
-/// without crossing any intermediate vertical scroll viewport.
+/// Returns `true` when node `i` is not excluded as an ancestor of an active `row_dy_exact` /
+/// `row_phase_pt` node. Non-test builds read the precomputed `O(1)` `SCAN_DYNAMIC_EXCL` mark
+/// populated in `fill_fits` / `prepare_scan_ctx` (including recording-only `!k.on` frames); test
+/// builds evaluate the independent parent-link oracle `has_descendant_row_pose`.
+#[inline]
+pub(super) fn row_pose_ancestor_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
+    #[cfg(any(test, feature = "test-helpers"))]
+    {
+        let _ = flags;
+        !has_descendant_row_pose(rt, i)
+    }
+    #[cfg(not(any(test, feature = "test-helpers")))]
+    {
+        let _ = (rt, i);
+        (flags & SCAN_DYNAMIC_EXCL) == 0
+    }
+}
+
+/// Exact parent-link oracle mirroring [`mark_row_pose_ancestors`]: returns `true` iff `i` is not
+/// a scroll viewport (`nodes[i].scroll.is_some()`) and has a strict descendant `j` (including
+/// retained exits appended after live siblings) with non-zero `row_dy_exact` or `row_phase_pt`
+/// without crossing any intermediate scroll viewport (`nodes[p].scroll.is_some()`).
+#[cfg(any(test, feature = "test-helpers"))]
 pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
     let row_dy_exact = &rt.paint.row_dy_exact;
     let row_phase_pt = &rt.paint.row_phase_pt;
@@ -212,29 +231,26 @@ pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
         return false;
     }
     let nodes = &rt.tree.nodes;
-    if nodes[i].scroll.is_some() {
+    let n = nodes.len();
+    if i >= n || nodes[i].scroll.is_some() {
         return false;
     }
-    let limit = nodes.len().min(row_dy_exact.len().max(row_phase_pt.len()));
-    let mut skip_scroll: Option<usize> = None;
-    for j in i + 1..limit {
-        let Some(p) = nodes[j].parent() else { break };
-        if p < i {
-            break;
-        }
-        if let Some(s) = skip_scroll {
-            if p >= s {
-                continue;
-            }
-            skip_scroll = None;
-        }
-        if row_dy_exact.get(j).copied().unwrap_or(0.0) != 0.0
-            || row_phase_pt.get(j).copied().unwrap_or(0.0) != 0.0
+    let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
+    for j in 0..limit {
+        if row_dy_exact.get(j).copied().unwrap_or(0.0) == 0.0
+            && row_phase_pt.get(j).copied().unwrap_or(0.0) == 0.0
         {
-            return true;
+            continue;
         }
-        if nodes[j].scroll.is_some() {
-            skip_scroll = Some(j);
+        let mut cur = nodes[j].parent();
+        while let Some(p) = cur {
+            if p >= n || nodes[p].scroll.is_some() {
+                break;
+            }
+            if p == i {
+                return true;
+            }
+            cur = nodes[p].parent();
         }
     }
     false

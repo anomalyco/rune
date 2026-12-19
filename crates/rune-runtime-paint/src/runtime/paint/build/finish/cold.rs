@@ -481,7 +481,10 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 let d_bot = self
                     .scene
                     .rest(n.id)
-                    .map_or(0.0, |vr| f64::from(vp_bot - vr.edges()[3]));
+                    .and_then(|vr| {
+                        Some(f64::from(self.scene.presented(n.id)?.rect.edges()[3] - vr.edges()[3]))
+                    })
+                    .unwrap_or(0.0);
                 d_top - d_bot
             } else {
                 0.0
