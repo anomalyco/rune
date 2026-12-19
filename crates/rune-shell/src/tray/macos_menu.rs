@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::marker::{PhantomData, PhantomPinned};
@@ -22,6 +22,7 @@ use rune_objc::{
     autoreleasepool, class, ivar_ptr_mut, msg_send, msg_send_super, register_once, sel,
 };
 
+use super::super::menu_diff::{ItemPatch, MenuNode, MenuOp, plan_menu_diff, snapshot_menu};
 use super::super::{
     Handler, MAX_SUBMENU_DEPTH, ResolvedTrayItem, TrayBitmapRef, TrayError, TrayEvent, TrayIcon,
     TrayItem, macos_resolved_point_size, premultiply_rgba,
@@ -29,13 +30,14 @@ use super::super::{
 use super::dispatch_event;
 use crate::Shortcut;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct MenuEntry {
     #[doc(hidden)] pub id: String,
     #[doc(hidden)] pub enabled: bool,
 }
 
 #[doc(hidden)] pub struct MenuIvars {
-    #[doc(hidden)] pub entries: Vec<MenuEntry>,
+    #[doc(hidden)] pub entries: RefCell<Vec<MenuEntry>>,
     #[doc(hidden)] pub on_event: Handler,
 }
 
@@ -134,9 +136,9 @@ impl MenuTarget {
     let tag = sender.tag();
     let picked = usize::try_from(tag)
         .ok()
-        .and_then(|i| target.ivars().entries.get(i))
+        .and_then(|i| target.ivars().entries.borrow().get(i).cloned())
         .filter(|entry| entry.enabled)
-        .map(|entry| entry.id.clone());
+        .map(|entry| entry.id);
     if let Some(id) = picked {
         let on_event = target.ivars().on_event.clone();
         dispatch_event(&on_event, TrayEvent::Menu(id));
@@ -358,7 +360,7 @@ impl MenuTarget {
 ) -> Retained<MenuTarget> {
     let mut entries = Vec::new();
     collect_menu_entries(items, 0, true, &mut entries);
-    let target = MenuTarget::new(MenuIvars { entries, on_event });
+    let target = MenuTarget::new(MenuIvars { entries: RefCell::new(entries), on_event });
     let mut tag = 0isize;
     add_menu_items(menu, items, 0, true, target.as_any_object(), &mut tag);
     target
@@ -400,6 +402,222 @@ impl MenuTarget {
     }
     crate::native_menu::set_key_equivalent(&ns_item, shortcut);
     ns_item
+}
+
+fn tag_to_ns(tag: usize) -> NSInteger {
+    NSInteger::try_from(tag).unwrap_or(NSInteger::MAX)
+}
+
+fn notify_item_changed(menu: &NSMenu, item: &NSMenuItem) {
+    // SAFETY: `menu` is a live `NSMenu` and `item` is its member `NSMenuItem` on the main
+    // thread; `-[NSMenu itemChanged:]` is a public AppKit method (macOS 10.0+) that updates the
+    // item's presentation without re-entering `menuNeedsUpdate:`.
+    unsafe {
+        let (): () = msg_send![menu.as_objc_ptr(), itemChanged: item.as_ptr()];
+    }
+}
+
+fn menu_shape_matches(menu: &NSMenu, nodes: &[MenuNode]) -> bool {
+    if usize::try_from(menu.number_of_items()).ok() != Some(nodes.len()) {
+        return false;
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let Ok(idx) = NSInteger::try_from(i) else { return false };
+        let Some(item) = menu.item_at_index(idx) else { return false };
+        match node {
+            MenuNode::Separator => {
+                if !item.is_separator_item() {
+                    return false;
+                }
+            }
+            MenuNode::Submenu { children, .. } => {
+                let Some(sub) = item.submenu() else { return false };
+                if !menu_shape_matches(&sub, children) {
+                    return false;
+                }
+            }
+            MenuNode::Action { .. } | MenuNode::Check { .. } => {
+                if item.is_separator_item() || item.submenu().is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn build_node_item(node: &MenuNode, target_obj: &AnyObject) -> Retained<NSMenuItem> {
+    match node {
+        MenuNode::Action { label, enabled, shortcut, tag, .. } => {
+            make_menu_item(label, *enabled, None, shortcut.as_ref(), target_obj, tag_to_ns(*tag))
+        }
+        MenuNode::Check { label, enabled, checked, shortcut, tag, .. } => make_menu_item(
+            label,
+            *enabled,
+            Some(*checked),
+            shortcut.as_ref(),
+            target_obj,
+            tag_to_ns(*tag),
+        ),
+        MenuNode::Submenu { label, enabled, children } => {
+            let title = NSString::from_str(label);
+            // SAFETY: caller guarantees main-thread execution.
+            let submenu = unsafe { NSMenu::new() };
+            submenu.set_title(&title);
+            submenu.set_autoenables_items(false);
+            crate::native_menu::set_layout_direction(&submenu);
+            for child in children {
+                let ns_child = build_node_item(child, target_obj);
+                submenu.add_item(&ns_child);
+            }
+            // SAFETY: caller guarantees main-thread execution.
+            let ns_item = unsafe { NSMenuItem::new() };
+            ns_item.set_title(&title);
+            ns_item.set_submenu(Some(&submenu));
+            ns_item.set_enabled(*enabled);
+            ns_item
+        }
+        MenuNode::Separator => {
+            // SAFETY: caller guarantees main-thread execution.
+            unsafe { NSMenuItem::separator_item() }
+        }
+    }
+}
+
+fn apply_ops(menu: &NSMenu, ops: &[MenuOp], new_nodes: &[MenuNode], target_obj: &AnyObject) {
+    for op in ops {
+        match op {
+            MenuOp::UpdateInPlace { index, patch: ItemPatch::Leaf(patch) } => {
+                let Ok(idx) = NSInteger::try_from(*index) else { continue };
+                let Some(item) = menu.item_at_index(idx) else { continue };
+                if let Some(ref label) = patch.label {
+                    item.set_title(&NSString::from_str(label));
+                }
+                if let Some(enabled) = patch.enabled {
+                    item.set_enabled(enabled);
+                }
+                if let Some(checked) = patch.checked {
+                    item.set_state(if checked { 1 } else { 0 });
+                }
+                if let Some(ref shortcut) = patch.shortcut {
+                    crate::native_menu::set_key_equivalent(&item, shortcut.as_ref());
+                }
+                if let Some(tag) = patch.tag {
+                    item.set_tag(tag_to_ns(tag));
+                }
+                if patch.is_visual() {
+                    notify_item_changed(menu, &item);
+                }
+            }
+            MenuOp::UpdateInPlace { index, patch: ItemPatch::Submenu(patch) } => {
+                let Ok(idx) = NSInteger::try_from(*index) else { continue };
+                let Some(item) = menu.item_at_index(idx) else { continue };
+                let submenu = item.submenu();
+                let mut header_changed = false;
+                if let Some(ref label) = patch.label {
+                    let title = NSString::from_str(label);
+                    item.set_title(&title);
+                    if let Some(ref sub) = submenu {
+                        sub.set_title(&title);
+                    }
+                    header_changed = true;
+                }
+                if let Some(enabled) = patch.enabled {
+                    item.set_enabled(enabled);
+                    header_changed = true;
+                }
+                if !patch.children.is_empty()
+                    && let Some(ref sub) = submenu
+                    && let Some(MenuNode::Submenu { children, .. }) = new_nodes.get(*index)
+                {
+                    apply_ops(sub, &patch.children, children, target_obj);
+                }
+                if header_changed {
+                    notify_item_changed(menu, &item);
+                }
+            }
+            MenuOp::Replace { index } => {
+                let Ok(idx) = NSInteger::try_from(*index) else { continue };
+                let Some(node) = new_nodes.get(*index) else { continue };
+                if let Some(old_item) = menu.item_at_index(idx) {
+                    clear_menu_item_targets(&old_item);
+                    menu.remove_item(&old_item);
+                }
+                let new_item = build_node_item(node, target_obj);
+                let insert_idx = idx.min(menu.number_of_items());
+                // SAFETY: `0 <= insert_idx <= menu.number_of_items()` and `new_item` is freshly
+                // allocated with no owning menu.
+                unsafe { menu.insert_item_at_index(&new_item, insert_idx) };
+            }
+            MenuOp::Insert { index } => {
+                let Ok(idx) = NSInteger::try_from(*index) else { continue };
+                let Some(node) = new_nodes.get(*index) else { continue };
+                let new_item = build_node_item(node, target_obj);
+                let count = menu.number_of_items();
+                if idx >= count {
+                    menu.add_item(&new_item);
+                } else {
+                    // SAFETY: `0 <= idx < count == menu.number_of_items()` and `new_item` is
+                    // freshly allocated with no owning menu.
+                    unsafe { menu.insert_item_at_index(&new_item, idx) };
+                }
+            }
+            MenuOp::Remove { index } => {
+                let Ok(idx) = NSInteger::try_from(*index) else { continue };
+                if let Some(old_item) = menu.item_at_index(idx) {
+                    clear_menu_item_targets(&old_item);
+                    menu.remove_item(&old_item);
+                }
+            }
+        }
+    }
+}
+
+/// Reconciles a live `NSMenu` and its `MenuTarget` dispatch table against `items` in place on the
+/// main thread, updating only changed properties on matching-kind items so an open menu keeps its
+/// hover and keyboard highlight. Falls back to rebuilding when `menu`'s shape no longer matches
+/// `old_nodes`.
+///
+/// Callers must serialize reentrant invocations (via `ButtonIvars::reconciling` in `apply_menu`)
+/// so synchronous `NSMenu` notifications cannot interleave mutations with the dispatch-table swap.
+#[doc(hidden)] pub fn reconcile_menu(
+    menu: &NSMenu,
+    old_nodes: &[MenuNode],
+    items: &[TrayItem],
+    target: &MenuTarget,
+) -> Vec<MenuNode> {
+    let new_nodes = snapshot_menu(items);
+    let shape_ok = menu_shape_matches(menu, old_nodes);
+    if shape_ok && old_nodes == new_nodes.as_slice() {
+        return new_nodes;
+    }
+    let mut new_entries = Vec::new();
+    collect_menu_entries(items, 0, true, &mut new_entries);
+    if shape_ok {
+        let ops = plan_menu_diff(old_nodes, &new_nodes);
+        apply_ops(menu, &ops, &new_nodes, target.as_any_object());
+    } else {
+        clear_menu_targets(menu);
+        menu.remove_all_items();
+        let mut tag = 0isize;
+        add_menu_items(menu, items, 0, true, target.as_any_object(), &mut tag);
+    }
+    let old_entries = mem::replace(&mut *target.ivars().entries.borrow_mut(), new_entries);
+    drop(old_entries);
+    new_nodes
+}
+
+/// Clears `target` and `action` on `item` and across any nested submenu descendants before
+/// detaching or removing it from a menu.
+#[doc(hidden)] pub fn clear_menu_item_targets(item: &NSMenuItem) {
+    if let Some(submenu) = item.submenu() {
+        clear_menu_targets(&submenu);
+    }
+    // SAFETY: main-thread menu item; clearing target/action prevents sends after removal.
+    unsafe {
+        item.set_target(None);
+        item.set_action(None);
+    }
 }
 
 /// Iteratively clears `target` and `action` on every item in `root` and all nested submenus,

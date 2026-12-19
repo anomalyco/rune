@@ -1,13 +1,16 @@
-//! `Native`: the tray's handle to its live status item; every setter hops to the main queue.
+//! `Native`: the tray's handle to its live status item; setters hop to the main thread.
 
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
+use rune_objc::RcBlock;
 use rune_objc::app_kit::NSStatusBar;
+use rune_objc::cf::{CFRunLoopGetMain, CFRunLoopRef, CFRunLoopWakeUp, kCFRunLoopCommonModes};
 use rune_objc::foundation::NSThread;
 use rune_objc::msg_send;
 
-use super::super::{Handler, TrayError, TrayIcon, TrayItem, TraySpec};
+use super::super::{Handler, TrayError, TrayIcon, TrayItem, TraySpec, primary_click_opens_menu};
 use super::menu::{make_image, validate_icon_layout};
 use super::registry::{
     apply_accessibility, apply_highlighted, apply_icon, apply_menu, apply_title, apply_tooltip,
@@ -17,6 +20,35 @@ use super::status_item::SystemStatusItem;
 use super::{
     Model, NEXT_ID, accessibility_label, alloc_button_target, install_native, valid_thickness,
 };
+
+#[link(name = "CoreFoundation", kind = "framework")]
+// SAFETY: CoreFoundation exports `CFRunLoopPerformBlock` (macOS 10.6+) with this exact ABI.
+unsafe extern "C-unwind" {
+    fn CFRunLoopPerformBlock(run_loop: CFRunLoopRef, mode: *const c_void, block: *const c_void);
+}
+
+/// Schedules `apply_menu(id)` on the main run loop in `kCFRunLoopCommonModes` so updates posted
+/// from background threads (or deferred from `menuWillOpen:`) run both in default mode and while
+/// AppKit tracks an open menu in `NSEventTrackingRunLoopMode` (even if tracking started inside a
+/// main-queue block).
+#[doc(hidden)] pub fn schedule_apply_menu(id: u64) {
+    let block = RcBlock::new(move || {
+        if !NSThread::is_main_thread() {
+            return;
+        }
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_menu(id))).is_err() {
+            eprintln!("rune: tray menu update panicked");
+        }
+    });
+    // SAFETY: `CFRunLoopGetMain`, `kCFRunLoopCommonModes`, `CFRunLoopPerformBlock`, and
+    // `CFRunLoopWakeUp` are thread-safe CoreFoundation APIs whose main run loop and mode constant
+    // live for the process lifetime; `CFRunLoopPerformBlock` copies `block`.
+    unsafe {
+        let run_loop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(run_loop, kCFRunLoopCommonModes.cast(), block.as_raw());
+        CFRunLoopWakeUp(run_loop);
+    }
+}
 
 #[doc(hidden)] pub struct Native {
     #[doc(hidden)] pub id: u64,
@@ -45,8 +77,12 @@ impl Native {
     #[doc(hidden)] pub fn set_menu(&self, menu: Vec<TrayItem>) {
         let should_sync = {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            let was_attached =
+                primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty());
             m.menu = menu;
-            m.menu_on_primary_click
+            let want_attached =
+                primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty());
+            m.menu_open || was_attached != want_attached
         };
         if !should_sync {
             return;
@@ -55,11 +91,7 @@ impl Native {
         if NSThread::is_main_thread() {
             apply_menu(id);
         } else {
-            crate::platform::main_queue::on_main(move || {
-                if NSThread::is_main_thread() {
-                    apply_menu(id);
-                }
-            });
+            schedule_apply_menu(id);
         }
     }
 
