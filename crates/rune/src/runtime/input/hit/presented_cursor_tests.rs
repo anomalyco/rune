@@ -485,6 +485,12 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
                     ),
             )
             .child(
+                el().key("bar-thresh")
+                    .absolute(200.0, 0.0)
+                    .size(70.0, 40.0)
+                    .window_drag_thresholded(),
+            )
+            .child(
                 el().key("bar-only")
                     .absolute(340.0, 0.0)
                     .size(140.0, 40.0)
@@ -512,6 +518,7 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
     use crate::runtime::DragHitKind;
     assert_eq!(core.window_drag_hit_at(30.0, 20.0), DragHitKind::Caption { double_click: true });
     assert_eq!(core.window_drag_hit_at(140.0, 20.0), DragHitKind::Client);
+    assert_eq!(core.window_drag_hit_at(235.0, 20.0), DragHitKind::Client);
     assert_eq!(core.window_drag_hit_at(300.0, 20.0), DragHitKind::Caption { double_click: true });
     assert_eq!(core.window_drag_hit_at(400.0, 20.0), DragHitKind::Caption { double_click: false });
     assert_eq!(core.window_drag_hit_at(100.0, 100.0), DragHitKind::Client);
