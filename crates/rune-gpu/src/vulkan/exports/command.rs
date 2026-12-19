@@ -392,15 +392,15 @@ impl CommandEncoder {
             Ok((oqs, end_ts))
         });
         match began {
-            Ok((occlusion_query_set, end_timestamp)) => RenderPass {
-                slot: Some(Arc::clone(slot)),
-                hub,
-                active: true,
-                occlusion_query_set,
-                active_occlusion_query: None,
-                end_timestamp,
-                _marker: PhantomData,
-            },
+            Ok((occlusion_query_set, end_timestamp)) => {
+                let ctx = crate::bundle::PassContext::from_attachments(
+                    raw_desc.color_attachments.len(),
+                    raw_desc.color_attachments.iter().map(|a| a.as_ref().map(|c| (c.view.format(), c.view.sample_count()))),
+                    raw_desc.depth_stencil_attachment.as_ref().map(|d| (d.view.format(), d.view.sample_count(), d.depth_ops.is_some(), d.stencil_ops.is_some())),
+                    desc.multiview_mask,
+                );
+                RenderPass { slot: Some(Arc::clone(slot)), hub, active: true, occlusion_query_set, active_occlusion_query: None, end_timestamp, bundle_target: Some((enc.shared.key, ctx)), _marker: PhantomData }
+            }
             Err(err) => {
                 slot.active_pass.store(false, Ordering::Release);
                 report_vk_error(&hub, &err);
@@ -479,20 +479,14 @@ pub struct RenderPass<'a> {
     pub(crate) occlusion_query_set: Option<VulkanQuerySet>,
     active_occlusion_query: Option<u32>,
     pub(crate) end_timestamp: Option<(VulkanQuerySet, u32)>,
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    bundle_target: Option<(crate::types::DeviceKey, crate::bundle::PassContext)>,
     _marker: PhantomData<&'a mut CommandEncoder>,
 }
 
 impl RenderPass<'_> {
     fn invalid(hub: Arc<ErrorHub>) -> Self {
-        Self {
-            slot: None,
-            hub,
-            active: false,
-            occlusion_query_set: None,
-            active_occlusion_query: None,
-            end_timestamp: None,
-            _marker: PhantomData,
-        }
+        Self { slot: None, hub, active: false, occlusion_query_set: None, active_occlusion_query: None, end_timestamp: None, bundle_target: None, _marker: PhantomData }
     }
 
     /// Erases the borrow on [`CommandEncoder`], matching `wgpu::RenderPass::forget_lifetime`.
@@ -506,6 +500,7 @@ impl RenderPass<'_> {
             occlusion_query_set: self.occlusion_query_set.take(),
             active_occlusion_query: self.active_occlusion_query.take(),
             end_timestamp: self.end_timestamp.take(),
+            bundle_target: self.bundle_target,
             _marker: PhantomData,
         }
     }
@@ -567,7 +562,7 @@ impl RenderPass<'_> {
     }
 
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
-        let Some(buf) = buffer_slice.buffer.raw_vulkan() else { return };
+        let Some(buf) = buffer_slice.buffer.raw_vulkan() else { self.with_raw_pass(|p, _| p.encoder.pass_binds.clear_index_buffer()); return; };
         let offset = buffer_slice.offset;
         self.with_raw_pass(|p, hub| { if let Err(err) = p.set_index_buffer(buf, offset, index_format) { report_vk_error(hub, &err); } });
     }
@@ -633,6 +628,7 @@ impl RenderPass<'_> {
     pub fn push_debug_group(&mut self, _label: &str) {}
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn bundle_target(&self) -> Option<(crate::types::DeviceKey, crate::bundle::PassContext)> { self.bundle_target }
     #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn reset_bundle_state(&mut self) { self.with_raw_pass(|p, _| p.encoder.pass_binds.reset()); }
     #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn report_bundle_error(&self, msg: String) { self.hub.report_validation(msg); }
 }

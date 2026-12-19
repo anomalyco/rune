@@ -367,6 +367,8 @@ pub(crate) struct PassBindState<P, G> {
     dirty_groups: u32,
     immediates: Vec<u32>,
     immediates_dirty: bool,
+    immediates_flushed: bool,
+    immediates_cleared: bool,
     special_constants: Option<[u32; 3]>,
     special_dirty: bool,
 }
@@ -392,6 +394,8 @@ impl<P, G> PassBindState<P, G> {
             dirty_groups: 0,
             immediates: Vec::new(),
             immediates_dirty: false,
+            immediates_flushed: false,
+            immediates_cleared: false,
             special_constants: None,
             special_dirty: false,
         }
@@ -407,6 +411,10 @@ impl<P, G> PassBindState<P, G> {
         self.dirty_groups = 0;
         self.immediates.clear();
         self.immediates_dirty = false;
+        if self.immediates_flushed {
+            self.immediates_cleared = true;
+            self.immediates_flushed = false;
+        }
         self.special_constants = None;
         self.special_dirty = false;
     }
@@ -572,9 +580,19 @@ impl<P, G> PassBindState<P, G> {
 
         if self.immediates_dirty {
             if let Some((root_idx, layout_dwords)) = pipeline.immediates_root() {
-                let count = self.immediates.len().min(layout_dwords as usize);
-                if count > 0 {
+                let cap = (layout_dwords as usize).min(MAX_IMMEDIATE_DWORDS);
+                let count = self.immediates.len().min(cap);
+                if self.immediates_cleared {
+                    if cap > 0 {
+                        let mut padded = [0u32; MAX_IMMEDIATE_DWORDS];
+                        padded[..count].copy_from_slice(&self.immediates[..count]);
+                        sink.set_root_constants(root_idx, 0, &padded[..cap]);
+                    }
+                    self.immediates_cleared = false;
+                    self.immediates_flushed = count > 0;
+                } else if count > 0 {
                     sink.set_root_constants(root_idx, 0, &self.immediates[..count]);
+                    self.immediates_flushed = true;
                 }
             }
             self.immediates_dirty = false;
@@ -596,6 +614,7 @@ pub(crate) struct GraphicsPassState<P: Dx12GraphicsPipelineRef, G> {
     applied_topology: Option<P::Topology>,
     vertex_buffers: [Option<PendingVertexBuffer>; MAX_VERTEX_BUFFERS],
     dirty_vbos: u32,
+    has_index_buffer: bool,
 }
 
 /// Concrete direct-DX12 graphics pass state stored on [`super::Dx12CommandEncoder`].
@@ -612,6 +631,7 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
             applied_topology: None,
             vertex_buffers: [None; MAX_VERTEX_BUFFERS],
             dirty_vbos: 0,
+            has_index_buffer: false,
         }
     }
 
@@ -620,6 +640,22 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
         self.applied_topology = None;
         self.vertex_buffers = [None; MAX_VERTEX_BUFFERS];
         self.dirty_vbos = 0;
+        self.has_index_buffer = false;
+    }
+
+    #[inline]
+    pub(crate) fn set_index_buffer(&mut self) { self.has_index_buffer = true; }
+
+    #[inline]
+    pub(crate) fn clear_index_buffer(&mut self) { self.has_index_buffer = false; }
+
+    #[inline]
+    pub(crate) fn validate_index_buffer(&self) -> Result<(), Dx12Error> {
+        if self.has_index_buffer {
+            Ok(())
+        } else {
+            Err(Dx12Error::InvalidArgument("index buffer must be bound before indexed draw".into()))
+        }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: &P) { self.root.set_pipeline(pipeline); }

@@ -1,17 +1,32 @@
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::ops::Range;
 use std::sync::Arc;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferAddress, DynamicOffset, ErrorFilter, Features, IndexFormat, Limits, TextureFormat,
+    BufferAddress, DeviceKey, DynamicOffset, ErrorFilter, Features, IndexFormat, Limits,
+    TextureFormat,
 };
 
 use super::{
-    BundleState, BundleTarget, OwnedSlice, Recorder, RenderBundle, RenderBundleDepthStencil,
-    RenderBundleDescriptor, RenderBundleEncoder, RenderBundleEncoderDescriptor, replay_bundles,
-    validate_encoder_descriptor,
+    BundleState, BundleTarget, OwnedSlice, PassContext, Recorder, RenderBundle,
+    RenderBundleDepthStencil, RenderBundleDescriptor, RenderBundleEncoder,
+    RenderBundleEncoderDescriptor, replay_bundles, validate_encoder_descriptor,
 };
+
+const TEST_DEVICE: DeviceKey = DeviceKey(NonZeroU64::new(1).unwrap());
+const OTHER_DEVICE: DeviceKey = DeviceKey(NonZeroU64::new(2).unwrap());
+
+fn default_context() -> PassContext {
+    PassContext::new(
+        &[Some(TextureFormat::Rgba8Unorm)],
+        None,
+        1,
+        None,
+        true,
+        true,
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Handle(u32, Arc<()>);
@@ -42,9 +57,24 @@ enum Event {
     Error(String),
 }
 
-#[derive(Default)]
 struct MockPass {
+    target: Option<(DeviceKey, PassContext)>,
     events: Vec<Event>,
+}
+
+impl MockPass {
+    fn with_target(device: DeviceKey, context: PassContext) -> Self {
+        Self {
+            target: Some((device, context)),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl Default for MockPass {
+    fn default() -> Self {
+        Self::with_target(TEST_DEVICE, default_context())
+    }
 }
 
 impl BundleTarget for MockPass {
@@ -108,6 +138,10 @@ impl BundleTarget for MockPass {
         self.events.push(Event::Marker(label.to_owned()));
     }
 
+    fn bundle_target(&self) -> Option<(DeviceKey, PassContext)> {
+        self.target
+    }
+
     fn reset_bundle_state(&mut self) {
         self.events.push(Event::Reset);
     }
@@ -127,12 +161,21 @@ fn valid_desc() -> RenderBundleEncoderDescriptor<'static> {
     }
 }
 
+fn new_recorder_on(
+    device_key: DeviceKey,
+    desc: &RenderBundleEncoderDescriptor<'_>,
+    features: Features,
+    hub: Option<Arc<ErrorHub>>,
+) -> Recorder<Handle, Handle, Handle> {
+    Recorder::new(device_key, desc, features, &Limits::default(), hub)
+}
+
 fn new_recorder(
     desc: &RenderBundleEncoderDescriptor<'_>,
     features: Features,
     hub: Option<Arc<ErrorHub>>,
 ) -> Recorder<Handle, Handle, Handle> {
-    Recorder::new(desc, features, &Limits::default(), hub)
+    new_recorder_on(TEST_DEVICE, desc, features, hub)
 }
 
 #[test]
@@ -499,4 +542,351 @@ fn assert_public_facade_api_compiles(
     pass.execute_bundles([&bundle, &cloned, &other]);
     pass.execute_bundles(core::iter::empty());
     pass.execute_bundles([]);
+}
+
+fn draw_bundle(
+    device: DeviceKey,
+    desc: &RenderBundleEncoderDescriptor<'_>,
+    features: Features,
+    pipe_id: u32,
+) -> BundleState<Handle, Handle, Handle> {
+    let (pipe, _) = Handle::new(pipe_id);
+    let mut rec = new_recorder_on(device, desc, features, None);
+    rec.set_pipeline(pipe);
+    rec.draw(0..3, 0..1);
+    rec.finish(&RenderBundleDescriptor::default())
+}
+
+#[test]
+fn incompatible_device_format_sample_count_depth_stencil_and_multiview_skip_replay() {
+    let base_desc = valid_desc();
+    let base_ctx = default_context();
+    let matching = draw_bundle(TEST_DEVICE, &base_desc, Features::empty(), 1);
+    let wrong_device = draw_bundle(OTHER_DEVICE, &base_desc, Features::empty(), 2);
+    let empty_wrong_device = new_recorder_on(OTHER_DEVICE, &base_desc, Features::empty(), None)
+        .finish(&RenderBundleDescriptor::default());
+    let wrong_color = draw_bundle(
+        TEST_DEVICE,
+        &RenderBundleEncoderDescriptor {
+            color_formats: &[Some(TextureFormat::Bgra8Unorm)],
+            ..base_desc
+        },
+        Features::empty(),
+        3,
+    );
+    let empty_wrong_color = new_recorder(
+        &RenderBundleEncoderDescriptor {
+            color_formats: &[Some(TextureFormat::Bgra8Unorm)],
+            ..base_desc
+        },
+        Features::empty(),
+        None,
+    )
+    .finish(&RenderBundleDescriptor::default());
+    let trailing_none = draw_bundle(
+        TEST_DEVICE,
+        &RenderBundleEncoderDescriptor {
+            color_formats: &[Some(TextureFormat::Rgba8Unorm), None],
+            ..base_desc
+        },
+        Features::empty(),
+        4,
+    );
+    let leading_none = draw_bundle(
+        TEST_DEVICE,
+        &RenderBundleEncoderDescriptor {
+            color_formats: &[None, Some(TextureFormat::Rgba8Unorm)],
+            ..base_desc
+        },
+        Features::empty(),
+        5,
+    );
+    let wrong_samples = draw_bundle(
+        TEST_DEVICE,
+        &RenderBundleEncoderDescriptor {
+            sample_count: 4,
+            ..base_desc
+        },
+        Features::empty(),
+        6,
+    );
+    let extra_depth = draw_bundle(
+        TEST_DEVICE,
+        &RenderBundleEncoderDescriptor {
+            depth_stencil: Some(RenderBundleDepthStencil {
+                format: TextureFormat::Depth32Float,
+                depth_read_only: false,
+                stencil_read_only: true,
+            }),
+            ..base_desc
+        },
+        Features::empty(),
+        7,
+    );
+    let with_multiview = draw_bundle(
+        TEST_DEVICE,
+        &RenderBundleEncoderDescriptor {
+            multiview: NonZeroU32::new(2),
+            ..base_desc
+        },
+        Features::MULTIVIEW,
+        8,
+    );
+
+    for (label, bundle, needle) in [
+        ("device", &wrong_device, "different device"),
+        ("empty device", &empty_wrong_device, "different device"),
+        ("color", &wrong_color, "color formats"),
+        ("empty color", &empty_wrong_color, "color formats"),
+        ("trailing none", &trailing_none, "color formats"),
+        ("leading none", &leading_none, "color formats"),
+        ("samples", &wrong_samples, "sample_count"),
+        ("extra depth", &extra_depth, "depth-stencil format"),
+        ("multiview", &with_multiview, "multiview"),
+    ] {
+        let mut pass = MockPass::with_target(TEST_DEVICE, base_ctx);
+        replay_bundles(&mut pass, [bundle]);
+        assert_eq!(pass.events.len(), 2, "{label}: {:?}", pass.events);
+        assert_eq!(pass.events[0], Event::Reset, "{label}");
+        match &pass.events[1] {
+            Event::Error(msg) => assert!(msg.contains(needle), "{label}: {msg}"),
+            other => panic!("{label}: expected error, got {other:?}"),
+        }
+    }
+
+    // Incompatible bundle is skipped while a subsequent compatible bundle still replays cleanly.
+    let mut pass = MockPass::with_target(TEST_DEVICE, base_ctx);
+    replay_bundles(&mut pass, [&wrong_color, &matching]);
+    assert_eq!(pass.events.len(), 5);
+    assert_eq!(pass.events[0], Event::Reset);
+    assert!(matches!(&pass.events[1], Event::Error(m) if m.contains("color formats")));
+    assert_eq!(pass.events[2], Event::Pipeline(1));
+    assert_eq!(pass.events[3], Event::Draw(0..3, 0..1));
+    assert_eq!(pass.events[4], Event::Reset);
+
+    // Invalid/closed render pass skips replay without spurious compatibility errors.
+    let mut closed = MockPass {
+        target: None,
+        events: Vec::new(),
+    };
+    replay_bundles(&mut closed, [&wrong_device, &matching]);
+    assert!(closed.events.is_empty());
+}
+
+#[test]
+fn depth_stencil_read_only_and_aspect_normalization_compatibility() {
+    let ds_bundle = |format, depth_read_only, stencil_read_only| {
+        draw_bundle(
+            TEST_DEVICE,
+            &RenderBundleEncoderDescriptor {
+                depth_stencil: Some(RenderBundleDepthStencil {
+                    format,
+                    depth_read_only,
+                    stencil_read_only,
+                }),
+                ..valid_desc()
+            },
+            Features::empty(),
+            1,
+        )
+    };
+    let check = |pass_ctx: PassContext, bundle: &BundleState<Handle, Handle, Handle>, ok: bool| {
+        let mut pass = MockPass::with_target(TEST_DEVICE, pass_ctx);
+        replay_bundles(&mut pass, [bundle]);
+        let has_err = pass.events.iter().any(|e| matches!(e, Event::Error(_)));
+        let has_draw = pass.events.iter().any(|e| matches!(e, Event::Draw(..)));
+        assert_eq!((!has_err, has_draw), (ok, ok), "events: {:?}", pass.events);
+    };
+
+    let d24s8 = TextureFormat::Depth24PlusStencil8;
+    let d32 = TextureFormat::Depth32Float;
+    let s8 = TextureFormat::Stencil8;
+    let color = &[Some(TextureFormat::Rgba8Unorm)];
+
+    let ro_depth_pass = PassContext::new(color, Some(d24s8), 1, None, true, false);
+    let ro_stencil_pass = PassContext::new(color, Some(d24s8), 1, None, false, true);
+    let rw_pass = PassContext::new(color, Some(d24s8), 1, None, false, false);
+
+    check(ro_depth_pass, &ds_bundle(d24s8, false, false), false);
+    check(ro_depth_pass, &ds_bundle(d24s8, true, false), true);
+    check(ro_stencil_pass, &ds_bundle(d24s8, false, false), false);
+    check(ro_stencil_pass, &ds_bundle(d24s8, false, true), true);
+    check(rw_pass, &ds_bundle(d24s8, false, false), true);
+    check(rw_pass, &ds_bundle(d24s8, true, true), true);
+
+    // Mismatched or missing depth-stencil format is rejected.
+    let no_ds = draw_bundle(TEST_DEVICE, &valid_desc(), Features::empty(), 2);
+    check(rw_pass, &no_ds, false);
+    check(rw_pass, &ds_bundle(d32, false, true), false);
+
+    // Missing stencil/depth aspect normalizes to read-only.
+    let d32_pass = PassContext::from_attachments(
+        1,
+        [Some((TextureFormat::Rgba8Unorm, 1))],
+        Some((d32, 1, true, false)),
+        None,
+    );
+    check(d32_pass, &ds_bundle(d32, false, false), true);
+
+    let s8_pass = PassContext::from_attachments(
+        1,
+        [Some((TextureFormat::Rgba8Unorm, 1))],
+        Some((s8, 1, false, true)),
+        None,
+    );
+    check(s8_pass, &ds_bundle(s8, false, false), true);
+
+    // Depth-only pass derives sample_count from depth attachment and preserves None holes.
+    let hole_ctx = PassContext::from_attachments(
+        2,
+        [None, None],
+        Some((d32, 4, false, false)),
+        NonZeroU32::new(2),
+    );
+    assert_eq!(hole_ctx.color_formats(), &[None, None]);
+    assert_eq!(hole_ctx.depth_stencil, Some(d32));
+    assert_eq!(hole_ctx.sample_count, 4);
+    assert_eq!(hole_ctx.multiview, NonZeroU32::new(2));
+    assert!(hole_ctx.depth_read_only);
+    assert!(hole_ctx.stencil_read_only);
+}
+
+#[test]
+fn inherited_binding_rejection_after_reset() {
+    struct StrictPass {
+        has_pipeline: bool,
+        has_index: bool,
+        bind_groups: u32,
+        vertex_buffers: u32,
+        has_immediates: bool,
+        draws: usize,
+        errors: Vec<String>,
+    }
+
+    impl StrictPass {
+        fn new() -> Self {
+            Self {
+                has_pipeline: false,
+                has_index: false,
+                bind_groups: 0,
+                vertex_buffers: 0,
+                has_immediates: false,
+                draws: 0,
+                errors: Vec::new(),
+            }
+        }
+
+        fn try_draw(&mut self, indexed: bool) {
+            if !self.has_pipeline {
+                self.errors.push("no render pipeline bound".into());
+                return;
+            }
+            if indexed && !self.has_index {
+                self.errors.push("no index buffer bound".into());
+                return;
+            }
+            self.draws += 1;
+        }
+    }
+
+    impl BundleTarget for StrictPass {
+        type Pipeline = Handle;
+        type BindGroup = Handle;
+        type Buffer = Handle;
+
+        fn set_pipeline(&mut self, _: &Handle) {
+            self.has_pipeline = true;
+        }
+        fn set_bind_group(&mut self, index: u32, group: Option<&Handle>, _: &[DynamicOffset]) {
+            if group.is_some() {
+                self.bind_groups |= 1 << index;
+            } else {
+                self.bind_groups &= !(1 << index);
+            }
+        }
+        fn set_vertex_buffer(&mut self, slot: u32, _: &OwnedSlice<Handle>) {
+            self.vertex_buffers |= 1 << slot;
+        }
+        fn set_index_buffer(&mut self, _: &OwnedSlice<Handle>, _: IndexFormat) {
+            self.has_index = true;
+        }
+        fn set_immediates(&mut self, _: u32, _: &[u8]) {
+            self.has_immediates = true;
+        }
+        fn draw(&mut self, _: Range<u32>, _: Range<u32>) {
+            self.try_draw(false);
+        }
+        fn draw_indexed(&mut self, _: Range<u32>, _: i32, _: Range<u32>) {
+            self.try_draw(true);
+        }
+        fn draw_indirect(&mut self, _: &Handle, _: BufferAddress) {
+            self.try_draw(false);
+        }
+        fn draw_indexed_indirect(&mut self, _: &Handle, _: BufferAddress) {
+            self.try_draw(true);
+        }
+        fn push_debug_group(&mut self, _: &str) {}
+        fn pop_debug_group(&mut self) {}
+        fn insert_debug_marker(&mut self, _: &str) {}
+        fn bundle_target(&self) -> Option<(DeviceKey, PassContext)> {
+            Some((TEST_DEVICE, default_context()))
+        }
+        fn reset_bundle_state(&mut self) {
+            self.has_pipeline = false;
+            self.has_index = false;
+            self.bind_groups = 0;
+            self.vertex_buffers = 0;
+            self.has_immediates = false;
+        }
+        fn report_validation(&mut self, message: String) {
+            self.errors.push(message);
+        }
+    }
+
+    let (pipe, _) = Handle::new(1);
+    let (bg, _) = Handle::new(2);
+    let (buf, _) = Handle::new(3);
+    let slice = OwnedSlice {
+        buffer: buf.clone(),
+        offset: 0,
+        size: 16,
+    };
+
+    let mut pass = StrictPass::new();
+    pass.set_pipeline(&pipe);
+    pass.set_bind_group(0, Some(&bg), &[]);
+    pass.set_vertex_buffer(0, &slice);
+    pass.set_index_buffer(&slice, IndexFormat::Uint16);
+    pass.set_immediates(0, &[1, 2, 3, 4]);
+
+    let bundle = draw_bundle(TEST_DEVICE, &valid_desc(), Features::empty(), 10);
+    replay_bundles(&mut pass, [&bundle]);
+    assert_eq!(pass.draws, 1);
+    assert!(pass.errors.is_empty());
+    assert!(!pass.has_pipeline && !pass.has_index && !pass.has_immediates);
+    assert_eq!((pass.bind_groups, pass.vertex_buffers), (0, 0));
+
+    // All draws fail until required bindings are re-established.
+    pass.draw(0..3, 0..1);
+    pass.draw_indexed(0..3, 0, 0..1);
+    pass.draw_indirect(&buf, 0);
+    pass.draw_indexed_indirect(&buf, 0);
+    assert_eq!(pass.draws, 1);
+    assert_eq!(pass.errors.len(), 4);
+
+    // Rebinding pipeline alone still rejects inherited indexed draws.
+    pass.set_pipeline(&pipe);
+    pass.draw_indexed(0..3, 0, 0..1);
+    pass.draw_indexed_indirect(&buf, 0);
+    assert_eq!(pass.draws, 1);
+    assert_eq!(pass.errors.len(), 6);
+    assert!(pass.errors[4].contains("index buffer"));
+    assert!(pass.errors[5].contains("index buffer"));
+
+    // Rebinding index buffer allows indexed draws again.
+    pass.set_index_buffer(&slice, IndexFormat::Uint16);
+    pass.draw_indexed(0..3, 0, 0..1);
+    pass.draw_indexed_indirect(&buf, 0);
+    assert_eq!(pass.draws, 3);
+    assert_eq!(pass.errors.len(), 6);
 }

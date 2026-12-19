@@ -190,3 +190,60 @@ fn inline_pass_and_copy_scratch_spill_boundaries() {
     assert!(views.spilled() && regions.spilled());
     assert_eq!((views[5], regions[4].buffer_offset), (vk::ImageView::from_raw(99), 64));
 }
+
+#[test]
+fn reset_clears_index_buffer_and_invalidates_push_constants() {
+    #[derive(Clone)]
+    struct PcGroup;
+    #[derive(Clone)]
+    struct PcLayout { tag: u32, pc_size: u32 }
+    impl BindGroupRef for PcGroup {
+        type SetId = u64;
+        type Layout = PcLayout;
+        fn set_id(&self) -> u64 { 0 }
+        fn validate_dynamic_offsets(&self, _: &[u32]) -> Result<(), VulkanError> { Ok(()) }
+        fn is_compatible_with_slot(&self, _: &PcLayout, _: usize) -> bool { false }
+    }
+    impl PipelineLayoutRef for PcLayout {
+        type Group = PcGroup;
+        fn set_count(&self) -> usize { 0 }
+        fn compatible_through(&self, other: &Self, _: usize) -> bool { self.tag == other.tag }
+        fn compatible_for_push_constants(&self, other: &Self) -> bool { self.tag == other.tag }
+        fn push_constant_size(&self) -> u32 { self.pc_size }
+    }
+
+    let l_pc = PcLayout { tag: 1, pc_size: 16 };
+    let l_other = PcLayout { tag: 2, pc_size: 16 };
+    let l_none = PcLayout { tag: 0, pc_size: 0 };
+    let mut state = PassBindState::<PcLayout, PcGroup>::new();
+
+    assert!(state.validate_index_buffer().is_err());
+    state.set_index_buffer();
+    assert!(state.validate_index_buffer().is_ok());
+
+    state.set_pipeline_layout(l_pc.clone());
+    state.note_push_constants(&l_pc);
+    assert!(state.validate_active_with(|_| Ok(())).is_ok());
+
+    state.reset();
+    assert!(state.validate_index_buffer().is_err());
+    assert!(state.needs_push_constants_zero(&l_pc));
+
+    state.set_pipeline_layout(l_pc.clone());
+    assert!(state.validate_active_with(|_| Ok(())).is_err());
+
+    state.set_pipeline_layout(l_none);
+    assert!(state.validate_active_with(|_| Ok(())).is_ok());
+
+    state.set_pipeline_layout(l_pc.clone());
+    assert!(state.validate_active_with(|_| Ok(())).is_err());
+
+    state.note_push_constants(&l_pc);
+    assert!(!state.needs_push_constants_zero(&l_pc));
+    assert!(state.validate_active_with(|_| Ok(())).is_ok());
+
+    state.set_pipeline_layout(l_other.clone());
+    assert!(state.validate_active_with(|_| Ok(())).is_err());
+    state.note_push_constants(&l_other);
+    assert!(state.validate_active_with(|_| Ok(())).is_ok());
+}

@@ -931,3 +931,37 @@ float4 ps_main(VsOut i) : SV_Target { return (i.color + style_color) * g0_mask *
     }
     readback.unmap();
 }
+
+#[test]
+fn reset_clears_index_buffer_and_zeroes_stale_immediates() {
+    let mut state = GraphicsPassState::new();
+    let mut sink = RecordingSink::default();
+    assert!(state.validate_index_buffer().is_err());
+    state.set_index_buffer();
+    assert!(state.validate_index_buffer().is_ok());
+    state.clear_index_buffer();
+    assert!(state.validate_index_buffer().is_err());
+    state.set_index_buffer();
+
+    let mut with_imm = uber_1group(1);
+    with_imm.sig = 0x5000;
+    with_imm.immediates_root = Some((0, 4));
+    with_imm.bind_groups = [None; MAX_BIND_GROUPS];
+    with_imm.layout_tags = [None; MAX_BIND_GROUPS];
+    with_imm.sampler_heap_root = None;
+    with_imm.special_constants_root = 1;
+    with_imm.vertex_strides.clear();
+
+    state.set_pipeline(&with_imm);
+    state.set_immediates(0, bytemuck::cast_slice(&[7u32, 8u32]));
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    sink.take();
+
+    state.reset();
+    assert!(state.validate_index_buffer().is_err());
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err());
+
+    state.set_pipeline(&with_imm);
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    assert!(sink.take().contains(&Cmd::Constants(0, 0, vec![0, 0, 0, 0])));
+}

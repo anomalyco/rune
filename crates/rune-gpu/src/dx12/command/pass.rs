@@ -414,6 +414,15 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder.graphics_state.clear_pipeline();
     }
 
+    #[cfg(not(feature = "test-gpu-noop"))]
+    pub(crate) fn reset_bundle_state(&mut self) {
+        self.encoder.graphics_state.reset();
+        if let Some(list) = self.encoder.list.as_deref() {
+            // SAFETY: `list` is an open graphics command list; `None` unbinds the IA index buffer.
+            unsafe { list.IASetIndexBuffer(None) };
+        }
+    }
+
     /// Stages `bind_group` at group `index`, consuming `dynamic_offsets` strictly in binding
     /// declaration order when flushed before the next draw.
     pub fn set_bind_group(
@@ -468,6 +477,7 @@ impl<'a> Dx12RenderPass<'a> {
         offset: u64,
         size: u64,
     ) {
+        self.encoder.graphics_state.clear_index_buffer();
         let (gpu_va, size_u32) =
             match validate_index_slice(buffer.gpu_va, buffer.size(), format, offset, size) {
                 Ok(v) => v,
@@ -490,6 +500,7 @@ impl<'a> Dx12RenderPass<'a> {
         };
         // SAFETY: valid index buffer view on open command list.
         unsafe { self.list().IASetIndexBuffer(Some(&view)) };
+        self.encoder.graphics_state.set_index_buffer();
         self.encoder.stats.commands += 1;
     }
 
@@ -541,6 +552,10 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        if let Err(err) = self.encoder.graphics_state.validate_index_buffer() {
+            report_pass_error(&self.encoder.device.error_hub, &err);
+            return;
+        }
         if let Err(err) = self.flush_before_draw([base_vertex as u32, instances.start, 0]) {
             report_pass_error(&self.encoder.device.error_hub, &err);
             return;
@@ -578,6 +593,7 @@ impl<'a> Dx12RenderPass<'a> {
         offset: u64,
     ) -> Result<(), Dx12Error> {
         validate_indirect_range(buffer, offset, CommandSignatures::DRAW_INDEXED_STRIDE)?;
+        self.encoder.graphics_state.validate_index_buffer()?;
         self.flush_before_draw([0, 0, 0])?;
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);

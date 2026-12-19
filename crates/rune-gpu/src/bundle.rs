@@ -19,13 +19,16 @@ use core::num::NonZeroU32;
 use core::ops::Range;
 use std::sync::Arc;
 
+mod check;
+
+pub(crate) use check::PassContext;
+use check::{check_bundle_target, validate_encoder_descriptor};
+
 use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferAddress, DynamicOffset, Features, IMMEDIATE_DATA_ALIGNMENT, IndexFormat, Label, Limits,
-    TextureFormat,
+    BufferAddress, DeviceKey, DynamicOffset, Features, IMMEDIATE_DATA_ALIGNMENT, IndexFormat,
+    Label, Limits, TextureFormat,
 };
-
-const MAX_COLOR_ATTACHMENTS: usize = 8;
 
 /// Depth-stencil attachment configuration for a [`RenderBundleEncoderDescriptor`].
 #[repr(C)]
@@ -78,6 +81,8 @@ enum BundleCmd<P, G, B> {
 
 #[derive(Debug)]
 struct RecordedBundle<P, G, B> {
+    device_key: DeviceKey,
+    context: PassContext,
     commands: Box<[BundleCmd<P, G, B>]>,
     dynamic_offsets: Box<[DynamicOffset]>,
     immediates: Box<[u8]>,
@@ -98,6 +103,8 @@ enum EncoderError {
 }
 
 struct Recorder<P, G, B> {
+    device_key: DeviceKey,
+    context: PassContext,
     label: Option<String>,
     error_hub: Option<Arc<ErrorHub>>,
     commands: Vec<BundleCmd<P, G, B>>,
@@ -127,79 +134,33 @@ trait BundleTarget {
     fn push_debug_group(&mut self, label: &str);
     fn pop_debug_group(&mut self);
     fn insert_debug_marker(&mut self, label: &str);
+    fn bundle_target(&self) -> Option<(DeviceKey, PassContext)>;
     fn reset_bundle_state(&mut self);
     fn report_validation(&mut self, message: String);
 }
 
-fn validate_encoder_descriptor(
-    desc: &RenderBundleEncoderDescriptor<'_>,
-    features: Features,
-    limits: &Limits,
-) -> Result<(), String> {
-    if desc.multiview.is_some() && !features.contains(Features::MULTIVIEW) {
-        return Err("render bundle multiview requires Features::MULTIVIEW".into());
-    }
-    if !matches!(desc.sample_count, 1 | 2 | 4 | 8) {
-        return Err(format!(
-            "unsupported render bundle sample_count {} (expected 1, 2, 4, or 8)",
-            desc.sample_count
-        ));
-    }
-    let max_colors = usize::try_from(limits.max_color_attachments)
-        .unwrap_or(MAX_COLOR_ATTACHMENTS)
-        .min(MAX_COLOR_ATTACHMENTS);
-    if desc.color_formats.len() > max_colors {
-        return Err(format!(
-            "render bundle has {} color attachments, exceeding device limit {max_colors}",
-            desc.color_formats.len()
-        ));
-    }
-    let mut have_attachment = false;
-    for (index, slot) in desc.color_formats.iter().enumerate() {
-        let Some(format) = *slot else { continue };
-        have_attachment = true;
-        if !format.has_color_aspect() {
-            return Err(format!(
-                "color attachment {index} format {format:?} is not a color format"
-            ));
-        }
-    }
-    if let Some(ds) = desc.depth_stencil {
-        have_attachment = true;
-        if !ds.format.has_depth_aspect() && !ds.format.has_stencil_aspect() {
-            return Err(format!(
-                "depth-stencil format {:?} has neither depth nor stencil aspect",
-                ds.format
-            ));
-        }
-    }
-    if !have_attachment {
-        return Err(
-            "render bundle must specify at least one color or depth-stencil attachment".into(),
-        );
-    }
-    Ok(())
-}
-
 impl<P, G, B> Recorder<P, G, B> {
     fn new(
+        device_key: DeviceKey,
         desc: &RenderBundleEncoderDescriptor<'_>,
         features: Features,
         limits: &Limits,
         error_hub: Option<Arc<ErrorHub>>,
     ) -> Self {
-        let error = match validate_encoder_descriptor(desc, features, limits) {
-            Ok(()) => None,
+        let (context, error) = match validate_encoder_descriptor(desc, features, limits) {
+            Ok(context) => (context, None),
             Err(msg) => {
                 let name = desc.label.unwrap_or("render bundle");
                 let full = format!("{name}: {msg}");
                 if let Some(hub) = &error_hub {
                     hub.report_validation(full.clone());
                 }
-                Some(EncoderError::Reported(full))
+                (PassContext::default(), Some(EncoderError::Reported(full)))
             }
         };
         Self {
+            device_key,
+            context,
             label: desc.label.map(str::to_owned),
             error_hub,
             commands: Vec::new(),
@@ -391,6 +352,8 @@ impl<P, G, B> Recorder<P, G, B> {
                 BundleState::Invalid(full)
             }
             None => BundleState::Valid(RecordedBundle {
+                device_key: self.device_key,
+                context: self.context,
                 commands: self.commands.into_boxed_slice(),
                 dynamic_offsets: self.dynamic_offsets.into_boxed_slice(),
                 immediates: self.immediates.into_boxed_slice(),
@@ -450,6 +413,9 @@ where
     T::BindGroup: 'a,
     T::Buffer: 'a,
 {
+    let Some((pass_device, pass_context)) = target.bundle_target() else {
+        return;
+    };
     let mut started = false;
     for bundle in bundles {
         if !started {
@@ -460,11 +426,19 @@ where
             BundleState::Invalid(reason) => target.report_validation(format!(
                 "RenderPass::execute_bundles: invalid render bundle ({reason})"
             )),
-            BundleState::Valid(recorded) if !recorded.commands.is_empty() => {
-                recorded.replay(target);
-                target.reset_bundle_state();
+            BundleState::Valid(recorded) => {
+                if let Err(msg) = check_bundle_target(
+                    pass_device,
+                    &pass_context,
+                    recorded.device_key,
+                    &recorded.context,
+                ) {
+                    target.report_validation(format!("RenderPass::execute_bundles: {msg}"));
+                } else if !recorded.commands.is_empty() {
+                    recorded.replay(target);
+                    target.reset_bundle_state();
+                }
             }
-            BundleState::Valid(_) => {}
         }
     }
 }
@@ -565,12 +539,11 @@ fn slice_byte_len(slice: &crate::BufferSlice<'_>) -> BufferAddress {
 }
 
 fn device_error_hub(device: &crate::Device) -> Option<Arc<ErrorHub>> {
-    let _ = device;
     match_backend!(
         metal => Some(device.error_hub()),
         dx12 => Some(Arc::clone(&device.0.error_hub)),
         vulkan => Some(Arc::clone(&device.0.shared.error_hub)),
-        webgpu => None,
+        webgpu => Some(Arc::clone(&device.inner.error_hub)),
         noop => Some(Arc::clone(&device.inner.hub)),
     )
 }
@@ -624,24 +597,32 @@ impl BundleTarget for crate::RenderPass<'_> {
     fn insert_debug_marker(&mut self, label: &str) {
         crate::RenderPass::insert_debug_marker(self, label);
     }
+    fn bundle_target(&self) -> Option<(DeviceKey, PassContext)> {
+        match_backend!(
+            metal => crate::RenderPass::bundle_target(self),
+            dx12 => crate::RenderPass::bundle_target(self),
+            vulkan => crate::RenderPass::bundle_target(self),
+            webgpu => crate::RenderPass::bundle_target(self),
+            noop => crate::RenderPass::bundle_target(self),
+        )
+    }
     fn reset_bundle_state(&mut self) {
         let _ = &self;
         match_backend!(
             metal => crate::RenderPass::reset_bundle_state(self),
             dx12 => crate::RenderPass::reset_bundle_state(self),
             vulkan => crate::RenderPass::reset_bundle_state(self),
-            webgpu => (),
+            webgpu => crate::RenderPass::reset_bundle_state(self),
             noop => (),
         );
     }
     fn report_validation(&mut self, message: String) {
-        let _ = (&self, &message);
         match_backend!(
             metal => crate::RenderPass::report_bundle_error(self, message),
             dx12 => crate::RenderPass::report_bundle_error(self, message),
             vulkan => crate::RenderPass::report_bundle_error(self, message),
-            webgpu => (),
-            noop => (),
+            webgpu => crate::RenderPass::report_bundle_error(self, message),
+            noop => crate::RenderPass::report_bundle_error(self, message),
         );
     }
 }
@@ -738,7 +719,7 @@ impl crate::Device {
     ) -> RenderBundleEncoder<'a> {
         let hub = device_error_hub(self);
         RenderBundleEncoder {
-            inner: Recorder::new(desc, self.features(), &self.limits(), hub),
+            inner: Recorder::new(self.key(), desc, self.features(), &self.limits(), hub),
             _marker: PhantomData,
         }
     }

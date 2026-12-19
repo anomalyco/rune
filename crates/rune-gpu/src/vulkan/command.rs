@@ -801,6 +801,7 @@ impl VulkanRenderPass<'_> {
     }
 
     pub fn set_index_buffer(&mut self, buffer: &VulkanBuffer, offset: u64, format: IndexFormat) -> Result<(), VulkanError> {
+        self.encoder.pass_binds.clear_index_buffer();
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
         validate::validate_index_buffer(buffer.usage(), buffer.size(), offset, format)?;
         // SAFETY: `buffer` is on the same device and retained, `offset` is aligned, and `offset < buffer.size()`.
@@ -809,6 +810,7 @@ impl VulkanRenderPass<'_> {
                 self.encoder.active, buffer.raw(), offset, super::index_format_to_vk(format),
             );
         }
+        self.encoder.pass_binds.set_index_buffer();
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(1);
         Ok(())
@@ -863,6 +865,10 @@ impl VulkanRenderPass<'_> {
     }
 
     pub fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+        if let Err(err) = self.encoder.pass_binds.validate_index_buffer() {
+            self.encoder.shared.error_hub.report_validation(err.to_string());
+            return;
+        }
         if let Err(err) = super::pass_state::flush_graphics(self.encoder) {
             self.encoder.shared.error_hub.report_validation(err.to_string());
             return;
