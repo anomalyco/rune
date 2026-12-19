@@ -33,14 +33,34 @@ fn editor_input(content: &str, style: TextStyle, wrap_anywhere: bool) -> TextInp
 fn assert_found_parity(a: &[Found], b: &[Found], label: &str) {
     assert_eq!(a.len(), b.len(), "{label}: found len");
     for (i, (fa, fb)) in a.iter().zip(b).enumerate() {
-        assert_eq!((fa.0, fa.1, fa.2, fa.3), (fb.0, fb.1, fb.2, fb.3), "{label}: found {i} head");
+        assert_eq!(
+            (fa.0, fa.1, fa.2, fa.3),
+            (fb.0, fb.1, fb.2, fb.3),
+            "{label}: found {i} head"
+        );
         assert_eq!(fa.4, fb.4, "{label}: found {i} isolates");
         match (fa.5, fb.5) {
             (Some(ra), Some(rb)) => {
-                assert_eq!(ra.height.to_bits(), rb.height.to_bits(), "{label}: found {i} height");
-                assert_eq!(ra.widths[0].to_bits(), rb.widths[0].to_bits(), "{label}: found {i} w0");
-                assert_eq!(ra.widths[1].to_bits(), rb.widths[1].to_bits(), "{label}: found {i} w1");
-                assert_eq!((ra.lines, ra.fixed_wrap), (rb.lines, rb.fixed_wrap), "{label}: found {i} meta");
+                assert_eq!(
+                    ra.height.to_bits(),
+                    rb.height.to_bits(),
+                    "{label}: found {i} height"
+                );
+                assert_eq!(
+                    ra.widths[0].to_bits(),
+                    rb.widths[0].to_bits(),
+                    "{label}: found {i} w0"
+                );
+                assert_eq!(
+                    ra.widths[1].to_bits(),
+                    rb.widths[1].to_bits(),
+                    "{label}: found {i} w1"
+                );
+                assert_eq!(
+                    (ra.lines, ra.fixed_wrap),
+                    (rb.lines, rb.fixed_wrap),
+                    "{label}: found {i} meta"
+                );
             }
             (None, None) => {}
             _ => panic!("{label}: found {i} run mismatch"),
@@ -121,7 +141,11 @@ fn compare_rekey(
     );
     let hits = WrapCacheLookup::take_overflow_keying_hits();
     assert_found_parity(&got_found, &base_found, label);
-    assert_eq!(got_stage.is_empty(), base_stage.is_empty(), "{label}: stage empty parity");
+    assert_eq!(
+        got_stage.is_empty(),
+        base_stage.is_empty(),
+        "{label}: stage empty parity"
+    );
     (got_found, hits, got_stage.is_empty())
 }
 
@@ -167,7 +191,9 @@ fn overflow_first_keying_matches_baseline_on_first_narrowing_and_thresholds() {
                     .expect("fw");
                 assert!(BreakGroupPlan::from_ascii_cfg(&ascii, fw).is_none());
                 for require_exact_width in [false, true] {
-                    let label = format!("mixed sep={sep:?} s={scale} w={logical_w} exact={require_exact_width}");
+                    let label = format!(
+                        "mixed sep={sep:?} s={scale} w={logical_w} exact={require_exact_width}"
+                    );
                     let (_, hits, _) = compare_rekey(
                         &spec,
                         &ascii,
@@ -193,10 +219,16 @@ fn overflow_first_keying_matches_baseline_on_first_narrowing_and_thresholds() {
     let no_trail = "alpha beta gamma delta epsilon zeta eta theta iota";
     let with_trail = "alpha beta gamma delta epsilon zeta eta theta         ";
     let all_spaces = " ".repeat(48);
-    let (_, w_trim) = ascii.one_line(with_trail.trim_end(), None, 0.0, false).expect("trim");
+    let (_, w_trim) = ascii
+        .one_line(with_trail.trim_end(), None, 0.0, false)
+        .expect("trim");
     let trim_thresh = w_trim * 1.03 + 2.0;
 
-    for (name, line) in [("no-trail", no_trail), ("with-trail", with_trail), ("all-spaces", all_spaces.as_str())] {
+    for (name, line) in [
+        ("no-trail", no_trail),
+        ("with-trail", with_trail),
+        ("all-spaces", all_spaces.as_str()),
+    ] {
         let (_, w_full) = ascii.one_line(line, None, 0.0, false).expect("full");
         let thresh = w_full * 1.03 + 2.0;
         let spec = editor_input(line, style, true);
@@ -225,13 +257,22 @@ fn overflow_first_keying_matches_baseline_on_first_narrowing_and_thresholds() {
                 PAIR_TABLE_MIN_BYTES,
                 &label,
             );
-            assert_eq!(hits, 1, "{label}: single row must hit overflow-first keying");
+            assert_eq!(
+                hits, 1,
+                "{label}: single row must hit overflow-first keying"
+            );
             let run = found[0].5.expect("waiting run");
             if mw == thresh {
-                assert!(!run.fixed_wrap, "{label}: exact threshold must fit one line");
+                assert!(
+                    !run.fixed_wrap,
+                    "{label}: exact threshold must fit one line"
+                );
                 assert!(stage_empty, "{label}: fitting 1-line row must not stage");
             } else if mw == thresh.next_down() || (name == "with-trail" && mw == trim_thresh) {
-                assert!(run.fixed_wrap, "{label}: below full-width threshold must wrap");
+                assert!(
+                    run.fixed_wrap,
+                    "{label}: below full-width threshold must wrap"
+                );
                 assert!(!stage_empty, "{label}: wrapping row must stage");
             }
         }
@@ -246,40 +287,210 @@ fn overflow_first_keying_bypasses_controls_and_preserves_floor_shortcut() {
     let mut ts = local_text_system();
 
     let clean = "0000000 lantern orchard morning bright green park maple tree da";
-    let multi_clean = vec![clean; LAZY_MIN + 2].join("\n");
+    let multi_clean = [clean; LAZY_MIN + 2].join("\n");
     let arrow = "row 0000 a->b alpha beta gamma delta epsilon zeta eta theta";
     let non_ascii = format!("café {} alpha", "beta ".repeat(8));
     let tabbed = format!("\talpha {} beta", "gamma ".repeat(6));
 
     // Direct `!can_shape` rejection must return None without allocating the pair table.
     let a1333 = ts.ascii_line_with(style, 1.333, true, &[]).expect("ascii");
-    let fw1333 = FixedWrapCfg::from_ascii(&a1333, style.family, 1.333, Some(300.0), tab, true).expect("fw");
+    let fw1333 =
+        FixedWrapCfg::from_ascii(&a1333, style.family, 1.333, Some(300.0), tab, true).expect("fw");
     let fresh = AsciiPairCache::default();
     fresh.add_scan_bytes(PAIR_TABLE_MIN_BYTES);
     let _ = take_pair_table_builds();
     assert!(
-        WrapCacheLookup::measure_overflow_for_keying(fw1333, &a1333, arrow.as_bytes(), 0.0, Some(&fresh))
-            .is_none()
+        WrapCacheLookup::measure_overflow_for_keying(
+            fw1333,
+            &a1333,
+            arrow.as_bytes(),
+            0.0,
+            Some(&fresh)
+        )
+        .is_none()
     );
-    assert_eq!(take_pair_table_builds(), 0, "!can_shape must not build pair table");
+    assert_eq!(
+        take_pair_table_builds(),
+        0,
+        "!can_shape must not build pair table"
+    );
 
-    let cases: &[(&str, &str, TextStyle, f32, bool, bool, Option<f32>, Option<f32>, Option<Flow>, usize, bool)] = &[
-        ("edit-true", multi_clean.as_str(), style, 1.333, true, true, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, false),
-        ("no-wrap-anywhere", clean, style, 1.333, false, false, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, false),
-        ("scale-1.0-group-plan", clean, style, 1.0, true, false, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, false),
-        ("scale-1.25-group-plan", clean, style, 1.25, true, false, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, false),
-        ("rtl", clean, style, 1.333, true, false, Some(300.0), Some(300.0), Some(Flow::Rtl), PAIR_TABLE_MIN_BYTES, false),
-        ("mono", clean, mono_style, 1.333, true, false, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, false),
-        ("width-mismatch", clean, style, 1.333, true, false, Some(280.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, false),
-        ("min-content", clean, style, 1.333, true, false, Some(0.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, true),
-        ("cold-cache", clean, style, 1.333, true, false, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES - 1024, true),
-        ("non-ascii", non_ascii.as_str(), style, 1.333, true, false, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, true),
-        ("tab", tabbed.as_str(), style, 1.333, true, false, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, true),
-        ("arrow-reject", arrow, style, 1.333, true, false, Some(300.0), Some(300.0), None, PAIR_TABLE_MIN_BYTES, false),
+    let cases: &[(
+        &str,
+        &str,
+        TextStyle,
+        f32,
+        bool,
+        bool,
+        Option<f32>,
+        Option<f32>,
+        Option<Flow>,
+        usize,
+        bool,
+    )] = &[
+        (
+            "edit-true",
+            multi_clean.as_str(),
+            style,
+            1.333,
+            true,
+            true,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            false,
+        ),
+        (
+            "no-wrap-anywhere",
+            clean,
+            style,
+            1.333,
+            false,
+            false,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            false,
+        ),
+        (
+            "scale-1.0-group-plan",
+            clean,
+            style,
+            1.0,
+            true,
+            false,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            false,
+        ),
+        (
+            "scale-1.25-group-plan",
+            clean,
+            style,
+            1.25,
+            true,
+            false,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            false,
+        ),
+        (
+            "rtl",
+            clean,
+            style,
+            1.333,
+            true,
+            false,
+            Some(300.0),
+            Some(300.0),
+            Some(Flow::Rtl),
+            PAIR_TABLE_MIN_BYTES,
+            false,
+        ),
+        (
+            "mono",
+            clean,
+            mono_style,
+            1.333,
+            true,
+            false,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            false,
+        ),
+        (
+            "width-mismatch",
+            clean,
+            style,
+            1.333,
+            true,
+            false,
+            Some(280.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            false,
+        ),
+        (
+            "min-content",
+            clean,
+            style,
+            1.333,
+            true,
+            false,
+            Some(0.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            true,
+        ),
+        (
+            "cold-cache",
+            clean,
+            style,
+            1.333,
+            true,
+            false,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES - 1024,
+            true,
+        ),
+        (
+            "non-ascii",
+            non_ascii.as_str(),
+            style,
+            1.333,
+            true,
+            false,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            true,
+        ),
+        (
+            "tab",
+            tabbed.as_str(),
+            style,
+            1.333,
+            true,
+            false,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            true,
+        ),
+        (
+            "arrow-reject",
+            arrow,
+            style,
+            1.333,
+            true,
+            false,
+            Some(300.0),
+            Some(300.0),
+            None,
+            PAIR_TABLE_MIN_BYTES,
+            false,
+        ),
     ];
-    for &(label, doc, st, scale, wa, edit, runs_mw, fw_mw, forced, init_bytes, check_zero_builds) in cases {
+    for &(label, doc, st, scale, wa, edit, runs_mw, fw_mw, forced, init_bytes, check_zero_builds) in
+        cases
+    {
         let a = ts.ascii_line_with(st, scale, wa, &[]).expect("ascii");
-        let fw = fw_mw.and_then(|w| FixedWrapCfg::from_ascii(&a, st.family, scale, Some(w), tab, wa));
+        let fw =
+            fw_mw.and_then(|w| FixedWrapCfg::from_ascii(&a, st.family, scale, Some(w), tab, wa));
         let spec = editor_input(doc, st, wa);
         let _ = take_pair_table_builds();
         let (_, hits, _) = compare_rekey(
@@ -297,7 +508,11 @@ fn overflow_first_keying_bypasses_controls_and_preserves_floor_shortcut() {
         );
         assert_eq!(hits, 0, "{label}: must bypass overflow-first keying");
         if check_zero_builds {
-            assert_eq!(take_pair_table_builds(), 0, "{label}: must not build pair table");
+            assert_eq!(
+                take_pair_table_builds(),
+                0,
+                "{label}: must not build pair table"
+            );
         }
     }
 
@@ -305,7 +520,9 @@ fn overflow_first_keying_bypasses_controls_and_preserves_floor_shortcut() {
     // wrapping the kerned row prematurely.
     let ascii_rc = {
         let mut ts_synth = local_text_system();
-        ts_synth.ascii_line_with(style, 1.333, true, &[]).expect("inter ascii")
+        ts_synth
+            .ascii_line_with(style, 1.333, true, &[])
+            .expect("inter ascii")
     };
     let mut synth = Rc::try_unwrap(ascii_rc).ok().expect("unique ascii");
     {
@@ -321,12 +538,16 @@ fn overflow_first_keying_bypasses_controls_and_preserves_floor_shortcut() {
     let unit_w = synth.one_line("WW ", None, 0.0, false).expect("WW ").1;
     let reps = ((bound / unit_w).ceil() as usize + 2).max(16);
     let floor_line = "WW ".repeat(reps);
-    let floor_w = synth.one_line(&floor_line, None, 0.0, false).expect("floor_w").1;
+    let floor_w = synth
+        .one_line(&floor_line, None, 0.0, false)
+        .expect("floor_w")
+        .1;
     let mw = floor_w * 1.03 + 2.0;
     assert!(bound <= floor_w && AsciiLine::fits_one_line(bound, Some(mw)));
     assert!(kerned_w > mw);
 
-    let fw = FixedWrapCfg::from_ascii(&synth, style.family, 1.333, Some(mw), tab, true).expect("fw");
+    let fw =
+        FixedWrapCfg::from_ascii(&synth, style.family, 1.333, Some(mw), tab, true).expect("fw");
     assert!(BreakGroupPlan::from_ascii_cfg(&synth, fw).is_none());
 
     let alone_spec = editor_input(&line, style, true);
