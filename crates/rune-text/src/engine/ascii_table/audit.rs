@@ -810,7 +810,6 @@ fn resolve_var_x_advance_idx(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn audit_pair_subtable(
     sub: PairPos<'_>, var: GposVar<'_>, slot_gid: &[GlyphId; TOTAL_SLOTS],
     gidx: &GlyphIndex, by_gid: &mut Option<SlotByGid>,
