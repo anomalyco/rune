@@ -357,3 +357,75 @@ fn line_cache_hit_and_long_field_over_64kib_fallback_preserve_parity() {
     );
     let _ = huge_id;
 }
+
+#[test]
+fn waiting_paragraphs_skip_contextual_shaping_in_fast_mode_and_preserve_exact_mode() {
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+
+    let doc: String = (0..240).map(|i| format!("{i:04} x=>x")).collect::<Vec<_>>().join("\n");
+    let scale = 1.333_f32;
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        doc.clone(),
+        |s: &String, _: &mut Cx<String>| {
+            col().size(389.0, 160.0).child(
+                text(s.as_str())
+                    .key("log")
+                    .selectable(true)
+                    .font(crate::TextStyle::new(14.0, 400.0))
+                    .w(350.0)
+                    .by_line(),
+            )
+        },
+        (389.0, 160.0),
+        Env::new(true, scale),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt.frame(0.0);
+
+    let pl = {
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("log")).unwrap();
+        let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("log layout") else {
+            panic!("expected ParagraphLayout");
+        };
+        pl.clone()
+    };
+    assert!(pl.waiting(), "240-line by_line layout must remain waiting after first clipped frame");
+    let ascii = pl.waiting_ascii().expect("waiting ascii metrics");
+    let flow = crate::text::TextFlow::Paragraphs(&pl);
+    let direct = runs::lines(flow, &doc, &[], scale, [0.0, 0.0]);
+    let exact = runs::lines_with_waiting(flow, &doc, &[], scale, [0.0, 0.0], runs::WaitingShape::Exact);
+    let fast = runs::lines_with_waiting(flow, &doc, &[], scale, [0.0, 0.0], runs::WaitingShape::Fast);
+    assert!(pl.waiting(), "waiting line queries must not drain deferred paragraphs");
+    assert_eq!(exact.len(), direct.len());
+    assert_eq!(fast.len(), exact.len());
+    for (a, b) in exact.iter().zip(&direct) {
+        assert_eq!((&a.range, &a.lengths, &a.word_starts), (&b.range, &b.lengths, &b.word_starts));
+        assert_eq!(a.rect.map(f32::to_bits), b.rect.map(f32::to_bits));
+        assert_eq!(a.widths.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.widths.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+    for (f, e) in fast.iter().zip(&exact) {
+        assert_eq!((&f.range, &f.lengths, &f.word_starts), (&e.range, &e.lengths, &e.word_starts));
+        assert_eq!((f.rect[1].to_bits(), f.rect[3].to_bits()), (e.rect[1].to_bits(), e.rect[3].to_bits()));
+    }
+    let mut checked_waiting = 0usize;
+    for p in flow.pieces().filter(|p| !p.shaped) {
+        for line in fast.iter().filter(|l| l.range.start >= p.start && l.range.start < p.end) {
+            let (vis, _) = runs::strip_trailing_break(&doc[line.range.clone()], &line.lengths);
+            let wb = vis.as_bytes();
+            for (ci, &b) in wb.iter().enumerate() {
+                let expected_w = ascii.exact_char_advance(b, wb.get(ci + 1).copied()) / scale;
+                assert_eq!(line.widths[ci].to_bits(), expected_w.to_bits());
+            }
+            checked_waiting += 1;
+        }
+    }
+    assert!(checked_waiting > 0, "expected unshaped waiting lines in fast mode");
+
+    // Non-input by_line activation populates the tree without draining waiting paragraphs.
+    rt.a11y_activate("Log");
+    let _ = rt.a11y_update().expect("initial log tree");
+    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("log")).unwrap();
+    assert!(matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting()));
+}
