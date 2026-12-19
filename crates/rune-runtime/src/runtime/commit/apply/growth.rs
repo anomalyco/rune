@@ -611,7 +611,7 @@ impl RuntimeCore {
         if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }
         if !reopened.is_empty() {
             let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
-            let ng = types::NodeGeom::curr(taffy, next_overrides, &self.tree.exiting_boxes, &[]);
+            let ng = types::NodeGeom::with_overrides(taffy, next_overrides);
             let mut remaining_spare = self.viewport_spare(nodes, ng, c, stack_h);
             for (j, giving, lifted) in reopened.drain(..) {
                 let consumed = self.ride_from_end(nodes, ng, c, j, giving, lifted, remaining_spare);
