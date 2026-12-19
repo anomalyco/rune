@@ -421,17 +421,18 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn stuck_cover_for(&self, path: &str, scope: Option<&str>, key: &str, highlight: Option<&str>) -> Option<f64> {
         if !self.tree.has_sticky || self.scroll.stuck.len() != self.tree.nodes.len() || self.paint.drawn.len() != self.tree.nodes.len() { return Some(0.0) }
         let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
-        let view = self.paint.drawn[s];
+        let view = self.spatial_offset_xywh(s, self.paint.drawn[s]);
         let row = self.resolve_reveal_target(scope, key, highlight).map(|(i, _, _)| i).filter(|&r| self.viewport_of(r) == Some(s));
         let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.node(p).parent()).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p][1] != 0.0));
         if let (Some(r), Some(_)) = (row, holder) {
-            let d = self.paint.drawn[r];
+            let d = self.spatial_offset_xywh(r, self.paint.drawn[r]);
             if d[1] >= view[1] - 0.5 && d[1] + d[3] <= view[1] + view[3] + 0.5 { return None; }
         }
         let mut cover = 0.0f32;
         self.for_each_painted_stuck_y(|j| {
             if self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s) {
-                cover = cover.max(self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1]);
+                let d = self.spatial_offset_xywh(j, self.paint.drawn[j]);
+                cover = cover.max(d[1] + d[3] - view[1]);
             }
         });
         #[cfg(any(test, feature = "test-helpers"))]
@@ -439,7 +440,7 @@ impl RuntimeCore {
             cover,
             (0..self.tree.nodes.len())
                 .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
-                .map(|j| self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1])
+                .map(|j| { let d = self.spatial_offset_xywh(j, self.paint.drawn[j]); d[1] + d[3] - view[1] })
                 .fold(0.0f32, f32::max),
             "stuck_cover_for sticky_nodes index diverged from full-tree scan"
         );

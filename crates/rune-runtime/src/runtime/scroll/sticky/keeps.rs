@@ -109,6 +109,15 @@ fn sync_touch_keep_shift(
     (drawn[i][1] - drawn[s][1]) / scale
 }
 
+/// Spatial-aware counterpart to [`keep_y`] converting both `i` and `s` to window coordinates.
+#[inline]
+pub(crate) fn keep_y_at(paint: &crate::runtime::paint::state::PaintState, env_scale: f32, i: usize, s: usize) -> f32 {
+    let scale = paint.drawn_scale.get(s).copied().unwrap_or(1.0).max(1e-4);
+    let yi = crate::runtime::elements::spatial_offset_xywh_from(paint, env_scale, i, paint.drawn[i])[1];
+    let ys = crate::runtime::elements::spatial_offset_xywh_from(paint, env_scale, s, paint.drawn[s])[1];
+    (yi - ys) / scale
+}
+
 /// Minimum vertical keep displacement (in viewport points) treated as real motion.
 ///
 /// `rune_motion::snap::grid` and `scroll::drawn::grid_f64` quantize drawn coordinates to
@@ -149,7 +158,7 @@ impl RuntimeCore {
         let old_i = super::shifted_idx(old_s, s, i);
         KeepCandidate {
             path: self.tree.node(i).path.clone(),
-            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
+            was: keep_y_at(&self.paint, self.env.scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
         }
     }
@@ -165,14 +174,14 @@ impl RuntimeCore {
             .flatten()
             .map(|h| Hold {
                 path: self.tree.node(h).path.clone(),
-                inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, super::shifted_idx(old_s, s, h), old_s),
+                inset: keep_y_at(&self.paint, self.env.scale, super::shifted_idx(old_s, s, h), old_s),
                 just_finished_give: false,
                 just_finished_shut_frames: 0,
             });
         Keep {
             path: self.tree.node(i).path.clone(),
             viewport: self.tree.node(s).path.clone(),
-            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
+            was: keep_y_at(&self.paint, self.env.scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
             hold,
             fallbacks,
@@ -385,21 +394,21 @@ impl RuntimeCore {
             let Some(i) = self.live_index(&k.path) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.node(s).path == k.viewport) else { continue };
             if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
-            let delta = keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s) - k.was;
+            let delta = keep_y_at(&self.paint, self.env.scale, i, s) - k.was;
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
             let hold_clamped = delta < 0.0
                 && k.hold.as_ref().is_some_and(|h| {
                     if h.just_finished_shut_frames >= 2 {
                         delta.abs() <= 1.0 / 32.0
                             || self.live_index(&h.path).is_some_and(|hi| {
-                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - deadband
+                                keep_y_at(&self.paint, self.env.scale, hi, s) <= h.inset - deadband
                             })
                     } else if h.just_finished_shut_frames == 1 {
                         delta.abs() <= 1.0 / 32.0
                     } else {
                         self.fold_header_shut(&h.path)
                             && self.live_index(&h.path).is_some_and(|hi| {
-                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - deadband
+                                keep_y_at(&self.paint, self.env.scale, hi, s) <= h.inset - deadband
                             })
                     }
                 });
@@ -463,25 +472,24 @@ impl RuntimeCore {
         }
         for r in self.scroll.requests.reveals() {
             let Some((i, s, rect, is_whole_node)) = self.reveal_in_viewport(r) else { continue };
+            let di = self.spatial_offset_xywh(i, self.paint.drawn[i]);
+            let ds = self.spatial_offset_xywh(s, self.paint.drawn[s]);
             let (drawn_top, drawn_h) = if is_whole_node {
-                (self.paint.drawn[i][1], self.paint.drawn[i][3])
+                (di[1], di[3])
             } else {
                 let scale = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
                 let dy = (rect[1] - self.node_target(i)[1]) * scale;
-                (self.paint.drawn[i][1] + dy, (rect[3] - rect[1]).max(0.0) * scale)
+                (di[1] + dy, (rect[3] - rect[1]).max(0.0) * scale)
             };
             let scale = self.paint.drawn_scale_at(s);
             if scale <= 1e-4 { continue; }
             let Some(cover) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue };
             let scale_f64 = f64::from(scale);
             let cover = cover / scale_f64;
-            let (top_inset, vis_h) = self.visible_viewport_band(
-                f64::from(self.paint.drawn[s][1]),
-                f64::from(self.paint.drawn[s][3]),
-            );
+            let (top_inset, vis_h) = self.visible_viewport_band(f64::from(ds[1]), f64::from(ds[3]));
             let top_inset = top_inset / scale_f64;
             let vis_cover = (cover - top_inset).max(0.0);
-            let rel_top = f64::from((drawn_top - self.paint.drawn[s][1]) / scale) - (top_inset + vis_cover);
+            let rel_top = f64::from((drawn_top - ds[1]) / scale) - (top_inset + vis_cover);
             let height = f64::from(drawn_h / scale) + vis_cover;
             let viewport = vis_h / scale_f64;
             let margin = f64::from(self.tree.node(s).scroll_edges.margin);
@@ -536,7 +544,7 @@ impl RuntimeCore {
             let Some(i) = self.tree.find_path(&k.path, |_| true) else { return requests::Shown::Unmounted };
             let Some(s) = vertical_viewport(&self.tree.nodes, i) else { return requests::Shown::Loose };
             if !self.scroll.scrolls.get(&self.tree.node(s).id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
-            requests::Shown::Pinned(keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s))
+            requests::Shown::Pinned(keep_y_at(&self.paint, self.env.scale, i, s))
         } });
         moved
     }

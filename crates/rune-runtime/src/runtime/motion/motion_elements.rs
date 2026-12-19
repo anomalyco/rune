@@ -118,7 +118,7 @@ impl RuntimeCore {
             let flight = if self.motion.flights.is_empty() { None } else { self.motion.flights.iter().find(|f| f.lands(&node.path, node.key.as_deref())) };
             if flight.is_some() || self.motion.reveals.get(&node.id).is_some_and(|r| r.fading()) { flags |= MotionElement::GROWING; }
             if intent(node) || self.motion.landing_holds.holds(node.id) { flags |= MotionElement::LIVE; }
-            let drawn = self.paint.drawn.get(i).copied().unwrap_or([p.rect.x, p.rect.y, p.rect.w, p.rect.h]);
+            let drawn = self.paint.drawn.get(i).map_or([p.rect.x, p.rect.y, p.rect.w, p.rect.h], |&d| self.spatial_offset_xywh(i, d));
             let rect = flight.map_or(drawn, |f| {
                 let (d, c) = (f.destination, f.presented);
                 let (zx, zy) = (c.w / d.w.max(1e-3), c.h / d.h.max(1e-3));
@@ -126,7 +126,7 @@ impl RuntimeCore {
             });
             // O(1): the parent's clip and turn were worked out when the frame drew.
             let clip = if self.motion.launches.flying(node.id) { NO_CLIP } else {
-                flight.map_or_else(|| self.motion.flight_clips.drawn_px(node.id, s).unwrap_or_else(|| self.screen_clip_of_parent(node.parent())), |f| f.clip.map(|v| v * s))
+                flight.map_or_else(|| self.motion.flight_clips.drawn_px(node.id, s).unwrap_or_else(|| crate::runtime::elements::spatial_clip_px_from(&self.paint, i, self.screen_clip_of_parent(node.parent()))), |f| f.clip.map(|v| v * s))
             };
             let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
             let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));

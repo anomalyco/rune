@@ -198,7 +198,13 @@ impl RuntimeCore {
     }
 
     fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
-        let rect = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
+        let rect = self.paint.drawn.get(i).copied().map_or_else(
+            || {
+                let fb = self.target_rect_in_window(i);
+                if self.paint.has_active_retained_layers() { self.offset_xywh_for_presented(i, fb) } else { fb }
+            },
+            |d| self.offset_xywh_for_presented(i, d),
+        );
         let data = if (self.tree.is_present(i) && self.knows_no_el_data())
             || self.hit.pick_grid_knows_no_data(self.tree.nodes_gen())
         {

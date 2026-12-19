@@ -359,6 +359,14 @@ impl tracks::MotionState {
         self.record_rewind_cold(clock, viewport, nodes, paint);
     }
 
+    #[inline(always)]
+    fn rewind_spatial_scale(paint: &paint_state::PaintState, viewport: (f32, f32)) -> f32 {
+        if let Some(st) = paint.spatial.pure_scroll_stamp && st.scale > 0.0 && st.scale.is_finite() { return st.scale; }
+        let vp = paint.spatial.frame_vp;
+        let s = if viewport.0 > 0.0 && vp[2] > 0.0 { vp[2] / viewport.0 } else if viewport.1 > 0.0 && vp[3] > 0.0 { vp[3] / viewport.1 } else { 1.0 };
+        if s > 0.0 && s.is_finite() { s } else { 1.0 }
+    }
+
     #[cold]
     #[inline(never)]
     fn record_rewind_cold(
@@ -375,6 +383,7 @@ impl tracks::MotionState {
         }
         let writer_id = self.rewind_writer_id();
         if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
+            let scale = if paint.spatial.is_active() { Self::rewind_spatial_scale(paint, viewport) } else { 1.0 };
             if !self.has_secure_nodes {
                 if let Some((lists, nodes_gen)) =
                     crate::runtime::node_lists::lookup_fresh_node_lists(nodes)
@@ -424,7 +433,7 @@ impl tracks::MotionState {
                             if !seen_now {
                                 continue;
                             }
-                            let drawn = paint.drawn[i];
+                            let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
                             let opacity = paint.inh_scratch[i].opacity;
                             let drawn_bits = drawn.map(f32::to_bits);
                             let opacity_bits = opacity.to_bits();
@@ -500,7 +509,7 @@ impl tracks::MotionState {
                         if !seen_now {
                             continue;
                         }
-                        let drawn = paint.drawn[i];
+                        let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
                         let opacity = paint.inh_scratch[i].opacity;
                         slot.last_drawn_bits = drawn.map(f32::to_bits);
                         slot.last_opacity_bits = opacity.to_bits();
@@ -536,7 +545,8 @@ impl tracks::MotionState {
                         continue;
                     }
                     let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
-                    let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                    let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
+                    let q = crate::rewind::quantize(drawn, paint.inh_scratch[i].opacity);
                     tape.sample_tagged_str(key, q, false, n.trace_name, || {
                         n.key.as_deref().unwrap_or(n.path.as_str())
                     });
@@ -556,7 +566,8 @@ impl tracks::MotionState {
                     continue;
                 }
                 let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
-                let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
+                let q = crate::rewind::quantize(drawn, paint.inh_scratch[i].opacity);
                 tape.sample_tagged_str(key, q, secure, n.trace_name, || {
                     n.key.as_deref().unwrap_or(n.path.as_str())
                 });
@@ -680,8 +691,9 @@ impl tracks::MotionState {
                             all_known = false;
                             break;
                         }
-                        let q =
-                            crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                        let scale = if paint.spatial.is_active() { Self::rewind_spatial_scale(paint, viewport) } else { 1.0 };
+                        let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
+                        let q = crate::rewind::quantize(drawn, paint.inh_scratch[i].opacity);
                         let secure = has_secure && (n.in_secure() || n.is_secure());
                         deltas.push((slot_u64, q, secure));
                     }

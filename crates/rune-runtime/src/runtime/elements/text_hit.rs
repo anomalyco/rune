@@ -51,10 +51,17 @@ impl RuntimeCore {
 
     fn build_text_hit(&self, i: usize, x: f32, y: f32, offset: usize) -> TextHit {
         let n = self.tree.node(i);
-        let rect = self.offset_xywh_for_presented(
-            i,
-            self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)),
-        );
+        let rect = match self.paint.drawn.get(i).copied() {
+            Some(d) => self.offset_xywh_for_presented(i, d),
+            None => {
+                let fb = self.target_rect_in_window(i);
+                if self.paint.has_active_retained_layers() {
+                    self.offset_xywh_for_presented(i, fb)
+                } else {
+                    fb
+                }
+            }
+        };
         TextHit {
             path: n.path.to_string(),
             key: n.key.as_deref().map(str::to_owned),

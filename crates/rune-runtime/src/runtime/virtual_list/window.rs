@@ -150,10 +150,12 @@ impl types::TreeState {
     /// keeps them mounted while they're still on screen.
     #[doc(hidden)] pub fn note_drawn_rows(
         &self,
-        drawn: &[[f32; 4]],
+        paint: &crate::runtime::paint::state::PaintState,
+        scale: f32,
         virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
     ) {
         if virtuals.is_empty() { return; }
+        let drawn = &paint.drawn;
         // The last frame's rects describe these nodes only until a commit replaces them.
         let fresh = self.is_built() && drawn.len() == self.nodes.len();
         let nodes = &self.nodes;
@@ -162,15 +164,16 @@ impl types::TreeState {
             if let Some(view) = self.index_of_path(&v.scroll_path) && nodes[view].hidden() { continue; }
             v.drawn.clear();
             let (true, Some(list), Some(view)) = (fresh, self.index_of_path(path), self.index_of_path(&v.scroll_path)) else { continue };
-            let (start, end) = if v.horizontal {
-                (drawn[view][0], drawn[view][0] + drawn[view][2])
-            } else {
-                (drawn[view][1], drawn[view][1] + drawn[view][3])
-            };
+            let vr = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, view, drawn[view]);
+            let (start, end) = if v.horizontal { (vr[0], vr[0] + vr[2]) } else { (vr[1], vr[1] + vr[3]) };
             let rows = self.children(list).filter(|&j| !self.is_exiting(j));
             for j in rows.filter(|&j| {
-                let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
-                ext > 0.0 && pos < end && pos + ext > start
+                let raw = drawn[j];
+                let ext = if v.horizontal { raw[2] } else { raw[3] };
+                if !(ext > 0.0) { return false; }
+                let jr = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, j, raw);
+                let pos = if v.horizontal { jr[0] } else { jr[1] };
+                pos < end && pos + ext > start
             }) {
                 v.drawn.extend(nodes[j].key.as_deref().map(crate::el::virtual_list::RowKey::new));
             }
@@ -466,7 +469,7 @@ impl RuntimeCore {
     /// keeps them mounted while they're still on screen.
     #[inline]
     #[doc(hidden)] pub fn note_drawn_rows(&mut self) {
-        self.tree.note_drawn_rows(&self.paint.drawn, &mut self.commit.virtuals);
+        self.tree.note_drawn_rows(&self.paint, self.env.scale, &mut self.commit.virtuals);
     }
 
     fn wants_window_raw(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {

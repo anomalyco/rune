@@ -80,7 +80,9 @@ impl RuntimeCore {
             if scale <= 1e-4 {
                 return false;
             }
-            let delta = (self.paint.drawn[i][1] - self.paint.drawn[s][1]) / scale - keep.was;
+            let yi = self.spatial_offset_xywh(i, self.paint.drawn[i])[1];
+            let ys = self.spatial_offset_xywh(s, self.paint.drawn[s])[1];
+            let delta = (yi - ys) / scale - keep.was;
             if !delta.is_finite() || delta.abs() >= 1.0 / 64.0 {
                 return false;
             }
