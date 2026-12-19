@@ -225,6 +225,40 @@ fn preorder_walk_skip_cursor_descendants_and_subtree_skip() {
     assert_eq!(cur.next(), Some(6));
     assert_eq!(cur.next_skipping_children(), Some(7));
     assert_eq!(cur.next_skipping_children(), None);
+
+    // `skip_subtree` on a strict ancestor of `root` (with a following sibling `5`) must not escape.
+    let mut cur = tree.walk_preorder_skip(3);
+    assert_eq!(cur.next(), Some(3));
+    cur.skip_subtree(1);
+    assert_eq!(cur.next(), None);
+
+    // `skip_subtree` before the first `next()` exhausts cleanly for `root` and strict ancestors.
+    let mut cur = tree.walk_preorder_skip(3);
+    cur.skip_subtree(3);
+    assert_eq!(cur.next(), None);
+    let mut cur = tree.walk_preorder_skip(3);
+    cur.skip_subtree(1);
+    assert_eq!(cur.next(), None);
+
+    // `skip_subtree(ancestor)` followed by `next_skipping_children()` must not rewind.
+    let mut cur = tree.walk_preorder_skip(0);
+    assert_eq!(cur.next(), Some(0));
+    assert_eq!(cur.next(), Some(1));
+    assert_eq!(cur.next(), Some(2));
+    cur.skip_subtree(1);
+    assert_eq!(cur.next_skipping_children(), Some(5));
+
+    // `contains_descendant` terminates cleanly on a 2-node parent cycle (`0 -> 1 -> 0`).
+    let mut cyclic = TreeState::new();
+    cyclic.nodes = vec![
+        node_with_parent(1, Some(1)),
+        node_with_parent(2, Some(0)),
+        node_with_parent(3, None),
+    ];
+    assert!(cyclic.contains_descendant(0, 1));
+    assert!(cyclic.contains_descendant(1, 0));
+    assert!(!cyclic.contains_descendant(2, 0));
+    assert!(!cyclic.contains_descendant(0, 2));
 }
 
 #[test]
@@ -418,4 +452,13 @@ fn debug_verify_topo_catches_corrupted_sibling_link() {
     let mut tree = tree_from_parents(&[None, Some(0), Some(0)], 3);
     tree.topo[2].prev_sibling = TOPO_NONE;
     super::debug_verify_topo(&tree.nodes, tree.present_len, &tree.topo);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "requires last yielded slot or ancestor")]
+fn skip_subtree_before_first_next_rejects_descendant() {
+    let tree = tree_from_parents(&[None, Some(0), Some(1)], 3);
+    let mut cur = tree.walk_preorder_skip(1);
+    cur.skip_subtree(2);
 }

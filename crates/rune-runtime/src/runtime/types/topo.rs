@@ -75,17 +75,20 @@ pub(super) fn next_skip_unbounded(
     topo: &[SlotTopo],
     mut cur: NodeSlot,
 ) -> Option<NodeSlot> {
-    loop {
+    for _ in 0..nodes.len() {
         if let Some(sib) = decode(topo[cur].next_sibling) {
             return Some(sib);
         }
-        cur = nodes[cur].parent()?;
+        cur = nodes[cur]
+            .parent()
+            .filter(|&p| p < nodes.len() && p != cur)?;
     }
+    None
 }
 
 #[inline]
 pub(super) fn is_ancestor_or_eq(nodes: &[Node], ancestor: NodeSlot, mut cur: NodeSlot) -> bool {
-    loop {
+    for _ in 0..nodes.len() {
         if cur == ancestor {
             return true;
         }
@@ -94,6 +97,7 @@ pub(super) fn is_ancestor_or_eq(nodes: &[Node], ancestor: NodeSlot, mut cur: Nod
         };
         cur = p;
     }
+    false
 }
 
 /// Rebuilds `topo` in a single `O(N)` pass over `nodes`, linking each slot `i` under
@@ -227,11 +231,18 @@ impl PreorderCursor<'_> {
             return;
         }
         debug_assert!(
-            self.last
-                .is_none_or(|l| is_ancestor_or_eq(self.nodes, slot, l)),
+            is_ancestor_or_eq(self.nodes, slot, self.last.unwrap_or(self.root)),
             "skip_subtree({slot}) requires last yielded slot or ancestor (last={:?})",
             self.last
         );
+        if slot == self.root
+            || (self.last != Some(slot) && !is_ancestor_or_eq(self.nodes, self.root, slot))
+        {
+            self.next = None;
+            self.last = Some(self.root);
+            return;
+        }
+        self.last = Some(slot);
         self.next = next_skip_within(self.nodes, self.topo, self.root, slot, usize::MAX);
     }
 
