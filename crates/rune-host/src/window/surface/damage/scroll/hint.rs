@@ -8,7 +8,7 @@
 use crate::render::{Instance, Kind};
 
 use super::super::diff::{area_u64, bounds, intersect_rect, join};
-use super::geom::{clamp_blit_dst, moved_by, safe_clip_rect};
+use super::geom::{Axis, clamp_blit_dst, moved_by, safe_clip_rect, vote_key};
 use super::super::MANY;
 use super::{MAX_SCROLL_INSTANCES, MIN_SCROLL_VOTES, ScrollPlan, is_scroll_voter};
 
@@ -414,6 +414,53 @@ fn partial_coverage_lower_bound(
     let covered = partial_coverage_lower_bound(new_mid, dst, dx, dy, size);
     covered > dirty_area
         && (dirty_area.saturating_mul(2) < covered || covered.saturating_mul(5) > viewport_area)
+}
+
+/// Appends voters from `old[..prefix]` and `old[old.len() - suffix..]` whose `vote_key` appears in
+/// `new_voters` into `out`, using a 4,096-bit stack Bloom prefilter and exact binary search over
+/// the sorted `new_voters` slice so unrelated edge items are neither pushed nor sorted while
+/// preserving exact stationary edge-twin suppression, closer edge matches, and `MAX_VOTE_BUCKET`
+/// counts.
+pub(super) fn append_matching_edge_voters(
+    old: &[Instance],
+    prefix: usize,
+    suffix: usize,
+    axis: Axis,
+    new_voters: &mut [(u64, u32)],
+    out: &mut Vec<(u64, u32)>,
+) {
+    const WORDS: usize = 64;
+    const MASK: usize = WORDS * 64 - 1;
+    #[inline]
+    fn bits(k: u64) -> (usize, usize) {
+        let m = (k ^ (k >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        (((m >> 52) as usize) & MASK, ((m >> 40) as usize) & MASK)
+    }
+    rune_core::sort::sort_u64_u32_pairs(new_voters);
+    let mut bloom = [0u64; WORDS];
+    for &(k, _) in &*new_voters {
+        let (b0, b1) = bits(k);
+        bloom[b0 >> 6] |= 1u64 << (b0 & 63);
+        bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+    }
+    let suffix_start = old.len() - suffix;
+    for idx in (0..prefix).chain(suffix_start..old.len()) {
+        let inst = &old[idx];
+        if !is_scroll_voter(inst) {
+            continue;
+        }
+        let k = vote_key(inst, axis);
+        let (b0, b1) = bits(k);
+        if (bloom[b0 >> 6] & (1u64 << (b0 & 63))) == 0
+            || (bloom[b1 >> 6] & (1u64 << (b1 & 63))) == 0
+        {
+            continue;
+        }
+        let at = new_voters.partition_point(|e| e.0 < k);
+        if new_voters.get(at).is_some_and(|e| e.0 == k) {
+            out.push((k, idx as u32));
+        }
+    }
 }
 
 /// Whether `now` covers enough of `size` (`InlineArea::All | Many`, or `InlineArea::Rects`

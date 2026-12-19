@@ -12,7 +12,7 @@
 
 use rune_core::fx::FxHashMap;
 
-use crate::render::{Instance, Kind, ScrollBlit};
+use crate::render::{INSTANCE_WORDS, Instance, Kind, ScrollBlit, word};
 
 use super::diff::flat_rect::{finalize_with_holes_inline, push_hole, push_rect_diff};
 use super::diff::{add_inline, area_u64, bounds, clip_bounds, intersect_rect, join};
@@ -29,7 +29,7 @@ use flat::{scroll_shared_opaque_interior, scroll_shared_shifted_opaque_interior}
 use geom::{
     Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, disjoint_hazards_clear, is_opaque_shifted_rect,
     is_stationary_enclosing_scroll_layer, moved_by, safe_clip_rect, shift_rect_clamped,
-    validate_stream, visit_layer_scope_bounds, vote_key,
+    validate_stream, visit_layer_scope_bounds, vote_key, words,
 };
 #[cfg(not(any(test, feature = "test-hooks")))]
 use geom::stationary_invariant;
@@ -41,7 +41,7 @@ use occlude::{collect_stationary_occluders, subtract_later_occluders};
     HintedScrollOutcome, ScrollPlanContext, detect_fast_scroll_delta, prefer_scroll_over_area,
     should_fast_accept_scroll, worth_trying_scroll,
 };
-use hint::collect_hinted_vote_rect;
+use hint::{append_matching_edge_voters, collect_hinted_vote_rect};
 use match_order::{
     carve_stationary_borders, map_all_layer_ends, match_middle_instances, verify_layer_matches,
     verify_stationary_hazards,
@@ -131,7 +131,7 @@ impl ScrollScratch {
     /// Notes a frame that did not invoke [`plan_scroll`]; releases scratch capacities after
     /// [`SCRATCH_SHRINK_FRAMES`] consecutive idle frames so non-scrolling windows hold zero bytes.
     #[doc(hidden)] pub fn note_unused(&mut self) {
-        if self.by_key.capacity() == 0 && self.old_tags.capacity() == 0 {
+        if self.by_key.capacity() == 0 && self.by_exact.capacity() == 0 && self.old_tags.capacity() == 0 {
             self.idle_frames = 0;
             return;
         }
@@ -154,19 +154,35 @@ impl ScrollScratch {
 fn vote_axis(
     old: &[Instance],
     new: &[Instance],
+    prefix: usize,
+    suffix: usize,
     size: (u32, u32),
     s: &mut ScrollScratch,
     axis: Axis,
 ) -> Option<(i32, i32, [u32; 4])> {
     #[cfg(any(test, feature = "test-hooks"))]
     { s.vote_axis_calls += 1; }
+    let (old_mid, new_mid) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
+    if old.len() < MIN_SCROLL_VOTES as usize || new_mid.len() < MIN_SCROLL_VOTES as usize {
+        return None;
+    }
+    s.by_exact.clear();
+    s.by_exact.extend(
+        new_mid.iter().enumerate().filter(|(_, i)| is_scroll_voter(i))
+            .map(|(m, i)| (vote_key(i, axis), (prefix + m) as u32)),
+    );
+    if s.by_exact.len() < MIN_SCROLL_VOTES as usize { return None; }
     s.by_key.clear();
     s.by_key.extend(
-        old.iter()
-            .enumerate()
-            .filter(|(_, i)| is_scroll_voter(i))
-            .map(|(m, i)| (vote_key(i, axis), m as u32)),
+        old_mid.iter().enumerate().filter(|(_, i)| is_scroll_voter(i))
+            .map(|(m, i)| (vote_key(i, axis), (prefix + m) as u32)),
     );
+    if prefix > 0 || suffix > 0 {
+        append_matching_edge_voters(old, prefix, suffix, axis, &mut s.by_exact, &mut s.by_key);
+    }
+    // Check `is_empty` (not `< MIN_SCROLL_VOTES`): multiple `new_mid` duplicates can vote against
+    // the same single `old` entry without claiming it, while unrelated edge items were excluded.
+    if s.by_key.is_empty() { return None; }
     rune_core::sort::sort_u64_u32_pairs(&mut s.by_key);
     // Pre-filter oversized buckets in one O(N) compaction pass so every key left in `by_key` has
     // at most `MAX_VOTE_BUCKET` entries, preventing O(N^2) scans.
@@ -190,9 +206,9 @@ fn vote_axis(
     s.by_key.truncate(write);
     s.votes.clear();
     let (max_dx, max_dy) = ((size.0 as f32).min(i32::MAX as f32), (size.1 as f32).min(i32::MAX as f32));
-    for i in new.iter().filter(|i| is_scroll_voter(i)) {
+    for &(k, new_idx) in &s.by_exact {
+        let i = &new[new_idx as usize];
         let Some(nb) = bounds(i, size) else { continue };
-        let k = vote_key(i, axis);
         let at = s.by_key.partition_point(|e| e.0 < k);
         let bucket = &s.by_key[at..];
         let end = bucket.iter().take_while(|e| e.0 == k).count();
@@ -209,16 +225,16 @@ fn vote_axis(
             }
             let (idx, idy) = (dx as i32, dy as i32);
             let dist = idx.unsigned_abs().saturating_add(idy.unsigned_abs());
-            if best.is_some_and(|b| dist >= b.2) {
-                continue;
-            }
-            if !moved_by(i, o, idx, idy) {
-                continue;
-            }
-            best = Some((idx, idy, dist, o));
+            if best.is_some_and(|b| dist >= b.2) { continue; }
             if dist == 0 {
-                break;
+                let (wi, wo) = (words(i), words(o));
+                let same = i.rect[0] == o.rect[0] && i.rect[1] == o.rect[1]
+                    && (0..INSTANCE_WORDS).all(|k| matches!(k, word::CLIP_X0 | word::CLIP_Y0 | word::CLIP_X1 | word::CLIP_Y1) || wi[k] == wo[k]);
+                if same { best = Some((0, 0, 0, o)); break; }
+                continue;
             }
+            if !moved_by(i, o, idx, idy) { continue; }
+            best = Some((idx, idy, dist, o));
         }
         let Some((dx, dy, _, o)) = best else { continue };
         if (dx == 0) == (dy == 0) {
@@ -235,11 +251,17 @@ fn vote_axis(
             })
             .or_insert((r, 1));
     }
-    let (&(dx, dy), &(rect, count)) = s.votes.iter().max_by_key(|&(&(dx, dy), &(_, count))| {
+    let min_area_scaled = u128::from(size.0) * u128::from(size.1) * u128::from(MIN_BLIT_PCT_NUM);
+    s.votes.iter().filter_map(|(&(dx, dy), &(rect, count))| {
+        if count < MIN_SCROLL_VOTES || rect[2] <= rect[0] || rect[3] <= rect[1] { return None; }
+        let init_dst = clamp_blit_dst(rect, dx, dy, size)?;
+        shift_rect_clamped(init_dst, -dx, -dy, size)?;
+        if init_dst[2] - init_dst[0] < MIN_BLIT_DIM || init_dst[3] - init_dst[1] < MIN_BLIT_DIM
+            || u128::from(area_u64(init_dst)) * u128::from(MIN_BLIT_PCT_DEN) < min_area_scaled
+        { return None; }
         let dist = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
-        (count, std::cmp::Reverse(dist), dx, dy)
-    })?;
-    (count >= MIN_SCROLL_VOTES && rect[2] > rect[0] && rect[3] > rect[1]).then_some((dx, dy, rect))
+        Some(((count, std::cmp::Reverse(dist), dx, dy), (dx, dy, rect)))
+    }).max_by_key(|&(k, _)| k).map(|(_, cand)| cand)
 }
 
 /// Plans a GPU [`ScrollBlit`] using precomputed `(prefix, suffix)` and hinted `(dx, dy)` without
@@ -286,31 +308,43 @@ fn vote_axis(
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn plan_scroll_with_context(
     old: &[Instance], new: &[Instance], size: (u32, u32), extra_dirty: &[[u32; 4]],
-    skip_prefix: usize, hint: Option<(i32, i32)>, mut ctx: ScrollPlanContext, s: &mut ScrollScratch,
+    skip_prefix: usize, hint: Option<(i32, i32)>, ctx: ScrollPlanContext, s: &mut ScrollScratch,
+) -> Option<ScrollPlan> {
+    let edges = trim_common_edges(old, new, skip_prefix);
+    plan_scroll_with_context_and_edges(old, new, size, extra_dirty, edges, hint, ctx, s)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_scroll_with_context_and_edges(
+    old: &[Instance], new: &[Instance], size: (u32, u32), extra_dirty: &[[u32; 4]],
+    edges: (usize, usize), hint: Option<(i32, i32)>, mut ctx: ScrollPlanContext, s: &mut ScrollScratch,
 ) -> Option<ScrollPlan> {
     s.idle_frames = 0;
-    if size.0 < 64 || size.1 < 64 || old.len() < MIN_SCROLL_VOTES as usize
-        || new.len() < MIN_SCROLL_VOTES as usize || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
-    {
-        return None;
-    }
+    let (prefix, suffix) = edges;
+    let shared = old.len().min(new.len());
+    if size.0 < 64 || size.1 < 64 || prefix > shared || suffix > shared - prefix
+        || old.len() < MIN_SCROLL_VOTES as usize
+        || new.len() - prefix - suffix < MIN_SCROLL_VOTES as usize
+        || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
+    { return None; }
     let (ol, oh) = validate_stream(old, size)?;
     let (nl, nh) = validate_stream(new, size)?;
     let (has_layers, has_hazards) = (ol || nl, oh || nh);
-    let (prefix, suffix) = trim_common_edges(old, new, skip_prefix);
-    if has_layers { map_all_layer_ends(old, new, s); }
+    let mut layers_mapped = false;
     if let Some((hdx, hdy)) = hint
         && let Some(vote_rect) = collect_hinted_vote_rect(old, new, prefix, suffix, hdx, hdy, size)
         && !ctx.was_tested((hdx, hdy), vote_rect)
     {
+        if has_layers && !layers_mapped { map_all_layer_ends(old, new, s); layers_mapped = true; }
         if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, hdx, hdy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
             return Some(plan);
         }
         ctx.record_tested((hdx, hdy), vote_rect);
     }
     for axis in [Axis::Vertical, Axis::Horizontal] {
-        let Some((dx, dy, vote_rect)) = vote_axis(old, new, size, s, axis) else { continue };
+        let Some((dx, dy, vote_rect)) = vote_axis(old, new, prefix, suffix, size, s, axis) else { continue };
         if ctx.was_tested((dx, dy), vote_rect) { continue; }
+        if has_layers && !layers_mapped { map_all_layer_ends(old, new, s); layers_mapped = true; }
         if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
             return Some(plan);
         }

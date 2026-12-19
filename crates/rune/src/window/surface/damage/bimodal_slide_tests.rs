@@ -608,3 +608,193 @@ fn single_delta_vertical_and_horizontal_scroll_blits_still_succeed_identically()
     assert_eq!(present, ref_h.present);
     assert_eq!(blit.delta(), (-16, 0));
 }
+
+#[test]
+fn trimmed_vote_axis_early_filter_postplan_gate_and_suffix_occluder_veto() {
+    let size = (1280u32, 720u32);
+    let atlas = GlyphAtlas::default();
+    let vp_clip = [80.0, 60.0, 1200.0, 660.0];
+
+    // 1. Trimmed `vote_axis` with 500 identical prefix + 500 identical suffix instances matches
+    //    the un-padded scroll plan bit-for-bit.
+    let build_scroll = |scroll_y: f32, pad: bool| -> Vec<Instance> {
+        let mut out = Vec::new();
+        out.push(mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP));
+        if pad {
+            for k in 0..500usize {
+                out.push(mk_glyph((k % 80) as f32 * 14.0, (k / 80) as f32 * 8.0, 10_000.0 + k as f32, NO_CLIP));
+            }
+        }
+        for row in 0..24usize {
+            let y = 60.0 + row as f32 * 24.0 - scroll_y;
+            if y + 24.0 <= 60.0 || y >= 660.0 { continue; }
+            for col in 0..8usize {
+                out.push(mk_glyph(100.0 + col as f32 * 130.0, y + 4.0, (row * 16 + col) as f32, vp_clip));
+            }
+        }
+        if pad {
+            for k in 0..500usize {
+                out.push(mk_glyph((k % 80) as f32 * 14.0, 668.0 + (k / 80) as f32 * 8.0, 20_000.0 + k as f32, NO_CLIP));
+            }
+        }
+        out
+    };
+    let (u0, u1) = (build_scroll(0.0, false), build_scroll(24.0, false));
+    let (p0, p1) = (build_scroll(0.0, true), build_scroll(24.0, true));
+    let mut su = scroll::ScrollScratch::default();
+    let mut sp_s = scroll::ScrollScratch::default();
+    let ru = scroll::plan_scroll(&u0, &u1, size, &[], 0, None, &mut su).expect("unpadded");
+    let rp = scroll::plan_scroll(&p0, &p1, size, &[], 0, None, &mut sp_s).expect("padded");
+    assert_eq!((ru.blit, ru.draw, ru.present), (rp.blit, rp.draw, rp.present));
+
+    // 2. `vote_axis` filters out `>= 8` candidates smaller than `MIN_BLIT_DIM` (32 px) or `< 1/6`
+    //    viewport area before calling `plan_scroll_for_delta` (`delta_plan_calls == 0`).
+    let mut t0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    let mut t1 = t0.clone();
+    for k in 0..16usize {
+        t0.push(mk_glyph(40.0 + k as f32 * 10.0, 100.0, 30_000.0 + k as f32, NO_CLIP));
+        t1.push(mk_glyph(40.0 + k as f32 * 10.0 + 16.0, 100.0, 30_000.0 + k as f32, NO_CLIP));
+    }
+    let mut st = scroll::ScrollScratch::default();
+    assert!(scroll::plan_scroll(&t0, &t1, size, &[], 0, None, &mut st).is_none());
+    assert_eq!(st.delta_plan_calls, 0, "tiny < MIN_BLIT_DIM candidate must be filtered before plan_scroll_for_delta");
+
+    // Larger-area (< 1/6 viewport, e.g. 200x200 = 40k < 153.6k) candidate also rejected early.
+    let mut m0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    let mut m1 = m0.clone();
+    for k in 0..16usize {
+        let (x, y) = (100.0 + (k % 4) as f32 * 50.0, 100.0 + (k / 4) as f32 * 50.0);
+        m0.push(mk_glyph(x, y, 40_000.0 + k as f32, NO_CLIP));
+        m1.push(mk_glyph(x, y + 16.0, 40_000.0 + k as f32, NO_CLIP));
+    }
+    let mut sm = scroll::ScrollScratch::default();
+    assert!(scroll::plan_scroll(&m0, &m1, size, &[], 0, None, &mut sm).is_none());
+    assert_eq!(sm.delta_plan_calls, 0, "< 1/6 viewport candidate must be filtered before plan_scroll_for_delta");
+
+    // 3. Unhinted bounded `InlineArea::Rects` non-scroll frame (`~30%` damage, `>= 64` changed)
+    //    skips `vote_axis` (`vote_axis_calls == 0`), while hinted/All-or-Many still allow it.
+    let mut r0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    let mut r1 = r0.clone();
+    let box_clip = [0.0, 0.0, 640.0, 400.0]; // 256k / 921.6k = ~27.8% (in [16.7%, 60%))
+    for k in 0..80usize {
+        let (x, y) = (10.0 + (k % 10) as f32 * 60.0, 10.0 + (k / 10) as f32 * 45.0);
+        r0.push(mk_rect(x, y, 50.0, 35.0, [0.2, 0.3, 0.4, 1.0], box_clip));
+        r1.push(mk_rect(x, y, 50.0, 35.0, [0.5, 0.3, 0.4, 1.0], box_clip));
+    }
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        None, &r0, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    dmg.scroll.vote_axis_calls = 0;
+    let out = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&r0), &r1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    assert!(matches!(out.plan, InlinePlan::Part { .. }));
+    assert_eq!(dmg.scroll.vote_axis_calls, 0, "unhinted bounded Rects non-scroll must skip vote_axis");
+    // Control: with scrolling_hint = true on the same >= 1/6-viewport Rects frame, vote_axis still runs.
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(Some(&r0), &r1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true);
+    assert!(dmg.scroll.vote_axis_calls > 0, "hinted bounded Rects frame must still probe vote_axis");
+
+    // 4. Stationary opaque suffix occluders retain the pre-diff `FastAccept` veto so
+    //    `classify_changed` runs before post-diff still emits `ScrollBlit` when it wins.
+    let mut f0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    let mut f1 = f0.clone();
+    let full_clip = [0.0, 0.0, 1280.0, 640.0];
+    for row in 0..20usize {
+        for col in 0..6usize {
+            let x = 20.0 + col as f32 * 200.0;
+            let y0 = 24.0 + row as f32 * 30.0;
+            f0.push(mk_rect(x, y0, 180.0, 24.0, [0.2 + (row as f32) * 0.02, 0.3, 0.5, 1.0], full_clip));
+            f1.push(mk_rect(x, y0 - 24.0, 180.0, 24.0, [0.2 + (row as f32) * 0.02, 0.3, 0.5, 1.0], full_clip));
+        }
+    }
+    let footer = mk_rect(0.0, 640.0, 1280.0, 80.0, [0.1, 0.1, 0.1, 1.0], NO_CLIP);
+    f0.push(footer);
+    f1.push(footer);
+    let mut sf = scroll::ScrollScratch::default();
+    let sp = scroll::plan_scroll(&f0, &f1, size, &[], 0, Some((0, -24)), &mut sf).expect("footer scroll");
+    let mid = &f1[1..f1.len() - 1];
+    assert!(scroll::should_fast_accept_scroll(&sp, mid, 0, -24, size, true));
+    let mut dmg_f = Damage::default();
+    let _ = dmg_f.plan_with_images_surfaces_and_scroll_hint_inline(
+        None, &f0, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    let pf = dmg_f.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f0), &f1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+    assert!(
+        !dmg_f.scratch.suffix_occluders.is_empty()
+            && (!dmg_f.scratch.diffs.is_empty() || dmg_f.scratch.counts_len() > 0),
+        "suffix occluder must veto pre-diff FastAccept and run classify_changed",
+    );
+    assert!(matches!(pf.plan, InlinePlan::ScrollBlit { .. }), "footer occluder scroll must still emit ScrollBlit post-diff, got {:?}", pf.plan);
+}
+
+#[test]
+fn trimmed_vote_axis_suppresses_stationary_prefix_edge_twins() {
+    let size = (1280u32, 720u32);
+    let twin_clip = [0.0, 0.0, 500.0, 720.0];
+    let legit_clip = [520.0, 0.0, 1230.0, 720.0];
+    let margin_clip = [1240.0, 0.0, 1280.0, 720.0];
+
+    let mut old = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    // Unrelated prefix entries stay excluded by the Bloom prefilter + sorted lookup.
+    for k in 0..16usize {
+        old.push(mk_glyph(1250.0, 10.0 + k as f32 * 8.0, 70_000.0 + k as f32, margin_clip));
+    }
+    // 9 stationary prefix twins sitting at the shifted destination (`y - 24`) of the 9 middle
+    // decoys below; without edge-twin suppression those 9 decoys would vote for `(0, -24)` across
+    // ~202k px (> 1/6 viewport) and outvote the 8 legitimate `(0, 40)` movers.
+    for k in 0..9usize {
+        let x = 20.0 + (k % 3) as f32 * 200.0;
+        let y = 80.0 + (k / 3) as f32 * 240.0;
+        old.push(mk_glyph(x, y - 24.0, 50_000.0 + k as f32, twin_clip));
+    }
+    let mut new = old.clone();
+
+    // 9 decoy middle items: `old_mid` at `y`, `new_mid` at `y - 24` (identical to prefix twin).
+    for k in 0..9usize {
+        let x = 20.0 + (k % 3) as f32 * 200.0;
+        let y = 80.0 + (k / 3) as f32 * 240.0;
+        old.push(mk_glyph(x, y, 50_000.0 + k as f32, twin_clip));
+        new.push(mk_glyph(x, y - 24.0, 50_000.0 + k as f32, twin_clip));
+    }
+    // 8 legitimate middle movers with `dy = +40` across ~330k px (> 1/6 viewport) and no twin.
+    for k in 0..8usize {
+        let x = 540.0 + (k % 4) as f32 * 220.0;
+        let y = 80.0 + (k / 4) as f32 * 480.0;
+        old.push(mk_glyph(x, y, 60_000.0 + k as f32, legit_clip));
+        new.push(mk_glyph(x, y + 40.0, 60_000.0 + k as f32, legit_clip));
+    }
+
+    let mut s = scroll::ScrollScratch::default();
+    let plan = scroll::plan_scroll(&old, &new, size, &[], 0, None, &mut s)
+        .expect("8 legitimate movers must win once 9 stationary prefix twins are suppressed");
+    assert_eq!(plan.blit.delta(), (0, 40));
+}
+
+#[test]
+fn trimmed_vote_axis_accepts_old_mid_below_min_with_matching_prefix_voter() {
+    let size = (1280u32, 720u32);
+    let bg = mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP);
+    let edge_voter = mk_glyph(20.0, 80.0, 80_000.0, NO_CLIP);
+
+    // Prefix length 2 (`bg`, `edge_voter`), leaving `old_mid.len() == 7 < MIN_SCROLL_VOTES` while
+    // `old.len() == 9 >= MIN_SCROLL_VOTES`. The 8th `new_mid` item matches `edge_voter` at `dy = 40`.
+    let mut old = vec![bg, edge_voter];
+    let mut new = vec![bg, edge_voter, mk_glyph(20.0, 120.0, 80_000.0, NO_CLIP)];
+    for k in 1..8usize {
+        let x = 200.0 + ((k - 1) % 4) as f32 * 300.0;
+        let y = 200.0 + ((k - 1) / 4) as f32 * 400.0;
+        old.push(mk_glyph(x, y, 80_000.0 + k as f32, NO_CLIP));
+        new.push(mk_glyph(x, y + 40.0, 80_000.0 + k as f32, NO_CLIP));
+    }
+
+    let mut s = scroll::ScrollScratch::default();
+    let plan = scroll::plan_scroll(&old, &new, size, &[], 0, None, &mut s)
+        .expect("7 old_mid movers + 1 matching old-prefix voter must reach 8 votes");
+    let ref_plan = scroll::plan_scroll_full_scan_reference(&old, &new, size, &[])
+        .expect("full-scan reference must also accept 7 + 1 votes");
+    assert_eq!(plan.blit.delta(), (0, 40));
+    assert_eq!((plan.blit, plan.draw, plan.present), (ref_plan.blit, ref_plan.draw, ref_plan.present));
+}

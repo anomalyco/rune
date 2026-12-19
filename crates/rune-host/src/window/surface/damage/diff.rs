@@ -89,6 +89,7 @@ impl Hasher for Hashed {
     #[doc(hidden)] pub sym_holes: Vec<[u32; 4]>,
     #[doc(hidden)] pub sym_pairs: Vec<SymPair>,
     #[doc(hidden)] pub small_frames: u8,
+    #[doc(hidden)] pub diff_escalated: bool,
     #[doc(hidden)] pub small_peak: usize,
 }
 
@@ -175,16 +176,23 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     skip_prefix: usize,
     most_pct: u32,
 ) -> (InlineArea, bool) {
-    let (area, raw_unchanged, used) = changed_inner_inline(
-        old_full,
-        new_full,
-        size,
-        s,
-        true,
-        allow_suffix_occlude,
-        skip_prefix,
-        most_pct,
-    );
+    let edges = trim_common_edges(old_full, new_full, skip_prefix);
+    changed_with_edges_inline(old_full, new_full, size, s, allow_suffix_occlude, edges, most_pct)
+}
+
+/// Like [`changed_with_occlude_inline`], reusing precomputed `edges = (start, end)` from
+/// [`trim_common_edges`].
+pub(super) fn changed_with_edges_inline(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    size: (u32, u32),
+    s: &mut Scratch,
+    allow_suffix_occlude: bool,
+    edges: (usize, usize),
+    most_pct: u32,
+) -> (InlineArea, bool) {
+    let (area, raw_unchanged, used) =
+        changed_inner_inline(old_full, new_full, size, s, true, allow_suffix_occlude, edges, most_pct);
     s.record_usage(used);
     (area, raw_unchanged)
 }
@@ -223,7 +231,8 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     s: &mut Scratch,
     most_pct: u32,
 ) -> (InlineArea, bool) {
-    let (area, raw_unchanged, used) = changed_inner_inline(old_full, new_full, size, s, false, true, 0, most_pct);
+    let edges = trim_common_edges(old_full, new_full, 0);
+    let (area, raw_unchanged, used) = changed_inner_inline(old_full, new_full, size, s, false, true, edges, most_pct);
     s.record_usage(used);
     (area, raw_unchanged)
 }
@@ -283,10 +292,12 @@ fn changed_inner_inline(
     s: &mut Scratch,
     allow_fast: bool,
     allow_suffix_occlude: bool,
-    skip_prefix: usize,
+    edges: (usize, usize),
     most_pct: u32,
 ) -> (InlineArea, bool, usize) {
-    let (start, end) = trim_common_edges(old_full, new_full, skip_prefix);
+    s.diff_escalated = false;
+    let (start, end) = edges;
+    debug_assert!(start <= old_full.len().min(new_full.len()) && end <= old_full.len().min(new_full.len()) - start);
     let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
     if old.is_empty() && new.is_empty() {
         return (InlineArea::Rects(RectList::new()), true, 0);

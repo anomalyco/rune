@@ -536,6 +536,7 @@ impl Damage {
             (_, _, _, _, _, false, _) => (InlineArea::All, "glyph atlas reset"),
             (_, _, _, _, _, _, false) => (InlineArea::All, "glyph atlas fill"),
             (_, _, Some(last), _, _, _, _) => {
+                let edges = trim::trim_common_edges(last, instances, skip_prefix);
                 let mut image_damage_cache: Option<images::ImageDamage> = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 let preplan_state = match continuity::preplan_scroll_for_frame(
@@ -549,7 +550,7 @@ impl Damage {
                     shape,
                     atlas,
                     prev_rasterized,
-                    skip_prefix,
+                    edges,
                     allow_scroll,
                     scrolling_hint,
                     &mut image_damage_cache,
@@ -557,14 +558,14 @@ impl Damage {
                     Ok(fast_plan) => return fast_plan,
                     Err(state) => state,
                 };
-                let (now, why, mut seen) = classify_changed_from_inline(
+                let (now, why, mut seen) = classify_changed_with_edges_inline(
                     last,
                     instances,
                     size,
                     atlas,
                     prev_rasterized,
                     &mut self.scratch,
-                    skip_prefix,
+                    edges,
                     most_pct,
                 );
                 let (now, why) = match now {
@@ -627,7 +628,7 @@ impl Damage {
                     size,
                     atlas,
                     prev_rasterized,
-                    skip_prefix,
+                    edges,
                     allow_scroll,
                     &mut image_damage_cache,
                     &mut first_dirty_image,
