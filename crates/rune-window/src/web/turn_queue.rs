@@ -117,6 +117,49 @@ pub(crate) const fn should_defer_sync_wake(
     dispatching || batch_depth > 0 || external_turn_depth > 0
 }
 
+/// Maximum consecutive pending-drain callbacks scheduled via `window.queueMicrotask` before
+/// yielding to a `setTimeout(..., 0)` macrotask so browser tasks (`fetch`, `IndexedDB`, `rAF`,
+/// and DevTools evaluation) cannot be starved by synchronous re-wakes.
+pub(crate) const MAX_CONSECUTIVE_MICROTASK_DRAINS: u8 = 4;
+
+/// Scheduling lane selected for the next pending-drain callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainSchedule {
+    /// Keep single-turn wake latency sub-millisecond inside the current microtask checkpoint.
+    Microtask,
+    /// Yield to the next browser macrotask after [`MAX_CONSECUTIVE_MICROTASK_DRAINS`] in a row.
+    Macrotask,
+}
+
+/// Counts consecutive microtask drains so unbounded synchronous re-wakes yield to a macrotask.
+#[derive(Debug, Default)]
+pub(crate) struct MicrotaskDrainBudget {
+    consecutive_microtasks: Cell<u8>,
+}
+
+impl MicrotaskDrainBudget {
+    /// Selects the scheduling lane for a newly queued drain, incrementing the counter while below
+    /// [`MAX_CONSECUTIVE_MICROTASK_DRAINS`] and yielding to [`DrainSchedule::Macrotask`] once the
+    /// cap is reached.
+    #[inline]
+    pub(crate) fn next_schedule(&self) -> DrainSchedule {
+        let count = self.consecutive_microtasks.get();
+        if count < MAX_CONSECUTIVE_MICROTASK_DRAINS {
+            self.consecutive_microtasks.set(count + 1);
+            DrainSchedule::Microtask
+        } else {
+            DrainSchedule::Macrotask
+        }
+    }
+
+    /// Resets the consecutive microtask counter once a macrotask starts or a drain completes with
+    /// no follow-up drain scheduled.
+    #[inline]
+    pub(crate) fn reset(&self) {
+        self.consecutive_microtasks.set(0);
+    }
+}
+
 /// Updates `has_focus` to `next` and returns `true` only when the focus state actually changed.
 #[inline]
 pub(crate) fn dedup_focus_change(has_focus: &Cell<bool>, next: bool) -> bool {

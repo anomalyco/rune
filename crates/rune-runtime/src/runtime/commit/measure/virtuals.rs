@@ -567,7 +567,7 @@ fn measure_one_virtual(
             && (actual_w - v.grid_avail_w).abs() > 0.5;
         if actual_cols != v.grid_cols || full_row_w_mismatch {
             v.grid_measured_width = Some(actual_w);
-            retry = true;
+            retry = !ctx.pass.forced();
         } else {
             v.grid_measured_width = None;
         }
@@ -789,4 +789,49 @@ fn measure_grid_children_fallback<'a>(
     #[cfg(any(test, feature = "test-helpers"))]
     assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent() == Some(p))), "node {p}'s children lie outside its subtree");
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use rune_layout::prelude::{Dimension, Size};
+
+    use super::super::Pass;
+    use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el};
+
+    fn oscillating_grid_view(calls: &Cell<usize>, _: &mut Cx<Cell<usize>>) -> El {
+        let n = calls.get();
+        calls.set(n + 1);
+        let pct = if n % 2 == 0 { 0.5 } else { 1.0 };
+        let mut grid = col().key("grid").virtual_grid(
+            4,
+            (100.0, 40.0),
+            |_: &Cell<usize>, i| format!("t{i}").into(),
+            |_: &Cell<usize>, _| el().size(100.0, 40.0),
+        );
+        grid.style.set_size(Size {
+            width: Dimension::percent(pct),
+            height: grid.style.size().height,
+        });
+        col()
+            .key("vp")
+            .size(200.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(grid)
+    }
+
+    #[test]
+    fn forced_pass_terminates_oscillating_virtual_grid_retry() {
+        assert_eq!(Pass::of(8), Pass::Retry { n: 8 });
+        assert_eq!(Pass::of(9), Pass::Forced);
+        let mut rt =
+            Runtime::new(Cell::new(0), oscillating_grid_view, (200.0, 160.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(rt.state.get(), 9);
+        assert_eq!(rt.core().commit.view_commits(), 1);
+        let grid = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("grid")).unwrap();
+        assert_eq!(grid.rect[2], 100.0);
+        assert_eq!(rt.core().commit.virtuals.values().next().unwrap().grid_measured_width, Some(100.0));
+    }
 }

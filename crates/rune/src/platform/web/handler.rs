@@ -226,10 +226,10 @@ impl ApplicationHandler<Wake> for Browser {
         } else {
             *self.fonts.borrow_mut() = Some(Vec::new());
         }
-        // When WebGPU compiles pipelines asynchronously (`browser_compiles_async`), start the
-        // async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode; if it lands
-        // before `start_app`, the page starts directly in `Draw::Gpu` and skips `CpuCanvas`
-        // allocation completely. Synchronous WebGPU/WebGL2 still waits until after CPU Frame 0.
+        // On desktop when WebGPU compiles pipelines asynchronously (`browser_compiles_async`),
+        // start the async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode; if it
+        // lands before `start_app`, the page starts in `Draw::Gpu` and skips `CpuCanvas`.
+        // Mobile and synchronous WebGPU/WebGL2 wait until after CPU Frame 0 (or `NeedsGpu`).
         if let Some(adopted) = self.app.as_mut().and_then(|a| a.gpu.take()) {
             *self.pending.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
             if !fonts_empty {

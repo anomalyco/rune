@@ -7,7 +7,7 @@ use rune_window::platform::web::WindowExtWebSys;
 mod loss;
 use crate::time::Instant;
 use super::{
-    Browser, Start, Wake, after,
+    Browser, Start, Wake, after, cpu_canvas,
     gpu::{self, Draw, Loss},
     health, pipelines, recovery::CpuCanvasFallback, web_math, yield_turn,
 };
@@ -489,8 +489,9 @@ impl Browser {
         });
     }
 
-    /// Canvas is ready on a `CpuFirst` page: when WebGPU compiles pipelines asynchronously, kick
-    /// off the async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode.
+    /// Canvas is ready on a `CpuFirst` page: on desktop when WebGPU compiles pipelines
+    /// asynchronously, kick off the async WebGPU probe now in parallel with pre-Frame-0 font
+    /// fetch/decode; mobile defers until `on_first_cpu_frame` (or `on_cpu_needs_gpu`).
     pub(super) fn on_cpu_first_canvas_ready(&mut self) {
         let effects = {
             let (seq, startup) = &mut self.gpu_startup;
@@ -498,6 +499,7 @@ impl Browser {
                 has_navigator_gpu: health::has_navigator_gpu(),
                 compiles_async: pipelines::browser_compiles_async(),
                 webgl_enabled: cfg!(feature = "webgl"),
+                is_mobile: cpu_canvas::is_mobile(),
             })
         };
         self.run_gpu_startup_effects(effects);
