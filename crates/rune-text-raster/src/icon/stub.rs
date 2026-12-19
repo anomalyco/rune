@@ -643,18 +643,23 @@ pub mod dynamic {
             mut keep: impl FnMut(DynamicIconId, &OwnedIcon) -> bool,
             on_evict: &mut impl FnMut(u64),
         ) {
-            let bytes = &mut self.bytes;
-            let live = &mut self.live;
-            self.entries.retain(|(id, icon)| {
-                if keep(*id, icon) {
-                    true
+            let count = self.entries.len();
+            for _ in 0..count {
+                let keep_entry = match self.entries.front() {
+                    Some((id, icon)) => keep(*id, icon),
+                    None => break,
+                };
+                let Some((id, icon)) = self.entries.pop_front() else {
+                    break;
+                };
+                if keep_entry {
+                    self.entries.push_back((id, icon));
                 } else {
-                    *bytes = bytes.saturating_sub(icon.approx_bytes());
-                    *live = live.saturating_sub(1);
+                    self.bytes = self.bytes.saturating_sub(icon.approx_bytes());
+                    self.live = self.entries.len();
                     on_evict(icon.id());
-                    false
                 }
-            });
+            }
         }
 
         pub fn set_limits(&mut self, limits: DynamicIconLimits) {

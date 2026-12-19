@@ -148,3 +148,70 @@ fn byte_budget_limits_remove_retain_and_clear_stay_in_sync() {
         Err(DynamicIconError::ZeroCapacity)
     );
 }
+
+#[cfg(panic = "unwind")]
+#[test]
+fn retain_with_evict_stays_consistent_when_callbacks_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let unit = sample_icon("s", "x").approx_bytes();
+    let mut cache = DynamicIconCache::new(DynamicIconLimits {
+        max_entries: 8,
+        max_bytes: unit * 8,
+        shrink_min_capacity: 2,
+    });
+    let i1 = sample_icon("1", "a");
+    let i2 = sample_icon("2", "b");
+    let i3 = sample_icon("3", "c");
+    let i4 = sample_icon("4", "d");
+    let (r1, r2, r3, r4) = (i1.id(), i2.id(), i3.id(), i4.id());
+    let id1 = cache.register_owned(i1).unwrap();
+    let id2 = cache.register_owned(i2).unwrap();
+    let id3 = cache.register_owned(i3).unwrap();
+    let id4 = cache.register_owned(i4).unwrap();
+
+    // Panic in `on_evict` after keeping `id1` and popping `id2`: `id2` stays evicted and
+    // `len` / `bytes` reflect the remaining 3 entries.
+    let mut evicted = Vec::new();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        cache.retain_with_evict(|id, _| id != id2, &mut |raw| {
+            evicted.push(raw);
+            panic!("on_evict panic");
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(evicted, [r2]);
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.bytes(), unit * 3);
+    assert!(
+        cache.contains(id1) && !cache.contains(id2) && cache.contains(id3) && cache.contains(id4)
+    );
+
+    // Panic in `keep` on `id4` after evicting `id3`: `id3` is evicted while `id4` stays resident.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        cache.retain_with_evict(
+            |id, _| {
+                if id == id4 {
+                    panic!("keep panic");
+                }
+                id != id3
+            },
+            &mut |raw| evicted.push(raw),
+        );
+    }));
+    assert!(res.is_err());
+    assert_eq!(evicted, [r2, r3]);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.bytes(), unit * 2);
+    assert!(cache.contains(id1) && !cache.contains(id3) && cache.contains(id4));
+
+    // Draining confirms `live` matches the actual `VecDeque` entry count.
+    let mut remaining = Vec::new();
+    cache.clear_with_evict(&mut |raw| remaining.push(raw));
+    remaining.sort_unstable();
+    let mut expected = [r1, r4];
+    expected.sort_unstable();
+    assert_eq!(remaining, expected);
+    assert!(const_is_empty(&cache));
+    assert_eq!(cache.bytes(), 0);
+}
