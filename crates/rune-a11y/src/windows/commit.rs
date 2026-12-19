@@ -212,7 +212,7 @@ impl CommitHandle {
 mod tests {
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::sync::{Condvar, Mutex};
+    use std::sync::mpsc;
 
     use crate::{ActionRequest, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 
@@ -249,20 +249,19 @@ mod tests {
         let allowed = AtomicBool::new(true);
         let allow_calls = AtomicUsize::new(0);
         let mutated = AtomicBool::new(false);
-        let entered = (Mutex::new(false), Condvar::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
         let mut handle = CommitHandle::new(Arc::clone(ctx), false);
         let mut shared = ctx.tree.clone();
         assert!(shared.ptr_eq(&ctx.tree));
         let (events, promoted) = std::thread::scope(|s| {
-            let worker = s.spawn(|| {
+            let (allowed, allow_calls, mutated) = (&allowed, &allow_calls, &mutated);
+            let worker = s.spawn(move || {
                 let allow = || {
-                    allow_calls.fetch_add(1, Ordering::AcqRel);
-                    let mut flag = entered.0.lock().unwrap();
-                    if !*flag {
-                        *flag = true;
-                        entered.1.notify_one();
+                    let call_idx = allow_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                    if call_idx == 1 {
+                        entered_tx.send(()).unwrap();
+                        return true;
                     }
-                    drop(flag);
                     allowed.load(Ordering::Acquire)
                 };
                 if full {
@@ -289,11 +288,7 @@ mod tests {
                     (ev, false)
                 }
             });
-            let mut flag = entered.0.lock().unwrap();
-            while !*flag {
-                flag = entered.1.wait(flag).unwrap();
-            }
-            drop(flag);
+            entered_rx.recv().unwrap();
             // Revoke the session while holding `ctx.tree`'s write lock (aliased by `shared`).
             allowed.store(false, Ordering::Release);
             drop(guard);
