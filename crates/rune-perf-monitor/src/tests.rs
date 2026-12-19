@@ -872,3 +872,86 @@ fn post_frame_a11y_accounts_in_frame_work_max_ms_and_breach() {
         "A11y-induced armed trigger breach must set EXPORT_FLAG_TRIGGER_HIT",
     );
 }
+
+#[test]
+fn window_monitor_counts_retired_input_skips_pins_when_frozen_and_resets_on_clear() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use rune::{FrameGate, FrameSkip};
+    use rune_present::timing::encoded::FrameReports;
+    use rune_present::timing::stage::{ObservationRegistration, ObservationSlot};
+
+    let mon = Rc::new(RefCell::new(WindowMonitor::new(MonitorConfig::default()).unwrap()));
+    mon.borrow_mut().set_visible(true);
+    // Independent enabled gate so frozen-state deliveries still exercise `observe`'s guard.
+    let gate = FrameGate::new(true);
+    let sink = Rc::clone(&mon);
+    let slot = ObservationSlot::new(ObservationRegistration {
+        gate,
+        hook: Box::new(move |ev| sink.borrow_mut().observe(ev)),
+    });
+    let mut reports = FrameReports::with_observability(None, false, Some(slot), Some("main"));
+    let base = rune::time::now();
+    let ms = |n: u64| base + Duration::from_millis(n);
+
+    assert_eq!(mon.borrow().retired_input_skips(), RetiredInputSkipCounts::default());
+    assert_eq!(mon.borrow().snapshot(base).retired_input_skips(), RetiredInputSkipCounts::default());
+    assert_eq!(mon.borrow().snapshot(base).input_to_frame_p95(), None);
+
+    // Timeout with no input (`Idle` and `LatchedNone { next: None }`) counts zero.
+    reports.skipped(FrameSkip::Timeout);
+    reports.latch_input();
+    reports.skipped(FrameSkip::Timeout);
+    assert_eq!(mon.borrow().retired_input_skips(), RetiredInputSkipCounts::default());
+
+    // Pre-latch timeout (+1), latched + post-latch coalesced (+1), idle-latched post-latch (+1).
+    reports.note_input_dispatch(ms(10));
+    reports.skipped(FrameSkip::Timeout);
+    reports.note_input_dispatch(ms(20));
+    reports.latch_input();
+    reports.note_input_dispatch(ms(24));
+    reports.skipped(FrameSkip::Timeout);
+    reports.latch_input();
+    reports.note_input_dispatch(ms(30));
+    reports.skipped(FrameSkip::Timeout);
+
+    // Covered (+1), Surface (+1), empty Surface (+0), and Unchanged (+0).
+    reports.note_input_dispatch(ms(40));
+    reports.skipped(FrameSkip::Covered);
+    reports.note_input_dispatch(ms(50));
+    reports.skipped(FrameSkip::Surface);
+    reports.skipped(FrameSkip::Surface);
+    reports.note_input_dispatch(ms(60));
+    reports.latch_input();
+    reports.unchanged(None);
+
+    // Buffered worker timeout does not increment and leaves pending UI input intact for the draw.
+    reports.note_input_dispatch(ms(70));
+    reports.skipped_buffered(FrameSkip::Timeout, ms(72), FrameExecPath::SkippedTimeout);
+    reports.latch_input();
+    reports.drawn(Some(ms(79)), None, ms(77), 1.0);
+
+    let expected = RetiredInputSkipCounts { total: 5, timeout: 3, covered: 1, surface: 1, other: 0 };
+    assert_eq!(mon.borrow().retired_input_skips(), expected);
+    assert_eq!(mon.borrow().snapshot(ms(80)).retired_input_skips(), expected);
+    assert_eq!(mon.borrow().input_to_frame_p95(), Some(Duration::from_millis(9)));
+    assert_eq!(mon.borrow().snapshot(ms(80)).input_to_frame_p95(), Some(Duration::from_millis(9)));
+
+    // Frozen capture pins counts even if observations still reach `observe`.
+    mon.borrow_mut().control(Control::Freeze, ms(90));
+    reports.note_input_dispatch(ms(95));
+    reports.skipped(FrameSkip::Timeout);
+    reports.note_input_dispatch(ms(100));
+    reports.skipped(FrameSkip::Covered);
+    assert_eq!(mon.borrow().retired_input_skips(), expected);
+    assert_eq!(mon.borrow().snapshot(ms(110)).retired_input_skips(), expected);
+
+    // Resuming preserves counts until `Control::Clear`, which resets them alongside p95.
+    mon.borrow_mut().control(Control::Resume, ms(120));
+    assert_eq!(mon.borrow().retired_input_skips(), expected);
+    mon.borrow_mut().control(Control::Clear, ms(130));
+    assert_eq!(mon.borrow().retired_input_skips(), RetiredInputSkipCounts::default());
+    assert_eq!(mon.borrow().snapshot(ms(130)).retired_input_skips(), RetiredInputSkipCounts::default());
+    assert_eq!(mon.borrow().input_to_frame_p95(), None);
+}

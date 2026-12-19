@@ -564,6 +564,7 @@ impl FrameReports {
                 presents_at,
                 Some((started, update_ms, encode_ms)),
                 input_to_frame,
+                false,
                 cache_counts,
                 gpu_stats,
                 urgent_admitted,
@@ -654,6 +655,7 @@ impl FrameReports {
                 None,
                 work,
                 None,
+                false,
                 None,
                 None,
                 false,
@@ -695,10 +697,10 @@ impl FrameReports {
         let exec_path = std::mem::take(&mut r.pending_exec_path);
         let pacing_code = std::mem::take(&mut r.pending_pacing_code);
         let paint_passes = r.pending_paint_passes.take().unwrap_or(1);
-        match outcome {
+        let retired_input = match outcome {
             ReportOutcome::Skipped(_) => r.input.on_skipped(),
-            _ => r.input.on_unchanged(),
-        }
+            _ => { r.input.on_unchanged(); false }
+        };
         if deliver_legacy || deliver_obs {
             self.report(
                 deliver_legacy,
@@ -709,6 +711,7 @@ impl FrameReports {
                 presents_at,
                 None,
                 None,
+                retired_input,
                 None,
                 None,
                 false,
@@ -734,6 +737,7 @@ impl FrameReports {
         presents_at: Option<Instant>,
         work: Option<(Instant, f64, f64)>,
         input_to_frame: Option<Duration>,
+        retired_input: bool,
         cache_counts: Option<FrameCacheCounts>,
         gpu_stats: Option<FrameGpuStats>,
         urgent_admitted: bool,
@@ -766,6 +770,7 @@ impl FrameReports {
             update_ms,
             encode_ms,
             input_to_frame,
+            retired_input,
             cache_counts,
             gpu_stats,
             urgent_admitted,

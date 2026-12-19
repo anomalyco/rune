@@ -56,6 +56,7 @@ pub use monitor::Control;
 pub use monitor::FrameCacheSummary;
 pub use monitor::FrameSample;
 pub use monitor::Readiness;
+pub use monitor::RetiredInputSkipCounts;
 pub use monitor::WindowMonitor;
 pub use monitor::WindowSnapshot;
 pub use process::EXPORT_MEMORY_CAPACITY;
