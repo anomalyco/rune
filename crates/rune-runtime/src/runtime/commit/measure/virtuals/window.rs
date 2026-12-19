@@ -239,7 +239,7 @@ impl Measurement<'_> {
         v.anchor_off_top = !v.no_anchor && (el.cold.scroll_edges.anchor_off_top() || scroll_anchor_off_top);
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
-        if self.pass.trusts_estimates() && v.overscan_override.is_none() {
+        if self.pass.trusts_estimates() {
             v.set_scroll_vel(scroll_vel);
         }
         let keep_changed = v.set_keep_mounted_up_to(el.cold.virtual_keep_mounted_up_to);

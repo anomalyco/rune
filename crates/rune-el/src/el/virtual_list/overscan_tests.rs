@@ -906,7 +906,10 @@ fn adaptive_velocity_overscan_shifts_leading_and_never_oscillates_trailing() {
     v.set_overscan(clamp_virtual_overscan(0.75, 0.25));
     assert!(v.idle_overscan_covered(offset, false));
     assert!(!v.idle_overscan_covered(offset, true));
+    v.overscan_override = Some((f32::NAN, 0.0));
+    assert!(!v.idle_overscan_covered(offset, false));
     v.place(200..210);
+    v.set_overscan(clamp_virtual_overscan(0.75, 0.25));
     assert!(!v.idle_overscan_covered(offset, false));
 }
 
@@ -980,7 +983,13 @@ fn select_budgeted_shares_budget_across_sides_and_guarantees_progress() {
     tall.set_keys((0..30).map(|i| format!("t{i}")).collect(), 0, None);
     tall.select_with(3_000.0, false, SelectBudget::Scroll(&empty), true);
     assert_eq!(tall.range, 9..12);
-    tall.last_scroll_vel = 100.0;
+    tall.set_scroll_vel(100.0);
     tall.select_with(3_000.0, false, SelectBudget::Scroll(&empty), true);
     assert_eq!(tall.range, 10..13);
+    // NaN offset and unsanitized negative raw gap must fail closed.
+    tall.nested = true;
+    tall.passed = true;
+    assert!(!tall.fits_instant_pose_overscan(f64::NAN, false));
+    tall.gap = -290.0;
+    assert!(!tall.fits_instant_pose_overscan(3_000.0, false));
 }

@@ -7,7 +7,7 @@
 use crate::machine::{Attempt, Effects, Seq};
 
 /// The most frames in a row an index-built list keeps the host drawing to fill its overscan.
-/// Filling typically finishes in four to eight frames (half a viewport per side each, or the
+/// Filling typically finishes in four to eight frames (half a viewport shared each, or the
 /// pinned-fill minimum point budget on tiny viewports); this bounds a list whose heights keep
 /// changing.
 #[doc(hidden)] pub const FILL_FRAMES: u16 = 12;
@@ -16,7 +16,7 @@ use crate::machine::{Attempt, Effects, Seq};
 /// without progress waits twice as long as the one before it.
 const RESUME_WAIT: f64 = 3.0 / 60.0;
 
-/// Quiet delay (seconds) before expanding the remaining un-overridden offscreen overscan tail
+/// Quiet delay (seconds) before expanding the remaining offscreen overscan tail
 /// once the viewport and its immediate idle band (`0.5` vp) are already mounted.
 #[doc(hidden)] pub const IDLE_FILL_DELAY: f64 = 0.10;
 
@@ -66,7 +66,7 @@ const RESUME_WAIT: f64 = 3.0 / 60.0;
     /// nothing; `moved` is whether a scroll viewport moved this frame, which invalidates the
     /// window the fill was chosen for.
     Frame { now: f64, wanted: bool, missing: usize, moved: bool },
-    /// A stationary frame ended at `now` with only un-overridden offscreen overscan tail beyond
+    /// A stationary frame ended at `now` with only offscreen overscan tail beyond
     /// the immediate `0.5` vp idle band remaining.
     IdleTail { now: f64, missing: usize },
     /// The wake `attempt` asked for came due.

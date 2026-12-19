@@ -165,9 +165,9 @@ impl VirtualList {
     #[inline]
     fn fits_instant_pose_window(&self, offset: f64, full_start: usize, full_end: usize, is_mounted: impl Fn(usize) -> bool) -> bool {
         let vp = f64::from(self.viewport);
-        if !vp.is_finite() || vp <= 0.0 { return false; }
+        if !vp.is_finite() || vp <= 0.0 || !offset.is_finite() { return false; }
         if full_start >= full_end { return true; }
-        let (pad, gap, est, max_span) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.estimate), vp * MAX_INSTANT_POSE_SPAN_VP);
+        let (pad, gap, est, max_span) = (self.pad_start_f64(), self.extents.gap(), self.extents.default_extent(), vp * MAX_INSTANT_POSE_SPAN_VP);
         let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
         let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
         let (mut unmounted, mut offscreen_span) = (0usize, 0.0_f64);
@@ -177,7 +177,8 @@ impl VirtualList {
             if unmounted > MAX_INSTANT_POSE_ROWS { return false; }
             if !(first..last).contains(&r) {
                 offscreen_span += self.extents.extent_of(r).unwrap_or(est) + gap;
-                if offscreen_span > max_span { return false; }
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                if !(offscreen_span <= max_span) { return false; }
             }
         }
         true
@@ -187,7 +188,7 @@ impl VirtualList {
     /// remount pass within [`MAX_INSTANT_POSE_ROWS`] and `MAX_INSTANT_POSE_SPAN_VP`.
     #[inline]
     #[doc(hidden)] pub fn fits_instant_pose_overscan(&self, offset: f64, pinned: bool) -> bool {
-        if !self.indexed || pinned || !self.viewport.is_finite() || self.viewport <= 0.0 || self.keys.is_empty() {
+        if !self.indexed || pinned || !self.viewport.is_finite() || self.viewport <= 0.0 || !offset.is_finite() || self.keys.is_empty() {
             return false;
         }
         let unfilled = self.unfilled(offset, false);

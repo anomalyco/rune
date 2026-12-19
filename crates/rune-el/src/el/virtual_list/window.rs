@@ -87,8 +87,8 @@ impl VirtualList {
     }
 
     /// Picks the items to mount for `offset`, clamped to the list's extent. With `budget` (the
-    /// keys shown last commit), unpinned lists mount at most [`INDEXED_BUDGET`] of new rows per
-    /// side beyond the viewport while pinned lists mount their full end window; see
+    /// keys shown last commit), unpinned lists mount at most [`INDEXED_BUDGET`] of new rows shared
+    /// across above and below beyond the viewport while pinned lists mount their full end window; see
     /// [`Self::select_with`] for freshly mounted/restored pinned overscan deferral.
     #[cfg(any(test, feature = "test-helpers"))] pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<RowKey>>) {
         self.select_with(offset, pinned, budget.map_or(SelectBudget::None, SelectBudget::Scroll), true);
@@ -182,7 +182,8 @@ impl VirtualList {
     /// each side's active overscan) so only the remaining offscreen overscan tail awaits lazy idle
     /// fill. Explicit `overscan_override <= IDLE_OVERSCAN` and pinned lists bypass the idle delay.
     #[doc(hidden)] pub fn idle_overscan_covered(&self, offset: f64, pinned: bool) -> bool {
-        if self.overscan_override.is_some_and(|(o, _)| o <= IDLE_OVERSCAN)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        if self.overscan_override.is_some_and(|(o, _)| !(o > IDLE_OVERSCAN))
             || !self.indexed
             || pinned
             || !self.viewport.is_finite()

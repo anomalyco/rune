@@ -654,10 +654,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn virtual_filling_impl(&mut self) -> bool {
         let now = self.clock;
         for v in self.commit.virtuals.values_mut() {
-            if v.overscan_override.is_none() {
-                let st = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id));
-                v.set_scroll_vel(scroll_axis_velocity(st, v.horizontal));
-            }
+            let st = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id));
+            v.set_scroll_vel(scroll_axis_velocity(st, v.horizontal));
         }
         let rows_draw = {
             let (wanted, moved, tail_only) = self.virtual_demand();
