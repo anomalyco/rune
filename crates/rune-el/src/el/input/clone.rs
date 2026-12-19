@@ -114,7 +114,8 @@ impl InputSpec {
             geometry,
         } = self;
         let secure = in_secure || *secure;
-        let edit = if secure || edit.is_secure() {
+        let is_secure = secure || edit.is_secure();
+        let edit = if is_secure {
             SharedBox::new((**edit).clone())
         } else {
             edit.clone()
@@ -192,7 +193,7 @@ impl InputSpec {
             autofill: *autofill,
             autocapitalize: *autocapitalize,
             autocorrect: *autocorrect,
-            writing_tools: if secure || edit.is_secure() {
+            writing_tools: if is_secure {
                 WritingTools::None
             } else {
                 *writing_tools
