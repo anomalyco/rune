@@ -830,3 +830,162 @@ fn focused_input_retained_region_falls_back_on_wrap_growth_secure_and_focus_chan
         Some(RetainedFallbackReason::UnsupportedSubtree),
     );
 }
+
+fn assert_node_index_exact<S: 'static>(rt: &Runtime<S>, label: &str) {
+    let tree = &rt.core().tree;
+    assert_eq!(tree.node_index.len(), tree.nodes.len(), "{label}: node_index len mismatch");
+    assert!(tree.node_index.is_synced_len(tree.nodes.len()), "{label}: node_index must be synced");
+    for (i, n) in tree.nodes.iter().enumerate() {
+        assert_eq!(tree.node_index.get(&n.id).copied(), Some(i), "{label}: mismatch at {i}");
+    }
+}
+
+#[test]
+fn retained_splice_keeps_node_index_exact_across_same_size_grow_shrink_and_fallback() {
+    struct State {
+        a_keys: &'static [&'static str],
+        b_keys: &'static [&'static str],
+        a_w: f32,
+        a: RetainedRegion,
+        b: RetainedRegion,
+        fb_h: f32,
+        fb_keys: &'static [&'static str],
+        fb: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn mk_row(keys: &[&str], w: f32, body_key: &'static str) -> El {
+        let mut r = row().key(body_key).w_full().h_full().gap(2.0);
+        for &k in keys {
+            r = r.child(el().key(k).size(w, 12.0).fill(Color::WHITE));
+        }
+        r
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let mut root = col().key("root").size(360.0, 500.0);
+        for i in 0..4 {
+            root = root.child(el().key(format!("pre-{i}")).size(100.0, 4.0).padding(1.0));
+        }
+        root = root
+            .child(s.a.view("reg-a", |st: &State, _| mk_row(st.a_keys, st.a_w, "a-body")).size(260.0, 32.0).padding(4.0))
+            .child(el().key("mid-0").size(100.0, 4.0).padding(1.0))
+            .child(el().key("mid-1").size(100.0, 4.0).padding(1.0))
+            .child(s.b.view("reg-b", |st: &State, _| mk_row(st.b_keys, 12.0, "b-body")).size(260.0, 32.0).padding(4.0))
+            .child(
+                s.fb.view("reg-fb", |st: &State, _| {
+                    let mut r = row().key("fb-body").gap(2.0);
+                    for &k in st.fb_keys {
+                        r = r.child(el().key(k).size(12.0, st.fb_h).fill(Color::WHITE));
+                    }
+                    r
+                })
+                .w(260.0),
+            );
+        for i in 0..4 {
+            root = root.child(el().key(format!("tail-{i}")).size(100.0, 4.0).padding(2.0));
+        }
+        root
+    }
+
+    let make = || {
+        let views = Arc::new(AtomicUsize::new(0));
+        let state = State {
+            a_keys: &["a1", "a2"],
+            b_keys: &["b1", "b2", "b3"],
+            a_w: 10.0,
+            a: RetainedRegion::new(),
+            b: RetainedRegion::new(),
+            fb_h: 14.0,
+            fb_keys: &["f1", "f2"],
+            fb: RetainedRegion::new(),
+            root_views: Arc::clone(&views),
+        };
+        let mut rt = Runtime::new(state, view, (360.0, 500.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        (rt, views)
+    };
+
+    let (mut rt_iso, views_iso) = make();
+    let (mut rt_full, _) = make();
+    let id_of = |rt: &Runtime<State>, k: &str| {
+        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    };
+    let (a1_id, a2_id, b1_id, b2_id, b3_id, f2_id) = (
+        id_of(&rt_iso, "a1"),
+        id_of(&rt_iso, "a2"),
+        id_of(&rt_iso, "b1"),
+        id_of(&rt_iso, "b2"),
+        id_of(&rt_iso, "b3"),
+        id_of(&rt_iso, "f2"),
+    );
+    assert_node_index_exact(&rt_iso, "init");
+
+    type Step = (&'static str, &'static [&'static str], &'static [&'static str], f32, bool, bool);
+    const GROWN: &[&str] = &["a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13"];
+    let steps: &[Step] = &[
+        ("same-size same-ids", &["a1", "a2"], &["b1", "b2", "b3"], 14.0, true, false),
+        ("same-size swap-id", &["a1", "a3"], &["b1", "b2", "b3"], 14.0, true, false),
+        ("grow within pow2", &["a1", "a3", "a4"], &["b1", "b2", "b3"], 14.0, true, false),
+        ("grow past pow2", GROWN, &["b1", "b2", "b3"], 14.0, true, false),
+        ("shrink within hysteresis", &["a13"], &["b1", "b2", "b3"], 14.0, true, false),
+        ("dual opposite shift", &["a13", "a14", "a15"], &["b3"], 14.0, true, true),
+    ];
+    let mut a3_id = None;
+    let mut a13_id = None;
+    for &(label, ak, bk, aw, inv_a, inv_b) in steps {
+        rt_iso.update_retained(|s, tx| {
+            (s.a_keys, s.b_keys, s.a_w) = (ak, bk, aw);
+            tx.instant();
+            if inv_a { s.a.invalidate(); }
+            if inv_b { s.b.invalidate(); }
+        });
+        rt_full.update(|s, tx| { (s.a_keys, s.b_keys, s.a_w) = (ak, bk, aw); tx.instant(); });
+        rt_iso.frame(DT);
+        rt_full.frame(DT);
+        assert_eq!(views_iso.load(Ordering::Relaxed), 1, "{label}: root view must not re-run");
+        assert_eq!(rt_iso.retained_stats().fallbacks, 0, "{label}: unexpected fallback");
+        assert_node_index_exact(&rt_iso, label);
+        assert_layout_parity(&rt_iso, &rt_full, label);
+        let idx = &rt_iso.core().tree.node_index;
+        match label {
+            "same-size swap-id" => {
+                assert!(!idx.contains_key(&a2_id) && idx.contains_key(&a1_id));
+                a3_id = Some(id_of(&rt_iso, "a3"));
+            }
+            "grow past pow2" => {
+                assert!(idx.contains_key(&a3_id.unwrap()) && !idx.contains_key(&a1_id));
+                a13_id = Some(id_of(&rt_iso, "a13"));
+            }
+            "shrink within hysteresis" => {
+                assert!(!idx.contains_key(&a3_id.unwrap()) && idx.contains_key(&a13_id.unwrap()));
+            }
+            "dual opposite shift" => {
+                assert!(!idx.contains_key(&b1_id) && !idx.contains_key(&b2_id));
+                assert!(idx.contains_key(&b3_id) && idx.contains_key(&a13_id.unwrap()));
+            }
+            _ => {}
+        }
+    }
+
+    // Non-independent container takes `self.solve` fallback; growing height triggers full rebuild.
+    rt_iso.stats.layout_nodes = 0;
+    rt_iso.update_retained(|s, tx| { s.fb_keys = &["f1", "f3"]; tx.instant(); s.fb.invalidate(); });
+    rt_full.update(|s, tx| { s.fb_keys = &["f1", "f3"]; tx.instant(); });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len());
+    assert!(!rt_iso.core().tree.node_index.contains_key(&f2_id));
+    assert_node_index_exact(&rt_iso, "root-solve fallback same height");
+    assert_layout_parity(&rt_iso, &rt_full, "root-solve fallback same height");
+
+    rt_iso.update_retained(|s, tx| { s.fb_h = 36.0; tx.instant(); s.fb.invalidate(); });
+    rt_full.update(|s, tx| { s.fb_h = 36.0; tx.instant(); });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), 2);
+    assert_eq!(rt_iso.retained_stats().last_fallback, Some(RetainedFallbackReason::LayoutBoundsChanged));
+    assert_node_index_exact(&rt_iso, "layout-bounds fallback");
+    assert_layout_parity(&rt_iso, &rt_full, "layout-bounds fallback");
+}

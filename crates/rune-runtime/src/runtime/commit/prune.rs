@@ -593,6 +593,7 @@ impl RuntimeCore {
             }
         });
         self.tree.spare_nodes = old;
+        self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len());
         if pruned_text_layout {
             self.text.touch_kept_layouts_now();
             self.text.end_commit();
