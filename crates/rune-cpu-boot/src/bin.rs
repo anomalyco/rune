@@ -101,6 +101,8 @@ struct OpenLayer {
     turn: Option<([f32; 2], [f32; 2])>,
     free: bool,
     frame: [f32; 4],
+    sp_off: [f32; 2],
+    sp_unrotated: bool,
 }
 
 /// How a layer scope draws, as `Renderer::prepare_layers` decides.
@@ -155,6 +157,10 @@ pub struct Turn {
     pub pivot: [f32; 2],
     /// The upright contents' pixels `[x0, y0, x1, y1)`, which may reach outside the window.
     pub target: [i32; 4],
+    /// Window-space `SpatialNode::offset` applied when compositing this offscreen layer.
+    pub(crate) offset: [f32; 2],
+    /// `true` when prerendered solely for a non-zero spatial offset (`border[1] == 0.0`).
+    pub(crate) unrotated: bool,
 }
 
 /// How far from a multiple of 90° a turn may be and still count as one.
@@ -245,31 +251,40 @@ fn plan_layers_inner(
                 Some(p) if !p.free => [p.clip[0].max(p.limit[0]), p.clip[1].max(p.limit[1]), p.clip[2].min(p.limit[2]), p.clip[3].min(p.limit[3])],
                 _ => NO_CLIP,
             };
+            let sid = i.spatial_id();
+            let is_cache_marker = i.params[3] == 1.0;
+            let sp = bounds::resolve_layer_spatial(spatial_nodes, i, is_cache_marker);
             let opacity = if i.fill[3].is_nan() { 0.0 } else { i.fill[3].clamp(0.0, 1.0) };
-            let hidden = opacity == 0.0
+            let hidden = sp.hidden
+                || opacity == 0.0
+                || !(sp.eff_clip[2] > sp.eff_clip[0] && sp.eff_clip[3] > sp.eff_clip[1])
                 || !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1])
                 || i.layer_transform().is_some_and(rune_paint::LayerTransform::is_singular)
                 || parent.is_some_and(|p| plans[p].show == Show::Hidden);
-            let cache = i.params[3] == 1.0;
+            let cache = is_cache_marker && sid == 0;
             let additive = i.layer_blend() == rune_core::Blend::PlusLighter;
             let blend_mode = i.layer_blend_mode();
             let isolated = i.layer_isolated();
             let additive_parent = parent.is_some_and(|p| plans[p].additive);
-            let hole = if cache { [0.0; 4] } else { i.radii };
-            let flat = !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && !isolated && i.fade[3] == 0
+            let hole = sp.hole;
+            let flat = sid == 0 && !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && !isolated && i.fade[3] == 0
                 && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
-            let turn = if hidden { None } else { quarter(i) };
+            let raw_turn = if hidden { None } else { quarter(i) };
+            let sp_moved = sp.sp_off[0] != 0.0 || sp.sp_off[1] != 0.0;
+            let sp_unrotated = !hidden && !cache && sp_moved && raw_turn.is_none() && !additive;
+            let turn = if sp_unrotated { Some(([1.0, 0.0], [0.0, 0.0])) } else { raw_turn };
             let free = turn.is_some() || parent_free;
             let frame = if free {
                 let outer = match open.last() {
                     Some(p) if parent_free => p.frame,
                     _ => [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
                 };
-                let shown = [outer[0].max(i.clip[0]), outer[1].max(i.clip[1]), outer[2].min(i.clip[2]), outer[3].min(i.clip[3])];
+                let shown = [outer[0].max(sp.eff_clip[0]), outer[1].max(sp.eff_clip[1]), outer[2].min(sp.eff_clip[2]), outer[3].min(sp.eff_clip[3])];
+                let local_shown = [shown[0] - sp.sp_off[0], shown[1] - sp.sp_off[1], shown[2] - sp.sp_off[0], shown[3] - sp.sp_off[1]];
                 match turn {
-                    _ if !(shown[2] > shown[0] && shown[3] > shown[1]) => [0.0; 4],
-                    Some((cs, pivot)) => turn_rect(shown, [cs[0], -cs[1]], pivot),
-                    None => shown,
+                    _ if !(local_shown[2] > local_shown[0] && local_shown[3] > local_shown[1]) => [0.0; 4],
+                    Some((cs, pivot)) => turn_rect(local_shown, [cs[0], -cs[1]], pivot),
+                    None => local_shown,
                 }
             } else { NO_CLIP };
             let hidden = hidden || (free && !(frame[2] > frame[0] && frame[3] > frame[1]));
@@ -277,7 +292,7 @@ fn plan_layers_inner(
             let cache_key = cache.then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
             let plan_id = plans.len() as u32;
             marks.push((index as u32, plan_id));
-            open.push(OpenLayer { at: plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: i.clip, limit, cache, turn, free, frame });
+            open.push(OpenLayer { at: plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: sp.eff_clip, limit, cache, turn, free, frame, sp_off: sp.sp_off, sp_unrotated });
             plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, blend_mode, hole, turn: None, cache: cache_key, cache_ref: None, cpu_effect: false });
         }
         Some(Kind::LayerEnd) => {
@@ -292,7 +307,8 @@ fn plan_layers_inner(
                 if !(raw_t[2] > raw_t[0] && raw_t[3] > raw_t[1]) { l.show = Show::Hidden; continue; }
                 let t = [raw_t[0].floor(), raw_t[1].floor(), raw_t[2].ceil(), raw_t[3].ceil()];
                 if !t.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) { l.show = Show::Hidden; continue; }
-                let turned = turn_rect(t, cs, pivot);
+                let turned_local = turn_rect(t, cs, pivot);
+                let turned = [turned_local[0] + o.sp_off[0], turned_local[1] + o.sp_off[1], turned_local[2] + o.sp_off[0], turned_local[3] + o.sp_off[1]];
                 let (c, raw_s) = if let Some(p) = open.last().filter(|p| p.free) {
                     let c = [o.clip[0].max(p.frame[0]), o.clip[1].max(p.frame[1]), o.clip[2].min(p.frame[2]), o.clip[3].min(p.frame[3])];
                     (c, [turned[0].max(c[0]), turned[1].max(c[1]), turned[2].min(c[2]), turned[3].min(c[3])])
@@ -306,7 +322,7 @@ fn plan_layers_inner(
                 let shown = [raw_s[0].floor(), raw_s[1].floor(), raw_s[2].ceil(), raw_s[3].ceil()];
                 if !shown.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) { l.show = Show::Hidden; continue; }
                 l.bounds = [shown[0] as i32, shown[1] as i32, shown[2] as i32, shown[3] as i32];
-                l.turn = Some(Turn { cs, pivot, target: [t[0] as i32, t[1] as i32, t[2] as i32, t[3] as i32] });
+                l.turn = Some(Turn { cs, pivot, target: [t[0] as i32, t[1] as i32, t[2] as i32, t[3] as i32], offset: o.sp_off, unrotated: o.sp_unrotated });
                 let child_blends = !l.blend_mode.is_normal();
                 if let Some(p) = open.last_mut() {
                     if !p.cache { union(&mut p.edges, turned[0], turned[1], turned[2], turned[3]); }

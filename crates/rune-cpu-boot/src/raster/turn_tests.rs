@@ -236,7 +236,7 @@ fn turned_layer_handles_nan_or_overshoot_opacity_and_extreme_pivots_without_over
         let layer = Layer {
             begin: 0, end: 2, show: Show::Render, bounds: bad, vis: bad, edges: bad,
             additive: false, blend_mode: BlendMode::Normal, hole: [0.0; 4],
-            turn: Some(Turn { cs: [0.0, 1.0], pivot: [32.0, 32.0], target: bad }),
+            turn: Some(Turn { cs: [0.0, 1.0], pivot: [32.0, 32.0], target: bad, offset: [0.0, 0.0], unrotated: false }),
             cache: None, cache_ref: None, cpu_effect: false,
         };
         assert!(super::prerender_one(&scene, layer, &Spawn(1), &Spawn(1), &mut scratch, None).is_none());

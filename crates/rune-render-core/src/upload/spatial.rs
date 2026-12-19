@@ -85,11 +85,12 @@ impl SpatialUploadState {
         }
     }
 
-    pub(crate) fn update(&mut self, incoming: &[SpatialNode]) {
+    pub(crate) fn update(&mut self, incoming: &[SpatialNode]) -> bool {
         let new_len = incoming.len().clamp(1, MAX_SPATIAL_NODES);
         let span = new_len.max(self.active_len);
         let mut all_meta_or = 0u32;
         let mut any_opaque_unsafe = false;
+        let mut changed = false;
         for i in 1..span {
             let next = if i < new_len {
                 incoming[i]
@@ -99,6 +100,7 @@ impl SpatialUploadState {
             if bytemuck::bytes_of(&self.nodes[i]) != bytemuck::bytes_of(&next) {
                 self.nodes[i] = next;
                 self.dirty[i >> 6] |= 1u64 << (i & 63);
+                changed = true;
             }
             let word = i >> 6;
             let bit = 1u64 << (i & 63);
@@ -120,6 +122,7 @@ impl SpatialUploadState {
         self.active_len = new_len;
         self.all_meta_or = all_meta_or;
         self.any_opaque_unsafe = any_opaque_unsafe;
+        changed
     }
 
     #[inline]
@@ -334,7 +337,7 @@ impl Renderer {
             .uploads
             .spatial
             .get_or_insert_with(|| Box::new(SpatialUploadState::new()));
-        sp.update(nodes);
+        let changed = sp.update(nodes);
         if let Some(staging) = self.uploads.staging.as_ref() {
             let bytes = sp.flush(staging, &self.spatial_buf);
             #[cfg(any(test, feature = "test-hooks"))]
@@ -343,6 +346,9 @@ impl Renderer {
             }
             #[cfg(not(any(test, feature = "test-hooks")))]
             let _ = bytes;
+        }
+        if changed {
+            self.disarm_damage();
         }
         if allocated {
             self.uploads.sync_gauge();
@@ -397,13 +403,13 @@ mod tests {
             offset: [3.0, 1.0],
             ..SpatialNode::IDENTITY
         };
-        sp.update(&[bogus_zero, n1, n2, SpatialNode::IDENTITY, n4]);
+        assert!(sp.update(&[bogus_zero, n1, n2, SpatialNode::IDENTITY, n4]));
         assert_eq!(sp.nodes[0], SpatialNode::IDENTITY);
         assert_eq!(collect(&mut sp), vec![1..3, 4..5]);
         assert!(!sp.has_dirty());
 
         // Identical update produces zero dirty spans.
-        sp.update(&[bogus_zero, n1, n2, SpatialNode::IDENTITY, n4]);
+        assert!(!sp.update(&[bogus_zero, n1, n2, SpatialNode::IDENTITY, n4]));
         assert_eq!(collect(&mut sp), Vec::<Range<usize>>::new());
 
         // Single-slot update produces one 1-slot (48 B) span.

@@ -719,3 +719,66 @@ pub(super) fn spatial_layer_bounds(nodes: &[SpatialNode], i: &Instance) -> (f32,
     let (ox0, oy0, ox1, oy1) = (x0.max(c[0]), y0.max(c[1]), x1.min(c[2]), y1.min(c[3]));
     if ox1 > ox0 && oy1 > oy0 { (ox0, oy0, ox1, oy1) } else { (0.0, 0.0, 0.0, 0.0) }
 }
+
+/// Window-space spatial state resolved for a `Kind::Layer` marker in `plan_layers_inner`.
+pub(super) struct ResolvedLayerSpatial {
+    pub(super) sp_off: [f32; 2],
+    pub(super) eff_clip: [f32; 4],
+    pub(super) hole: [f32; 4],
+    pub(super) hidden: bool,
+}
+
+#[inline]
+pub(super) fn resolve_layer_spatial(
+    nodes: &[SpatialNode],
+    i: &Instance,
+    is_cache_marker: bool,
+) -> ResolvedLayerSpatial {
+    let sid = i.spatial_id();
+    if sid == 0 {
+        return ResolvedLayerSpatial {
+            sp_off: [0.0, 0.0],
+            eff_clip: i.clip,
+            hole: if is_cache_marker { [0.0; 4] } else { i.radii },
+            hidden: false,
+        };
+    }
+    let sn = crate::spatial_node_at(nodes, sid);
+    let sp_off = sn.offset;
+    let mut hidden = sn.opacity <= 0.0
+        || sn.opacity.is_nan()
+        || !sp_off[0].is_finite()
+        || !sp_off[1].is_finite();
+    let mut shifted = *i;
+    if !hidden && (sp_off[0] != 0.0 || sp_off[1] != 0.0) {
+        shifted.translate(sp_off[0], sp_off[1]);
+    }
+    let mut eff_clip = shifted.clip;
+    if !hidden {
+        let mut cur = sid;
+        for _ in 0..4 {
+            let node = crate::spatial_node_at(nodes, cur);
+            if !(node.clip[2] > node.clip[0] && node.clip[3] > node.clip[1]) {
+                hidden = true;
+                break;
+            }
+            eff_clip = [
+                eff_clip[0].max(node.clip[0]),
+                eff_clip[1].max(node.clip[1]),
+                eff_clip[2].min(node.clip[2]),
+                eff_clip[3].min(node.clip[3]),
+            ];
+            let fp = ((node.meta >> 8) & 0xFF) as u16;
+            if fp == 0 {
+                break;
+            }
+            cur = fp;
+        }
+    }
+    ResolvedLayerSpatial {
+        sp_off,
+        eff_clip,
+        hole: if is_cache_marker { [0.0; 4] } else { shifted.radii },
+        hidden,
+    }
+}

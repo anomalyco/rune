@@ -119,6 +119,31 @@ impl Clip {
         clip
     }
 
+    /// Builds a spatial-aware clip for a `Kind::Layer` marker, translating closed edges of
+    /// `begin.clip` by `SpatialNode::offset` before attaching the window-space spatial mask chain.
+    #[inline]
+    pub(crate) fn of_spatial_layer(
+        nodes: &[SpatialNode],
+        begin: &Instance,
+        stops: [f32; 2],
+    ) -> Clip {
+        let sid = begin.spatial_id();
+        let mut shifted;
+        let eff = if sid != 0 {
+            let off = crate::spatial_node_at(nodes, sid).offset;
+            if off[0] != 0.0 || off[1] != 0.0 {
+                shifted = *begin;
+                shifted.translate(off[0], off[1]);
+                &shifted
+            } else {
+                begin
+            }
+        } else {
+            begin
+        };
+        Self::of_spatial(nodes, sid, eff, stops)
+    }
+
     #[inline]
     pub(crate) const fn has_spatial(&self) -> bool {
         self.spatial.is_some()

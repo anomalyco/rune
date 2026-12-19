@@ -118,8 +118,8 @@ impl Painter<'_, '_> {
         if opacity <= 0.0 && skip_zero { return; }
         let (Some(w), Some(h)) = (t.target[2].checked_sub(t.target[0]), t.target[3].checked_sub(t.target[1])) else { return };
         if w <= 0 || h <= 0 { return; }
-        let clip = Clip::of_spatial(self.scene.spatial_nodes, begin.spatial_id(), begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
-        let ([c, s], pivot) = (turn.cs, turn.pivot);
+        let clip = Clip::of_spatial_layer(self.scene.spatial_nodes, begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
+        let ([c, s], pivot, sp_off) = (turn.cs, turn.pivot, turn.offset);
         let texel = |x: i32, y: i32| -> [f32; 4] {
             if x < 0 || y < 0 || x >= w || y >= h { return [0.0; 4]; }
             let at = (y as usize * w as usize + x as usize) * 4;
@@ -130,16 +130,26 @@ impl Painter<'_, '_> {
         for y in r[1]..r[3] {
             for x in r[0]..r[2] {
                 let p = [x as f32 + 0.5, y as f32 + 0.5];
-                let q = [p[0] - pivot[0], p[1] - pivot[1]];
-                let local = [pivot[0] + c * q[0] + s * q[1] - t.target[0] as f32 - 0.5, pivot[1] + c * q[1] - s * q[0] - t.target[1] as f32 - 0.5];
-                let color = if local[0].is_finite() && local[1].is_finite() {
-                    let base = [local[0].floor(), local[1].floor()];
-                    let f = [local[0] - base[0], local[1] - base[1]];
-                    let (bx, by) = (base[0] as i32, base[1] as i32);
-                    let (bx1, by1) = (bx.saturating_add(1), by.saturating_add(1));
-                    mix(mix(texel(bx, by), texel(bx1, by), f[0]), mix(texel(bx, by1), texel(bx1, by1), f[0]), f[1])
+                let sc = [p[0] - sp_off[0], p[1] - sp_off[1]];
+                let color = if turn.unrotated {
+                    let local = [sc[0] - t.target[0] as f32, sc[1] - t.target[1] as f32];
+                    if local[0] >= 0.0 && local[1] >= 0.0 && local[0] < w as f32 && local[1] < h as f32 {
+                        texel(local[0].floor() as i32, local[1].floor() as i32)
+                    } else {
+                        [0.0; 4]
+                    }
                 } else {
-                    [0.0; 4]
+                    let q = [sc[0] - pivot[0], sc[1] - pivot[1]];
+                    let local = [pivot[0] + c * q[0] + s * q[1] - t.target[0] as f32 - 0.5, pivot[1] + c * q[1] - s * q[0] - t.target[1] as f32 - 0.5];
+                    if local[0].is_finite() && local[1].is_finite() {
+                        let base = [local[0].floor(), local[1].floor()];
+                        let f = [local[0] - base[0], local[1] - base[1]];
+                        let (bx, by) = (base[0] as i32, base[1] as i32);
+                        let (bx1, by1) = (bx.saturating_add(1), by.saturating_add(1));
+                        mix(mix(texel(bx, by), texel(bx1, by), f[0]), mix(texel(bx, by1), texel(bx1, by1), f[0]), f[1])
+                    } else {
+                        [0.0; 4]
+                    }
                 };
                 if skip_zero && color == [0.0; 4] { continue; }
                 let a = opacity * clip.alpha(p) * hole_alpha(p, l.hole);

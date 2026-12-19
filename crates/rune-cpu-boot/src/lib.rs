@@ -762,7 +762,7 @@ pub(crate) fn spatial_node_at(nodes: &[SpatialNode], sid: u16) -> SpatialNode {
 }
 
 #[inline]
-fn hash_spatial_nodes(nodes: &[SpatialNode]) -> u64 {
+pub(crate) fn hash_spatial_nodes(nodes: &[SpatialNode]) -> u64 {
     let len = nodes.len().min(MAX_SPATIAL_NODES);
     if len <= 1 {
         return 0;

@@ -61,7 +61,8 @@ fn base_hash(scene: &Scene<'_>) -> u64 {
     let stops = scene.fade_stops.map(f32::to_bits);
     let h = mix(mix(0, u64::from(clear[0]) | u64::from(clear[1]) << 32), u64::from(clear[2]) | u64::from(clear[3]) << 32);
     let h = mix(h, u64::from(stops[0]) | u64::from(stops[1]) << 32);
-    mix(h, u64::from(scene.lcd) | (u64::from(scene.srgb_blend) << 1))
+    let h = mix(h, u64::from(scene.lcd) | (u64::from(scene.srgb_blend) << 1));
+    mix(h, crate::hash_spatial_nodes(scene.spatial_nodes))
 }
 
 /// Each tile's hash into `out`, from each instance's hash, made once into `each`.
@@ -280,7 +281,7 @@ pub(super) struct Flat {
 }
 
 fn flat(i: &Instance) -> Option<Flat> {
-    if i.kind() != Some(Kind::Rect) || i.rect[2] < TILE_W as f32 || i.rect[3] < TILE_H as f32 { return None; }
+    if i.spatial_id() != 0 || i.kind() != Some(Kind::Rect) || i.rect[2] < TILE_W as f32 || i.rect[3] < TILE_H as f32 { return None; }
     let solid = interior(i)?;
     let clip = Clip::of(i);
     let fill: &[u32; 4] = bytemuck::cast_ref(&i.fill);
@@ -321,6 +322,9 @@ fn clipped_out(i: &Instance, r: [u32; 4]) -> bool {
     if r[2] <= r[0] || r[3] <= r[1] {
         return true;
     }
+    if i.spatial_id() != 0 {
+        return false;
+    }
     let c = i.clip;
     let (x0, y0) = (r[0] as f32 + 0.5, r[1] as f32 + 0.5);
     let (x1, y1) = ((r[2] - 1) as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
@@ -347,7 +351,8 @@ fn rect_outside(i: &Instance, r: [u32; 4]) -> bool {
     if r[2] <= r[0] || r[3] <= r[1] {
         return true;
     }
-    if i.kind() != Some(Kind::Rect)
+    if i.spatial_id() != 0
+        || i.kind() != Some(Kind::Rect)
         || i.radii != [0.0; 4]
         || is_slanted(i)
         || !(i.rect[2] >= 0.0 && i.rect[3] >= 0.0)

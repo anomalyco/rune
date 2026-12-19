@@ -8,8 +8,8 @@ use rune_paint::{
     Instance, KIND_DASHED, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL,
     KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, MAX_SPATIAL_NODES,
     NO_CLIP, SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY, SPATIAL_FLAG_HAS_ROUND_CLIP,
-    SPATIAL_PARAMS_TAG, SpatialNode, pack_clip_radii, pack_fade, pack_kind_spatial, shader_consts,
-    unpack_spatial_id,
+    SPATIAL_PARAMS_TAG, SpatialNode, pack_clip_radii, pack_fade, pack_kind_spatial, pack_u64_f32,
+    shader_consts, unpack_spatial_id,
 };
 
 use super::draw::compact_glyph::CompactGlyphPlan;
@@ -752,4 +752,126 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
         "cpu retained 1/64 px fractional offset max_diff={}",
         max_diff(&retained_buf, &cpu_fbase)
     );
+}
+
+#[test]
+fn retained_cpu_painter_repaints_shifted_clip_on_mutate_and_delete() {
+    let size = (96u32, 64u32);
+    let text = TextSystem::new(&[], ("Inter", "Inter"));
+    let images = ImageAtlas::default();
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [120.0, 0.0], ..SpatialNode::IDENTITY },
+    ];
+    let closed_clip = [-110.0, 10.0, -64.0, 54.0];
+    let f1 = [Instance { clip: closed_clip, ..rect(-108.0, 12.0, 40.0, 40.0, [0.9, 0.1, 0.1, 1.0]) }
+        .with_spatial_id(1)];
+    let f2 = [Instance { clip: closed_clip, ..rect(-108.0, 12.0, 40.0, 40.0, [0.1, 0.9, 0.1, 1.0]) }
+        .with_spatial_id(1)];
+
+    let mut painter = cpu_boot::CpuPainter::new(1);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+
+    let s1 = cpu_boot::Scene::new(&f1, &text.atlas, &images, size, CLEAR).spatial_nodes(&nodes);
+    painter.paint(&s1, &mut cpu_boot::Target::new(&mut buf, size.0, size.1)).expect("f1");
+    assert_eq!(diff_count(&buf, &render_cpu(&f1, &nodes, &text, &images, size)), 0);
+
+    // Mutate fill while keeping spatial_nodes unchanged.
+    let s2 = cpu_boot::Scene::new(&f2, &text.atlas, &images, size, CLEAR).spatial_nodes(&nodes);
+    let p2 = painter.paint(&s2, &mut cpu_boot::Target::new(&mut buf, size.0, size.1)).expect("f2");
+    assert!(p2.dirty_tiles > 0, "mutated shifted-clip instance must dirty its tile");
+    assert_eq!(diff_count(&buf, &render_cpu(&f2, &nodes, &text, &images, size)), 0);
+
+    // Delete instance while keeping spatial_nodes unchanged.
+    let s3 = cpu_boot::Scene::new(&[], &text.atlas, &images, size, CLEAR).spatial_nodes(&nodes);
+    let p3 = painter.paint(&s3, &mut cpu_boot::Target::new(&mut buf, size.0, size.1)).expect("f3");
+    assert!(p3.dirty_tiles > 0, "deleted shifted-clip instance must dirty its tile");
+    assert_eq!(diff_count(&buf, &render_cpu(&[], &nodes, &text, &images, size)), 0);
+}
+
+#[test]
+fn tagged_kind_layer_bypasses_flat_and_applies_offset_opacity_and_cache_invalidation() {
+    let size = (112u32, 96u32);
+    let mut text = TextSystem::new(&[], ("Inter", "Inter"));
+    let images = ImageAtlas::default();
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [16.0, 12.0], opacity: 0.5, meta: SPATIAL_FLAG_HAS_OPACITY, clip: NO_CLIP, fade: [0; 4] },
+        SpatialNode { offset: [0.0, 0.0], opacity: 0.5, meta: SPATIAL_FLAG_HAS_OPACITY, clip: NO_CLIP, fade: [0; 4] },
+    ];
+    let tagged = [
+        Instance::begin_layer([12.0, 12.0, 40.0, 40.0], [12.0, 12.0, 52.0, 52.0], LayerSpec::default()).with_spatial_id(1),
+        rect(16.0, 16.0, 32.0, 32.0, [1.0, 0.0, 0.0, 1.0]),
+        Instance::end_layer(),
+    ];
+    let rebased = [
+        Instance::begin_layer([28.0, 24.0, 40.0, 40.0], [28.0, 24.0, 68.0, 64.0], LayerSpec { opacity: 0.5, ..LayerSpec::default() }),
+        rect(32.0, 28.0, 32.0, 32.0, [1.0, 0.0, 0.0, 1.0]),
+        Instance::end_layer(),
+    ];
+    let scene = cpu_boot::Scene::new(&tagged, &text.atlas, &images, size, CLEAR).spatial_nodes(&nodes);
+    assert_eq!(cpu_boot::bin::Bins::of(&scene).layers[0].show, cpu_boot::bin::Show::Render);
+
+    let cpu_tagged = render_cpu(&tagged, &nodes, &text, &images, size);
+    let cpu_rebased = render_cpu(&rebased, &[SpatialNode::IDENTITY], &text, &images, size);
+    assert!(max_diff(&cpu_tagged, &cpu_rebased) <= 1, "cpu tagged vs rebased max_diff={}", max_diff(&cpu_tagged, &cpu_rebased));
+    let px = |buf: &[u8], x: u32, y: u32| {
+        let i = ((y * size.0 + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    assert_eq!(px(&cpu_tagged, 20, 20), px(&cpu_tagged, 2, 2), "unshifted origin must stay clear");
+    assert_ne!(px(&cpu_tagged, 48, 44), px(&cpu_tagged, 2, 2), "shifted layer must be painted");
+
+    // Zero-offset tagged Kind::Layer (open/close path) matches rebased byte-for-byte.
+    let tagged0 = [
+        Instance::begin_layer([12.0, 12.0, 40.0, 40.0], [12.0, 12.0, 52.0, 52.0], LayerSpec::default()).with_spatial_id(2),
+        rect(16.0, 16.0, 32.0, 32.0, [0.0, 0.0, 1.0, 1.0]),
+        Instance::end_layer(),
+    ];
+    let rebased0 = [
+        Instance::begin_layer([12.0, 12.0, 40.0, 40.0], [12.0, 12.0, 52.0, 52.0], LayerSpec { opacity: 0.5, ..LayerSpec::default() }),
+        rect(16.0, 16.0, 32.0, 32.0, [0.0, 0.0, 1.0, 1.0]),
+        Instance::end_layer(),
+    ];
+    assert_eq!(
+        diff_count(&render_cpu(&tagged0, &nodes, &text, &images, size), &render_cpu(&rebased0, &[SpatialNode::IDENTITY], &text, &images, size)),
+        0,
+        "zero-offset tagged layer must match rebased 0 bytes",
+    );
+
+    // GPU parity against CPU-rebased Kind::Layer (rune-render-fx expects CPU-rebased headers).
+    if let Some(gpu) = Gpu::test_headless() {
+        rune_render_fx::layers::register_layer_effects();
+        let format = rune_gpu::TextureFormat::Bgra8Unorm;
+        let mut r = Renderer::try_create(&gpu.device, format, false).expect("renderer");
+        r.set_srgb_blend(true);
+        r.set_compact_glyphs_enabled(false);
+        r.uploads.retain_cpu_for_handover = true;
+        r.pinned_building.cancel_and_join();
+        r.pinned = Some(Vec::new());
+        r.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &rebased, size);
+        let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+        let gpu_rebased = draw_once(&gpu, &mut r, &target);
+        assert!(max_diff(&cpu_tagged, &gpu_rebased) <= 1, "cpu tagged vs gpu rebased max_diff={}", max_diff(&cpu_tagged, &gpu_rebased));
+    }
+
+    // El::cache() layer with a spatially-tagged child must update when spatial_nodes changes.
+    let mut cached_begin = Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default());
+    cached_begin.params[3] = 1.0;
+    cached_begin.radii = pack_u64_f32(1);
+    cached_begin.uv = pack_u64_f32(42);
+    let cached_insts = [
+        cached_begin,
+        rect(4.0, 4.0, 16.0, 16.0, [0.2, 0.8, 0.2, 1.0]).with_spatial_id(1),
+        Instance::end_layer(),
+    ];
+    let n_a = [SpatialNode::IDENTITY, SpatialNode { offset: [0.0, 0.0], ..SpatialNode::IDENTITY }];
+    let n_b = [SpatialNode::IDENTITY, SpatialNode { offset: [24.0, 24.0], ..SpatialNode::IDENTITY }];
+    let mut painter = cpu_boot::CpuPainter::new(1);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let sa = cpu_boot::Scene::new(&cached_insts, &text.atlas, &images, size, CLEAR).spatial_nodes(&n_a);
+    painter.paint(&sa, &mut cpu_boot::Target::new(&mut buf, size.0, size.1)).expect("cache f1");
+    let sb = cpu_boot::Scene::new(&cached_insts, &text.atlas, &images, size, CLEAR).spatial_nodes(&n_b);
+    painter.paint(&sb, &mut cpu_boot::Target::new(&mut buf, size.0, size.1)).expect("cache f2");
+    assert_eq!(diff_count(&buf, &render_cpu(&cached_insts, &n_b, &text, &images, size)), 0);
 }
