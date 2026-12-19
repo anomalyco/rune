@@ -206,21 +206,22 @@ fn try_preplan_scroll(
             return PreplanScroll::None(ctx);
         }
     };
-    let occluders: &[[u32; 4]] = if end > 0 {
+    let suffix_occluded = if end > 0 {
         occlude::collect_suffix_occluders(last, instances, start, end, size, suffix_occluders);
-        suffix_occluders.as_slice()
+        !suffix_occluders.is_empty()
     } else {
-        &[]
+        false
     };
-    if scroll::should_fast_accept_scroll(
-        &sp,
-        &instances[start..instances.len() - end],
-        occluders,
-        hdx,
-        hdy,
-        size,
-        effective_scrolling_hint,
-    ) {
+    if !suffix_occluded
+        && scroll::should_fast_accept_scroll(
+            &sp,
+            &instances[start..instances.len() - end],
+            hdx,
+            hdy,
+            size,
+            effective_scrolling_hint,
+        )
+    {
         PreplanScroll::FastAccept(sp, img_first_idx)
     } else {
         PreplanScroll::Deferred(sp, img_first_idx)

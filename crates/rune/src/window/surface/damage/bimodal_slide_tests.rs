@@ -610,7 +610,7 @@ fn single_delta_vertical_and_horizontal_scroll_blits_still_succeed_identically()
 }
 
 #[test]
-fn trimmed_vote_axis_early_filter_postplan_gate_and_suffix_occluder_fast_accept() {
+fn trimmed_vote_axis_early_filter_postplan_gate_and_suffix_occluder_veto() {
     let size = (1280u32, 720u32);
     let atlas = GlyphAtlas::default();
     let vp_clip = [80.0, 60.0, 1200.0, 660.0];
@@ -695,8 +695,8 @@ fn trimmed_vote_axis_early_filter_postplan_gate_and_suffix_occluder_fast_accept(
     let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(Some(&r0), &r1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true);
     assert!(dmg.scroll.vote_axis_calls > 0, "hinted bounded Rects frame must still probe vote_axis");
 
-    // 4. `should_fast_accept_scroll` allows FastAccept with a small stationary opaque footer
-    //    occluder and rejects when a large occluder hides nearly all scrolling cells.
+    // 4. Stationary opaque suffix occluders retain the pre-diff `FastAccept` veto so
+    //    `classify_changed` runs before post-diff still emits `ScrollBlit` when it wins.
     let mut f0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
     let mut f1 = f0.clone();
     let full_clip = [0.0, 0.0, 1280.0, 640.0];
@@ -714,9 +714,7 @@ fn trimmed_vote_axis_early_filter_postplan_gate_and_suffix_occluder_fast_accept(
     let mut sf = scroll::ScrollScratch::default();
     let sp = scroll::plan_scroll(&f0, &f1, size, &[], 0, Some((0, -24)), &mut sf).expect("footer scroll");
     let mid = &f1[1..f1.len() - 1];
-    assert!(scroll::should_fast_accept_scroll(&sp, mid, &[], 0, -24, size, true));
-    assert!(scroll::should_fast_accept_scroll(&sp, mid, &[[0, 640, 1280, 720]], 0, -24, size, true));
-    assert!(!scroll::should_fast_accept_scroll(&sp, mid, &[[0, 60, 1280, 720]], 0, -24, size, true));
+    assert!(scroll::should_fast_accept_scroll(&sp, mid, 0, -24, size, true));
     let mut dmg_f = Damage::default();
     let _ = dmg_f.plan_with_images_surfaces_and_scroll_hint_inline(
         None, &f0, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
@@ -724,5 +722,53 @@ fn trimmed_vote_axis_early_filter_postplan_gate_and_suffix_occluder_fast_accept(
     let pf = dmg_f.plan_with_images_surfaces_and_scroll_hint_inline(
         Some(&f0), &f1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
     );
-    assert!(matches!(pf.plan, InlinePlan::ScrollBlit { .. }), "footer occluder scroll must emit ScrollBlit, got {:?}", pf.plan);
+    assert!(
+        !dmg_f.scratch.suffix_occluders.is_empty()
+            && (!dmg_f.scratch.diffs.is_empty() || dmg_f.scratch.counts_len() > 0),
+        "suffix occluder must veto pre-diff FastAccept and run classify_changed",
+    );
+    assert!(matches!(pf.plan, InlinePlan::ScrollBlit { .. }), "footer occluder scroll must still emit ScrollBlit post-diff, got {:?}", pf.plan);
+}
+
+#[test]
+fn trimmed_vote_axis_suppresses_stationary_prefix_edge_twins() {
+    let size = (1280u32, 720u32);
+    let twin_clip = [0.0, 0.0, 500.0, 720.0];
+    let legit_clip = [520.0, 0.0, 1230.0, 720.0];
+    let margin_clip = [1240.0, 0.0, 1280.0, 720.0];
+
+    let mut old = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    // Unrelated prefix entries stay excluded by the Bloom prefilter + sorted lookup.
+    for k in 0..16usize {
+        old.push(mk_glyph(1250.0, 10.0 + k as f32 * 8.0, 70_000.0 + k as f32, margin_clip));
+    }
+    // 9 stationary prefix twins sitting at the shifted destination (`y - 24`) of the 9 middle
+    // decoys below; without edge-twin suppression those 9 decoys would vote for `(0, -24)` across
+    // ~202k px (> 1/6 viewport) and outvote the 8 legitimate `(0, 40)` movers.
+    for k in 0..9usize {
+        let x = 20.0 + (k % 3) as f32 * 200.0;
+        let y = 80.0 + (k / 3) as f32 * 240.0;
+        old.push(mk_glyph(x, y - 24.0, 50_000.0 + k as f32, twin_clip));
+    }
+    let mut new = old.clone();
+
+    // 9 decoy middle items: `old_mid` at `y`, `new_mid` at `y - 24` (identical to prefix twin).
+    for k in 0..9usize {
+        let x = 20.0 + (k % 3) as f32 * 200.0;
+        let y = 80.0 + (k / 3) as f32 * 240.0;
+        old.push(mk_glyph(x, y, 50_000.0 + k as f32, twin_clip));
+        new.push(mk_glyph(x, y - 24.0, 50_000.0 + k as f32, twin_clip));
+    }
+    // 8 legitimate middle movers with `dy = +40` across ~330k px (> 1/6 viewport) and no twin.
+    for k in 0..8usize {
+        let x = 540.0 + (k % 4) as f32 * 220.0;
+        let y = 80.0 + (k / 4) as f32 * 480.0;
+        old.push(mk_glyph(x, y, 60_000.0 + k as f32, legit_clip));
+        new.push(mk_glyph(x, y + 40.0, 60_000.0 + k as f32, legit_clip));
+    }
+
+    let mut s = scroll::ScrollScratch::default();
+    let plan = scroll::plan_scroll(&old, &new, size, &[], 0, None, &mut s)
+        .expect("8 legitimate movers must win once 9 stationary prefix twins are suppressed");
+    assert_eq!(plan.blit.delta(), (0, 40));
 }

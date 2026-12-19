@@ -41,7 +41,7 @@ use occlude::{collect_stationary_occluders, subtract_later_occluders};
     HintedScrollOutcome, ScrollPlanContext, detect_fast_scroll_delta, prefer_scroll_over_area,
     should_fast_accept_scroll, worth_trying_scroll,
 };
-use hint::collect_hinted_vote_rect;
+use hint::{append_matching_edge_voters, collect_hinted_vote_rect};
 use match_order::{
     carve_stationary_borders, map_all_layer_ends, match_middle_instances, verify_layer_matches,
     verify_stationary_hazards,
@@ -131,7 +131,7 @@ impl ScrollScratch {
     /// Notes a frame that did not invoke [`plan_scroll`]; releases scratch capacities after
     /// [`SCRATCH_SHRINK_FRAMES`] consecutive idle frames so non-scrolling windows hold zero bytes.
     #[doc(hidden)] pub fn note_unused(&mut self) {
-        if self.by_key.capacity() == 0 && self.old_tags.capacity() == 0 {
+        if self.by_key.capacity() == 0 && self.by_exact.capacity() == 0 && self.old_tags.capacity() == 0 {
             self.idle_frames = 0;
             return;
         }
@@ -166,11 +166,20 @@ fn vote_axis(
     if old_mid.len() < MIN_SCROLL_VOTES as usize || new_mid.len() < MIN_SCROLL_VOTES as usize {
         return None;
     }
+    s.by_exact.clear();
+    s.by_exact.extend(
+        new_mid.iter().enumerate().filter(|(_, i)| is_scroll_voter(i))
+            .map(|(m, i)| (vote_key(i, axis), (prefix + m) as u32)),
+    );
+    if s.by_exact.len() < MIN_SCROLL_VOTES as usize { return None; }
     s.by_key.clear();
     s.by_key.extend(
         old_mid.iter().enumerate().filter(|(_, i)| is_scroll_voter(i))
             .map(|(m, i)| (vote_key(i, axis), (prefix + m) as u32)),
     );
+    if prefix > 0 || suffix > 0 {
+        append_matching_edge_voters(old, prefix, suffix, axis, &mut s.by_exact, &mut s.by_key);
+    }
     rune_core::sort::sort_u64_u32_pairs(&mut s.by_key);
     // Pre-filter oversized buckets in one O(N) compaction pass so every key left in `by_key` has
     // at most `MAX_VOTE_BUCKET` entries, preventing O(N^2) scans.
@@ -194,9 +203,9 @@ fn vote_axis(
     s.by_key.truncate(write);
     s.votes.clear();
     let (max_dx, max_dy) = ((size.0 as f32).min(i32::MAX as f32), (size.1 as f32).min(i32::MAX as f32));
-    for i in new_mid.iter().filter(|i| is_scroll_voter(i)) {
+    for &(k, new_idx) in &s.by_exact {
+        let i = &new[new_idx as usize];
         let Some(nb) = bounds(i, size) else { continue };
-        let k = vote_key(i, axis);
         let at = s.by_key.partition_point(|e| e.0 < k);
         let bucket = &s.by_key[at..];
         let end = bucket.iter().take_while(|e| e.0 == k).count();
