@@ -468,7 +468,7 @@ fn sync_verified_chunks(parsed: &mut Parsed, valid_blocks: usize) {
 
 #[allow(clippy::too_many_arguments)]
 fn cached_verified_in(
-    tls: &'static std::thread::LocalKey<RefCell<Cache>>,
+    tls: &'static rune_core::tls::LocalKey<RefCell<Cache>>,
     src: &str,
     key: StreamSourceKey,
     parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),

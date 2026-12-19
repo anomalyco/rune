@@ -10,7 +10,7 @@ use std::io::Write;
 use super::host_clock::now_ns;
 use super::profile::{PHASES, ThreadCpuMark, thread_cpu_mark};
 
-thread_local! {
+rune_core::tls::thread_local! {
     static OUT: RefCell<Option<Option<std::io::BufWriter<std::fs::File>>>> = const { RefCell::new(None) };
     /// Input events handled since the last logged frame, and their time on this thread (ns).
     static INPUT: Cell<(u32, u64)> = const { Cell::new((0, 0)) };

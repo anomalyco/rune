@@ -409,7 +409,7 @@ impl VisualRare {
 /// `rest()`).
 const MAX_VISUAL_COLD_POOL_LEN: usize = 1_024;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static VISUAL_COLD_POOL: RefCell<ColdRcPool<VisualCold>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
 }

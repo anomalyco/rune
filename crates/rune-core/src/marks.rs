@@ -91,7 +91,7 @@ static BOOK: Mutex<Book> = Mutex::new(Book { marks: Vec::new(), metrics: Vec::ne
 static TOTALS_DONE: AtomicBool = AtomicBool::new(false);
 static TEST_SCOPES: AtomicUsize = AtomicUsize::new(0);
 
-thread_local! {
+crate::tls::thread_local! {
     static LOCAL: RefCell<Option<LocalStore>> = const { RefCell::new(None) };
 }
 

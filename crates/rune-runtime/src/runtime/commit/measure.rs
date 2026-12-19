@@ -46,7 +46,7 @@ impl Pass {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static EMPTY_LAYOUT_RECTS: layout_read::LayoutRects = layout_read::LayoutRects::default();
 }
 

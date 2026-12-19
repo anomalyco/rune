@@ -133,7 +133,7 @@ impl Drop for LocalFree {
     }
 }
 
-thread_local! {
+crate::tls::thread_local! {
     static LOCAL_FREE: RefCell<LocalFree> = const { RefCell::new(LocalFree::new()) };
     /// Non-zero per-thread tag (`0` = uninitialized, TLS torn down, or >`u32::MAX` threads spawned).
     static THREAD_TAG: Cell<u32> = const { Cell::new(0) };

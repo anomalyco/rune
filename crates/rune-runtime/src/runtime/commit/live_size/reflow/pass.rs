@@ -12,7 +12,7 @@ use super::{
 #[doc(hidden)] pub const SUBTREE_BUMP_BEFORE_RELAYOUT: u8 = 2;
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SUBTREE_EPOCH_BUMP_STAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 

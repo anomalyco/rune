@@ -12,7 +12,7 @@ use super::Node;
 static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SCOPED_WARNED: std::cell::RefCell<Option<BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
 }
 

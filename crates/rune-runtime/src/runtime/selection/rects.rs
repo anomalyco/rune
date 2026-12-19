@@ -54,7 +54,7 @@ impl FieldLayoutId {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static FIELD_SELECTION_RANGE_QUERIES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     static FIELD_SELECTION_BOUNDS_QUERIES: std::cell::Cell<usize> =

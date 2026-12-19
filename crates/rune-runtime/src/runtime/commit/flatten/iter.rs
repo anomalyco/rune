@@ -93,7 +93,7 @@ impl FlattenScratch {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static FLATTEN_SCRATCH: RefCell<FlattenScratch> = const { RefCell::new(FlattenScratch::new()) };
     static REST_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static REST_GEN: Cell<u64> = const { Cell::new(0) };

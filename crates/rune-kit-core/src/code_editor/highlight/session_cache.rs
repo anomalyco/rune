@@ -162,7 +162,7 @@ impl Default for EditorSyntaxCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static EDITOR_SYNTAX_CACHE: RefCell<EditorSyntaxCache> = {
         rune::register_thread_rest_hook(|| with_cache(EditorSyntaxCache::rest));
         rune::register_thread_trim_hook(|| with_cache(EditorSyntaxCache::trim_unused));

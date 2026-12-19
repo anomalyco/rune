@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use super::SystemContrast;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CONTRAST: Cell<Option<Option<SystemContrast>>> = const { Cell::new(None) };
     static INCREASED_CONTRAST: Cell<Option<bool>> = const { Cell::new(None) };
     static REDUCED_TRANSPARENCY: Cell<Option<bool>> = const { Cell::new(None) };
@@ -70,7 +70,7 @@ impl Drop for LeftToAppGuard {
 }
 
 #[doc(hidden)] pub struct BoolPrefGuard {
-    slot: &'static std::thread::LocalKey<Cell<Option<bool>>>,
+    slot: &'static rune_core::tls::LocalKey<Cell<Option<bool>>>,
     prev: Option<bool>,
 }
 

@@ -55,7 +55,7 @@ impl Default for Env {
 
 pub use rune_core::Waker;
 
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static COMMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

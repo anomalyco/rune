@@ -181,7 +181,7 @@ impl Cache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 

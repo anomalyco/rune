@@ -20,7 +20,7 @@ const INLINE_VROW_KEY_MAX: usize = 24;
     },
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ACTIVE_VIRTUAL_ROW: Cell<VirtualRowScope> = const { Cell::new(VirtualRowScope::None) };
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub static LAZY_VROW_HASHES: Cell<u64> = const { Cell::new(0) };

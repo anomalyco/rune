@@ -99,7 +99,7 @@ impl Drop for BoundaryScope {
 }
 
 #[cfg(not(panic = "abort"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static BOUNDARY_SCOPES: RefCell<Vec<BoundaryScope>> = const { RefCell::new(Vec::new()) };
 }
 

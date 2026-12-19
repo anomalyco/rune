@@ -94,7 +94,7 @@ struct Measurer {
     calls: u32,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static MEASURER: RefCell<Option<Measurer>> = const { RefCell::new(None) };
     /// The text system of the window or overlay whose setup or view is running on this thread (`lend`), if any.
     static LENT: RefCell<Option<TextSystem>> = const { RefCell::new(None) };

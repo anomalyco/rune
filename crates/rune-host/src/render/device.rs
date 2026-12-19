@@ -697,7 +697,7 @@ impl GpuMetaCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     static GPU_META_CACHE: std::cell::RefCell<GpuMetaCache> =
         const { std::cell::RefCell::new(GpuMetaCache::new()) };

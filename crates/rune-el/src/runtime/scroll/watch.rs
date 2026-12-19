@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use std::cell::Cell;
 
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)]
     pub static SCROLL_WATCH_STATE: Cell<(bool, bool, f64)> = const { Cell::new((false, false, 0.0)) };
 }

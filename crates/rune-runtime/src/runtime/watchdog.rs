@@ -180,7 +180,7 @@ static HAS_WINDOW: AtomicBool = AtomicBool::new(false);
 static WINDOW: Mutex<Option<String>> = Mutex::new(None);
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static THREAD_GEN: Cell<u64> = const { Cell::new(0) };
     static TURN_DEPTH: Cell<u32> = const { Cell::new(0) };
     static LAST_WINDOW: RefCell<Option<String>> = const { RefCell::new(None) };

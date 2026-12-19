@@ -8,7 +8,7 @@ use super::super::Markdown;
 use super::super::render::Renderer;
 use super::PairHasher;
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Scoped synchronous build cursor restored on `Drop` by `with_renderer`; never persists past a render.
     static BASE: Cell<Option<(usize, (u64, u64))>> = const { Cell::new(None) };
 }

@@ -187,7 +187,7 @@ static STATE: Mutex<State> = Mutex::new(State::Running);
     Quitting(QuitReason),
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SCOPED_QUIT: std::cell::Cell<ScopedQuit> = const { std::cell::Cell::new(ScopedQuit::None) };
 }
 
@@ -197,10 +197,12 @@ thread_local! {
     struct Restore(ScopedQuit);
     impl Drop for Restore {
         fn drop(&mut self) {
-            SCOPED_QUIT.set(self.0);
+            SCOPED_QUIT.try_with(|c| c.set(self.0)).ok();
         }
     }
-    let _restore = Restore(SCOPED_QUIT.replace(scope));
+    // During thread teardown `SCOPED_QUIT` may already be destroyed; run `f` directly instead of
+    // panicking inside a TLS destructor.
+    let _restore = SCOPED_QUIT.try_with(|c| c.replace(scope)).ok().map(Restore);
     f()
 }
 
@@ -226,7 +228,7 @@ thread_local! {
 /// window's place in the list). False while the app runs, including while `App::on_quit_request`
 /// is deciding and when the last window closes, whose `on_close` runs before the quit starts.
 pub fn quitting() -> bool {
-    match SCOPED_QUIT.get() {
+    match SCOPED_QUIT.try_with(std::cell::Cell::get).unwrap_or(ScopedQuit::None) {
         ScopedQuit::Request(_) => false,
         ScopedQuit::Quitting(_) => true,
         ScopedQuit::None => {
@@ -247,7 +249,7 @@ pub fn quitting() -> bool {
 /// request is deferred, while waiting for an update handoff to call `quit()`, or if Windows
 /// cancels a session shutdown (`WM_ENDSESSION` with `wParam == 0`).
 pub fn quit_reason() -> Option<QuitReason> {
-    match SCOPED_QUIT.get() {
+    match SCOPED_QUIT.try_with(std::cell::Cell::get).unwrap_or(ScopedQuit::None) {
         ScopedQuit::Request(reason) | ScopedQuit::Quitting(reason) => Some(reason),
         ScopedQuit::None => {
             #[cfg(not(target_arch = "wasm32"))]
@@ -581,7 +583,7 @@ pub fn spawn_relaunch() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static LOOP: std::cell::Cell<Loop> = const { std::cell::Cell::new(Loop::Idle) };
 }
 

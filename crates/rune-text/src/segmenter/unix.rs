@@ -301,7 +301,7 @@ impl IteratorCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CACHE: RefCell<Option<IteratorCache>> = const { RefCell::new(None) };
 }
 

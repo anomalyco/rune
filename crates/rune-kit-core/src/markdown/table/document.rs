@@ -6,7 +6,7 @@ use super::*;
 
 #[inline]
 fn default_block_key() -> Rc<str> {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static DEFAULT_BLOCK_KEY: Rc<str> = Rc::from("b0");
     }
     DEFAULT_BLOCK_KEY.try_with(Rc::clone).unwrap_or_else(|_| Rc::from("b0"))

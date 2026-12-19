@@ -160,7 +160,7 @@ impl Drop for DisplayQueueWatch {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
 }
 

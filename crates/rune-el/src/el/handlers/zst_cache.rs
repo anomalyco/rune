@@ -17,7 +17,7 @@
 
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
-use std::thread::LocalKey;
+use rune_core::tls::LocalKey;
 
 use rune_core::fx::{FxBuildHasher, FxHashMap};
 
@@ -125,7 +125,7 @@ impl<V: Clone> ZstCache<V> {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static PRESS_CACHE: RefCell<ZstCache<PressFn>> = const { RefCell::new(ZstCache::new()) };
     static LAYOUT_TX_CACHE: RefCell<ZstCache<LayoutTxFn>> = const { RefCell::new(ZstCache::new()) };
     static REST_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };

@@ -48,7 +48,7 @@ struct SpanEntry {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<SpanEntry>() <= 64);
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest,
     // and soft-trimmed (stale entries swept, sparse capacity shrunk) while preserving live sibling windows.
     static SPAN_CACHE: RefCell<Budget<u64, SpanEntry>> = {

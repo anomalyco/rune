@@ -163,7 +163,7 @@ exit 1
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static TEST_LAUNCH_ATTEMPTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 

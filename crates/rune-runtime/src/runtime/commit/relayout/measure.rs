@@ -757,7 +757,7 @@ fn restore_fit_styles_with_scan(
     out
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ANCHOR_PATHS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

@@ -16,7 +16,7 @@ impl SceneClock {
     pub const fn from_parts(now: f64, dt: f64) -> Self { Self { now, dt } }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SCENE_CLOCK: std::cell::Cell<SceneClock> = const { std::cell::Cell::new(SceneClock { now: 0.0, dt: 0.0 }) };
 }
 
@@ -57,14 +57,14 @@ impl SceneSetup {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SCENE_SETUP: std::cell::RefCell<SceneSetup> = const {
         std::cell::RefCell::new(SceneSetup { hover: None, focus: None })
     };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     /// Scoped buffer for `scene_window` calls. `None` outside any [`with_scene_setup_windows`]
     /// scope so stray calls drop their spec immediately rather than pinning it in TLS.
     static SCENE_WINDOWS: std::cell::RefCell<Option<Vec<Box<dyn std::any::Any>>>> = const {

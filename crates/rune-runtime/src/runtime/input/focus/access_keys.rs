@@ -10,7 +10,7 @@ use super::*;
 use crate::runtime::motion::live_check::fold_retained;
 use crate::{Key, KeyEvent, Modifier, Mods, PhysicalInput, PhysicalKeyCode as Code};
 
-thread_local! {
+rune_core::tls::thread_local! {
     static KEYBOARD_CUES: Cell<bool> = const { Cell::new(false) };
     static HAS_NATIVE_MENUBAR: Cell<bool> = const { Cell::new(false) };
     static FOCUS_TARGET_KEYS: std::cell::RefCell<(Option<String>, Option<String>)> =

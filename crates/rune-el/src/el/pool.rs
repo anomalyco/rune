@@ -426,7 +426,7 @@ impl ElPool {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static EL_POOL: RefCell<ElPool> = const { RefCell::new(ElPool::new()) };
     #[cfg(any(test, feature = "test-helpers"))]
     static CHILDREN_POOL_HITS: Cell<u64> = const { Cell::new(0) };
@@ -452,7 +452,7 @@ thread_local! {
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[inline]
-fn bump_stat(key: &'static std::thread::LocalKey<Cell<u64>>) {
+fn bump_stat(key: &'static rune_core::tls::LocalKey<Cell<u64>>) {
     key.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
 }
 

@@ -8,7 +8,7 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-thread_local! {
+crate::tls::thread_local! {
     /// Thread-shared font-independent rest callbacks; fired only once every live runtime rests.
     static REST_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
     /// Thread-shared font-independent soft-trim callbacks; fired on active `trim_unused` and

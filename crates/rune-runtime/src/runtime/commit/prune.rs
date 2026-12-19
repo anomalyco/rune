@@ -802,7 +802,7 @@ impl RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static PATH_PRUNE_INCREMENTAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PATH_PRUNE_FULL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

@@ -376,7 +376,7 @@ impl Drop for Client {
 
 type PendingMath = Vec<(MathSrcKey, u64)>;
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Scoped synchronous build stack popped on `Drop` by `CollectGuard`; never persists past `collect`.
     static COLLECTING: std::cell::RefCell<Vec<PendingMath>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -793,7 +793,7 @@ pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn eval_wire_for_proof(source: &str) -> Option<Vec<u8>> {
-    thread_local! {
+    rune_core::tls::thread_local! {
         // Reusable Wasmi sandbox for external proof/fuzz harnesses; never called from UI views.
         static PROOF_SB: std::cell::RefCell<Option<sandbox::Sandbox>> = const { std::cell::RefCell::new(None) };
     }

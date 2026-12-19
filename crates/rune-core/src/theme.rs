@@ -39,7 +39,7 @@ pub struct Theme {
     numbers: HashMap<String, f32>,
 }
 
-thread_local! {
+crate::tls::thread_local! {
     static SRGB: Cell<bool> = const { Cell::new(true) };
 }
 

@@ -224,7 +224,7 @@ impl MemoryArea {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-thread_local! {
+crate::tls::thread_local! {
     static LOCAL_MEM: std::cell::RefCell<MemoryArea> = std::cell::RefCell::new(MemoryArea::default());
     static SESSION_MEM: std::cell::RefCell<MemoryArea> = std::cell::RefCell::new(MemoryArea::default());
 }

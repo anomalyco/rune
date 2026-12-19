@@ -199,7 +199,7 @@ pub(crate) fn blur_beats(roll: Roll, duration: f32) -> (Option<&'static [Beat]>,
     }
     type Beats = (Option<&'static [Beat]>, Option<&'static [Beat]>);
     type BeatsCache = HashMap<(Roll, u32), Beats, BuildHasherDefault<rune_motion::Fx>>;
-    thread_local! {
+    rune_core::tls::thread_local! {
         // Pure font- and runtime-independent mathematical blur-beat table bounded at 256 entries.
         static CACHE: RefCell<BeatsCache> = RefCell::new(HashMap::default());
     }

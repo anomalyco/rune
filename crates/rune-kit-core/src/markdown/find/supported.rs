@@ -122,7 +122,7 @@ fn rest_supported() {
         .ok();
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure font-independent Mermaid support memo shared across windows and keystroke search; rested when all runtimes rest.
     static SUPPORTED: RefCell<SupportedMemo> = RefCell::new(SupportedMemo::new());
 }

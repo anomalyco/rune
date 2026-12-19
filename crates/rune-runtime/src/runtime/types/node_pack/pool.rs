@@ -33,7 +33,7 @@ impl NodeExtraPool {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static EXTRA_POOL: RefCell<NodeExtraPool> = const { RefCell::new(NodeExtraPool::new()) };
     static POST_REST_POOL_TARGET: Cell<Option<usize>> = const { Cell::new(None) };
     static REST_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };

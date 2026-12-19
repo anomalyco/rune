@@ -101,7 +101,7 @@ impl Drop for DetachGuard {
     }
 }
 
-thread_local! {
+crate::tls::thread_local! {
     static TLS_STATE: Cell<u8> = const { Cell::new(STATE_UNATTACHED) };
 }
 

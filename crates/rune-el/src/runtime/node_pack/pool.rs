@@ -70,7 +70,7 @@ impl RetiredPathScratch {
 }
 
 
-thread_local! {
+rune_core::tls::thread_local! {
     static RETIRED_PATHS: RefCell<RetiredPathScratch> = const { RefCell::new(RetiredPathScratch::new()) };
     static SUPPRESS_RETIRED_PATHS: Cell<u32> = const { Cell::new(0) };
 }

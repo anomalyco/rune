@@ -113,7 +113,7 @@ impl ScopeNode {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ACTIVE_SCOPE: RefCell<Option<Rc<ScopeNode>>> = const { RefCell::new(None) };
 }
 

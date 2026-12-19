@@ -127,7 +127,7 @@ impl Drop for ExitSignal<'_> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static LOCAL_WATCHDOG: RefCell<Option<(u64, Arc<Shared>)>> = const { RefCell::new(None) };
 }
 

@@ -28,7 +28,7 @@ fn shrink_string_hysteresis(s: &mut String, min_cap: usize) {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Pure font-independent syntax lexers shared across windows; rested once all runtimes rest.
     pub(in crate::syntax) static LEXERS: RefCell<Lexers> = {
         rune::register_thread_rest_hook(rest_syntax_cache);

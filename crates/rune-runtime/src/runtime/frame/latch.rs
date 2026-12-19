@@ -693,7 +693,7 @@ struct TxFocusSlot { runtime_id: u64, path: Option<std::rc::Rc<str>>, focused: O
 impl TxFocusSlot { const EMPTY: Self = Self { runtime_id: 0, path: None, focused: None, link: None }; }
 struct TxFocusCache { slots: [TxFocusSlot; 4], next: usize }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static TX_FOCUS_CACHE: std::cell::RefCell<TxFocusCache> = const {
         std::cell::RefCell::new(TxFocusCache { slots: [TxFocusSlot::EMPTY; 4], next: 0 })
     };

@@ -121,7 +121,7 @@ fn parse_overflow_warn_env(raw: &str) -> bool {
 }
 
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
-thread_local! {
+rune_core::tls::thread_local! {
     static FAKE_OVERFLOW_WARN_ENV: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
     static RESIZE_WARN_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }

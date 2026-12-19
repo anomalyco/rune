@@ -361,7 +361,7 @@ impl RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static LINK_LINE_END_ITEM_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINK_BG_RUN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINK_BG_OUT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

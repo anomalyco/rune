@@ -31,7 +31,7 @@ pub use rune_el::runtime::image_menu::ImageMenu;
 type SaveSeam = Box<dyn FnMut(SaveSource, PathBuf)>;
 
 #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SAVE_SEAM: std::cell::RefCell<Option<SaveSeam>> = std::cell::RefCell::new(None);
 }
 

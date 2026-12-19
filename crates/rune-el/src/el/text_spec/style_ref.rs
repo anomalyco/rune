@@ -48,7 +48,7 @@ impl StyleCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static STYLE_CACHE: RefCell<StyleCache> = const { RefCell::new(StyleCache::new()) };
 }
 

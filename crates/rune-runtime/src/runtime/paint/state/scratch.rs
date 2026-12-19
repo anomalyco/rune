@@ -6,7 +6,7 @@ use super::*;
 const MAX_POOLED_RANGES: usize = 4;
 const MAX_POOLED_RANGE_CAP: usize = 4096;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static RANGE_POOL: std::cell::RefCell<Vec<Vec<(usize, usize, usize)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

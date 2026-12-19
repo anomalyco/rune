@@ -17,7 +17,7 @@ use rune_motion::Spring;
 
 use crate::el::{El, Flow};
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Per-thread monotonic counter incremented whenever an [`El::portal`] is attached (or a memo
     /// placeholder carrying one is returned), sampled around each view build so commits without
     /// portals skip relocation in `O(1)` even after a transient portal opened and closed earlier.

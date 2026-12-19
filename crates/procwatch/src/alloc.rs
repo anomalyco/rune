@@ -38,21 +38,42 @@ static BIG_BLOCKS: AtomicI64 = AtomicI64::new(0);
 static TAG_NET: [AtomicI64; TAGS] = [const { AtomicI64::new(0) }; TAGS];
 static TAG_NAMES: [AtomicPtr<&'static str>; TAGS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; TAGS];
 
+struct ThreadCounters {
+    tag: Cell<u8>,
+    allocs: Cell<u64>,
+    bytes: Cell<u64>,
+    dealloc_bytes: Cell<u64>,
+}
+
+impl ThreadCounters {
+    const fn new() -> Self {
+        Self {
+            tag: Cell::new(0),
+            allocs: Cell::new(0),
+            bytes: Cell::new(0),
+            dealloc_bytes: Cell::new(0),
+        }
+    }
+}
+
 thread_local! {
-    static TAG: Cell<u8> = const { Cell::new(0) };
-    static THREAD_ALLOCS: Cell<u64> = const { Cell::new(0) };
-    static THREAD_BYTES: Cell<u64> = const { Cell::new(0) };
-    static THREAD_DEALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
+    static THREAD_COUNTERS: ThreadCounters = const { ThreadCounters::new() };
 }
 
 fn counted(size: usize) {
     ALLOCS.fetch_add(1, Relaxed);
-    THREAD_ALLOCS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
-    THREAD_BYTES.try_with(|c| c.set(c.get().wrapping_add(size as u64))).ok();
+    THREAD_COUNTERS
+        .try_with(|c| {
+            c.allocs.set(c.allocs.get().wrapping_add(1));
+            c.bytes.set(c.bytes.get().wrapping_add(size as u64));
+        })
+        .ok();
 }
 
 fn counted_dealloc(size: usize) {
-    THREAD_DEALLOC_BYTES.try_with(|c| c.set(c.get().wrapping_add(size as u64))).ok();
+    THREAD_COUNTERS
+        .try_with(|c| c.dealloc_bytes.set(c.dealloc_bytes.get().wrapping_add(size as u64)))
+        .ok();
 }
 
 /// Allocation requests, gross allocated bytes, and freed bytes observed on one thread.
@@ -105,7 +126,7 @@ impl ThreadTraffic {
 /// Allocations (and reallocations) made on this thread so far; 0 unless [`Counting`] is the
 /// global allocator.
 pub fn thread_allocations() -> u64 {
-    THREAD_ALLOCS.try_with(Cell::get).unwrap_or(0)
+    THREAD_COUNTERS.try_with(|c| c.allocs.get()).unwrap_or(0)
 }
 
 /// Bytes this thread has asked for so far: every successful alloc, alloc_zeroed and realloc
@@ -115,7 +136,7 @@ pub fn thread_allocated_bytes() -> Option<u64> {
     if INSTALLED.load(Relaxed) == 0 {
         return None;
     }
-    THREAD_BYTES.try_with(Cell::get).ok()
+    THREAD_COUNTERS.try_with(|c| c.bytes.get()).ok()
 }
 
 /// Bytes this thread has freed so far: every `dealloc` and the previous size of every successful
@@ -125,7 +146,7 @@ pub fn thread_dealloc_bytes() -> Option<u64> {
     if INSTALLED.load(Relaxed) == 0 {
         return None;
     }
-    THREAD_DEALLOC_BYTES.try_with(Cell::get).ok()
+    THREAD_COUNTERS.try_with(|c| c.dealloc_bytes.get()).ok()
 }
 
 /// Non-resetting allocation traffic on this thread so far.
@@ -136,10 +157,13 @@ pub fn thread_traffic() -> Option<ThreadTraffic> {
     if INSTALLED.load(Relaxed) == 0 {
         return None;
     }
-    let requests = THREAD_ALLOCS.try_with(Cell::get).ok()?;
-    let bytes = THREAD_BYTES.try_with(Cell::get).ok()?;
-    let dealloc_bytes = THREAD_DEALLOC_BYTES.try_with(Cell::get).ok()?;
-    Some(ThreadTraffic { requests, bytes, dealloc_bytes })
+    THREAD_COUNTERS
+        .try_with(|c| ThreadTraffic {
+            requests: c.allocs.get(),
+            bytes: c.bytes.get(),
+            dealloc_bytes: c.dealloc_bytes.get(),
+        })
+        .ok()
 }
 
 /// Live heap bytes currently counted by [`Counting`] across the process, or `None` until
@@ -182,7 +206,7 @@ fn grew(size: usize) {
         BIG_BLOCKS.fetch_add(1, Relaxed);
     }
     // `try_with`: a thread's last frees run after its locals are gone.
-    let tag = TAG.try_with(Cell::get).unwrap_or(0) as usize;
+    let tag = THREAD_COUNTERS.try_with(|c| c.tag.get()).unwrap_or(0) as usize;
     TAG_NET[tag].fetch_add(size as i64, Relaxed);
 }
 
@@ -200,7 +224,7 @@ fn shrank(size: usize) {
         BIG_LIVE.fetch_sub(size as i64, Relaxed);
         BIG_BLOCKS.fetch_sub(1, Relaxed);
     }
-    let tag = TAG.try_with(Cell::get).unwrap_or(0) as usize;
+    let tag = THREAD_COUNTERS.try_with(|c| c.tag.get()).unwrap_or(0) as usize;
     TAG_NET[tag].fetch_sub(size as i64, Relaxed);
 }
 
@@ -281,7 +305,7 @@ pub fn tag_thread(name: &'static str) {
             }
         })
         .unwrap_or(0);
-    TAG.with(|t| t.set(index as u8));
+    THREAD_COUNTERS.with(|c| c.tag.set(index as u8));
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

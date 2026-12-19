@@ -27,7 +27,7 @@ use rune_runtime::runtime::host_hooks::{
     PlatformRuntimeHooks, SubtreeCpuHooks, WindowRuntimeHooks,
 };
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SCROLL_BAR_SCOPES: RefCell<Vec<crate::platform::scroll_bars::Scope>> =
         const { RefCell::new(Vec::new()) };
 }

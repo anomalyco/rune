@@ -763,7 +763,7 @@ pub(crate) fn node_focus_group(nodes: &[Node], j: usize, web_focus: bool) -> Opt
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static RING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FOCUS_GROUP_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

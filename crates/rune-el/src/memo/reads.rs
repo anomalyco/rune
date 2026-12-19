@@ -340,7 +340,7 @@ impl ReadsPool {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static READS_POOL: std::cell::RefCell<ReadsPool> = std::cell::RefCell::new(ReadsPool {
         bufs: Vec::new(),
         rcs: Vec::new(),

@@ -395,7 +395,7 @@ impl Default for AndroidAsyncState {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     static ASYNC_STATE: RefCell<AndroidAsyncState> = RefCell::new(AndroidAsyncState::default());
 }

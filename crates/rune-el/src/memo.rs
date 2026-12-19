@@ -369,7 +369,7 @@ impl MemoCache {
     #[doc(hidden)] pub replayed: Replayed,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static SCOPES: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
 }
 
