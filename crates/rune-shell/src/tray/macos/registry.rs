@@ -14,8 +14,10 @@ use rune_objc::foundation::NSThread;
 
 use super::super::{TrayError, primary_click_opens_menu};
 use super::menu::{clear_menu_targets, make_image};
+use super::native_handle::schedule_apply_menu;
 use super::{
-    ButtonTarget, LiveMenu, Model, StatusItemHost, non_empty, reconcile_slot, sync_model_menu_open,
+    ButtonTarget, LiveMenu, Model, ReconcileGuard, StatusItemHost, non_empty, reconcile_slot,
+    sync_model_menu_open,
 };
 
 #[doc(hidden)] pub struct LiveItem {
@@ -59,56 +61,93 @@ fn detach_attached_menu(target: &ButtonTarget) {
 }
 
 #[doc(hidden)] pub fn apply_menu(id: u64) {
-    let Some((host, target, model)) = live_entry_with_target(id) else { return };
-    let ivars = target.ivars();
-    let (should_attach, items) = {
-        let m = model.lock().unwrap_or_else(|e| e.into_inner());
-        let attach = primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty());
-        let needs_items = ivars.popup_open.get()
-            || (ivars.attached_open.get() && !ivars.refilling_attached.get());
-        (attach, needs_items.then(|| m.menu.clone()))
+    let Some((_, entry_target, _)) = live_entry_with_target(id) else { return };
+    let entry_ivars = entry_target.ivars();
+    if entry_ivars.in_will_open.get() {
+        entry_ivars.pending_reconcile.set(true);
+        schedule_apply_menu(id);
+        return;
+    }
+    let Some(_reconciling) = ReconcileGuard::enter(&entry_ivars.reconciling) else {
+        entry_ivars.pending_reconcile.set(true);
+        return;
     };
-    if should_attach {
-        let mut slot = ivars.attached_menu.borrow_mut();
-        if slot.is_none() {
-            // SAFETY: `apply_menu` is only invoked on the macOS main thread.
-            let menu = unsafe { NSMenu::new() };
-            menu.set_autoenables_items(false);
-            crate::native_menu::set_layout_direction(&menu);
-            // SAFETY: `ButtonTarget` conforms to `NSMenuDelegate` (`menuWillOpen:`,
-            // `menuNeedsUpdate:`, `menuDidClose:`) and stays retained in `ITEMS` until
-            // `detach_attached_menu` clears it.
-            unsafe { menu.set_delegate(Some(target.as_any_object())) };
-            *slot = Some(LiveMenu::empty(menu.clone()));
-            drop(slot);
-            host.set_menu(Some(&menu));
-        } else {
-            drop(slot);
-            if ivars.attached_open.get()
+    loop {
+        entry_ivars.pending_reconcile.set(false);
+        let Some((host, target, model)) = live_entry_with_target(id) else { return };
+        let ivars = target.ivars();
+        let (should_attach, items) = {
+            let m = model.lock().unwrap_or_else(|e| e.into_inner());
+            let attach = primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty());
+            let needs_items = ivars.popup_open.get()
+                || (ivars.attached_open.get() && !ivars.refilling_attached.get());
+            (attach, needs_items.then(|| m.menu.clone()))
+        };
+        if should_attach {
+            let needs_create = ivars.attached_menu.borrow().is_none();
+            if needs_create {
+                // SAFETY: `apply_menu` is only invoked on the macOS main thread.
+                let menu = unsafe { NSMenu::new() };
+                menu.set_autoenables_items(false);
+                crate::native_menu::set_layout_direction(&menu);
+                // SAFETY: `ButtonTarget` conforms to `NSMenuDelegate` (`menuWillOpen:`,
+                // `menuNeedsUpdate:`, `menuDidClose:`) and stays retained in `ITEMS` until
+                // `detach_attached_menu` clears it.
+                unsafe { menu.set_delegate(Some(target.as_any_object())) };
+                let still_live = live_entry(id)
+                    .is_some_and(|(_, live_model)| Arc::ptr_eq(&live_model, &model));
+                let installed = if still_live {
+                    let mut slot = ivars.attached_menu.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(LiveMenu::empty(menu.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if installed {
+                    host.set_menu(Some(&menu));
+                } else {
+                    // SAFETY: clearing the delegate on the unused main-thread `NSMenu` outside
+                    // any `RefCell` borrow before dropping it.
+                    unsafe { menu.set_delegate(None) };
+                    clear_menu_targets(&menu);
+                    drop(menu);
+                    if !still_live {
+                        return;
+                    }
+                }
+            } else if ivars.attached_open.get()
                 && !ivars.refilling_attached.get()
                 && let Some(ref items) = items
             {
                 let on_event = ivars.on_event.clone();
                 reconcile_slot(&ivars.attached_menu, items, &on_event);
             }
-        }
-    } else if ivars.attached_menu.borrow().is_some() {
-        if ivars.attached_open.replace(false) {
-            let open_menu = ivars.attached_menu.borrow().as_ref().map(|live| live.menu.clone());
-            if let Some(menu) = open_menu {
-                clear_menu_targets(&menu);
-                menu.remove_all_items();
+        } else if ivars.attached_menu.borrow().is_some() {
+            if ivars.attached_open.replace(false) {
+                let open_menu = ivars.attached_menu.borrow().as_ref().map(|live| live.menu.clone());
+                if let Some(menu) = open_menu {
+                    clear_menu_targets(&menu);
+                    menu.remove_all_items();
+                }
+                sync_model_menu_open(&model, ivars);
             }
-            sync_model_menu_open(&model, ivars);
+            host.set_menu(None);
+            detach_attached_menu(&target);
         }
-        host.set_menu(None);
-        detach_attached_menu(&target);
-    }
-    if ivars.popup_open.get()
-        && let Some(ref items) = items
-    {
-        let on_event = ivars.on_event.clone();
-        reconcile_slot(&ivars.last_menu, items, &on_event);
+        if ivars.popup_open.get()
+            && !entry_ivars.pending_reconcile.get()
+            && let Some(ref items) = items
+        {
+            let on_event = ivars.on_event.clone();
+            reconcile_slot(&ivars.last_menu, items, &on_event);
+        }
+        if !entry_ivars.pending_reconcile.get() {
+            break;
+        }
     }
 }
 

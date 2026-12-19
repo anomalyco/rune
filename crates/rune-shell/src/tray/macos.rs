@@ -48,6 +48,7 @@ use rune_objc::{
 #[allow(unused_imports)] use menu::make_image;
 use menu::{MenuTarget, build_menu, clear_menu_targets, populate_menu, reconcile_menu};
 #[doc(hidden)] pub use native_handle::Native;
+use native_handle::schedule_apply_menu;
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use registry::{remove_all_on_main, remove_item};
 #[doc(hidden)] pub use registry::remove_all;
@@ -57,7 +58,10 @@ use registry::{ITEMS, LiveItem, apply_menu, live_entry, reapply_highlight, refre
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use super::TrayError;
 use super::menu_diff::{MenuNode, snapshot_menu};
-use super::{Handler, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec, classify_mac_click};
+use super::{
+    Handler, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec, classify_mac_click,
+    primary_click_opens_menu,
+};
 
 #[doc(hidden)] pub const DEFAULT_BAR_THICKNESS: f64 = 22.0;
 
@@ -119,6 +123,9 @@ impl LiveMenu {
     #[doc(hidden)] pub popup_open: Cell<bool>,
     #[doc(hidden)] pub attached_open: Cell<bool>,
     #[doc(hidden)] pub refilling_attached: Cell<bool>,
+    #[doc(hidden)] pub in_will_open: Cell<bool>,
+    #[doc(hidden)] pub reconciling: Cell<bool>,
+    #[doc(hidden)] pub pending_reconcile: Cell<bool>,
     #[doc(hidden)] pub last_menu: RefCell<Option<LiveMenu>>,
     #[doc(hidden)] pub attached_menu: RefCell<Option<LiveMenu>>,
 }
@@ -318,22 +325,60 @@ impl Drop for PopupOpenGuard<'_> {
     model.lock().unwrap_or_else(|e| e.into_inner()).menu_open = open;
 }
 
+#[doc(hidden)] pub struct ReconcileGuard<'a>(&'a Cell<bool>);
+
+impl<'a> ReconcileGuard<'a> {
+    /// Marks `flag` active and returns a guard that clears it on exit or unwind, or `None` if
+    /// already active.
+    #[doc(hidden)] pub fn enter(flag: &'a Cell<bool>) -> Option<Self> {
+        if flag.replace(true) { None } else { Some(Self(flag)) }
+    }
+}
+
+impl Drop for ReconcileGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+struct ClearNodesOnUnwind<'a> {
+    slot: &'a RefCell<Option<LiveMenu>>,
+    menu_ptr: *const NSMenu,
+    committed: bool,
+}
+
+impl Drop for ClearNodesOnUnwind<'_> {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Ok(mut guard) = self.slot.try_borrow_mut()
+            && let Some(live) = guard.as_mut()
+            && ptr::eq(live.menu.as_ptr().cast_const(), self.menu_ptr)
+        {
+            live.nodes.clear();
+        }
+    }
+}
+
 /// Reconciles the `NSMenu` stored in `slot` against `items` without holding the `RefCell` borrow
-/// across any AppKit call or dropping any `MenuTarget` while borrowed.
+/// across any AppKit call, exposing an empty snapshot across AppKit calls, or dropping any
+/// `MenuTarget` while borrowed. Callers must serialize reconciliation via `ButtonIvars::reconciling`
+/// (through `apply_menu`).
 #[doc(hidden)] pub fn reconcile_slot(
     slot: &RefCell<Option<LiveMenu>>,
     items: &[TrayItem],
     on_event: &Handler,
 ) {
-    let taken = {
-        let mut guard = slot.borrow_mut();
+    let current = {
+        let guard = slot.borrow();
         guard
-            .as_mut()
-            .map(|live| (live.menu.clone(), live.target.clone(), mem::take(&mut live.nodes)))
+            .as_ref()
+            .map(|live| (live.menu.clone(), live.target.clone(), live.nodes.clone()))
     };
-    let Some((menu, target, old_nodes)) = taken else {
+    let Some((menu, target, old_nodes)) = current else {
         return;
     };
+    let mut unwind =
+        ClearNodesOnUnwind { slot, menu_ptr: menu.as_ptr().cast_const(), committed: false };
     let (new_target, new_nodes) = match target {
         Some(existing) => {
             let nodes = reconcile_menu(&menu, &old_nodes, items, &existing);
@@ -353,33 +398,31 @@ impl Drop for PopupOpenGuard<'_> {
             (Some(created), snapshot_menu(items))
         }
     };
-    let mut discard_target = None;
-    let mut still_present = false;
-    {
+    let (still_present, discard_target, old_nodes_drop) = {
         let mut guard = slot.borrow_mut();
         if let Some(live) = guard.as_mut()
             && ptr::eq(live.menu.as_ptr(), menu.as_ptr())
         {
-            still_present = true;
-            if let Some(next_target) = new_target {
+            let discard = if let Some(next_target) = new_target {
                 let same = live
                     .target
                     .as_ref()
                     .is_some_and(|cur| ptr::eq(cur.as_ptr(), next_target.as_ptr()));
-                discard_target = if same {
-                    Some(next_target)
-                } else {
-                    live.target.replace(next_target)
-                };
-            }
-            live.nodes = new_nodes;
+                if same { Some(next_target) } else { live.target.replace(next_target) }
+            } else {
+                None
+            };
+            (true, discard, mem::replace(&mut live.nodes, new_nodes))
         } else {
-            discard_target = new_target;
+            (false, new_target, Vec::new())
         }
-    }
+    };
+    unwind.committed = true;
+    drop(unwind);
     if !still_present {
         clear_menu_targets(&menu);
     }
+    drop(old_nodes_drop);
     drop(discard_target);
 }
 
@@ -425,9 +468,10 @@ impl ButtonTarget {
                         clear_menu_targets(&old.menu);
                     }
                     ivars.popup_open.set(true);
-                    let latest = model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
-                    if latest != items {
-                        reconcile_slot(&ivars.last_menu, &latest, &on_event);
+                    let needs_reconcile =
+                        model.lock().unwrap_or_else(|e| e.into_inner()).menu != items;
+                    if needs_reconcile {
+                        apply_menu(id);
                     }
                     host.pop_up_menu(&menu);
                     drop(popup_guard);
@@ -462,15 +506,31 @@ impl ButtonTarget {
         if !is_attached {
             return;
         }
+        let _will_open =
+            (!ivars.in_will_open.replace(true)).then_some(ShowingMenuGuard(&ivars.in_will_open));
         ivars.attached_open.set(true);
-        let items = {
+        let (want_attach, model_nodes) = {
             let mut m = ivars.model.lock().unwrap_or_else(|e| e.into_inner());
             m.menu_open = true;
-            m.menu.clone()
+            let want_attach = primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty());
+            let nodes = (!ivars.refilling_attached.get()).then(|| snapshot_menu(&m.menu));
+            (want_attach, nodes)
         };
-        if !ivars.refilling_attached.get() {
-            let on_event = ivars.on_event.clone();
-            reconcile_slot(&ivars.attached_menu, &items, &on_event);
+        // AppKit forbids mutating `NSMenu` or its items synchronously inside `menuWillOpen:`;
+        // only mark the menu open here and defer reconciliation to the main run loop.
+        if let Some(nodes) = model_nodes {
+            let needs_sync = !want_attach
+                || ivars.attached_menu.borrow().as_ref().is_some_and(|live| {
+                    ptr::eq(live.menu.as_ptr(), menu.as_ptr())
+                        && (live.nodes != nodes || live.target.is_none())
+                });
+            if needs_sync {
+                if ivars.reconciling.get() {
+                    ivars.pending_reconcile.set(true);
+                } else {
+                    schedule_apply_menu(ivars.id);
+                }
+            }
         }
     }
 
@@ -502,11 +562,12 @@ impl ButtonTarget {
             menu.remove_all_items();
             return;
         }
-        let items = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
         if ivars.attached_open.get() {
-            reconcile_slot(&ivars.attached_menu, &items, &on_event);
+            drop(_refilling);
+            apply_menu(ivars.id);
             return;
         }
+        let items = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
         clear_menu_targets(menu);
         menu.remove_all_items();
         let mut stale_target = None;
@@ -525,24 +586,25 @@ impl ButtonTarget {
         }
         let menu_target = populate_menu(menu, &items, on_event);
         let new_nodes = snapshot_menu(&items);
-        let mut discard_target = None;
-        let mut still_attached = false;
-        {
+        let (still_attached, discard_target) = {
             let mut slot = ivars.attached_menu.borrow_mut();
             if let Some(live) = slot.as_mut()
                 && ptr::eq(live.menu.as_ptr(), menu.as_ptr())
             {
-                still_attached = true;
-                discard_target = live.target.replace(menu_target);
                 live.nodes = new_nodes;
+                (true, live.target.replace(menu_target))
             } else {
-                discard_target = Some(menu_target);
+                (false, Some(menu_target))
             }
-        }
+        };
         if !still_attached {
             clear_menu_targets(menu);
         }
         drop(discard_target);
+        drop(_refilling);
+        if ivars.attached_open.get() {
+            apply_menu(ivars.id);
+        }
     }
 
     #[doc(hidden)] pub fn handle_menu_did_close(&self, menu: *const NSMenu) {
@@ -607,6 +669,9 @@ impl ButtonTarget {
         popup_open: Cell::new(false),
         attached_open: Cell::new(false),
         refilling_attached: Cell::new(false),
+        in_will_open: Cell::new(false),
+        reconciling: Cell::new(false),
+        pending_reconcile: Cell::new(false),
         last_menu: RefCell::new(None),
         attached_menu: RefCell::new(None),
     })

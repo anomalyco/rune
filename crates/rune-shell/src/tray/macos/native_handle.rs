@@ -28,9 +28,10 @@ unsafe extern "C-unwind" {
 }
 
 /// Schedules `apply_menu(id)` on the main run loop in `kCFRunLoopCommonModes` so updates posted
-/// from background threads run both in default mode and while AppKit tracks an open menu in
-/// `NSEventTrackingRunLoopMode` (even if tracking started inside a main-queue block).
-fn schedule_apply_menu(id: u64) {
+/// from background threads (or deferred from `menuWillOpen:`) run both in default mode and while
+/// AppKit tracks an open menu in `NSEventTrackingRunLoopMode` (even if tracking started inside a
+/// main-queue block).
+#[doc(hidden)] pub fn schedule_apply_menu(id: u64) {
     let block = RcBlock::new(move || {
         if !NSThread::is_main_thread() {
             return;

@@ -1,14 +1,20 @@
-use std::cell::RefCell;
-use std::ptr;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_objc::app_kit::{NSEventModifierFlags, NSImage, NSMenu, NSMenuItem};
-use rune_objc::{AnyObject, BOOL, Retained, Sel, from_objc_bool, msg_send};
+use rune_objc::cf::{
+    CFRunLoop, CFRunLoopGetMain, CFRunLoopRef, CFRunLoopWakeUp, kCFRunLoopCommonModes,
+};
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread};
+use rune_objc::{AnyObject, BOOL, NSString, RcBlock, Retained, Sel, from_objc_bool, msg_send};
 
 use super::super::super::menu_diff::snapshot_menu;
 use super::super::super::{MAX_SUBMENU_DEPTH, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use super::super::registry::ITEMS;
 use super::super::{
     DEFAULT_BAR_THICKNESS, Model, NEXT_ID, Native, StatusItemHost, alloc_button_target,
     install_native,
@@ -319,9 +325,58 @@ fn reconcile_menu_updates_in_place_replaces_kinds_and_empties_cleanly_on_main(
     assert!(item_has_no_target(&beta));
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+// SAFETY: CoreFoundation exports `CFRunLoopPerformBlock` (macOS 10.6+) with this exact ABI.
+unsafe extern "C-unwind" {
+    fn CFRunLoopPerformBlock(run_loop: CFRunLoopRef, mode: *const c_void, block: *const c_void);
+}
+
+fn drain_main_common_modes() {
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    let block = RcBlock::new(move || {
+        flag.store(true, Ordering::Release);
+    });
+    // SAFETY: `CFRunLoopGetMain`, `kCFRunLoopCommonModes`, `CFRunLoopPerformBlock`, and
+    // `CFRunLoopWakeUp` are thread-safe CoreFoundation APIs whose main run loop and mode constant
+    // live for the process lifetime; `CFRunLoopPerformBlock` copies `block`.
+    unsafe {
+        let run_loop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(run_loop, kCFRunLoopCommonModes.cast(), block.as_raw());
+        CFRunLoopWakeUp(run_loop);
+    }
+    // `kCFRunLoopCommonModes` is a pseudo-mode that cannot be passed to `CFRunLoopRunInMode`;
+    // `kCFRunLoopDefaultMode` is in the main run loop's common modes and drains them in FIFO order.
+    let _ = CFRunLoop::run_default_mode(0.0, false);
+    for _ in 0..100 {
+        if done.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = CFRunLoop::run_default_mode(0.005, false);
+    }
+    assert!(done.load(Ordering::Acquire), "main run loop did not drain common-mode block");
+}
+
+fn menu_has_no_delegate(menu: &NSMenu) -> bool {
+    // SAFETY: main-thread `NSMenu`; `-delegate` returns nullable `+0` `id`.
+    let raw: *mut AnyObject = unsafe { msg_send![menu, delegate] };
+    raw.is_null()
+}
+
+struct ObserverGuard {
+    token: Retained<AnyObject>,
+}
+
+impl Drop for ObserverGuard {
+    fn drop(&mut self) {
+        NSNotificationCenter::default_center().remove_observer(&self.token);
+    }
+}
+
 struct LiveTestHost {
     attached: RefCell<Option<Retained<NSMenu>>>,
     on_pop_up: RefCell<Option<Box<dyn Fn(&NSMenu)>>>,
+    removed: Cell<bool>,
 }
 
 impl StatusItemHost for LiveTestHost {
@@ -343,7 +398,9 @@ impl StatusItemHost for LiveTestHost {
             cb(menu);
         }
     }
-    fn remove(&self) {}
+    fn remove(&self) {
+        self.removed.set(true);
+    }
 }
 
 fn test_tray(
@@ -357,6 +414,7 @@ fn test_tray(
     let host = Rc::new(LiveTestHost {
         attached: RefCell::new(None),
         on_pop_up: RefCell::new(None),
+        removed: Cell::new(false),
     });
     let native = install_native(id, model, target.clone(), host.clone(), &image);
     (native, host, target)
@@ -390,7 +448,8 @@ fn set_menu_updates_open_attached_and_popup_menus_live_on_main(
     assert!(ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), item0_ptr));
     assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Progress 50%");
     assert_eq!(*events.lock().unwrap(), vec![TrayEvent::MenuOpened]);
-    // Closed updates defer until reopen, and menuWillOpen: catches up in place.
+    // Closed updates defer until reopen, and menuWillOpen: schedules catch-up asynchronously
+    // rather than mutating NSMenu synchronously.
     // SAFETY: invoking NSMenuDelegate selectors on main-thread test target.
     unsafe {
         let (): () = msg_send![&target, menuDidClose: menu.as_ptr()];
@@ -401,8 +460,18 @@ fn set_menu_updates_open_attached_and_popup_menus_live_on_main(
     unsafe {
         let (): () = msg_send![&target, menuWillOpen: menu.as_ptr()];
     }
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Progress 50%");
+    drain_main_common_modes();
     assert!(ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), item0_ptr));
     assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Progress 75%");
+    // Main-thread set_menu while in_will_open is active also defers to the main run loop.
+    target.ivars().in_will_open.set(true);
+    native.set_menu(vec![TrayItem::action("p", "Progress 90%")]);
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Progress 75%");
+    target.ivars().in_will_open.set(false);
+    drain_main_common_modes();
+    assert!(ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), item0_ptr));
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Progress 90%");
     // Clearing while open empties the displayed menu and detaches.
     native.set_menu(Vec::new());
     assert_eq!(menu.number_of_items(), 0);
@@ -465,9 +534,189 @@ fn set_menu_updates_open_attached_and_popup_menus_live_on_main(
     drop(native);
 }
 
+#[test]
+fn drop_before_scheduled_set_menu_block_is_noop() {
+    crate::testing::on_main();
+}
+
+fn drop_before_scheduled_set_menu_block_is_noop_on_main(_mtm: crate::testing::MainThreadMarker) {
+    let icon = || TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]);
+
+    // Background `set_menu` while open schedules a `kCFRunLoopCommonModes` block; dropping the
+    // tray before pumping the run loop must leave the block a safe no-op.
+    let spec = TraySpec::new("dev.rune.drop-bg", "Drop", icon())
+        .menu_on_primary_click(true)
+        .menu(vec![TrayItem::action("p", "Initial")]);
+    let (native, host, target) = test_tray(spec, |_| {});
+    let menu = host.attached.borrow().clone().expect("attached menu");
+    // SAFETY: invoking NSMenuDelegate selectors on main-thread test target.
+    unsafe {
+        let (): () = msg_send![&target, menuNeedsUpdate: menu.as_ptr()];
+        let (): () = msg_send![&target, menuWillOpen: menu.as_ptr()];
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(!NSThread::is_main_thread());
+            native.set_menu(vec![TrayItem::action("p", "After Drop")]);
+        });
+    });
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Initial");
+    drop(target);
+    drop(native);
+    drain_main_common_modes();
+    assert!(host.removed.get());
+    assert!(menu_has_no_delegate(&menu));
+    assert!(all_targets_cleared(&menu));
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Initial");
+
+    // `menuWillOpen:` also schedules a `kCFRunLoopCommonModes` block when reopening a stale menu;
+    // dropping the tray before pumping must likewise be a safe no-op.
+    let spec2 = TraySpec::new("dev.rune.drop-open", "Drop", icon())
+        .menu_on_primary_click(true)
+        .menu(vec![TrayItem::action("p", "Initial")]);
+    let (native2, host2, target2) = test_tray(spec2, |_| {});
+    let menu2 = host2.attached.borrow().clone().expect("attached menu");
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe {
+        let (): () = msg_send![&target2, menuNeedsUpdate: menu2.as_ptr()];
+    }
+    native2.set_menu(vec![TrayItem::action("p", "Pending Open")]);
+    // SAFETY: invoking NSMenuDelegate selector on main-thread test target.
+    unsafe {
+        let (): () = msg_send![&target2, menuWillOpen: menu2.as_ptr()];
+    }
+    assert_eq!(menu2.item_at_index(0).unwrap().title().to_string(), "Initial");
+    drop(target2);
+    drop(native2);
+    drain_main_common_modes();
+    assert!(host2.removed.get());
+    assert!(menu_has_no_delegate(&menu2));
+    assert!(all_targets_cleared(&menu2));
+    assert_eq!(menu2.item_at_index(0).unwrap().title().to_string(), "Initial");
+}
+
+#[test]
+fn reentrant_set_menu_during_reconcile_serializes_to_latest_model() {
+    crate::testing::on_main();
+}
+
+fn reentrant_set_menu_during_reconcile_serializes_to_latest_model_on_main(
+    _mtm: crate::testing::MainThreadMarker,
+) {
+    let icon = TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]);
+    let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let spec = TraySpec::new("dev.rune.reentrant", "Live", icon)
+        .menu_on_primary_click(true)
+        .menu(vec![TrayItem::action("a", "A")]);
+    let (native, host, target) = test_tray(spec, move |ev| sink.lock().unwrap().push(ev));
+    let id = native.id;
+    let menu = host.attached.borrow().clone().expect("attached menu");
+    // SAFETY: invoking NSMenuDelegate selectors on main-thread test target.
+    unsafe {
+        let (): () = msg_send![&target, menuNeedsUpdate: menu.as_ptr()];
+        let (): () = msg_send![&target, menuWillOpen: menu.as_ptr()];
+    }
+    let item0_ptr = menu.item_at_index(0).unwrap().as_ptr();
+    let native = Arc::new(native);
+    let slot: Arc<Mutex<Option<Arc<Native>>>> = Arc::new(Mutex::new(Some(Arc::clone(&native))));
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let saw_reconciling = Arc::new(AtomicBool::new(false));
+    let saw_pending = Arc::new(AtomicBool::new(false));
+    let saw_snapshot_len = Arc::new(AtomicUsize::new(0));
+    let saw_snapshot_after = Arc::new(AtomicUsize::new(0));
+    let (slot_cb, fired_cb, rec_cb, pend_cb, snap_cb, snap_after_cb) = (
+        slot.clone(),
+        fired.clone(),
+        saw_reconciling.clone(),
+        saw_pending.clone(),
+        saw_snapshot_len.clone(),
+        saw_snapshot_after.clone(),
+    );
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if !NSThread::is_main_thread() || fired_cb.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (reconciling, snapshot_len) = ITEMS.with(|map| {
+            let map = map.borrow();
+            let live = map.get(&id).expect("live tray during reconcile");
+            let ivars = live.target.ivars();
+            (
+                ivars.reconciling.get(),
+                ivars.attached_menu.borrow().as_ref().map_or(0, |m| m.nodes.len()),
+            )
+        });
+        rec_cb.store(reconciling, Ordering::SeqCst);
+        snap_cb.store(snapshot_len, Ordering::SeqCst);
+        let handle = slot_cb.lock().unwrap().clone();
+        if let Some(handle) = handle {
+            handle.set_menu(vec![
+                TrayItem::action("a", "A-final"),
+                TrayItem::action("c", "C-final"),
+            ]);
+        }
+        let (pending, after_len) = ITEMS.with(|map| {
+            let map = map.borrow();
+            let live = map.get(&id).expect("live tray after reentrant set_menu");
+            let ivars = live.target.ivars();
+            (
+                ivars.pending_reconcile.get(),
+                ivars.attached_menu.borrow().as_ref().map_or(0, |m| m.nodes.len()),
+            )
+        });
+        pend_cb.store(pending, Ordering::SeqCst);
+        snap_after_cb.store(after_len, Ordering::SeqCst);
+    });
+    let name = NSString::from_str("NSMenuDidAddItemNotification");
+    // SAFETY: `NSMenu` and `AnyObject` are both align-1 zero-sized opaque Objective-C wrappers.
+    let menu_obj: &AnyObject = unsafe { &*menu.as_ptr().cast::<AnyObject>() };
+    let center = NSNotificationCenter::default_center();
+    // SAFETY: `block` captures only `'static + Send + Sync` state, observes synchronous delivery
+    // (`queue: None`) scoped to `menu_obj`, and `observer` unregisters the token on drop.
+    let observer = ObserverGuard {
+        token: unsafe { center.add_observer_for_name(Some(&name), Some(menu_obj), None, &block) },
+    };
+
+    native.set_menu(vec![TrayItem::action("a", "A-mid"), TrayItem::action("b", "B-mid")]);
+    drop(observer);
+
+    assert!(fired.load(Ordering::SeqCst), "expected NSMenuDidAddItemNotification during reconcile");
+    assert!(saw_reconciling.load(Ordering::SeqCst));
+    assert_eq!(saw_snapshot_len.load(Ordering::SeqCst), 1);
+    assert!(saw_pending.load(Ordering::SeqCst));
+    assert_eq!(saw_snapshot_after.load(Ordering::SeqCst), 1);
+    assert!(!target.ivars().reconciling.get());
+    assert!(!target.ivars().pending_reconcile.get());
+    assert!(!target.ivars().in_will_open.get());
+    assert_eq!(menu.number_of_items(), 2);
+    assert!(ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), item0_ptr));
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "A-final");
+    let item1 = menu.item_at_index(1).unwrap();
+    assert_eq!(item1.title().to_string(), "C-final");
+    // SAFETY: `item1` is a live main-thread `NSMenuItem` whose target is `MenuTarget`.
+    let item1_target = unsafe {
+        let raw: *mut AnyObject = msg_send![&item1, target];
+        Retained::retain_raw(raw).expect("item1 target")
+    };
+    // SAFETY: `item1_target` implements `runeTrayMenuPick:` on the main thread.
+    unsafe {
+        let (): () = msg_send![&item1_target, runeTrayMenuPick: item1.as_ptr()];
+    }
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![TrayEvent::MenuOpened, TrayEvent::Menu("c".into())]
+    );
+    slot.lock().unwrap().take();
+    drop(native);
+    assert!(host.removed.get());
+}
+
 crate::testing::register_main_thread_tests! {
     macos_submenus_key_equivalents_dispatch_and_recursive_clear => macos_submenus_key_equivalents_dispatch_and_recursive_clear_on_main,
     macos_submenu_depth_is_bounded_at_max_submenu_depth => macos_submenu_depth_is_bounded_at_max_submenu_depth_on_main,
     reconcile_menu_updates_in_place_replaces_kinds_and_empties_cleanly => reconcile_menu_updates_in_place_replaces_kinds_and_empties_cleanly_on_main,
     set_menu_updates_open_attached_and_popup_menus_live => set_menu_updates_open_attached_and_popup_menus_live_on_main,
+    drop_before_scheduled_set_menu_block_is_noop => drop_before_scheduled_set_menu_block_is_noop_on_main,
+    reentrant_set_menu_during_reconcile_serializes_to_latest_model => reentrant_set_menu_during_reconcile_serializes_to_latest_model_on_main,
 }

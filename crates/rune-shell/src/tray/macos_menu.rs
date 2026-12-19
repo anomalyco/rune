@@ -577,6 +577,9 @@ fn apply_ops(menu: &NSMenu, ops: &[MenuOp], new_nodes: &[MenuNode], target_obj: 
 /// main thread, updating only changed properties on matching-kind items so an open menu keeps its
 /// hover and keyboard highlight. Falls back to rebuilding when `menu`'s shape no longer matches
 /// `old_nodes`.
+///
+/// Callers must serialize reentrant invocations (via `ButtonIvars::reconciling` in `apply_menu`)
+/// so synchronous `NSMenu` notifications cannot interleave mutations with the dispatch-table swap.
 #[doc(hidden)] pub fn reconcile_menu(
     menu: &NSMenu,
     old_nodes: &[MenuNode],
@@ -599,7 +602,8 @@ fn apply_ops(menu: &NSMenu, ops: &[MenuOp], new_nodes: &[MenuNode], target_obj: 
         let mut tag = 0isize;
         add_menu_items(menu, items, 0, true, target.as_any_object(), &mut tag);
     }
-    *target.ivars().entries.borrow_mut() = new_entries;
+    let old_entries = mem::replace(&mut *target.ivars().entries.borrow_mut(), new_entries);
+    drop(old_entries);
     new_nodes
 }
 
