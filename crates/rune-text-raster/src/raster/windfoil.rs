@@ -619,13 +619,8 @@ fn reconstruct_gpu_mask_inner(
     let Ok(font_ref) = FontRef::from_index(blob, index) else {
         return false;
     };
-    let kind = *scratch
-        .face_kinds
-        .entry((key.font, index))
-        .or_insert_with(|| face_kind(&font_ref));
-    if matches!(kind, FaceKind::Color | FaceKind::Platform) {
-        return false;
-    }
+    let kind = *scratch.face_kinds.entry((key.font, index)).or_insert_with(|| face_kind(&font_ref));
+    if matches!(kind, FaceKind::Color | FaceKind::Platform) { return false; }
     let ppem = f32::from_bits(key.size);
     let hinting = outline_hinting(smoothing, kind, &font_ref, ppem);
     let tt_hinted = is_tt_hinted(hinting);
@@ -828,9 +823,7 @@ fn face_kind(font: &FontRef<'_>) -> FaceKind {
     if [tags::COLR, tags::CBDT, tags::SBIX, tags::SVG].iter().any(|&tag| font.table_data(tag).is_some()) {
         return FaceKind::Color;
     }
-    if crate::raster::apple_hvgl::is_hvgl_only(font) {
-        return FaceKind::Platform;
-    }
+    if crate::raster::apple_hvgl::is_hvgl_only(font) { return FaceKind::Platform; }
     // ulUnicodeRange2: Hiragana (bit 49), Hangul syllables (56), CJK unified ideographs (59).
     let range2 = font.table_data(tags::OS2).and_then(|t| t.get(46..50)).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     if range2 & (1 << 17 | 1 << 24 | 1 << 27) != 0 { return FaceKind::Cjk; }

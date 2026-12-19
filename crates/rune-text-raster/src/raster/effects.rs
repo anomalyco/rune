@@ -338,14 +338,14 @@ fn bitmap_or_color_alpha(
         }
     }
     let (alpha, at) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem).or_else(|| {
-        crate::raster::apple_hvgl::rasterize_alpha(
+        use crate::raster::apple_hvgl::{HvglRaster, Job, rasterize_alpha};
+        match rasterize_alpha(
             hvgl_faces,
-            &crate::raster::apple_hvgl::Job {
+            &Job {
                 blob: &face.font.data,
                 index: face.font.index,
                 font,
                 coords,
-                coords_key: face.coords_key,
                 glyph,
                 ppem,
                 phase_x,
@@ -354,7 +354,10 @@ fn bitmap_or_color_alpha(
                 bold: face.bold,
                 smooth,
             },
-        )
+        ) {
+            HvglRaster::Bitmap(data, placement) => Some((data, placement)),
+            HvglRaster::Empty | HvglRaster::Failed => None,
+        }
     })?;
     let (w, h) = (at.width, at.height);
     if w == 0

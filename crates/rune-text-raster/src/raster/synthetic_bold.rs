@@ -28,6 +28,9 @@ pub fn stroke(ppem: f32) -> f32 {
 
 #[cfg(any(test, all(target_vendor = "apple", not(target_family = "wasm"))))]
 fn dilate_1d(src: &[u8], w: usize, h: usize, sx: usize, sy: usize, len: usize, radius: f32) -> Vec<u8> {
+    if w == 0 || h == 0 || len == 0 {
+        return Vec::new();
+    }
     let (full, frac) = (radius.floor() as usize, radius - radius.floor());
     let edge = full + 1;
     let mut dst = vec![0u8; w * h];
@@ -56,6 +59,15 @@ fn dilate_1d(src: &[u8], w: usize, h: usize, sx: usize, sy: usize, len: usize, r
 /// used for platform-rasterized alpha masks (such as Apple `hvgl`) that lack extractable outlines.
 #[cfg(any(test, all(target_vendor = "apple", not(target_family = "wasm"))))]
 pub(crate) fn dilate_alpha(src: &[u8], w: usize, h: usize, radius: f32) -> Vec<u8> {
+    let Some(len) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if w == 0 || h == 0 || src.len() < len {
+        return Vec::new();
+    }
+    if !radius.is_finite() || radius <= 0.0 {
+        return src[..len].to_vec();
+    }
     let horiz = dilate_1d(src, w, h, 1, w, w, radius);
     dilate_1d(&horiz, w, h, w, 1, h, radius)
 }

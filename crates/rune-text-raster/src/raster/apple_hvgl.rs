@@ -22,13 +22,31 @@ pub fn is_hvgl_only(font: &FontRef<'_>) -> bool {
             .all(|&tag| font.table_data(tag).is_none())
 }
 
+/// Outcome of rasterizing one `hvgl`-only glyph via CoreText.
+///
+/// `Empty` denotes a glyph whose bounds resolved to an empty rectangle (or zero ink after drawing),
+/// which callers may cache as blank; `Failed` covers descriptor/context/bounds errors so callers
+/// leave the glyph uncached and retryable.
+#[cfg_attr(
+    not(all(target_vendor = "apple", not(target_family = "wasm"))),
+    allow(dead_code)
+)]
+pub(crate) enum HvglRaster {
+    Bitmap(Vec<u8>, Placement),
+    Empty,
+    Failed,
+}
+
 /// Inputs for rasterizing one `hvgl`-only glyph via CoreText into a monochrome alpha mask.
-pub struct Job<'a> {
+#[cfg_attr(
+    not(all(target_vendor = "apple", not(target_family = "wasm"))),
+    allow(dead_code)
+)]
+pub(crate) struct Job<'a> {
     pub blob: &'a FontBlob,
     pub index: u32,
     pub font: &'a FontRef<'a>,
     pub coords: &'a [i16],
-    pub coords_key: u64,
     pub glyph: u32,
     pub ppem: f32,
     pub phase_x: f32,
@@ -40,7 +58,7 @@ pub struct Job<'a> {
 
 #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
 mod platform {
-    use super::{Job, Placement};
+    use super::{HvglRaster, Job};
 
     /// Inert `hvgl` face cache off Apple targets.
     #[derive(Default)]
@@ -54,8 +72,8 @@ mod platform {
         }
     }
 
-    pub fn rasterize_alpha(_faces: &mut Faces, _job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
-        None
+    pub(crate) fn rasterize_alpha(_faces: &mut Faces, _job: &Job<'_>) -> HvglRaster {
+        HvglRaster::Failed
     }
 }
 
@@ -73,7 +91,7 @@ mod platform {
     use rune_objc::{CGAffineTransform, CGFloat, CGPoint, CfRef};
     use rune_svg::Placement;
 
-    use super::{Job, is_hvgl_only};
+    use super::{HvglRaster, Job, is_hvgl_only};
     use crate::fonts::blob::FontBlob;
     use crate::raster::{apple_cf, synthetic_bold};
 
@@ -82,35 +100,51 @@ mod platform {
     const MARGIN: f64 = 2.0;
     const MAX_BOLD_RADIUS: f32 = 16.0;
 
-    type FaceKey = (u64, u32, u64);
+    struct FaceEntry {
+        blob_id: u64,
+        index: u32,
+        coords: Box<[i16]>,
+        descriptor: CfRef<CTFontDescriptor>,
+    }
 
-    /// Bounded LRU of instantiated `CTFontDescriptor` handles keyed by
-    /// `(blob_id, face_index, coords_key)`. Each `FontBlob::id()` is unique and monotonic, and the
-    /// underlying zero-copy `CFData` keeps its `FontBlob` clone alive while cached.
+    /// Bounded LRU of instantiated `CTFontDescriptor` handles keyed by exact
+    /// `(blob_id, face_index, coords)`. Failed opens are never cached so transient failures remain
+    /// retryable. Each `FontBlob::id()` is unique and monotonic, and the underlying zero-copy
+    /// `CFData` keeps its `FontBlob` clone alive while cached.
     #[derive(Default)]
     pub struct Faces {
-        entries: VecDeque<(FaceKey, Option<CfRef<CTFontDescriptor>>)>,
+        entries: VecDeque<FaceEntry>,
     }
 
     impl Faces {
         fn get(
             &mut self,
-            key: FaceKey,
+            blob_id: u64,
+            index: u32,
+            coords: &[i16],
             open: impl FnOnce() -> Option<CfRef<CTFontDescriptor>>,
         ) -> Option<&CTFontDescriptor> {
-            if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            if let Some(pos) = self.entries.iter().position(|e| {
+                e.blob_id == blob_id && e.index == index && e.coords.as_ref() == coords
+            }) {
                 if pos + 1 != self.entries.len()
                     && let Some(entry) = self.entries.remove(pos)
                 {
                     self.entries.push_back(entry);
                 }
-            } else {
-                if self.entries.len() == MAX_FACES {
-                    self.entries.pop_front();
-                }
-                self.entries.push_back((key, open()));
+                return Some(&self.entries.back()?.descriptor);
             }
-            self.entries.back().and_then(|(_, desc)| desc.as_deref())
+            let descriptor = open()?;
+            if self.entries.len() == MAX_FACES {
+                self.entries.pop_front();
+            }
+            self.entries.push_back(FaceEntry {
+                blob_id,
+                index,
+                coords: coords.into(),
+                descriptor,
+            });
+            Some(&self.entries.back()?.descriptor)
         }
 
         pub fn clear(&mut self) {
@@ -119,8 +153,13 @@ mod platform {
         }
 
         pub fn heap_bytes(&self) -> usize {
-            self.entries.capacity()
-                * std::mem::size_of::<(FaceKey, Option<CfRef<CTFontDescriptor>>)>()
+            let slots = self.entries.capacity() * std::mem::size_of::<FaceEntry>();
+            let coords: usize = self
+                .entries
+                .iter()
+                .map(|e| e.coords.len() * std::mem::size_of::<i16>())
+                .sum();
+            slots.saturating_add(coords)
         }
     }
 
@@ -150,6 +189,8 @@ mod platform {
                 if target == 0 {
                     return None;
                 }
+                // Monotonic per-axis search matches `avar` v1 independent axes (as in
+                // `windows/direct_write.rs`); cross-axis `avar` v2 deltas are out of scope.
                 let mut first_at = |above: bool| {
                     let (mut lo, mut hi) = (axis.min_value.to_f32(), axis.max_value.to_f32());
                     for _ in 0..48 {
@@ -195,15 +236,20 @@ mod platform {
             .filter(|s| !s.is_empty());
         let at_idx = at(index as usize);
         let base = match want_ps.as_deref() {
-            Some(want)
-                if at_idx.as_deref().and_then(descriptor_ps_name).as_deref() != Some(want) =>
-            {
-                (0..descriptors.len())
-                    .filter(|&i| i != index as usize)
-                    .find_map(|i| at(i).filter(|d| descriptor_ps_name(d).as_deref() == Some(want)))
-                    .or(at_idx)
+            Some(want) => {
+                if let Some(desc) = at_idx
+                    && descriptor_ps_name(&desc).as_deref() == Some(want)
+                {
+                    Some(desc)
+                } else {
+                    (0..descriptors.len())
+                        .filter(|&i| i != index as usize)
+                        .find_map(|i| {
+                            at(i).filter(|d| descriptor_ps_name(d).as_deref() == Some(want))
+                        })
+                }
             }
-            _ => at_idx,
+            None => at_idx,
         }?;
         if !coords.iter().any(|&c| c != 0) {
             return Some(base);
@@ -237,21 +283,24 @@ mod platform {
     }
 
     /// Rasterizes `job.glyph` into a top-down grayscale alpha mask (`0..=255`) with baseline-up
-    /// `Placement::top`. Returns `None` for non-`hvgl`, empty, invalid, or oversized glyphs.
-    pub fn rasterize_alpha(faces: &mut Faces, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
+    /// `Placement::top`.
+    pub(crate) fn rasterize_alpha(faces: &mut Faces, job: &Job<'_>) -> HvglRaster {
         if !job.ppem.is_finite()
             || job.ppem <= 0.0
             || !job.phase_x.is_finite()
             || !job.shift_y.is_finite()
             || !is_hvgl_only(job.font)
         {
-            return None;
+            return HvglRaster::Failed;
         }
-        let glyph = u16::try_from(job.glyph).ok()?;
-        let key = (job.blob.id(), job.index, job.coords_key);
-        let desc = faces.get(key, || {
+        let Ok(glyph) = u16::try_from(job.glyph) else {
+            return HvglRaster::Failed;
+        };
+        let Some(desc) = faces.get(job.blob.id(), job.index, job.coords, || {
             open_descriptor(job.blob, job.index, job.font, job.coords)
-        })?;
+        }) else {
+            return HvglRaster::Failed;
+        };
         let matrix = (job.skew != 0).then(|| {
             CGAffineTransform::new(
                 1.0,
@@ -262,16 +311,21 @@ mod platform {
                 0.0,
             )
         });
-        let ct_font = CTFont::with_font_descriptor(desc, job.ppem as CGFloat, matrix.as_ref())?;
+        let Some(ct_font) =
+            CTFont::with_font_descriptor(desc, job.ppem as CGFloat, matrix.as_ref())
+        else {
+            return HvglRaster::Failed;
+        };
         let bounds = ct_font.bounding_rects_for_glyphs(CTFontOrientation::Default, &[glyph], None);
         if !(bounds.origin.x.is_finite()
             && bounds.origin.y.is_finite()
             && bounds.size.width.is_finite()
-            && bounds.size.height.is_finite()
-            && bounds.size.width > 0.0
-            && bounds.size.height > 0.0)
+            && bounds.size.height.is_finite())
         {
-            return None;
+            return HvglRaster::Failed;
+        }
+        if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+            return HvglRaster::Empty;
         }
         let bold_r = if job.bold {
             (synthetic_bold::stroke(job.ppem) * 0.5).clamp(0.0, MAX_BOLD_RADIUS)
@@ -300,11 +354,16 @@ mod platform {
             || y1 < f64::from(i32::MIN)
             || y1 > f64::from(i32::MAX)
         {
-            return None;
+            return HvglRaster::Failed;
         }
         let (w, h) = (wf as usize, hf as usize);
-        let mut data = vec![0u8; w.checked_mul(h)?];
-        let space = CGColorSpace::new_device_gray()?;
+        let Some(len) = w.checked_mul(h) else {
+            return HvglRaster::Failed;
+        };
+        let mut data = vec![0u8; len];
+        let Some(space) = CGColorSpace::new_device_gray() else {
+            return HvglRaster::Failed;
+        };
         // SAFETY: `data` has `w * h` writable bytes matching the 8-bpc grayscale layout, and
         // `context` is dropped before `data` is inspected or returned.
         let context = unsafe {
@@ -317,7 +376,10 @@ mod platform {
                 Some(&space),
                 CGImageAlphaInfo::None.0,
             )
-        }?;
+        };
+        let Some(context) = context else {
+            return HvglRaster::Failed;
+        };
         context.set_should_antialias(true);
         context.set_allows_font_smoothing(job.smooth);
         context.set_should_smooth_fonts(job.smooth);
@@ -328,19 +390,24 @@ mod platform {
         if bold_r > 0.0 {
             data = synthetic_bold::dilate_alpha(&data, w, h, bold_r);
         }
-        data.iter().any(|&v| v != 0).then_some((
-            data,
-            Placement {
-                left: x0 as i32,
-                top: y1 as i32,
-                width: w as u32,
-                height: h as u32,
-            },
-        ))
+        if data.iter().any(|&v| v != 0) {
+            HvglRaster::Bitmap(
+                data,
+                Placement {
+                    left: x0 as i32,
+                    top: y1 as i32,
+                    width: w as u32,
+                    height: h as u32,
+                },
+            )
+        } else {
+            HvglRaster::Empty
+        }
     }
 }
 
-pub use platform::{Faces, rasterize_alpha};
+pub use platform::Faces;
+pub(crate) use platform::rasterize_alpha;
 
 #[cfg(test)]
 mod tests {
@@ -373,13 +440,43 @@ mod tests {
         assert!(!is_hvgl_only(&FontRef::from_index(&hybrid, 0).unwrap()));
         assert!(!is_hvgl_only(&FontRef::from_index(&empty, 0).unwrap()));
 
+        let dilate = crate::raster::synthetic_bold::dilate_alpha;
         let mut src = vec![0u8; 9];
         src[4] = 255;
-        let out = super::synthetic_bold::dilate_alpha(&src, 3, 3, 0.5);
+        let out = dilate(&src, 3, 3, 0.5);
         assert_eq!(out[4], 255);
         assert_eq!(out[3], 128);
         assert_eq!(out[1], 128);
         assert_eq!(out[0], 64);
+        assert!(dilate(&[], 0, 3, 0.5).is_empty());
+        assert!(dilate(&[], 3, 0, 0.5).is_empty());
+        assert_eq!(dilate(&src, 3, 3, 0.0), src);
+        assert_eq!(dilate(&src, 3, 3, -0.5), src);
+        assert_eq!(dilate(&src, 3, 3, f32::NAN), src);
+        assert_eq!(dilate(&src, 3, 3, f32::INFINITY), src);
+
+        // Failed descriptor opens are reported as `Failed` and never cached in `Faces`.
+        let mut faces = Faces::default();
+        let only_blob = FontBlob::from_vec(only);
+        let only_ref = FontRef::from_index(only_blob.as_ref(), 0).unwrap();
+        let res = rasterize_alpha(
+            &mut faces,
+            &Job {
+                blob: &only_blob,
+                index: 0,
+                font: &only_ref,
+                coords: &[],
+                glyph: 1,
+                ppem: 16.0,
+                phase_x: 0.0,
+                shift_y: 0.0,
+                skew: 0,
+                bold: false,
+                smooth: false,
+            },
+        );
+        assert!(matches!(res, HvglRaster::Failed));
+        assert_eq!(faces.heap_bytes(), 0);
     }
 
     #[cfg(all(target_os = "macos", not(target_family = "wasm")))]
@@ -423,14 +520,13 @@ mod tests {
                         .is_none()
                 );
                 for (ch, gid) in [('中', gid_sc), ('繁', gid_tc)] {
-                    let (alpha, at) = rasterize_alpha(
+                    let HvglRaster::Bitmap(alpha, at) = rasterize_alpha(
                         &mut faces,
                         &Job {
                             blob: &blob,
                             index,
                             font: &font_ref,
                             coords: &[],
-                            coords_key: 0,
                             glyph: u32::from(gid),
                             ppem: 20.0,
                             phase_x: 0.0,
@@ -439,8 +535,9 @@ mod tests {
                             bold: false,
                             smooth: false,
                         },
-                    )
-                    .unwrap_or_else(|| panic!("expected alpha mask for {ch} (gid {gid})"));
+                    ) else {
+                        panic!("expected alpha mask for {ch} (gid {gid})");
+                    };
                     assert_eq!(alpha.len(), (at.width * at.height) as usize);
                     assert!((10..=40).contains(&at.width), "{ch}: width={}", at.width);
                     assert!((10..=40).contains(&at.height), "{ch}: height={}", at.height);
@@ -449,7 +546,7 @@ mod tests {
                     assert!(alpha.iter().any(|&v| v > 128), "{ch}: expected ink pixels");
                 }
                 if let Some(space) = cmap.map(' ').map(|g| g.to_u16()).filter(|&g| g != 0) {
-                    assert!(
+                    assert!(matches!(
                         rasterize_alpha(
                             &mut faces,
                             &Job {
@@ -457,7 +554,6 @@ mod tests {
                                 index,
                                 font: &font_ref,
                                 coords: &[],
-                                coords_key: 0,
                                 glyph: u32::from(space),
                                 ppem: 20.0,
                                 phase_x: 0.0,
@@ -466,9 +562,9 @@ mod tests {
                                 bold: false,
                                 smooth: false,
                             },
-                        )
-                        .is_none()
-                    );
+                        ),
+                        HvglRaster::Empty
+                    ));
                 }
                 tested = true;
                 break;
