@@ -280,7 +280,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         }
         let k = self.paint.keep.or_init();
         if !k.on || !k.scan_flag(i, SCAN_CLEAN) {
-            if k.on && k.scan_flag(i, SCAN_LAYOUT_CAND)
+            if k.on && !k.swapped_from_bank && k.scan_flag(i, SCAN_LAYOUT_CAND)
                 && let Some(res) = self.try_keep_layout_shifted_cold(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
             {
                 return res;
@@ -351,6 +351,11 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 return None;
             }
             None
+        } else if self.paint.keep.or_init().swapped_from_bank {
+            if self.paint.keep.or_init().track_reasons {
+                self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ParentDirty);
+            }
+            return None;
         } else {
             match shift::plan(self, i, o, pinh, pinh_clips, pcold, inh, inh_base) {
                 Some(p) => Some(p),

@@ -1,0 +1,667 @@
+//! Bounded LRU bank of recent [`PaintKeep`] previous-frame snapshots for cross-tab reuse.
+//!
+//! When switching between tabs (`Tab A -> Tab B -> Tab A`), `PaintKeep`'s single `prev` arena
+//! would otherwise treat every incoming parked subtree node as `new` and repaint it from scratch.
+//! On frames where fewer than half of sampled `NodeId`s match `prev`, [`PaintBank`] swaps in a
+//! matching compatible snapshot in `O(1)` (zero `memcpy`) and moves the outgoing snapshot into the
+//! bank. Every swapped-in node still undergoes `PaintKeep`'s full `epoch`, `own`, `inh`, focus,
+//! link, `PageTrack` glyph-atlas generation, and per-node [`BankStamp`] validation (covering
+//! `same_paint_pose` fields, resting exact `f64` world origin, local size, resolved inset,
+//! epoch-relevant flags, elision, and `TextLayout` identity) before any instance slice is copied.
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::mem::swap;
+
+use rune_motion::{NodeId, Phase, Presented, Scene};
+use rune_paint::Instance;
+
+use crate::runtime::motion::props::{P_HOVER, P_PRESS, P_PRESS_OX, P_PRESS_OY};
+use crate::runtime::paint::inh::{Inh, InhCold, InhMod};
+use crate::runtime::paint::state::{BitVec, StickyFrameTable};
+use crate::runtime::types::{Node, NodeGeom};
+use crate::text::{MAX_OVERFLOW_PAGES, TextLayout, TextSystem};
+
+use super::buffers::SceneStamp;
+use super::reserve_twin_headroom;
+use super::shift::{ShiftRec, ShiftedColdEntry};
+use super::{NONE, PaintKeep, PaintRec, SCAN_MOVED, bits};
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+const MAX_BANK_FRAMES: usize = 4;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+const MAX_BANK_FRAMES: usize = 0;
+
+pub(super) const ENABLED: bool = MAX_BANK_FRAMES > 0;
+const MAX_BANK_BYTES: usize = 8 << 20;
+pub(super) const MIN_BANK_NODES: usize = 64;
+const SAMPLE_COUNT: usize = 16;
+const MAX_LINEAR_SCAN_NODES: usize = 8_192;
+const NAN_BITS: u32 = f32::NAN.to_bits();
+const ONE_BITS: u32 = 1.0_f32.to_bits();
+const ZERO_BITS: u32 = 0.0_f32.to_bits();
+
+/// Compact per-node scene + layout stamp stored alongside each banked frame.
+///
+/// `NONE` encodes any node that cannot be proven bit-identical in `O(1)` without an ancestor walk
+/// (active/animating/non-present nodes, non-resting ancestors, unsnapped or rotated/scaled
+/// geometry, editable/secure/table-overflow nodes, or waiting/multi-column/custom text layouts).
+/// Matched nodes with `NONE` on either side are conservatively marked `SCAN_MOVED` and repainted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct BankStamp {
+    origin: [u64; 2],
+    rect: [u32; 4],
+    pose: u64,
+    layout: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<BankStamp>() == 48);
+
+impl Default for BankStamp {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl BankStamp {
+    pub(super) const NONE: Self = Self {
+        origin: [0; 2],
+        rect: [NAN_BITS; 4],
+        pose: 0,
+        layout: 0,
+    };
+
+    #[inline(always)]
+    pub(super) fn matches(self, other: Self) -> bool {
+        self.rect[0] != NAN_BITS && self == other
+    }
+
+    #[inline]
+    fn from_stationary(
+        scene: &Scene,
+        n: &Node,
+        geom: NodeGeom<'_>,
+        text: &TextSystem,
+        p: &Presented,
+        origin: [f64; 2],
+        exact_size: [f32; 2],
+    ) -> Self {
+        if n.input.is_some() || n.is_secure() || n.has_table_overflow() {
+            return Self::NONE;
+        }
+        let layout_tag: (u8, u64) = match n.text_layout() {
+            None => (0, 0),
+            Some(TextLayout::Single(l)) => match text.layout_id(l) {
+                Some(id) if id != 0 => (1, id),
+                _ => return Self::NONE,
+            },
+            Some(TextLayout::Paragraphs(pl)) if !pl.waiting() => (2, pl.id().get()),
+            Some(_) => return Self::NONE,
+        };
+        let mut ph = rune_motion::Fx::default();
+        bits(
+            &mut ph,
+            &[
+                p.opacity,
+                p.blur,
+                p.transform.translate.x,
+                p.transform.translate.y,
+                p.transform.scale.x,
+                p.transform.scale.y,
+                p.transform.rotate,
+                p.anchor.x,
+                p.anchor.y,
+                p.draw,
+            ],
+        );
+        bits(&mut ph, &p.radius.0);
+        bits(&mut ph, &[p.fill.r, p.fill.g, p.fill.b, p.fill.a]);
+        bits(&mut ph, &p.mask.inset.0);
+        bits(&mut ph, &p.mask.feather.0);
+        ph.write_u8(u8::from(p.in_flow));
+        ph.write_u32(p.flags);
+        if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
+            let hv = scene.get(n.id, P_HOVER).unwrap_or(0.0);
+            ph.write_u32(hv.to_bits());
+        }
+        if n.vis.tracks_press()
+            || n.has_press_scale()
+            || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some())
+        {
+            let pr = scene.get(n.id, P_PRESS).unwrap_or(0.0);
+            let ox = scene.get(n.id, P_PRESS_OX).unwrap_or(0.0);
+            let oy = scene.get(n.id, P_PRESS_OY).unwrap_or(0.0);
+            bits(&mut ph, &[pr, ox, oy]);
+        }
+
+        let mut lh = rune_motion::Fx::default();
+        let (gw, gh) = geom.size(n);
+        let inset = geom.inset(n);
+        bits(&mut lh, &[gw, gh, exact_size[0], exact_size[1], inset[0], inset[1], inset[2], inset[3]]);
+        (n.flags.epoch_bits(), n.text_epoch(), layout_tag.0, layout_tag.1).hash(&mut lh);
+        if let Some(elided) = n.elided.as_ref() {
+            (1u8, elided.head, elided.tail).hash(&mut lh);
+        } else {
+            lh.write_u8(0);
+        }
+
+        Self {
+            origin: [origin[0].to_bits(), origin[1].to_bits()],
+            rect: [
+                p.rect.x.to_bits(),
+                p.rect.y.to_bits(),
+                p.rect.w.to_bits(),
+                p.rect.h.to_bits(),
+            ],
+            pose: ph.finish(),
+            layout: lh.finish(),
+        }
+    }
+}
+
+#[inline]
+fn resolve_resting_top_down(
+    scene: &Scene,
+    nodes: &[Node],
+    inh: Option<&[Inh]>,
+    stack: &mut Vec<(usize, NodeId, [f64; 2])>,
+    i: usize,
+) -> Option<(Presented, [f64; 2], [f32; 2])> {
+    let n = &nodes[i];
+    let (parent_id, parent_origin) = match n.parent() {
+        None => {
+            stack.clear();
+            (None, [0.0, 0.0])
+        }
+        Some(pr) => {
+            // Preorder DFS: only pop entries strictly deeper/later (`top_i > pr`) so skipping an
+            // ineligible child subtree never discards an ancestor needed by later siblings.
+            while let Some(&(top_i, _, _)) = stack.last() {
+                if top_i <= pr {
+                    break;
+                }
+                stack.pop();
+            }
+            let &(top_i, pr_id, pr_origin) = stack.last()?;
+            if top_i != pr {
+                return None;
+            }
+            (Some(pr_id), pr_origin)
+        }
+    };
+    let (p, origin, exact_size) =
+        scene.presented_stationary_top_down(n.id, parent_id, parent_origin)?;
+    if p.phase != Phase::Present
+        || scene.store().is_node_animating(n.id)
+        || !p.rect.x.is_finite()
+        || !p.rect.y.is_finite()
+        || !p.rect.w.is_finite()
+        || !p.rect.h.is_finite()
+    {
+        return None;
+    }
+    let snap_disabled = n.vis_flags.no_pixel_snap()
+        || inh.is_some_and(|slice| slice.get(i).is_some_and(|h| h.snap_off()))
+        || p.transform.scale.x.to_bits() != ONE_BITS
+        || p.transform.scale.y.to_bits() != ONE_BITS
+        || p.transform.rotate.to_bits() != ZERO_BITS;
+    if snap_disabled {
+        return None;
+    }
+    // Only propagate `origin` when no ancestor intent bits are active (required by
+    // `presented_resting_with_parent_origin`'s `anc_parent_intent == 0` contract).
+    if (p.flags & 0xFFFF_0000) == 0 && nodes.get(i + 1).is_some_and(|next| next.parent() == Some(i)) {
+        stack.push((i, n.id, origin));
+    }
+    Some((p, origin, exact_size))
+}
+
+/// Captures per-node [`BankStamp`] entries in a single `O(N)` top-down preorder pass using
+/// `scene.presented_resting_with_parent_origin` (never walking ancestor chains).
+pub(super) fn capture_all(
+    out: &mut Vec<BankStamp>,
+    bank: &mut PaintBank,
+    scene: &Scene,
+    nodes: &[Node],
+    geom: NodeGeom<'_>,
+    text: &TextSystem,
+    inh: &[Inh],
+) {
+    out.clear();
+    reserve_twin_headroom(out, nodes.len(), 64);
+    bank.origin_stack.clear();
+    for i in 0..nodes.len() {
+        let stamp = match resolve_resting_top_down(scene, nodes, Some(inh), &mut bank.origin_stack, i) {
+            Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, &nodes[i], geom, text, &p, origin, exact_size),
+            None => BankStamp::NONE,
+        };
+        out.push(stamp);
+    }
+}
+
+/// Marks any matched node whose current resting [`BankStamp`] differs from the swapped-in banked
+/// frame's `prev_bank_stamps` entry as `SCAN_MOVED`, in a single `O(N)` top-down pass.
+pub(super) fn mark_mismatched_stamps(
+    k: &mut PaintKeep,
+    scene: &Scene,
+    nodes: &[Node],
+    geom: NodeGeom<'_>,
+    text: &TextSystem,
+) {
+    k.bank.origin_stack.clear();
+    for i in 0..nodes.len() {
+        // Always advance `origin_stack` even when `old[i] == NONE` or `SCAN_MOVED` so unchanged
+        // parked descendants inside a newly mounted/moved resting container retain their origin.
+        let resolved = resolve_resting_top_down(scene, nodes, None, &mut k.bank.origin_stack, i);
+        let o = k.old[i];
+        if o == NONE || (k.scan_flags[i] & SCAN_MOVED) != 0 {
+            continue;
+        }
+        let prev = k.prev_bank_stamps.get(o as usize).copied().unwrap_or(BankStamp::NONE);
+        if prev.rect[0] == NAN_BITS {
+            k.scan_flags[i] |= SCAN_MOVED;
+            continue;
+        }
+        let cur = match resolved {
+            Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, &nodes[i], geom, text, &p, origin, exact_size),
+            None => BankStamp::NONE,
+        };
+        if !cur.matches(prev) {
+            k.scan_flags[i] |= SCAN_MOVED;
+        }
+    }
+}
+
+struct ParkedPaintFrame {
+    key: u64,
+    atlas_stamp: (u64, u64, u64, u64),
+    prev_gens: [u64; MAX_OVERFLOW_PAGES],
+    prev_vp: [f32; 4],
+    prev_max_id: u64,
+    has_marks: bool,
+    prev_has_outlines: bool,
+    prev_has_sticky: bool,
+    prev_any_screen_box: bool,
+    prev_plain_own: Option<u64>,
+    prev_focus: Option<String>,
+    prev_focus_flags: (bool, bool, bool),
+    prev_default_ring: Option<NodeId>,
+    prev_link_nodes: [Option<NodeId>; 2],
+
+    prev: Vec<PaintRec>,
+    prev_rec_extras: Vec<[u32; 2]>,
+    prev_shift: Vec<ShiftRec>,
+    prev_shift_origins: Vec<[f32; 4]>,
+    instances: Vec<Instance>,
+    marks: Vec<u32>,
+    hits: Vec<(NodeId, [f32; 4])>,
+    wheel: Vec<(NodeId, [f32; 4])>,
+    overlay: Vec<[f32; 4]>,
+    help: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
+    drop: Vec<(NodeId, [f32; 4], usize)>,
+    drawn: Vec<[f32; 4]>,
+    drawn_scale: Vec<f32>,
+    seen: BitVec,
+    inh: Vec<Inh>,
+    inh_clips: Vec<([f32; 4], [f32; 4])>,
+    inh_cold: Vec<InhCold>,
+    inh_mods: Vec<InhMod>,
+    sticky_frame: StickyFrameTable,
+    prev_pages: Vec<(u16, u32)>,
+    prev_images: Vec<crate::pixels::Held>,
+    prev_dot_cycles: Vec<super::cycle::dot_cycle::KeptDotCycle>,
+    prev_virtual_origins: Vec<(NodeId, f64)>,
+    prev_scene_stamps: Vec<SceneStamp>,
+    prev_bank_stamps: Vec<BankStamp>,
+
+    bytes: usize,
+}
+
+#[inline(always)]
+fn vb<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+#[inline(always)]
+fn vl<T>(v: &[T]) -> usize {
+    v.len().saturating_mul(std::mem::size_of::<T>())
+}
+
+impl ParkedPaintFrame {
+    /// Preflight lower-bound byte estimate using `.len()` so oversized frames are rejected before
+    /// cloning any `Vec` out of `k`.
+    fn estimated_bytes(k: &PaintKeep) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(vl(&k.prev))
+            .saturating_add(vl(&k.prev_rec_extras))
+            .saturating_add(vl(&k.prev_shift))
+            .saturating_add(vl(&k.prev_shift_origins))
+            .saturating_add(vl(&k.instances))
+            .saturating_add(vl(&k.marks))
+            .saturating_add(vl(&k.hits))
+            .saturating_add(vl(&k.wheel))
+            .saturating_add(vl(&k.overlay))
+            .saturating_add(vl(&k.help))
+            .saturating_add(vl(&k.drop))
+            .saturating_add(vl(&k.drawn))
+            .saturating_add(vl(&k.drawn_scale))
+            .saturating_add(k.seen.heap_bytes())
+            .saturating_add(vl(&k.inh))
+            .saturating_add(vl(&k.inh_clips))
+            .saturating_add(vl(&k.inh_cold))
+            .saturating_add(vl(&k.inh_mods))
+            .saturating_add(k.sticky_frame.retained_bytes())
+            .saturating_add(vl(&k.prev_pages))
+            .saturating_add(vl(&k.prev_images))
+            .saturating_add(vl(&k.prev_dot_cycles))
+            .saturating_add(vl(&k.prev_virtual_origins))
+            .saturating_add(vl(&k.prev_scene_stamps))
+            .saturating_add(vl(&k.prev_bank_stamps))
+            .saturating_add(k.prev_focus.as_ref().map_or(0, String::len))
+    }
+
+    fn compute_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(vb(&self.prev))
+            .saturating_add(vb(&self.prev_rec_extras))
+            .saturating_add(vb(&self.prev_shift))
+            .saturating_add(vb(&self.prev_shift_origins))
+            .saturating_add(vb(&self.instances))
+            .saturating_add(vb(&self.marks))
+            .saturating_add(vb(&self.hits))
+            .saturating_add(vb(&self.wheel))
+            .saturating_add(vb(&self.overlay))
+            .saturating_add(vb(&self.help))
+            .saturating_add(vb(&self.drop))
+            .saturating_add(vb(&self.drawn))
+            .saturating_add(vb(&self.drawn_scale))
+            .saturating_add(self.seen.heap_bytes())
+            .saturating_add(vb(&self.inh))
+            .saturating_add(vb(&self.inh_clips))
+            .saturating_add(vb(&self.inh_cold))
+            .saturating_add(vb(&self.inh_mods))
+            .saturating_add(self.sticky_frame.retained_bytes())
+            .saturating_add(vb(&self.prev_pages))
+            .saturating_add(vb(&self.prev_images))
+            .saturating_add(vb(&self.prev_dot_cycles))
+            .saturating_add(vb(&self.prev_virtual_origins))
+            .saturating_add(vb(&self.prev_scene_stamps))
+            .saturating_add(vb(&self.prev_bank_stamps))
+            .saturating_add(self.prev_focus.as_ref().map_or(0, String::capacity))
+    }
+
+    fn clone_from_keep(k: &PaintKeep, key: u64) -> Option<Box<Self>> {
+        if Self::estimated_bytes(k) > MAX_BANK_BYTES {
+            return None;
+        }
+        let mut out = Box::new(Self {
+            key,
+            atlas_stamp: k.atlas_stamp,
+            prev_gens: k.page_track.prev_gens(),
+            prev_vp: k.prev_vp,
+            prev_max_id: k.prev_max_id,
+            has_marks: k.has_marks,
+            prev_has_outlines: k.prev_has_outlines,
+            prev_has_sticky: k.prev_has_sticky,
+            prev_any_screen_box: k.prev_any_screen_box,
+            prev_plain_own: k.prev_plain_own,
+            prev_focus: k.prev_focus.clone(),
+            prev_focus_flags: k.prev_focus_flags,
+            prev_default_ring: k.prev_default_ring,
+            prev_link_nodes: k.prev_link_nodes,
+            prev: k.prev.clone(),
+            prev_rec_extras: k.prev_rec_extras.clone(),
+            prev_shift: k.prev_shift.clone(),
+            prev_shift_origins: k.prev_shift_origins.clone(),
+            instances: k.instances.clone(),
+            marks: k.marks.clone(),
+            hits: k.hits.clone(),
+            wheel: k.wheel.clone(),
+            overlay: k.overlay.clone(),
+            help: k.help.clone(),
+            drop: k.drop.clone(),
+            drawn: k.drawn.clone(),
+            drawn_scale: k.drawn_scale.clone(),
+            seen: k.seen.clone(),
+            inh: k.inh.clone(),
+            inh_clips: k.inh_clips.clone(),
+            inh_cold: k.inh_cold.clone(),
+            inh_mods: k.inh_mods.clone(),
+            sticky_frame: k.sticky_frame.clone(),
+            prev_pages: k.prev_pages.clone(),
+            prev_images: k.prev_images.clone(),
+            prev_dot_cycles: k.prev_dot_cycles.clone(),
+            prev_virtual_origins: k.prev_virtual_origins.clone(),
+            prev_scene_stamps: k.prev_scene_stamps.clone(),
+            prev_bank_stamps: k.prev_bank_stamps.clone(),
+            bytes: 0,
+        });
+        out.bytes = out.compute_bytes();
+        (out.bytes <= MAX_BANK_BYTES).then_some(out)
+    }
+
+    fn swap_with_keep(&mut self, k: &mut PaintKeep, outgoing_key: u64) {
+        self.key = outgoing_key;
+        swap(&mut self.atlas_stamp, &mut k.atlas_stamp);
+        k.page_track.swap_prev_gens(&mut self.prev_gens);
+        swap(&mut self.prev_vp, &mut k.prev_vp);
+        swap(&mut self.prev_max_id, &mut k.prev_max_id);
+        swap(&mut self.has_marks, &mut k.has_marks);
+        swap(&mut self.prev_has_outlines, &mut k.prev_has_outlines);
+        swap(&mut self.prev_has_sticky, &mut k.prev_has_sticky);
+        swap(&mut self.prev_any_screen_box, &mut k.prev_any_screen_box);
+        swap(&mut self.prev_plain_own, &mut k.prev_plain_own);
+        swap(&mut self.prev_focus, &mut k.prev_focus);
+        swap(&mut self.prev_focus_flags, &mut k.prev_focus_flags);
+        swap(&mut self.prev_default_ring, &mut k.prev_default_ring);
+        swap(&mut self.prev_link_nodes, &mut k.prev_link_nodes);
+
+        swap(&mut self.prev, &mut k.prev);
+        swap(&mut self.prev_rec_extras, &mut k.prev_rec_extras);
+        swap(&mut self.prev_shift, &mut k.prev_shift);
+        swap(&mut self.prev_shift_origins, &mut k.prev_shift_origins);
+        swap(&mut self.instances, &mut k.instances);
+        swap(&mut self.marks, &mut k.marks);
+        swap(&mut self.hits, &mut k.hits);
+        swap(&mut self.wheel, &mut k.wheel);
+        swap(&mut self.overlay, &mut k.overlay);
+        swap(&mut self.help, &mut k.help);
+        swap(&mut self.drop, &mut k.drop);
+        swap(&mut self.drawn, &mut k.drawn);
+        swap(&mut self.drawn_scale, &mut k.drawn_scale);
+        swap(&mut self.seen, &mut k.seen);
+        swap(&mut self.inh, &mut k.inh);
+        swap(&mut self.inh_clips, &mut k.inh_clips);
+        swap(&mut self.inh_cold, &mut k.inh_cold);
+        swap(&mut self.inh_mods, &mut k.inh_mods);
+        swap(&mut self.sticky_frame, &mut k.sticky_frame);
+        swap(&mut self.prev_pages, &mut k.prev_pages);
+        swap(&mut self.prev_images, &mut k.prev_images);
+        swap(&mut self.prev_dot_cycles, &mut k.prev_dot_cycles);
+        swap(&mut self.prev_virtual_origins, &mut k.prev_virtual_origins);
+        swap(&mut self.prev_scene_stamps, &mut k.prev_scene_stamps);
+        swap(&mut self.prev_bank_stamps, &mut k.prev_bank_stamps);
+
+        self.bytes = self.compute_bytes();
+
+        // Keep side-table remap arrays sized to the newly swapped-in `prev` side tables.
+        k.clip_remap.clear();
+        k.clip_remap.resize(k.inh_clips.len(), 0);
+        k.cold_remap.clear();
+        k.cold_remap.resize(k.inh_cold.len(), 0);
+        k.shifted_cold_remap.clear();
+        k.shifted_cold_remap.resize(k.inh_cold.len(), ShiftedColdEntry::default());
+        k.mod_remap.clear();
+        k.mod_remap.resize(k.inh_mods.len(), 0);
+        k.origin_remap.clear();
+        k.origin_remap.resize(k.prev_shift_origins.len(), 0);
+        k.sticky_remap.clear();
+        k.sticky_remap.resize(k.sticky_frame.frames_len(), 0);
+        k.prev_nodes_gen = None;
+        k.fits_stamp = None;
+        k.old_identity_len = None;
+        k.end_nodes_gen = None;
+        k.base_cache = None;
+        k.prev_lifted_gen = None;
+        k.prev_paint_epoch = None;
+        k.cur_layer_order_gen = None;
+        k.same_layer_order = false;
+        k.lifted_stamp = None;
+        k.deferred_recs.clear();
+        k.deferred_recs_all = false;
+        k.deferred_recs_stamp = None;
+        k.clear_same_id_topo();
+        k.swapped_from_bank = true;
+    }
+}
+
+#[derive(Default)]
+#[doc(hidden)] pub struct PaintBank {
+    entries: VecDeque<Box<ParkedPaintFrame>>,
+    total_bytes: usize,
+    origin_stack: Vec<(usize, NodeId, [f64; 2])>,
+}
+
+impl PaintBank {
+    #[inline]
+    pub fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.entries = VecDeque::new();
+            self.total_bytes = 0;
+        }
+        self.origin_stack.clear();
+    }
+
+    #[inline]
+    pub fn shrink_scratch(&mut self, idle_rest: bool) {
+        self.origin_stack.clear();
+        if idle_rest || self.origin_stack.capacity() > 64 {
+            self.origin_stack = Vec::new();
+        }
+    }
+
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        self.total_bytes
+            .saturating_add(
+                self.entries.capacity().saturating_mul(std::mem::size_of::<Box<ParkedPaintFrame>>()),
+            )
+            .saturating_add(vb(&self.origin_stack))
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    pub fn frame_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn push(&mut self, entry: Box<ParkedPaintFrame>) {
+        if !ENABLED || entry.bytes > MAX_BANK_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_BANK_FRAMES
+            || self.total_bytes.saturating_add(entry.bytes) > MAX_BANK_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.entries.push_back(entry);
+    }
+
+    fn retain_compatible(&mut self, key: u64, atlas_stamp: (u64, u64, u64, u64)) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut removed = 0usize;
+        self.entries.retain(|e| {
+            let ok = e.key == key
+                && e.atlas_stamp.2 == atlas_stamp.2
+                && e.atlas_stamp.3 == atlas_stamp.3;
+            if !ok {
+                removed = removed.saturating_add(e.bytes);
+            }
+            ok
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed);
+    }
+}
+
+#[inline]
+fn count_sample_hits(samples: &[(usize, NodeId)], prev: &[PaintRec]) -> usize {
+    let allow_scan = prev.len() <= MAX_LINEAR_SCAN_NODES;
+    let mut hits = 0usize;
+    for &(idx, id) in samples {
+        if prev.get(idx).is_some_and(|r| r.id == id)
+            || (allow_scan && prev.iter().any(|r| r.id == id))
+        {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+/// Inspects a small strided sample of `nodes` against `k.prev`; when fewer than half match (e.g.
+/// a tab switch), swaps in the best-matching compatible snapshot from `k.bank` (or records the
+/// outgoing frame on a cold switch if it fits within `MAX_BANK_BYTES`).
+#[inline]
+pub fn maybe_swap_for_frame(
+    k: &mut PaintKeep,
+    nodes: &[Node],
+    key: u64,
+    atlas_stamp: (u64, u64, u64, u64),
+) {
+    if !ENABLED || nodes.len() < MIN_BANK_NODES || k.prev.len() < MIN_BANK_NODES {
+        return;
+    }
+    if k.key != Some(key) || k.prev_bank_stamps.len() != k.prev.len() {
+        return;
+    }
+    let n = nodes.len();
+    let step = (n / SAMPLE_COUNT).max(1);
+    let mut samples = [(0usize, NodeId(0)); SAMPLE_COUNT];
+    let mut count = 0usize;
+    let mut idx = step / 2;
+    while count < SAMPLE_COUNT && idx < n {
+        samples[count] = (idx, nodes[idx].id);
+        count += 1;
+        idx += step;
+    }
+    let samples = &samples[..count];
+    // Fast-path exact index match for steady same-tab frames (16 array loads).
+    if samples.iter().filter(|&&(i, id)| k.prev.get(i).is_some_and(|r| r.id == id)).count() * 2 >= count {
+        return;
+    }
+    let cur_hits = count_sample_hits(samples, &k.prev);
+    if cur_hits * 2 >= count {
+        return;
+    }
+    k.bank.retain_compatible(key, atlas_stamp);
+    let mut best: Option<(usize, usize)> = None;
+    for (bi, entry) in k.bank.entries.iter().enumerate() {
+        let hits = count_sample_hits(samples, &entry.prev);
+        if hits > cur_hits && hits >= 4 && best.is_none_or(|(_, bh)| hits > bh) {
+            best = Some((bi, hits));
+        }
+    }
+    if let Some((bi, _)) = best
+        && let Some(mut entry) = k.bank.entries.remove(bi)
+    {
+        k.bank.total_bytes = k.bank.total_bytes.saturating_sub(entry.bytes);
+        entry.swap_with_keep(k, key);
+        k.bank.push(entry);
+    } else if let Some(cloned) = ParkedPaintFrame::clone_from_keep(k, key) {
+        k.bank.push(cloned);
+    }
+}

@@ -99,6 +99,11 @@ struct RetainedKeepSlot {
 }
 
 impl RetainedKeepState {
+    #[inline]
+    #[doc(hidden)] pub fn has_cur(&self) -> bool { !self.cur_slots.is_empty() }
+    #[inline]
+    #[doc(hidden)] pub fn has_prev(&self) -> bool { !self.prev_slots.is_empty() }
+
     /// Swaps current-frame retained keep metadata into `prev_*` at the start of a new paint.
     #[cold] #[inline(never)] #[doc(hidden)] pub fn swap_impl(&mut self) {
         use std::mem::swap;

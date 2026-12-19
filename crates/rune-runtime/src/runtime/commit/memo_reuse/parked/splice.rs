@@ -98,7 +98,15 @@ fn splice_parked_nodes(
         n.id = pnode.id;
         n.path = path;
         n.taffy = slot;
-        n.epoch = crate::runtime::paint::state::next_epoch();
+        let keep_epoch = fast_ids
+            && pnode.epoch != 0
+            && n.input.is_none()
+            && !n.is_secure()
+            && !n.has_table_overflow()
+            && n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).is_none();
+        if !keep_epoch {
+            n.epoch = crate::runtime::paint::state::next_epoch();
+        }
         n.flags.set(types::NodeFlags::REBUILT, true);
         n.flags.set(types::NodeFlags::REPAINTED, true);
         match pnode.parent() {

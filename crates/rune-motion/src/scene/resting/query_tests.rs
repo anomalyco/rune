@@ -823,3 +823,68 @@ fn mixed_sibling_and_root_promotion_preserves_eager_bfs_order() {
     assert_scene_eq(&lazy, &eager, &roots_all, "mixed-roots-out-of-order-promote");
     assert_eq!(lazy.mutation_gen(), eager.mutation_gen());
 }
+
+
+#[test]
+fn presented_stationary_top_down_preserves_f64_active_origin_and_fails_closed() {
+    let delta = 2.0_f64.powi(-15);
+    let child_off = -1023.9921875_f32;
+    let build = |ox: f64| {
+        let mut s = Scene::new();
+        s.insert(NodeId(1), NodeSpec::new(Rect::new(0.0, 0.0, 100.0, 100.0)), Mount::Initial);
+        s.insert_lazy_resting(
+            NodeId(2),
+            Some(NodeId(1)),
+            None,
+            Rect::new(child_off, 0.0, 20.0, 10.0),
+            1.0,
+            Corners::ZERO,
+            Color::TRANSPARENT,
+            None,
+            false,
+            0.0,
+        );
+        s.frame_at(0.0);
+        let a = s.active_or_promote(NodeId(1)).expect("active parent");
+        assert!(s.is_resting(NodeId(2)), "child must stay in resting tier");
+        s.nodes[a].origin.x = ox as f32;
+        s.rests[a].origin_x = ox;
+        s.rests[a].rest_x = ox;
+        s.rests[a].moving = false;
+        (s, a)
+    };
+
+    let (mut s_hi, a_hi) = build(1024.0 + delta);
+    let (s_lo, _) = build(1024.0 - delta);
+    // Both f64 origins round to the exact same f32 bit pattern, yet remain distinct in f64.
+    assert_eq!((1024.0 + delta) as f32, (1024.0 - delta) as f32);
+    let (_, orig_hi, sz_hi) =
+        s_hi.presented_stationary_top_down(NodeId(1), None, [0.0, 0.0]).expect("active hi");
+    let (_, orig_lo, _) =
+        s_lo.presented_stationary_top_down(NodeId(1), None, [0.0, 0.0]).expect("active lo");
+    assert_ne!(orig_hi[0].to_bits(), orig_lo[0].to_bits(), "f64 active origin must not round through f32");
+    assert_eq!(sz_hi, [100.0, 100.0]);
+
+    let (p_hi, c_hi, c_sz) =
+        s_hi.presented_stationary_top_down(NodeId(2), Some(NodeId(1)), orig_hi).expect("child hi");
+    let (p_lo, c_lo, _) =
+        s_lo.presented_stationary_top_down(NodeId(2), Some(NodeId(1)), orig_lo).expect("child lo");
+    assert_ne!(c_hi[0].to_bits(), c_lo[0].to_bits());
+    assert_ne!(p_hi.rect.x.to_bits(), p_lo.rect.x.to_bits());
+    assert_eq!(c_sz, [20.0, 10.0]);
+
+    // Mismatched parent returns None immediately without walking ancestors.
+    assert!(s_hi.presented_stationary_top_down(NodeId(2), Some(NodeId(99)), orig_hi).is_none());
+    assert!(s_hi.presented_stationary_top_down(NodeId(1), Some(NodeId(99)), [0.0, 0.0]).is_none());
+
+    // Sub-snap rest != origin (even with moving == false) must fail closed.
+    s_hi.rests[a_hi].rest_x = s_hi.rests[a_hi].origin_x + 1e-6;
+    assert!(s_hi.presented_stationary_top_down(NodeId(1), None, [0.0, 0.0]).is_none());
+    assert!(s_hi.presented_stationary_top_down(NodeId(2), Some(NodeId(1)), orig_hi).is_none());
+    s_hi.rests[a_hi].rest_x = s_hi.rests[a_hi].origin_x;
+
+    // Active `moving == true` must fail closed.
+    s_hi.rests[a_hi].moving = true;
+    assert!(s_hi.presented_stationary_top_down(NodeId(1), None, [0.0, 0.0]).is_none());
+    assert!(s_hi.presented_stationary_top_down(NodeId(2), Some(NodeId(1)), orig_hi).is_none());
+}

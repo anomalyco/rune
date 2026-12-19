@@ -295,6 +295,9 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.cur_virtual_origins.clear();
         k.stepped_virtual_origins.clear();
         swap(&mut k.cur_scene_stamps, &mut k.prev_scene_stamps);
+        swap(&mut k.cur_bank_stamps, &mut k.prev_bank_stamps);
+        k.cur_bank_stamps.clear();
+        k.swapped_from_bank = false;
         let n_nodes = self.tree.nodes.len();
         #[cfg(any(test, feature = "test-helpers"))]
         let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));

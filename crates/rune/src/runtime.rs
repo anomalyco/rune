@@ -2806,6 +2806,8 @@ pub mod paint {
         use std::sync::atomic::{AtomicU32, Ordering};
         #[path = "paint/keep_atlas_tests.rs"]
         mod atlas_tests;
+        #[path = "paint/keep_bank_tests.rs"]
+        mod bank_tests;
         #[path = "paint/keep/layout_shift_tests.rs"]
         mod layout_shift_tests;
         #[path = "paint/keep/layout_shift_virtual_tests.rs"]

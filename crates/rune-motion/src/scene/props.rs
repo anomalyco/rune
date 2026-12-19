@@ -190,24 +190,27 @@ impl Scene {
     /// keep calling [`Self::is_resting`]. Evaluates `id`'s own last-presented state; call after
     /// [`Self::frame_at`] so ancestor mutations have cascaded.
     #[inline]
+    #[inline]
+    pub(in crate::scene) fn is_active_pose_settled(&self, i: usize, id: NodeId) -> bool {
+        let n = &self.nodes[i];
+        let r = &self.rests[i];
+        n.last.is_presented()
+            && !n.is_dirty()
+            && !n.is_retiring()
+            && !n.has_path()
+            && !n.ride_trailing()
+            && !n.has_ride_vertical()
+            && self.presence_resting(i)
+            && !r.moving
+            && r.origin_x == r.rest_x
+            && r.origin_y == r.rest_y
+            && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+    }
+
     pub fn is_pose_settled(&self, id: NodeId) -> bool {
         match self.slot_ref(id) {
             Some(SlotRef::Resting(_)) => true,
-            Some(SlotRef::Active(i)) => {
-                let n = &self.nodes[i];
-                let r = &self.rests[i];
-                n.last.is_presented()
-                    && !n.is_dirty()
-                    && !n.is_retiring()
-                    && !n.has_path()
-                    && !n.ride_trailing()
-                    && !n.has_ride_vertical()
-                    && self.presence_resting(i)
-                    && !r.moving
-                    && r.origin_x == r.rest_x
-                    && r.origin_y == r.rest_y
-                    && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
-            }
+            Some(SlotRef::Active(i)) => self.is_active_pose_settled(i, id),
             None => false,
         }
     }
