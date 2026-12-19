@@ -214,10 +214,10 @@ windows-media = ["media", "rune-media-av?/windows-media"]
 # so minimal builds avoid compiling `rune-audio`; those clips fail at once with
 # a clear message until enabled.
 ogg-audio = ["macos-media", "rune-media-av?/ogg-audio"]
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in
-# `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
-# native targets so minimal windows omit `rune-brotli` (and its 122 KB static dictionary);
-# browser `wasm32` always enables WOFF2 decoding for fetched web fonts.
+# Opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in `AppSpec::fonts`,
+# `FontConfig`, and `rune::text::{add_font, decode_woff2}` across all targets (native, WASI, and
+# browser `wasm32`). Off by default so minimal native and web builds omit `rune-brotli` (and its
+# 122,784-byte static RFC 7932 dictionary).
 woff2 = ["text-full", "rune-text/woff2"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings in `rune-image` (`from_url.js`) and
 # `rune-text` (`platform_text.js`, `fonts/collate/web.js`, `raster/browser_platform.js`,

@@ -86,13 +86,24 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
             .find(|l| l.trim_start().starts_with("wasm-bindgen = {"))
             .expect("missing wasm32 dependency `wasm-bindgen = {` in rune-text-fonts");
         assert!(wb_line.contains("optional = true"), "wasm-bindgen must be optional: {wb_line}");
-        let brotli_line = fonts_browser
-            .lines()
-            .find(|l| l.trim_start().starts_with("rune-brotli = {"))
-            .expect("missing non-optional wasm32 dependency `rune-brotli = {` in rune-text-fonts");
         assert!(
-            !brotli_line.contains("optional = true"),
-            "wasm32 dependency `rune-brotli` must remain non-optional in rune-text-fonts: {brotli_line}"
+            !fonts_browser
+                .lines()
+                .any(|l| l.trim_start().starts_with("rune-brotli = {") && !l.contains("optional = true")),
+            "wasm32 must not declare non-optional `rune-brotli` in rune-text-fonts"
+        );
+        assert!(
+            fonts_manifest.lines().any(|l| l.trim_start() == r#"woff2 = ["dep:rune-brotli"]"#),
+            "feature `woff2` must gate optional `rune-brotli` in crates/rune-text-fonts/Cargo.toml"
+        );
+        let brotli_lines: Vec<&str> = fonts_manifest
+            .lines()
+            .filter(|l| l.trim_start().starts_with("rune-brotli = {"))
+            .collect();
+        assert!(!brotli_lines.is_empty(), "missing optional `rune-brotli` in rune-text-fonts");
+        assert!(
+            brotli_lines.iter().all(|l| l.contains("optional = true")),
+            "every `rune-brotli` dependency must be optional in rune-text-fonts: {brotli_lines:?}"
         );
     }
 

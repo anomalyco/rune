@@ -101,10 +101,9 @@ icons = ["text-full", "rune-text-raster?/icons"]
 # restricted colour SVG icons synchronously via native Canvas 2D (`Path2D` + 2D context) driven by
 # `rune-svg`.
 svg = ["text-full", "icons", "rune-image/svg", "rune-svg/svg", "rune-text-raster/svg"]
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli`.
-# Off by default on native targets so minimal windows omit `rune-brotli` (and its
-# 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
-# enables WOFF2 decoding for fetched web fonts.
+# Opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` across all targets (native,
+# WASI, and browser `wasm32`). Off by default so minimal native and web builds omit `rune-brotli`
+# (and its 122,784-byte static RFC 7932 dictionary) and WOFF2 table reconstruction.
 woff2 = ["text-full", "rune-text-fonts/woff2"]
 # No-op compatibility feature alias retained after migrating from `skrifa` to `rune-font` (DEP-6).
 # `text-full` provides TrueType v40 hinting (`SmoothLcd`/`Vertical`) and light vertical

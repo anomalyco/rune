@@ -26,10 +26,10 @@ embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
 embedded-mono = []
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli`.
-# Off by default on native targets so minimal windows omit `rune-brotli` (and its
-# 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
-# enables WOFF2 decoding for fetched web fonts.
+# Opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` across all targets (native,
+# WASI, and browser `wasm32`). Off by default so minimal native and web builds serving SFNT
+# (`.ttf`/`.otf`/`.ttc`) omit `rune-brotli` (and its 122,784-byte static RFC 7932 dictionary) and
+# WOFF2 table reconstruction.
 woff2 = ["dep:rune-brotli"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js` and
 # `fonts/collate/web.js`). Off (for example with `default-features = false`), `rune-text-fonts`
@@ -40,6 +40,8 @@ test-hooks = []
 
 [dependencies]
 procwatch = { workspace = true }
+# Optional across all targets (enabled by the opt-in `woff2` feature).
+rune-brotli = { workspace = true, default-features = false, optional = true }
 rune-core = { workspace = true }
 rune-font = { workspace = true }
 rune-text-types = { workspace = true }
@@ -47,16 +49,11 @@ rune-text-types = { workspace = true }
 rune-unicode = { workspace = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-# Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
-# links it unconditionally below for fetched WOFF2 web fonts.
-rune-brotli = { workspace = true, default-features = false, optional = true }
 # Optional on native and WASI targets (enabled by `embedded-sans`) for lazy inflation of bundled
 # Inter `.ttf.deflate` faces; browser `wasm32` embeds uncompressed cut-Inter faces instead.
 rune-deflate = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-# Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
-rune-brotli = { workspace = true, default-features = false }
 wasm-bindgen = { workspace = true, optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

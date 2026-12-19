@@ -129,7 +129,7 @@ fn registry_batch_deduplicates_and_skips_invalid_faces() {
     assert_eq!(reg.faces.len(), 2);
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 #[test]
 fn registry_decodes_woff2_deduplicates_and_rejects_oversized_or_corrupt_woff2() {
     let mut reg = Registry::default();
@@ -151,9 +151,9 @@ fn registry_decodes_woff2_deduplicates_and_rejects_oversized_or_corrupt_woff2() 
     assert_eq!(reg.faces.len(), 1);
 }
 
-#[cfg(not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(not(feature = "woff2"))]
 #[test]
-fn registry_skips_woff2_when_native_woff2_feature_is_disabled() {
+fn registry_skips_woff2_when_woff2_feature_is_disabled() {
     let mut reg = Registry::default();
     assert_eq!(reg.add_with_limit(Arc::from(GEIST_WOFF2), MAX_FONT_BYTES), (Vec::new(), false));
     assert_eq!(reg.faces.len(), 0);
@@ -653,7 +653,7 @@ fn decode_owned_face_to_blob_handles_sfnt_limits_and_corrupt_woff2() {
     assert!(crate::fonts::full_faces::decode_owned_face_to_blob(b"wOF2corrupt".to_vec(), MAX_FONT_BYTES).is_none());
 }
 
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(feature = "woff2")]
 #[test]
 fn decode_owned_face_to_blob_matches_decoded_woff2_fixture() {
     let expected = crate::decode_woff2(GEIST_WOFF2).expect("GEIST_WOFF2 decodes cleanly");
