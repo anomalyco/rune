@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 
 use crate::CliError;
@@ -294,8 +295,85 @@ pub fn stage_msix_dir(
 /// XML namespace for Windows App Installer (`.appinstaller`) feed files (Windows 10 1903+).
 pub const APPINSTALLER_XMLNS: &str = "http://schemas.microsoft.com/appx/appinstaller/2018";
 
+fn validate_appinstaller_port(url: &str, port_str: &str) -> Result<(), CliError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': invalid port '{port_str}'"
+        )));
+    }
+    let port = port_str.parse::<u16>().unwrap_or(0);
+    if port == 0 {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': port '{port_str}' must be between 1 and 65535"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_appinstaller_authority(url: &str, authority: &str) -> Result<(), CliError> {
+    if authority.is_empty() {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': URI must include a host"
+        )));
+    }
+    if authority.contains('@') {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': URI must not contain userinfo (`@`)"
+        )));
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((addr, rest)) = after_open.split_once(']') else {
+            return Err(usage_fmt(format_args!(
+                "invalid `--appinstaller-url` '{url}': unclosed IPv6 host bracket"
+            )));
+        };
+        if addr.parse::<Ipv6Addr>().is_err() {
+            return Err(usage_fmt(format_args!(
+                "invalid `--appinstaller-url` '{url}': invalid IPv6 host '[{addr}]'"
+            )));
+        }
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return Err(usage_fmt(format_args!(
+                    "invalid `--appinstaller-url` '{url}': unexpected characters after IPv6 host"
+                )));
+            };
+            validate_appinstaller_port(url, port_str)?;
+        }
+        return Ok(());
+    }
+    let (host, port_str) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': URI must include a host"
+        )));
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        || host.starts_with('.')
+        || host.contains("..")
+    {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': invalid host '{host}'"
+        )));
+    }
+    if let Some(port_str) = port_str {
+        validate_appinstaller_port(url, port_str)?;
+    }
+    Ok(())
+}
+
 /// Validates an `--appinstaller-url` value and returns its trimmed `http://` or `https://` URI.
 pub fn validate_appinstaller_url(raw: &str) -> Result<&str, CliError> {
+    if let Some(byte) = raw.bytes().find(|&b| b <= 0x1f || b == 0x7f) {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url`: contains disallowed control character 0x{byte:02X}"
+        )));
+    }
     validate_single_line_text("appinstaller-url", raw)?;
     let trimmed = raw.trim();
     if trimmed.chars().any(char::is_whitespace) {
@@ -315,11 +393,10 @@ pub fn validate_appinstaller_url(raw: &str) -> Result<&str, CliError> {
         )));
     }
     let after_scheme = &trimmed[scheme_pos + 3..];
-    if after_scheme.is_empty() || after_scheme.starts_with(['/', '?', '#', ':']) {
-        return Err(usage_fmt(format_args!(
-            "invalid `--appinstaller-url` '{trimmed}': URI must include a host"
-        )));
-    }
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    validate_appinstaller_authority(trimmed, &after_scheme[..authority_end])?;
     Ok(trimmed)
 }
 

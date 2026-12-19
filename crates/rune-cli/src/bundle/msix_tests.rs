@@ -268,6 +268,32 @@ fn escapes_xml_special_chars_and_rejects_invalid_appinstaller_urls() {
         "https://releases.example.test/cr\rbreak",
         "https://releases.example.test/nul\0byte",
         "https://releases.example.test/ctrl\x01char",
+        "https://releases.example.test/del\x7fchar",
+        "\thttps://example.com/app.appinstaller",
+        "https://example.com/app.appinstaller\t",
+        "\nhttps://example.com/app.appinstaller",
+        "\rhttps://example.com/app.appinstaller",
+        "\x1fhttps://example.com/app.appinstaller",
+        "\x7fhttps://example.com/app.appinstaller",
+        "https://@/feed",
+        "https://@example.com/feed",
+        "https://user@/feed",
+        "https://user@example.com/feed",
+        "https://host:invalid/feed",
+        "https://host:/feed",
+        "https://host:0/feed",
+        "https://host:65536/feed",
+        "https://host:+443/feed",
+        "https://host:80:443/feed",
+        "https://[broken/feed",
+        "https://[]/feed",
+        "https://[not-ipv6]/feed",
+        "https://[::1]extra/feed",
+        "https://[::1]:0/feed",
+        "https://host]/feed",
+        "https://2001:db8::1/feed",
+        "https://./feed",
+        "https://example..com/feed",
     ] {
         assert!(
             validate_appinstaller_url(bad).is_err(),
@@ -278,6 +304,19 @@ fn escapes_xml_special_chars_and_rejects_invalid_appinstaller_urls() {
     assert_eq!(
         validate_appinstaller_url("  http://127.0.0.1:8080/rel  ").expect("trimmed http url"),
         "http://127.0.0.1:8080/rel"
+    );
+    assert_eq!(
+        validate_appinstaller_url("https://[::1]/feed").expect("ipv6 url"),
+        "https://[::1]/feed"
+    );
+    assert_eq!(
+        validate_appinstaller_url("https://[::1]:8443/feed").expect("ipv6 port url"),
+        "https://[::1]:8443/feed"
+    );
+    assert_eq!(
+        validate_appinstaller_url("https://releases.example.test:65535/stable")
+            .expect("max port url"),
+        "https://releases.example.test:65535/stable"
     );
 }
 

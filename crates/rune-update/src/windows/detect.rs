@@ -4,7 +4,7 @@ use std::mem;
 use std::ptr;
 
 use rune_win32::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, WIN32_ERROR};
-use rune_win32::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use rune_win32::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use rune_win32::core::PWSTR;
 
 pub use crate::policy::{
@@ -26,10 +26,11 @@ type GetCurrentPackageFullNameFn = unsafe extern "system" fn(*mut u32, PWSTR) ->
 /// where MSIX/AppX package identity does not exist).
 #[allow(unsafe_code)]
 fn query_current_package_full_name_status() -> Option<u32> {
-    // SAFETY: `b"kernel32.dll\0"` is a static NUL-terminated ASCII module name. `kernel32.dll` is
-    // permanently mapped in every Win32 process, and `GetModuleHandleA` does not increment its
-    // reference count, so the returned handle must not be passed to `FreeLibrary`.
-    let module = unsafe { GetModuleHandleA(b"kernel32.dll\0".as_ptr()) };
+    // SAFETY: `rune_win32::core::w!("kernel32.dll")` is a static NUL-terminated UTF-16 module
+    // name. `kernel32.dll` is permanently mapped in every Win32 process, and `GetModuleHandleW`
+    // does not increment its reference count, so the returned handle must not be passed to
+    // `FreeLibrary`.
+    let module = unsafe { GetModuleHandleW(rune_win32::core::w!("kernel32.dll")) };
     if module.is_null() {
         return None;
     }
