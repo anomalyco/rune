@@ -200,7 +200,7 @@ impl RuntimeCore {
         // mutations through `Runtime::scene`) occurred since then.
         let assume_old_present = prev_summary_valid
             && !culled_any
-            && scratch.last_apply_scene_gen == Some(self.scene.mutation_gen());
+            && scratch.last_apply_scene_gen == Some(self.scene.presence_gen());
         let mut flying_idx = flying::FlyingIndex::new(&self.motion.flying);
         let mut skip_spans = std::mem::take(&mut self.commit.memo_reuse.skip_scratch);
         self.commit.clean_apply_spans_with_summary(
@@ -214,13 +214,12 @@ impl RuntimeCore {
         let unseen = self.unseen_before_and_after(&nodes, &skip_spans, unseen_needed, next_summary.flags.has_non_preorder(), &mut scratch.unseen, &mut scratch.old_finder);
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && !matches!(kind, relayout::CommitKind::Relayout) {
-            let has_unkeyed_abs = cfg!(debug_assertions)
-                || self.commit.key_diagnostics.warnings.is_some()
-                || unkeyed::has_unkeyed_abs(&next_summary, &nodes, &taffy);
-            unkeyed::check_unkeyed_shifts_with_abs(
+            let old_preorder = prev_summary_valid && !scratch.prev_summary.flags.has_non_preorder();
+            unkeyed::check_unkeyed_shifts_with_summary(
                 &self.tree.nodes[..old_present_len], &nodes, &memo_reused, &self.tree.node_index, &taffy,
                 &mut self.commit.key_diagnostics.warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
-                &mut scratch.unkeyed_touched, &mut unkeyed_snap, has_unkeyed_abs,
+                &mut scratch.unkeyed_touched, &mut unkeyed_snap,
+                &next_summary.unkeyed_out_of_flow, !next_summary.flags.has_non_preorder(), old_preorder,
             );
         }
         // `El::matched` elements of this tree: (id, index, newly mounted).
@@ -741,7 +740,7 @@ impl RuntimeCore {
         }
 
         // Scroll viewports: a new sticky viewport opens at the end.
-        scan::sync_scroll_viewports(&mut self.scroll.scrolls, &nodes, &next_summary.scroll, &concealed, self.viewport, tx);
+        scan::sync_scroll_viewports(&mut self.scroll.scrolls, &nodes, &next_summary.scroll, &next_summary.growth, next_summary.flags.has_non_preorder(), &concealed, self.viewport, tx);
         if let Some(ts) = self.pointer.touch_scroll()
             && next_summary.scroll.iter().any(|&si| nodes[si].id == ts.id() && nodes[si].hidden())
         {

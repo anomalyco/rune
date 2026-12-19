@@ -48,6 +48,7 @@ impl Scene {
                     &mut self.presences,
                     &self.transitions,
                     &mut self.exiting,
+                    &mut self.presence_gen,
                     idx,
                     PhaseEvent::Settle,
                 );
@@ -85,6 +86,7 @@ impl Scene {
                 &mut self.presences,
                 &self.transitions,
                 &mut self.exiting,
+                &mut self.presence_gen,
                 idx,
                 PhaseEvent::Faded { p: presence },
             );

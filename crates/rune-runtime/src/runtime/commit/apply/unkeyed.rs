@@ -226,6 +226,109 @@ impl<'a> SkipRanges<'a> {
             }
         }
     }
+
+    fn for_each_sorted_outside(&self, sorted: &[usize], mut f: impl FnMut(usize)) {
+        match self {
+            Self::Inline { reused, old_len, new_len, use_old } => {
+                let mut cur = 0usize;
+                for &i in sorted {
+                    while cur < reused.len() {
+                        let s = &reused[cur];
+                        if !Self::active(s, *old_len, *new_len) {
+                            cur += 1;
+                            continue;
+                        }
+                        let end = (if *use_old { s.old_start } else { s.new_start }) + s.len;
+                        if end <= i {
+                            cur += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(s) = reused.get(cur) {
+                        let start = if *use_old { s.old_start } else { s.new_start };
+                        if i > start && i < start + s.len {
+                            continue;
+                        }
+                    }
+                    f(i);
+                }
+            }
+            Self::Sorted(ranges) => {
+                let mut cur = 0usize;
+                for &i in sorted {
+                    while cur < ranges.len() && ranges[cur].1 <= i {
+                        cur += 1;
+                    }
+                    if ranges.get(cur).is_some_and(|&(lo, hi)| i >= lo && i < hi) {
+                        continue;
+                    }
+                    f(i);
+                }
+            }
+        }
+    }
+
+    /// Visits non-skipped indices in `start..len` until `f` returns `false`, advancing `cur`
+    /// monotonically across calls. Returns the stopping index (or `len`).
+    fn for_each_in_range(
+        &self,
+        start: usize,
+        len: usize,
+        cur: &mut usize,
+        mut f: impl FnMut(usize) -> bool,
+    ) -> usize {
+        let mut i = start;
+        match self {
+            Self::Inline { reused, old_len, new_len, use_old } => {
+                while i < len {
+                    while *cur < reused.len() {
+                        let s = &reused[*cur];
+                        if !Self::active(s, *old_len, *new_len) {
+                            *cur += 1;
+                            continue;
+                        }
+                        let end = (if *use_old { s.old_start } else { s.new_start }) + s.len;
+                        if end <= i {
+                            *cur += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(s) = reused.get(*cur) {
+                        let s_start = if *use_old { s.old_start } else { s.new_start };
+                        if i > s_start && i < s_start + s.len {
+                            i = s_start + s.len;
+                            continue;
+                        }
+                    }
+                    if !f(i) {
+                        return i;
+                    }
+                    i += 1;
+                }
+            }
+            Self::Sorted(ranges) => {
+                while i < len {
+                    while *cur < ranges.len() && ranges[*cur].1 <= i {
+                        *cur += 1;
+                    }
+                    if let Some(&(lo, hi)) = ranges.get(*cur)
+                        && i >= lo
+                        && i < hi
+                    {
+                        i = hi;
+                        continue;
+                    }
+                    if !f(i) {
+                        return i;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        len
+    }
 }
 
 /// Detects parents whose unkeyed child count changed since the previous commit:
@@ -304,6 +407,7 @@ struct UnkeyedScratch {
     seen_unkeyed: HashMap<usize, u32>,
     parent_warned: HashSet<usize>,
     abs_candidates: Vec<usize>,
+    abs_counts: Vec<(usize, u32, u32)>,
 }
 
 impl UnkeyedScratch {
@@ -312,6 +416,7 @@ impl UnkeyedScratch {
         self.seen_unkeyed.clear();
         self.parent_warned.clear();
         self.abs_candidates.clear();
+        self.abs_counts.clear();
         if self.old_by_id.capacity() > 256 {
             self.old_by_id.shrink_to(256);
         }
@@ -323,6 +428,9 @@ impl UnkeyedScratch {
         }
         if self.abs_candidates.capacity() > 128 {
             self.abs_candidates.shrink_to(128);
+        }
+        if self.abs_counts.capacity() > 128 {
+            self.abs_counts.shrink_to(128);
         }
     }
 }
@@ -366,6 +474,290 @@ thread_local! {
     );
 }
 
+#[inline]
+fn find_parent_slot(abs_counts: &[(usize, u32, u32)], p: usize) -> Option<usize> {
+    if abs_counts.len() == 1 {
+        (abs_counts[0].0 == p).then_some(0)
+    } else {
+        abs_counts.binary_search_by_key(&p, |&(pk, _, _)| pk).ok()
+    }
+}
+
+/// Sparse release-build entry point driven by `TreeScanSummary::unkeyed_out_of_flow`.
+#[cfg(any(test, feature = "test-helpers"))]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn check_unkeyed_shifts_release_sparse(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    node_index: &NodeIndex,
+    taffy: &LayoutEngine,
+    old_unkeyed: &mut Vec<u32>,
+    new_unkeyed: &mut Vec<u32>,
+    snap: &mut Vec<bool>,
+    unkeyed_out_of_flow: &[usize],
+    new_preorder: bool,
+    old_preorder: bool,
+) {
+    let mut touched = Vec::new();
+    check_unkeyed_shifts_release_inner(
+        old_nodes,
+        nodes,
+        reused,
+        node_index,
+        taffy,
+        old_unkeyed,
+        new_unkeyed,
+        &mut touched,
+        snap,
+        unkeyed_out_of_flow,
+        new_preorder,
+        old_preorder,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn check_unkeyed_shifts_with_summary(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    node_index: &NodeIndex,
+    taffy: &LayoutEngine,
+    key_warnings: &mut Option<Vec<String>>,
+    old_unkeyed: &mut Vec<u32>,
+    new_unkeyed: &mut Vec<u32>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+    unkeyed_out_of_flow: &[usize],
+    new_preorder: bool,
+    old_preorder: bool,
+) {
+    let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
+    if !check_warn {
+        check_unkeyed_shifts_release_inner(
+            old_nodes,
+            nodes,
+            reused,
+            node_index,
+            taffy,
+            old_unkeyed,
+            new_unkeyed,
+            touched,
+            snap,
+            unkeyed_out_of_flow,
+            new_preorder,
+            old_preorder,
+        );
+        return;
+    }
+    check_unkeyed_shifts_inner(
+        old_nodes,
+        nodes,
+        reused,
+        node_index,
+        taffy,
+        key_warnings,
+        old_unkeyed,
+        new_unkeyed,
+        touched,
+        snap,
+        true,
+        true,
+    );
+}
+
+/// Release fast path (`!check_warn`): filters `unkeyed_out_of_flow` against `new_skip` first so
+/// unkeyed `Position::Absolute` nodes inside reused subtrees return immediately without touching
+/// `old_nodes`, `nodes`, or the per-node count buffers. When non-skipped candidates remain and
+/// their parents stayed in place in preorder trees, counts unkeyed children only inside those
+/// unique parent subtrees (skipping reused interiors) instead of scanning the full tree.
+#[allow(clippy::too_many_arguments)]
+fn check_unkeyed_shifts_release_inner(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    node_index: &NodeIndex,
+    taffy: &LayoutEngine,
+    old_unkeyed: &mut Vec<u32>,
+    new_unkeyed: &mut Vec<u32>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+    unkeyed_out_of_flow: &[usize],
+    new_preorder: bool,
+    old_preorder: bool,
+) {
+    snap.clear();
+    if old_nodes.is_empty() || nodes.is_empty() || unkeyed_out_of_flow.is_empty() {
+        return;
+    }
+    let new_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), false);
+    let need_fallback = UNKEYED_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.abs_candidates.clear();
+        sc.abs_counts.clear();
+        new_skip.for_each_sorted_outside(unkeyed_out_of_flow, |i| {
+            let Some(n) = nodes.get(i) else { return };
+            if n.parent().is_some_and(|p| p < nodes.len())
+                && n.key.is_none()
+                && !n.in_flow()
+                && taffy.style(n.taffy).position() == Position::Absolute
+            {
+                sc.abs_candidates.push(i);
+            }
+        });
+        if sc.abs_candidates.is_empty() {
+            sc.reset();
+            return false;
+        }
+        let UnkeyedScratch { old_by_id, abs_candidates, abs_counts, .. } = &mut *sc;
+        for &i in abs_candidates.iter() {
+            if let Some(p) = nodes[i].parent() {
+                abs_counts.push((p, 0, 0));
+            }
+        }
+        if abs_counts.len() > 1 {
+            rune_core::sort::small_sort_unstable_by(abs_counts, |a, b| a.0 < b.0);
+            abs_counts.dedup_by_key(|entry| entry.0);
+        }
+        let all_in_place = new_preorder
+            && old_preorder
+            && abs_counts
+                .iter()
+                .all(|&(p, _, _)| old_nodes.get(p).is_some_and(|o| o.id == nodes[p].id));
+        if !all_in_place {
+            sc.reset();
+            return true;
+        }
+        let old_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), true);
+        // Count old unkeyed direct children for each candidate parent (skipping reused interiors
+        // and skipping parents nested inside an already-scanned ancestor).
+        let mut scanned_end = 0usize;
+        let mut old_cur = 0usize;
+        let mut idx = 0usize;
+        while idx < abs_counts.len() {
+            let root_p = abs_counts[idx].0;
+            idx += 1;
+            if root_p < scanned_end {
+                continue;
+            }
+            scanned_end = old_skip.for_each_in_range(root_p + 1, old_nodes.len(), &mut old_cur, |o| {
+                let old = &old_nodes[o];
+                let Some(op) = old.parent() else { return false };
+                if op < root_p {
+                    return false;
+                }
+                if let Some(slot) = find_parent_slot(abs_counts, op)
+                    && old_is_unkeyed(old, nodes, node_index)
+                {
+                    abs_counts[slot].1 = abs_counts[slot].1.saturating_add(1);
+                }
+                true
+            });
+        }
+        if abs_counts.iter().all(|&(_, oc, _)| oc == 0) {
+            sc.reset();
+            return false;
+        }
+        // Count new unkeyed direct children only for parents that had `oc > 0`.
+        let mut scanned_end = 0usize;
+        let mut new_cur = 0usize;
+        let mut idx = 0usize;
+        while idx < abs_counts.len() {
+            let (root_p, oc, _) = abs_counts[idx];
+            idx += 1;
+            if oc == 0 || root_p < scanned_end {
+                continue;
+            }
+            scanned_end = new_skip.for_each_in_range(root_p + 1, nodes.len(), &mut new_cur, |j| {
+                let n = &nodes[j];
+                let Some(parent) = n.parent() else { return false };
+                if parent < root_p {
+                    return false;
+                }
+                if n.key.is_none()
+                    && let Some(slot) = find_parent_slot(abs_counts, parent)
+                    && abs_counts[slot].1 > 0
+                {
+                    abs_counts[slot].2 = abs_counts[slot].2.saturating_add(1);
+                }
+                true
+            });
+        }
+        let need_diff = abs_counts.iter().any(|&(_, oc, nc)| oc > 0 && nc > 0 && oc != nc);
+        if need_diff {
+            old_by_id.clear();
+            let mut scanned_end = 0usize;
+            let mut old_cur = 0usize;
+            let mut idx = 0usize;
+            while idx < abs_counts.len() {
+                let (root_p, oc, nc) = abs_counts[idx];
+                idx += 1;
+                if oc == 0 || nc == 0 || oc == nc || root_p < scanned_end {
+                    continue;
+                }
+                scanned_end = old_skip.for_each_in_range(root_p + 1, old_nodes.len(), &mut old_cur, |o| {
+                    let old = &old_nodes[o];
+                    let Some(op) = old.parent() else { return false };
+                    if op < root_p {
+                        return false;
+                    }
+                    if let Some(slot) = find_parent_slot(abs_counts, op) {
+                        let (_, poc, pnc) = abs_counts[slot];
+                        if poc > 0 && pnc > 0 && poc != pnc && old_is_unkeyed(old, nodes, node_index) {
+                            old_by_id.insert(old.id, o);
+                        }
+                    }
+                    true
+                });
+            }
+            if !old_by_id.is_empty() {
+                for &i in abs_candidates.iter() {
+                    let n = &nodes[i];
+                    let Some(p) = n.parent() else { continue };
+                    let Some(slot) = find_parent_slot(abs_counts, p) else { continue };
+                    let (_, oc, nc) = abs_counts[slot];
+                    if oc == 0 || nc == 0 || oc == nc {
+                        continue;
+                    }
+                    let Some(&o) = old_by_id.get(&n.id) else { continue };
+                    let old = &old_nodes[o];
+                    if old
+                        .parent()
+                        .and_then(|op| old_nodes.get(op))
+                        .is_none_or(|op| op.id != nodes[p].id)
+                    {
+                        continue;
+                    }
+                    if old.local != n.local {
+                        if snap.is_empty() {
+                            snap.resize(nodes.len(), false);
+                        }
+                        snap[i] = true;
+                    }
+                }
+            }
+        }
+        sc.reset();
+        false
+    });
+    if need_fallback {
+        let mut no_warnings = None;
+        check_unkeyed_shifts_inner(
+            old_nodes,
+            nodes,
+            reused,
+            node_index,
+            taffy,
+            &mut no_warnings,
+            old_unkeyed,
+            new_unkeyed,
+            touched,
+            snap,
+            false,
+            true,
+        );
+    }
+}
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn check_unkeyed_shifts_with_abs(
     old_nodes: &[Node],
@@ -491,6 +883,7 @@ fn check_unkeyed_shifts_inner(
                 seen_unkeyed,
                 parent_warned,
                 abs_candidates,
+                ..
             } = &mut *sc;
             old_by_id.clear();
             old_skip.for_each_index(old_nodes.len(), |o| {
