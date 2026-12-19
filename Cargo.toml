@@ -88,6 +88,7 @@ members = [
     "crates/rune-wayland",
     "crates/rune-webp",
     "crates/rune-wgsl",
+    "crates/rune-wgsl-gpu",
     "crates/rune-win-com",
     "crates/rune-win32",
     "crates/rune-window",
@@ -197,6 +198,7 @@ default-members = [
     "crates/rune-perf",
     "crates/rune-perf-monitor",
     "crates/rune-layout",
+    "crates/rune-wgsl-gpu",
     "crates/rune-win-com",
     "crates/rune-window",
     "crates/rune-x11",
@@ -295,6 +297,7 @@ rune-vk-ffi = { path = "crates/rune-vk-ffi" }
 rune-wayland = { path = "crates/rune-wayland", default-features = false }
 rune-webp = { path = "crates/rune-webp" }
 rune-wgsl = { path = "crates/rune-wgsl" }
+rune-wgsl-gpu = { path = "crates/rune-wgsl-gpu", default-features = false }
 rune-win-com = { path = "crates/rune-win-com" }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
