@@ -267,9 +267,13 @@ fn evaluate_edge(
             let (fill, op) = if strength >= 1.0 {
                 (edge.backdrop_fill, 1.0)
             } else {
-                (edge.backdrop_fill.map(|c| c * strength), strength)
+                // Match `rune_runtime::runtime::scroll::edge::partial_linear`'s `0.995` offset
+                // clamp (`eff_strength = 1.0 - min(1.0 - strength, 0.995)`).
+                let eff_strength = 1.0 - (1.0 - strength).min(0.995);
+                (edge.backdrop_fill.map(|c| c * eff_strength), eff_strength)
             };
-            (fill, op, w_nom_px, -w_nom_px)
+            let band_w = w_nom_px.min(65504.0 * op);
+            (fill, op, band_w, -band_w)
         } else {
             // Smoothstep complement: `1 - smoothstep(offset + (1 - offset) * u) = smoothstep((W - d) / w_eff)`
             // with `w_eff = W / (1 - offset)`, keeping `origin` flush with the band's interior edge (`off_u = 0`).

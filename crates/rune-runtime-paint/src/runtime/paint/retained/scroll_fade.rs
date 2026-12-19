@@ -6,8 +6,10 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
+mod overlap;
+
 use rune_motion::snap::grid;
-use rune_paint::{Instance, Kind, shader_consts::CONTINUOUS_K};
+use rune_paint::{Instance, Kind, layer_blur_sigma, shader_consts::CONTINUOUS_K};
 
 use crate::el::{ScrollAxes, StickyEdge};
 use crate::present::{
@@ -40,12 +42,12 @@ pub fn is_certifiable_root_scroll_fade(node: &Node) -> bool {
 }
 
 #[inline]
-fn all_finite(a: [f32; 4]) -> bool {
+pub(super) fn all_finite(a: [f32; 4]) -> bool {
     a.iter().all(|v| v.is_finite())
 }
 
 #[inline]
-fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+pub(super) fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[2] > b[0] && a[0] < b[2] && a[3] > b[1] && a[1] < b[3]
 }
 
@@ -156,32 +158,127 @@ fn is_flat_opaque_covering_rect(inst: &Instance, band: [f32; 4]) -> bool {
         && !(bl > 0.0 && bx0 < rx0 + bl && by1 > ry1 - bl)
 }
 
+const MAX_PREFIX_LAYER_DEPTH: usize = 32;
+pub(super) const OVERLAP_EPS_PX: f32 = 1e-3;
+
+#[inline]
+pub(super) fn union_rect(dst: &mut Option<[f32; 4]>, r: [f32; 4]) {
+    if r[2] > r[0] && r[3] > r[1] {
+        *dst = Some(match *dst {
+            Some(e) => [e[0].min(r[0]), e[1].min(r[1]), e[2].max(r[2]), e[3].max(r[3])],
+            None => r,
+        });
+    }
+}
+
 /// Reverse-scans `prefix` (`self.instances[..inst_start]`) across the integer-aligned device-pixel
 /// fade band `band`, returning the verbatim `Instance::fill` of the topmost overlapping instance
-/// iff it is a flat opaque `Kind::Rect` covering `band` clear of borders, gradients, slants, fades,
-/// and `CONTINUOUS_K * |radii| + 1.0` corner cutouts, with no translucent/image/shadow/text/layer
-/// instance overlapping `band` above it.
+/// iff it is a flat opaque `Kind::Rect` at `layer_depth == 0` covering `band` clear of borders,
+/// gradients, slants, fades, and `CONTINUOUS_K * |radii| + 1.0` corner cutouts, with no
+/// translucent/image/shadow/text/layer instance (including any child or blur/filter expansion
+/// inside a `Kind::Layer` scope) overlapping `band` above it.
 #[doc(hidden)]
 pub fn certify_prefix_backdrop_fill(prefix: &[Instance], band: [f32; 4]) -> Option<[f32; 4]> {
-    if !all_finite(band) || !(band[2] > band[0] && band[3] > band[1]) {
+    certify_prefix_backdrop_fill_at(prefix, band).map(|(fill, _)| fill)
+}
+
+fn certify_prefix_backdrop_fill_at(prefix: &[Instance], band: [f32; 4]) -> Option<([f32; 4], usize)> {
+    if !all_finite(band) || band[2] <= band[0] || band[3] <= band[1] {
         return None;
     }
-    let mut layer_depth = 0usize;
-    for inst in prefix.iter().rev() {
+    let mut stack: [Option<[f32; 4]>; MAX_PREFIX_LAYER_DEPTH] = [None; MAX_PREFIX_LAYER_DEPTH];
+    let mut depth = 0usize;
+    for (idx, inst) in prefix.iter().enumerate().rev() {
         let kind = inst.kind()?;
         match kind {
             Kind::LayerEnd => {
-                layer_depth += 1;
+                if depth >= MAX_PREFIX_LAYER_DEPTH {
+                    return None;
+                }
+                stack[depth] = None;
+                depth += 1;
                 continue;
             }
             Kind::Layer => {
-                layer_depth = layer_depth.checked_sub(1)?;
-                if layer_depth == 0 && instance_overlaps_int_band(inst, Kind::Layer, band) {
+                depth = depth.checked_sub(1)?;
+                let mut edges = stack[depth];
+                if !all_finite(inst.rect)
+                    || !all_finite(inst.clip)
+                    || !all_finite(inst.params)
+                    || !all_finite(inst.fill)
+                    || !all_finite(inst.border)
+                    || inst.rect[2] < 0.0
+                    || inst.rect[3] < 0.0
+                    || !(0.0..=65535.0).contains(&inst.params[0])
+                    || inst.params[0].fract() != 0.0
+                {
                     return None;
+                }
+                if inst.fill[3] <= 0.0 || inst.clip[2] <= inst.clip[0] || inst.clip[3] <= inst.clip[1] {
+                    continue;
+                }
+                // Reject side-table/special layer modes (`cache`, `shader`, `affine`, `mask`,
+                // `perspective`, `motion_blur`, `scroll_fade_blur`, `drop_shadow`, `fade_stops`)
+                // and rotated layers: they can remap child coordinates or expand past `inst.clip`.
+                if inst.params[3] != 0.0 || inst.border[1] != 0.0 {
+                    return None;
+                }
+                union_rect(
+                    &mut edges,
+                    [inst.rect[0], inst.rect[1], inst.rect[0] + inst.rect[2], inst.rect[1] + inst.rect[3]],
+                );
+                let Some(e) = edges else { continue };
+                let filter_pad = if !inst.layer_filter().is_linear() || inst.layer_mips() { 1.0 } else { 0.0 };
+                let grow = (3.0 * layer_blur_sigma(inst.params[2])).ceil() + filter_pad;
+                let c = inst.clip;
+                let raw = [
+                    (e[0] - grow).max(c[0] - grow),
+                    (e[1] - grow).max(c[1] - grow),
+                    (e[2] + grow).min(c[2] + grow),
+                    (e[3] + grow).min(c[3] + grow),
+                ];
+                if raw[2] > raw[0] && raw[3] > raw[1] {
+                    let vis = [raw[0].floor(), raw[1].floor(), raw[2].ceil(), raw[3].ceil()];
+                    if !all_finite(vis) {
+                        return None;
+                    }
+                    if depth == 0 {
+                        if rects_overlap(vis, band) {
+                            return None;
+                        }
+                    } else {
+                        union_rect(&mut stack[depth - 1], vis);
+                    }
                 }
                 continue;
             }
-            _ if layer_depth > 0 => continue,
+            _ if depth > 0 => {
+                if !all_finite(inst.rect) || !all_finite(inst.clip) || !all_finite(inst.params) {
+                    return None;
+                }
+                if inst.clip[2] <= inst.clip[0] || inst.clip[3] <= inst.clip[1] {
+                    continue;
+                }
+                if kind == Kind::Rect
+                    && inst.fill[3].is_finite()
+                    && inst.border[3].is_finite()
+                    && inst.fill[3] <= 0.0
+                    && inst.border[3] <= 0.0
+                {
+                    continue;
+                }
+                if matches!(kind, Kind::Segment | Kind::Triangle | Kind::Shadow | Kind::Glyph)
+                    && (!all_finite(inst.uv) || !all_finite(inst.border))
+                {
+                    return None;
+                }
+                let (x0, y0, x1, y1) = inst.layer_bounds_non_scope();
+                if !all_finite([x0, y0, x1, y1]) {
+                    return None;
+                }
+                union_rect(&mut stack[depth - 1], [x0, y0, x1, y1]);
+                continue;
+            }
             _ => {}
         }
         if kind == Kind::Rect && inst.fill[3] <= 0.0 && inst.border[3] <= 0.0 {
@@ -190,7 +287,7 @@ pub fn certify_prefix_backdrop_fill(prefix: &[Instance], band: [f32; 4]) -> Opti
         if !instance_overlaps_int_band(inst, kind, band) {
             continue;
         }
-        return is_flat_opaque_covering_rect(inst, band).then_some(inst.fill);
+        return is_flat_opaque_covering_rect(inst, band).then_some((inst.fill, idx));
     }
     None
 }
@@ -333,11 +430,17 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
         } else {
             raw_bottom * s
         };
-        if !bottom.is_finite() || (bottom - bottom.round()).abs() > 1e-3 {
+        let expected_top_px = (base_bounds.y * s).round();
+        if !bottom.is_finite()
+            || !expected_top_px.is_finite()
+            || !outer_clip_px[1].is_finite()
+            || (bottom - bottom.round()).abs() > OVERLAP_EPS_PX
+            || bottom < expected_top_px - OVERLAP_EPS_PX
+            || outer_clip_px[1] > expected_top_px + OVERLAP_EPS_PX
+        {
             return ScrollFadeCapture::INVALID;
         }
-        let vp_top_px = outer_clip_px[1].max((base_bounds.y * s).round());
-        let top_inset_px = (bottom - vp_top_px).max(0.0).round();
+        let top_inset_px = (bottom - expected_top_px).max(0.0).round();
         ScrollFadeCapture {
             valid: true,
             has_below_sticky_header: true,
@@ -378,14 +481,25 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
         if !st.max.is_finite() || !st.offset.is_finite() || !s.is_finite() || s <= 0.0 {
             return Err((FallbackReason::NonRectangularClip, false));
         }
+        let expected_top_px = (cap.base_bounds.y * s).round();
+        let expected_bottom_px = (cap.base_bounds.bottom() * s).round();
+        if !all_finite(cap.outer_clip_px)
+            || !expected_top_px.is_finite()
+            || !expected_bottom_px.is_finite()
+            || cap.outer_clip_px[1] > expected_top_px + OVERLAP_EPS_PX
+            || cap.outer_clip_px[3] < expected_bottom_px - OVERLAP_EPS_PX
+        {
+            return Err((FallbackReason::NonRectangularClip, false));
+        }
         let vp_clip_px = [
             cap.outer_clip_px[0].max((cap.base_bounds.x * s).round()),
-            cap.outer_clip_px[1].max((cap.base_bounds.y * s).round()),
+            expected_top_px,
             cap.outer_clip_px[2].min((cap.base_bounds.right() * s).round()),
-            cap.outer_clip_px[3].min((cap.base_bounds.bottom() * s).round()),
+            expected_bottom_px,
         ];
-        if !(vp_clip_px[2] > vp_clip_px[0] && vp_clip_px[3] > vp_clip_px[1])
-            || vp_clip_px.iter().any(|v| !v.is_finite() || (v - v.round()).abs() > 1e-3)
+        if vp_clip_px.iter().any(|v| !v.is_finite() || (v - v.round()).abs() > OVERLAP_EPS_PX)
+            || vp_clip_px[2] <= vp_clip_px[0]
+            || vp_clip_px[3] <= vp_clip_px[1]
         {
             return Err((FallbackReason::NonRectangularClip, false));
         }
@@ -416,8 +530,12 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                 vp_clip_px[2],
                 (rows_y0 + top_w_px).ceil().min(vp_clip_px[3]),
             ];
-            certify_prefix_backdrop_fill(prefix, band)
-                .ok_or((FallbackReason::NonRectangularClip, true))?
+            let (fill, bg_idx) = certify_prefix_backdrop_fill_at(prefix, band)
+                .ok_or((FallbackReason::NonRectangularClip, true))?;
+            if overlap::has_overlapping_drained_retained_sibling(self, inst_start, bg_idx, band, s) {
+                return Err((FallbackReason::NonRectangularClip, false));
+            }
+            fill
         } else {
             [0.0; 4]
         };
@@ -428,11 +546,18 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                 vp_clip_px[2],
                 vp_clip_px[3],
             ];
-            certify_prefix_backdrop_fill(prefix, band)
-                .ok_or((FallbackReason::NonRectangularClip, true))?
+            let (fill, bg_idx) = certify_prefix_backdrop_fill_at(prefix, band)
+                .ok_or((FallbackReason::NonRectangularClip, true))?;
+            if overlap::has_overlapping_drained_retained_sibling(self, inst_start, bg_idx, band, s) {
+                return Err((FallbackReason::NonRectangularClip, false));
+            }
+            fill
         } else {
             [0.0; 4]
         };
+        if overlap::has_unisolated_sibling_overlap(self, cap, sf_cap, s) {
+            return Err((FallbackReason::NonRectangularClip, false));
+        }
         if self.tree.has_sticky {
             let stat_n = (cap.stationary.count as usize).min(crate::present::POSE_MAX_STATIONARY_SPANS);
             for &node_idx in &cap.stationary.nodes[..stat_n] {

@@ -18,8 +18,8 @@ use std::rc::Rc;
 
 use bytemuck::Zeroable as _;
 use rune_paint::{
-    Instance, KIND_GRADIENT, KIND_IMAGE, KIND_RECT, KIND_SHADOW, NO_CLIP, shader_consts::CONTINUOUS_K,
-    unpack_fade,
+    Instance, KIND_GRADIENT, KIND_IMAGE, KIND_RECT, KIND_SHADOW, LAYER_DROP_SHADOW_PARAM,
+    LAYER_MOTION_BLUR_PARAM, LayerSpec, NO_CLIP, shader_consts::CONTINUOUS_K, unpack_fade,
 };
 
 use super::scroll_fade::certify_prefix_backdrop_fill;
@@ -110,12 +110,29 @@ fn backdrop_certification_accepts_flat_opaque_and_rejects_hazards() {
     let layer_end = Instance::end_layer();
     assert_eq!(certify_prefix_backdrop_fill(&[bg, layer_begin, layer_end], band), None);
 
-    // 8. Disjoint closed layer (e.g. inside sidebar) does not reject.
-    let side_layer = Instance::begin_layer([0.0, 0.0, 50.0, 50.0], NO_CLIP, Default::default());
-    assert_eq!(
-        certify_prefix_backdrop_fill(&[bg, side_layer, tint, layer_end], band),
-        Some(BG_FILL)
+    // 8. Overlapping child inside a closed layer (whose opener rect is disjoint) is rejected,
+    //    while a truly disjoint layer passes; blur expansion, special side-table layer modes,
+    //    and flat opaque rects inside a layer all fail closed (only depth-0 rects certify).
+    let side_layer = Instance::begin_layer([0.0, 0.0, 50.0, 50.0], NO_CLIP, LayerSpec::default());
+    assert_eq!(certify_prefix_backdrop_fill(&[bg, side_layer, tint, layer_end], band), None);
+    let side_child = plain_rect([10.0, 10.0, 20.0, 20.0], [1.0, 1.0, 1.0, 0.5]);
+    assert_eq!(certify_prefix_backdrop_fill(&[bg, side_layer, side_child, layer_end], band), Some(BG_FILL));
+    let clipped_side = Instance::begin_layer([0.0, 0.0, 50.0, 50.0], [0.0, 0.0, 100.0, 300.0], LayerSpec::default());
+    assert_eq!(certify_prefix_backdrop_fill(&[bg, clipped_side, tint, layer_end], band), Some(BG_FILL));
+    let blur_layer = Instance::begin_layer(
+        [0.0, 0.0, 50.0, 50.0],
+        NO_CLIP,
+        LayerSpec { blur: 20.0, ..LayerSpec::default() },
     );
+    assert_eq!(certify_prefix_backdrop_fill(&[bg, blur_layer, side_child, layer_end], band), None);
+    let mut ds_layer = side_layer;
+    ds_layer.params[3] = LAYER_DROP_SHADOW_PARAM;
+    assert_eq!(certify_prefix_backdrop_fill(&[bg, ds_layer, side_child, layer_end], band), None);
+    let mut mb_layer = side_layer;
+    mb_layer.params[3] = LAYER_MOTION_BLUR_PARAM;
+    assert_eq!(certify_prefix_backdrop_fill(&[bg, mb_layer, side_child, layer_end], band), None);
+    let cover_layer = Instance::begin_layer([0.0, 0.0, 400.0, 300.0], NO_CLIP, LayerSpec::default());
+    assert_eq!(certify_prefix_backdrop_fill(&[cover_layer, bg, layer_end], band), None);
 
     // 9. Rounded corner clearance (`CONTINUOUS_K * |r| + 1.0`): overlapping fails, clear passes.
     let r = 12.0_f32;
@@ -244,6 +261,10 @@ fn scrim_evaluation_matches_linear_smoothstep_and_feather_ramps() {
     assert_eq!(bytemuck::bytes_of(&q0[0]), zero_bytes.as_slice(), "top inactive at y=0");
     assert_eq!(unpack_fade(q0[1].fade).0, [0.0, -12.0, 0.0, 0.0], "bottom uses negative linear width on edge 1");
     assert_eq!(unpack_fade(q0[1].fade).1, [0.0; 4]);
+    let q_tiny = lin.evaluate(0.005, rows); // strength = 0.0005 < 0.005 clamps to 1.0 - 0.995
+    let min_eff = 1.0_f32 - 0.995_f32;
+    assert_eq!(q_tiny[0].params[3].to_bits(), min_eff.to_bits(), "linear ramp matches partial_linear 0.995 offset clamp");
+    assert!((q_tiny[0].fill[3] - min_eff).abs() < 1e-6);
     let q_mid = lin.evaluate(5.0, rows);
     assert!((q_mid[0].params[3] - 0.5).abs() < 1e-6);
     assert!((q_mid[0].fill[3] - 0.5).abs() < 1e-6);
@@ -440,4 +461,275 @@ fn timeline_sticky_header_spacer_and_clamped_trigger_admit_pose_only() {
         bytemuck::bytes_of(&Instance::zeroed()),
         "disabled bottom edge must stay zeroed"
     );
+}
+
+#[test]
+fn vertically_truncated_scrollport_fails_closed() {
+    #[derive(Clone, Copy)]
+    enum ClipCase {
+        Top,
+        Bottom,
+        TopBelowSticky,
+        Unclipped,
+    }
+    fn view(case: &ClipCase, _: &mut Cx<ClipCase>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(65)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 800.0),
+            0.0,
+        ));
+        let (clip_y, clip_h, vp_y, below_sticky) = match *case {
+            ClipCase::Top => (30.0, 160.0, -30.0, false),
+            ClipCase::Bottom => (0.0, 100.0, 0.0, false),
+            ClipCase::TopBelowSticky => (20.0, 180.0, -20.0, true),
+            ClipCase::Unclipped => (0.0, 200.0, 0.0, false),
+        };
+        let fade = if below_sticky {
+            ScrollFade::strength(16.0).linear().full_at(0.01).below_sticky()
+        } else {
+            ScrollFade::strength(16.0)
+        };
+        let mut scroller = col()
+            .key("vp")
+            .absolute(0.0, vp_y)
+            .size(200.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(fade);
+        if below_sticky {
+            scroller = scroller.child(el().key("hdr").size(200.0, 40.0).fill(HEADER_BG).sticky_top(0.0));
+        }
+        scroller = scroller.child(el().key("body").size(200.0, 600.0).fill(CARD_A));
+        el().w_full().h_full().fill(BG).child(
+            el().key("clip-wrap")
+                .absolute(0.0, clip_y)
+                .size(220.0, clip_h)
+                .clip_y()
+                .child(scroller.retained_layer(spec)),
+        )
+    }
+
+    for case in [ClipCase::Top, ClipCase::Bottom, ClipCase::TopBelowSticky] {
+        let mut rt = Runtime::new(case, view, (240.0, 220.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.0);
+        assert!(rt.present_layer_content(RetainedLayerId(65)).is_none(), "truncated scrollport must fail closed");
+    }
+    let mut ok = Runtime::new(ClipCase::Unclipped, view, (240.0, 220.0), Env::new(true, 1.0));
+    let _ = ok.frame(0.0);
+    assert!(ok.present_layer_content(RetainedLayerId(65)).and_then(|c| c.scroll_fade).is_some());
+}
+
+#[test]
+fn preceding_drained_retained_sibling_overlapping_band_fails_closed() {
+    #[derive(Clone, Copy)]
+    enum SibCase {
+        OverlappingStatic,
+        OverlappingScroll,
+        DisjointScroll,
+    }
+    fn view(case: &SibCase, _: &mut Cx<SibCase>) -> El {
+        let l1 = match *case {
+            SibCase::OverlappingStatic => el()
+                .key("sib")
+                .absolute(0.0, 0.0)
+                .size(120.0, 120.0)
+                .fill(CARD_A)
+                .retained_layer(RetainedLayerSpec::new(RetainedLayerId(70))),
+            SibCase::OverlappingScroll | SibCase::DisjointScroll => {
+                let w = if matches!(case, SibCase::OverlappingScroll) { 100.0 } else { 80.0 };
+                let s1 = RetainedLayerSpec::new(RetainedLayerId(70))
+                    .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0));
+                col()
+                    .key("sib")
+                    .absolute(0.0, 0.0)
+                    .size(w, 200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().size(w, 500.0).fill(CARD_A))
+                    .retained_layer(s1)
+            }
+        };
+        let s2 = RetainedLayerSpec::new(RetainedLayerId(71))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0));
+        let l2 = col()
+            .key("main")
+            .absolute(80.0, 0.0)
+            .size(180.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(ScrollFade::strength(16.0))
+            .child(el().size(180.0, 500.0).fill(CARD_B))
+            .retained_layer(s2);
+        el().w_full().h_full().fill(BG).child(l1).child(l2)
+    }
+
+    for (case, expect_ok) in [
+        (SibCase::OverlappingStatic, false),
+        (SibCase::OverlappingScroll, false),
+        (SibCase::DisjointScroll, true),
+    ] {
+        let mut rt = Runtime::new(case, view, (280.0, 220.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.0);
+        assert!(rt.present_layer_content(RetainedLayerId(70)).is_some(), "preceding sibling must be drained");
+        let certified = rt.present_layer_content(RetainedLayerId(71)).and_then(|c| c.scroll_fade).is_some();
+        assert_eq!(certified, expect_ok);
+    }
+}
+
+#[test]
+fn unisolated_overlapping_siblings_fail_closed_while_isolated_cards_and_stacked_rows_certify() {
+    #[derive(Clone, Copy)]
+    enum OverlapCase {
+        DirectOverlap,
+        TransparentWrapOverlap,
+        DisjointStack,
+        IsolatedCard,
+    }
+    fn view(case: &OverlapCase, _: &mut Cx<OverlapCase>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(75)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 800.0),
+            0.0,
+        ));
+        let mut scroller = col()
+            .key("vp")
+            .size(200.0, 140.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(ScrollFade::strength(16.0));
+        scroller = match *case {
+            OverlapCase::DirectOverlap => scroller
+                .child(el().key("a").size(200.0, 400.0).fill(CARD_A))
+                .child(el().key("b").absolute(20.0, 10.0).size(120.0, 200.0).fill(CARD_B)),
+            OverlapCase::TransparentWrapOverlap => scroller.child(
+                el().key("wrap")
+                    .size(200.0, 400.0)
+                    .child(el().key("a").absolute(0.0, 0.0).size(120.0, 200.0).fill(CARD_A))
+                    .child(el().key("b").absolute(40.0, 40.0).size(120.0, 200.0).fill(CARD_B)),
+            ),
+            OverlapCase::DisjointStack => scroller
+                .child(el().key("a").size(200.0, 200.0).fill(CARD_A))
+                .child(el().key("b").size(200.0, 200.0).fill(CARD_B)),
+            OverlapCase::IsolatedCard => scroller.child(
+                el().key("card")
+                    .size(200.0, 400.0)
+                    .fill(CARD_A)
+                    .child(el().key("ia").absolute(10.0, 10.0).size(80.0, 80.0).fill(CARD_B))
+                    .child(el().key("ib").absolute(30.0, 30.0).size(80.0, 80.0).fill(HEADER_BG)),
+            ),
+        };
+        el().w_full().h_full().fill(BG).child(scroller.retained_layer(spec))
+    }
+
+    for (case, expect_ok) in [
+        (OverlapCase::DirectOverlap, false),
+        (OverlapCase::TransparentWrapOverlap, false),
+        (OverlapCase::DisjointStack, true),
+        (OverlapCase::IsolatedCard, true),
+    ] {
+        let mut rt = Runtime::new(case, view, (240.0, 180.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.0);
+        let certified = rt.present_layer_content(RetainedLayerId(75)).and_then(|c| c.scroll_fade).is_some();
+        assert_eq!(certified, expect_ok);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu_parity {
+    use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct GpuFadeCfg {
+        linear: bool,
+        retained: bool,
+    }
+
+    const HI_A: Color = Color { r: 0.82, g: 0.24, b: 0.28, a: 1.0 };
+    const HI_B: Color = Color { r: 0.20, g: 0.52, b: 0.88, a: 1.0 };
+    const BADGE: Color = Color { r: 0.22, g: 0.78, b: 0.44, a: 1.0 };
+
+    fn gpu_view(cfg: &GpuFadeCfg, _: &mut Cx<GpuFadeCfg>) -> El {
+        let rows = (0..20).map(|i| {
+            let fill = if i % 2 == 0 { HI_A } else { HI_B };
+            el().key(format!("r-{i}"))
+                .size(200.0, 36.0)
+                .fill(fill)
+                .child(el().key(format!("b-{i}")).absolute(12.0, 8.0).size(40.0, 20.0).fill(BADGE))
+        });
+        let fade = if cfg.linear {
+            ScrollFade::strength(24.0).linear().full_at(20.0)
+        } else {
+            ScrollFade::strength(24.0).full_at(20.0)
+        };
+        let mut scroller = col()
+            .key("vp")
+            .absolute(20.0, 20.0)
+            .size(200.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(fade)
+            .children(rows);
+        if cfg.retained {
+            let spec = RetainedLayerSpec::new(RetainedLayerId(80)).with_scroll(ScrollConfig::vertical(
+                PopulatedRange::vertical(0.0, 800.0),
+                0.0,
+            ));
+            scroller = scroller.retained_layer(spec);
+        }
+        el().w_full().h_full().fill(BG).child(scroller)
+    }
+
+    fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn pose_only_scroll_fade_matches_full_paint_across_fractional_strengths_and_dpi() {
+        let Some(gpu) = Gpu::test_headless() else {
+            return;
+        };
+        let (vp_w, vp_h) = (240.0_f32, 200.0_f32);
+        // Deltas are whole device pixels at 1.0x, 1.5x, and 2.0x; strengths hit 0.2, 0.5, 1.0, 1.0.
+        let steps = [(-4.0_f32, 4u8), (-6.0, 4u8), (-10.0, 2u8), (-20.0, 2u8)];
+        for linear in [true, false] {
+            for scale in [1.0_f32, 1.5, 2.0] {
+                let (px_w, px_h) = ((vp_w * scale).round() as u32, (vp_h * scale).round() as u32);
+                let mut rt = Runtime::new(
+                    GpuFadeCfg { linear, retained: true },
+                    gpu_view,
+                    (vp_w, vp_h),
+                    Env::new(true, scale),
+                );
+                let mut ref_rt = Runtime::new(
+                    GpuFadeCfg { linear, retained: false },
+                    gpu_view,
+                    (vp_w, vp_h),
+                    Env::new(true, scale),
+                );
+                settle(&mut rt);
+                settle(&mut ref_rt);
+                let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+                let mut ref_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+                let target = Offscreen::new(&gpu.device, px_w, px_h);
+                let ref_target = Offscreen::new(&gpu.device, px_w, px_h);
+
+                let arm_plan = renderer
+                    .arm_retained_pose_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt)
+                    .expect("must arm PoseOnly");
+                assert_eq!(arm_plan.fade_count, 2, "must arm with certified fade scrims");
+                ref_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &ref_target, &mut ref_rt);
+                let d0 = max_channel_diff(&target.read(&gpu.device), &ref_target.read(&gpu.device));
+                assert!(d0 <= 2, "linear={linear} scale={scale} initial arm max_diff={d0}");
+
+                for (idx, &(dy, tol)) in steps.iter().enumerate() {
+                    let phase = if idx == 0 { GesturePhase::Began } else { GesturePhase::Moved };
+                    wheel_y(&mut rt, dy, phase);
+                    wheel_y(&mut ref_rt, dy, phase);
+                    let _ = ref_rt.frame(0.0);
+                    renderer
+                        .step_retained_pose_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt)
+                        .expect("must step PoseOnly");
+                    ref_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &ref_target, &mut ref_rt);
+                    let diff = max_channel_diff(&target.read(&gpu.device), &ref_target.read(&gpu.device));
+                    assert!(diff <= tol, "linear={linear} scale={scale} step={idx} max_diff={diff} > {tol}");
+                }
+            }
+        }
+    }
 }
