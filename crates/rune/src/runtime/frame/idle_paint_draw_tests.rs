@@ -763,17 +763,18 @@ fn direct_live_fill_multi_clip_occlusion_and_custom_layer_bailout() {
                     .child(lamp("clipped", 0.0, 0.0, s.use_live, &s.lamps[3])),
             )
             .child(lamp("occ-full-lamp", 100.0, 100.0, s.use_live, &s.lamps[4]))
+            // 72x72 occluders exceed `MIN_OCCLUDER_AREA` (4096 px² after 1 px AA margin).
             .child(
                 el().key("occ-full")
-                    .absolute(90.0, 90.0)
-                    .size(52.0, 52.0)
+                    .absolute(80.0, 80.0)
+                    .size(72.0, 72.0)
                     .fill(OCC),
             )
             .child(lamp("occ-part-lamp", 220.0, 100.0, s.use_live, &s.lamps[5]))
             .child(
                 el().key("occ-part")
-                    .absolute(236.0, 90.0)
-                    .size(28.0, 52.0)
+                    .absolute(236.0, 80.0)
+                    .size(72.0, 72.0)
                     .fill(OCC),
             )
             // 80 filled siblings exceed `MIN_UPLOAD_PREFIX_INSTANCES` (64).
