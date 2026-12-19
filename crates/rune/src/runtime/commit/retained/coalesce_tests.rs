@@ -350,13 +350,12 @@ fn retained_splice_preserves_256_sibling_bounds_threshold() {
                 0,
                 "{label}: unexpected fallback"
             );
-            // Definite hosts use the same-size in-place path (2 spans); auto-height hosts under
-            // `w_full().h_full()` roots splice out-of-place (3 spans).
-            let expected_spans = if definite { 2 } else { 3 };
+            // Same-size retained splices (both definite and optimistic auto-height, #10197/#10213)
+            // take the in-place path (2 spans around the spliced range).
             assert_eq!(
                 rt.core().commit.memo_reuse.last_reused_spans,
-                expected_spans,
-                "{label}: expected {expected_spans} coalesced spans"
+                2,
+                "{label}: expected 2 coalesced spans"
             );
             assert_eq!(
                 rt.core().commit.memo_reuse.last_reused_nodes,
