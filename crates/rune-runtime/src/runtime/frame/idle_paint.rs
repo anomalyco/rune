@@ -191,7 +191,7 @@ impl RuntimeCore {
     /// Whether the last completed paint pass left the runtime free of any time-varying or
     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
-    fn idle_paint_eligible(&self) -> bool {
+    #[doc(hidden)] pub fn idle_paint_eligible(&self) -> bool {
         self.idle_paint_eligible_with_moved(false)
     }
 

@@ -47,6 +47,12 @@ impl RuntimeCore {
         &self.instances
     }
 
+    /// Flattened per-frame spatial node table (`&[]` when `RUNE_SPATIAL_NODES=0` or inactive).
+    #[inline(always)]
+    #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
+        self.paint.spatial.nodes()
+    }
+
     /// Per-instance `El::mark` values aligned with [`Self::instances`] when `track_marks` is set.
     #[inline(always)]
     #[doc(hidden)] pub fn marks(&self) -> &[u32] {
@@ -94,6 +100,12 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn instances(&self) -> &[Instance] {
         self.core().instances()
+    }
+
+    /// Flattened per-frame spatial node table (`&[]` when `RUNE_SPATIAL_NODES=0` or inactive).
+    #[inline(always)]
+    #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
+        self.core().spatial_nodes()
     }
 
     /// Per-instance `El::mark` values aligned with [`Self::instances`] (`Runtime::marks`).

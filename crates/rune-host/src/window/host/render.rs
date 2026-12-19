@@ -391,6 +391,7 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
             #[cfg(target_arch = "wasm32")]
             let baseline_ready = false;
             if baseline_ready {
+                renderer.set_spatial_nodes(host.app.rt().spatial_nodes());
                 renderer.draw(&mut prepared.encoder, target, clear);
             } else {
                 let rt = host.app.rt_mut();

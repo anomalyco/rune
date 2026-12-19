@@ -393,7 +393,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         k.cur_paint_index = usize::MAX;
         if !is_snap { k.direct_fill_slots.clear(); }
         if !retry_pass && !second && !is_snap && !flying && !has_lifted && !k.retained.has_prev() && !k.off_once
-            && let Some(share_key) = key
+            && !self.paint.spatial.frame_enabled && !self.paint.spatial.prev_had_spatial && let Some(share_key) = key
         {
             bank::maybe_swap_for_frame(k, &self.tree.nodes, share_key, atlas_stamp);
         }

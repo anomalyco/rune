@@ -2,7 +2,7 @@
 //! and overlay-hit verification helpers split from `shift.rs` so `PaintKeep::shift` stays compact
 //! and shares identical rules with `loop_step` rigid scroll patching.
 
-use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
+use crate::render::{Instance, Kind};
 #[cfg(debug_assertions)]
 use crate::runtime::paint::inh::{Inh, InhCold};
 #[cfg(debug_assertions)]
@@ -27,8 +27,8 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
 /// remain open, and finite inner clips shift alongside geometry.
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_instance_at_depth(q: &mut Instance, plan: &ShiftPlan, layer_depth: &mut u32) {
-    let kind = q.params[1];
-    if kind == KIND_LAYER_END {
+    let kind = q.kind();
+    if kind == Some(Kind::LayerEnd) {
         *layer_depth = layer_depth.saturating_sub(1);
         return;
     }
@@ -49,7 +49,7 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
     } else if (plan.flags & INNER_CLIP) != 0 {
         shift_outer_or_inner_clip(&mut q.clip, plan.outer_paint_clip, plan.shift_x, plan.shift_y);
     }
-    if kind == KIND_LAYER {
+    if kind == Some(Kind::Layer) {
         *layer_depth += 1;
     }
 }
@@ -105,8 +105,8 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
     }
     let mut layer_depth = 0u32;
     for q in instances {
-        let kind = q.params[1];
-        if kind == KIND_LAYER_END {
+        let kind = q.kind();
+        if kind == Some(Kind::LayerEnd) {
             layer_depth = layer_depth.saturating_sub(1);
             continue;
         }
@@ -116,7 +116,7 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
         } else if has_inner_clip {
             shift_outer_or_inner_clip(&mut q.clip, outer_paint_clip, shift_x, shift_y);
         }
-        if kind == KIND_LAYER {
+        if kind == Some(Kind::Layer) {
             layer_depth += 1;
         }
     }

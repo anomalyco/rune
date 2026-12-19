@@ -42,6 +42,7 @@ impl paint_state::PaintState {
             .saturating_add(marks_cap.saturating_mul(size_of::<u32>()))
             .saturating_add(hooks::paint::keep_retained_bytes(self))
             .saturating_add(self.scratch_retained_bytes())
+            .saturating_add(self.spatial.heap_bytes())
     }
 
     /// Syncs `rune.runtime.paint` (`RuntimeCore.instances`/`marks` + `PaintKeep` + paint scratch).

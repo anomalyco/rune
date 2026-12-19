@@ -366,7 +366,7 @@ impl CpuSurface {
         }
         let painted = {
             let rt = page.core();
-            let scene = Scene::new(
+            let mut scene = Scene::new(
                 &rt.instances,
                 &rt.text.atlas,
                 &rt.images,
@@ -381,6 +381,8 @@ impl CpuSurface {
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(page.has_compositor())
             .font_smoothing(rt.font_smoothing());
+            let spatial_nodes = rt.spatial_nodes();
+            if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
             let _encode = StageGuard::enter(FrameStage::Encode);
             match self
                 .painter

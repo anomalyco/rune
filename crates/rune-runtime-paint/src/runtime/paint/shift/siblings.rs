@@ -244,7 +244,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
             || (tree_order && rt.paint.layer_paint_order.get(order_pos + (end - i)).copied() != Some(next as u32))
             || k.old[next] as usize != next_o
-            || next_o >= k.prev.len()
+            || next_o >= k.prev.len() || !rt.paint.spatial.can_reuse_keep_node(next, next_o)
         {
             break;
         }

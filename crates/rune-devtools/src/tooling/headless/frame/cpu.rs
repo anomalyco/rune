@@ -467,7 +467,7 @@ impl HeadlessCpu {
 }
 
 fn build_scene(rt: &RuntimeCore, size: (u32, u32), clear: [f32; 4]) -> Scene<'_> {
-    Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, clear)
+    let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, clear)
         .lcd(!rt.transparent && rt.text.atlas.lcd)
         .srgb_blend(rt.srgb_blend())
         .fade_stops(rt.fade_stops())
@@ -475,7 +475,10 @@ fn build_scene(rt: &RuntimeCore, size: (u32, u32), clear: [f32; 4]) -> Scene<'_>
         .effect_backdrops(rt.effect_backdrops())
         .native_surfaces(!rt.surfaces.is_empty())
         .compositor(false)
-        .font_smoothing(rt.font_smoothing())
+        .font_smoothing(rt.font_smoothing());
+    let spatial_nodes = rt.spatial_nodes();
+    if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
+    scene
 }
 
 /// Converts premultiplied BGRA8 pixels from `CpuPainter` into straight sRGB RGBA8 pixels.

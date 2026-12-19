@@ -300,7 +300,7 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
         let has_presented = self.presenter.has_presented();
         let initial = !has_presented;
         self.painter.fill_masks(&mut rt.text.atlas);
-        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0; 4])
+        let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0; 4])
             .lcd(false)
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
@@ -308,6 +308,8 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(false)
             .font_smoothing(rt.font_smoothing());
+        let spatial_nodes = rt.spatial_nodes();
+        if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
         let paint_step = {
             let (pixels, stride, reallocated) = match self.presenter.ensure_surface(size) {
                 Ok(surf) => surf,

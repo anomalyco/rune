@@ -18,6 +18,7 @@ pub mod build {
 #[doc(hidden)] pub mod exit_mask;
 #[doc(hidden)] pub mod inh;
 #[doc(hidden)] pub mod soft_edges;
+#[doc(hidden)] pub mod spatial;
 #[doc(hidden)] pub mod state;
 #[doc(hidden)] pub mod tracks;
 

@@ -273,7 +273,7 @@ impl NativeViewStamp {
     #[doc(hidden)] pub has_compositor_markers: bool,
     atlas_rasterized: u64,
     atlas_resets: u64,
-    outlines_gen: u64,
+    outlines_gen: u64, spatial_hash: u64,
 }
 
 impl PresentedMeta {
@@ -301,7 +301,7 @@ impl PresentedMeta {
             has_compositor_markers: rt.paint.has_compositor_markers(),
             atlas_rasterized: rt.text.atlas.rasterized(),
             atlas_resets: rt.text.atlas.resets(),
-            outlines_gen: rt.text.atlas.outlines.generation(),
+            outlines_gen: rt.text.atlas.outlines.generation(), spatial_hash: rt.paint.spatial.content_hash(),
         }
     }
 }
