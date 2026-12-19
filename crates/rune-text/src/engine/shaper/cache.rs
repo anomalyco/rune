@@ -301,7 +301,6 @@ impl<K, V> SmallLru<K, V> {
     }
 
     #[inline]
-    #[inline]
     pub(super) fn mark_dirty(&mut self) {
         self.dirty = true;
     }
