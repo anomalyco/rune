@@ -395,6 +395,7 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
         if !needs_retry {
             return false;
         }
+        self.clear_lazy_chrome_arm_slot();
         if let Some(b) = self.paint.present.as_deref_mut() {
             b.reset_retry_pass();
         }

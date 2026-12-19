@@ -159,6 +159,9 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
             BarState::Overlay { phase: Phase::Hidden, glide: Glide::Idle }
                 if self.overlay && self.bar.opacity.get() <= 1e-4 =>
             {
+                if shows && !settled_thumb() {
+                    return None;
+                }
                 false
             }
             BarState::Overlay { phase: Phase::Pulsing { hold_until, .. }, glide: Glide::Idle }

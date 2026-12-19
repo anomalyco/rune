@@ -5,16 +5,121 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
-use rune_present::{ArmedScrollChrome, EvaluatedScrollChrome, PosePlan};
+use rune_paint::{Instance, KIND_RECT};
+use rune_present::{
+    ArmedScrollChrome, EvaluatedScrollChrome, PosePlan, VerticalNativeChromeSpec,
+};
 
 use crate::present::PresentBridge;
-use crate::runtime::motion::props::P_FILL;
+use crate::runtime::motion::props::{P_BORDER, P_FILL};
 use crate::runtime::{AnimSource, Node, RuntimeCore};
 
 #[inline]
 fn fnv_mix(h: &mut u64, v: u64) {
     *h ^= v;
     *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+#[inline]
+pub(in crate::runtime::paint::retained) fn chrome_spec_shows(
+    sp: &VerticalNativeChromeSpec,
+) -> bool {
+    let len = sp.viewport_size[1] - sp.top_offset - 2.0 * sp.inset;
+    sp.max_scroll[1].max(0.0) > 0.5 && len >= sp.min_thumb
+}
+
+/// Verifies a scrollbar snapshot's cached extent and viewport size match live `ScrollState`
+/// before opening overscan capture, rejecting stale `Bar::pos` up front.
+#[inline]
+pub(super) fn precheck_matches_scroll_state(
+    rt: &RuntimeCore,
+    vp_idx: usize,
+    offset: [f64; 2],
+    max: [f64; 2],
+    sp: &VerticalNativeChromeSpec,
+) -> bool {
+    let vp = rt
+        .build_viewport_scroll_pos(vp_idx, [0.0, 0.0], [0.0, 0.0], crate::ScrollSource::None)
+        .drawn;
+    let (off_x, off_y) = (offset[0] as f32, offset[1] as f32);
+    let (max_x, max_y) = (max[0] as f32, max[1] as f32);
+    let sp_max_y = sp.max_scroll[1];
+    if !off_y.is_finite()
+        || !max_y.is_finite()
+        || !sp_max_y.is_finite()
+        || !sp.viewport_size[0].is_finite()
+        || !sp.viewport_size[1].is_finite()
+        || (sp_max_y - max_y).abs() > 0.5
+        || (sp.viewport_size[0] - vp[0]).abs() > 0.5
+        || (sp.viewport_size[1] - vp[1]).abs() > 0.5
+        || off_y < -1e-2
+        || off_y > sp_max_y.max(0.0) + 1e-2
+    {
+        return false;
+    }
+    if rt.tree.nodes[vp_idx].scroll_axes.x() {
+        let sp_max_x = sp.max_scroll[0];
+        if !off_x.is_finite()
+            || !max_x.is_finite()
+            || !sp_max_x.is_finite()
+            || (sp_max_x - max_x).abs() > 0.5
+            || off_x.abs() > sp_max_x.max(0.0) + 1e-2
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when a non-thumb node inside `"scroll-bar"` would emit a visible primitive
+/// (`track_inst_count != 1`), allowing precheck to reject before opening capture.
+pub(super) fn chrome_node_emits_visible_box(rt: &RuntimeCore, node: &Node) -> bool {
+    if node.text().is_some() || node.material.is_some() || node.vis.has_surface() {
+        return true;
+    }
+    if rt.color(node.id, P_FILL, node.vis.fill).a > 0.0005 {
+        return true;
+    }
+    if node.vis.border_width() > 0.0
+        && (rt.color(node.id, P_BORDER, node.vis.border()).a > 0.0005
+            || node.vis.border_bottom.is_some_and(|c| c.a > 0.0005)
+            || node.vis.border_linear.is_some())
+    {
+        return true;
+    }
+    node.vis.cold.get().is_some_and(|c| {
+        c.icon.is_some()
+            || c.gradient.is_some()
+            || c.radial.is_some()
+            || !c.shadows.is_empty()
+            || c.outline.is_some()
+            || c.shape.is_some()
+            || c.shape_builder.is_some()
+            || c.pixels.is_some()
+            || c.grid.is_some()
+            || c.dot_cycle.is_some()
+            || c.effect.is_some()
+            || c.backdrop_blur > 0.0
+    })
+}
+
+#[inline]
+pub(super) fn chrome_effective_press_opacity(rt: &RuntimeCore, chrome: &ArmedScrollChrome) -> f32 {
+    let track_op = rt
+        .scene
+        .get(chrome.track_node, rune_motion::prop::OPACITY)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    if chrome.press_node == chrome.track_node {
+        track_op
+    } else {
+        let own = rt
+            .scene
+            .get(chrome.press_node, rune_motion::prop::OPACITY)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        (track_op * own).clamp(0.0, 1.0)
+    }
 }
 
 impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
@@ -92,8 +197,8 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
     }
 
     /// Computes a compact state key for `vp_idx`'s sibling scroll chrome (animation state,
-    /// track opacity bucket, snapshot visibility/extent) so `close_ineligible_memo` invalidates
-    /// immediately once any transient scrollbar animation or visibility state settles.
+    /// track opacity bucket, live thumb fill, and snapshot visibility/extent) so
+    /// `close_ineligible_memo` invalidates immediately once any transient scrollbar state settles.
     fn scroll_chrome_memo_key(&self, vp_idx: usize) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let Some(vp_node) = self.tree.nodes.get(vp_idx) else {
@@ -110,7 +215,8 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
                     fnv_mix(&mut h, 1);
                     fnv_mix(&mut h, u64::from(snap.visible));
                     fnv_mix(&mut h, u64::from(snap.overlay));
-                    fnv_mix(&mut h, u64::from(snap.spec.max_scroll[1].to_bits()));
+                    fnv_mix(&mut h, u64::from(chrome_spec_shows(&snap.spec)));
+                    fnv_mix(&mut h, u64::from(self.wants_lazy_pose_arm_for(vp_idx)));
                     fnv_mix(&mut h, u64::from(snap.spec.viewport_size[1].to_bits()));
                 }
                 None => fnv_mix(&mut h, 0),
@@ -142,8 +248,15 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
                     let mut mask = 0u64;
                     let mut bit = 0u32;
                     while k < n_nodes && (k == j || self.is_descendant_of(k, j)) {
-                        if bit < 64 && store.is_node_animating(self.tree.nodes[k].id) {
+                        let node = &self.tree.nodes[k];
+                        if bit < 64 && store.is_node_animating(node.id) {
                             mask |= 1u64 << bit;
+                        }
+                        if node.key.as_deref() == Some("thumb") {
+                            let c = self.color(node.id, P_FILL, node.vis.fill);
+                            for ch in [c.r, c.g, c.b, c.a] {
+                                fnv_mix(&mut h, u64::from(ch.to_bits()));
+                            }
                         }
                         bit = bit.saturating_add(1);
                         k += 1;
@@ -215,11 +328,8 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
         if !chrome.overlay || chrome.base_thumb_slot.is_none() {
             return false;
         }
-        let press_op = self
-            .scene
-            .get(chrome.press_node, rune_motion::prop::OPACITY)
-            .unwrap_or(1.0);
-        press_op > 0.001 && !self.hit.hits.iter().any(|&(id, _)| id == chrome.press_node)
+        chrome_effective_press_opacity(self, &chrome) > 0.001
+            && !self.hit.hits.iter().any(|&(id, _)| id == chrome.press_node)
     }
 
     /// Evaluates overlay scrollbar fade opacity on the CPU during `step_retained_pose_only`,
@@ -245,10 +355,7 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
         if !chrome.overlay {
             return;
         }
-        let press_was_off = self
-            .scene
-            .get(chrome.press_node, rune_motion::prop::OPACITY)
-            .is_some_and(|o| o <= 0.001);
+        let press_was_off = chrome_effective_press_opacity(self, &chrome) <= 0.001;
         if self.only_chrome_opacity_tracks_active(chrome) {
             let dt_s = if wheel_stepped {
                 (self.clock - prev_clock).max(0.0)
@@ -299,10 +406,7 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
         }
         // If a gated overlay hit strip (`press-hover`) crossed its 140 ms dwell delay during this
         // `PoseOnly` step, materialize its hit target immediately so the thumb is always draggable.
-        let press_op = self
-            .scene
-            .get(chrome.press_node, rune_motion::prop::OPACITY)
-            .unwrap_or(1.0);
+        let press_op = chrome_effective_press_opacity(self, &chrome);
         if press_was_off && press_op > 0.001 {
             if let Some(&pi) = self.tree.node_index.get(&chrome.press_node)
                 && pi < self.paint.inh_scratch.len()
@@ -321,6 +425,28 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
                 {
                     c0.overlay_occluders.push(nr);
                 }
+            }
+        }
+        if press_op <= 0.001 {
+            let before = self.hit.hits.len();
+            self.hit.hits.retain(|&(id, _)| id != chrome.press_node);
+            let removed = self.hit.hits.len() != before;
+            if removed {
+                self.hit.invalidate_grids();
+            }
+            if (!press_was_off || removed)
+                && let Some(&pi) = self.tree.node_index.get(&chrome.press_node)
+                && pi < self.paint.inh_scratch.len()
+            {
+                self.paint.update_inh_mod_at_anim(pi, |m| m.hit_opacity = press_op);
+            }
+            if chrome.spec.thumb_only
+                && let Some(ev) = eval
+                && let Some(nr) = ArmedScrollChrome::press_present_rect(ev)
+                && let Some(c0) = bridge.contents.first_mut()
+                && let Some(pos) = c0.overlay_occluders.iter().position(|&r| r == nr)
+            {
+                c0.overlay_occluders.swap_remove(pos);
             }
         }
         let base_fill = self
@@ -343,6 +469,170 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
         }
     }
 
+    #[inline]
+    fn wants_lazy_pose_arm_for(&self, vp_idx: usize) -> bool {
+        self.paint
+            .present
+            .as_deref()
+            .is_some_and(PresentBridge::wants_lazy_pose_arm)
+            && self
+                .tree
+                .nodes
+                .get(vp_idx)
+                .is_some_and(|n| self.lazy_pose_arm_viewport().is_none_or(|id| id == n.id))
+    }
+
+    /// Marks the upcoming sibling overlay `"thumb"` slot for a single transparent (`alpha = 0`)
+    /// `Kind::Rect` emission when an eligible scrollport closes under `wants_lazy_pose_arm`.
+    #[cold]
+    #[inline(never)]
+    fn arm_lazy_chrome_thumb_slot(&mut self, vp_idx: usize) {
+        if !self.wants_lazy_pose_arm_for(vp_idx) {
+            return;
+        }
+        let Some(driver) = self
+            .tree
+            .nodes
+            .get(vp_idx)
+            .and_then(|n| n.cold.get())
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.scroll_chrome.clone())
+        else {
+            return;
+        };
+        let Some((_, pre)) = self.precheck_scroll_chrome_open(vp_idx, driver.as_ref()) else {
+            return;
+        };
+        if !pre.lazy_transparent {
+            return;
+        }
+        if let (Ok(tr), Ok(te), Ok(th)) = (
+            u32::try_from(pre.track_idx),
+            u32::try_from(pre.track_end),
+            u32::try_from(pre.thumb_idx),
+        ) {
+            self.update_retained_hints(|h| h.lazy_arm_chrome = Some((tr, te, th)));
+            #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+            {
+                let k = self.paint.keep.or_insert();
+                if k.on && pre.track_end <= k.scan_flags.len() {
+                    for f in &mut k.scan_flags[pre.track_idx..pre.track_end] {
+                        *f &= !crate::runtime::paint::keep::SCAN_CLEAN;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_lazy_chrome_arm_node(&self, idx: usize) -> bool {
+        super::super::latch::used()
+            && self
+                .retained_hints()
+                .lazy_arm_chrome
+                .is_some_and(|(tr, te, _)| (idx as u32) >= tr && (idx as u32) < te)
+    }
+
+    #[inline]
+    fn clear_lazy_chrome_arm_slot(&self) {
+        if super::super::latch::used() && self.retained_hints().lazy_arm_chrome.is_some() {
+            self.update_retained_hints(|h| h.lazy_arm_chrome = None);
+        }
+    }
+
+    /// Emits a transparent (`alpha = 0`) plain `Kind::Rect` placeholder for the armed invisible
+    /// overlay `"thumb"` so `PoseOnly` can certify on Frame 1 and fade `0.0 -> 1.0` via
+    /// `step_pose_chrome_opacity` without creating a hit target or visible pixels while hidden.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_emit_lazy_chrome_thumb_cold(
+        &mut self,
+        i: usize,
+        r: [f32; 4],
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        clip: [f32; 4],
+        fade: [f32; 4],
+        has_rounded: bool,
+        blur: f32,
+        sc: f32,
+    ) {
+        if !super::super::latch::used() {
+            return;
+        }
+        let Some((_, _, thumb_idx)) = self.retained_hints().lazy_arm_chrome else {
+            return;
+        };
+        if thumb_idx as usize != i {
+            return;
+        }
+        self.update_retained_hints(|h| h.lazy_arm_chrome = None);
+        if self.paint.is_snapshot()
+            || self.paint.is_capturing_retained()
+            || has_rounded
+            || fade != [0.0; 4]
+            || blur != 0.0
+            || (sc - 1.0).abs() > 1e-5
+            || !(w > 0.0 && h > 0.0)
+        {
+            return;
+        }
+        let n = &self.tree.nodes[i];
+        if n.key.as_deref() != Some("thumb")
+            || n.vis.border_width() != 0.0
+            || n.vis.slant != 0.0
+            || !n.vis.blend_mode().is_normal()
+            || n.vis.has_surface()
+            || n.material.is_some()
+            || n.text().is_some()
+            || n.vis.hover().a != 0.0
+            || n.vis.press().a != 0.0
+            || n.vis.cold.get().is_some_and(|c| {
+                c.gradient.is_some()
+                    || c.radial.is_some()
+                    || !c.shadows.is_empty()
+                    || c.outline.is_some()
+                    || c.border_dash.is_some()
+                    || c.effect.is_some()
+                    || c.backdrop_blur != 0.0
+                    || c.icon.is_some()
+                    || c.group_fill.is_some()
+                    || c.hover_fill.is_some()
+                    || c.press_fill.is_some()
+                    || c.group_radius.is_some()
+                    || c.hover_radius.is_some()
+                    || c.shape.is_some()
+                    || c.shape_builder.is_some()
+                    || c.pixels.is_some()
+                    || c.grid.is_some()
+                    || c.dot_cycle.is_some()
+            })
+        {
+            return;
+        }
+        let c = self.color(n.id, P_FILL, n.vis.fill);
+        let base_fill = crate::runtime::paint::blend::flat_base(c, self.paint.srgb_blend, c.a < 1.0);
+        if !base_fill.iter().all(|v| v.is_finite()) || base_fill[3] <= 0.0005 {
+            return;
+        }
+        let k = self.paint.keep.or_insert();
+        if k.recording && i < k.recs.len() {
+            k.recs[i].set_keep(false);
+        }
+        self.instances.push(Instance {
+            rect: [r[0], r[1], w, h],
+            radii,
+            fill: [0.0; 4],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 0.0],
+            uv: [0.0; 4],
+            clip,
+            fade: [0; 4],
+        });
+    }
+
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -356,4 +646,9 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
     fn only_armed_chrome_opacity_tracks_active(&self) -> bool;
     fn armed_chrome_hit_target_missing(&self) -> bool;
     fn step_pose_chrome_opacity(&mut self, prev_clock: f64, wheel_stepped: bool, explicit_dt_s: Option<f64>, eval: Option<&EvaluatedScrollChrome>, plan: &mut PosePlan, bridge: &mut PresentBridge);
+    fn wants_lazy_pose_arm_for(&self, vp_idx: usize) -> bool;
+    fn arm_lazy_chrome_thumb_slot(&mut self, vp_idx: usize);
+    fn is_lazy_chrome_arm_node(&self, idx: usize) -> bool;
+    fn clear_lazy_chrome_arm_slot(&self);
+    fn maybe_emit_lazy_chrome_thumb_cold(&mut self, i: usize, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], clip: [f32; 4], fade: [f32; 4], has_rounded: bool, blur: f32, sc: f32);
 }

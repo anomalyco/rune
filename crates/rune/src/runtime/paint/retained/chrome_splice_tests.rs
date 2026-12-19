@@ -1,0 +1,383 @@
+//! Regression tests for sole-capture splice gating, live thumb-fill memo invalidation,
+//! hidden overlay input-sync occlusion suppression, and overlay opacity ramp hit/occluder sync.
+
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::present::{
+    PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollChromeDriver,
+    ScrollConfig, VerticalNativeBarSnapshot, VerticalNativeChromeSpec,
+};
+use crate::{
+    Anim, Color, Cx, Direction, Drag, El, Env, GesturePhase, Live, Runtime, ScrollPos, ScrollSpec,
+    Spring, Tx, WheelEvent, col, el, text,
+};
+
+use super::chrome_tests::{
+    BG, BOX_BG, HarnessState, THUMB_C, TestDriver, TestNativeBar, attach_test_bar_with,
+    harness_view,
+};
+
+struct SkewedDriver(Rc<TestNativeBar>);
+
+impl ScrollChromeDriver for SkewedDriver {
+    fn on_normal_scroll(&self, at: ScrollPos, scrolled: bool, instant: bool, now: f64) {
+        TestDriver(self.0.clone()).on_normal_scroll(at, scrolled, instant, now);
+    }
+    fn snapshot_vertical_native(&self, now: f64) -> Option<VerticalNativeBarSnapshot> {
+        let mut snap = TestDriver(self.0.clone()).snapshot_vertical_native(now)?;
+        snap.spec.edge_gap = 3.0;
+        Some(snap)
+    }
+    fn commit_pose_scroll(
+        &self,
+        at: ScrollPos,
+        slot: [f32; 4],
+        thumb: [f32; 4],
+        overlay: bool,
+        now: f64,
+    ) {
+        TestDriver(self.0.clone()).commit_pose_scroll(at, slot, thumb, overlay, now);
+    }
+}
+
+struct ThumbOnlyBar {
+    pos: Cell<ScrollPos>,
+    track: Live<[f32; 4]>,
+    slot: Live<[f32; 4]>,
+    slot_hit: Live<[f32; 4]>,
+    thumb: Live<[f32; 4]>,
+    fill: Live<Color>,
+    opacity: Live<f32>,
+    hit: Live<f32>,
+    visible: Cell<bool>,
+}
+
+impl ThumbOnlyBar {
+    fn new(visible: bool) -> Rc<Self> {
+        Rc::new(Self {
+            pos: Cell::new(ScrollPos::default()),
+            track: Live::new([0.0; 4]),
+            slot: Live::new([0.0; 4]),
+            slot_hit: Live::new([0.0; 4]),
+            thumb: Live::new([0.0; 4]),
+            fill: Live::new(THUMB_C),
+            opacity: Live::new(0.0),
+            hit: Live::new(0.019),
+            visible: Cell::new(visible),
+        })
+    }
+
+    fn sync(&self, mut at: ScrollPos) {
+        at.viewport = at.drawn;
+        self.pos.set(at);
+        let len = (at.viewport[1] - 16.0).max(0.0);
+        let shows = at.max[1] > 0.5 && len >= 32.0;
+        self.track
+            .snap([at.viewport[0] - 12.0, 8.0, 12.0, if shows { len } else { 0.0 }]);
+        let raw_len = (len * at.viewport[1] / (at.viewport[1] + at.max[1]).max(1.0))
+            .max(32.0)
+            .min(len);
+        let raw_top = if at.max[1] > 0.0 {
+            (len - raw_len) * (at.offset[1] / at.max[1]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let h = if shows { raw_len } else { 0.0 };
+        self.slot.snap([0.0, raw_top, 12.0, h]);
+        self.slot_hit.snap([0.0, 0.0, 12.0, h]);
+        self.thumb.snap([4.0, 0.0, 4.0, h]);
+    }
+}
+
+struct ThumbOnlyDriver(Rc<ThumbOnlyBar>);
+
+impl ScrollChromeDriver for ThumbOnlyDriver {
+    fn on_normal_scroll(&self, at: ScrollPos, _scrolled: bool, _instant: bool, _now: f64) {
+        self.0.sync(at);
+    }
+    fn snapshot_vertical_native(&self, _now: f64) -> Option<VerticalNativeBarSnapshot> {
+        let at = self.0.pos.get();
+        Some(VerticalNativeBarSnapshot {
+            spec: VerticalNativeChromeSpec {
+                viewport_size: at.viewport,
+                max_scroll: at.max,
+                strip_width: 12.0,
+                thumb_width: 4.0,
+                widest_width: 4.0,
+                edge_gap: 4.0,
+                top_offset: 0.0,
+                end_offset: 0.0,
+                inset: 8.0,
+                min_thumb: 32.0,
+                clear_border: 0.0,
+                device_pixels: 0.0,
+                gutter: false,
+                centered: false,
+                thumb_only: true,
+                rtl: at.direction == Direction::Rtl,
+            },
+            visible: self.0.visible.get(),
+            overlay: true,
+        })
+    }
+    fn commit_pose_scroll(
+        &self,
+        mut at: ScrollPos,
+        slot: [f32; 4],
+        thumb: [f32; 4],
+        _overlay: bool,
+        _now: f64,
+    ) {
+        at.viewport = at.drawn;
+        self.0.pos.set(at);
+        self.0.slot.store_quiet(slot);
+        self.0.slot_hit.store_quiet([0.0, 0.0, slot[2], slot[3]]);
+        self.0.thumb.store_quiet(thumb);
+    }
+}
+
+fn thumb_only_view(bar: &Rc<ThumbOnlyBar>, _: &mut Cx<Rc<ThumbOnlyBar>>) -> El {
+    let vp = col()
+        .key("to-vp")
+        .absolute(16.0, 20.0)
+        .size(200.0, 140.0)
+        .fill(BOX_BG)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .children((0..24usize).map(|i| {
+            el().key(format!("to-r-{i}"))
+                .w_full()
+                .h(24.0)
+                .child(text(format!("Row {i}")).color(Color::WHITE))
+        }))
+        .retained_layer(RetainedLayerSpec::new(RetainedLayerId(44)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0),
+        ));
+    let (_area, key, outer, viewport) = vp.wrap_scroll_area(("chrome_splice_tests", 44, 1));
+    let b_vp = bar.clone();
+    let viewport = viewport.bind_path(move |_, patch| {
+        patch.native_scroll_chrome(Rc::new(ThumbOnlyDriver(b_vp.clone())));
+    });
+    let b_tr = bar.clone();
+    let area = outer
+        .bind_path(move |area_path, patch| {
+            let target = crate::child_path(area_path, &key);
+            let press = el()
+                .key("press-strip")
+                .absolute(0.0, 0.0)
+                .live_rect(b_tr.slot_hit.smooth(Spring::NONE))
+                .live_opacity(b_tr.hit.smooth_with(Anim::INSTANT).rest_with(Anim::INSTANT))
+                .on_drag_any(|_: &mut Drag, tx: &mut Tx| tx.live_only());
+            let slot = el()
+                .key("thumb-slot")
+                .absolute(0.0, 0.0)
+                .live_rect(b_tr.slot.smooth(Spring::NONE))
+                .child(
+                    el().key("thumb")
+                        .absolute(0.0, 0.0)
+                        .live_rect(b_tr.thumb.smooth(Spring::NONE))
+                        .radius(2.0)
+                        .live_fill(b_tr.fill.smooth(Spring::NONE)),
+                )
+                .child(press);
+            let track = el()
+                .key("scroll-bar")
+                .absolute(0.0, 0.0)
+                .live_rect(&b_tr.track)
+                .live_opacity(b_tr.opacity.smooth_with(Anim::INSTANT).rest_with(Anim::INSTANT))
+                .wheel_scrolls(target)
+                .child(slot);
+            patch.child(track);
+        })
+        .child(viewport);
+    el().w_full().h_full().fill(BG).child(area)
+}
+
+#[test]
+fn mixed_eligible_and_fallback_captures_do_not_splice_in_place() {
+    #[derive(Clone)]
+    struct Dual {
+        a: Rc<TestNativeBar>,
+        b: Rc<TestNativeBar>,
+    }
+    fn dual_view(s: &Dual, _: &mut Cx<Dual>) -> El {
+        let make_vp = |key: &str, x: f32, id: u64| {
+            col()
+                .key(key)
+                .absolute(x, 20.0)
+                .size(200.0, 140.0)
+                .fill(BOX_BG)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(el().w_full().h(600.0).fill(BOX_BG))
+                .retained_layer(RetainedLayerSpec::new(RetainedLayerId(id)).with_scroll(
+                    ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0),
+                ))
+        };
+        let a = attach_test_bar_with(
+            make_vp("vp-a", 16.0, 41),
+            s.a.clone(),
+            Rc::new(SkewedDriver(s.a.clone())),
+            ("chrome_splice_tests", 41, 1),
+            None,
+        );
+        // Filled non-thumb track rejects at open precheck, emitting `CapturedLayer::Fallback`.
+        let b = attach_test_bar_with(
+            make_vp("vp-b", 236.0, 42),
+            s.b.clone(),
+            Rc::new(TestDriver(s.b.clone())),
+            ("chrome_splice_tests", 42, 1),
+            Some(BOX_BG),
+        );
+        el().w_full().h_full().fill(BG).child(a).child(b)
+    }
+    let mut rt = Runtime::new(
+        Dual { a: TestNativeBar::new(), b: TestNativeBar::new() },
+        dual_view,
+        (460.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    assert_eq!(
+        rt.core().paint.keep.or_init().stats.retained_retry_frames,
+        1,
+        "mixed eligible + fallback captures must fail closed to RetainedRetry instead of splicing"
+    );
+    assert!(rt.present_layer_content(RetainedLayerId(41)).is_none());
+    assert!(
+        rt.core()
+            .paint
+            .keep
+            .or_init()
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .any(|m| m.id == RetainedLayerId(41))
+    );
+}
+
+#[test]
+fn live_thumb_fill_recovery_invalidates_close_ineligible_memo() {
+    let bar = TestNativeBar::new();
+    bar.fill.snap(Color::TRANSPARENT);
+    let mut rt = Runtime::new(
+        HarnessState { bar: bar.clone(), retained: true },
+        harness_view,
+        (260.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    assert!(rt.present_layer_content(RetainedLayerId(1)).is_none());
+    assert!(
+        rt.core()
+            .paint
+            .keep
+            .or_init()
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .any(|m| m.id == RetainedLayerId(1))
+    );
+    let vp_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
+    let ng0 = rt.core().tree.nodes_gen();
+    let key0 = rt.core().scroll_chrome_memo_key(vp_idx);
+
+    bar.fill.snap(THUMB_C);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().tree.nodes_gen(), ng0, "live fill update must not bump nodes_gen");
+    assert_ne!(
+        rt.core().scroll_chrome_memo_key(vp_idx),
+        key0,
+        "live thumb fill recovery must invalidate scroll_chrome_memo_key"
+    );
+    assert!(
+        rt.present_layer_content(RetainedLayerId(1)).is_some(),
+        "recovered opaque thumb must expire close_ineligible memo and certify"
+    );
+}
+
+#[test]
+fn hidden_input_sync_does_not_reinsert_occluder() {
+    let bar = ThumbOnlyBar::new(false);
+    let mut rt = Runtime::new(bar.clone(), thumb_only_view, (260.0, 190.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    let press_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("press-strip")).unwrap().id;
+    rt.core_mut().paint.present.as_deref_mut().unwrap().request_lazy_pose_arm();
+    rt.core_mut().build();
+    let _ = rt.present_arm_pose_headless([260, 190]).expect("arm hidden thumb_only");
+    assert!(rt.core().paint.present.as_deref().unwrap().contents[0].overlay_occluders.is_empty());
+
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 80.0).phase(GesturePhase::Began).precise(true).notch(false));
+    let plan = rt.core_mut().step_retained_pose_only([260, 190], 1, 1).expect("step hidden");
+    assert_eq!(bar.pos.get().offset[1], 40.0);
+    assert!(rt.core().paint.present.as_deref().unwrap().contents[0].overlay_occluders.is_empty());
+
+    // Discard the stepped frame so input sync rolls back to 0.0 without inserting an occluder.
+    rt.core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .unwrap()
+        .note_pose_submit_failed(plan.encoded_frame_id, PoseRejectReason::SubmitFailed);
+    rt.core_mut().sync_presented_scroll_chrome_for_input();
+    assert_eq!(bar.pos.get().offset[1], 0.0);
+    assert!(
+        rt.core().paint.present.as_deref().unwrap().contents[0].overlay_occluders.is_empty(),
+        "input-time sync must not reinsert occluder while effective press opacity <= 0.001"
+    );
+    assert!(!rt.core().hit.hits.iter().any(|&(id, _)| id == press_id));
+}
+
+#[test]
+fn overlay_opacity_ramp_materializes_and_clears_hit_and_occluder() {
+    let bar = ThumbOnlyBar::new(true);
+    let mut rt = Runtime::new(bar, thumb_only_view, (260.0, 190.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    let node_id = |k: &str| rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    let (track_id, press_id) = (node_id("scroll-bar"), node_id("press-strip"));
+
+    rt.core_mut().scene.animate(track_id, rune_motion::prop::OPACITY, 1.0, Anim::new(rune_motion::Curve::linear(0.2)));
+    rt.core_mut().paint.present.as_deref_mut().unwrap().request_lazy_pose_arm();
+    rt.core_mut().build();
+    let arm = rt.present_arm_pose_headless([260, 190]).expect("arm t=0 thumb_only");
+    assert_eq!(arm.chrome[0].instance.params[3], 0.0);
+    assert!(!rt.core().hit.hits.iter().any(|&(id, _)| id == press_id));
+    assert!(rt.core().paint.present.as_deref().unwrap().contents[0].overlay_occluders.is_empty());
+    assert!(!rt.core().armed_chrome_hit_target_missing());
+
+    fn step_ramp(rt: &mut Runtime<Rc<ThumbOnlyBar>>, phase: GesturePhase, dy: f32, dt: f64) -> crate::present::PosePlan {
+        rt.wheel_event(WheelEvent::new(0.0, dy).at(100.0, 80.0).phase(phase).precise(true).notch(false));
+        let plan = rt.core_mut().step_retained_pose_only_with_dt(Some(dt), [260, 190], 1, 1).expect("step ramp");
+        rt.core_mut().paint.present.as_deref_mut().unwrap().note_pose_submit_succeeded(plan.encoded_frame_id);
+        plan
+    }
+
+    let mid = step_ramp(&mut rt, GesturePhase::Began, -10.0, 0.05);
+    assert!(mid.chrome[0].instance.params[3] > 0.1 && mid.chrome[0].instance.params[3] < 0.9);
+    assert!(mid.chrome[0].instance.fill[3] > 0.0);
+    assert!(rt.core().hit.hits.iter().any(|&(id, _)| id == press_id), "hit must materialize mid-ramp");
+    assert!(!rt.core().paint.present.as_deref().unwrap().contents[0].overlay_occluders.is_empty());
+
+    let mut full = mid;
+    for _ in 0..4 {
+        full = step_ramp(&mut rt, GesturePhase::Moved, -10.0, 0.05);
+    }
+    assert!((full.chrome[0].instance.params[3] - 1.0).abs() < 1e-3);
+    assert!(rt.core().hit.hits.iter().any(|&(id, _)| id == press_id));
+    assert!(!rt.core().paint.present.as_deref().unwrap().contents[0].overlay_occluders.is_empty());
+
+    rt.core_mut().scene.animate(track_id, rune_motion::prop::OPACITY, 0.0, Anim::new(rune_motion::Curve::linear(0.1)));
+    let mut zero = full;
+    for _ in 0..3 {
+        zero = step_ramp(&mut rt, GesturePhase::Moved, -10.0, 0.05);
+    }
+    assert_eq!(zero.chrome[0].instance.params[3], 0.0);
+    assert_eq!(zero.chrome[0].instance.fill, [0.0; 4]);
+    assert!(!rt.core().hit.hits.iter().any(|&(id, _)| id == press_id), "hit must vanish at 0.0");
+    assert!(rt.core().paint.present.as_deref().unwrap().contents[0].overlay_occluders.is_empty(), "occluder must vanish at 0.0");
+}

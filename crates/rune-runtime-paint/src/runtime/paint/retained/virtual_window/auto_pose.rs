@@ -95,7 +95,7 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
         let exact_f64 = st.offset + f64::from(st.slack.height());
         let (drawn_y, _) = st.drawn.draw(exact_f64, st.offset, st.pinned(), self.env.scale);
         let baked_offset = Vec2::new(0.0, drawn_y as f32);
-        let commit_gen = self.commit.commit_gen();
+        let viewport_bits = [self.viewport.0.to_bits(), self.viewport.1.to_bits()];
         let nodes_gen = self.tree.nodes_gen();
         let hit = self
             .paint
@@ -106,7 +106,7 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
             .flatten()
             .find(|m| {
                 m.id == id
-                    && m.commit_gen == commit_gen
+                    && m.viewport_bits == viewport_bits
                     && m.nodes_gen == nodes_gen
                     && (baked_offset.x - m.scroll_offset[0]).abs() < m.half_span[0]
                     && (baked_offset.y - m.scroll_offset[1]).abs() < m.half_span[1]
