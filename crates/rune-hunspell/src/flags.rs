@@ -32,6 +32,10 @@ pub enum FlagMode {
     /// Comma-separated unsigned 16-bit decimal numbers (`FLAG num`).
     Num,
     /// Single Unicode scalar value per flag (`FLAG UTF-8`).
+    ///
+    /// Single-flag `.aff` fields (such as `PFX`, `SFX`, and `FORBIDDENWORD`) accept a base scalar
+    /// followed by trailing Unicode variation selectors and store the base scalar, while flag
+    /// lists and `COMPOUNDRULE` patterns preserve every scalar (matching Hunspell v1.7.6).
     Utf8,
 }
 
@@ -67,6 +71,13 @@ const fn single_byte_flag(ch: char) -> Option<u8> {
         '\u{0178}' => Some(0xBE),
         _ => None,
     }
+}
+
+/// Returns `true` if `ch` is a Unicode variation selector (`U+FE00..=U+FE0F` or
+/// `U+E0100..=U+E01EF`), which only modifies the preceding scalar's presentation.
+#[inline]
+const fn is_variation_selector(ch: char) -> bool {
+    matches!(ch, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// Decodes a flag string into `out` (clearing it first), without sorting or deduplicating.
@@ -187,7 +198,32 @@ pub(crate) fn push_flag_alias(
 }
 
 /// Decodes a token that must represent exactly one Hunspell flag.
+///
+/// In [`FlagMode::Utf8`], a single base scalar followed by trailing Unicode variation selectors
+/// (such as `☎️` = `U+260E U+FE0F`) returns the base scalar, matching Hunspell v1.7.6's
+/// `decode_flag` `w[0]` semantics, while still rejecting multi-flag tokens and bare variation
+/// selectors.
 pub(crate) fn decode_single_flag(
+    mode: FlagMode,
+    raw: &str,
+    line: usize,
+    scratch: &mut Vec<Flag>,
+) -> Result<Flag, HunspellError> {
+    if mode == FlagMode::Utf8 {
+        scratch.clear();
+        let mut chars = raw.chars();
+        let first = chars.next().ok_or(HunspellError::InvalidFlag { line })?;
+        if is_variation_selector(first) || !chars.all(is_variation_selector) {
+            return Err(HunspellError::InvalidFlag { line });
+        }
+        return Ok(Flag::from(first));
+    }
+    decode_raw_single_flag(mode, raw, line, scratch)
+}
+
+/// Decodes a token that must represent exactly one literal flag without stripping variation
+/// selectors, used by `COMPOUNDRULE` atoms where every UTF-8 scalar remains its own flag.
+pub(crate) fn decode_raw_single_flag(
     mode: FlagMode,
     raw: &str,
     line: usize,
