@@ -12,11 +12,11 @@ mod ime;
 #[cfg(any(test, target_os = "windows"))]
 #[inline]
 const fn post_step_unchanged_allowed(
-    dx12_ready: bool, frame_blocked: bool, ran_loop_step: bool,
-    has_pose: bool, pending_callbacks: bool, host_or_surface_busy: bool,
+    dx12_ready: bool, frame_blocked: bool, ran_loop_step: bool, has_pose: bool,
+    pending_callbacks: bool, host_or_surface_busy: bool, pending_dcomp_commit: bool, rebinding: bool,
 ) -> bool {
-    dx12_ready && !frame_blocked && !ran_loop_step
-        && !has_pose && !pending_callbacks && !host_or_surface_busy
+    dx12_ready && !frame_blocked && !ran_loop_step && !has_pose
+        && !pending_callbacks && !host_or_surface_busy && !pending_dcomp_commit && !rebinding
 }
 
 impl WindowFrame<'_> {
@@ -195,8 +195,11 @@ impl WindowFrame<'_> {
         let busy = h.in_unsolicited_os_paint() || h.is_tracing() || h.virtual_clock_enabled()
             || h.window_motion_moving() || h.window_motion_pending() || h.opacity_moving()
             || rt.stale() || !self.quiet_surface_matches_window(l);
-        post_step_unchanged_allowed(dx12_ready, frame_blocked, s.ran_loop_step, has_pose, pending_cb, busy)
-            && self.quiet_is_unchanged(info)
+        let pending_dcomp = l.native.under_dcomp_pending_commit.is_some();
+        let rebinding = matches!(l.native.mode, crate::window::win32::handover::SurfaceMode::Rebinding { .. });
+        post_step_unchanged_allowed(
+            dx12_ready, frame_blocked, s.ran_loop_step, has_pose, pending_cb, busy, pending_dcomp, rebinding,
+        ) && self.quiet_is_unchanged(info)
     }
 
     #[doc(hidden)] pub fn prepare_reacquire_inner(
@@ -789,18 +792,22 @@ mod post_step_unchanged_gate_tests {
 
     #[test]
     fn allows_only_when_dx12_ready_and_all_blockers_clear() {
-        assert!(post_step_unchanged_allowed(true, false, false, false, false, false));
+        assert!(post_step_unchanged_allowed(true, false, false, false, false, false, false, false));
         // Non-DX12, lost GPU, or pending async pipeline.
-        assert!(!post_step_unchanged_allowed(false, false, false, false, false, false));
+        assert!(!post_step_unchanged_allowed(false, false, false, false, false, false, false, false));
         // Hidden launcher, already quiet-stepped, or urgent-admitted frame.
-        assert!(!post_step_unchanged_allowed(true, true, false, false, false, false));
+        assert!(!post_step_unchanged_allowed(true, true, false, false, false, false, false, false));
         // `ran_loop_step` must not abort as unchanged.
-        assert!(!post_step_unchanged_allowed(true, false, true, false, false, false));
+        assert!(!post_step_unchanged_allowed(true, false, true, false, false, false, false, false));
         // `pose_plan` / `encoded_present_frame_id` must not abort as unchanged.
-        assert!(!post_step_unchanged_allowed(true, false, false, true, false, false));
+        assert!(!post_step_unchanged_allowed(true, false, false, true, false, false, false, false));
         // `after_presented` or `subtree_readbacks` must not abort as unchanged.
-        assert!(!post_step_unchanged_allowed(true, false, false, false, true, false));
+        assert!(!post_step_unchanged_allowed(true, false, false, false, true, false, false, false));
         // Unsolicited OS paint, tracing, virtual clock, window motion, stale rt, or size/scale mismatch.
-        assert!(!post_step_unchanged_allowed(true, false, false, false, false, true));
+        assert!(!post_step_unchanged_allowed(true, false, false, false, false, true, false, false));
+        // Pending DirectComposition `native_view_under` commit must not be skipped.
+        assert!(!post_step_unchanged_allowed(true, false, false, false, false, false, true, false));
+        // `SurfaceMode::Rebinding` must still submit so handover commit can complete or retry.
+        assert!(!post_step_unchanged_allowed(true, false, false, false, false, false, false, true));
     }
 }
