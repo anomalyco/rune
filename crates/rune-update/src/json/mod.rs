@@ -505,7 +505,7 @@ pub(crate) fn encode_timing_json_pretty(
     entered_realtime_us: u64,
     marks: &[(&str, u64, u64)],
 ) -> Result<Vec<u8>, JsonError> {
-    encode_timing_json_pretty_with(
+    encode_timing_json_pretty_inner(
         pid,
         wait_pid,
         version,
@@ -516,7 +516,7 @@ pub(crate) fn encode_timing_json_pretty(
         launched_via,
         entered_realtime_us,
         marks,
-        &TimingExtra::default(),
+        None,
     )
 }
 
@@ -534,13 +534,41 @@ pub(crate) fn encode_timing_json_pretty_with(
     marks: &[(&str, u64, u64)],
     extra: &TimingExtra<'_>,
 ) -> Result<Vec<u8>, JsonError> {
+    encode_timing_json_pretty_inner(
+        pid,
+        wait_pid,
+        version,
+        relaunch,
+        ok,
+        error,
+        swapped_via,
+        launched_via,
+        entered_realtime_us,
+        marks,
+        Some(extra),
+    )
+}
+
+fn encode_timing_json_pretty_inner(
+    pid: u32,
+    wait_pid: u32,
+    version: &str,
+    relaunch: bool,
+    ok: bool,
+    error: Option<&str>,
+    swapped_via: Option<&str>,
+    launched_via: Option<&str>,
+    entered_realtime_us: u64,
+    marks: &[(&str, u64, u64)],
+    extra: Option<&TimingExtra<'_>>,
+) -> Result<Vec<u8>, JsonError> {
     let mut marks_wall: BTreeMap<&str, u64> = BTreeMap::new();
     let mut marks_delta: BTreeMap<&str, u64> = BTreeMap::new();
     for &(name, wall, delta) in marks {
         marks_wall.insert(name, wall);
         marks_delta.insert(name, delta);
     }
-    let mut out = Vec::with_capacity(768);
+    let mut out = Vec::with_capacity(if extra.is_some() { 768 } else { 512 });
     let mut w = JsonWriter::pretty(&mut out);
     w.begin_object()?;
     w.field_u64("pid", u64::from(pid))?;
@@ -552,24 +580,26 @@ pub(crate) fn encode_timing_json_pretty_with(
     write_opt_str(&mut w, "swapped_via", swapped_via)?;
     write_opt_str(&mut w, "launched_via", launched_via)?;
     w.field_u64("entered_realtime_us", entered_realtime_us)?;
-    write_opt_u64(&mut w, "click_epoch_us", extra.click_epoch_us)?;
-    write_opt_u64(&mut w, "verify_quick_us", extra.verify_quick_us)?;
-    write_opt_u64(&mut w, "full_hashes", extra.full_hashes.map(u64::from))?;
-    write_opt_u64(
-        &mut w,
-        "full_dll_hashes",
-        extra.full_dll_hashes.map(u64::from),
-    )?;
-    write_opt_str(&mut w, "tx_mode", extra.tx_mode)?;
-    write_opt_u64(&mut w, "helper_age_us", extra.helper_age_us)?;
-    write_opt_u64(&mut w, "exit_wait_us", extra.exit_wait_us)?;
-    write_opt_u64(&mut w, "identify_staged_us", extra.identify_staged_us)?;
-    write_opt_u64(&mut w, "identify_prior_us", extra.identify_prior_us)?;
-    write_opt_u64(&mut w, "place_us", extra.place_us)?;
-    write_opt_u64(&mut w, "spawn_us", extra.spawn_us)?;
-    write_opt_u64(&mut w, "ready_wait_us", extra.ready_wait_us)?;
-    write_opt_str(&mut w, "ready_source", extra.ready_source)?;
-    write_opt_u64(&mut w, "apply_done_epoch_us", extra.apply_done_epoch_us)?;
+    if let Some(extra) = extra {
+        write_opt_u64(&mut w, "click_epoch_us", extra.click_epoch_us)?;
+        write_opt_u64(&mut w, "verify_quick_us", extra.verify_quick_us)?;
+        write_opt_u64(&mut w, "full_hashes", extra.full_hashes.map(u64::from))?;
+        write_opt_u64(
+            &mut w,
+            "full_dll_hashes",
+            extra.full_dll_hashes.map(u64::from),
+        )?;
+        write_opt_str(&mut w, "tx_mode", extra.tx_mode)?;
+        write_opt_u64(&mut w, "helper_age_us", extra.helper_age_us)?;
+        write_opt_u64(&mut w, "exit_wait_us", extra.exit_wait_us)?;
+        write_opt_u64(&mut w, "identify_staged_us", extra.identify_staged_us)?;
+        write_opt_u64(&mut w, "identify_prior_us", extra.identify_prior_us)?;
+        write_opt_u64(&mut w, "place_us", extra.place_us)?;
+        write_opt_u64(&mut w, "spawn_us", extra.spawn_us)?;
+        write_opt_u64(&mut w, "ready_wait_us", extra.ready_wait_us)?;
+        write_opt_str(&mut w, "ready_source", extra.ready_source)?;
+        write_opt_u64(&mut w, "apply_done_epoch_us", extra.apply_done_epoch_us)?;
+    }
     w.key("marks_realtime_us")?;
     w.begin_object()?;
     for (name, wall) in marks_wall {
@@ -669,7 +699,10 @@ mod tests {
         assert!(parsed["error"].is_null());
         assert_eq!(parsed["swapped_via"].as_str(), Some("transacted"));
         assert_eq!(parsed["launched_via"].as_str(), Some("ready_receipt"));
-        assert_eq!(parsed["click_epoch_us"].as_u64(), Some(1_700_000_000_123_456));
+        assert_eq!(
+            parsed["click_epoch_us"].as_u64(),
+            Some(1_700_000_000_123_456)
+        );
         assert_eq!(parsed["verify_quick_us"].as_u64(), Some(420));
         assert_eq!(parsed["full_hashes"].as_u64(), Some(0));
         assert_eq!(parsed["full_dll_hashes"].as_u64(), Some(0));
@@ -688,7 +721,24 @@ mod tests {
         );
         assert_eq!(parsed["marks_delta_us"]["helper.entered"].as_u64(), Some(0));
 
-        // Default wrapper preserves legacy schema with null optional telemetry fields.
+        const EXTRA_KEYS: &[&str] = &[
+            "click_epoch_us",
+            "verify_quick_us",
+            "full_hashes",
+            "full_dll_hashes",
+            "tx_mode",
+            "helper_age_us",
+            "exit_wait_us",
+            "identify_staged_us",
+            "identify_prior_us",
+            "place_us",
+            "spawn_us",
+            "ready_wait_us",
+            "ready_source",
+            "apply_done_epoch_us",
+        ];
+
+        // Legacy wrapper omits all 14 unified keys so Linux output stays byte-for-byte unchanged.
         let legacy_bytes = encode_timing_json_pretty(
             1,
             0,
@@ -702,15 +752,44 @@ mod tests {
             &[],
         )
         .unwrap();
-        let legacy = rune_json::parse_owned(std::str::from_utf8(&legacy_bytes).unwrap()).unwrap();
-        assert_eq!(legacy["ok"].as_bool(), Some(false));
-        assert_eq!(legacy["error"].as_str(), Some("boom"));
-        assert!(legacy["click_epoch_us"].is_null());
-        assert!(legacy["verify_quick_us"].is_null());
-        assert!(legacy["full_hashes"].is_null());
-        assert!(legacy["full_dll_hashes"].is_null());
-        assert!(legacy["tx_mode"].is_null());
-        assert!(legacy["ready_source"].is_null());
+        let legacy_doc = rune_json::parse(std::str::from_utf8(&legacy_bytes).unwrap()).unwrap();
+        assert_eq!(
+            legacy_doc.root().get("ok").and_then(Node::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            legacy_doc.root().get("error").and_then(Node::as_str),
+            Some("boom")
+        );
+        for &key in EXTRA_KEYS {
+            assert!(
+                legacy_doc.root().get(key).is_none(),
+                "encode_timing_json_pretty must omit '{key}'"
+            );
+        }
+
+        // Extended wrapper with default TimingExtra emits all 14 unified keys as explicit nulls.
+        let default_bytes = encode_timing_json_pretty_with(
+            1,
+            0,
+            "1.0.0",
+            false,
+            false,
+            Some("boom"),
+            None,
+            None,
+            42,
+            &[],
+            &TimingExtra::default(),
+        )
+        .unwrap();
+        let default_doc = rune_json::parse(std::str::from_utf8(&default_bytes).unwrap()).unwrap();
+        for &key in EXTRA_KEYS {
+            assert!(
+                default_doc.root().get(key).is_some_and(Node::is_null),
+                "encode_timing_json_pretty_with(default) must emit null '{key}'"
+            );
+        }
 
         // Legacy install.json without optional telemetry fields decodes with None defaults.
         let install_doc = rune_json::parse(

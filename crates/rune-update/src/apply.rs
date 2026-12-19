@@ -6,16 +6,20 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::crypto::DigestProvider;
 
 /// Environment variable carrying the Unix-epoch microsecond timestamp when the user (or a
-/// benchmark harness) triggered an update install.
+/// benchmark harness) triggered an update install. Consumed at most once per process and scrubbed
+/// before spawning the replacement app.
 pub const CLICK_EPOCH_US_ENV: &str = "RUNE_UPDATE_CLICK_EPOCH_US";
 
 /// Environment variable carrying the pre-handoff verification duration in microseconds to the
 /// `--apply-update` helper without adding CLI flags before `--` (`R-02`).
 pub const VERIFY_QUICK_US_ENV: &str = "RUNE_UPDATE_VERIFY_QUICK_US";
+
+static CLICK_EPOCH_ENV_CONSUMED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn parse_optional_u64_env(raw: Option<&OsStr>, nonzero_only: bool) -> Option<u64> {
     let val = raw?.to_str()?.trim().parse::<u64>().ok()?;
@@ -27,6 +31,26 @@ pub(crate) fn parse_optional_u64_env(raw: Option<&OsStr>, nonzero_only: bool) ->
 
 pub(crate) fn click_epoch_us_from_env() -> Option<u64> {
     parse_optional_u64_env(rune_core::env::var_os(CLICK_EPOCH_US_ENV).as_deref(), true)
+}
+
+pub(crate) fn take_click_epoch_us_with(
+    consumed: &AtomicBool,
+    read_env: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    if consumed.swap(true, Ordering::AcqRel) {
+        None
+    } else {
+        read_env()
+    }
+}
+
+pub(crate) fn take_click_epoch_us_from_env() -> Option<u64> {
+    take_click_epoch_us_with(&CLICK_EPOCH_ENV_CONSUMED, click_epoch_us_from_env)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn handoff_click_epoch_us(relaunch: bool) -> Option<u64> {
+    relaunch.then(take_click_epoch_us_from_env).flatten()
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -43,11 +67,23 @@ pub(crate) fn now_epoch_us() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
-pub(crate) fn resolve_click_epoch_us() -> Option<u64> {
-    click_epoch_us_from_env().or_else(|| {
-        let us = now_epoch_us();
+pub(crate) fn resolve_click_epoch_us_with(
+    consumed: &AtomicBool,
+    read_env: impl FnOnce() -> Option<u64>,
+    now_us: impl FnOnce() -> u64,
+) -> Option<u64> {
+    take_click_epoch_us_with(consumed, read_env).or_else(|| {
+        let us = now_us();
         (us != 0).then_some(us)
     })
+}
+
+pub(crate) fn resolve_click_epoch_us() -> Option<u64> {
+    resolve_click_epoch_us_with(
+        &CLICK_EPOCH_ENV_CONSUMED,
+        click_epoch_us_from_env,
+        now_epoch_us,
+    )
 }
 
 #[cfg(any(windows, target_os = "macos"))]

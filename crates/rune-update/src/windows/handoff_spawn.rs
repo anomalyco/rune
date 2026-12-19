@@ -81,7 +81,7 @@ pub fn hand_off_staged(
         sha256,
         relaunch,
         relaunch_args,
-        crate::apply::click_epoch_us_from_env(),
+        crate::apply::handoff_click_epoch_us(relaunch),
         None,
     )
 }
@@ -241,19 +241,16 @@ pub(super) struct ReadyOutcome {
     pub(super) source: String,
 }
 
-pub(super) fn spawn_app(
+fn build_spawn_app_command(
     args: &WindowsApplyArgs,
     ready_dir: Option<&Path>,
-    click_epoch_us: Option<u64>,
-    log: &ApplyLog,
-) -> Result<(Child, u64), String> {
+) -> (PathBuf, Command) {
     let exe = args.root.join(&args.exe);
     let cwd = if args.cwd.is_dir() {
         &args.cwd
     } else {
         &args.root
     };
-    let began = now();
     let mut cmd = Command::new(&exe);
     cmd.args(without_relaunch_drops(args.rest.clone()))
         .current_dir(cwd)
@@ -266,7 +263,17 @@ pub(super) fn spawn_app(
     } else {
         cmd.env_remove(READY_DIR_ENV);
     }
-    crate::apply::set_telemetry_env(&mut cmd, click_epoch_us, None);
+    crate::apply::set_telemetry_env(&mut cmd, None, None);
+    (exe, cmd)
+}
+
+pub(super) fn spawn_app(
+    args: &WindowsApplyArgs,
+    ready_dir: Option<&Path>,
+    log: &ApplyLog,
+) -> Result<(Child, u64), String> {
+    let (exe, mut cmd) = build_spawn_app_command(args, ready_dir);
+    let began = now();
     let child = cmd
         .spawn()
         .map_err(|e| format!("couldn't start {}: {e}", exe.display()))?;
@@ -294,7 +301,7 @@ pub(crate) fn reopen_and_record_failure(
         kind,
         reason,
     );
-    if reopen && let Err(err) = spawn_app(args, None, None, log) {
+    if reopen && let Err(err) = spawn_app(args, None, log) {
         log.line(&format!("reopening previous install failed: {err}"));
         let full = format!("{reason}; relaunch failed: {err}");
         super::receipt::record_apply_failure_classified(
@@ -483,5 +490,25 @@ mod tests {
         assert!(!is_excluded_window_class("RuneWindow"));
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn spawn_app_command_scrubs_telemetry_env_vars() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        use crate::apply::{CLICK_EPOCH_US_ENV, VERIFY_QUICK_US_ENV, WindowsApplyArgs};
+
+        let args = WindowsApplyArgs {
+            root: PathBuf::from("."),
+            exe: "app.exe".to_owned(),
+            ..WindowsApplyArgs::default()
+        };
+        let (_exe, cmd) = super::build_spawn_app_command(&args, None);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new(CLICK_EPOCH_US_ENV), None)));
+        assert!(envs.contains(&(OsStr::new(VERIFY_QUICK_US_ENV), None)));
+        assert!(envs.contains(&(OsStr::new(super::READY_DIR_ENV), None)));
+        assert_eq!(crate::apply::handoff_click_epoch_us(false), None);
     }
 }

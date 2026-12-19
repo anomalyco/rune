@@ -417,12 +417,7 @@ pub(crate) fn run_apply_args_inner(
                 }
             }
             HandoffEffect::SpawnNew => match prepare_ready_dir(&args.updates) {
-                Ok(ready_guard) => match spawn_app(
-                    args,
-                    Some(&ready_guard.ready_dir),
-                    timing.click_epoch_us,
-                    &log,
-                ) {
+                Ok(ready_guard) => match spawn_app(args, Some(&ready_guard.ready_dir), &log) {
                     Ok((child, spawn_us)) => {
                         timing.spawn_us = Some(spawn_us);
                         timing.mark("helper.spawned");

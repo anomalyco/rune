@@ -62,7 +62,7 @@ pub(super) struct WindowsTiming {
     relaunch: bool,
     started_mono: Instant,
     entered_us: u64,
-    pub(super) click_epoch_us: Option<u64>,
+    click_epoch_us: Option<u64>,
     verify_quick_us: Option<u64>,
     full_dll_hashes: u32,
     pub(super) tx_mode: Option<&'static str>,

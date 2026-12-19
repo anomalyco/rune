@@ -173,7 +173,7 @@ impl WindowsPlatform {
     /// returns `Ok(Some(child))`, or `Ok(None)` when the staged bundle is already installed at
     /// `root`.
     pub fn hand_off_child(&self, relaunch: bool) -> Result<Option<Child>, String> {
-        self.hand_off_child_at(relaunch, crate::apply::click_epoch_us_from_env())
+        self.hand_off_child_at(relaunch, crate::apply::handoff_click_epoch_us(relaunch))
     }
 
     fn hand_off_child_at(

@@ -215,6 +215,7 @@ fn is_handoff_env_key(key: &str, legacy_prefix: Option<&str>) -> bool {
             | super::warm::ENV_WARM_FONTS
             | super::warm::ENV_WARM_DATA_FILES
             | super::warm::ENV_WARM_DISABLE_ENV_VARS
+            | crate::apply::CLICK_EPOCH_US_ENV
             | crate::apply::VERIFY_QUICK_US_ENV
     ) {
         return true;
@@ -687,5 +688,17 @@ fn kevent_entry(ident: libc::uintptr_t, filter: i16, flags: u16, fflags: u32) ->
         fflags,
         data: 0,
         udata: std::ptr::null_mut(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_handoff_env_key;
+
+    #[test]
+    fn handoff_env_scrubs_update_telemetry_keys() {
+        assert!(is_handoff_env_key(crate::apply::CLICK_EPOCH_US_ENV, None));
+        assert!(is_handoff_env_key(crate::apply::VERIFY_QUICK_US_ENV, None));
+        assert!(!is_handoff_env_key("PATH", None));
     }
 }

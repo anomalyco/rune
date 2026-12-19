@@ -690,7 +690,7 @@ impl UpdaterService {
                 let click_epoch_us = self
                     .pending_install_click_epoch_us
                     .take()
-                    .or_else(crate::apply::click_epoch_us_from_env);
+                    .or_else(crate::apply::take_click_epoch_us_from_env);
                 self.hooks.on_before_handoff(HandoffKind::Relaunch);
                 self.send(Job::Install(a, target_ver, click_epoch_us));
             }

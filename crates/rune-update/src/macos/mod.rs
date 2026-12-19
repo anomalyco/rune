@@ -415,7 +415,7 @@ impl MacPlatform {
     }
 
     fn hand_off(&self, relaunch: bool) -> Result<(), String> {
-        self.hand_off_at(relaunch, crate::apply::click_epoch_us_from_env())
+        self.hand_off_at(relaunch, crate::apply::handoff_click_epoch_us(relaunch))
     }
 
     fn hand_off_at(&self, relaunch: bool, click_epoch_us: Option<u64>) -> Result<(), String> {
