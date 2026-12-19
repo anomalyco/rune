@@ -123,11 +123,11 @@ pub(super) fn build_row_el(
         return r;
     }
     for item in &spec.plan.items {
-        match item {
-            &ColumnItem::Spacer { spacer_index, width } => {
+        match *item {
+            ColumnItem::Spacer { spacer_index, width } => {
                 r = r.child(window::spacer_el(spacer_index, width));
             }
-            &ColumnItem::Col { index: j, frozen, in_base_window } => {
+            ColumnItem::Col { index: j, frozen, in_base_window } => {
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
                 let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree)

@@ -208,7 +208,7 @@ fn with_tabbed_shifts_scratch<R>(f: impl FnOnce(&mut Vec<Shift>) -> R) -> R {
         };
         let f = slot.take().expect("closure runs once");
         guard.clear();
-        let mut scratch = TabbedShiftsScratchGuard(&mut guard);
+        let scratch = TabbedShiftsScratchGuard(&mut guard);
         Some(f(scratch.0))
     });
     match result {
