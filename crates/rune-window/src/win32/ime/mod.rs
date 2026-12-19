@@ -13,14 +13,15 @@ use std::sync::Mutex;
 
 use rune_core::{FxBuildHasher, FxHashMap};
 use rune_win32::Win32::Foundation::{HWND, LPARAM};
+use rune_win32::Win32::System::SystemServices::LANG_KOREAN;
 use rune_win32::Win32::UI::Input::Ime::{
-    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
-    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IACE_CHILDREN, IACE_DEFAULT,
+    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, CS_NOMOVECARET, GCS_COMPATTR,
+    GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IACE_CHILDREN, IACE_DEFAULT,
     IME_COMPOSITION_STRING, ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext,
     ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
     NI_COMPOSITIONSTR,
 };
-use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyboardLayout};
 use rune_win32::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
 
 use crate::dpi::{Position, Size};
@@ -32,9 +33,9 @@ use self::candidate::{
     candidate_indices,
 };
 use super::hooks;
-use super::hwnd_to_window_id;
 use super::state::{ImeState, WindowState};
 use super::wndproc::WindowData;
+use super::{hwnd_to_window_id, loword, primarylangid};
 
 thread_local! {
     static CANDIDATE_STATES: RefCell<FxHashMap<isize, CandidateWindowState>> =
@@ -62,14 +63,23 @@ impl ImeContext {
     /// Reads the active preedit text and resolved UTF-8 `(start, end)` target-clause or caret range.
     pub(crate) unsafe fn get_composing_text_and_cursor(
         &self,
+        lparam: LPARAM,
     ) -> Option<(String, Option<usize>, Option<usize>)> {
         // SAFETY: `self.himc` is owned by `self` and valid on this UI thread.
         let text = unsafe { self.get_composition_string(GCS_COMPSTR) }?;
         // SAFETY: same live `self.himc`.
         let attrs = unsafe { self.get_composition_data(GCS_COMPATTR) }.unwrap_or_default();
         let (first, last) = resolve_composition_cursor(&text, &attrs, || {
-            // SAFETY: same live `self.himc`.
-            unsafe { self.get_composition_cursor(&text) }
+            // SAFETY: `GetKeyboardLayout(0)` queries the calling UI thread's active `HKL`.
+            let hkl = unsafe { GetKeyboardLayout(0) };
+            let is_korean = is_korean_hkl(hkl.addr());
+            let cursor = if should_query_composition_cursor(&text, lparam, is_korean) {
+                // SAFETY: same live `self.himc`.
+                unsafe { self.get_composition_cursor(&text) }
+            } else {
+                None
+            };
+            normalize_composition_cursor(&text, is_korean, cursor)
         });
         Some((text, first, last))
     }
@@ -323,7 +333,7 @@ pub(crate) unsafe fn handle_ime_composition(
     }
     if has_preedit_update_flags(lparam) {
         // SAFETY: `ctx` holds a valid IMM32 context for `window`.
-        if let Some((text, first, last)) = unsafe { ctx.get_composing_text_and_cursor() } {
+        if let Some((text, first, last)) = unsafe { ctx.get_composing_text_and_cursor(lparam) } {
             if should_emit_preedit(lparam, committed, text.is_empty()) {
                 userdata.window_state_lock().ime_state = ImeState::Preedit;
                 let range = first.map(|f| (f, last.unwrap_or(f)));
@@ -363,6 +373,48 @@ pub(crate) fn utf16_offset_to_utf8_byte(text: &str, utf16_offset: usize) -> usiz
 /// a UTF-8 byte offset in `text`.
 pub(crate) fn cursor_utf16_to_utf8_byte(text: &str, cursor_utf16: i32) -> Option<usize> {
     (cursor_utf16 >= 0).then(|| utf16_offset_to_utf8_byte(text, cursor_utf16 as usize))
+}
+
+/// Returns whether a Win32 `HKL` uses `LANG_KOREAN` (`0x12`) as its primary language ID.
+pub(crate) const fn is_korean_hkl(hkl: usize) -> bool {
+    primarylangid(loword(hkl as u32)) as u32 == LANG_KOREAN
+}
+
+/// Returns whether `ImmGetCompositionStringW(himc, GCS_CURSORPOS, ...)` should be queried for a
+/// non-targeted `WM_IME_COMPOSITION` update.
+///
+/// On a Korean `HKL`, when `CS_NOMOVECARET` is set without `GCS_CURSORPOS`, the IME updated the
+/// composition string in place without refreshing the cursor slot, so skip reading a potentially
+/// stale value. Non-Korean IMEs keep querying `GCS_CURSORPOS` even when `CS_NOMOVECARET` is set.
+pub(crate) const fn should_query_composition_cursor(
+    text: &str,
+    lparam: isize,
+    is_korean: bool,
+) -> bool {
+    let flags = lparam as u32;
+    let has_no_move_caret = (flags & CS_NOMOVECARET) != 0;
+    let has_cursor_pos = (flags & GCS_CURSORPOS) != 0;
+    text.is_empty() || !(is_korean && has_no_move_caret && !has_cursor_pos)
+}
+
+/// Adjusts a fallback `GCS_CURSORPOS` UTF-8 byte offset for Korean IME composition updates.
+///
+/// The Windows Korean IME leaves the IMM32 cursor at `0` (and commonly sets `CS_NOMOVECARET` or
+/// omits `GCS_CURSORPOS`) while composing an in-place Hangul syllable so legacy overwrite controls
+/// sit before the syllable. For a bar caret on a Korean `HKL`, promote an absent or `0` offset to
+/// `text.len()` so the caret renders after the composing syllable. Non-Korean IMEs (such as
+/// Japanese and Chinese) keep their cursor unchanged, including explicit `Some(0)` and `None`,
+/// even when `CS_NOMOVECARET` is set.
+pub(crate) const fn normalize_composition_cursor(
+    text: &str,
+    is_korean: bool,
+    cursor: Option<usize>,
+) -> Option<usize> {
+    if is_korean && !text.is_empty() && matches!(cursor, None | Some(0)) {
+        Some(text.len())
+    } else {
+        cursor
+    }
 }
 
 /// Resolves `(first, last)` UTF-8 byte offsets for a composition string from `GCS_COMPATTR`

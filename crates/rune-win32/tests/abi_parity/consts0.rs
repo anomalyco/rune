@@ -517,6 +517,7 @@ fn consts0() {
     check_val!(Win32::UI::Input::Ime::CFS_EXCLUDE);
     check_val!(Win32::UI::Input::Ime::CFS_POINT);
     check_val!(Win32::UI::Input::Ime::CPS_CANCEL);
+    check_val!(Win32::UI::Input::Ime::CS_NOMOVECARET);
     check_val!(Win32::UI::Input::Ime::GCS_COMPATTR);
     check_val!(Win32::UI::Input::Ime::GCS_COMPCLAUSE);
     check_val!(Win32::UI::Input::Ime::GCS_COMPSTR);
