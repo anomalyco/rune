@@ -47,8 +47,10 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
 
     // 1. Select all of "a".repeat(20_000) and replace with "a", "b", or IME compositionend of "a".
     for (inserted, via_ime) in [("a", false), ("b", false), ("a", true)] {
-        rt.state.edit = crate::TextEdit::new("a".repeat(20_000));
-        rt.state.edit.set_selection(0, 20_000);
+        rt.update(|s, _| {
+            s.edit = crate::TextEdit::new("a".repeat(20_000));
+            s.edit.set_selection(0, 20_000);
+        });
         rt.frame(0.0);
         assert!(rt.web_context(&mut mirror) && mirror.is_clamped() && mirror.anchor == 0);
         if via_ime {
@@ -71,8 +73,10 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
     // 2. Cancelled compositionend (explicit `cancel: true` or empty zero-width edit) preserves the
     //    full clamped selection whether reporting the slice range or a collapsed slice edge.
     let repeated = "a".repeat(20_000);
-    rt.state.edit = crate::TextEdit::new(repeated.clone());
-    rt.state.edit.set_selection(0, 20_000);
+    rt.update(|s, _| {
+        s.edit = crate::TextEdit::new(repeated.clone());
+        s.edit.set_selection(0, 20_000);
+    });
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror) && mirror.is_clamped());
     for (anchor, focus, explicit_cancel) in [
@@ -109,8 +113,10 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
 
     let back = format!("HEAD{}TAIL", "z".repeat(8_000));
     let total = back.len();
-    rt.state.edit = crate::TextEdit::new(back.clone());
-    rt.state.edit.set_selection(total, 4);
+    rt.update(|s, _| {
+        s.edit = crate::TextEdit::new(back.clone());
+        s.edit.set_selection(total, 4);
+    });
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror) && mirror.is_clamped());
     let pre_b = json!({"kind":"preedit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":mirror.focus, "end":mirror.anchor, "text":"あ", "anchor":mirror.focus + 1, "focus":mirror.focus + 1});
@@ -135,7 +141,7 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
     rt.frame(0.0);
     assert!(rt.take_copy_request().is_none());
 
-    rt.state.use_copy_then = true;
+    rt.update(|s, _| s.use_copy_then = true);
     assert_eq!(
         rt.web_field_clipboard(&key, false, &mut mirror).as_deref(),
         Some(&back[4..total])
@@ -214,8 +220,9 @@ fn web_edit_preedit_tracks_utf16_caret_selection_and_paints_caret() {
         assert_eq!(rt.state.edit.preedit(), Some(("zhongwen", Some((pos, pos)))));
         let (display, _) = rt.state.edit.display();
         assert_eq!(crate::runtime::caret_index(&rt.state.edit, &display), mid + pos);
-        assert!(!rt.web_context(&mut mirror));
+        assert_eq!(rt.web_edit_context(&mut mirror), Some(false));
         let out = rt.frame_snapshot(0.0);
+        assert!(!rt.web_context(&mut mirror));
         let (rect, byte_offset) = out
             .snapshot
             .commands
@@ -260,7 +267,7 @@ fn web_edit_preedit_tracks_utf16_caret_selection_and_paints_caret() {
     let emoji_end = emoji_edit.text.len();
     emoji_edit.set_selection(emoji_end, emoji_end);
     emoji_edit.focused = true;
-    rt.state.edit = emoji_edit;
+    rt.update(|s, _| s.edit = emoji_edit);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert_eq!((mirror.anchor, mirror.focus), (3, 3));
@@ -303,7 +310,7 @@ fn web_edit_preedit_tracks_utf16_caret_selection_and_paints_caret() {
     let mut jp_edit = crate::TextEdit::new("ab");
     jp_edit.set_selection(1, 1);
     jp_edit.focused = true;
-    rt.state.edit = jp_edit;
+    rt.update(|s, _| s.edit = jp_edit);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     for (anchor, focus, expected) in [(1, 3, (0, 6)), (4, 2, (3, 9))] {
