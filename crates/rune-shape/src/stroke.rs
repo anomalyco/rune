@@ -376,3 +376,7 @@ mod tests;
 #[cfg(test)]
 #[path = "stroke_fast_tests.rs"]
 mod fast_tests;
+
+#[cfg(test)]
+#[path = "stroke_perf_tests.rs"]
+mod perf_tests;

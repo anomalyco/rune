@@ -12,22 +12,25 @@
 //! [`super::simple::traced_aa_boundary_is_simple`]. Any violation fails closed (`None`) to full
 //! planar arrangement.
 
+mod mask;
+
 use std::f64::consts::SQRT_2;
 
 use rune_core::fx::FxHashMap;
 
+use mask::{build_patch_mask, classify_segments, mark_overlapping_segments};
 use super::contours::{expand_piece_contours_capped, triangulate_snapped_contours};
 use super::joins::offset_pt;
 use super::ribbon::{
-    CornerKind, MIN_HYBRID_SEGS, RibbonScratch, classify_corner, corner_end_u, corner_start_u,
-    emit_cap_arc, emit_join_arc, push_outer_pair, push_tri_checked, push_vert, to_world_f32,
+    CornerKind, MIN_HYBRID_SEGS, RibbonScratch, emit_cap_arc, emit_join_arc, push_outer_pair,
+    push_tri_checked, push_vert, to_world_f32,
 };
 use super::simple::traced_aa_boundary_is_simple;
-use super::{GEOM_EPS, LineCap, LineJoin, dist2_sq};
+use super::{LineCap, LineJoin, dist2_sq};
 
 const MIN_MARGIN_SEGS: usize = 2;
 const MAX_PATCHES: usize = 16;
-const MAX_SINGLE_PATCH_SEGS: usize = 96;
+const MAX_SINGLE_PATCH_SEGS: usize = 128;
 const MAX_TOTAL_PATCH_SEGS: usize = 256;
 
 /// Summary of a successful hybrid ribbon expansion.
@@ -117,6 +120,9 @@ pub(super) fn try_expand_hybrid_ribbon(
             endpoints_overlap = true;
         }
     }
+    if !mark_overlapping_segments(scratch, &corner_opt, closed, hw, endpoints_overlap, &mut seg_ok) {
+        return None;
+    }
     if seg_ok.iter().all(|&ok| ok) {
         return None;
     }
@@ -126,6 +132,16 @@ pub(super) fn try_expand_hybrid_ribbon(
     let patch_segs = in_patch.iter().filter(|&&b| b).count();
     let (mut cuts, direct_runs, patch_runs) =
         partition_runs(scratch, closed, anchor, hw, &in_patch, &cut_u)?;
+    let merge_ends = !closed
+        && endpoints_overlap
+        && patch_runs.len() >= 2
+        && patch_runs[0].start_cut.is_none()
+        && patch_runs[patch_runs.len() - 1].end_cut.is_none();
+    if merge_ends
+        && patch_runs[0].bad_len + patch_runs[patch_runs.len() - 1].bad_len > MAX_SINGLE_PATCH_SEGS
+    {
+        return None;
+    }
 
     // Step 3: Emit all clean direct runs into `scratch.verts` / `scratch.tris`.
     scratch.r_start.clear();
@@ -147,12 +163,6 @@ pub(super) fn try_expand_hybrid_ribbon(
 
     // Step 4: Expand each local patch via planar arrangement, verify exact cut seams and interior
     // manifoldness, clear seam AA bits, and weld onto the direct runs' cut vertices.
-    let merge_ends = !closed
-        && endpoints_overlap
-        && patch_runs.len() >= 2
-        && patch_runs[0].start_cut.is_none()
-        && patch_runs[patch_runs.len() - 1].end_cut.is_none();
-
     let (mut patch_pts, mut patch_verts, mut patch_tris) = (Vec::new(), Vec::new(), Vec::new());
     let mut expected_cuts = Vec::with_capacity(2);
 
@@ -209,155 +219,6 @@ fn seg_end(scratch: &RibbonScratch, closed: bool, m: usize, s: usize) -> [f64; 2
     } else {
         scratch.clean[scratch.clean.len() - 1]
     }
-}
-
-fn classify_segments(
-    scratch: &RibbonScratch,
-    closed: bool,
-    anchor: [f64; 2],
-    hw: f64,
-    cap: LineCap,
-    join: LineJoin,
-    miter_limit: f64,
-) -> (Vec<Option<CornerKind>>, Vec<bool>, Vec<Option<f64>>) {
-    let m = scratch.dirs.len();
-    let mut corner_opt = vec![Some(CornerKind::Collinear); m];
-    for i in (if closed { 0 } else { 1 })..m {
-        let prev = if i == 0 { m - 1 } else { i - 1 };
-        corner_opt[i] = classify_corner(
-            scratch.starts[i], scratch.dirs[prev], scratch.dirs[i],
-            scratch.left_n[prev], scratch.left_n[i], scratch.right_n[prev], scratch.right_n[i],
-            scratch.lens[prev].min(scratch.lens[i]), hw, join, miter_limit,
-        );
-    }
-
-    let mut seg_ok = vec![false; m];
-    let mut cut_u = vec![None; m];
-    for s in 0..m {
-        let len = scratch.lens[s];
-        let (u_r0, u_l0) = if !closed && s == 0 {
-            let ext = if cap == LineCap::Square { -hw } else { 0.0 };
-            (ext, ext)
-        } else {
-            let Some(c0) = corner_opt[s] else { continue };
-            corner_start_u(c0)
-        };
-        let (u_r1, u_l1) = if !closed && s + 1 == m {
-            let ext = if cap == LineCap::Square { len + hw } else { len };
-            (ext, ext)
-        } else {
-            let Some(c1) = corner_opt[if s + 1 == m { 0 } else { s + 1 }] else { continue };
-            corner_end_u(c1, len)
-        };
-        let min_gap = (len * 1e-3).max(GEOM_EPS);
-        if u_r1 - u_r0 <= min_gap || u_l1 - u_l0 <= min_gap {
-            continue;
-        }
-        seg_ok[s] = true;
-        let (u_lo, u_hi) = (u_r0.max(u_l0), u_r1.min(u_l1));
-        if u_hi - u_lo > 2.0 * min_gap {
-            let u = 0.5 * (u_lo + u_hi);
-            let p_cut = [
-                scratch.starts[s][0] + scratch.dirs[s][0] * u,
-                scratch.starts[s][1] + scratch.dirs[s][1] * u,
-            ];
-            let rw = to_world_f32(offset_pt(p_cut, scratch.right_n[s], hw), anchor);
-            let lw = to_world_f32(offset_pt(p_cut, scratch.left_n[s], hw), anchor);
-            if let (Some(r), Some(l)) = (rw, lw) && r != l {
-                cut_u[s] = Some(u);
-            }
-        }
-    }
-    (corner_opt, seg_ok, cut_u)
-}
-
-fn build_patch_mask(
-    scratch: &RibbonScratch,
-    closed: bool,
-    hw: f64,
-    pad_scale: f64,
-    seg_ok: &[bool],
-    cut_u: &[Option<f64>],
-) -> Option<Vec<bool>> {
-    let m = seg_ok.len();
-    let mut in_patch = vec![false; m];
-    let aabb_pad = hw * pad_scale.min(4.0) + 1e-3;
-    let margin_dist = hw * 2.5;
-
-    for s in 0..m {
-        if seg_ok[s] {
-            continue;
-        }
-        in_patch[s] = true;
-        let (a, b) = (scratch.starts[s], seg_end(scratch, closed, m, s));
-        let box_bb = [
-            a[0].min(b[0]) - aabb_pad, a[0].max(b[0]) + aabb_pad,
-            a[1].min(b[1]) - aabb_pad, a[1].max(b[1]) + aabb_pad,
-        ];
-        if !expand_patch_dir(scratch, closed, s, false, margin_dist, box_bb, cut_u, &mut in_patch)
-            || !expand_patch_dir(scratch, closed, s, true, margin_dist, box_bb, cut_u, &mut in_patch)
-        {
-            return None;
-        }
-    }
-
-    // Absorb 1-segment interior clean gaps and clean cut boundaries lacking a valid cut point.
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for s in 0..m {
-            if in_patch[s] {
-                continue;
-            }
-            let prev_p = if s > 0 { in_patch[s - 1] } else { closed && in_patch[m - 1] };
-            let next_p = if s + 1 < m { in_patch[s + 1] } else { closed && in_patch[0] };
-            if (prev_p && next_p) || ((prev_p || next_p) && cut_u[s].is_none()) {
-                in_patch[s] = true;
-                changed = true;
-            }
-        }
-    }
-
-    let patch_segs = in_patch.iter().filter(|&&b| b).count();
-    let max_total = (m / 3).min(MAX_TOTAL_PATCH_SEGS);
-    (patch_segs > 0 && patch_segs <= max_total && m - patch_segs >= 2).then_some(in_patch)
-}
-
-fn expand_patch_dir(
-    scratch: &RibbonScratch,
-    closed: bool,
-    start: usize,
-    forward: bool,
-    margin_dist: f64,
-    [bx0, bx1, by0, by1]: [f64; 4],
-    cut_u: &[Option<f64>],
-    in_patch: &mut [bool],
-) -> bool {
-    let m = in_patch.len();
-    let in_box = |p: [f64; 2]| p[0] >= bx0 && p[0] <= bx1 && p[1] >= by0 && p[1] <= by1;
-    let (mut dist, mut steps, mut cur) = (0.0f64, 0usize, start);
-    while steps < MAX_SINGLE_PATCH_SEGS {
-        let nxt = if forward {
-            if !closed && cur + 1 == m { break; }
-            if cur + 1 == m { 0 } else { cur + 1 }
-        } else {
-            if !closed && cur == 0 { break; }
-            if cur == 0 { m - 1 } else { cur - 1 }
-        };
-        let need = steps < MIN_MARGIN_SEGS
-            || dist < margin_dist
-            || cut_u[nxt].is_none()
-            || in_box(scratch.starts[nxt])
-            || in_box(seg_end(scratch, closed, m, nxt));
-        if !need {
-            break;
-        }
-        in_patch[nxt] = true;
-        dist += scratch.lens[nxt];
-        steps += 1;
-        cur = nxt;
-    }
-    steps < MAX_SINGLE_PATCH_SEGS
 }
 
 fn partition_runs(

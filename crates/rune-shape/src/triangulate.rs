@@ -5,6 +5,7 @@
 //! planar arrangement when edges cross or touch, stitched with mutually-visible Eberly bridges,
 //! and ear-clipped with only true contour edges marked in the 3-bit antialiasing mask.
 
+mod bvh;
 mod fallback;
 mod ring;
 
