@@ -9,7 +9,7 @@
 //! `Rewind` records `(x, y, w, h, opacity)` only and never fill color.
 
 use crate::live::Property;
-use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT};
+use crate::render::Kind;
 use crate::runtime::motion::props::{P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C};
 use crate::runtime::paint::content::shape_patch;
 #[allow(unused_imports)]
@@ -42,7 +42,7 @@ impl FillTrackSlot {
     pub(super) fn holds(&self, instances: &[Instance]) -> bool {
         instances.get(self.at).is_some_and(|q| {
             q.rect == self.rect
-                && q.params[1] == KIND_RECT
+                && q.kind() == Some(Kind::Rect)
                 && q.params[0] == 0.0
                 && q.params[2] == 0.0
                 && q.params[3].to_bits() == self.o.to_bits()
@@ -321,17 +321,17 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         let wrapped_in_layer = abs_idx
             .checked_sub(1)
             .and_then(|p| rt.instances.get(p))
-            .is_some_and(|q| q.params[1] == KIND_LAYER)
+            .is_some_and(|q| q.kind() == Some(Kind::Layer))
             && rt
                 .instances
                 .get(abs_idx + 1)
-                .is_some_and(|q| q.params[1] == KIND_LAYER_END);
+                .is_some_and(|q| q.kind() == Some(Kind::LayerEnd));
         if wrapped_in_layer {
             continue;
         }
         let q = &rt.instances[abs_idx];
         let o = q.params[3];
-        if q.params[1] != KIND_RECT
+        if q.kind() != Some(Kind::Rect)
             || q.params[0] != 0.0
             || q.params[2] != 0.0
             || !(o > 0.001 && o <= 1.0 && o.is_finite())

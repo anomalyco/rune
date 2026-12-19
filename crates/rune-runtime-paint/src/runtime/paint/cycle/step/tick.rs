@@ -37,7 +37,7 @@ impl CaretPulseSlot {
     #[doc(hidden)] pub fn holds(&self, instances: &[Instance]) -> bool {
         !self.rects.is_empty()
             && self.rects.iter().all(|&(at, rect)| {
-                instances.get(at).is_some_and(|q| q.rect == rect && q.params[1] == KIND_RECT)
+                instances.get(at).is_some_and(|q| q.rect == rect && q.kind() == Some(crate::render::Kind::Rect))
             })
     }
 

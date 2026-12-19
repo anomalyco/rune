@@ -178,8 +178,8 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
         } else {
             // Layer remained open: ensure every primitive inside is a plain GPU record (no cached,
             // shaded, blurred, or turned nested layer, effect slot, or backdrop blur).
-            let ok = instances.get(start).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && instances.get(before).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END)
+            let ok = instances.get(start).is_some_and(|q| q.kind() == Some(crate::render::Kind::Layer))
+                && instances.get(before).is_some_and(|q| q.kind() == Some(crate::render::Kind::LayerEnd))
                 && instances[start + 1..before].iter().all(|q| match q.kind() {
                     Some(crate::render::Kind::Effect | crate::render::Kind::BackdropBlur) | None => false,
                     Some(crate::render::Kind::Layer) => q.params[3] == 0.0 && q.params[2] == 0.0 && q.border[1] == 0.0,

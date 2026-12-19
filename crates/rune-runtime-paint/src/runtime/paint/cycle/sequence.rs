@@ -6,7 +6,7 @@
 //! disabled, moving (`Sequence::moves`), scaling (`pose.scale != 1.0`), screen-reader-visible,
 //! or threshold-crossing sequences fail closed to an ordinary `build()`.
 
-use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT, Kind};
+use crate::render::Kind;
 use crate::runtime::motion::props::P_FILL;
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
@@ -60,19 +60,19 @@ impl SequenceSlot {
         match &self.kind {
             SlotKind::Rect { at, rect, .. } => instances
                 .get(*at)
-                .is_some_and(|q| q.rect == *rect && q.params[1] == KIND_RECT),
+                .is_some_and(|q| q.rect == *rect && q.kind() == Some(Kind::Rect)),
             SlotKind::Layer { at, end, rect } => {
                 instances
                     .get(*at)
-                    .is_some_and(|q| q.rect == *rect && q.params[1] == KIND_LAYER)
+                    .is_some_and(|q| q.rect == *rect && q.kind() == Some(Kind::Layer))
                     && instances
                         .get(*end)
-                        .is_some_and(|q| q.params[1] == KIND_LAYER_END)
+                        .is_some_and(|q| q.kind() == Some(Kind::LayerEnd))
             }
             SlotKind::Instances(items) => items.iter().all(|it| {
                 instances
                     .get(it.at)
-                    .is_some_and(|q| q.rect == it.rect && q.params[1] == it.kind)
+                    .is_some_and(|q| q.rect == it.rect && q.kind() == Kind::from_f32(it.kind))
             }),
         }
     }
@@ -436,10 +436,10 @@ pub(super) fn finish_layer(
     } else {
         let ok = instances
             .get(start)
-            .is_some_and(|q| q.params[1] == KIND_LAYER)
+            .is_some_and(|q| q.kind() == Some(Kind::Layer))
             && instances
                 .get(before)
-                .is_some_and(|q| q.params[1] == KIND_LAYER_END)
+                .is_some_and(|q| q.kind() == Some(Kind::LayerEnd))
             && instances[start + 1..before].iter().all(|q| match q.kind() {
                 Some(Kind::Effect | Kind::BackdropBlur) | None => false,
                 Some(Kind::Layer) => q.params[3] == 0.0 && q.params[2] == 0.0 && q.border[1] == 0.0,
@@ -570,7 +570,7 @@ pub(super) fn maybe_record_leaf(
         && info.content_start == inst_end
         && {
             let q = &rt.instances[info.primitive_start];
-            q.params[1] == KIND_RECT
+            q.kind() == Some(Kind::Rect)
                 && q.params[0] == 0.0
                 && q.params[3].to_bits() == info.o.to_bits()
                 && q.fill.map(f32::to_bits) == info.fill_base.map(|c| (c * info.o).to_bits())

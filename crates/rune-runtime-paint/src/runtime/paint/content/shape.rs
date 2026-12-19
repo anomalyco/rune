@@ -410,7 +410,9 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             ) else {
                 ok = false; break;
             };
+            // Freshly emitted scratch instances are untagged; fall back when inside a spatial scope.
             if !rec_keep
+                || self.paint.spatial.cur_sid_of(i) != 0
                 || abs_start > abs_end
                 || abs_end > rec_inst[1] as usize
                 || rec_inst[1] as usize > inst_len
@@ -418,8 +420,8 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 ok = false; break;
             }
             let wrapped_in_layer = abs_start > 0
-                && self.instances.get(abs_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && self.instances.get(abs_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
+                && self.instances.get(abs_start - 1).is_some_and(|q| q.kind() == Some(crate::render::Kind::Layer))
+                && self.instances.get(abs_end).is_some_and(|q| q.kind() == Some(crate::render::Kind::LayerEnd));
             if wrapped_in_layer {
                 ok = false; break;
             }
@@ -436,7 +438,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
-                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0);
+                .any(|q| q.kind() == Some(crate::render::Kind::Glyph) && q.radii[3] > 0.0);
             if has_outline_glyph || scratch_end - scratch_start != abs_end - abs_start {
                 ok = false; break;
             }

@@ -71,7 +71,7 @@ impl DotCycleSlot {
         self.count > 0
             && self.first_inst + self.count <= instances.len()
             && instances[self.first_inst].rect == self.first_rect
-            && instances[self.first_inst..self.first_inst + self.count].iter().all(|q| q.params[1] == KIND_RECT)
+            && instances[self.first_inst..self.first_inst + self.count].iter().all(|q| q.kind() == Some(crate::render::Kind::Rect))
     }
 }
 
@@ -311,15 +311,17 @@ fn emit_gpu_dots(
 }
 
 fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
-    let kind = q.params[1];
-    if kind == crate::render::KIND_LAYER_END { return false; }
-    if kind == crate::render::KIND_LAYER {
+    // Spatial-tagged instances use content-local coords while `vis` is in window space.
+    if q.spatial_id() != 0 { return true; }
+    let kind = q.kind();
+    if kind == Some(crate::render::Kind::LayerEnd) { return false; }
+    if kind == Some(crate::render::Kind::Layer) {
         if q.params[0] == 0.0 && q.params[2] == 0.0 && q.params[3] == 0.0 && q.border[1] == 0.0 && q.radii == [0.0; 4] {
             return false;
         }
         return q.clip[2] > vis[0] && q.clip[0] < vis[2] && q.clip[3] > vis[1] && q.clip[1] < vis[3];
     }
-    let raw = if kind == KIND_RECT && q.params[2] == 0.0 && q.uv == [0.0; 4] {
+    let raw = if kind == Some(crate::render::Kind::Rect) && q.params[2] == 0.0 && q.uv == [0.0; 4] {
         [q.rect[0], q.rect[1], q.rect[0] + q.rect[2], q.rect[1] + q.rect[3]]
     } else if let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() {
         [x0, y0, x1, y1]

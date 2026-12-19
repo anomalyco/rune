@@ -1,7 +1,7 @@
 //! Paint records that keep a place in the painter stream for pixels Rune doesn't paint itself:
 //! effect slots a compositor fills (`El::effect`) and backdrop blurs (`El::backdrop_blur`).
 use super::intersect;
-use crate::render::{EffectBackdropDraw, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, LayerSpec, NO_CLIP};
+use crate::render::{EffectBackdropDraw, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, Kind, LayerSpec, NO_CLIP};
 
 #[inline]
 fn pack_slot_fallback(effect: &crate::el::effect::EffectSlot, s: f32, sc: f32) -> ([f32; 3], f32) {
@@ -72,7 +72,7 @@ fn push_effect_backdrop_draw(
         return;
     }
     for (new_idx, inst) in instances.iter().enumerate().skip(start) {
-        if inst.params[1] != KIND_BACKDROP_BLUR
+        if inst.kind() != Some(Kind::BackdropBlur)
             || inst.params[2] != crate::render::BACKDROP_FILTER_PARAM
         {
             continue;

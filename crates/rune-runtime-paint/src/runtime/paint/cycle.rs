@@ -341,14 +341,14 @@ impl Slot {
     fn holds(&self, instances: &[Instance]) -> bool {
         match &self.kind {
             SlotKind::Rect { at, rect, .. } => {
-                instances.get(*at).is_some_and(|q| q.rect == *rect && q.params[1] == KIND_RECT)
+                instances.get(*at).is_some_and(|q| q.rect == *rect && q.kind() == Some(crate::render::Kind::Rect))
             }
             SlotKind::Layer { at, end, rect } => {
-                instances.get(*at).is_some_and(|q| q.rect == *rect && q.params[1] == crate::render::KIND_LAYER)
-                    && instances.get(*end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END)
+                instances.get(*at).is_some_and(|q| q.rect == *rect && q.kind() == Some(crate::render::Kind::Layer))
+                    && instances.get(*end).is_some_and(|q| q.kind() == Some(crate::render::Kind::LayerEnd))
             }
             SlotKind::Instances(items) => items.iter().all(|it| {
-                instances.get(it.at).is_some_and(|q| q.rect == it.rect && q.params[1] == it.kind)
+                instances.get(it.at).is_some_and(|q| q.rect == it.rect && q.kind() == crate::render::Kind::from_f32(it.kind))
             }),
         }
     }

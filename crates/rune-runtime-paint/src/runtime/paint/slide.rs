@@ -504,6 +504,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     ) -> Result<(usize, usize, [f32; 4]), &'static str> {
         let c = &self.keep.or_init().cycles;
         if !motion.flying.is_empty() { return Err("a slide while something flies"); }
+        if self.spatial.has_open() { return Err("a slide in a spatial scope"); }
         if c.open.is_some() { return Err("a slide inside a slide"); }
         if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }
         if c.opened != (i, instances_len) { return Err("a slide that draws itself"); }
@@ -657,13 +658,12 @@ impl PaintStateSlideExt for paint_state::PaintState {
         if let Some(ok) = sl.checked { return ok; }
         let range = sl.instances.clone();
         let ok = range.end <= instances.len() && match sl.kind {
-            SlideKind::Counter { .. } => {
-                Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, &c.slide_glyph_outer, sl.painted).is_some_and(|(clip, fade)| {
-                    let here = &instances[range.clone()];
-                    here.iter().all(|q| q.clip == clip && q.fade == fade && q.params[1] != crate::render::KIND_LAYER && q.params[1] != crate::render::KIND_LAYER_END)
-                        && here.iter().filter(|q| q.params[1] == KIND_GLYPH).count() == c.slide_glyphs[sl.glyphs.clone()].iter().filter(|g| g.1).count()
-                })
-            }
+            SlideKind::Counter { .. } => Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, &c.slide_glyph_outer, sl.painted).is_some_and(|(clip, fade)| {
+                let here = &instances[range.clone()];
+                // Spatial-tagged instances use content-local coords while `sl.vp` is in window space.
+                here.iter().all(|q| q.spatial_id() == 0 && q.clip == clip && q.fade == fade && !matches!(q.kind(), Some(crate::render::Kind::Layer | crate::render::Kind::LayerEnd)))
+                    && here.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).count() == c.slide_glyphs[sl.glyphs.clone()].iter().filter(|g| g.1).count()
+            }),
             SlideKind::Marquee { fade_exact, fade_text, .. } => {
                 marquee::checked(sl, &instances[range], &c.slide_glyphs[sl.glyphs.clone()], fade_exact, fade_text)
             }

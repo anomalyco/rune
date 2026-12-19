@@ -5,7 +5,7 @@
 use crate::runtime::paint::paint_ext::*;
 use std::iter::repeat_n;
 
-use crate::render::{KIND_LAYER, KIND_LAYER_END};
+use crate::render::Kind;
 use crate::runtime::paint::keep::cycle::dot_cycle::KeptDotKind;
 
 use super::*;
@@ -247,12 +247,14 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             } else {
                 (base_start, base_end)
             };
-            if (has_loops
-                && self
-                    .paint
-                    .keep.or_init()
-                    .cycles
-                    .shape_conflicts_with_step_slots(i, abs_start, abs_end))
+            // Freshly emitted scratch instances are untagged; fall back when inside a spatial scope.
+            if self.paint.spatial.cur_sid_of(i) != 0
+                || (has_loops
+                    && self
+                        .paint
+                        .keep.or_init()
+                        .cycles
+                        .shape_conflicts_with_step_slots(i, abs_start, abs_end))
                 || self.scene.get(n.id, P_TRIM) != slot.emit.trim
             {
                 ok = false;
@@ -277,7 +279,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             let scratch_end = scratch.len();
             if scratch[scratch_start..scratch_end]
                 .iter()
-                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0)
+                .any(|q| q.kind() == Some(Kind::Glyph) && q.radii[3] > 0.0)
             {
                 ok = false;
                 break;
@@ -294,10 +296,10 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             let wrapped_in_layer = base_start > 0
                 && base_insts
                     .get(base_start - 1)
-                    .is_some_and(|q| q.params[1] == KIND_LAYER)
+                    .is_some_and(|q| q.kind() == Some(Kind::Layer))
                 && base_insts
                     .get(base_end)
-                    .is_some_and(|q| q.params[1] == KIND_LAYER_END);
+                    .is_some_and(|q| q.kind() == Some(Kind::LayerEnd));
             if new_len != old_len {
                 let out_of_preorder = self.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order)
                     || self.tree.has_raise
