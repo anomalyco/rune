@@ -798,8 +798,8 @@ fn plain_ascii_pretty_wrap_matches_full_path_and_skips_incremental_slot() {
             Some(full_w + 200.0),
             false,
         ),
-        ("multi-line-no-orphan", prose, no_orphan_w, true),
-        ("multi-line-orphan", prose, orphan_w, true),
+        ("multi-line-no-orphan", prose, Some(no_orphan_w), true),
+        ("multi-line-orphan", prose, Some(orphan_w), true),
     ];
     for &(label, text, max_width, expect_multiline) in cases {
         let mut ts_fast = make_ts();
