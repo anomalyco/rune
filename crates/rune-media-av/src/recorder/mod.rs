@@ -131,7 +131,7 @@ pub enum MediaPermission {
 }
 
 /// Compatibility alias for [`MediaPermission`], kept for existing microphone callers.
-pub type MicPermission = MediaPermission;
+pub use MediaPermission as MicPermission;
 
 /// A finished recording.
 #[derive(Clone, Debug, PartialEq)]

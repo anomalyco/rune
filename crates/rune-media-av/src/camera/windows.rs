@@ -25,13 +25,18 @@ pub(super) const IS_SUPPORTED: bool = true;
 
 /// `MF_VERSION`: `MF_SDK_VERSION << 16 | MF_API_VERSION` (`mfapi.h`).
 const MF_VERSION: u32 = 0x0002_0070;
+/// `MFSTARTUP_FULL` (`mfapi.h`).
+const MFSTARTUP_FULL: u32 = 0;
 
 type MfStartupFn = unsafe extern "system" fn(u32, u32) -> HResult;
+type MfShutdownFn = unsafe extern "system" fn() -> HResult;
 type MfCreateAttributesFn = unsafe extern "system" fn(*mut *mut c_void, u32) -> HResult;
 type MfEnumDeviceSourcesFn =
     unsafe extern "system" fn(*mut c_void, *mut *mut *mut c_void, *mut u32) -> HResult;
 
 struct CameraMfApi {
+    startup: MfStartupFn,
+    shutdown: MfShutdownFn,
     create_attributes: MfCreateAttributesFn,
     enum_device_sources: MfEnumDeviceSourcesFn,
 }
@@ -58,20 +63,16 @@ impl CameraMfApi {
     fn load() -> Option<Self> {
         let plat = rune_gpu::d3d11_interop::load_system_dll("mfplat.dll")?;
         let mf = rune_gpu::d3d11_interop::load_system_dll("mf.dll")?;
-        // SAFETY: Every symbol name and function pointer type matches `mfapi.h` / `mfidl.h`.
-        let (startup, api) = unsafe {
-            let startup: MfStartupFn = lookup_symbol(plat, c"MFStartup")?;
-            let api = Self {
+        // SAFETY: Every symbol name and function pointer type matches `mfapi.h` / `mfidl.h`;
+        // System32 DLL handles returned by `load_system_dll` stay loaded for the process lifetime.
+        unsafe {
+            Some(Self {
+                startup: lookup_symbol(plat, c"MFStartup")?,
+                shutdown: lookup_symbol(plat, c"MFShutdown")?,
                 create_attributes: lookup_symbol(plat, c"MFCreateAttributes")?,
                 enum_device_sources: lookup_symbol(mf, c"MFEnumDeviceSources")?,
-            };
-            (startup, api)
-        };
-        // `MFSTARTUP_FULL` (0), held process-wide in `OnceLock` without `MFShutdown` so teardown
-        // never deadlocks under the Windows loader lock during process exit.
-        // SAFETY: `MFStartup` is safe to call after COM is initialized and is reference-counted.
-        unsafe { startup(MF_VERSION, 0) }.ok().ok()?;
-        Some(api)
+            })
+        }
     }
 
     fn create_vidcap_filter(&self) -> Option<IMFAttributes> {
@@ -89,6 +90,30 @@ impl CameraMfApi {
         }
         .ok()?;
         Some(attrs)
+    }
+}
+
+/// RAII guard pairing one successful `MFStartup` call with a matching `MFShutdown` on drop.
+struct MfGuard {
+    shutdown: MfShutdownFn,
+}
+
+impl MfGuard {
+    fn startup(api: &CameraMfApi) -> Option<Self> {
+        // SAFETY: `MFStartup` is safe to call after COM is initialized and is reference-counted.
+        let hr = unsafe { (api.startup)(MF_VERSION, MFSTARTUP_FULL) };
+        if hr.is_err() {
+            return None;
+        }
+        Some(Self { shutdown: api.shutdown })
+    }
+}
+
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        // SAFETY: Matches the single successful `MFStartup` call in `MfGuard::startup`; all Media
+        // Foundation COM objects are declared after this guard so they release before shutdown.
+        let _ = unsafe { (self.shutdown)() };
     }
 }
 
@@ -116,6 +141,9 @@ pub(super) fn list_devices() -> Vec<CameraDevice> {
         return Vec::new();
     };
     let Some(api) = CameraMfApi::get() else {
+        return Vec::new();
+    };
+    let Some(_mf) = MfGuard::startup(api) else {
         return Vec::new();
     };
     let Some(filter) = api.create_vidcap_filter() else {

@@ -5,7 +5,7 @@
 
 use super::apple::{
     PermissionCallback, invoke_permission_callback, is_valid_usage_description,
-    map_authorization_status, map_device_position, requires_usage_description,
+    map_authorization_status, map_device_position,
 };
 use super::linux::{
     V4L2_CAP_DEVICE_CAPS, V4L2_CAP_META_CAPTURE, V4L2_CAP_VIDEO_CAPTURE,
@@ -44,7 +44,17 @@ fn devices_async_sync() -> Vec<CameraDevice> {
 }
 
 #[test]
-fn mic_permission_is_a_type_alias_for_media_permission() {
+fn mic_permission_reexports_media_permission_and_variants() {
+    use crate::MicPermission::{Denied, Granted, Restricted, Undetermined};
+    use crate::recorder::MicPermission::{
+        Denied as RecDenied, Granted as RecGranted, Restricted as RecRestricted,
+        Undetermined as RecUndetermined,
+    };
+
+    assert_eq!(
+        [Granted, Denied, Undetermined, Restricted],
+        [RecGranted, RecDenied, RecUndetermined, RecRestricted]
+    );
     assert_eq!(TypeId::of::<MicPermission>(), TypeId::of::<MediaPermission>());
     assert_eq!(
         TypeId::of::<crate::recorder::MicPermission>(),
@@ -308,11 +318,8 @@ fn apple_status_position_and_usage_description_helpers() {
     assert_eq!(map_device_position(42, true), CameraPosition::External);
     assert_eq!(map_device_position(42, false), CameraPosition::Unknown);
 
-    assert!(requires_usage_description("/Applications/Demo.app", false));
-    assert!(requires_usage_description("/Applications/Demo.app/PlugIns/Ext.appex", false));
-    assert!(!requires_usage_description("/usr/local/bin", false));
-    assert!(requires_usage_description("/usr/local/bin", true));
-
+    // Every Apple process must supply a non-blank usage description; missing bundle lookups,
+    // missing keys, non-string values, and blank strings are all strictly rejected.
     assert!(!is_valid_usage_description(None));
     assert!(!is_valid_usage_description(Some("")));
     assert!(!is_valid_usage_description(Some("  \t\n ")));
@@ -358,13 +365,22 @@ fn web_permission_and_device_parsing_helpers() {
         MediaPermission::Denied
     );
     assert_eq!(
-        classify_get_user_media_error_permission("PermissionDeniedError"),
+        classify_get_user_media_error_permission(" PermissionDeniedError "),
         MediaPermission::Denied
     );
-    assert_eq!(
-        classify_get_user_media_error_permission("NotFoundError"),
-        MediaPermission::Denied
-    );
+    for non_denial in [
+        "NotFoundError",
+        "NotReadableError",
+        "AbortError",
+        "OverconstrainedError",
+        "",
+    ] {
+        assert_eq!(
+            classify_get_user_media_error_permission(non_denial),
+            MediaPermission::Undetermined,
+            "expected Undetermined for {non_denial:?}"
+        );
+    }
 
     let parsed = parse_web_camera_devices([
         ("audioinput".into(), "mic-1".into(), "Mic".into()),

@@ -33,16 +33,10 @@ pub(super) const fn map_device_position(raw: isize, is_external: bool) -> Camera
     }
 }
 
-/// Whether `bundle_path` must declare `NSCameraUsageDescription` in `Info.plist` before calling
-/// `requestAccessForMediaType:`.
-///
-/// On iOS, every bundle requires the key. On macOS, `.app` and `.appex` bundles require it, while
-/// unbundled CLI binaries are attributed to the launching terminal.
-pub(super) fn requires_usage_description(bundle_path: &str, is_ios: bool) -> bool {
-    is_ios || bundle_path.ends_with(".app") || bundle_path.ends_with(".appex")
-}
-
 /// Returns `true` when an `Info.plist` usage-description string is present and non-blank.
+///
+/// Enforced unconditionally before every `requestAccessForMediaType:` call on Apple platforms;
+/// missing `NSBundle.mainBundle` lookups or non-`.app`/`.appex` paths never bypass this check.
 pub(super) fn is_valid_usage_description(value: Option<&str>) -> bool {
     value.is_some_and(|text| !text.trim().is_empty())
 }
@@ -71,7 +65,7 @@ pub(super) fn invoke_permission_callback(
 mod imp {
     use super::{
         PermissionCallback, invoke_permission_callback, is_valid_usage_description,
-        map_authorization_status, map_device_position, requires_usage_description,
+        map_authorization_status, map_device_position,
     };
     use crate::camera::{CameraDevice, MediaPermission, clean_device_string};
     use rune_objc::av_foundation::{
@@ -91,18 +85,30 @@ mod imp {
     /// Darwin `RTLD_DEFAULT` pseudo-handle from `<dlfcn.h>`.
     const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
+    // SAFETY: `dlsym` is provided by Darwin `libSystem` (`<dlfcn.h>`) with the standard C ABI
+    // signature `void *dlsym(void *handle, const char *symbol)`.
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
     const BUILTIN_DEVICE_TYPES: &[&CStr] = &[
+        // Available on macOS 10.15+ and iOS 10.0+.
         c"AVCaptureDeviceTypeBuiltInWideAngleCamera",
+        // iOS-only built-in camera types (unavailable on native macOS).
+        #[cfg(target_os = "ios")]
         c"AVCaptureDeviceTypeBuiltInUltraWideCamera",
+        #[cfg(target_os = "ios")]
         c"AVCaptureDeviceTypeBuiltInTelephotoCamera",
+        #[cfg(target_os = "ios")]
         c"AVCaptureDeviceTypeBuiltInTrueDepthCamera",
+        #[cfg(target_os = "ios")]
         c"AVCaptureDeviceTypeBuiltInDualCamera",
+        #[cfg(target_os = "ios")]
         c"AVCaptureDeviceTypeBuiltInDualWideCamera",
+        #[cfg(target_os = "ios")]
         c"AVCaptureDeviceTypeBuiltInTripleCamera",
+        // macOS 13.0+ only (unavailable on iOS).
+        #[cfg(target_os = "macos")]
         c"AVCaptureDeviceTypeDeskViewCamera",
     ];
 
@@ -125,37 +131,26 @@ mod imp {
         unsafe { NSString::retain_ptr(ptr) }
     }
 
+    fn read_usage_description() -> Option<String> {
+        let bundle_cls = lookup_class(c"NSBundle")?;
+        // SAFETY: `+[NSBundle mainBundle]` returns null or the live singleton `NSBundle *`.
+        let raw: *mut NSBundle = unsafe { msg_send![bundle_cls, mainBundle] };
+        // SAFETY: `raw` is null or the live `NSBundle` singleton.
+        let bundle = unsafe { Retained::retain_raw(raw) }?;
+        let key = NSString::from_str("NSCameraUsageDescription");
+        let value = bundle.object_for_info_dictionary_key(&key)?;
+        let ns_string_cls = lookup_class(c"NSString")?;
+        // SAFETY: `value` is a live `Info.plist` object and `ns_string_cls` is `NSString`.
+        let is_string: BOOL = unsafe { msg_send![&*value, isKindOfClass: ns_string_cls] };
+        if !from_objc_bool(is_string) {
+            return None;
+        }
+        // SAFETY: `value` is non-null and confirmed to be an `NSString` via `isKindOfClass:`.
+        Some(unsafe { NSString::read_ptr(value.as_ptr().cast_const()) })
+    }
+
     fn has_usage_description() -> bool {
-        autoreleasepool(|| {
-            let Some(bundle_cls) = lookup_class(c"NSBundle") else {
-                return !cfg!(target_os = "ios");
-            };
-            // SAFETY: `+[NSBundle mainBundle]` returns null or the live singleton `NSBundle *`.
-            let raw: *mut NSBundle = unsafe { msg_send![bundle_cls, mainBundle] };
-            // SAFETY: `raw` is null or the live `NSBundle` singleton.
-            let Some(bundle) = (unsafe { Retained::retain_raw(raw) }) else {
-                return !cfg!(target_os = "ios");
-            };
-            let bundle_path = bundle.bundle_path().to_string_utf8();
-            if !requires_usage_description(&bundle_path, cfg!(target_os = "ios")) {
-                return true;
-            }
-            let key = NSString::from_str("NSCameraUsageDescription");
-            let Some(value) = bundle.object_for_info_dictionary_key(&key) else {
-                return false;
-            };
-            let Some(ns_string_cls) = lookup_class(c"NSString") else {
-                return false;
-            };
-            // SAFETY: `value` is a live `Info.plist` object and `ns_string_cls` is `NSString`.
-            let is_string: BOOL = unsafe { msg_send![&*value, isKindOfClass: ns_string_cls] };
-            if !from_objc_bool(is_string) {
-                return false;
-            }
-            // SAFETY: `value` is non-null and confirmed to be an `NSString` via `isKindOfClass:`.
-            let text = unsafe { NSString::read_ptr(value.as_ptr().cast_const()) };
-            is_valid_usage_description(Some(text.as_str()))
-        })
+        autoreleasepool(|| is_valid_usage_description(read_usage_description().as_deref()))
     }
 
     pub(in crate::camera) fn permission() -> MediaPermission {
@@ -222,14 +217,18 @@ mod imp {
                     device_types.push(ty);
                 }
             }
-            // Prefer macOS 14+ / iOS 17+ `AVCaptureDeviceTypeExternal`, falling back to
-            // `AVCaptureDeviceTypeExternalUnknown` on older macOS runtimes.
-            let external = lookup_device_type(c"AVCaptureDeviceTypeExternal")
-                .or_else(|| lookup_device_type(c"AVCaptureDeviceTypeExternalUnknown"));
+            // Prefer macOS 14+ / iOS 17+ `AVCaptureDeviceTypeExternal`.
+            let external = lookup_device_type(c"AVCaptureDeviceTypeExternal");
+            // Fall back to `AVCaptureDeviceTypeExternalUnknown` on older macOS runtimes
+            // (macOS 10.15–14.0 only; unavailable on iOS).
+            #[cfg(target_os = "macos")]
+            let external =
+                external.or_else(|| lookup_device_type(c"AVCaptureDeviceTypeExternalUnknown"));
             if let Some(ty) = external {
                 external_types.push(ty.clone());
                 device_types.push(ty);
             }
+            // Available on macOS 14+ and iOS 17+; probed dynamically for older deployment floors.
             if let Some(ty) = lookup_device_type(c"AVCaptureDeviceTypeContinuityCamera") {
                 external_types.push(ty.clone());
                 device_types.push(ty);

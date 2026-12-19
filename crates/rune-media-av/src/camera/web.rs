@@ -17,10 +17,16 @@ pub(super) fn map_permission_state(state: &str) -> MediaPermission {
 }
 
 /// Maps a rejected `getUserMedia` `DOMException.name` to [`MediaPermission`].
+///
+/// Only explicit permission or security rejections map to [`MediaPermission::Denied`] or
+/// [`MediaPermission::Restricted`]; missing, busy, or transient hardware errors (such as
+/// `NotFoundError`, `NotReadableError`, `AbortError`, and `OverconstrainedError`) map to
+/// [`MediaPermission::Undetermined`] so they are not reported as user denial.
 pub(super) fn classify_get_user_media_error_permission(name: &str) -> MediaPermission {
     match name.trim() {
+        "NotAllowedError" | "PermissionDeniedError" => MediaPermission::Denied,
         "SecurityError" => MediaPermission::Restricted,
-        _ => MediaPermission::Denied,
+        _ => MediaPermission::Undetermined,
     }
 }
 

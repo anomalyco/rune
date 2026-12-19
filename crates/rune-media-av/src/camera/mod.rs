@@ -25,7 +25,7 @@
 //! [`MediaPermission::Granted`] and an empty device list without touching host hardware (matching
 //! [`Recorder`](crate::Recorder)).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(any(
     all(target_os = "macos", feature = "macos-media"),
