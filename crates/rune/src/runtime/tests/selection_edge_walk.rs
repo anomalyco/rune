@@ -78,7 +78,7 @@ const SEEDS: [Seed; 6] = [Seed::None, Seed::Char, Seed::Word, Seed::Paragraph, S
 fn view(_: &(), _: &mut Cx<()>) -> El {
     col().key("root").w(300.0).h(VIEW_H as f32).child(
         col().key("scroll").w_full().h(VIEW_H as f32).scroll(ScrollSpec { stick_bottom: false }).child(
-            col().key("list").w_full().growth(GrowthSpec::default()).selection_group(true).virtual_overscan(0.75, 0.35).virtual_rows(
+            col().key("list").w_full().growth(GrowthSpec::default()).selection_group(true).virtual_overscan(0.5, 0.25).virtual_rows(
                 ROWS,
                 ROW_H as f32,
                 |_: &(), i| format!("r{i}").into(),

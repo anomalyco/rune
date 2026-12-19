@@ -567,6 +567,7 @@ fn selection_edge_scroll_settles_snap_on_release_and_escape() {
     }
 
     let mut rt = Runtime::new(State::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.set_text_drag_and_drop(false);
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.snaps, vec![Some("s0".into())]);

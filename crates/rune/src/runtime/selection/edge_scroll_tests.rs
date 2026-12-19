@@ -30,7 +30,7 @@ fn row(s: &List, i: usize) -> El {
 fn view(s: &List, _: &mut Cx<List>) -> El {
     let list = col().key("list").w_full().growth(GrowthSpec::default()).selection_group(true);
     let list = if s.virtual_rows {
-        list.virtual_overscan(0.75, 0.35).virtual_rows(s.rows, ROW_H, |_: &List, i| format!("r{i}").into(), |s: &List, i| row(s, i))
+        list.virtual_overscan(0.5, 0.25).virtual_rows(s.rows, ROW_H, |_: &List, i| format!("r{i}").into(), |s: &List, i| row(s, i))
     } else {
         list.children((0..s.rows).map(|i| row(s, i).key(format!("r{i}"))))
     };

@@ -221,7 +221,6 @@ impl RowExtentIndex {
     }
 
     /// Fallback extent applied to every default (unmeasured) row, in logical points.
-    #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn default_extent(&self) -> f64 { self.default_extent }
 
@@ -240,7 +239,6 @@ impl RowExtentIndex {
     }
 
     /// Inter-row gap between adjacent rows, in logical points.
-    #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn gap(&self) -> f64 { self.gap }
 

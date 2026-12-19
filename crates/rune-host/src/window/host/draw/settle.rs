@@ -629,7 +629,7 @@ impl WindowFrame<'_> {
     if trace_frames { return true; }
     if idle { return false; }
     if rt.anim_sources() == crate::runtime::AnimSource::VIRTUAL_FILL
-        && !external_moving && !rt.retained_present_animating()
+        && !external_moving && !rt.retained_present_animating() && !scroll_promotes_drawables(rt, false)
     { return !Presented::runtime_idle(rt, false, next_tick); }
     true
 }

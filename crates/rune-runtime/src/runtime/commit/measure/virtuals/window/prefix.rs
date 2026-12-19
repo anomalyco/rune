@@ -171,8 +171,24 @@ pub(super) fn frame0_prefix_cap(ctx: &PrefixContext<'_>) -> Option<usize> {
     )?;
     if !ctx.pass.spreads_rows() {
         let target = if ctx.v.viewport_uncovered(ctx.offset, ctx.pinned) {
+            let (mut sum, mut count) = (0.0_f64, 0usize);
+            for r in ctx.v.mounted_row_range().take(64) {
+                if let Some(h) = ctx.v.measured.get(r).and_then(|m| m.to_option())
+                    && h.is_finite()
+                {
+                    sum += f64::from(h);
+                    count += 1;
+                }
+            }
+            let est = if count > 0 {
+                ((sum / count as f64) as f32).clamp(ctx.estimate.min(4.0), ctx.estimate)
+            } else {
+                ctx.estimate
+            };
+            let max_step = ctx.v.keys.len().saturating_add(256 * ctx.target_grid_cols.max(1));
             ctx.v
-                .prefix_hydration_target_with_estimate(ctx.offset, ctx.estimate)
+                .prefix_hydration_target_with_estimate(ctx.offset, est)
+                .min(max_step)
                 .max(cap)
         } else {
             ctx.v.keys.len().max(cap)

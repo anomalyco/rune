@@ -677,6 +677,6 @@ fn unpinned_deferred_fill_hydrates_full_overscan_within_eight_frames() {
     rt_wide.frame(0.0);
     assert_eq!(rt_wide.core().commit.virtuals[path].range, 0..7);
     assert!(rt_wide.core().commit.virtuals[path].has_deferred_overscan_fill());
-    drain_fill(&mut rt_wide, 0, false, "max 8.0 vp overscan fill");
+    drain_fill(&mut rt_wide, 0, true, "max 8.0 vp overscan fill");
     assert_eq!(rt_wide.core().commit.virtuals[path].range, 0..51);
 }

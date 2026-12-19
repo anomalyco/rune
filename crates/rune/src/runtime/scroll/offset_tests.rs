@@ -764,7 +764,7 @@ fn scroll_to_y_remount_settles_indexed_small_overscan_for_immediate_pose_certifi
                 |_: &(), _| el().w_full().h(480.0),
             )
             .virtual_row_heights(|_: &(), _| 480.0)
-            .virtual_overscan(2.0, 0.5);
+            .virtual_overscan(0.6, 0.25);
         col().key("scroll").size(320.0, 720.0).scroll(ScrollSpec::default()).child(list)
     }
 
@@ -777,24 +777,24 @@ fn scroll_to_y_remount_settles_indexed_small_overscan_for_immediate_pose_certifi
     let path = "scroll/rows";
     assert!(!rt.core().commit.virtuals[path].has_deferred_overscan_fill());
 
-    // Instant programmatic scroll crossing the overscan edge remounts full 2.0 vp overscan in one
-    // pass (`<= MAX_INSTANT_POSE_ROWS`), leaving `OverscanFill::Settled` so `VirtualWindowCertificate`
-    // can arm on the same frame without follow-up deferred-fill commits.
+    // Instant programmatic scroll crossing the overscan edge remounts full 0.6 vp overscan in one
+    // pass (1 offscreen strip = 480 pt <= 0.75 vp), leaving `OverscanFill::Settled` so
+    // `VirtualWindowCertificate` can arm on the same frame without follow-up deferred-fill commits.
     rt.update_if(|_, tx| {
         tx.live_only();
-        tx.scroll_to_y("scroll", 1_800.0);
+        tx.scroll_to_y("scroll", 600.0);
         false
     });
     let _ = rt.frame(DT);
     let v = &rt.core().commit.virtuals[path];
     assert!(
         !v.has_deferred_overscan_fill(),
-        "indexed remount within MAX_INSTANT_POSE_ROWS must settle overscan immediately (range={:?})",
+        "indexed remount within instant-pose row and span caps must settle immediately (range={:?})",
         v.range,
     );
     assert!(
-        !v.needs_window(1_800.0, false),
-        "remounted window must fully cover 2.0 vp overscan around 1800 pt (range={:?})",
+        !v.needs_window(600.0, false),
+        "remounted window must fully cover 0.6 vp overscan around 600 pt (range={:?})",
         v.range,
     );
 }
@@ -815,7 +815,7 @@ fn scroll_to_y_instant_pose_override_stays_scoped_to_jumped_list() {
                 |_: &(), _| el().w_full().h(480.0),
             )
             .virtual_row_heights(|_: &(), _| 480.0)
-            .virtual_overscan(2.0, 0.5);
+            .virtual_overscan(0.6, 0.25);
         let list_b = col()
             .key("rows-b")
             .w_full()
@@ -844,7 +844,7 @@ fn scroll_to_y_instant_pose_override_stays_scoped_to_jumped_list() {
     // unrelated sibling `rows-b` to dump its entire deferred overscan window.
     rt.update_if(|_, tx| {
         tx.live_only();
-        tx.scroll_to_y("scroll-a", 4_800.0);
+        tx.scroll_to_y("scroll-a", 37_680.0);
         false
     });
     let _ = rt.frame(DT);

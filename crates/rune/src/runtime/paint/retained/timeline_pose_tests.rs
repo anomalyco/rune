@@ -45,8 +45,8 @@ const CARD_B: Color = Color {
 
 fn settle<S>(rt: &mut Runtime<S>) {
     let _ = rt.frame(0.0);
-    for _ in 0..16 {
-        if !rt.frame(1.0 / 120.0) {
+    for _ in 0..48 {
+        if !rt.frame(1.0 / 120.0) && rt.wake_deadline().is_none() {
             break;
         }
     }

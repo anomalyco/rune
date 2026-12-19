@@ -467,20 +467,20 @@ fn scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered() {
     assert_eq!(paced_ends, vec![69, 70], "covered refill paces 1 row/frame while needs_window holds");
 
     // 2) Uncovered jump: jumping to offset 7200 (visible 120..130) sets viewport_uncovered = true,
-    //    so Scroll bursts to full INDEXED_BUDGET (0.5 vp = 300 pt = 5 rows/side) with zero blanking.
+    //    so Scroll bursts to full INDEXED_BUDGET (0.5 vp = 300 pt = 5 rows shared) with zero blanking.
     let jump = 7200.0;
     assert!(v.viewport_uncovered(jump, false));
     let shown = std::mem::take(&mut v.shown);
     v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
     v.shown = shown;
-    assert_eq!(v.range, 115..135, "uncovered jump bursts visible + 0.5 vp per side");
+    assert_eq!(v.range, 115..130, "uncovered jump bursts visible + 0.5 vp shared");
     assert!(!v.viewport_uncovered(jump, false));
 
     // 3) Rekeyed/replaced list (range covers viewport, empty shown) also bursts full INDEXED_BUDGET.
     v.range = 100..150;
     let empty = HashSet::default();
     v.select_with(jump, false, SelectBudget::Scroll(&empty), true);
-    assert_eq!(v.range, 115..135, "empty shown triggers full uncovered burst");
+    assert_eq!(v.range, 115..130, "empty shown triggers full uncovered burst");
 
     // 4) Realistic row heights (30, 50, 60, 80 pt in a 600 pt viewport) after an uncovered jump
     //    burst up to a 1.0 vp buffer and then pace at 0.15 vp/frame, always clearing `needs_window`
@@ -591,16 +591,16 @@ fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
     v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
     let offset = 1200.0;
 
-    // Frame 0 (UnpinnedFirst): mounts 10 visible rows (40..50) + 1 guard row per side (39..51),
+    // Frame 0 (UnpinnedFirst): mounts 10 visible rows (40..50) + 1 shared guard row (39..50),
     // arming OverscanFill::Deferred.
     v.select_with(offset, false, SelectBudget::UnpinnedFirst(&empty), true);
     v.commit_mounted();
-    assert_eq!(v.range, 39..51, "Frame 0 mounts visible + 1 guard row above and below");
+    assert_eq!(v.range, 39..50, "Frame 0 mounts visible + 1 shared guard row");
     assert_eq!(v.overscan_fill(), OverscanFill::Deferred { pinned: false });
     assert!(v.has_deferred_overscan_fill());
     assert!(!v.viewport_uncovered(offset, false), "100% of visible viewport covered on Frame 0");
     assert!(v.needs_window(offset, false), "deferred overscan wakes virtual_fill even with edge == 0.0");
-    assert_eq!(v.unfilled(offset, false), 8, "4 rows above + 4 rows below remain unfilled");
+    assert_eq!(v.unfilled(offset, false), 9, "4 rows above + 5 rows below remain unfilled");
 
     // Frame 1 (Scroll via Remount): hydrates ±0.5 vp overscan -> 35..55 and settles cleanly.
     let shown = std::mem::take(&mut v.shown);
@@ -660,18 +660,18 @@ fn large_custom_overscan_covered_jump_burst_recovers_within_fill_budget() {
 #[test]
 fn exact_stride_scroll_settles_small_overscan_in_one_pass_and_keeps_large_jumps_budgeted() {
     // Known-height indexed list (`virtual_row_heights`): 80 strips * 480 pt in a 720 pt viewport
-    // with `(2.0, 0.5)` overscan -> target window is <= 8 strips (`<= MAX_INSTANT_POSE_ROWS`),
+    // with `(0.6, 0.25)` overscan -> 1 unmounted offscreen strip (480 pt <= 0.75 vp = 540 pt),
     // so `SelectBudget::Scroll` settles `OverscanFill::Settled` in one pass to unlock `PoseOnly`.
     let mut v = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
     v.set_estimate(480.0);
-    v.set_overscan(Some((2.0, 0.5)));
+    v.set_overscan(Some((0.6, 0.25)));
     v.set_keys((0..80).map(|i| format!("ms-{i}")).collect(), 0, None);
     v.set_known_heights(false, |_| Some(480.0));
     v.select(0.0, false, None);
     v.commit_mounted();
     assert_eq!(v.overscan_fill(), OverscanFill::Settled);
 
-    let step_offset = 1_800.0;
+    let step_offset = 600.0;
     assert!(v.fits_instant_pose_overscan(step_offset, false));
     assert!(!v.fits_instant_pose_overscan(step_offset, true), "pinned lists stay excluded");
     let shown = std::mem::take(&mut v.shown);
@@ -684,15 +684,15 @@ fn exact_stride_scroll_settles_small_overscan_in_one_pass_and_keeps_large_jumps_
     assert!(!v.needs_window(step_offset, false));
 
     // Unmeasured virtual grid (`grid_cols > 0`) enters `Verifying` pre-layout and settles in
-    // `commit_mounted` when measured row heights match estimates.
+    // `commit_mounted` when measured row heights match estimates (2 offscreen rows = 524 <= 540 pt).
     let mut grid = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
     grid.set_estimate(262.0);
     grid.set_grid_cols(5);
-    grid.set_overscan(Some((2.0, 0.5)));
+    grid.set_overscan(Some((0.6, 0.25)));
     grid.set_keys((0..1_000).map(|i| format!("u-{i}")).collect(), 0, None);
     grid.select(0.0, false, None);
     grid.commit_mounted();
-    let grid_step = 1_440.0;
+    let grid_step = 480.0;
     assert!(grid.fits_instant_pose_overscan(grid_step, false));
     let shown = std::mem::take(&mut grid.shown);
     grid.select_with(grid_step, false, SelectBudget::Scroll(&shown), true);
@@ -709,16 +709,16 @@ fn exact_stride_scroll_settles_small_overscan_in_one_pass_and_keeps_large_jumps_
     // row now fits in the target overscan, `Verifying` catches it and re-arms `Deferred`.
     let mut partial = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
     partial.set_estimate(480.0);
-    partial.set_overscan(Some((2.0, 0.5)));
+    partial.set_overscan(Some((0.6, 0.25)));
     partial.set_keys((0..80).map(|i| format!("p-{i}")).collect(), 0, None);
-    partial.set_known_heights(false, |i| (i < 5).then_some(480.0));
+    partial.set_known_heights(false, |i| (i < 2).then_some(480.0));
     partial.select(0.0, false, None);
     partial.commit_mounted();
     let shown = std::mem::take(&mut partial.shown);
     partial.select_with(step_offset, false, SelectBudget::Scroll(&shown), true);
     partial.shown = shown;
     assert!(matches!(partial.overscan_fill(), OverscanFill::Verifying { pinned: false, .. }));
-    partial.set_height("p-8", 80.0);
+    partial.set_height("p-3", 80.0);
     partial.commit_mounted();
     assert_eq!(
         partial.overscan_fill(),
@@ -747,32 +747,32 @@ fn exact_stride_scroll_settles_small_overscan_in_one_pass_and_keeps_large_jumps_
 fn unpinned_first_settles_small_exact_height_and_grid_lists_on_frame0() {
     let empty = HashSet::default();
 
-    // 1) Small exact-height list (5 strips * 480 pt in a 720 pt viewport with (2.0, 0.5) overscan
-    //    <= MAX_INSTANT_POSE_ROWS) settles directly on Frame 0 without follow-up VIRTUAL_FILL.
+    // 1) Small exact-height list (3 strips * 480 pt in a 720 pt viewport with (0.6, 0.25) overscan:
+    //    1 offscreen strip = 480 <= 540 pt) settles directly on Frame 0 without VIRTUAL_FILL.
     let mut exact = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
     exact.set_estimate(480.0);
-    exact.set_overscan(Some((2.0, 0.5)));
+    exact.set_overscan(Some((0.6, 0.25)));
     exact.set_keys((0..80).map(|i| format!("ms-{i}")).collect(), 0, None);
     exact.set_known_heights(false, |_| Some(480.0));
     exact.select_with(0.0, false, SelectBudget::UnpinnedFirst(&empty), true);
-    assert_eq!(exact.range, 0..5);
+    assert_eq!(exact.range, 0..3);
     assert_eq!(exact.overscan_fill(), OverscanFill::Settled);
     exact.commit_mounted();
     assert_eq!(exact.overscan_fill(), OverscanFill::Settled);
     assert!(!exact.has_deferred_overscan_fill());
     assert!(!exact.needs_window(0.0, false));
 
-    // 2) Small fixed-column virtual grid (9 rows <= MAX_INSTANT_POSE_ROWS) verifies on Frame 0
+    // 2) Small fixed-column virtual grid (5 rows, 2 offscreen = 524 <= 540 pt) verifies on Frame 0
     //    and settles in commit_mounted when measured heights match estimates.
     let mut grid = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
     grid.set_estimate(248.0);
     grid.set_gap(14.0);
     grid.set_grid_cols(5);
-    grid.set_overscan(Some((2.0, 0.5)));
+    grid.set_overscan(Some((0.6, 0.25)));
     grid.set_keys((0..500).map(|i| format!("u-{i}")).collect(), 0, None);
     grid.select_with(0.0, false, SelectBudget::UnpinnedFirst(&empty), true);
-    assert_eq!(grid.mounted_row_range(), 0..9);
-    assert_eq!(grid.range, 0..45);
+    assert_eq!(grid.mounted_row_range(), 0..5);
+    assert_eq!(grid.range, 0..25);
     assert!(matches!(grid.overscan_fill(), OverscanFill::Verifying { pinned: false, .. }));
     grid.commit_mounted();
     assert_eq!(grid.overscan_fill(), OverscanFill::Settled);
@@ -898,9 +898,98 @@ fn adaptive_velocity_overscan_shifts_leading_and_never_oscillates_trailing() {
     assert!(v.idle_overscan_covered(offset, false));
     assert!(!v.idle_overscan_covered(offset, true), "pinned lists bypass lazy idle tail");
 
-    // Explicit overscan_override stays authoritative and disables velocity shift / idle tail.
+    // Explicit overscan_override disables velocity shift; idle tail applies only when > 0.5 vp.
     v.set_overscan(clamp_virtual_overscan(0.5, 0.25));
     v.set_scroll_vel(2_000.0);
     assert_eq!(v.overscan_bounds(offset), (offset - 100.0, offset + 300.0));
     assert!(!v.idle_overscan_covered(offset, false));
+    v.set_overscan(clamp_virtual_overscan(0.75, 0.25));
+    assert!(v.idle_overscan_covered(offset, false));
+    assert!(!v.idle_overscan_covered(offset, true));
+    v.overscan_override = Some((f32::NAN, 0.0));
+    assert!(!v.idle_overscan_covered(offset, false));
+    v.place(200..210);
+    v.set_overscan(clamp_virtual_overscan(0.75, 0.25));
+    assert!(!v.idle_overscan_covered(offset, false));
+}
+
+#[test]
+fn instant_pose_span_cap_defers_tall_rows_and_allows_small_rows() {
+    let empty = HashSet::default();
+    let mut tall = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
+    tall.set_estimate(400.0);
+    tall.set_overscan(Some((2.0, 0.5)));
+    tall.set_keys((0..30).map(|i| format!("t-{i}")).collect(), 0, None);
+    tall.set_known_heights(false, |_| Some(400.0));
+    tall.select_with(0.0, false, SelectBudget::UnpinnedFirst(&empty), true);
+    assert_eq!(tall.range, 0..3);
+    assert_eq!(tall.overscan_fill(), OverscanFill::Deferred { pinned: false });
+    tall.commit_mounted();
+    let jump = 4_000.0;
+    assert!(!tall.fits_instant_pose_overscan(jump, false));
+    let shown = std::mem::take(&mut tall.shown);
+    tall.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+    assert_eq!((tall.range.clone(), tall.overscan_fill()), (9..12, OverscanFill::Deferred { pinned: false }));
+    tall.select_with(jump, false, SelectBudget::InstantPose(&shown), true);
+    assert_eq!((tall.range.clone(), tall.overscan_fill()), (9..12, OverscanFill::Deferred { pinned: false }));
+    tall.shown = shown;
+
+    let mut small = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
+    small.set_estimate(40.0);
+    small.set_overscan(Some((0.75, 0.25)));
+    small.set_keys((0..100).map(|i| format!("s-{i}")).collect(), 0, None);
+    small.set_known_heights(false, |_| Some(40.0));
+    small.select(0.0, false, None);
+    small.commit_mounted();
+    assert!(small.fits_instant_pose_overscan(200.0, false));
+    let shown = std::mem::take(&mut small.shown);
+    small.select_with(200.0, false, SelectBudget::Scroll(&shown), true);
+    assert_eq!((small.range.clone(), small.overscan_fill()), (0..37, OverscanFill::Settled));
+    small.place(0..32);
+    small.select_with(200.0, false, SelectBudget::InstantPose(&shown), true);
+    assert_eq!((small.range.clone(), small.overscan_fill()), (0..37, OverscanFill::Settled));
+    small.shown = shown;
+
+    let mut short = VirtualList { viewport: 300.0, indexed: true, ..Default::default() };
+    short.set_estimate(40.0);
+    short.set_overscan(Some((0.75, 0.25)));
+    short.set_keys((0..10).map(|i| format!("k-{i}")).collect(), 0, None);
+    short.set_known_heights(false, |_| Some(40.0));
+    short.select_with(0.0, false, SelectBudget::UnpinnedFirst(&empty), true);
+    assert_eq!((short.range.clone(), short.overscan_fill()), (0..10, OverscanFill::Settled));
+}
+
+#[test]
+fn select_budgeted_shares_budget_across_sides_and_guarantees_progress() {
+    let empty = HashSet::default();
+    let mut v = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
+    v.set_estimate(60.0);
+    v.set_keys((0..200).map(|i| format!("r{i}")).collect(), 0, None);
+    let jump = 7_200.0;
+    v.select_with(jump, false, SelectBudget::Scroll(&empty), true);
+    assert_eq!(v.range, 115..130);
+    v.last_scroll_vel = 200.0;
+    v.select_with(jump, false, SelectBudget::Scroll(&empty), true);
+    assert_eq!(v.range, 120..135);
+    v.last_scroll_vel = 0.0;
+    v.place(120..130);
+    let shown: HashSet<RowKey> = (112..118).chain(120..130).map(|i| RowKey::from(format!("r{i}"))).collect();
+    v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+    assert_eq!(v.range, 112..133);
+
+    let mut tall = VirtualList { viewport: 400.0, indexed: true, ..Default::default() };
+    tall.set_estimate(300.0);
+    tall.set_overscan(Some((1.0, 0.25)));
+    tall.set_keys((0..30).map(|i| format!("t{i}")).collect(), 0, None);
+    tall.select_with(3_000.0, false, SelectBudget::Scroll(&empty), true);
+    assert_eq!(tall.range, 9..12);
+    tall.set_scroll_vel(100.0);
+    tall.select_with(3_000.0, false, SelectBudget::Scroll(&empty), true);
+    assert_eq!(tall.range, 10..13);
+    // NaN offset and unsanitized negative raw gap must fail closed.
+    tall.nested = true;
+    tall.passed = true;
+    assert!(!tall.fits_instant_pose_overscan(f64::NAN, false));
+    tall.gap = -290.0;
+    assert!(!tall.fits_instant_pose_overscan(3_000.0, false));
 }
