@@ -214,3 +214,49 @@ fn caret_browsing_omits_selection_while_static_text_runs_are_collapsed() {
     assert!(count_descendant_role(&restored, cb_id, Role::TextRun) > 0);
     assert!(cb_node.text_selection().is_some());
 }
+
+#[test]
+fn text_runs_suppressed_flag_tracks_collapsed_selectable_static_text() {
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .key("root")
+            .size(600.0, 300.0)
+            .child(text("Selectable").key("sel").selectable(true).size(200.0, 24.0))
+            .child(text("Plain").key("plain").size(200.0, 24.0))
+            .child(el().key("btn").role("button").label("Go").size(80.0, 24.0))
+            .child(
+                text_input(&s.edit, crate::tok::type_::BODY)
+                    .key("input")
+                    .label("Prompt")
+                    .w(200.0)
+                    .on_edit(|s: &mut App| &mut s.edit),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { edit: TextEdit::new("Draft") },
+        view,
+        (600.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.a11y_activate("SuppressedFlag");
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_some());
+    let expanded = rt.accessibility_tree();
+    for key in ["sel", "plain", "btn", "input"] {
+        assert!(!find_by_key(&expanded, key).1.is_text_runs_suppressed(), "{key} default");
+    }
+
+    rt.set_a11y_expand_static_text_runs(false);
+    assert!(rt.a11y_update().is_some());
+    let collapsed = rt.accessibility_tree();
+    assert!(find_by_key(&collapsed, "sel").1.is_text_runs_suppressed());
+    for key in ["plain", "btn", "input"] {
+        assert!(!find_by_key(&collapsed, key).1.is_text_runs_suppressed(), "{key} collapsed");
+    }
+
+    rt.set_a11y_expand_static_text_runs(true);
+    assert!(rt.a11y_update().is_some());
+    let restored = rt.accessibility_tree();
+    assert!(!find_by_key(&restored, "sel").1.is_text_runs_suppressed());
+}

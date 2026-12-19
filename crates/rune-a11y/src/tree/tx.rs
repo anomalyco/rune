@@ -10,7 +10,7 @@ use rune_core::fx::FxHashMap;
 use crate::model::{Node, NodeId, UpdateKind};
 use crate::roles::Role;
 
-use super::{A11yTree, BridgeChangeHandler, ChangeFlags, NodeEntry, NodeRef, TreeView};
+use super::{A11yTree, BridgeChangeHandler, ChangeFlags, NodeEntry, NodeRef, NodeStats, TreeView};
 
 /// How detached child subtrees are pruned during [`A11yTree::transact`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +128,7 @@ impl TxScratch {
 /// Active in-place mutation handle passed to [`A11yTree::transact`].
 pub struct TreeTx<'a> {
     nodes: &'a mut FxHashMap<NodeId, NodeEntry>,
-    node_heap_bytes: &'a mut usize,
+    stats: &'a mut NodeStats,
     tx: &'a mut TxScratch,
     kind: UpdateKind,
     detach_mode: DetachMode,
@@ -203,9 +203,8 @@ impl<'a> TreeTx<'a> {
                 entry.pass = pass;
                 return UpsertOutcome::default();
             }
-            let new_bytes = node.heap_bytes();
-            let old_bytes = entry.heap_bytes();
-            *self.node_heap_bytes = *self.node_heap_bytes - old_bytes + new_bytes;
+            self.stats.sub(NodeStats::of(&entry.node));
+            self.stats.add(NodeStats::of(&node));
 
             let prev_node = core::mem::replace(&mut entry.node, node);
             let prev_print = core::mem::replace(&mut entry.print, print);
@@ -259,7 +258,7 @@ impl<'a> TreeTx<'a> {
                 moved,
             }
         } else {
-            *self.node_heap_bytes += node.heap_bytes();
+            self.stats.add(NodeStats::of(&node));
             self.nodes.insert(id, NodeEntry::new(node, print, pass));
             self.tx.old_overrides.entry(id).or_insert(None);
             self.tx.added.push(id);
@@ -278,7 +277,7 @@ impl<'a> TreeTx<'a> {
         let Some(mut rem_entry) = self.nodes.remove(&id) else {
             return false;
         };
-        *self.node_heap_bytes -= rem_entry.heap_bytes();
+        self.stats.sub(NodeStats::of(&rem_entry.node));
         let was_in_old = match self.tx.old_overrides.get(&id) {
             Some(Some(_)) => true,
             Some(None) => false,
@@ -322,7 +321,7 @@ impl<'a> TreeTx<'a> {
 
 struct TxRollbackGuard<'a> {
     nodes: &'a mut FxHashMap<NodeId, NodeEntry>,
-    node_heap_bytes: &'a mut usize,
+    stats: &'a mut NodeStats,
     tx: &'a mut TxScratch,
     committed: bool,
 }
@@ -331,21 +330,20 @@ impl Drop for TxRollbackGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
             // Roll back all node mutations recorded in `old_overrides` so a panicking transaction
-            // body never leaves unlinked parent pointers, divergent `node_heap_bytes`, or dirty
+            // body never leaves unlinked parent pointers, divergent `stats`, or dirty
             // scratch buffers.
             for (id, prev) in self.tx.old_overrides.drain() {
                 match prev {
                     Some(prev_entry) => {
-                        let prev_bytes = prev_entry.heap_bytes();
+                        let prev_stats = NodeStats::of(&prev_entry.node);
                         if let Some(cur) = self.nodes.insert(id, prev_entry) {
-                            *self.node_heap_bytes = *self.node_heap_bytes - cur.heap_bytes() + prev_bytes;
-                        } else {
-                            *self.node_heap_bytes += prev_bytes;
+                            self.stats.sub(NodeStats::of(&cur.node));
                         }
+                        self.stats.add(prev_stats);
                     }
                     None => {
                         if let Some(cur) = self.nodes.remove(&id) {
-                            *self.node_heap_bytes -= cur.heap_bytes();
+                            self.stats.sub(NodeStats::of(&cur.node));
                         }
                     }
                 }
@@ -388,14 +386,14 @@ impl A11yTree {
         {
             let mut guard = TxRollbackGuard {
                 nodes: &mut self.nodes,
-                node_heap_bytes: &mut self.node_heap_bytes,
+                stats: &mut self.stats,
                 tx: &mut self.tx,
                 committed: false,
             };
             {
                 let mut tree_tx = TreeTx {
                     nodes: guard.nodes,
-                    node_heap_bytes: guard.node_heap_bytes,
+                    stats: guard.stats,
                     tx: guard.tx,
                     kind,
                     detach_mode,
@@ -419,7 +417,7 @@ impl A11yTree {
             }
 
             if detach_mode == DetachMode::Auto && !guard.tx.old_children_to_prune.is_empty() {
-                prune_detached(guard.nodes, old_root, guard.node_heap_bytes, guard.tx);
+                prune_detached(guard.nodes, old_root, guard.stats, guard.tx);
             }
 
             // Emit TextRun updates before their parent TextInput with zero heap allocation
@@ -600,7 +598,7 @@ fn relink_parent(
 fn prune_detached(
     nodes: &mut FxHashMap<NodeId, NodeEntry>,
     root_id: NodeId,
-    node_heap_bytes: &mut usize,
+    stats: &mut NodeStats,
     tx: &mut TxScratch,
 ) {
     for &(parent_id, start, len) in &tx.old_children_to_prune {
@@ -616,7 +614,7 @@ fn prune_detached(
 
     while let Some(rem_id) = tx.detach_queue.pop_front() {
         if let Some(mut rem_entry) = nodes.remove(&rem_id) {
-            *node_heap_bytes -= rem_entry.heap_bytes();
+            stats.sub(NodeStats::of(&rem_entry.node));
             for &child_id in rem_entry.node.children() {
                 if nodes
                     .get(&child_id)
