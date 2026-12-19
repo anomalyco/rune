@@ -23,9 +23,9 @@ mod imp {
     };
 
     const RECT_FAST_SENTINEL: &str =
-        "b3:591be0db217dfe18a0ef550ffd96ac60d251fa4202b8ab960d8d5046d11a3875";
+        "b3:918dde35e272d0ee9c784099c6c1c2c7d15ec29fe5fdfe1342cad049bdc504ff";
     const GLYPH_COMPACT_UNFADED_SENTINEL: &str =
-        "b3:974b1b252772c7c72398eb3559b45e686163064b178cfa2768a913a261224f00";
+        "b3:a489e435363cf745a1a58b57501fb7971367023261e4af170df150154ae7f676";
     const STYLE_BLOCK_BYTES: u64 = 4096;
     /// Uniform buffers required by `glyph_compact_unfaded` (`g`, `projection`, `spatial`, and `style_block`).
     const MIN_UNIFORM_BUFFERS_PER_STAGE: u32 = 4;
