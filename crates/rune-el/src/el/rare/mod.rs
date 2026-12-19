@@ -257,7 +257,9 @@ fn trim_el_cold_slot_pool() {
 impl ElCold {
     #[inline]
     fn is_secure(&self) -> bool {
-        self.a11y.secure || self.input.as_deref().is_some_and(|i| i.secure || i.edit.is_secure())
+        self.a11y.secure
+            || self.input.as_deref().is_some_and(|i| i.secure || i.edit.is_secure())
+            || self.rare.get().and_then(|r| r.portal.as_deref()).and_then(|p| p.meta.as_ref()).is_some_and(crate::el::PortalMeta::owner_in_secure)
     }
 }
 
@@ -1020,6 +1022,106 @@ mod pool_tests {
 
         clear_el_cold_slot_pool();
         crate::el::pool::clear_pool();
+    }
+
+    #[test]
+    fn secure_portal_and_memo_descendants_and_text_are_never_recycled() {
+        use crate::el::portal::PortalFlags;
+        use crate::el::{Flow, OverlayTarget, PortalMeta, PortalSlot, col, el, pool, row, text};
+        use crate::memo::Built;
+
+        const POPOVERS: OverlayTarget = OverlayTarget::new("secure-test-popovers");
+        const NESTED: OverlayTarget = OverlayTarget::new("secure-test-nested");
+        let make_labeled = || {
+            let mut e = el();
+            e.cold_mut().label = Some(Cow::Borrowed("portal-child"));
+            e
+        };
+        let make_owned_text = || text(String::from("inherited-secret-payload-over-22-bytes"));
+        let clear_all = || {
+            clear_el_cold_pool();
+            clear_el_cold_slot_pool();
+            pool::clear_pool();
+        };
+        let assert_cold_empty = |ctx: &str| {
+            assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL), (0, 0, 0), "EL_COLD_POOL {ctx}");
+            assert_eq!(
+                cold_rc_pool_stats(&EL_COLD_SLOT_POOL),
+                (0, 0, 0),
+                "EL_COLD_SLOT_POOL {ctx}"
+            );
+        };
+
+        // Direct portal, nested under child, and nested portal inside portal (pre-flatten).
+        clear_all();
+        drop(col().secure().portal(POPOVERS, make_labeled()));
+        assert_cold_empty("direct portal");
+        drop(col().secure().child(row().portal(POPOVERS, make_labeled())));
+        assert_cold_empty("child portal");
+        drop(col().secure().portal(POPOVERS, row().portal(NESTED, make_labeled())));
+        assert_cold_empty("nested portal");
+        // Childless secure portal owner on the `<= 4` fast path and `> 4` batched path.
+        drop(row().child(col().secure().portal(POPOVERS, make_labeled())));
+        assert_cold_empty("fast-path portal");
+        drop(
+            row()
+                .children((0..5).map(|_| el()))
+                .child(col().secure().portal(POPOVERS, make_labeled())),
+        );
+        assert_cold_empty("batched portal");
+
+        // Portal already stamped with `OWNER_IN_SECURE` dropped outside a secure parent.
+        clear_all();
+        let mut relocated = col().child(make_labeled()).child(make_owned_text());
+        relocated.cold_mut().portal_mut().meta = Some(PortalMeta {
+            target: POPOVERS,
+            owner_path: Rc::from("root/secret"),
+            slot: PortalSlot::Unkeyed { ordinal: 0 },
+            flags: PortalFlags::from_bits(PortalFlags::OWNER_IN_SECURE),
+            owner_flow: Flow::Ltr,
+            owner_lang: None,
+            owner_trace_namespace: None,
+            owner_motion: None,
+            target_escape_band: None,
+        });
+        drop(relocated);
+        assert_cold_empty("owner_in_secure portal");
+        assert_eq!(pool::text_spec_pool_len(), 0);
+        assert_eq!(pool::exact_str_pool_len(), 0);
+        assert_eq!(pool::children_pool_len(), 0);
+
+        // Inherited-secure owned text (direct child and portal descendant) stays out of TLS pools.
+        clear_all();
+        drop(col().secure().child(make_owned_text()).portal(POPOVERS, make_owned_text()));
+        assert_cold_empty("inherited text");
+        assert_eq!(pool::text_spec_pool_len(), 0);
+        assert_eq!(pool::exact_str_pool_len(), 0);
+        assert_eq!(pool::children_pool_len(), 0);
+
+        // Uniquely-owned `Built` memo subtree inside a secure owner is discarded without pooling.
+        let (built, _) = Built::new(col().child(make_labeled()), 1.0, false, None);
+        let placeholder = built.placeholder(None);
+        drop(built);
+        clear_all();
+        drop(col().secure().child(placeholder));
+        assert_cold_empty("unique memo descendant");
+
+        // Shared portal host (`strong_count > 1`) is neither mutated nor prematurely discarded.
+        clear_all();
+        let portal_host = row().portal(POPOVERS, make_labeled());
+        let kept_host = portal_host.clone();
+        drop(col().secure().child(portal_host));
+        assert_cold_empty("shared portal host");
+        assert_eq!(kept_host.cold.portal.as_deref().map_or(0, |p| p.portals.len()), 1);
+        drop(kept_host);
+
+        // Positive control: plain non-secure portal + owned text are recycled normally.
+        clear_all();
+        drop(row().portal(POPOVERS, make_labeled().child(make_owned_text())));
+        assert!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0 >= 2);
+        assert_eq!(pool::text_spec_pool_len(), 1);
+        assert_eq!(pool::exact_str_pool_len(), 1);
+        clear_all();
     }
 
     #[test]

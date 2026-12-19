@@ -5,7 +5,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::el::{El, TextSpec};
+use crate::cold::SharedBox;
+use crate::el::{El, ElColdSlotInner, TextSpec};
 
 use super::{
     EL_POOL, children_cap_poolable, harvest_text_spec, register_rest_hooks_cold, sync_pool_gauge,
@@ -364,34 +365,110 @@ fn text_is_secure(spec: &TextSpec) -> bool {
     spec.redacted || spec.cold.get().is_some_and(|c| c.secure_revealed || c.secure_concealed)
 }
 
-/// Discards `ElColdSlot` payloads without pooling across an entire descendant subtree when an
-/// ancestor `El` is secure or holds redacted/secure text.
-#[cold]
-#[inline(never)]
-fn discard_cold_subtree(children: &mut [El]) {
-    let mut stack: Vec<&mut [El]> = Vec::new();
-    let mut cur = children;
-    loop {
-        for child in cur {
-            child.cold.discard();
-            if !child.children.is_empty() {
-                stack.push(&mut child.children);
+#[inline]
+fn discard_secure_text(text: &mut Option<SharedBox<TextSpec>>) {
+    let Some(sb) = text.take() else {
+        return;
+    };
+    let mut rc = sb.into_rc();
+    // Prefer in-place `Rc::get_mut` when `weak_count == 0` so `TextStr::Inline` bytes are wiped
+    // inside the `Rc` allocation itself before freeing; fall back to `Rc::try_unwrap` when only
+    // weak references remain, and leave shared (`strong_count > 1`) specs untouched.
+    if let Some(spec) = Rc::get_mut(&mut rc) {
+        spec.redacted = true;
+    } else if let Ok(mut spec) = Rc::try_unwrap(rc) {
+        spec.redacted = true;
+    }
+}
+
+#[inline]
+fn drain_cold_slot_inner(
+    rc: Rc<ElColdSlotInner>,
+    chunks: &mut Vec<Vec<El>>,
+    singles: &mut Vec<El>,
+    memos: &mut Vec<Rc<ElColdSlotInner>>,
+) {
+    if let Ok(inner) = Rc::try_unwrap(rc) {
+        match inner {
+            ElColdSlotInner::Cold(mut cold) => {
+                if let Some(memo) = cold.memo.take() {
+                    memos.push(memo.0);
+                }
+                if let Some(rare) = cold.rare.get_mut_unique() {
+                    if let Some(portal) = rare.portal.as_deref_mut() {
+                        singles.extend(portal.portals.drain(..).map(|e| e.content));
+                    }
+                    if let Some(memo) = rare.expanded_memo.take() {
+                        memos.push(memo.0);
+                    }
+                }
+            }
+            ElColdSlotInner::Memo(built) => {
+                singles.push(built.root);
+                if let Ok(shared) = Rc::try_unwrap(built.children) {
+                    let kids = shared.children.into_vec();
+                    if !kids.is_empty() {
+                        chunks.push(kids);
+                    }
+                }
             }
         }
-        let Some(next) = stack.pop() else {
+    }
+}
+
+#[inline]
+fn strip_secure_el(
+    el: &mut El,
+    chunks: &mut Vec<Vec<El>>,
+    singles: &mut Vec<El>,
+    memos: &mut Vec<Rc<ElColdSlotInner>>,
+) {
+    discard_secure_text(&mut el.text);
+    if el.children.capacity() != 0 {
+        let kids = std::mem::take(&mut el.children);
+        if !kids.is_empty() {
+            chunks.push(kids);
+        }
+    }
+    if let Some(rc) = el.cold.0.take() {
+        drain_cold_slot_inner(rc, chunks, singles, memos);
+    }
+}
+
+/// Iteratively wipes and drops uniquely-owned `TextSpec` payloads (skipping `EL_POOL` text-spec
+/// and exact-string pools) and discards `ElColdSlot` allocations and `Vec<El>` child buffers
+/// without pooling across `root` and every reachable uniquely-owned descendant (`children`, queued
+/// `El::portal` content, and `Built` memo subtrees). Shared (`strong_count > 1`) cold, portal,
+/// memo, and text `Rc`s are left untouched and follow normal `Rc` lifetime. Runs without borrowing
+/// any recycle pool.
+#[cold]
+#[inline(never)]
+fn discard_secure_subtree(root: &mut El) {
+    let mut chunks: Vec<Vec<El>> = Vec::new();
+    let mut singles: Vec<El> = Vec::new();
+    let mut memos: Vec<Rc<ElColdSlotInner>> = Vec::new();
+    strip_secure_el(root, &mut chunks, &mut singles, &mut memos);
+    loop {
+        while let Some(rc) = memos.pop() {
+            drain_cold_slot_inner(rc, &mut chunks, &mut singles, &mut memos);
+        }
+        if let Some(mut cur) = singles.pop() {
+            strip_secure_el(&mut cur, &mut chunks, &mut singles, &mut memos);
+            continue;
+        }
+        let Some(mut chunk) = chunks.pop() else {
             break;
         };
-        cur = next;
+        while let Some(mut cur) = chunk.pop() {
+            strip_secure_el(&mut cur, &mut chunks, &mut singles, &mut memos);
+        }
     }
 }
 
 #[inline]
 fn discard_if_secure(el: &mut El) {
     if el.cold.is_secure_cold() || el.text.as_deref().is_some_and(text_is_secure) {
-        el.cold.discard();
-        if !el.children.is_empty() {
-            discard_cold_subtree(&mut el.children);
-        }
+        discard_secure_subtree(el);
     }
 }
 
