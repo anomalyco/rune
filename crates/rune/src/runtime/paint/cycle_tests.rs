@@ -966,18 +966,18 @@ fn paint_cycle_tick_declines_length_changing_shape_rev_without_mutating() {
 }
 
 #[test]
-fn paint_cycle_tick_declines_passive_shape_bump_with_rewind_attached() {
+fn paint_cycle_tick_splices_passive_shape_bump_with_rewind_attached() {
     let (mut web, rev) = shape_tick_runtime(true);
-    assert!(web.core().motion.rewind().is_some(), "the test attaches Rewind");
-    assert!(web.core().motion.rewind_can_record_unchanged(web.viewport), "the tick would otherwise record Rewind unchanged");
+    let frames0 = web.state.rewind.as_ref().expect("the test attaches Rewind").frames();
+    assert!(frames0 >= 1 && web.core().motion.rewind_can_record_unchanged(web.viewport));
     rev.set(1);
     arm_shape_tick(&mut web);
-    assert!(
-        !web.core_mut().paint_cycle_tick(),
-        "a Rewind-attached tick leaves a shape bump to an ordinary frame"
-    );
-    assert!(!web.core().cycle_shape_spliced(), "a declined tick splices nothing");
-    assert!(web.core().has_dirty_versioned_shape(), "the declined revision stays dirty");
+    assert!(web.core_mut().paint_cycle_tick(), "a Rewind-attached tick splices a fixed-arity shape bump");
+    assert!(web.core().cycle_shape_spliced() && !web.core().has_dirty_versioned_shape());
+    let rewind = web.state.rewind.as_ref().expect("the test attaches Rewind");
+    assert_eq!(rewind.frames(), frames0 + 1, "paint_cycle_tick must append an unchanged Rewind frame");
+    let clip = rewind.freeze();
+    assert_eq!((clip.frame(frames0 - 1), clip.changes(frames0).is_empty()), (clip.frame(frames0), true));
 }
 
 #[test]

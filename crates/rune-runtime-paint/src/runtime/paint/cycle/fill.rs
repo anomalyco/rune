@@ -4,8 +4,9 @@
 //!
 //! Packing matches `content/live_fill.rs` and `build/primitives.rs` bit-for-bit via
 //! `blend::flat_base(color, srgb, !opaque).map(|ch| ch * o)`. Any opacity-class transition
-//! (`opaque <-> translucent`), cull-threshold crossing (`<= 0.0005`), host dot-cycle overlap,
-//! or active rewind recording fails closed to an ordinary `build()`.
+//! (`opaque <-> translucent`), cull-threshold crossing (`<= 0.0005`), or host dot-cycle overlap
+//! fails closed to an ordinary `build()`. Active `Rewind` recording stays eligible because
+//! `Rewind` records `(x, y, w, h, opacity)` only and never fill color.
 
 use crate::live::Property;
 use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT};
@@ -212,26 +213,25 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
     if !k.recording || k.in_lifted || k.cycles.has_open_cycle() {
         return;
     }
-    let mut candidates: Vec<(usize, NodeId)> = Vec::new();
-    for (nid, pid) in rt.scene.store().active() {
-        if pid == P_FILL.id
-            && let Some(&i) = rt.tree.node_index.get(&nid)
-            && !candidates.iter().any(|&(_, prev)| prev == nid)
-        {
-            candidates.push((i, nid));
-        }
-    }
-    if candidates.is_empty() {
+    if !rt.scene.store().active().any(|(_, pid)| pid == P_FILL.id) {
         return;
     }
     let srgb = rt.paint.srgb_blend;
     let app_root = rt.app_root();
     let inst_len = rt.instances.len();
-    let mut recorded = Vec::with_capacity(candidates.len());
-    let Some(k) = rt.paint.keep.get() else {
-        return;
-    };
-    for (i, node_id) in candidates {
+    let mut recorded = std::mem::take(&mut rt.paint.keep.or_insert().cycles.fill_slots);
+    recorded.clear();
+    let k = rt.paint.keep.or_init();
+    for (node_id, pid) in rt.scene.store().active() {
+        if pid != P_FILL.id {
+            continue;
+        }
+        let Some(&i) = rt.tree.node_index.get(&node_id) else {
+            continue;
+        };
+        if recorded.iter().any(|fs: &FillTrackSlot| fs.node_id == node_id) {
+            continue;
+        }
         if i == app_root
             || !rt.paint.seen.get(i).copied().unwrap_or(false)
             || !rt.is_unlifted_shape_leaf(i)
@@ -355,9 +355,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
             invalidated_keep: false,
         });
     }
-    if !recorded.is_empty() {
-        rt.paint.keep.or_insert().cycles.fill_slots = recorded;
-    }
+    rt.paint.keep.or_insert().cycles.fill_slots = recorded;
 }
 
 pub(super) fn apply_single(
