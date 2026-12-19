@@ -6,7 +6,7 @@ use rune_runtime_paint::paint_ext::*;
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{GrowthSpec, ScrollSpec};
-use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
+use crate::render::{Instance, KIND_GLYPH, KIND_RECT, KIND_SHADOW};
 use crate::text::outline::Support;
 use crate::runtime::paint::pixel_snap::{Glides, RIGID_SETTLE, quantize_px};
 use crate::{
@@ -15,8 +15,9 @@ use crate::{
 };
 
 use super::{
-    HAS_ATLAS_GLYPH, HAS_OUTLINE_GLYPH, InhCold, ShiftMode, rigid_corr_shift_safe,
-    rigid_corr_transition_safe,
+    HAS_ATLAS_GLYPH, HAS_CLIPPED_SHADOW, HAS_NON_UNIFORM_SCROLL_CHILD, HAS_OUTLINE_GLYPH,
+    HAS_SUB_HALF_PX, HAS_TRUE_OUTLINE, INNER_CLIP, InhCold, SHIFT_VIS, ShiftMode,
+    rigid_corr_shift_safe, rigid_corr_transition_safe,
 };
 
 fn assert_instances_byte_identical<S: 'static>(
@@ -587,6 +588,10 @@ fn svg_icon_and_outline_row_reuses_fractional_shifts_and_quantized_settle_transi
                 if s_cold.rigid_gliding[1] {
                     let cy = s_cold.rigid_corr[1];
                     let k = strict.paint.keep.or_init();
+                    if (k.shift[s_row].flags & (HAS_OUTLINE_GLYPH | HAS_ATLAS_GLYPH)) == HAS_OUTLINE_GLYPH {
+                        assert_ne!(k.shift[s_row].extra_flags & HAS_TRUE_OUTLINE, 0, "{label}: outline text row must set HAS_TRUE_OUTLINE");
+                    }
+                    assert_eq!(k.shift[s_icon].extra_flags & HAS_TRUE_OUTLINE, 0, "{label}: icon-only row must not set HAS_TRUE_OUTLINE");
                     if let Some(plan) = k.verify_shift[s_row]
                         && plan.mode == ShiftMode::Visible
                     {
@@ -748,5 +753,183 @@ fn atlas_rasterized_text_still_misses_fractional_shifts_at_125x_and_150x() {
             atlas_row_frac_hits, 0,
             "scale={scale}: atlas-rasterized text must still miss fractional shifts"
         );
+    }
+}
+fn new_windfoil_trio(view: fn(&(), &mut Cx<()>) -> El, vp: (f32, f32), scale: f32) -> [Runtime<()>; 3] {
+    let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
+    for r in &mut rts {
+        r.set_system_reduced_motion(false);
+        r.set_font_smoothing(FontSmoothing::WindfoilChromium);
+        r.text.atlas.outlines.set_support(Support::Drawn);
+        r.frame(0.0);
+    }
+    rts[0].set_paint_keep_strict(true);
+    rts[1].set_paint_keep_copies(true);
+    rts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_guarded_glide(
+    tag: &str,
+    view: fn(&(), &mut Cx<()>) -> El,
+    vp: (f32, f32),
+    axis: usize,
+    row_key: &str,
+    want_flags: u16,
+    want_extra: u8,
+    saw_inst: impl Fn(&Instance) -> bool,
+) {
+    for (scale, target) in [(1.25_f32, 10.0_f32), (1.5_f32, 7.0_f32)] {
+        let [mut strict, mut copy, mut fresh] = new_windfoil_trio(view, vp, scale);
+        let (tx_x, tx_y) = if axis == 0 { (target, 0.0) } else { (0.0, target) };
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|_, tx| tx.scroll_to("scroll", tx_x, tx_y));
+        }
+        let (mut matched_inst, mut matched_flags) = (false, false);
+        let (mut corr_transitions, mut prev_corr) = (0usize, None::<f32>);
+        for step in 1..=240 {
+            strict.frame(1.0 / 120.0);
+            let moving = copy.frame(1.0 / 120.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 120.0);
+            let label = format!("{tag} scale={scale} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
+            assert_instances_byte_identical(&copy, &fresh, &label);
+            matched_inst |= copy.instances.iter().any(&saw_inst);
+            let s_row = strict.tree.nodes.iter().position(|n| n.named(row_key)).unwrap();
+            let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_row]);
+            let corr_changed = if s_cold.rigid_gliding[axis] {
+                let c = s_cold.rigid_corr[axis];
+                let changed = prev_corr.is_some_and(|pc| pc != c);
+                if changed { corr_transitions += 1; }
+                prev_corr = Some(c);
+                changed
+            } else {
+                prev_corr = None;
+                false
+            };
+            let k = strict.paint.keep.or_init();
+            let s_sr = k.shift[s_row];
+            matched_flags |= (s_sr.flags & want_flags) == want_flags
+                && (s_sr.extra_flags & want_extra) == want_extra;
+            #[cfg(debug_assertions)]
+            if let Some(plan) = k.verify_shift[s_row] && plan.mode == ShiftMode::Visible {
+                let sh = if axis == 0 { plan.shift_x } else { plan.shift_y };
+                assert_eq!(sh.fract(), 0.0, "{label}: {row_key} took fractional shift {sh}");
+                assert!(!corr_changed, "{label}: {row_key} reused across rigid_corr transition");
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = corr_changed;
+            if !moving { break; }
+        }
+        assert!(matched_inst, "{tag} scale={scale}: expected target instance in frame");
+        assert!(matched_flags, "{tag} scale={scale}: expected {row_key} guard flags");
+        assert!(corr_transitions >= 2, "{tag} scale={scale}: expected >= 2 rigid_corr transitions, got {corr_transitions}");
+    }
+}
+
+#[test]
+fn narrow_sub_half_px_rect_guards_horizontal_rigid_corr_transitions() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let strip = row().children((0..24).map(|i| {
+            if i == 2 {
+                el().key("narrow-row")
+                    .size(120.0, 60.0)
+                    .fill(Color { r: 0.2, g: 0.35, b: 0.55, a: 0.85 })
+                    .child(el().key("narrow-rect").absolute(8.0, 10.0).size(0.25, 16.0).fill(Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 }))
+                    .child(text("Narrow").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE).absolute(16.0, 10.0))
+            } else {
+                el().key(format!("pad-{i}")).size(28.0, 60.0).fill(Color::WHITE.alpha(0.15))
+            }
+        }));
+        col().key("scroll").size(280.0, 120.0).scroll_xy().child(strip)
+    }
+    check_guarded_glide(
+        "narrow rect", view, (280.0, 120.0), 0, "narrow-row",
+        SHIFT_VIS | HAS_OUTLINE_GLYPH | HAS_NON_UNIFORM_SCROLL_CHILD, HAS_SUB_HALF_PX,
+        |q| q.params[1] == KIND_RECT && q.rect[2] > 0.0 && q.rect[2] < 0.5,
+    );
+}
+
+#[test]
+fn internally_clipped_opaque_shadow_skips_fractional_shift_and_rigid_corr_reuse() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let shadowed = el().key("clipped-shadow")
+            .absolute(10.0, -12.0).size(160.0, 150.0).fill(Color::WHITE).shadow(1.0, 8.0, Color::BLACK);
+        let clip_box = el().key("inner-clip")
+            .absolute(0.0, 24.0).size(200.0, 140.0).clip_fade(0.0, 0.0, 0.0, 0.0).child(shadowed);
+        let card = el().key("mixed-shadow-row").absolute(40.0, 70.0).size(280.0, 190.0)
+            .child(text("Mixed shadow").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE).absolute(0.0, 0.0))
+            .child(clip_box);
+        col().key("scroll").size(360.0, 380.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(el().size(360.0, 900.0).child(card))
+    }
+    check_guarded_glide(
+        "clipped shadow", view, (360.0, 380.0), 1, "mixed-shadow-row",
+        SHIFT_VIS | INNER_CLIP | HAS_OUTLINE_GLYPH, HAS_CLIPPED_SHADOW,
+        |q| q.params[1] == KIND_SHADOW && q.uv[2] < 0.0,
+    );
+}
+
+#[test]
+fn icon_only_shifted_and_unshifted_reuse_keeps_has_outlines_false() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("scroll").size(280.0, 220.0).scroll(ScrollSpec { stick_bottom: false }).children((0..24).map(|i| {
+            if i == 4 {
+                el().key("icon-only-row").size(260.0, 28.0).px(8.0)
+                    .fill(Color { r: 0.25, g: 0.4, b: 0.35, a: 0.8 })
+                    .child(icon(&TEST_ICON, 16.0).key("icon-only-leaf").color(Color::WHITE))
+            } else {
+                el().key(format!("pad-{i}")).size(260.0, 28.0).fill(Color::WHITE.alpha(0.15))
+            }
+        }))
+    }
+
+    for (scale, target_y) in [(1.25_f32, 10.0_f32), (1.5_f32, 7.0_f32)] {
+        let [mut strict, mut copy, mut fresh] = new_windfoil_trio(view, (280.0, 220.0), scale);
+        assert!(!copy.paint.keep.or_init().has_outlines, "scale={scale}: rest frame must not set has_outlines");
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|_, tx| tx.scroll_to("scroll", 0.0, target_y));
+        }
+        let (mut saw_icon_flag, mut checked_unshifted) = (false, false);
+        #[cfg(debug_assertions)]
+        let mut icon_only_frac_hits = 0usize;
+        for step in 1..=240 {
+            strict.frame(1.0 / 120.0);
+            let moving = copy.frame(1.0 / 120.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 120.0);
+            let label = format!("icon-only has_outlines scale={scale} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
+            assert_instances_byte_identical(&copy, &fresh, &label);
+            assert!(!copy.paint.keep.or_init().has_outlines, "{label}: copy set has_outlines for icon-only scene");
+            assert!(!strict.paint.keep.or_init().has_outlines, "{label}: strict set has_outlines for icon-only scene");
+            let s_icon = strict.tree.nodes.iter().position(|n| n.named("icon-only-row")).unwrap();
+            let k = strict.paint.keep.or_init();
+            let s_sr = k.shift[s_icon];
+            assert_eq!(s_sr.extra_flags & HAS_TRUE_OUTLINE, 0, "{label}: icon-only row must not set HAS_TRUE_OUTLINE");
+            if (s_sr.flags & HAS_OUTLINE_GLYPH) != 0 { saw_icon_flag = true; }
+            #[cfg(debug_assertions)]
+            if let Some(plan) = k.verify_shift[s_icon]
+                && plan.mode == ShiftMode::Visible
+                && plan.shift_y.fract() != 0.0
+                && (plan.flags & HAS_OUTLINE_GLYPH) != 0
+            {
+                icon_only_frac_hits += 1;
+            }
+            if saw_icon_flag && !checked_unshifted {
+                checked_unshifted = true;
+                strict.frame(1.0 / 10_000.0);
+                copy.frame(1.0 / 10_000.0);
+                fresh.paint.keep.or_insert().off_once = true;
+                fresh.frame(1.0 / 10_000.0);
+                assert_instances_byte_identical(&copy, &fresh, &format!("{label} unshifted"));
+                assert!(!copy.paint.keep.or_init().has_outlines, "{label}: unshifted icon-only copy set has_outlines");
+            }
+            if !moving { break; }
+        }
+        assert!(saw_icon_flag, "scale={scale}: expected icon-only row to record HAS_OUTLINE_GLYPH");
+        #[cfg(debug_assertions)]
+        assert!(icon_only_frac_hits >= 3, "scale={scale}: expected >= 3 icon-only fractional shift hits, got {icon_only_frac_hits}");
     }
 }

@@ -52,6 +52,9 @@ use super::reclip::{near_coord, near_rect};
 #[doc(hidden)] pub const HAS_NON_UNIFORM_SCROLL_CHILD: u16 = 1 << 13;
 #[doc(hidden)] pub const HAS_ATLAS_GLYPH: u16 = 1 << 14;
 #[doc(hidden)] pub const HAS_OUTLINE_GLYPH: u16 = 1 << 15;
+#[doc(hidden)] pub const HAS_CLIPPED_SHADOW: u8 = 1 << 0;
+#[doc(hidden)] pub const HAS_TRUE_OUTLINE: u8 = 1 << 1;
+#[doc(hidden)] pub const HAS_SUB_HALF_PX: u8 = 1 << 2;
 
 const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
@@ -70,15 +73,16 @@ const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY,
     /// visibility and pixel-snap cull tests, used to keep an offscreen subtree wholly offscreen).
     #[doc(hidden)] pub cull: [f32; 4],
     #[doc(hidden)] pub flags: u16,
-    /// Paint-containment classification bits (`contain::CONTAIN_*`) for strict horizontal shift reuse.
+    /// Paint-containment bits (`contain::CONTAIN_*`) and overflow shift flags (occupies tail padding).
     #[doc(hidden)] pub contain: u8,
+    #[doc(hidden)] pub extra_flags: u8,
 }
 
 const _: () = assert!(std::mem::size_of::<ShiftRec>() == 48);
 
 impl Default for ShiftRec {
     fn default() -> Self {
-        Self { inh_base: 0, origin_id: 0, bounds: EMPTY_BOUNDS, cull: EMPTY_BOUNDS, flags: 0, contain: 0 }
+        Self { inh_base: 0, origin_id: 0, bounds: EMPTY_BOUNDS, cull: EMPTY_BOUNDS, flags: 0, contain: 0, extra_flags: 0 }
     }
 }
 
@@ -184,6 +188,7 @@ impl Default for ShiftRec {
     parent.bounds = union_bounds(parent.bounds, child.bounds);
     parent.cull = union_bounds(parent.cull, child.cull);
     parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | INNER_GROUP_HIDDEN | HAS_UNBOXED_SHAPE | HAS_NON_UNIFORM_SCROLL_CHILD | HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH);
+    parent.extra_flags |= child.extra_flags;
     if rec.sub_err() {
         parent.flags |= HAS_NON_UNIFORM_SCROLL_CHILD;
     }
@@ -464,9 +469,10 @@ impl Default for ShiftRec {
         } else {
             rigid_corr_shift_safe(pcold, old_cold, old_entering_cold)
         };
-        if (rigid_glide_changed && (!corr_on_grid || (sr.flags & HAS_UNBOXED_SHAPE) != 0))
-            || (!is_int_shift
-                && (!corr_on_grid || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0))
+        let no_frac_extra = (sr.extra_flags & (HAS_CLIPPED_SHADOW | HAS_SUB_HALF_PX)) != 0;
+        if (rigid_glide_changed && (!corr_on_grid || (sr.flags & HAS_UNBOXED_SHAPE) != 0 || no_frac_extra))
+            || (!is_int_shift && (!corr_on_grid || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0 || no_frac_extra))
+            || ((sr.extra_flags & HAS_SUB_HALF_PX) != 0 && (shift_x != ddx_px || shift_y != ddy_px))
         {
             return None;
         }

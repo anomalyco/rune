@@ -434,6 +434,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 cull,
                 flags,
                 contain: 0,
+                extra_flags: 0,
             };
             if !k.cur_virtual_origins.is_empty() && j < k.cur_scene_stamps.len() {
                 k.cur_scene_stamps[j] = super::super::buffers::SceneStamp::capture(&self.scene, n);

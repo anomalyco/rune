@@ -724,7 +724,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
-        if (self.paint.keep.or_init().prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
+        if (self.paint.keep.or_init().prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 {
             for j in i..end {
                 if self.tree.nodes[j].text().is_some() {
                     self.text.keep_outline_moving(self.tree.nodes[j].id.0);

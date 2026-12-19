@@ -497,7 +497,7 @@ fn shifted_child_inh_keys(
     let (r, bases) = rt.begin_kept_copy(o);
     if plan.mode == ShiftMode::Visible {
         copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
-        if (plan.flags & HAS_OUTLINE_GLYPH) != 0 {
+        if (rt.paint.keep.or_init().prev_shift[o].extra_flags & HAS_TRUE_OUTLINE) != 0 {
             for j in i..end { if rt.tree.nodes[j].text().is_some() { rt.text.keep_outline_moving(rt.tree.nodes[j].id.0); } }
             rt.paint.keep.or_insert().has_outlines = true;
         }
