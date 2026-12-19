@@ -442,6 +442,7 @@ pub mod color {
 }
 
 pub mod dynamic {
+    use std::collections::VecDeque;
     use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -454,11 +455,13 @@ pub mod dynamic {
 
     static NEXT_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 
-    /// Bounded, generation-fenced dynamic icon cache backed by a compact `Vec` (matching
+    /// Bounded, generation-fenced dynamic icon cache backed by a compact `VecDeque` (matching
     /// `icon::dynamic::DynamicIconCache` without the SVG rasterizer or gauge machinery).
     pub struct DynamicIconCache {
         limits: DynamicIconLimits,
-        entries: Vec<(DynamicIconId, OwnedIcon)>,
+        entries: VecDeque<(DynamicIconId, OwnedIcon)>,
+        // Mirror `entries.len()` so `len` / `is_empty` stay `const fn`, matching `icon::dynamic::DynamicIconCache`.
+        live: usize,
         bytes: usize,
         evictions: u64,
     }
@@ -473,7 +476,8 @@ pub mod dynamic {
         pub fn new(limits: DynamicIconLimits) -> Self {
             Self {
                 limits,
-                entries: Vec::new(),
+                entries: VecDeque::new(),
+                live: 0,
                 bytes: 0,
                 evictions: 0,
             }
@@ -486,12 +490,12 @@ pub mod dynamic {
 
         #[inline]
         pub const fn len(&self) -> usize {
-            self.entries.len()
+            self.live
         }
 
         #[inline]
         pub const fn is_empty(&self) -> bool {
-            self.entries.is_empty()
+            self.live == 0
         }
 
         #[inline]
@@ -570,10 +574,10 @@ pub mod dynamic {
                 .entries
                 .iter()
                 .position(|(_, existing)| existing.same_content(&icon))
+                && let Some(entry) = self.entries.remove(pos)
             {
-                let entry = self.entries.remove(pos);
                 let id = entry.0;
-                self.entries.push(entry);
+                self.entries.push_back(entry);
                 return Ok(id);
             }
             self.evict_to_fit(
@@ -598,15 +602,16 @@ pub mod dynamic {
             };
             let id = DynamicIconId::from_raw(slot, generation);
             self.bytes = self.bytes.saturating_add(bytes);
-            self.entries.push((id, icon));
+            self.entries.push_back((id, icon));
+            self.live = self.entries.len();
             Ok(id)
         }
 
         pub fn get(&mut self, id: DynamicIconId) -> Option<OwnedIcon> {
             let pos = self.entries.iter().position(|(k, _)| *k == id)?;
-            let entry = self.entries.remove(pos);
+            let entry = self.entries.remove(pos)?;
             let icon = entry.1.clone();
-            self.entries.push(entry);
+            self.entries.push_back(entry);
             Some(icon)
         }
 
@@ -622,8 +627,9 @@ pub mod dynamic {
 
         pub fn remove(&mut self, id: DynamicIconId) -> Option<OwnedIcon> {
             let pos = self.entries.iter().position(|(k, _)| *k == id)?;
-            let (_, icon) = self.entries.remove(pos);
+            let (_, icon) = self.entries.remove(pos)?;
             self.bytes = self.bytes.saturating_sub(icon.approx_bytes());
+            self.live = self.entries.len();
             Some(icon)
         }
 
@@ -637,14 +643,21 @@ pub mod dynamic {
             mut keep: impl FnMut(DynamicIconId, &OwnedIcon) -> bool,
             on_evict: &mut impl FnMut(u64),
         ) {
-            let mut i = 0;
-            while i < self.entries.len() {
-                if keep(self.entries[i].0, &self.entries[i].1) {
-                    i += 1;
+            let count = self.entries.len();
+            for _ in 0..count {
+                let keep_entry = match self.entries.front() {
+                    Some((id, icon)) => keep(*id, icon),
+                    None => break,
+                };
+                let Some((id, icon)) = self.entries.pop_front() else {
+                    break;
+                };
+                if keep_entry {
+                    self.entries.push_back((id, icon));
                 } else {
-                    let (_, removed) = self.entries.remove(i);
-                    self.bytes = self.bytes.saturating_sub(removed.approx_bytes());
-                    on_evict(removed.id());
+                    self.bytes = self.bytes.saturating_sub(icon.approx_bytes());
+                    self.live = self.entries.len();
+                    on_evict(icon.id());
                 }
             }
         }
@@ -670,10 +683,11 @@ pub mod dynamic {
 
         #[doc(hidden)]
         pub fn clear_with_evict(&mut self, on_evict: &mut impl FnMut(u64)) {
+            self.bytes = 0;
+            self.live = 0;
             for (_, icon) in self.entries.drain(..) {
                 on_evict(icon.id());
             }
-            self.bytes = 0;
             self.trim();
         }
 
@@ -687,14 +701,19 @@ pub mod dynamic {
             max_bytes: usize,
             on_evict: &mut impl FnMut(u64),
         ) {
-            while (self.entries.len() > max_entries || self.bytes > max_bytes)
-                && !self.entries.is_empty()
-            {
-                let (_, removed) = self.entries.remove(0);
+            while self.entries.len() > max_entries || self.bytes > max_bytes {
+                let Some((_, removed)) = self.entries.pop_front() else {
+                    break;
+                };
                 self.bytes = self.bytes.saturating_sub(removed.approx_bytes());
+                self.live = self.entries.len();
                 self.evictions = self.evictions.saturating_add(1);
                 on_evict(removed.id());
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "stub_tests.rs"]
+mod stub_tests;

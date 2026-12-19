@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use rune_unicode::{EastAsianWidth, GeneralCategory, Script, lookup};
 use rune_core::tok::{Family, TextStyle};
-use rune_font::{FontRef, GlyphId, Tag};
+use rune_font::{F2Dot14, FontRef, GlyphId, Tag};
 
 use crate::raster::synthetic_bold;
 use crate::{BrokenParagraph, Span, SpanFamily, SpanStyle, TextSystem};
@@ -179,6 +179,107 @@ fn push_shift(out: &mut Vec<(Range<usize>, f32)>, range: Range<usize>, shift_px:
     }
 }
 
+const INLINE_VAR_SETTINGS: usize = 4;
+const INLINE_VAR_COORDS: usize = 8;
+const INLINE_MONO_CELLS: usize = 4;
+
+type MonoCellKey = (Family, u32, u32, bool);
+type MonoCellEntry = (MonoCellKey, Option<f32>);
+
+enum MonoCellCache {
+    Inline {
+        entries: [MonoCellEntry; INLINE_MONO_CELLS],
+        len: usize,
+    },
+    Heap(Vec<MonoCellEntry>),
+}
+
+impl MonoCellCache {
+    #[inline]
+    const fn new() -> Self {
+        Self::Inline {
+            entries: [((Family::Sans, 0, 0, false), None); INLINE_MONO_CELLS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[MonoCellEntry] {
+        match self {
+            Self::Inline { entries, len } => &entries[..*len],
+            Self::Heap(entries) => entries.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: MonoCellKey) -> Option<Option<f32>> {
+        self.as_slice()
+            .iter()
+            .find(|&&(k, _)| k == key)
+            .map(|&(_, v)| v)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: MonoCellKey, value: Option<f32>) {
+        match self {
+            Self::Inline { entries, len } if *len < INLINE_MONO_CELLS => {
+                entries[*len] = (key, value);
+                *len += 1;
+            }
+            Self::Inline { entries, len } => {
+                let mut heap = Vec::with_capacity(INLINE_MONO_CELLS * 2);
+                heap.extend_from_slice(&entries[..*len]);
+                heap.push((key, value));
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(entries) => entries.push((key, value)),
+        }
+    }
+}
+
+fn advance_width_with_vars(
+    face: &FontRef<'_>,
+    gid: GlyphId,
+    font_px: f32,
+    vars: &[([u8; 4], f32)],
+) -> Option<f32> {
+    if vars.is_empty() {
+        return face.advance_width(gid, Some(font_px), &[]);
+    }
+    let mut inline_settings = [(Tag::new([0; 4]), 0.0f32); INLINE_VAR_SETTINGS];
+    let mut heap_settings = Vec::new();
+    let settings: &[(Tag, f32)] = if vars.len() <= INLINE_VAR_SETTINGS {
+        for (dst, &(tag, val)) in inline_settings.iter_mut().zip(vars) {
+            *dst = (Tag::new(tag), val);
+        }
+        &inline_settings[..vars.len()]
+    } else {
+        heap_settings.extend(vars.iter().map(|&(tag, val)| (Tag::new(tag), val)));
+        &heap_settings
+    };
+
+    let mut inline_coords = [F2Dot14::ZERO; INLINE_VAR_COORDS];
+    let mut heap_coords = Vec::new();
+    let coords: &[F2Dot14] = if let Some(fvar) = face.fvar().ok()? {
+        let axis_count = fvar.axis_count() as usize;
+        if axis_count <= INLINE_VAR_COORDS {
+            let written = face
+                .normalize_coords_into_slice(settings, &mut inline_coords[..axis_count])
+                .ok()?;
+            if written != axis_count {
+                return None;
+            }
+            &inline_coords[..written]
+        } else {
+            face.normalize_coords(settings, &mut heap_coords).ok()?;
+            &heap_coords
+        }
+    } else {
+        &[]
+    };
+    face.advance_width(gid, Some(font_px), coords)
+}
+
 impl TextSystem {
     /// Device-pixel advance of one ASCII cell in `family` (`Family::Mono` or `Family::SystemMono`)
     /// at `font_px = size_pt * scale`, `weight`, and `italic`, measured directly from the primary
@@ -194,15 +295,8 @@ impl TextSystem {
         let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let cmap = face.cmap().ok()?;
         let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| cmap.map(c).filter(|&g| g != GlyphId::NOTDEF))?;
-        let vars = font.synthesis.variation_settings();
-        let adv = if vars.is_empty() {
-            face.advance_width(gid, Some(font_px), &[])?
-        } else {
-            let settings: Vec<(Tag, f32)> = vars.iter().map(|&(tag, val)| (Tag::new(tag), val)).collect();
-            let mut coords = Vec::new();
-            face.normalize_coords(&settings, &mut coords).ok()?;
-            face.advance_width(gid, Some(font_px), &coords)?
-        };
+        let adv =
+            advance_width_with_vars(&face, gid, font_px, font.synthesis.variation_settings())?;
         (adv.is_finite() && adv > 0.0).then_some(adv)
     }
 
@@ -280,7 +374,7 @@ impl TextSystem {
         let has_span_italic = !style.italic && spans.iter().any(|s| s.start < s.end && s.italic);
         let mut weight_map: Option<SpanMap<f32>> = None;
         let mut italic_map: Option<SpanMap<()>> = None;
-        let mut cell_cache: Vec<((Family, u32, u32, bool), Option<f32>)> = Vec::new();
+        let mut cell_cache = MonoCellCache::new();
         let mut out = MonoQuant::default();
 
         for line in layout.lines() {
@@ -342,11 +436,11 @@ impl TextSystem {
                     };
 
                     let cell_key = (mono_family, font_px.to_bits(), weight.to_bits(), italic);
-                    let font_cell_px = match cell_cache.iter().find(|&&(k, _)| k == cell_key) {
-                        Some(&(_, v)) => v,
+                    let font_cell_px = match cell_cache.get(cell_key) {
+                        Some(v) => v,
                         None => {
                             let v = self.primary_mono_cell_px(mono_family, font_px, weight, italic);
-                            cell_cache.push((cell_key, v));
+                            cell_cache.insert(cell_key, v);
                             v
                         }
                     };

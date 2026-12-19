@@ -512,9 +512,13 @@ fn hinted_into(
                 let instance = HintInstance::new(font, ppem, location, mode).ok()?;
                 #[cfg(any(test, feature = "test-hooks"))]
                 HINTERS_MADE.set(HINTERS_MADE.get() + 1);
-                if kept.len() == HINTERS_KEPT { kept.remove(0); }
-                kept.push((key, instance));
-                kept.len() - 1
+                if kept.len() == HINTERS_KEPT {
+                    kept[0] = (key, instance);
+                    0
+                } else {
+                    kept.push((key, instance));
+                    kept.len() - 1
+                }
             }
         };
         // The one in use goes last, so the one dropped for a new face or size is the stalest.

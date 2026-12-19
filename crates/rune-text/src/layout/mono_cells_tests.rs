@@ -535,3 +535,191 @@ fn mono_rtl_wide_punctuation_quantizes_consistently_with_tab_stops() {
         layout.full_width()
     );
 }
+
+#[test]
+fn mono_cell_cache_stays_inline_up_to_four_and_spills_without_losing_entries() {
+    let mut cache = MonoCellCache::new();
+    let keys: [MonoCellKey; 6] = [
+        (Family::Mono, 12.0f32.to_bits(), 400.0f32.to_bits(), false),
+        (Family::Mono, 14.0f32.to_bits(), 400.0f32.to_bits(), false),
+        (Family::Mono, 14.0f32.to_bits(), 700.0f32.to_bits(), false),
+        (
+            Family::SystemMono,
+            14.0f32.to_bits(),
+            400.0f32.to_bits(),
+            true,
+        ),
+        (Family::Mono, 16.0f32.to_bits(), 400.0f32.to_bits(), false),
+        (Family::Mono, 18.0f32.to_bits(), 400.0f32.to_bits(), true),
+    ];
+    let vals: [Option<f32>; 6] = [Some(7.2), None, Some(8.4), Some(8.4), Some(9.6), None];
+
+    for i in 0..INLINE_MONO_CELLS {
+        assert_eq!(cache.get(keys[i]), None);
+        cache.insert(keys[i], vals[i]);
+    }
+    assert!(matches!(
+        cache,
+        MonoCellCache::Inline {
+            len: INLINE_MONO_CELLS,
+            ..
+        }
+    ));
+
+    for i in INLINE_MONO_CELLS..keys.len() {
+        assert_eq!(cache.get(keys[i]), None);
+        cache.insert(keys[i], vals[i]);
+    }
+    assert!(matches!(cache, MonoCellCache::Heap(_)));
+
+    for (k, expected) in keys.into_iter().zip(vals) {
+        assert_eq!(cache.get(k), Some(expected));
+    }
+    let missing = (Family::Sans, 20.0f32.to_bits(), 400.0f32.to_bits(), false);
+    assert_eq!(cache.get(missing), None);
+}
+
+fn plex_with_fvar_axes(axis_count: u16) -> Vec<u8> {
+    let num = u16::from_be_bytes([PLEX[4], PLEX[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + 1);
+    for rec in PLEX[12..12 + num * 16].as_chunks::<16>().0 {
+        let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+        let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+        tables.push((tag, PLEX[off..off + len].to_vec()));
+    }
+    let mut fvar = Vec::with_capacity(16 + axis_count as usize * 20);
+    fvar.extend_from_slice(&1u16.to_be_bytes());
+    fvar.extend_from_slice(&0u16.to_be_bytes());
+    fvar.extend_from_slice(&16u16.to_be_bytes());
+    fvar.extend_from_slice(&2u16.to_be_bytes());
+    fvar.extend_from_slice(&axis_count.to_be_bytes());
+    fvar.extend_from_slice(&20u16.to_be_bytes());
+    fvar.extend_from_slice(&0u16.to_be_bytes());
+    fvar.extend_from_slice(&(4u16 + axis_count * 4).to_be_bytes());
+    for i in 0..axis_count {
+        let tag = [b'a', b'x', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        fvar.extend_from_slice(&tag);
+        fvar.extend_from_slice(&(100i32 << 16).to_be_bytes());
+        fvar.extend_from_slice(&(400i32 << 16).to_be_bytes());
+        fvar.extend_from_slice(&(900i32 << 16).to_be_bytes());
+        fvar.extend_from_slice(&0u16.to_be_bytes());
+        fvar.extend_from_slice(&256u16.to_be_bytes());
+    }
+    tables.retain(|(tag, _)| tag != b"fvar");
+    tables.push((*b"fvar", fvar));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count {
+        entry_sel += 1;
+    }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 1, 0, 0]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+#[test]
+fn advance_width_with_vars_matches_normalize_coords_inline_and_overflow() {
+    let fonts: [Vec<u8>; 4] = [
+        PLEX.to_vec(),
+        plex_with_fvar_axes(4),
+        plex_with_fvar_axes(INLINE_VAR_COORDS as u16),
+        plex_with_fvar_axes(INLINE_VAR_COORDS as u16 + 3),
+    ];
+    let setting_counts = [0usize, 1, INLINE_VAR_SETTINGS, INLINE_VAR_SETTINGS + 2, 10];
+    let mut vars = Vec::new();
+    for (fi, bytes) in fonts.iter().enumerate() {
+        let face = FontRef::from_data(bytes).expect("valid font");
+        if fi > 0 {
+            let expected_axes = [
+                0u16,
+                4,
+                INLINE_VAR_COORDS as u16,
+                INLINE_VAR_COORDS as u16 + 3,
+            ][fi];
+            assert_eq!(face.fvar().unwrap().unwrap().axis_count(), expected_axes);
+        }
+        let gid = face.cmap().unwrap().map('0').expect("digit zero glyph");
+        for &n in &setting_counts {
+            vars.clear();
+            for i in 0..n {
+                let tag = [b'a', b'x', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+                vars.push((tag, 250.0 + (i as f32) * 50.0));
+            }
+            let settings: Vec<(Tag, f32)> = vars.iter().map(|&(t, v)| (Tag::new(t), v)).collect();
+            let mut coords = Vec::new();
+            let expected = face
+                .normalize_coords(&settings, &mut coords)
+                .ok()
+                .and_then(|()| face.advance_width(gid, Some(16.0), &coords));
+            let got = advance_width_with_vars(&face, gid, 16.0, &vars);
+            assert!(
+                got.is_some(),
+                "font={fi} setting_count={n} must resolve advance"
+            );
+            assert_eq!(
+                got.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "font={fi} setting_count={n} expected {expected:?}, got {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mono_cell_quantization_handles_more_than_four_distinct_mono_sizes() {
+    let mut ts = make_cjk_mono_system();
+    let style = TextStyle::new(14.0, 400.0).family(Family::Mono);
+    let scale = 2.0;
+    let sizes = [10.0f32, 12.0, 14.0, 16.0, 18.0, 20.0];
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut offsets = Vec::new();
+    for &sz in &sizes {
+        let start = text.len();
+        text.push('日');
+        spans.push(Span::new(start, text.len()).mono().size(sz));
+        offsets.push((start, sz));
+    }
+    let repeat_start = text.len();
+    text.push('本');
+    spans.push(Span::new(repeat_start, text.len()).mono().size(12.0));
+
+    let layout = ts.layout_rich(&text, &spans, style, scale, None);
+    for (start, sz) in offsets {
+        let expected = 2.0 * 0.6 * sz * scale;
+        let got = cluster_advance_at(&layout, start);
+        assert!(
+            (got - expected).abs() < 1e-2,
+            "size={sz}: expected {expected}, got {got}"
+        );
+    }
+    let repeat_expected = 2.0 * 0.6 * 12.0 * scale;
+    let repeat_got = cluster_advance_at(&layout, repeat_start);
+    assert!(
+        (repeat_got - repeat_expected).abs() < 1e-2,
+        "repeated size=12: expected {repeat_expected}, got {repeat_got}"
+    );
+}
