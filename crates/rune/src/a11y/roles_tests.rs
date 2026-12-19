@@ -683,11 +683,16 @@ fn intern_role_round_trips_every_canonical_role_and_rejects_invalid_and_non_cano
 
     for (i, row) in ROLES.iter().enumerate() {
         let owned = row.name.to_owned();
-        let interned = intern_role(&owned).unwrap_or_else(|| panic!("missing role {}", row.name));
+        let interned: &'static str =
+            intern_role(&owned).unwrap_or_else(|| panic!("missing role {}", row.name));
         assert_eq!(interned, row.name);
-        assert!(
-            std::ptr::eq(interned, row.name),
-            "intern_role must return the static slice from ROLES for {}",
+        // `ROLES` is a `const` slice in `rune-el`, so promoted copies need not share an address
+        // across crates, CGUs, or optimization boundaries; verify `interned` does not alias the
+        // caller's heap buffer without comparing promoted slice addresses.
+        assert_ne!(
+            interned.as_ptr(),
+            owned.as_ptr(),
+            "intern_role must not borrow the caller buffer for {}",
             row.name
         );
         assert_eq!(index(&owned), Some(i as u8));
