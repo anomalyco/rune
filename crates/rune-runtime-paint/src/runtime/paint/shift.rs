@@ -29,7 +29,35 @@ use crate::runtime::rect::{inset_edge, union};
 #[doc(hidden)] pub use replay::{ShiftedColdEntry, copy_kept_visible, copy_shifted, remap_kept_inh_cold_one};
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use replay::{shift_drawn, shift_hit, shift_scroll_y};
-#[doc(hidden)] pub use siblings::copy_shifted_or_siblings;
+/// Routes visible `rigid_glide_changed` plans straight to [`copy_shifted`] because
+/// `siblings::copy_shifted_or_siblings` only bypasses `HAS_OUTLINE_GLYPH` (it checks `plan.ddy`
+/// rather than `eff_ddy` and omits `HAS_NON_UNIFORM_SCROLL_CHILD` when `!plan.has_scroll_err`);
+/// delegates all other plans to [`siblings::copy_shifted_or_siblings`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[doc(hidden)]
+pub fn copy_shifted_or_siblings(
+    rt: &mut RuntimeCore,
+    i: usize,
+    o: usize,
+    first_end: usize,
+    plan: ShiftPlan,
+    pinh: &Inh,
+    pcold_buf: Option<&InhCold>,
+    glyph_count: &mut usize,
+    tree_order: bool,
+) -> usize {
+    if plan.mode == ShiftMode::Visible
+        && (plan.growth_bottom_base_xor != 0 || plan.growth_bottom_changed)
+        && plan_rigid_glide_changed(rt, i, &plan)
+    {
+        copy_shifted(rt, i, o, first_end, plan, glyph_count);
+        return first_end;
+    }
+    siblings::copy_shifted_or_siblings(
+        rt, i, o, first_end, plan, pinh, pcold_buf, glyph_count, tree_order,
+    )
+}
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use siblings::{reset_shifted_sibling_bulk_copy_stats, shifted_sibling_bulk_copy_stats};
 #[cfg(any(test, feature = "test-helpers"))]
@@ -233,7 +261,7 @@ impl Default for ShiftRec {
         None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT),
     };
     let is_offscreen = (sr.flags & ANY_SEEN) == 0;
-    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor) = if is_offscreen || (sr.flags & HAS_OUTLINE_GLYPH) != 0 {
+    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor) = if is_offscreen || (sr.flags & HAS_ATLAS_GLYPH) == 0 {
         contain::match_offscreen_shift_base(
             sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom,
             (old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr),
@@ -284,7 +312,7 @@ impl Default for ShiftRec {
         let cur_parent_cold = cur_parent.map_or(&InhCold::DEFAULT, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]));
         if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold)
             || (!is_offscreen
-                && (!k.prev_dot_cycles.is_empty()
+                && (prev_dot_cycles_in_range(&k.prev_dot_cycles, o, r.end as usize)
                     || !rigid_corr_transition_safe(pcold, old_cold, old_entering_cold)))
         {
             return None;
@@ -569,7 +597,9 @@ impl Default for ShiftRec {
             (eff_ddx, eff_ddy, ddx_px, ddy_px, shift_x, shift_y),
         ) {
             false
-        } else if vp_edges == 0 && contain::edge_clip_flat_rect_ok(
+        } else if vp_edges == 0
+            && (!rigid_glide_changed || r.capture_slot() == 0)
+            && contain::edge_clip_flat_rect_ok(
             rt, i, o, sr, pcold, (prev_vp, vp),
             (old_outer_clip, old_outer_paint_clip),
             (pinh_clip, vis_clip),
@@ -779,9 +809,41 @@ fn rigid_corr_quantized_pair(c: [f32; 2]) -> bool {
         && pixel_snap::quantize_px(c[1]) == c[1]
 }
 
+/// True when any previous-frame `DotCycle` lies inside `start..end`.
+///
+/// Scans linearly (matching `keep/copy.rs` and `retained/keep.rs`) because `tree_order`
+/// (`layer_paint_order`, active with sticky or `El::paint_order` nodes) pushes `dot_cycles` in
+/// paint order rather than ascending node index, and `swap_twin` preserves that order.
+#[inline(always)]
+fn prev_dot_cycles_in_range(
+    dots: &[cycle::dot_cycle::KeptDotCycle],
+    start: usize,
+    end: usize,
+) -> bool {
+    dots.iter().any(|kd| kd.node >= start && kd.node < end)
+}
+
+#[inline]
+fn plan_rigid_glide_changed(rt: &RuntimeCore, i: usize, plan: &ShiftPlan) -> bool {
+    if !plan.growth_bottom_changed {
+        return plan.growth_bottom_base_xor != 0;
+    }
+    let k = rt.paint.keep.or_init();
+    let old_gb = rt.tree.nodes[i]
+        .parent()
+        .and_then(|pr| k.old.get(pr).copied())
+        .and_then(|po| k.inh.get(po as usize))
+        .and_then(|ph| ph.cold.checked_sub(1))
+        .and_then(|c| k.inh_cold.get(c as usize))
+        .and_then(|ic| ic.growth_bottom);
+    let expected =
+        contain::mix_growth_bottom(old_gb) ^ contain::mix_growth_bottom(plan.outer_growth_bottom);
+    plan.growth_bottom_base_xor != expected
+}
+
 /// True when previous and current `rigid_corr` values are both finite, bounded (`<= 1.0 px`),
 /// sit on the exact `1/64` px grid, share the same `rigid_gliding` mask, and match the previous
-/// entering parent state so visible `HAS_OUTLINE_GLYPH` subtrees can shift bit-identically across
+/// entering parent state so visible non-atlas-glyph subtrees can shift bit-identically across
 /// quantized `RIGID_SETTLE` transitions.
 #[inline(always)]
 #[doc(hidden)] pub fn rigid_corr_transition_safe(

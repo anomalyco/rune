@@ -933,3 +933,319 @@ fn icon_only_shifted_and_unshifted_reuse_keeps_has_outlines_false() {
         assert!(icon_only_frac_hits >= 3, "scale={scale}: expected >= 3 icon-only fractional shift hits, got {icon_only_frac_hits}");
     }
 }
+
+#[test]
+fn sibling_dot_cycle_allows_outline_and_plain_rigid_corr_reuse_while_inner_rejects() {
+    use crate::{DotCycle, DotCycleDot};
+
+    fn static_dot(key: &'static str) -> El {
+        const DOTS: &[DotCycleDot] = &[DotCycleDot {
+            x: 1.0,
+            y: 1.0,
+            size: 2.0,
+            radius: 0.0,
+            still: 1.0,
+            cycle: None,
+        }];
+        el().key(key).size(8.0, 8.0).dot_cycle(DotCycle {
+            view: 4.0,
+            color: Color::WHITE,
+            fps: 1.0,
+            dots: DOTS,
+            essential: false,
+        })
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        // Reversed `paint_order` puts the high-index sibling ahead of `scroll` and the low-index
+        // sibling after it so `prev_dot_cycles` stays strictly unsorted by node index.
+        let list = col()
+            .key("scroll")
+            .absolute(0.0, 20.0)
+            .size(280.0, 220.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24).map(|i| match i {
+                2 => el()
+                    .key("plain-row")
+                    .size(260.0, 28.0)
+                    .fill(Color { r: 0.2, g: 0.45, b: 0.35, a: 0.85 })
+                    .border(1.0, Color::WHITE.alpha(0.4)),
+                3 => el()
+                    .key("outline-row")
+                    .size(260.0, 28.0)
+                    .fill(Color { r: 0.2, g: 0.35, b: 0.55, a: 0.85 })
+                    .child(
+                        text("Outline glide row")
+                            .font(TextStyle::new(13.0, 500.0))
+                            .color(Color::WHITE),
+                    ),
+                4 => row()
+                    .key("dot-row")
+                    .size(260.0, 28.0)
+                    .fill(Color { r: 0.45, g: 0.25, b: 0.3, a: 0.85 })
+                    .child(static_dot("inner-dot")),
+                _ => el()
+                    .key(format!("pad-{i}"))
+                    .size(260.0, 28.0)
+                    .fill(Color::WHITE.alpha(0.15)),
+            }));
+        el().size(300.0, 260.0)
+            .child(static_dot("outer-dot-lo").absolute(4.0, 4.0).paint_order(1))
+            .child(list)
+            .child(static_dot("outer-dot-hi").absolute(20.0, 4.0).paint_order(-1))
+    }
+
+    for (scale, target_y) in [(1.1_f32, 15.0_f32), (1.25_f32, 10.0_f32)] {
+        let [mut strict, mut copy, mut fresh] = new_windfoil_trio(view, (300.0, 260.0), scale);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|_, tx| tx.scroll_to("scroll", 0.0, target_y));
+        }
+        let (mut corr_transitions, mut prev_corr) = (0usize, None::<f32>);
+        let (mut saw_unsorted_dots, mut saw_plain, mut saw_outline, mut saw_dot_vis) =
+            (false, false, false, false);
+        #[cfg(debug_assertions)]
+        let (mut plain_corr_hits, mut outline_corr_hits, mut dot_corr_hits) = (0usize, 0usize, 0usize);
+
+        for step in 1..=240 {
+            strict.frame(1.0 / 120.0);
+            let moving = copy.frame(1.0 / 120.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 120.0);
+
+            let label = format!("scoped dot-cycle scale={scale} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
+            assert_instances_byte_identical(&copy, &fresh, &label);
+
+            let s_plain = strict.tree.nodes.iter().position(|n| n.named("plain-row")).unwrap();
+            let s_outline = strict.tree.nodes.iter().position(|n| n.named("outline-row")).unwrap();
+            let s_dot = strict.tree.nodes.iter().position(|n| n.named("dot-row")).unwrap();
+            let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_plain]);
+            let corr_changed = if s_cold.rigid_gliding[1] {
+                let cy = s_cold.rigid_corr[1];
+                let changed = prev_corr.is_some_and(|pc| pc != cy);
+                if changed {
+                    corr_transitions += 1;
+                }
+                prev_corr = Some(cy);
+                changed
+            } else {
+                prev_corr = None;
+                false
+            };
+
+            let k = strict.paint.keep.or_init();
+            if k.prev_dot_cycles.len() == 3
+                && k.prev_dot_cycles.windows(2).any(|w| w[0].node > w[1].node)
+            {
+                saw_unsorted_dots = true;
+            }
+            let pf = k.shift[s_plain].flags;
+            if (pf & (SHIFT_VIS | HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH)) == SHIFT_VIS {
+                saw_plain = true;
+            }
+            if (k.shift[s_outline].flags & HAS_OUTLINE_GLYPH) != 0 {
+                saw_outline = true;
+            }
+            if (k.shift[s_dot].flags & SHIFT_VIS) != 0 {
+                saw_dot_vis = true;
+            }
+
+            #[cfg(debug_assertions)]
+            if corr_changed {
+                if let Some(plan) = k.verify_shift[s_plain]
+                    && plan.mode == ShiftMode::Visible
+                {
+                    assert_eq!(
+                        plan.flags & (HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH),
+                        0,
+                        "{label}: plain-row must carry no glyph flags"
+                    );
+                    plain_corr_hits += 1;
+                }
+                if let Some(plan) = k.verify_shift[s_outline]
+                    && plan.mode == ShiftMode::Visible
+                    && (plan.flags & HAS_OUTLINE_GLYPH) != 0
+                {
+                    outline_corr_hits += 1;
+                }
+                if let Some(plan) = k.verify_shift[s_dot]
+                    && plan.mode == ShiftMode::Visible
+                {
+                    dot_corr_hits += 1;
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = corr_changed;
+
+            if !moving {
+                break;
+            }
+        }
+
+        assert!(saw_unsorted_dots, "scale={scale}: expected 3 unsorted prev_dot_cycles entries");
+        assert!(saw_plain, "scale={scale}: expected plain-row with SHIFT_VIS and no glyph flags");
+        assert!(saw_outline, "scale={scale}: expected outline-row with HAS_OUTLINE_GLYPH");
+        assert!(saw_dot_vis, "scale={scale}: expected dot-row with SHIFT_VIS");
+        assert!(
+            corr_transitions >= 2,
+            "scale={scale}: expected >= 2 rigid_corr transitions, got {corr_transitions}"
+        );
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                plain_corr_hits >= 2,
+                "scale={scale}: expected >= 2 plain-row rigid_corr reuse hits, got {plain_corr_hits}"
+            );
+            assert!(
+                outline_corr_hits >= 2,
+                "scale={scale}: expected >= 2 outline-row rigid_corr reuse hits, got {outline_corr_hits}"
+            );
+            assert_eq!(
+                dot_corr_hits, 0,
+                "scale={scale}: dot-row containing an inner DotCycle must reject rigid_corr reuse"
+            );
+        }
+    }
+}
+
+#[test]
+fn plain_siblings_reuse_rigid_corr_without_coalescing_guarded_neighbors_or_atlas_text() {
+    let _snap_guard = ScopedScrollPixelSnap::set(Some(false));
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(280.0, 220.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24).map(|i| match i {
+                1 => el()
+                    .key("plain-a")
+                    .size(260.0, 28.0)
+                    .fill(Color { r: 0.2, g: 0.4, b: 0.5, a: 0.85 }),
+                2 => el()
+                    .key("plain-b")
+                    .size(260.0, 28.0)
+                    .fill(Color { r: 0.25, g: 0.45, b: 0.35, a: 0.85 })
+                    .border(1.0, Color::WHITE.alpha(0.35)),
+                3 => el().key("nested-wrap").size(260.0, 28.0).child(
+                    col()
+                        .key("nested-scroll")
+                        .size(120.0, 20.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(el().size(120.0, 80.0).fill(Color::WHITE.alpha(0.2))),
+                ),
+                4 => el()
+                    .key("atlas-row")
+                    .size(260.0, 28.0)
+                    .fill(Color { r: 0.3, g: 0.3, b: 0.5, a: 0.85 })
+                    .child(
+                        text("Atlas guarded row")
+                            .font(TextStyle::new(13.0, 500.0))
+                            .color(Color::WHITE),
+                    ),
+                8 => el()
+                    .key("clipped-edge-row")
+                    .size(260.0, 28.0)
+                    .clip_fade(0.0, 0.0, 0.0, 0.0)
+                    .child(el().size(260.0, 28.0).fill(Color::WHITE.alpha(0.3))),
+                _ => el()
+                    .key(format!("pad-{i}"))
+                    .size(260.0, 28.0)
+                    .fill(Color::WHITE.alpha(0.15)),
+            }))
+    }
+
+    for (scale, target_y) in [(1.1_f32, 15.0_f32), (1.25_f32, 10.0_f32)] {
+        let mut rts = [(); 3].map(|_| Runtime::new((), view, (280.0, 220.0), Env::new(true, scale)));
+        for r in &mut rts {
+            r.set_system_reduced_motion(false);
+            r.set_font_smoothing(FontSmoothing::WindfoilChromium);
+            r.text.atlas.outlines.set_support(Support::MasksOnly);
+            r.frame(0.0);
+        }
+        let [mut strict, mut copy, mut fresh] = rts;
+        strict.set_paint_keep_strict(true);
+        copy.set_paint_keep_copies(true);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|_, tx| tx.scroll_to("scroll", 0.0, target_y));
+        }
+        let (mut corr_transitions, mut prev_corr) = (0usize, None::<f32>);
+        let (mut saw_nested, mut saw_atlas) = (false, false);
+        #[cfg(debug_assertions)]
+        let (mut plain_a_hits, mut plain_b_hits, mut nested_hits, mut atlas_hits) =
+            (0usize, 0usize, 0usize, 0usize);
+
+        for step in 1..=240 {
+            strict.frame(1.0 / 120.0);
+            let moving = copy.frame(1.0 / 120.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 120.0);
+
+            let label = format!("plain siblings scale={scale} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
+            assert_instances_byte_identical(&copy, &fresh, &label);
+
+            let s_a = strict.tree.nodes.iter().position(|n| n.named("plain-a")).unwrap();
+            let s_b = strict.tree.nodes.iter().position(|n| n.named("plain-b")).unwrap();
+            let s_nested = strict.tree.nodes.iter().position(|n| n.named("nested-wrap")).unwrap();
+            let s_atlas = strict.tree.nodes.iter().position(|n| n.named("atlas-row")).unwrap();
+            let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_a]);
+            let corr_changed = if s_cold.rigid_gliding[1] {
+                let cy = s_cold.rigid_corr[1];
+                let changed = prev_corr.is_some_and(|pc| pc != cy);
+                if changed {
+                    corr_transitions += 1;
+                }
+                prev_corr = Some(cy);
+                changed
+            } else {
+                prev_corr = None;
+                false
+            };
+
+            let k = strict.paint.keep.or_init();
+            if (k.shift[s_nested].flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0 {
+                saw_nested = true;
+            }
+            if (k.shift[s_atlas].flags & HAS_ATLAS_GLYPH) != 0 {
+                saw_atlas = true;
+            }
+
+            #[cfg(debug_assertions)]
+            if corr_changed {
+                if k.verify_shift[s_a].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                    plain_a_hits += 1;
+                }
+                if k.verify_shift[s_b].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                    plain_b_hits += 1;
+                }
+                if k.verify_shift[s_nested].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                    nested_hits += 1;
+                }
+                if k.verify_shift[s_atlas].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                    atlas_hits += 1;
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = (corr_changed, s_b);
+
+            if !moving {
+                break;
+            }
+        }
+
+        assert!(saw_nested, "scale={scale}: expected nested-wrap with HAS_NON_UNIFORM_SCROLL_CHILD");
+        assert!(saw_atlas, "scale={scale}: expected atlas-row with HAS_ATLAS_GLYPH");
+        assert!(
+            corr_transitions >= 2,
+            "scale={scale}: expected >= 2 rigid_corr transitions, got {corr_transitions}"
+        );
+        #[cfg(debug_assertions)]
+        {
+            assert!(plain_a_hits >= 2, "scale={scale}: expected >= 2 plain-a hits, got {plain_a_hits}");
+            assert!(plain_b_hits >= 2, "scale={scale}: expected >= 2 plain-b hits, got {plain_b_hits}");
+            assert_eq!(nested_hits, 0, "scale={scale}: nested-wrap must reject rigid_corr reuse");
+            assert_eq!(atlas_hits, 0, "scale={scale}: atlas-row must reject rigid_corr reuse");
+        }
+    }
+}
