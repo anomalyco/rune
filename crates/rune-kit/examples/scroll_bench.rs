@@ -27,7 +27,7 @@ fn item(i: usize) -> El {
 fn view(s: &State, _: &mut Cx<State>) -> El {
     s.views.set(s.views.get() + 1);
     let content = match s.workload.as_str() {
-        "markdown" => Markdown::new(s.source.as_str()).render(&s.style),
+        "markdown" => Markdown::borrowed().render_str(&s.style, s.source.as_str()),
         "sticky" => col().w_full().children((0..40).map(|section| {
             col().key(format!("section-{section}")).w_full()
                 .child(text(format!("Section {section}")).key("header").h(32.0).w_full()
@@ -78,7 +78,7 @@ fn entry(s: &State, i: usize, note: &str) -> El {
         .fill(Color::WHITE.alpha(fill)).border(1.0, Color::WHITE.alpha(0.08))
         .on_drawn_layout_tx(|_: &mut State, _, tx: &mut Tx| tx.live_only())
         .child(head)
-        .child(Markdown::new(note).render(&s.style).key("note"))
+        .child(Markdown::borrowed().render_str(&s.style, note).key("note"))
         .child(links)
 }
 

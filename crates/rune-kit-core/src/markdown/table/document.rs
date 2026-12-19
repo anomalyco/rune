@@ -27,9 +27,9 @@ impl Markdown {
                     (doc, meta, Some(chunks), snap)
                 }
                 (false, Some(key)) => {
-                    let (doc, meta, snap) =
+                    let (doc, meta, chunks, snap) =
                         doc_cached_verified(src_ref, key, self.dialect, transform, need_copy_backing);
-                    (doc, meta, None, snap)
+                    (doc, meta, Some(chunks), snap)
                 }
                 (true, None) => {
                     let (doc, meta, chunks) = stream_cached_with_transform(src_ref, self.dialect, transform);

@@ -6,7 +6,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime, col};
 use super::super::key::{HASHED_SRC_BYTES, PREFIX_COMPARED_BYTES, SOURCE_COPIED_BYTES};
 use super::super::ref_def::REF_DEF_SCAN_BYTES;
 use super::super::{
-    PARSES, STREAMS, bytes, doc_cached_verified, stream_cached_verified, stream_cached_with_meta,
+    CACHE, PARSES, STREAMS, bytes, doc_cached_verified, stream_cached_verified, stream_cached_with_meta,
     stream_cached_with_transform,
 };
 use super::{MAX_VERIFIED_ENTRIES, StreamResolution, VerifiedCache, VerifiedEntry, VerifiedSlotKey, resolve_stream};
@@ -520,7 +520,7 @@ fn streaming_newline_variants_copy_source_selection_and_input_transform() {
 
     // 2. Non-streaming `doc_cached_verified` + `Markdown::from_shared(Arc<str>)` parity.
     let shared: Arc<str> = Arc::from("# Shared\n\nParagraph with [link](https://example.com) and `code`.");
-    let (dd, dm, _) =
+    let (dd, dm, _, _) =
         doc_cached_verified(&shared, StreamSourceKey::new(0xC42A_0041, 1, shared.len()), dialect, None, false);
     assert_doc_matches_whole(&dd, &dm, &shared, dialect, false, None);
 
@@ -909,4 +909,61 @@ fn verified_cache_wall_clock_trim_evicts_abandoned_trims_quiet_slack_and_protect
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn doc_cached_verified_populates_chunks_and_skips_trailing_block() {
+    let dialect = Dialect::default();
+    let make_paras = |range: std::ops::Range<usize>, tag: &str| -> String {
+        range.map(|i| format!("{tag}{i:04} paragraph body.\n\n")).collect()
+    };
+
+    // 1. Small documents (<= LEAF_SIZE) leave `ChunkIndex` empty without allocating.
+    let small = make_paras(0..5, "VSmall");
+    let (_, _, small_chunks, _) =
+        doc_cached_verified(&small, StreamSourceKey::new(0xC42A_0090, 1, small.len()), dialect, None, false);
+    assert!(small_chunks.leaves().is_empty());
+
+    // 2. 33 blocks -> 1 settled leaf (0..32); verified append to 65 -> 2 leaves, zero prefix compare/copy.
+    let mut buf = AppendableSource::with_text(0xC42A_0091, &make_paras(0..33, "VChunk"));
+    let (doc1, meta1, chunks1, _) = doc_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+    assert_eq!(doc1.0.len(), 33);
+    assert_eq!(chunks1.leaves().len(), 1);
+    assert_doc_matches_whole(&doc1, &meta1, buf.as_str(), dialect, false, None);
+
+    let before = snap_counters();
+    buf.append(&make_paras(33..65, "VChunk"));
+    let (doc2, meta2, chunks2, _) = doc_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+    let counts = diff_counters(before, snap_counters());
+    assert_eq!(counts.prefix_compared, 0);
+    assert_eq!(counts.source_copied, 0);
+    assert_eq!(doc2.0.len(), 65);
+    assert_eq!(chunks2.leaves().len(), 2);
+    assert_doc_matches_whole(&doc2, &meta2, buf.as_str(), dialect, false, None);
+
+    // Late reference definition falls back to full parse and resyncs chunks cleanly.
+    buf.append("[late-ref]: https://verified-chunks.example.test\n");
+    let (doc3, meta3, chunks3, _) = doc_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+    assert_eq!(chunks3.leaves().len(), 2);
+    assert_doc_matches_whole(&doc3, &meta3, buf.as_str(), dialect, false, None);
+
+    // 3. Unclosed trailing code fence stays outside settled leaves and matches `parse_doc_with`.
+    let mut unclosed = make_paras(0..32, "VOpen");
+    unclosed.push_str("```rust\nfn unclosed_tail() {\n");
+    let (ud, um, uc, _) =
+        doc_cached_verified(&unclosed, StreamSourceKey::new(0xC42A_0092, 1, unclosed.len()), dialect, None, false);
+    assert_eq!(ud.0.len(), 33);
+    assert_eq!(uc.leaves().len(), 1);
+    assert_doc_matches_whole(&ud, &um, &unclosed, dialect, false, None);
+
+    // 4. Adopting an unkeyed `CACHE.docs` hit populates chunks on the verified copy without mutating `CACHE.docs`.
+    let warm = make_paras(0..35, "VWarm");
+    assert_eq!(crate::markdown::parse_cached(&warm).len(), 35);
+    let (wd, wm, wc, _) =
+        doc_cached_verified(&warm, StreamSourceKey::new(0xC42A_0093, 1, warm.len()), dialect, None, false);
+    assert_eq!(wc.leaves().len(), 1);
+    assert_doc_matches_whole(&wd, &wm, &warm, dialect, false, None);
+    CACHE.with_borrow(|c| {
+        assert!(c.peek(&warm, dialect).expect("warm docs entry").chunks.leaves().is_empty());
+    });
 }

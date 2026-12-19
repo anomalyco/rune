@@ -300,9 +300,6 @@ impl Markdown {
         let reveal_caret = self.reveal_caret.take();
         let root_key = self.key.take();
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
-        let has_fence = src_ref.contains("```") || src_ref.contains("~~~");
-        let may_have_math = renderers::may_have_math(src_ref);
-        let global_renderers_active = renderers::has_any_global_renderer();
         let doc_id = render::greedy_doc_id(
             root_key.as_deref(),
             self.stream_key,
@@ -311,11 +308,11 @@ impl Markdown {
             self.input_transform.as_ref(),
         );
         let fence_doc = doc_id.or_else(render::view_doc_id);
-        let can_cache = !self.streaming
+        let base_can_cache = !self.streaming
             && self.stream_key.is_none()
-            && self.on_link.is_none()
-            && self.on_link_secondary.is_none()
-            && self.on_link_hover.is_none()
+            && links::wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
+            && links::wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
+            && links::wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover)
             && self.link_look.is_none()
             && self.link_help.is_none()
             && self.link_ring.is_none()
@@ -330,7 +327,7 @@ impl Markdown {
             && self.highlighter.is_builtin()
             && self.renderers.is_none()
             && self.diagram_frame.is_none()
-            && self.code_frame.is_none()
+            && (self.code_frame.is_none() || self.code_frame_key.is_some())
             && self.diff_frame.is_none()
             && self.code_wrap.is_none()
             && self.quote_frame.is_none()
@@ -339,24 +336,34 @@ impl Markdown {
             && self.emoji.is_none()
             && self.images.is_none()
             && self.on_image.is_none()
-            && self.trailing_last_line.is_none()
-            && !(cfg!(feature = "mermaid") && src_ref.contains("mermaid"))
-            && !(cfg!(feature = "math") && may_have_math)
-            && !(global_renderers_active && (has_fence || may_have_math));
+            && self.trailing_last_line.is_none();
+        let cache_hints = base_can_cache.then(|| renderers::scan_source_hints(src_ref)).filter(|h| {
+            !(cfg!(feature = "mermaid") && h.has_mermaid())
+                && !(cfg!(feature = "math") && h.may_have_math())
+                && !((h.has_fence() || h.may_have_math()) && renderers::has_any_global_renderer())
+        });
         let settled_greedy_tail =
             !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
-        let root = if can_cache {
+        let root = if let Some(hints) = cache_hints {
             struct StyleHash<'a>(&'a MarkdownStyle, bool);
             impl Hash for StyleHash<'_> {
                 fn hash<H: Hasher>(&self, state: &mut H) {
                     style::hash::hash_style(self.0, self.1, state);
                 }
             }
-            let renderer_gen = if has_fence || may_have_math { renderers::renderer_generation() } else { 0 };
-            // `can_cache` already excludes `code_frame`, `renderers`, active global fence/math hooks,
-            // and built-in math (including entity/backslash-escaped fence labels), so only windowed
-            // height estimates and GFM tables read `text_width`.
-            let include_text_width = self.windowed || src_ref.contains('|');
+            let renderer_gen =
+                if hints.has_fence() || hints.may_have_math() { renderers::renderer_generation() } else { 0 };
+            // `base_can_cache` already excludes `renderers`, active global fence/math hooks, and
+            // built-in math (including entity/backslash-escaped fence labels), so only windowed
+            // height estimates, GFM tables, and keyed `code_frame` (`CodeFrame::overflows`) read
+            // `text_width`.
+            let include_text_width = self.windowed || hints.has_pipe() || self.code_frame.is_some();
+            let code_frame_key = self.code_frame.as_ref().and(self.code_frame_key);
+            let link_ident = (
+                self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),
+                self.on_link_secondary.as_ref().map(|w| (w.type_id, self.link_keys.on_link_secondary)),
+                self.on_link_hover.as_ref().map(|w| (w.type_id, self.link_keys.on_link_hover)),
+            );
             let h = rune::memo::digest(&(
                 (
                     src_ref,
@@ -388,6 +395,8 @@ impl Markdown {
                     self.missing_image,
                     self.tentative,
                     self.heading_level_offset,
+                    code_frame_key,
+                    link_ident,
                 ),
             ));
             rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail))

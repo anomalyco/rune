@@ -166,7 +166,7 @@ impl ChunkIndex {
 
     /// Settled 32-block leaf summaries maintained incrementally across streaming appends.
     #[inline]
-    pub(super) fn leaves(&self) -> &[ChunkSummary] {
+    pub(in crate::markdown) fn leaves(&self) -> &[ChunkSummary] {
         &self.leaves
     }
 

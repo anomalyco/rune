@@ -37,7 +37,7 @@ fn fn_meta<F: 'static>(_: &F) -> (std::any::TypeId, bool) {
     (std::any::TypeId::of::<F>(), std::mem::size_of::<F>() != 0)
 }
 
-fn wire_memoable(wire: Option<&LinkWire>, key: Option<u64>) -> bool {
+pub(super) fn wire_memoable(wire: Option<&LinkWire>, key: Option<u64>) -> bool {
     match wire {
         None => true,
         Some(w) => !w.captures || key.is_some(),
