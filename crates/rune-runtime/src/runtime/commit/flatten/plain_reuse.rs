@@ -17,6 +17,50 @@ use super::*;
 
 #[doc(hidden)] pub const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
 
+/// Returns `true` when `el` has no text and should flatten through [`PlainContainerFrame`]:
+/// either it exceeds [`MAX_PLAIN_REUSE_CHILDREN`] or at least one direct child is itself nested
+/// or carries a `memo` payload (which [`try_reuse_plain_same_slot`] cannot match inline).
+#[inline]
+pub(super) fn is_plain_container(el: &El) -> bool {
+    el.text.is_none()
+        && (el.children.len() > MAX_PLAIN_REUSE_CHILDREN
+            || el
+                .children
+                .iter()
+                .any(|c| !c.children.is_empty() || c.cold.has_memo()))
+}
+
+#[inline(always)]
+fn has_modal_handler(handlers: &crate::cold::Cold<crate::el::Handlers>) -> bool {
+    handlers
+        .get()
+        .is_some_and(|h| h.rare_get().is_some_and(|r| r.modal.is_some()))
+}
+
+#[inline]
+fn plain_handlers_match(
+    el: &crate::cold::Cold<crate::el::Handlers>,
+    old: &crate::cold::Cold<crate::el::Handlers>,
+) -> bool {
+    if el.is_empty() && old.is_empty() {
+        return true;
+    }
+    // Check `modal` before `Cold::ptr_eq` / `same_handlers`: `same_handlers` short-circuits on
+    // pointer equality for `Handlers`, `HandlersMid`, and `HandlersRare`, so a cloned `El`
+    // template carrying `modal: Some(...)` must stay excluded explicitly.
+    if has_modal_handler(el) {
+        return false;
+    }
+    if crate::cold::Cold::ptr_eq(el, old) {
+        return true;
+    }
+    if has_modal_handler(old) {
+        return false;
+    }
+    el.press_scale.map(f32::to_bits) == old.press_scale.map(f32::to_bits)
+        && memo_reuse::same::same_handlers(el, old)
+}
+
 #[cfg(any(test, feature = "test-helpers"))]
 thread_local! {
     static PLAIN_SLOT_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -305,10 +349,9 @@ fn plain_node_matches(
     if old.is_moved_stub()
         || old.has_table_overflow()
         || old.cold.get().is_some()
-        || !old.handlers.is_empty()
         || (!is_virtual && !el.cold.is_empty())
         || el.cold.has_memo()
-        || !el.handlers.is_empty()
+        || !plain_handlers_match(&el.handlers, &old.handlers)
         || el.role == crate::el::RoleTag::CUSTOM
         || el.role != old.role_tag
         || el.vis_flags != crate::el::VisualFlags::default()
@@ -610,7 +653,7 @@ fn record_reused_span(
         && t.nodes[last.new_start].virtual_mount() == m.new_vm
         && t.nodes[last.new_start].key.as_deref().is_some()
         && t.nodes[last.new_start].cold.get().is_none()
-        && t.nodes[last.new_start].handlers.is_empty()
+        && !has_modal_handler(&t.nodes[last.new_start].handlers)
         && t.nodes[last.new_start].flow() == crate::el::Flow::Ltr
         && !t.nodes[last.new_start].virtual_list()
     {
@@ -635,8 +678,8 @@ fn record_reused_span(
 /// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
 /// wrapper->leaf subtree from `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved`
 /// [`memo_reuse::ReusedSpan`], skipping path hashing, Taffy reconciliation, text preparation, and
-/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, handler, cold
-/// metadata, or inherited change.
+/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, mismatched or
+/// `modal` handler, cold metadata, or inherited change.
 #[inline]
 #[doc(hidden)] pub fn try_reuse_plain_same_slot(
     el: &El,
