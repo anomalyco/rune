@@ -329,14 +329,189 @@ fn request_timeout_delivers_once_and_drops_late_result() {
     assert_eq!(wakes1.load(Ordering::SeqCst), 1);
     assert_eq!(r1.take(), Some(Ok(Err(ModuleError::RequestTimedOut))));
     assert_eq!(module.pending_count(), 0);
+    assert_eq!(module.status(), ModuleStatus::Idle);
 
     release.open();
-    // Subsequent fast call runs after the slow handler returns on the same serve thread.
+    // Subsequent fast call lazily spawns a fresh serve thread because the timed-out one retired.
     let (w2, _, woke2) = counting_waker();
     let mut r2 = module.call(b"fast".to_vec(), Some(w2)).expect("admit fast");
     assert!(woke2.wait(Duration::from_secs(5)));
     assert_eq!(r2.take(), Some(Ok(Ok(b"fast".to_vec()))));
     assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn blocked_request_timeout_retires_worker_and_runs_queued_on_fresh_worker() {
+    let first_started = Gate::new();
+    let release_first = Gate::new();
+    let first_finished = Gate::new();
+    let first_tid = Arc::new(Mutex::new(None));
+    let second_tid = Arc::new(Mutex::new(None));
+    let third_tid = Arc::new(Mutex::new(None));
+
+    let first_started_c = Arc::clone(&first_started);
+    let release_first_c = Arc::clone(&release_first);
+    let first_finished_c = Arc::clone(&first_finished);
+    let first_tid_c = Arc::clone(&first_tid);
+    let second_tid_c = Arc::clone(&second_tid);
+    let third_tid_c = Arc::clone(&third_tid);
+
+    let module = ComputeModuleSpec::new("blocked-mod")
+        .config(ModuleConfig::default().with_request_deadline_ms(150))
+        .native(move |input| match input {
+            b"block" => {
+                *first_tid_c.lock() = Some(std::thread::current().id());
+                first_started_c.open();
+                assert!(release_first_c.wait(Duration::from_secs(5)));
+                first_finished_c.open();
+                Ok(b"late".to_vec())
+            }
+            b"second" => {
+                *second_tid_c.lock() = Some(std::thread::current().id());
+                Ok(b"second-ok".to_vec())
+            }
+            b"third" => {
+                *third_tid_c.lock() = Some(std::thread::current().id());
+                Ok(b"third-ok".to_vec())
+            }
+            other => Ok(other.to_vec()),
+        })
+        .build()
+        .expect("build module");
+    let _release_guard = DropSignal(Arc::clone(&release_first));
+
+    let (w1, wakes1, woke1) = counting_waker();
+    let mut r1 = module.call(b"block".to_vec(), Some(w1)).expect("admit block");
+    assert!(first_started.wait(Duration::from_secs(5)));
+
+    let (w2, _, woke2) = counting_waker();
+    let mut r2 = module.call(b"second".to_vec(), Some(w2)).expect("admit queued second");
+
+    // While the first worker remains wedged on `release_first`, `r1` times out and `r2` still
+    // completes on a fresh replacement worker thread.
+    assert!(woke1.wait(Duration::from_secs(5)));
+    assert_eq!(r1.take(), Some(Ok(Err(ModuleError::RequestTimedOut))));
+    assert!(woke2.wait(Duration::from_secs(5)));
+    assert_eq!(r2.take(), Some(Ok(Ok(b"second-ok".to_vec()))));
+    assert_eq!(module.pending_count(), 0);
+    assert_eq!(module.status(), ModuleStatus::Ready);
+
+    let t1 = *first_tid.lock();
+    let t2 = *second_tid.lock();
+    assert!(t1.is_some());
+    assert!(t2.is_some());
+    assert_ne!(t1, t2);
+
+    // Once the retired worker eventually returns, it exits without consuming later work.
+    release_first.open();
+    assert!(first_finished.wait(Duration::from_secs(5)));
+
+    let (w3, _, woke3) = counting_waker();
+    let mut r3 = module.call(b"third".to_vec(), Some(w3)).expect("admit third");
+    assert!(woke3.wait(Duration::from_secs(5)));
+    assert_eq!(r3.take(), Some(Ok(Ok(b"third-ok".to_vec()))));
+    let t3 = *third_tid.lock();
+    assert_eq!(t3, t2);
+    assert_ne!(t3, t1);
+    assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn overdue_completion_before_late_timer_settles_as_timeout() {
+    let started = Gate::new();
+    let release = Gate::new();
+    let started_c = Arc::clone(&started);
+    let release_c = Arc::clone(&release);
+    let module = ComputeModuleSpec::new("overdue-mod")
+        .config(ModuleConfig::default().with_request_deadline_ms(60_000))
+        .native(move |input| {
+            if input == b"slow" {
+                started_c.open();
+                assert!(release_c.wait(Duration::from_secs(5)));
+            }
+            Ok(input.to_vec())
+        })
+        .build()
+        .expect("build module");
+
+    let (w1, wakes1, woke1) = counting_waker();
+    let mut r1 = module.call(b"slow".to_vec(), Some(w1)).expect("admit slow");
+    assert!(started.wait(Duration::from_secs(5)));
+
+    // Simulate a late timer callback: the deadline has already been reached while the scheduled
+    // 60 s timer has not fired yet.
+    {
+        let mut state = module.shared.state.lock();
+        let active = state.active.as_mut().expect("active job");
+        active.deadline = rune_core::time::now();
+    }
+    release.open();
+
+    assert!(woke1.wait(Duration::from_secs(5)));
+    assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+    assert_eq!(r1.take(), Some(Ok(Err(ModuleError::RequestTimedOut))));
+    assert_eq!(module.pending_count(), 0);
+    assert_eq!(module.status(), ModuleStatus::Ready);
+
+    let (w2, _, woke2) = counting_waker();
+    let mut r2 = module.call(b"fast".to_vec(), Some(w2)).expect("admit fast");
+    assert!(woke2.wait(Duration::from_secs(5)));
+    assert_eq!(r2.take(), Some(Ok(Ok(b"fast".to_vec()))));
+    assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn retired_worker_skips_queue_and_deadline_schedule_failure_settles_reply() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let module = ComputeModuleSpec::new("retire-unit-mod")
+        .config(ModuleConfig::default().with_request_deadline_ms(5_000))
+        .native(move |input| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(input.to_vec())
+        })
+        .build()
+        .expect("build module");
+
+    let retired = Arc::new(AtomicBool::new(true));
+    let (queued_tx, mut queued_reply) = rune_core::task::reply_channel(None);
+    {
+        let mut state = module.shared.state.lock();
+        state.queue.push_back(NativeJob { id: 1, input: b"queued".to_vec(), reply: queued_tx });
+    }
+    queued_reply.mark_submitted();
+
+    let weak = Arc::downgrade(&module.shared);
+    assert!(matches!(run_native_worker(&weak, &retired), ControlFlow::Break(())));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(module.pending_count(), 1);
+    assert!(queued_reply.is_pending());
+
+    let popped = module.shared.state.lock().queue.pop_front();
+    drop(popped);
+    assert_eq!(queued_reply.take(), Some(Err(rune_core::task::ReplyError::Disconnected)));
+
+    let live = Arc::new(AtomicBool::new(false));
+    let (waker, wakes, woke) = counting_waker();
+    let (active_tx, mut active_reply) = rune_core::task::reply_channel(Some(waker));
+    {
+        let mut state = module.shared.state.lock();
+        state.active = Some(ActiveJob {
+            id: 2,
+            deadline: rune_core::time::now() + Duration::from_secs(5),
+            reply: active_tx,
+            worker_retired: Arc::clone(&live),
+        });
+    }
+    active_reply.mark_submitted();
+
+    assert!(fail_active_native_job(&module.shared, &retired, 2, ModuleError::WorkerCrashed));
+    assert!(active_reply.is_pending());
+    assert!(!fail_active_native_job(&module.shared, &live, 2, ModuleError::WorkerCrashed));
+    assert!(woke.wait(Duration::from_secs(5)));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(active_reply.take(), Some(Ok(Err(ModuleError::WorkerCrashed))));
+    assert_eq!(module.pending_count(), 0);
 }
 
 #[test]

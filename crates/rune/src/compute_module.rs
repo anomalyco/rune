@@ -3,8 +3,9 @@
 //! - On native targets, [`ComputeModule`] runs requests sequentially on a lazily spawned
 //!   [`rune_core::task::serve`] thread, enforcing `max_input_bytes`, `max_output_bytes`,
 //!   `max_queued`, and `request_deadline_ms`. A request that exceeds its deadline settles with
-//!   [`ModuleError::RequestTimedOut`] and discards any late result because a native thread cannot
-//!   be forcibly killed.
+//!   [`ModuleError::RequestTimedOut`]; if the deadline fires while a handler is still running, the
+//!   wedged worker thread is retired so its late result is discarded and queued or later requests
+//!   run on a fresh worker thread.
 //! - On `wasm32`, [`ComputeModule`] delegates directly to `rune::web::WasmWorker`, executing a
 //!   zero-import `.wasm` binary inside an isolated `Blob` `Worker` over `RW01` transferable frames
 //!   (no `SharedArrayBuffer` or COOP/COEP headers required).
@@ -25,6 +26,8 @@ use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Weak, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -35,6 +38,8 @@ use rune_core::sync::Mutex;
 use rune_core::task::Reply;
 #[cfg(not(target_arch = "wasm32"))]
 use rune_core::task::ReplySender;
+#[cfg(not(target_arch = "wasm32"))]
+use rune_core::time::Instant;
 
 pub use crate::platform::wasm_worker::{
     WasmWorkerConfig as ModuleConfig, WasmWorkerError as ModuleError,
@@ -183,9 +188,11 @@ impl ComputeModule {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let handler = spec.native.ok_or(ModuleError::Unsupported)?;
+            let shared_name = spec.name.clone();
             Ok(Self {
                 name: spec.name,
                 shared: Arc::new(NativeShared {
+                    name: shared_name,
                     config: spec.config,
                     handler,
                     state: Mutex::new(NativeState::new()),
@@ -291,14 +298,16 @@ impl ComputeModule {
                     return;
                 }
                 state.disposed = true;
-                state.wake_pending = false;
-                let tx = state.tx.take();
+                let tx = state.worker.take().map(|worker| {
+                    worker.retired.store(true, Ordering::Release);
+                    worker.tx
+                });
                 let waker = state.waker.take();
                 let mut pending = Vec::with_capacity(
                     state.queue.len() + usize::from(state.active.is_some()),
                 );
-                if let Some(reply) = state.active.take().and_then(|a| a.reply) {
-                    pending.push(reply);
+                if let Some(active) = state.active.take() {
+                    pending.push(active.reply);
                 }
                 for job in state.queue.drain(..) {
                     pending.push(job.reply);
@@ -338,31 +347,15 @@ impl ComputeModule {
                 capacity: self.shared.config.max_queued,
             });
         }
-        if state.tx.is_none() {
-            let (tx, rx) = mpsc::channel();
-            let weak = Arc::downgrade(&self.shared);
-            if rune_core::task::serve(self.name.clone(), rx, move |()| run_native_worker(&weak))
-                .is_err()
-            {
-                return Err(ModuleError::InitFailed);
-            }
-            state.tx = Some(tx);
-        }
         let (reply_tx, reply) = rune_core::task::reply_channel(wake);
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
         state.queue.push_back(NativeJob { id, input, reply: reply_tx });
-        if !state.wake_pending {
-            state.wake_pending = true;
-            let send_ok = state.tx.as_ref().is_some_and(|tx| tx.send(()).is_ok());
-            if !send_ok {
-                state.wake_pending = false;
-                state.tx = None;
-                let dropped = state.queue.pop_back();
-                drop(state);
-                drop(dropped);
-                return Err(ModuleError::WorkerCrashed);
-            }
+        if let Err(err) = ensure_worker_woken(&self.shared, &mut state) {
+            let dropped = state.queue.pop_back();
+            drop(state);
+            drop(dropped);
+            return Err(err);
         }
         drop(state);
         reply.mark_submitted();
@@ -397,9 +390,17 @@ fn validate_module_name(name: &str) -> Result<(), ModuleError> {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct NativeShared {
+    name: String,
     config: ModuleConfig,
     handler: NativeHandler,
     state: Mutex<NativeState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NativeWorker {
+    tx: mpsc::Sender<()>,
+    retired: Arc<AtomicBool>,
+    wake_pending: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -412,14 +413,15 @@ struct NativeJob {
 #[cfg(not(target_arch = "wasm32"))]
 struct ActiveJob {
     id: u64,
-    reply: Option<ReplySender<Result<Vec<u8>, ModuleError>>>,
+    deadline: Instant,
+    reply: ReplySender<Result<Vec<u8>, ModuleError>>,
+    worker_retired: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 struct NativeState {
     disposed: bool,
-    wake_pending: bool,
-    tx: Option<mpsc::Sender<()>>,
+    worker: Option<NativeWorker>,
     next_id: u64,
     queue: VecDeque<NativeJob>,
     active: Option<ActiveJob>,
@@ -431,8 +433,7 @@ impl NativeState {
     fn new() -> Self {
         Self {
             disposed: false,
-            wake_pending: false,
-            tx: None,
+            worker: None,
             next_id: 1,
             queue: VecDeque::new(),
             active: None,
@@ -445,7 +446,7 @@ impl NativeState {
             ModuleStatus::Disposed
         } else if self.active.is_some() || !self.queue.is_empty() {
             ModuleStatus::Busy
-        } else if self.tx.is_some() {
+        } else if self.worker.is_some() {
             ModuleStatus::Ready
         } else {
             ModuleStatus::Idle
@@ -453,56 +454,167 @@ impl NativeState {
     }
 
     fn pending_count(&self) -> usize {
-        self.queue.len() + usize::from(self.active.as_ref().is_some_and(|a| a.reply.is_some()))
+        self.queue.len() + usize::from(self.active.is_some())
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_native_worker(weak: &Weak<NativeShared>) -> ControlFlow<()> {
+fn spawn_native_worker(shared: &Arc<NativeShared>) -> Result<NativeWorker, ModuleError> {
+    let (tx, rx) = mpsc::channel();
+    let retired = Arc::new(AtomicBool::new(false));
+    let worker_retired = Arc::clone(&retired);
+    let weak = Arc::downgrade(shared);
+    rune_core::task::serve(shared.name.clone(), rx, move |()| {
+        run_native_worker(&weak, &worker_retired)
+    })
+    .map_err(|_| ModuleError::InitFailed)?;
+    Ok(NativeWorker { tx, retired, wake_pending: false })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_worker_woken(
+    shared: &Arc<NativeShared>,
+    state: &mut NativeState,
+) -> Result<(), ModuleError> {
+    if state.worker.is_none() {
+        state.worker = Some(spawn_native_worker(shared)?);
+    }
+    if let Some(worker) = state.worker.as_mut() {
+        if !worker.wake_pending {
+            worker.wake_pending = true;
+            if worker.tx.send(()).is_err() {
+                worker.retired.store(true, Ordering::Release);
+                let dead = state.worker.take();
+                drop(dead);
+                return Err(ModuleError::WorkerCrashed);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_native_worker(weak: &Weak<NativeShared>, retired: &Arc<AtomicBool>) -> ControlFlow<()> {
     loop {
         let Some(shared) = weak.upgrade() else {
             return ControlFlow::Break(());
         };
+        let timeout = Duration::from_millis(u64::from(shared.config.request_deadline_ms));
         let (id, input) = {
             let mut state = shared.state.lock();
-            if state.disposed {
+            if retired.load(Ordering::Acquire) || state.disposed {
                 return ControlFlow::Break(());
             }
             let Some(job) = state.queue.pop_front() else {
-                state.wake_pending = false;
+                if let Some(worker) =
+                    state.worker.as_mut().filter(|w| Arc::ptr_eq(&w.retired, retired))
+                {
+                    worker.wake_pending = false;
+                }
                 return ControlFlow::Continue(());
             };
-            state.active = Some(ActiveJob { id: job.id, reply: Some(job.reply) });
+            let Some(deadline) = rune_core::time::now().checked_add(timeout) else {
+                let waker = state.waker.clone();
+                drop(state);
+                drop(job.input);
+                deliver_with_waker(job.reply, Err(ModuleError::WorkerCrashed), waker);
+                continue;
+            };
+            state.active = Some(ActiveJob {
+                id: job.id,
+                deadline,
+                reply: job.reply,
+                worker_retired: Arc::clone(retired),
+            });
             (job.id, job.input)
         };
 
         let deadline_weak = Weak::clone(weak);
-        let deadline = Duration::from_millis(u64::from(shared.config.request_deadline_ms));
-        rune_core::task::spawn_after("compute-module-deadline", deadline, move || {
-            expire_native_job(&deadline_weak, id);
-        })
-        .ok();
+        let scheduled =
+            rune_core::task::spawn_after("compute-module-deadline", timeout, move || {
+                expire_native_job(&deadline_weak, id);
+            });
+        if scheduled.is_err() {
+            drop(input);
+            if fail_active_native_job(&shared, retired, id, ModuleError::WorkerCrashed) {
+                return ControlFlow::Break(());
+            }
+            continue;
+        }
+        if retired.load(Ordering::Acquire) {
+            drop(input);
+            return ControlFlow::Break(());
+        }
 
         let outcome =
             execute_native_handler(&shared.handler, &input, shared.config.max_output_bytes);
         drop(input);
-
-        let (reply, waker, disposed) = {
-            let mut state = shared.state.lock();
-            let reply = state.active.take().filter(|a| a.id == id).and_then(|a| a.reply);
-            let waker = if reply.is_some() { state.waker.clone() } else { None };
-            (reply, waker, state.disposed)
-        };
-        if let Some(reply) = reply {
-            deliver_with_waker(reply, outcome, waker);
-        } else {
+        if retired.load(Ordering::Acquire) {
             drop(outcome);
-            drop(waker);
+            return ControlFlow::Break(());
         }
-        if disposed {
+        let finished_at = rune_core::time::now();
+        if finish_active_native_job(&shared, retired, id, finished_at, outcome) {
             return ControlFlow::Break(());
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fail_active_native_job(
+    shared: &NativeShared,
+    retired: &AtomicBool,
+    id: u64,
+    err: ModuleError,
+) -> bool {
+    let (reply, waker, should_exit) = {
+        let mut state = shared.state.lock();
+        if retired.load(Ordering::Acquire) || state.disposed {
+            (None, None, true)
+        } else {
+            let reply = state.active.take_if(|a| a.id == id).map(|a| a.reply);
+            let waker = if reply.is_some() { state.waker.clone() } else { None };
+            (reply, waker, false)
+        }
+    };
+    if let Some(reply) = reply {
+        deliver_with_waker(reply, Err(err), waker);
+    }
+    should_exit
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_active_native_job(
+    shared: &NativeShared,
+    retired: &AtomicBool,
+    id: u64,
+    finished_at: Instant,
+    outcome: Result<Vec<u8>, ModuleError>,
+) -> bool {
+    let (completion, should_exit) = {
+        let mut state = shared.state.lock();
+        if retired.load(Ordering::Acquire) || state.disposed {
+            (None, true)
+        } else {
+            let completion = state.active.take_if(|a| a.id == id).map(|active| {
+                let overdue = finished_at >= active.deadline;
+                (active.reply, overdue, state.waker.clone())
+            });
+            (completion, false)
+        }
+    };
+    if let Some((reply, overdue, waker)) = completion {
+        let delivered = if overdue {
+            drop(outcome);
+            Err(ModuleError::RequestTimedOut)
+        } else {
+            outcome
+        };
+        deliver_with_waker(reply, delivered, waker);
+    } else {
+        drop(outcome);
+    }
+    should_exit
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -527,18 +639,42 @@ fn expire_native_job(weak: &Weak<NativeShared>, id: u64) {
     let Some(shared) = weak.upgrade() else {
         return;
     };
-    let (reply, waker) = {
+    let (reply, failed_queued, waker, old_tx) = {
         let mut state = shared.state.lock();
         if state.disposed {
             return;
         }
-        let reply = state.active.as_mut().filter(|a| a.id == id).and_then(|a| a.reply.take());
-        let waker = if reply.is_some() { state.waker.clone() } else { None };
-        (reply, waker)
+        let Some(active) = state.active.take_if(|a| a.id == id) else {
+            return;
+        };
+        // Retire the timed-out worker so its eventual exit ignores `state.queue` and `state.active`.
+        active.worker_retired.store(true, Ordering::Release);
+        let old_tx = state
+            .worker
+            .take_if(|w| Arc::ptr_eq(&w.retired, &active.worker_retired))
+            .map(|w| w.tx);
+        let failed_queued = if state.queue.is_empty() {
+            None
+        } else {
+            match ensure_worker_woken(&shared, &mut state) {
+                Ok(()) => None,
+                Err(err) => {
+                    let replies = state.queue.drain(..).map(|job| job.reply).collect::<Vec<_>>();
+                    Some((err, replies))
+                }
+            }
+        };
+        let waker = state.waker.clone();
+        (active.reply, failed_queued, waker, old_tx)
     };
-    if let Some(reply) = reply {
-        deliver_with_waker(reply, Err(ModuleError::RequestTimedOut), waker);
+    drop(old_tx);
+    deliver_with_waker(reply, Err(ModuleError::RequestTimedOut), waker.clone());
+    if let Some((err, queued_replies)) = failed_queued {
+        for queued in queued_replies {
+            deliver_with_waker(queued, Err(err), waker.clone());
+        }
     }
+    drop(waker);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
