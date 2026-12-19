@@ -772,3 +772,30 @@ fn unchanged_hover_motion_preserves_token_impulse_and_decay() {
         .any(|e| matches!(e, MotionEvent::Completed { token: 77, node, prop, finished: true } if *node == tok_id && *prop == P_HOVER.id));
     assert!(fired, "completion token on unchanged hover_motion must fire, got {:?}", out.events);
 }
+
+#[test]
+fn due_delayed_decay_hover_retargets_to_instant_on_unchanged_exit() {
+    use crate::runtime::motion::props::P_HOVER;
+    use rune_motion::{AnimExt, Curve, Decay, Velocity};
+    fn view(instant: &bool, _: &mut Cx<bool>) -> El {
+        let exit = if *instant { Anim::INSTANT } else { Curve::Decay(Decay::IOS_FAST).velocity(Velocity::Uniform(10.0)).delay(0.1) };
+        el().w(100.0).h(100.0).child(el().key("btn").w(40.0).h(40.0).fill(Color::BLACK).hover(Color::WHITE).hover_motion(Anim::INSTANT, exit))
+    }
+    let mut rt = Runtime::new(false, view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let id = rt.core().tree.nodes.iter().find(|n| n.path.ends_with("/btn")).expect("btn").id;
+    rt.pointer_move(10.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(90.0, 90.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| *s = true);
+    rt.frame(0.0);
+    assert!(rt.core().scene.store().is_animating(id, P_HOVER));
+    assert_eq!(rt.core().scene.store().target(id, P_HOVER), Some(0.0));
+    let now = rt.core().scene.store().now();
+    rt.core_mut().scene.set_time(now + 0.15);
+    rt.update_interaction(Some(false));
+    let _ = rt.core_mut().scene.frame();
+    assert_eq!(rt.core().scene.store().target(id, P_HOVER), Some(0.0));
+    assert_eq!(rt.core().scene.get(id, P_HOVER), Some(0.0));
+}

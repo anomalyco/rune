@@ -95,7 +95,9 @@ impl RuntimeCore {
             if let Some(f) = self.hover_flip(i, top, captured, alone, shared)
                 && (f.changed
                     || (n.hover_motion(&self.tree.tables).is_some()
-                        && (f.on || anim_acts_at_target(f.anim))))
+                        && (f.on
+                            || anim_acts_at_target(f.anim)
+                            || self.scene.store().is_animating(n.id, P_HOVER))))
             {
                 flips.push(f);
             }
