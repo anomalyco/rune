@@ -560,7 +560,7 @@ fn stroke_cache_enforces_per_entry_byte_ceiling_on_recycled_capacity() {
     cache.total_verts = bloated.verts.len();
     cache.total_tris = bloated.tris.len();
     cache.total_bytes = bloated_bytes;
-    cache.entries.push(bloated);
+    cache.entries.push_back(bloated);
 
     let pts = vec![[0.0, 0.0]; 128];
     let verts = vec![[0.0, 0.0]; 256];

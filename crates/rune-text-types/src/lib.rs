@@ -80,7 +80,8 @@ pub use span::{
     replaced_pill_index,
 };
 pub use span::{
-    CertifiedSpans, ColorSpan, DecorationLine, DecorationStyle, InlineAlign, InlineBox,
+    CertifiedSpans, ColorSpan, DecorationLine, DecorationStyle, HighlightKey, InlineAlign,
+    InlineBox,
     LineHeightMode, LineWidgetHeight, Link, LinkPaint, PillChip, PillMetrics, Replace, SPAN_RADIUS,
     Span, SpanBox, SpanFamily, SpanProof, SpanProofStats, SpanStyle, TextDecoration, TextHighlight,
     reset_span_proof_stats, span_proof_stats,

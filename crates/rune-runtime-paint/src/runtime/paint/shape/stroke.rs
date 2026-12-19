@@ -10,6 +10,7 @@
 //! [`clear_stroke_cache`].
 
 use std::cell::{RefCell, RefMut};
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use crate::render::Instance;
@@ -203,22 +204,22 @@ impl CachedStroke {
 
     fn shrink_to_exact(&mut self) {
         if self.dash_array.capacity() > self.dash_array.len() {
-            self.dash_array = self.dash_array.to_vec();
+            self.dash_array.shrink_to_fit();
         }
         if self.points.capacity() > self.points.len() {
-            self.points = self.points.to_vec();
+            self.points.shrink_to_fit();
         }
         if self.verts.capacity() > self.verts.len() {
-            self.verts = self.verts.to_vec();
+            self.verts.shrink_to_fit();
         }
         if self.tris.capacity() > self.tris.len() {
-            self.tris = self.tris.to_vec();
+            self.tris.shrink_to_fit();
         }
     }
 }
 
 #[doc(hidden)] pub struct StrokeCache {
-    #[doc(hidden)] pub entries: Vec<CachedStroke>,
+    #[doc(hidden)] pub entries: VecDeque<CachedStroke>,
     #[doc(hidden)] pub total_verts: usize,
     #[doc(hidden)] pub total_tris: usize,
     #[doc(hidden)] pub total_bytes: usize,
@@ -231,7 +232,7 @@ impl CachedStroke {
 impl StrokeCache {
     #[doc(hidden)] pub const fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             total_verts: 0,
             total_tris: 0,
             total_bytes: 0,
@@ -243,7 +244,8 @@ impl StrokeCache {
     }
 
     #[doc(hidden)] pub fn clear(&mut self) {
-        self.entries = Vec::new();
+        self.entries.clear();
+        self.entries.shrink_to_fit();
         self.total_verts = 0;
         self.total_tris = 0;
         self.total_bytes = 0;
@@ -280,7 +282,7 @@ impl StrokeCache {
         self.total_tris = tris;
         self.total_bytes = bytes;
         if self.entries.is_empty() {
-            self.entries = Vec::new();
+            self.entries.shrink_to_fit();
         }
     }
 
@@ -306,7 +308,10 @@ impl StrokeCache {
     }
 
     fn evict_oldest(&mut self) -> CachedStroke {
-        let evicted = self.entries.remove(0);
+        let evicted = self
+            .entries
+            .pop_front()
+            .expect("StrokeCache::evict_oldest requires non-empty entries");
         self.total_verts = self.total_verts.saturating_sub(evicted.verts.len());
         self.total_tris = self.total_tris.saturating_sub(evicted.tris.len());
         self.total_bytes = self.total_bytes.saturating_sub(evicted.heap_bytes());
@@ -388,7 +393,7 @@ impl StrokeCache {
         self.total_verts = self.total_verts.saturating_add(entry.verts.len());
         self.total_tris = self.total_tris.saturating_add(entry.tris.len());
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.entries.push(entry);
+        self.entries.push_back(entry);
     }
 }
 
@@ -606,9 +611,10 @@ fn hash_stroke_key(
                     .position(|e| e.matches(hash, &scratch.local_px, closed, width_bits, dev_style))
                 {
                     let last = cache.entries.len() - 1;
-                    if pos != last {
-                        let entry = cache.entries.remove(pos);
-                        cache.entries.push(entry);
+                    if pos != last
+                        && let Some(entry) = cache.entries.remove(pos)
+                    {
+                        cache.entries.push_back(entry);
                     }
                     let frame_gen = cache.frame_gen;
                     cache.frame_hits = cache.frame_hits.saturating_add(1);

@@ -1,4 +1,6 @@
 //! Per-node copied-quads cache for still text (`paint_content`), bounded in entries and bytes.
+use std::collections::VecDeque;
+
 use super::*;
 use crate::text::LayoutId;
 
@@ -271,7 +273,7 @@ fn try_match_entry(
 #[doc(hidden)] pub struct TextQuads {
     #[doc(hidden)] pub entries: HashMap<Slot, Entry>,
     by_layout: HashMap<(LayoutId, u8), Slot>,
-    displaced: Vec<(u8, Entry)>,
+    displaced: VecDeque<(u8, Entry)>,
     displaced_bytes: usize,
     spare_pool: Vec<SpareBufs>,
     #[doc(hidden)] pub spare_pool_bytes: usize,
@@ -297,7 +299,7 @@ impl TextQuads {
         Self {
             entries: HashMap::default(),
             by_layout: HashMap::default(),
-            displaced: Vec::new(),
+            displaced: VecDeque::new(),
             displaced_bytes: 0,
             spare_pool: Vec::new(),
             spare_pool_bytes: 0,

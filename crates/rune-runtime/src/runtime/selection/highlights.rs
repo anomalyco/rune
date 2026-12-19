@@ -366,7 +366,7 @@ impl RuntimeCore {
                     scroll_axes: [false, false],
                     raised: false,
                     path: format!("{}#mark-{k}", n.path),
-                    key: h.key.clone(),
+                    key: h.key.as_deref().map(str::to_owned),
                     test_id: None,
                     role: "mark",
                     label: words.clone(),

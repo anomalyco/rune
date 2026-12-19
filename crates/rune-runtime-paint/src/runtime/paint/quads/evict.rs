@@ -87,8 +87,7 @@ impl TextQuads {
         while self.displaced.len() >= MAX_DISPLACED_DONORS
             || self.displaced_bytes.saturating_add(cost) > budget
         {
-            let Some((_, evicted)) = (!self.displaced.is_empty()).then(|| self.displaced.remove(0))
-            else {
+            let Some((_, evicted)) = self.displaced.pop_front() else {
                 break;
             };
             let ev_cost = evicted.heap_bytes().saturating_sub(size_of::<(Slot, Entry)>());
@@ -104,7 +103,7 @@ impl TextQuads {
             && self.displaced_bytes.saturating_add(cost) <= budget
         {
             self.displaced_bytes = self.displaced_bytes.saturating_add(cost);
-            self.displaced.push((phase, old));
+            self.displaced.push_back((phase, old));
         } else {
             Self::stash_spare(
                 &mut self.spare_pool,
@@ -117,7 +116,7 @@ impl TextQuads {
 
     #[inline]
     #[doc(hidden)] pub fn clear_displaced(&mut self) {
-        self.displaced = Vec::new();
+        self.displaced = VecDeque::new();
         self.displaced_bytes = 0;
     }
 
