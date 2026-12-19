@@ -490,11 +490,27 @@ use crate::runtime::semantic::SemanticView;
     root_inh.walk = root_walk;
     root_inh.hash = root_inh.compute_hash(Role::Window, true, false);
 
-    cache.next.clear_for_walk(n_nodes, root_walk);
+    let cold_or_grown =
+        cache.prev.slots.is_empty() || n_nodes > cache.prev.nodes.len().saturating_mul(2);
+    let slot_cap = if cold_or_grown {
+        cache.prev.slots.len().max(n_nodes / 2 + 2)
+    } else {
+        cache.prev.slots.len()
+    }
+    .clamp(1, n_nodes.saturating_add(1));
+    let kid_cap = if cold_or_grown {
+        cache.prev.kids.len().max(n_nodes / 2 + 1)
+    } else {
+        cache.prev.kids.len()
+    }
+    .min(n_nodes);
+    cache.next.clear_for_walk(n_nodes, root_walk, slot_cap, kid_cap);
     cache.long_fields.clear();
     cache.kid_prints.clear();
+    cache.kid_prints.reserve(slot_cap);
     cache.kid_prints.push(0);
     cache.slot_is_new.clear();
+    cache.slot_is_new.reserve(slot_cap);
     cache.slot_is_new.push(true);
     cache.child_inh.resize(n_nodes, InhState::default());
     cache.spoken.clear();

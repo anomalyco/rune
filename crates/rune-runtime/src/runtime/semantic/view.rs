@@ -207,6 +207,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn presence_gen(self) -> u64 {
+        self.core.scene.presence_gen()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn has_exiting(self) -> bool {
         !self.core.scene.exiting().is_empty()
     }
