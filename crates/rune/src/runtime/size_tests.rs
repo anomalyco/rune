@@ -640,7 +640,7 @@ fn rtl_geom_does_not_double_mirror_across_rebuilds_and_relayouts() {
     }
     fn view(s: &S, _: &mut crate::Cx<S>) -> El {
         let leaf = memo("rtl-leaf", 0u32, || {
-            el().key("leaf").absolute(40.0, 10.0).size(40.0, 20.0).pl(6.0).pr(14.0)
+            el().absolute(40.0, 10.0).size(40.0, 20.0).pl(6.0).pr(14.0)
         });
         col()
             .key("root")
@@ -656,7 +656,7 @@ fn rtl_geom_does_not_double_mirror_across_rebuilds_and_relayouts() {
 
     let mut rt = Runtime::new(S { tick: 0 }, view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let leaf0 = find(&rt, "leaf");
+    let leaf0 = find(&rt, "rtl-leaf");
     let local0 = rt.node_local_of(leaf0);
     let inset0 = rt.node_inset(leaf0);
     let raw0 = rt.commit.layout.box_layout(leaf0.taffy);
@@ -675,7 +675,7 @@ fn rtl_geom_does_not_double_mirror_across_rebuilds_and_relayouts() {
     rt.set_viewport((200.0, 100.0), 1.0);
     rt.frame(3.0 / 60.0);
 
-    let leaf1 = find(&rt, "leaf");
+    let leaf1 = find(&rt, "rtl-leaf");
     assert_eq!(rt.node_local_of(leaf1), local0);
     assert_eq!(rt.node_inset(leaf1), inset0);
     assert_eq!(rt.commit.layout.box_layout(leaf1.taffy).x, raw0.x);

@@ -615,7 +615,11 @@ fn untouched_sibling_virtual_list_and_settled_items_admit_bounded_remount_with_e
     rt_ref.set_remount_layout_boundary(false);
     rt_cand.frame(0.0);
     rt_ref.frame(0.0);
-    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+    while rt_cand.frame(DT)
+        | rt_ref.frame(DT)
+        | rt_cand.wake_deadline().is_some()
+        | rt_ref.wake_deadline().is_some()
+    {}
 
     rt_cand.stats.bounded_remounts = 0;
     rt_cand.stats.remount_blocked_multi_or_items = 0;

@@ -15,7 +15,7 @@ use crate::{
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
     for _ in 0..80 {
-        if !rt.frame(1.0 / 60.0) {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }

@@ -185,11 +185,11 @@ fn retained_splice_coalesces_ten_thousand_keyed_siblings_to_constant_spans() {
                 0,
                 "count={count} step={step}"
             );
-            // Root column (1) + dirty host container (1) + one coalesced span for all `count` siblings.
+            // Same-size in-place retained splice emits `[0..start)` and `[end..old_len)`.
             assert_eq!(
                 rt_iso.core().commit.memo_reuse.last_reused_spans,
-                3,
-                "count={count} step={step}: expected 3 reused spans (O(1)), not O(count)"
+                2,
+                "count={count} step={step}: expected 2 reused spans (O(1)), not O(count)"
             );
             assert_eq!(
                 rt_iso.core().commit.memo_reuse.last_reused_nodes,
@@ -350,10 +350,13 @@ fn retained_splice_preserves_256_sibling_bounds_threshold() {
                 0,
                 "{label}: unexpected fallback"
             );
+            // Definite hosts use the same-size in-place path (2 spans); auto-height hosts under
+            // `w_full().h_full()` roots splice out-of-place (3 spans).
+            let expected_spans = if definite { 2 } else { 3 };
             assert_eq!(
                 rt.core().commit.memo_reuse.last_reused_spans,
-                3,
-                "{label}: expected 3 coalesced spans"
+                expected_spans,
+                "{label}: expected {expected_spans} coalesced spans"
             );
             assert_eq!(
                 rt.core().commit.memo_reuse.last_reused_nodes,
@@ -401,11 +404,17 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
         let lamp = s
             .handle
             .view("host", |s: &State, _| {
-                el().key("lamp").size(32.0, 32.0).fill(if s.white {
-                    Color::WHITE
+                if s.white {
+                    // Change interior node count (1 -> 2) to stay on the out-of-place path and
+                    // exercise barrier splitting across coalesced sibling runs.
+                    col()
+                        .key("lamp")
+                        .size(32.0, 32.0)
+                        .fill(Color::WHITE)
+                        .child(el().key("lamp-dot").size(4.0, 4.0))
                 } else {
-                    Color::BLACK
-                })
+                    el().key("lamp").size(32.0, 32.0).fill(Color::BLACK)
+                }
             })
             .size(32.0, 32.0);
         let mid = match s.barrier {
@@ -530,11 +539,16 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
         let lamp = s
             .handle
             .view("host", |s: &ParentState, _| {
-                el().key("lamp").size(32.0, 32.0).fill(if s.white {
-                    Color::WHITE
+                if s.white {
+                    // Change interior node count (1 -> 2) to stay on the out-of-place path for RTL.
+                    col()
+                        .key("lamp")
+                        .size(32.0, 32.0)
+                        .fill(Color::WHITE)
+                        .child(el().key("lamp-dot").size(4.0, 4.0))
                 } else {
-                    Color::BLACK
-                })
+                    el().key("lamp").size(32.0, 32.0).fill(Color::BLACK)
+                }
             })
             .size(32.0, 32.0);
         let others = (0..10).map(|i| el().size(1.0, 1.0).key(format!("box-{i}")));
@@ -723,7 +737,8 @@ fn retained_splice_coalesces_after_sibling_key_change_without_barrier() {
 
     assert_eq!(rt_iso.retained_stats().splices, 1);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
-    assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_spans, 3);
+    // Same-size in-place retained splice emits `[0..start)` and `[end..old_len)`.
+    assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_spans, 2);
     assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_nodes, 11);
     assert_eq!(rt_iso.core().paint.keep.or_init().check_mismatches, 0);
     assert_tree_parity(&rt_iso, &rt_full, true, "renamed-keyed-sibling");

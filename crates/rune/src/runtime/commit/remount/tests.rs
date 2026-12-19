@@ -541,7 +541,7 @@ fn frame_stats_counts_rebuilds_relayouts_and_remounts_exactly() {
     assert_eq!(rt.stats.remounts, 0);
 
     // Let initial overscan fill settle (takes Remount commits).
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
     assert_stats_sum(&rt);
 
     // 1. Window width resize (height unchanged so virtual window stays put) -> pure Relayout.
