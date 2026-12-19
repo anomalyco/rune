@@ -441,15 +441,15 @@ fn fresh_unpinned_instant_open_and_retry_stay_bounded_on_frame1_and_hydrate_via_
     );
 
     let rebuilds_after_f1 = rt.stats.rebuilds;
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
     assert_eq!(
         rt.stats.rebuilds, rebuilds_after_f1,
         "deferred overscan hydrates strictly via Remount",
     );
     assert_eq!(
         rt.core().commit.virtuals[path].range,
-        0..45,
-        "settled window reaches full 3.0 vp (45 rows)",
+        0..27,
+        "settled window reaches full 1.75 vp (27 rows)",
     );
 
     // 2. Fresh unpinned Commit::Instant open that triggers Pass::Retry (estimate 60 pt vs actual
@@ -514,8 +514,8 @@ fn fresh_unpinned_instant_open_and_retry_stay_bounded_on_frame1_and_hydrate_via_
     );
     assert_eq!(
         rt_retry.core().commit.virtuals[path].range,
-        0..45,
-        "settled post-retry window reaches full 3.0 vp overscan",
+        0..27,
+        "settled post-retry window reaches full 1.75 vp overscan",
     );
 }
 
@@ -623,7 +623,7 @@ fn unpinned_deferred_fill_hydrates_full_overscan_within_eight_frames() {
             .child(list)
     }
 
-    let drain_fill = |rt: &mut Runtime<Option<(f32, f32)>>, initial_frames: usize, label: &str| {
+    let drain_fill = |rt: &mut Runtime<Option<(f32, f32)>>, initial_frames: usize, allow_idle_wait: bool, label: &str| {
         let path = "scroll/rows";
         let rebuilds_before = rt.stats.rebuilds;
         let remounts_before = rt.stats.remounts;
@@ -637,6 +637,13 @@ fn unpinned_deferred_fill_hydrates_full_overscan_within_eight_frames() {
                 rt.core().commit.virtuals[path].range,
             );
             if !animating {
+                if allow_idle_wait && let Some(due) = rt.wake_deadline() {
+                    let wake_anim = rt.frame((due - rt.clock).max(1.0 / 120.0));
+                    frames += 1;
+                    if wake_anim || rt.wake_deadline().is_some() {
+                        continue;
+                    }
+                }
                 break;
             }
         }
@@ -651,19 +658,18 @@ fn unpinned_deferred_fill_hydrates_full_overscan_within_eight_frames() {
     rt.frame(0.0);
     assert_eq!(rt.core().commit.virtuals[path].range, 0..7);
     assert!(rt.core().commit.virtuals[path].has_deferred_overscan_fill());
-    drain_fill(&mut rt, 0, "fresh default unpinned fill");
-    assert_eq!(rt.core().commit.virtuals[path].range, 0..17);
+    drain_fill(&mut rt, 0, true, "fresh default unpinned fill");
+    assert_eq!(rt.core().commit.virtuals[path].range, 0..10);
 
-    // Mid-list jump: both sides cross buffer_floor with <= 6 rows remaining; continuing fill
-    // must still finish full ±2.0 vp overscan (48..77) within <= 8 total frames via Remount.
+    // Mid-list jump: continuing fill finishes full ±0.75 vp overscan (55..70) via Remount.
     rt.update_if(|_, tx| {
         tx.scroll_to_instant("scroll", 0.0, 1920.0);
         false
     });
     let anim_jump = rt.frame(1.0 / 120.0);
     assert!(anim_jump && rt.core().commit.virtuals[path].has_deferred_overscan_fill());
-    drain_fill(&mut rt, 1, "unpinned jump fill");
-    assert_eq!(rt.core().commit.virtuals[path].range, 48..77);
+    drain_fill(&mut rt, 1, true, "unpinned jump fill");
+    assert_eq!(rt.core().commit.virtuals[path].range, 55..70);
 
     // Maximum configured overscan (8.0 vp) scales the fill budget so hydration still completes
     // within <= 8 total frames without hitting FILL_FRAMES (12) / State::Waiting.
@@ -671,6 +677,6 @@ fn unpinned_deferred_fill_hydrates_full_overscan_within_eight_frames() {
     rt_wide.frame(0.0);
     assert_eq!(rt_wide.core().commit.virtuals[path].range, 0..7);
     assert!(rt_wide.core().commit.virtuals[path].has_deferred_overscan_fill());
-    drain_fill(&mut rt_wide, 0, "max 8.0 vp overscan fill");
+    drain_fill(&mut rt_wide, 0, false, "max 8.0 vp overscan fill");
     assert_eq!(rt_wide.core().commit.virtuals[path].range, 0..51);
 }

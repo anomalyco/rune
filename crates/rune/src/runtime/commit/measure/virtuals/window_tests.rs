@@ -110,9 +110,9 @@ fn frame0_prefix_bootstrap_preserves_total_extent_and_hydrates_on_virtual_fill()
     );
 
     let mut fill_frames = 0;
-    while rt.frame(1.0 / 120.0) {
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {
         fill_frames += 1;
-        assert!(fill_frames <= 12, "virtual_fill must settle promptly");
+        assert!(fill_frames <= 30, "virtual_fill must settle promptly");
     }
     let max_settled = rt.core().scroll.scrolls[&scroll_id].max;
     assert_eq!(
@@ -198,9 +198,9 @@ fn frame0_prefix_bootstrap_preserves_total_extent_and_hydrates_on_virtual_fill()
     );
 
     let mut g_frames = 0;
-    while rt_grid.frame(1.0 / 120.0) {
+    while rt_grid.frame(1.0 / 120.0) || rt_grid.wake_deadline().is_some() {
         g_frames += 1;
-        assert!(g_frames <= 12, "grid virtual_fill must settle promptly");
+        assert!(g_frames <= 30, "grid virtual_fill must settle promptly");
     }
     assert_eq!(
         rt_grid.core().commit.virtuals[g_path].keys.len(),
@@ -902,9 +902,9 @@ fn frame0_prefix_bootstrap_above_keep_mounted_cap_mounts_only_visible_rows() {
     );
 
     let mut fill_frames = 0;
-    while rt.frame(1.0 / 120.0) {
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {
         fill_frames += 1;
-        assert!(fill_frames <= 12, "virtual_fill must settle promptly");
+        assert!(fill_frames <= 30, "virtual_fill must settle promptly");
     }
     let v = &rt.core().commit.virtuals["vp/rows"];
     assert!(!v.has_unhydrated_prefix());

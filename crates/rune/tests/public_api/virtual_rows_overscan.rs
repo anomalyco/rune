@@ -73,21 +73,25 @@ fn run_table_scenario(overscan: Option<(f32, f32)>) -> (usize, usize, u64) {
 #[test]
 fn default_virtual_overscan_is_unchanged_and_opt_in_reduces_mounted_nodes() {
     let (def_rows, def_nodes, def_commits) = run_table_scenario(None);
-    let (explicit_def_rows, explicit_def_nodes, explicit_def_commits) = run_table_scenario(Some((2.0, 1.75)));
-    assert_eq!(def_rows, explicit_def_rows, "explicit (2.0, 1.75) matches omitted default rows");
-    assert_eq!(def_nodes, explicit_def_nodes, "explicit (2.0, 1.75) matches omitted default nodes");
-    assert_eq!(def_commits, explicit_def_commits, "explicit (2.0, 1.75) matches omitted default commits");
+    let (explicit_def_rows, explicit_def_nodes, explicit_def_commits) = run_table_scenario(Some((0.75, 0.35)));
+    assert_eq!(def_rows, explicit_def_rows, "explicit (0.75, 0.35) matches omitted default rows");
+    assert_eq!(def_nodes, explicit_def_nodes, "explicit (0.75, 0.35) matches omitted default nodes");
+    assert_eq!(def_commits, explicit_def_commits, "explicit (0.75, 0.35) matches omitted default commits");
 
+    let (wide_rows, wide_nodes, _) = run_table_scenario(Some((2.0, 1.75)));
     let (tight_rows, tight_nodes, tight_commits) = run_table_scenario(Some((0.5, 0.25)));
     let (zero_rows, zero_nodes, zero_commits) = run_table_scenario(Some((0.0, 0.0)));
 
     // 600 pt viewport / 22 pt row ~= 28 visible rows.
-    // Default mounts ~5 viewports (~136 rows); (0.5, 0.25) mounts ~2 viewports (~55 rows);
-    // (0.0, 0.0) mounts ~1 viewport (~28 rows).
-    assert!((130..=145).contains(&def_rows), "default rows={def_rows}");
+    // (2.0, 1.75) mounts ~5 viewports (~136 rows); default (0.75, 0.35) mounts ~2.5 viewports
+    // (~69 rows); (0.5, 0.25) mounts ~2 viewports (~55 rows); (0.0, 0.0) mounts ~1 viewport (~28 rows).
+    assert!((130..=145).contains(&wide_rows), "wide rows={wide_rows}");
+    assert!((64..=74).contains(&def_rows), "default rows={def_rows}");
     assert!((50..=62).contains(&tight_rows), "tight rows={tight_rows}");
     assert!((27..=30).contains(&zero_rows), "zero rows={zero_rows}");
-    assert!(tight_nodes < def_nodes / 2, "tight nodes ({tight_nodes}) must be under half of default ({def_nodes})");
+    assert!(tight_nodes < wide_nodes / 2, "tight nodes ({tight_nodes}) must be under half of wide ({wide_nodes})");
+    assert!(def_nodes < wide_nodes, "default nodes ({def_nodes}) must be fewer than wide ({wide_nodes})");
+    assert!(tight_nodes < def_nodes, "tight nodes ({tight_nodes}) must be fewer than default ({def_nodes})");
     assert!(zero_nodes < tight_nodes, "zero nodes ({zero_nodes}) must be fewer than tight ({tight_nodes})");
     assert!(tight_commits >= def_commits && tight_commits < 40, "tight commits={tight_commits}, def={def_commits}");
     assert!(zero_commits > tight_commits, "zero overscan commits on window edges: zero={zero_commits}, tight={tight_commits}");
@@ -187,7 +191,7 @@ fn memo_reuse_detects_virtual_overscan_changes() {
         rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with('r') && k[1..].bytes().all(|b| b.is_ascii_digit()))).count()
     };
     let default_rows = count_rows(&rt);
-    assert!(default_rows >= 45, "default mounts ~5 viewports (~50 rows), got {default_rows}");
+    assert!((24..=28).contains(&default_rows), "default mounts ~2.5 viewports (~26 rows), got {default_rows}");
 
     // Changing only virtual_overscan on the memo root must take effect immediately.
     rt.update(|s, _| {
@@ -240,7 +244,7 @@ fn eager_virtualize_also_respects_opt_in_virtual_overscan() {
 
     let def = measure(None);
     let tight = measure(Some((0.5, 0.25)));
-    assert!(def >= 45, "eager default mounts ~5 viewports, got {def}");
+    assert!((24..=28).contains(&def), "eager default mounts ~2.5 viewports (~26 rows), got {def}");
     assert!((18..=24).contains(&tight), "eager tight mounts ~2 viewports, got {tight}");
 }
 
@@ -865,19 +869,19 @@ fn pinned_region_memo_and_default_floor_follow_sibling_resize_in_same_commit() {
     }
 
     // Tall 50 pt rows: default 1200 pt floor clamps 400 pt and 300 pt to 24 rows (176..200) with no
-    // retry pass, while expanding to 500 pt mounts 30 rows (1500 pt, 170..200) in the same commit.
+    // retry pass, while expanding to 800 pt mounts 28 rows (1400 pt = 1.75 vp, 172..200) immediately.
     let tall_views = Rc::new(Cell::new(0));
     let mut tall = Runtime::new(
-        FloorApp { footer: 100.0, row_h: 50.0, views: Rc::clone(&tall_views) },
+        FloorApp { footer: 400.0, row_h: 50.0, views: Rc::clone(&tall_views) },
         floor_view,
-        (300.0, 500.0),
+        (300.0, 800.0),
         Env::new(false, 1.0),
     );
     settle_resize_frames(&mut tall);
     assert_eq!(mounted_row_window(&tall, "row-"), (400.0, 176..200));
 
     let calls_before = tall_views.get();
-    tall.update(|s, _| s.footer = 200.0);
+    tall.update(|s, _| s.footer = 500.0);
     tall.frame(0.0);
     assert_eq!(tall_views.get(), calls_before + 1, "clamped 1200 pt floor must skip retry pass");
     assert_eq!(mounted_row_window(&tall, "row-"), (300.0, 176..200));
@@ -888,22 +892,22 @@ fn pinned_region_memo_and_default_floor_follow_sibling_resize_in_same_commit() {
     tall.update(|_, _| {});
     tall.frame(0.0);
     assert_eq!(expanded, mounted_row_window(&tall, "row-"));
-    assert_eq!(expanded, (500.0, 170..200));
+    assert_eq!(expanded, (800.0, 172..200));
 
     // Compact 20 pt rows: default 32-row floor (640 pt) clamps 200 pt and 100 pt to 168..200, while
-    // expanding to 300 pt mounts 45 rows (900 pt, 155..200) in the same commit.
+    // expanding to 400 pt mounts 35 rows (700 pt = 1.75 vp, 165..200) in the same commit.
     let compact_views = Rc::new(Cell::new(0));
     let mut compact = Runtime::new(
-        FloorApp { footer: 100.0, row_h: 20.0, views: Rc::clone(&compact_views) },
+        FloorApp { footer: 200.0, row_h: 20.0, views: Rc::clone(&compact_views) },
         floor_view,
-        (300.0, 300.0),
+        (300.0, 400.0),
         Env::new(false, 1.0),
     );
     settle_resize_frames(&mut compact);
     assert_eq!(mounted_row_window(&compact, "row-"), (200.0, 168..200));
 
     let calls_before = compact_views.get();
-    compact.update(|s, _| s.footer = 200.0);
+    compact.update(|s, _| s.footer = 300.0);
     compact.frame(0.0);
     assert_eq!(compact_views.get(), calls_before + 1, "clamped 32-row floor must skip retry pass");
     assert_eq!(mounted_row_window(&compact, "row-"), (100.0, 168..200));
@@ -914,5 +918,5 @@ fn pinned_region_memo_and_default_floor_follow_sibling_resize_in_same_commit() {
     compact.update(|_, _| {});
     compact.frame(0.0);
     assert_eq!(expanded, mounted_row_window(&compact, "row-"));
-    assert_eq!(expanded, (300.0, 155..200));
+    assert_eq!(expanded, (400.0, 165..200));
 }

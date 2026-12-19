@@ -86,7 +86,7 @@ fn timeline_view(s: &Timeline, _: &mut Cx<Timeline>) -> El {
 fn timeline(count: usize) -> Runtime<Timeline> {
     let mut rt = Runtime::new(Timeline::new(count), timeline_view, (1280.0, 420.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
     BUILT_ROWS.set(0);
     rt
 }
@@ -139,7 +139,7 @@ fn cmd_a_and_select_all_text_over_55_virtual_rows_copy_every_row() {
     rt.use_clipboard(&clipboard);
 
     let mounted = rt.commit.virtuals["#0/scroll/timeline"].range.clone();
-    assert_eq!(mounted, 0..23, "55 rows in 1280x420 mounts 23 rows");
+    assert_eq!(mounted, 0..14, "55 rows in 1280x420 mounts 14 rows");
 
     let expected: String = (0..ROWS).map(row_expected).collect::<Vec<_>>().join("\n");
 
@@ -151,9 +151,9 @@ fn cmd_a_and_select_all_text_over_55_virtual_rows_copy_every_row() {
         "Cmd+A builds only the mounted window plus offscreen end row(s), built {}",
         BUILT_ROWS.get()
     );
-    assert_eq!(rt.commit.virtuals["#0/scroll/timeline"].range, 0..23, "mounted window unchanged");
+    assert_eq!(rt.commit.virtuals["#0/scroll/timeline"].range, 0..14, "mounted window unchanged");
     assert_eq!(find_path(&rt, "r0/head").selected.as_deref(), Some("Row 00 header"));
-    assert_eq!(find_path(&rt, "r22/head").selected.as_deref(), Some("Row 22 header"));
+    assert_eq!(find_path(&rt, "r13/head").selected.as_deref(), Some("Row 13 header"));
 
     command(&mut rt, 'c');
     assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(expected.as_str()));
@@ -311,14 +311,14 @@ fn dragging_selection_while_scrolling_across_virtual_rows_keeps_working() {
 #[test]
 fn tx_select_text_on_unbuilt_row_pins_and_applies_without_scrolling() {
     let mut rt = timeline(ROWS);
-    assert_eq!(rt.commit.virtuals["#0/scroll/timeline"].range, 0..23);
+    assert_eq!(rt.commit.virtuals["#0/scroll/timeline"].range, 0..14);
     assert!(!rt.elements().iter().any(|e| e.path.ends_with("r45/body")), "r45 starts unbuilt");
 
     rt.update(|_, tx| tx.select_text("r45/body", 0..12));
     tick(&mut rt);
 
     // Must not scroll or mount row 45 into the layout window.
-    assert_eq!(rt.commit.virtuals["#0/scroll/timeline"].range, 0..23, "did not scroll");
+    assert_eq!(rt.commit.virtuals["#0/scroll/timeline"].range, 0..14, "did not scroll");
     assert_eq!(rt.selected_text().as_deref(), Some("Message body"));
     assert_eq!(
         rt.text_selection(),

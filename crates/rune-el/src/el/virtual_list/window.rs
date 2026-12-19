@@ -137,16 +137,85 @@ impl VirtualList {
             .or_else(|| self.first_visible(offset, |_| true))
     }
 
+    /// `(before_vp, after_vp)` overscan multipliers around the viewport. Explicit
+    /// `overscan_override` stays symmetric; otherwise shifts to `(0.25, 1.0)` / `(1.0, 0.25)`
+    /// while `|last_scroll_vel| > FAST_SCROLL_VEL_VP * viewport`.
+    #[inline]
+    pub(super) fn overscan_sides_vp(&self) -> (f32, f32) {
+        if let Some((o, _)) = self.overscan_override {
+            return (o, o);
+        }
+        let (vp, vel) = (self.viewport, self.last_scroll_vel);
+        if vp.is_finite() && vp > 0.0 && vel.is_finite() {
+            let threshold = FAST_SCROLL_VEL_VP * vp;
+            if vel > threshold {
+                return (FAST_SCROLL_TRAILING, FAST_SCROLL_OVERSCAN);
+            }
+            if vel < -threshold {
+                return (FAST_SCROLL_OVERSCAN, FAST_SCROLL_TRAILING);
+            }
+        }
+        (OVERSCAN, OVERSCAN)
+    }
+
+    /// `(lo, hi)` logical point bounds of the overscan window around `offset`.
+    #[inline]
+    #[doc(hidden)] pub fn overscan_bounds(&self, offset: f64) -> (f64, f64) {
+        let vp = f64::from(self.viewport);
+        let (before_vp, after_vp) = self.overscan_sides_vp();
+        (offset - vp * f64::from(before_vp), offset + vp * (1.0 + f64::from(after_vp)))
+    }
+
+    #[inline]
+    fn edge_sides_vp(&self) -> (f32, f32) {
+        let edge = self.edge_vp();
+        if self.overscan_override.is_some() {
+            return (edge, edge);
+        }
+        let (before_vp, after_vp) = self.overscan_sides_vp();
+        let clamp = |side: f32| if side < OVERSCAN { edge.min(FAST_SCROLL_TRAILING_EDGE) } else { edge };
+        (clamp(before_vp), clamp(after_vp))
+    }
+
+    /// Whether an un-overridden, unpinned, indexed list already covers the viewport plus its
+    /// immediate `IDLE_OVERSCAN` (`0.5` vp) band (clamped to each side's active overscan) so only
+    /// the remaining offscreen overscan tail awaits lazy idle fill.
+    #[doc(hidden)] pub fn idle_overscan_covered(&self, offset: f64, pinned: bool) -> bool {
+        if self.overscan_override.is_some()
+            || !self.indexed
+            || pinned
+            || self.has_unhydrated_prefix()
+            || !self.viewport.is_finite()
+            || self.viewport <= 0.0
+        {
+            return false;
+        }
+        if self.row_count() == 0 {
+            return true;
+        }
+        if self.viewport_uncovered(offset, false) {
+            return false;
+        }
+        let passed = self.passed || self.passes_at(offset, false);
+        let offset = if self.nested && passed { offset } else { offset.min(self.camera_max_offset()) };
+        let (pad, vp) = (self.pad_start_f64(), f64::from(self.viewport));
+        let (before_vp, after_vp) = self.overscan_sides_vp();
+        let lo = offset - vp * f64::from(before_vp.min(IDLE_OVERSCAN));
+        let hi = offset + vp * (1.0 + f64::from(after_vp.min(IDLE_OVERSCAN)));
+        let want_start = self.extents.first_ending_after_with_pad(pad, lo);
+        let want_end = self.extents.first_starting_at_or_after_with_pad(pad, hi);
+        let cur = self.mounted_row_range();
+        cur.start <= want_start && cur.end >= want_end
+    }
+
     /// The rows within the overscan around `offset`: rows ending at or before its start go,
     /// rows starting before its end stay.
     #[doc(hidden)] pub fn overscan(&self, offset: f64) -> (usize, usize) {
         if self.keep_mounted_up_to != 0 && self.keeps_all_mounted() {
             return (0, self.row_count());
         }
-        let (pad, vp) = (self.pad_start_f64(), f64::from(self.viewport));
-        let overscan = f64::from(self.overscan_vp());
-        let lo = offset - vp * overscan;
-        let hi = offset + vp * (1.0 + overscan);
+        let pad = self.pad_start_f64();
+        let (lo, hi) = self.overscan_bounds(offset);
         let start = self.extents.first_ending_after_with_pad(pad, lo);
         (start, self.extents.first_starting_at_or_after_with_pad(pad, hi))
     }
@@ -209,10 +278,12 @@ impl VirtualList {
             }
         }
         let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
-        let edge = vp * f64::from(self.edge_vp());
+        let (before_edge_vp, after_edge_vp) = self.edge_sides_vp();
+        let top_edge = vp * f64::from(before_edge_vp);
+        let bot_edge = vp * f64::from(after_edge_vp);
         let top = pad + self.row_end(cur.start.min(rows));
-        (cur.start > 0 && offset < top + edge)
-            || (cur.end < rows && offset + vp > pad + self.prefix(cur.end) - edge)
+        (cur.start > 0 && offset < top + top_edge)
+            || (cur.end < rows && offset + vp > pad + self.prefix(cur.end) - bot_edge)
     }
 
     /// Whether the viewport at `offset` (or the end when `pinned`) reaches an unmounted row,

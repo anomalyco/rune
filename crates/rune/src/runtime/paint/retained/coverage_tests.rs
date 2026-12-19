@@ -594,8 +594,8 @@ fn descendant_virtual_list_strips_spacer_padding_and_blocks_pose_while_scroll_fa
     // Scroll mid-document so BOTH leading (`before > 0`) and trailing (`after > 0`) virtual
     // spacer paddings exist simultaneously.
     rt.update(|_, tx| tx.scroll_to_y("scroller", 3_000.0));
-    for _ in 0..16 {
-        if !rt.frame(1.0 / 60.0) {
+    for _ in 0..32 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }

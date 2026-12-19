@@ -2,6 +2,10 @@ use super::*;
 
 #[test]
 fn defaults_match_existing_constants() {
+    assert_eq!(OVERSCAN, 0.75);
+    assert_eq!(INDEXED_EDGE, 0.35);
+    assert_eq!(EAGER_EDGE, 0.25);
+    assert_eq!(MAX_OVERSCAN, 8.0);
     let mut v = VirtualList::default();
     assert_eq!(v.overscan_vp(), OVERSCAN);
     assert_eq!(v.edge_vp(), EAGER_EDGE);
@@ -60,13 +64,15 @@ fn custom_overscan_controls_mounted_range_edge_and_budget() {
 
     let offset = 200.0 * 20.0; // row 200 at top, 10 visible rows (200..210)
 
-    // Default (2.0, 1.75): 2 viewports either side = 5 viewports = 50 rows (180..230).
+    // Default (0.75, 0.35): 0.75 viewport (150 pt) either side -> rows 192..218 (26 rows).
     let mut def = make(None);
     def.select(offset, false, None);
-    assert_eq!(def.range, 180..230);
+    assert_eq!(def.range, 192..218);
     assert!(!def.needs_window(offset, false));
-    assert!(!def.needs_window(offset + 49.0, false));
-    assert!(def.needs_window(offset + 51.0, false), "default triggers after 0.25 vp (50 pt)");
+    assert!(!def.needs_window(offset + 89.0, false));
+    assert!(def.needs_window(offset + 91.0, false), "default triggers past 0.35 vp (70 pt) edge");
+    assert!(!def.needs_window(offset - 89.0, false));
+    assert!(def.needs_window(offset - 91.0, false));
 
     // Custom (0.5, 0.25): 0.5 viewport either side = 2 viewports = 20 rows (195..215).
     let mut tight = make(clamp_virtual_overscan(0.5, 0.25));
@@ -257,23 +263,23 @@ fn pinned_floor_caps_tall_rows_by_pixel_ceiling_while_keeping_compact_row_floor(
         v
     };
 
-    // 1) Tall 500 pt rows in an 800 pt viewport (default 2.0 vp overscan -> 2400 pt ceiling):
-    //    overscan covers rows 95..100 (5 rows = 2500 pt), so the floor pulls 0 extra rows.
+    // 1) Tall 500 pt rows in an 800 pt viewport (default 0.75 vp overscan -> 1400 pt ceiling):
+    //    overscan covers rows 97..100 (3 rows = 1500 pt), so the floor pulls 0 extra rows.
     let mut tall = make(800.0, 500.0, 0.0);
     tall.select(0.0, true, None);
-    assert_eq!(tall.range, 95..100, "500 pt rows must not mount 32 rows");
+    assert_eq!(tall.range, 97..100, "500 pt rows must not mount 32 rows");
     assert_eq!(tall.unfilled(0.0, true), 0);
     tall.range = 0..10;
-    assert_eq!(tall.unfilled(0.0, true), 5, "unfilled matches pixel-capped pinned window");
+    assert_eq!(tall.unfilled(0.0, true), 3, "unfilled matches pixel-capped pinned window");
 
-    // 2) Very tall 2000 pt rows with 12 pt gap in an 800 pt viewport: overscan covers 98..100
-    //    (2 rows = 4012 pt > 2400 pt ceiling).
+    // 2) Very tall 2000 pt rows with 12 pt gap in an 800 pt viewport: overscan covers 99..100
+    //    (1 row = 2000 pt > 1400 pt ceiling).
     let mut huge = make(800.0, 2000.0, 12.0);
     huge.select(0.0, true, None);
-    assert_eq!(huge.range, 98..100, "2000 pt rows must not mount 32 rows");
+    assert_eq!(huge.range, 99..100, "2000 pt rows must not mount 32 rows");
     assert_eq!(huge.unfilled(0.0, true), 0);
     huge.range = 0..10;
-    assert_eq!(huge.unfilled(0.0, true), 2);
+    assert_eq!(huge.unfilled(0.0, true), 1);
 
     // 3) Medium 50 pt rows in a 200 pt viewport: overscan covers 12 rows (600 pt); pixel floor
     //    ceiling is max(600, 1200) = 1200 pt -> caps at 24 rows (76..100) rather than 32 (1600 pt).
@@ -296,9 +302,10 @@ fn pinned_floor_caps_tall_rows_by_pixel_ceiling_while_keeping_compact_row_floor(
 #[test]
 fn pinned_fill_advances_at_least_one_row_per_frame_even_when_rows_exceed_budget() {
     // Viewport 600 pt -> PinnedFill budget = 0.5 * 600 = 300 pt, smaller than each 400 pt row.
-    // Default 2.0 vp overscan -> full_start = 95 (5 rows = 2000 pt > 1800 pt ceiling).
+    // Explicit 2.0 vp overscan -> full_start = 95 (5 rows = 2000 pt > 1800 pt ceiling).
     let mut v = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
     v.set_estimate(400.0);
+    v.set_overscan(clamp_virtual_overscan(2.0, 1.75));
     v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
 
     // Frame 1 (PinnedFirst): mounts visible (98..100) + 1 guard row (97) and marks Deferred.
@@ -342,6 +349,7 @@ fn pinned_fill_prospective_budget_stops_before_giant_row_and_tiny_viewport_uses_
     //    of mounting both in one frame; Frame 3 mounts row 94 (>= 1 row/frame guarantee).
     let mut v = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
     v.set_estimate(280.0);
+    v.set_overscan(clamp_virtual_overscan(2.0, 1.75));
     v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
     v.set_height("r94", 1500.0);
 
@@ -434,18 +442,18 @@ fn pinned_fill_rearms_when_final_batch_measures_shorter_than_estimate() {
 #[test]
 fn scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered() {
     // 1) Covered proactive scroll refill driven strictly by production `needs_window`:
-    //    600 pt viewport, 60 pt rows (10 visible rows/vp). Mounted 30..80 at offset 3000;
-    //    scrolling down 300 pt (offset 3300, visible 55..65) leaves 1.50 vp (900 pt >= 1.0 vp)
-    //    of overscan ahead while crossing INDEXED_EDGE (1.75 vp). Paced budget (0.15 * 600 = 90 pt)
-    //    mounts 1 row/frame across 3 `needs_window` frames instead of bursting all 5 rows at once.
+    //    600 pt viewport, 60 pt rows (10 visible rows/vp). Mounted 42..68 at offset 3000;
+    //    scrolling down 360 pt (offset 3360, visible 56..66) leaves 120 pt (>= 105 pt buffer_floor)
+    //    ahead while crossing INDEXED_EDGE (0.35 vp = 210 pt). Paced budget (0.15 * 600 = 90 pt)
+    //    mounts 1 row/frame across 2 `needs_window` frames instead of bursting all 6 rows at once.
     let mut v = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
     v.set_estimate(60.0);
     v.set_keys((0..200).map(|i| format!("r{i}")).collect(), 0, None);
     v.select(3000.0, false, None);
-    assert_eq!(v.range, 30..80);
+    assert_eq!(v.range, 42..68);
     v.commit_mounted();
 
-    let offset = 3300.0;
+    let offset = 3360.0;
     assert!(!v.viewport_uncovered(offset, false));
     let mut paced_ends = Vec::new();
     while v.needs_window(offset, false) {
@@ -456,7 +464,7 @@ fn scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered() {
         v.commit_mounted();
         assert!(paced_ends.len() <= 6, "covered refill must clear needs_window promptly");
     }
-    assert_eq!(paced_ends, vec![81, 82, 83], "covered refill paces 1 row/frame while needs_window holds");
+    assert_eq!(paced_ends, vec![69, 70], "covered refill paces 1 row/frame while needs_window holds");
 
     // 2) Uncovered jump: jumping to offset 7200 (visible 120..130) sets viewport_uncovered = true,
     //    so Scroll bursts to full INDEXED_BUDGET (0.5 vp = 300 pt = 5 rows/side) with zero blanking.
@@ -849,4 +857,50 @@ fn lazy_overscan_promotion_on_stationary_commit_keeps_mounted_bounded_without_id
     assert_eq!(tall.rebase_omissions(), (0.0, 200_000.0));
     tall.before_f64 = 150_000.0;
     assert_eq!(tall.rebase_omissions(), (150_000.0, 200_000.0));
+}
+
+#[test]
+fn adaptive_velocity_overscan_shifts_leading_and_never_oscillates_trailing() {
+    let mut v = VirtualList { viewport: 200.0, indexed: true, ..Default::default() };
+    v.set_estimate(20.0);
+    v.set_keys((0..500).map(|i| format!("r{i}")).collect(), 0, None);
+    let offset = 4_000.0;
+
+    // Stationary and at-threshold velocities remain symmetric (0.75, 0.75).
+    assert_eq!(v.overscan_bounds(offset), (offset - 150.0, offset + 350.0));
+    let gen0 = v.layout_gen();
+    v.set_scroll_vel(500.0);
+    assert_eq!(v.overscan_bounds(offset), (offset - 150.0, offset + 350.0));
+    assert_eq!(v.layout_gen(), gen0, "sub-threshold velocity does not bump layout_gen");
+
+    // Fast forward (> 2.5 * vp/s): trailing 0.25 vp (50 pt), leading 1.0 vp (200 pt).
+    v.set_scroll_vel(520.0);
+    assert_eq!(v.overscan_bounds(offset), (offset - 50.0, offset + 400.0));
+    assert_ne!(v.layout_gen(), gen0);
+    v.select(offset, false, None);
+    assert!(!v.needs_window(offset, false), "trailing edge must not immediately oscillate");
+
+    // Fast backward (< -2.5 * vp/s): leading 1.0 vp above, trailing 0.25 vp below.
+    v.set_scroll_vel(-520.0);
+    assert_eq!(v.overscan_bounds(offset), (offset - 200.0, offset + 250.0));
+    v.select(offset, false, None);
+    assert!(!v.needs_window(offset, false));
+
+    // Non-finite velocity and zero reset back to symmetric default overscan.
+    v.set_scroll_vel(f32::NAN);
+    assert_eq!(v.overscan_bounds(offset), (offset - 150.0, offset + 350.0));
+    v.set_scroll_vel(0.0);
+
+    // idle_overscan_covered reports true once visible + 0.5 vp (100 pt -> 195..215) is mounted.
+    v.place(200..210);
+    assert!(!v.idle_overscan_covered(offset, false));
+    v.place(195..215);
+    assert!(v.idle_overscan_covered(offset, false));
+    assert!(!v.idle_overscan_covered(offset, true), "pinned lists bypass lazy idle tail");
+
+    // Explicit overscan_override stays authoritative and disables velocity shift / idle tail.
+    v.set_overscan(clamp_virtual_overscan(0.5, 0.25));
+    v.set_scroll_vel(2_000.0);
+    assert_eq!(v.overscan_bounds(offset), (offset - 100.0, offset + 300.0));
+    assert!(!v.idle_overscan_covered(offset, false));
 }

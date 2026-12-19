@@ -3,6 +3,34 @@
 use super::*;
 use super::fill::{FillEffect, FillEvent};
 
+/// Returns the active main-axis scroll velocity (`pt/s`; positive increases offset) for `st`,
+/// or `0.0` once stationary.
+#[inline]
+#[doc(hidden)] pub fn scroll_axis_velocity(
+    st: Option<&crate::runtime::types::ScrollState>,
+    horizontal: bool,
+) -> f32 {
+    let Some(st) = st.filter(|s| s.moving()) else {
+        return 0.0;
+    };
+    if horizontal {
+        match st.x.motion {
+            crate::runtime::types::XMotion::Momentum(v)
+            | crate::runtime::types::XMotion::Glide { v, .. } => v,
+            crate::runtime::types::XMotion::Wheel(curve) => curve.velocity() as f32,
+            crate::runtime::types::XMotion::Rest => 0.0,
+        }
+    } else {
+        match st.mode {
+            crate::runtime::scroll::mode::ScrollMode::Momentum { v, .. }
+            | crate::runtime::scroll::mode::ScrollMode::Glide { v, .. } => v,
+            crate::runtime::scroll::mode::ScrollMode::Wheel { curve, .. } => curve.velocity() as f32,
+            crate::runtime::scroll::mode::ScrollMode::Rest(_)
+            | crate::runtime::scroll::mode::ScrollMode::Pinned(_) => 0.0,
+        }
+    }
+}
+
 /// Extends `v`'s trailing mounted window when actively expanding `.growth(...)` / `El::fold_glide`
 /// rows inside `v.range` still leave following rows inside the presented viewport plus overscan,
 /// even though settled target layout heights pushed them past `overscan(offset)`.
@@ -412,11 +440,27 @@ impl RuntimeCore {
         self.tree.note_drawn_rows(&self.paint.drawn, &mut self.commit.virtuals);
     }
 
-    #[doc(hidden)] pub fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+    fn wants_window_raw(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.needs_window(offset, pinned)
+    }
+
+    #[doc(hidden)] pub fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+        let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
+        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
+        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+        if !v.needs_window(offset, pinned) {
+            return false;
+        }
+        if self.commit.virtual_fill.is_idle_waiting_before(self.clock)
+            && !v.needs_mounted_window(offset, pinned)
+            && v.idle_overscan_covered(offset, pinned)
+        {
+            return false;
+        }
+        true
     }
 
     /// Whether any live virtual list still holds an unhydrated Frame-0 prefix key subset.
@@ -474,25 +518,34 @@ impl RuntimeCore {
     /// `VirtualFill::Lazy`); once hydrated, `Lazy` only wakes when its viewport is uncovered.
     fn wants_fill_frame(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         if v.has_unhydrated_prefix() {
-            return self.wants_window(path, v);
+            return self.wants_window_raw(path, v);
         }
         if v.fill_mode() == crate::el::VirtualFill::Lazy {
             self.viewport_uncovered(path, v)
         } else {
-            self.wants_window(path, v)
+            self.wants_window_raw(path, v)
         }
     }
 
-    /// Whether an index-built list wants its window moved, and whether one of those lists' own
-    /// viewports moved this frame. Another viewport's motion invalidates nothing here.
-    fn virtual_demand(&self) -> (bool, bool) {
-        let (mut wanted, mut moved) = (false, false);
+    /// Whether an index-built list wants its window moved, whether any demanding list's viewport
+    /// moved this frame, and whether every demanding list already covers its immediate idle band
+    /// (so only the deferred offscreen overscan tail remains).
+    fn virtual_demand(&self) -> (bool, bool, bool) {
+        let (mut wanted, mut moved, mut tail_only) = (false, false, true);
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             wanted = true;
-            moved |= self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
+            let is_moving = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
+            moved |= is_moving;
+            if tail_only {
+                let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+                tail_only = !is_moving
+                    && v.fill_mode() == crate::el::VirtualFill::Budgeted
+                    && !v.needs_mounted_window(offset, pinned)
+                    && v.idle_overscan_covered(offset, pinned);
+            }
         }
-        (wanted, moved)
+        (wanted, moved, wanted && tail_only)
     }
 
     /// Rows an index-built list still has to mount across the lists that want a window moved;
@@ -513,8 +566,14 @@ impl RuntimeCore {
     /// the unfilled range stops shrinking.
     #[doc(hidden)] pub fn virtual_filling_impl(&mut self) -> bool {
         let now = self.clock;
+        for v in self.commit.virtuals.values_mut() {
+            if v.overscan_override.is_none() {
+                let st = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id));
+                v.set_scroll_vel(scroll_axis_velocity(st, v.horizontal));
+            }
+        }
         let rows_draw = {
-            let (wanted, moved) = self.virtual_demand();
+            let (wanted, moved, tail_only) = self.virtual_demand();
             if !wanted {
                 self.commit.virtual_fill.step(FillEvent::Frame { now, wanted: false, missing: 0, moved: false });
                 false
@@ -522,8 +581,13 @@ impl RuntimeCore {
                 !self.commit.virtual_fill.step(FillEvent::Due { attempt, now }).is_empty()
             } else {
                 let missing = if self.commit.virtual_fill.at_bound() { self.virtual_unfilled() } else { 0 };
+                let event = if tail_only {
+                    FillEvent::IdleTail { now, missing }
+                } else {
+                    FillEvent::Frame { now, wanted, missing, moved }
+                };
                 let mut draw = false;
-                for effect in self.commit.virtual_fill.step(FillEvent::Frame { now, wanted, missing, moved }) {
+                for effect in self.commit.virtual_fill.step(event) {
                     match effect {
                         FillEffect::Draw => draw = true,
                         FillEffect::WakeAt(due) => self.wake_at(due),

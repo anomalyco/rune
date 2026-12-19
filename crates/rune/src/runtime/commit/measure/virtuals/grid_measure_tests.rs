@@ -372,7 +372,7 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
 
     let mut rt = Runtime::new((), view, (400.0, 280.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    while rt.frame(1.0 / 60.0) {}
+    while rt.frame(1.0 / 60.0) || rt.wake_deadline().is_some() {}
 
     // Resize from 280 -> 420 pt: mounted rows (0..30 = 840 pt) strictly cover the 420 pt viewport
     // (`viewport_uncovered == false`), while crossing the overscan threshold (`needs_window == true`),
@@ -403,11 +403,11 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
         .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
         .collect();
-    while rt.frame(1.0 / 60.0) {}
+    while rt.frame(1.0 / 60.0) || rt.wake_deadline().is_some() {}
 
     let mut fresh = Runtime::new((), view, (400.0, 420.0), Env::new(true, 1.0));
     fresh.frame(0.0);
-    while fresh.frame(1.0 / 60.0) {}
+    while fresh.frame(1.0 / 60.0) || fresh.wake_deadline().is_some() {}
 
     let resized_rows: Vec<_> = rt
         .tree

@@ -128,7 +128,7 @@ fn fixed(n: usize) -> Runtime<Vec<u32>> {
 /// Draws frames while the runtime asks for them, as an idle host does.
 fn until_idle<S: 'static>(rt: &mut Runtime<S>) -> usize {
     let mut frames = 0;
-    while rt.frame(1.0 / 120.0) {
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {
         frames += 1;
         assert!(frames < 60, "never rests");
     }
@@ -313,23 +313,23 @@ fn a_retry_pass_keeps_what_the_last_commit_showed() {
     let mut rt = fixed(1000);
     rt.wheel(150.0, 250.0, -10_000.0);
     until_idle(&mut rt);
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 180..230);
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 192..218);
     // Too small a step to move the window.
     rt.wheel(150.0, 250.0, -100.0);
     rt.frame(1.0 / 120.0);
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 180..230);
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 192..218);
     built();
-    // The first pass, at 10,100, leaves out rows 180 and 181. The rows it mounts collapse,
+    // The first pass, at 10,100, leaves out rows 192 and 193. The rows it mounts collapse,
     // which moves the reader's row up and leaves the viewport short, so a retry mounts from
-    // row 162 down, 180 and 181 among them.
-    for h in &mut rt.state[182..232] { *h = 1; }
+    // row 186 down, 192 and 193 among them.
+    for h in &mut rt.state[194..220] { *h = 1; }
     commit(&mut rt);
     let v = &rt.commit.virtuals()["#0/scroll/rows"];
-    assert_eq!(v.range.start, 162, "a retry isn't held to the per-frame budget");
+    assert_eq!(v.range.start, 186, "a retry isn't held to the per-frame budget");
     let now = built();
-    assert!(!now.contains(&180) && !now.contains(&181), "their memos stay: {now:?}");
+    assert!(!now.contains(&192) && !now.contains(&193), "their memos stay: {now:?}");
     assert!(now.len() < 120, "built {} rows", now.len());
-    assert!(!rt.commit.virtual_culled().iter().any(|p| p.ends_with("/r180") || p.ends_with("/r181")), "{:?}", rt.commit.virtual_culled());
+    assert!(!rt.commit.virtual_culled().iter().any(|p| p.ends_with("/r192") || p.ends_with("/r193")), "{:?}", rt.commit.virtual_culled());
 }
 
 #[test]
@@ -337,10 +337,10 @@ fn an_idle_window_mounts_all_its_overscan() {
     let mut rt = fixed(1000);
     assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..11, "the first commit mounts the viewport and its tight guard");
     until_idle(&mut rt);
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..30, "then the full overscan");
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..18, "then the full overscan");
     rt.wheel(150.0, 250.0, -10_000.0);
     let frames = until_idle(&mut rt);
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 180..230, "after {frames} frames");
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 192..218, "after {frames} frames");
     assert!(!rt.frame(1.0 / 120.0), "then it rests");
 }
 
@@ -394,14 +394,15 @@ fn a_first_showing_builds_its_viewport_not_the_window_times_overscan() {
     // The viewport's rows and tight guard, from its 350 points, not the
     // window's 500 times the full overscan.
     assert_eq!(first, (0..6).collect::<Vec<_>>());
-    // The rows' entrance outlasts the fill; the overscan fills within a few frames of it.
-    for frame in 1..=6 {
-        rt.frame(1.0 / 120.0);
+    // The rows' entrance outlasts the fill; drain including the lazy idle tail wake.
+    for frame in 1..=24 {
+        let anim = rt.frame(1.0 / 120.0);
         assert_covered(&rt, &format!("frame {frame}"));
+        if !anim && rt.wake_deadline().is_none() { break; }
     }
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..15, "then full 2.0 vp overscan completes within 6 frames");
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..9, "then full 0.75 vp overscan completes");
     assert!(!rt.commit.virtuals()["#0/scroll/rows"].has_deferred_overscan_fill());
-    assert_eq!(built(), (6..15).collect::<Vec<_>>(), "building only rows new to it");
+    assert_eq!(built(), (6..9).collect::<Vec<_>>(), "building only rows new to it");
 }
 
 /// A header that takes less than its height (a negative margin) makes the first showing's

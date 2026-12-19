@@ -688,6 +688,7 @@ impl VirtualList {
         self.anchor_offset = None;
         self.clear_reported_visible();
         self.mounted = None;
+        self.last_scroll_vel = 0.0;
         self.overscan_fill = OverscanFill::Settled;
         self.instant_pose_fill = false;
         self.keys_gen = self.keys_gen.wrapping_add(1);

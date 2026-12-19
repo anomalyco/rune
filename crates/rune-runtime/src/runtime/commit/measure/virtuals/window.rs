@@ -37,6 +37,11 @@ impl Measurement<'_> {
         } else {
             old_scroll.map_or(0.0, |s| s.offset)
         };
+        let scroll_vel = if self.pass.trusts_estimates() {
+            virtual_list::window::scroll_axis_velocity(old_scroll, horizontal)
+        } else {
+            0.0
+        };
         // A new viewport has no size yet: its bound from the tree, else the window's.
         let first = if horizontal {
             if scroll_bound_w.is_finite() { scroll_bound_w } else { self.viewport.0 }
@@ -175,6 +180,9 @@ impl Measurement<'_> {
         v.anchor_off_top = !v.no_anchor && (el.cold.scroll_edges.anchor_off_top() || scroll_anchor_off_top);
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
+        if self.pass.trusts_estimates() && v.overscan_override.is_none() {
+            v.set_scroll_vel(scroll_vel);
+        }
         let keep_changed = v.set_keep_mounted_up_to(el.cold.virtual_keep_mounted_up_to);
         let fill_changed = v.set_fill_mode(el.cold.virtual_fill);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());

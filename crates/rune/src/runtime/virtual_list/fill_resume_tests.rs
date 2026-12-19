@@ -36,7 +36,7 @@ fn thinning_view(s: &Thinning, _: &mut Cx<Thinning>) -> El {
     let builds = s.builds.clone();
     let count = if s.short { 3 } else { ROWS };
     let list = col().key("scroll").w(300.0).h(VIEWPORT).scroll(ScrollSpec { stick_bottom: false }).child(
-        col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+        col().key("rows").w_full().growth(GrowthSpec::default()).virtual_overscan(2.0, 1.75).virtual_rows(
             count,
             ROW_H,
             |_: &Thinning, i| format!("r{i}").into(),

@@ -705,15 +705,11 @@ fn table_virtual_overscan_forwards_and_reduces_mounted_nodes() {
             (500.0, 300.0),
             Env::new(true, 1.0),
         );
-        for _ in 0..30 {
-            if !rt.frame(1.0 / 60.0) { break; }
-        }
+        settle(&mut rt, 1.0 / 60.0, 30);
         rt.update(|_, tx| {
             tx.scroll_to_instant("table/viewport", 0.0, 2_500.0 * 28.0);
         });
-        for _ in 0..80 {
-            if !rt.frame(1.0 / 60.0) { break; }
-        }
+        settle(&mut rt, 1.0 / 60.0, 80);
         assert!(!rt.frame(1.0 / 60.0), "table overscan={overscan:?} must settle idle");
         // Body rows have role "row" excluding the single "header" row.
         let body_rows = rt.elements().into_iter().filter(|e| e.role == "row" && e.key.as_deref() != Some("header")).count();
@@ -722,14 +718,17 @@ fn table_virtual_overscan_forwards_and_reduces_mounted_nodes() {
     };
 
     let (_, def_rows, def_nodes) = run(None);
-    let (_, explicit_rows, explicit_nodes) = run(Some((2.0, 1.75)));
-    assert_eq!(def_rows, explicit_rows, "explicit (2.0, 1.75) matches default table");
-    assert_eq!(def_nodes, explicit_nodes, "explicit (2.0, 1.75) matches default table nodes");
+    let (_, explicit_rows, explicit_nodes) = run(Some((0.75, 0.35)));
+    assert_eq!(def_rows, explicit_rows, "explicit (0.75, 0.35) matches default table");
+    assert_eq!(def_nodes, explicit_nodes, "explicit (0.75, 0.35) matches default table nodes");
 
+    let (_, wide_rows, wide_nodes) = run(Some((2.0, 1.75)));
     let (mut rt_tight, tight_rows, tight_nodes) = run(Some((0.5, 0.25)));
     let (_, zero_rows, zero_nodes) = run(Some((0.0, 0.0)));
-    assert!(tight_rows < def_rows / 2, "tight ({tight_rows}) must mount under half of default ({def_rows})");
-    assert!(tight_nodes < def_nodes / 2, "tight nodes ({tight_nodes}) must be under half of default ({def_nodes})");
+    assert!(tight_rows < wide_rows / 2, "tight ({tight_rows}) must mount under half of wide ({wide_rows})");
+    assert!(tight_nodes < wide_nodes / 2, "tight nodes ({tight_nodes}) must be under half of wide ({wide_nodes})");
+    assert!(def_rows < wide_rows && def_nodes < wide_nodes, "default ({def_rows}/{def_nodes}) under wide ({wide_rows}/{wide_nodes})");
+    assert!(tight_rows < def_rows && tight_nodes < def_nodes, "tight ({tight_rows}/{tight_nodes}) under default ({def_rows}/{def_nodes})");
     assert!(zero_rows < tight_rows, "zero ({zero_rows}) mounts fewer rows than tight ({tight_rows})");
     assert!(zero_nodes < tight_nodes, "zero nodes ({zero_nodes}) fewer than tight ({tight_nodes})");
 

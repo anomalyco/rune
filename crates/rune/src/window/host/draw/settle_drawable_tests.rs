@@ -140,6 +140,7 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
                 .key("rows")
                 .w_full()
                 .growth(GrowthSpec::default())
+                .virtual_overscan(2.0, 1.75)
                 .virtual_fill(VirtualFill::Budgeted)
                 .virtual_rows(
                     keys.len(),

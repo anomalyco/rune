@@ -1,5 +1,5 @@
 //! The fill machine against origin/dev's counter, and the wait that resumes a starved fill.
-use super::{FILL_FRAMES, Fill, FillEffect, FillEvent, RESUME_LIMIT, State};
+use super::{FILL_FRAMES, Fill, FillEffect, FillEvent, IDLE_FILL_DELAY, RESUME_LIMIT, State};
 use crate::machine::{Attempt, Effects};
 
 /// origin/dev's `Runtime::virtual_filling`, transcribed as it was: `Runtime.virtual_fill: u32`
@@ -226,4 +226,40 @@ fn a_moved_viewport_starts_the_fill_again() {
     let effects: Effects<FillEffect> = fill.step(FillEvent::Frame { now: now + 2.0, wanted: true, missing: 8, moved: true });
     assert!(effects.into_iter().any(|e| e == FillEffect::Draw), "a scroll starts it again");
     assert!(matches!(fill.state(), State::Filling { frames: 1, resumes: 0, .. }), "{:?}", fill.state());
+}
+
+#[test]
+fn idle_tail_arms_quiet_wake_once_and_falls_back_to_bound_if_unfilled() {
+    let mut fill = Fill::default();
+    let fx = fill.step(FillEvent::IdleTail { now: 1.0, missing: 0 });
+    assert_eq!(fx.into_iter().collect::<Vec<_>>(), vec![FillEffect::WakeAt(1.0 + IDLE_FILL_DELAY)]);
+    assert!(fill.is_idle_waiting_before(1.05));
+    assert!(!fill.is_idle_waiting_before(1.0 + IDLE_FILL_DELAY));
+    assert!(fill.step(FillEvent::IdleTail { now: 1.05, missing: 0 }).is_empty());
+
+    // Urgent demand preempts IdleWaiting immediately.
+    let fx = fill.step(FillEvent::Frame { now: 1.05, wanted: true, missing: 0, moved: false });
+    assert!(fx.into_iter().any(|e| e == FillEffect::Draw));
+    assert!(!fill.is_idle_waiting_before(1.05));
+
+    // Once IdleWaiting fires Due, remaining IdleTail ticks finish under FILL_FRAMES and stall.
+    let fx = fill.step(FillEvent::IdleTail { now: 2.0, missing: 0 });
+    let due = match fx.into_iter().next() {
+        Some(FillEffect::WakeAt(d)) => d,
+        other => panic!("expected WakeAt, got {other:?}"),
+    };
+    let attempt = fill.wake(due).expect("due attempt");
+    assert!(fill.step(FillEvent::Due { attempt, now: due }).into_iter().any(|e| e == FillEffect::Draw));
+    for _ in 0..FILL_FRAMES + 1 {
+        let _ = fill.step(FillEvent::IdleTail { now: due, missing: 4 });
+    }
+    assert!(matches!(fill.state(), State::Waiting { .. }), "{:?}", fill.state());
+
+    // Settling clears idle_woke so a later run can defer its tail again.
+    assert!(fill.step(FillEvent::Frame { now: due, wanted: false, missing: 0, moved: false }).is_empty());
+    assert_eq!(fill.state(), State::Idle);
+    assert!(matches!(
+        fill.step(FillEvent::IdleTail { now: due + 1.0, missing: 0 }).into_iter().next(),
+        Some(FillEffect::WakeAt(_))
+    ));
 }

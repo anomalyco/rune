@@ -30,7 +30,7 @@ fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
 
     let mut rt = Runtime::new((), view, (320.0, 224.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
 
     // Warm up scratch capacity past both upper and lower OVERSCAN buffers so mounted row count stabilizes.
     rt.update(|_, tx| {
@@ -42,7 +42,7 @@ fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
         rt.wheel(160.0, 112.0, -84.0);
         rt.frame(1.0 / 120.0);
     }
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
     let spine_buf0 = (
         rt.commit.memo_reuse.remount_spine.as_ptr(),
         rt.commit.memo_reuse.remount_spine.capacity(),
@@ -111,7 +111,7 @@ fn remount_growth_reserves_spine_and_old_to_new_for_post_emit_node_count() {
 
     let mut rt = Runtime::new((), view, (320.0, 224.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    while rt.frame(1.0 / 120.0) {}
+    while rt.frame(1.0 / 120.0) || rt.wake_deadline().is_some() {}
 
     // Jump from y=0 (lower overscan only) into the middle (both upper and lower overscan), growing
     // post-emit `nodes.len()` past `old_len` in a single remount.

@@ -27,7 +27,7 @@ const FULL_SCAN_LIMIT: usize = 128;
 /// live scroll offset or anchor is available.
 const DIRECT_MOUNTED_SAMPLE_CAP: usize = 1024;
 /// Default `El::virtual_overscan` viewport multiplier when [`Table::virtual_overscan`] is unset.
-pub(super) const DEFAULT_OVERSCAN: f32 = 2.0;
+pub(super) const DEFAULT_OVERSCAN: f32 = 0.75;
 /// Maximum `El::virtual_overscan` viewport multiplier (matching `rune`'s `MAX_OVERSCAN`).
 const MAX_OVERSCAN: f32 = 8.0;
 /// Hard cap on `row_id` probes while resolving a live virtual-list anchor key back to its index.
