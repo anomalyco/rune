@@ -191,11 +191,8 @@ fn retained_splice_coalesces_ten_thousand_keyed_siblings_to_constant_spans() {
                 2,
                 "count={count} step={step}: expected 2 reused spans (O(1)), not O(count)"
             );
-            assert_eq!(
-                rt_iso.core().commit.memo_reuse.last_reused_nodes,
-                count + 2,
-                "count={count} step={step}: all untouched nodes must remain reused"
-            );
+            // In-place retained splice keeps nodes in place without copying via `memo_reuse`.
+            assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_nodes, 0, "count={count} step={step}");
             assert_eq!(
                 rt_iso.core().paint.keep.or_init().check_mismatches,
                 0,
@@ -357,11 +354,7 @@ fn retained_splice_preserves_256_sibling_bounds_threshold() {
                 2,
                 "{label}: expected 2 coalesced spans"
             );
-            assert_eq!(
-                rt.core().commit.memo_reuse.last_reused_nodes,
-                count + 2,
-                "{label}"
-            );
+            assert_eq!(rt.core().commit.memo_reuse.last_reused_nodes, 0, "{label}");
         } else {
             assert_eq!(rt.retained_stats().splices, 0, "{label}: expected fallback");
             assert_eq!(
@@ -738,7 +731,7 @@ fn retained_splice_coalesces_after_sibling_key_change_without_barrier() {
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
     // Same-size in-place retained splice emits `[0..start)` and `[end..old_len)`.
     assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_spans, 2);
-    assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_nodes, 11);
+    assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_nodes, 0);
     assert_eq!(rt_iso.core().paint.keep.or_init().check_mismatches, 0);
     assert_tree_parity(&rt_iso, &rt_full, true, "renamed-keyed-sibling");
 }

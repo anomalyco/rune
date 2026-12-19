@@ -65,12 +65,12 @@ fn assert_instances_bit_identical(
 }
 
 fn settle_fresh_frames<S: 'static>(rt: &mut Runtime<S>) {
-    if rt.frame(0.0) {
-        for _ in 0..12 {
-            if !rt.frame(1.0 / 60.0) {
-                break;
-            }
+    let mut more = rt.frame(0.0);
+    for _ in 0..40 {
+        if !more && rt.wake_deadline().is_none() {
+            break;
         }
+        more = rt.frame(1.0 / 60.0);
     }
 }
 
