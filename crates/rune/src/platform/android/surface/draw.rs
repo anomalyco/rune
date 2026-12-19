@@ -33,8 +33,8 @@ use super::telemetry::{
     stage_touch_drawn, store_submit_nanos, use_encoder_gpu_timer,
 };
 use super::{
-    AcquireOutcome, AndroidSurface, acquire_guarded, android_frame_is_unchanged,
-    can_offload_surface_present, can_skip_unchanged_before_acquire,
+    AcquireOutcome, AndroidSurface, ChoreographerTarget, acquire_guarded,
+    android_frame_is_unchanged, can_offload_surface_present, can_skip_unchanged_before_acquire,
 };
 
 struct PreparedPageFrame {
@@ -62,7 +62,7 @@ impl AndroidSurface {
         damage: &mut EmbedDamage,
         clock: &mut FrameClock,
         page: &mut dyn AndroidDrawTarget,
-        target: Option<Instant>,
+        target: ChoreographerTarget,
         refresh_hz: Option<f64>,
         capture_sink: crate::frame::capture::ReplySink,
         frame_reports: &mut FrameReports,
@@ -79,6 +79,7 @@ impl AndroidSurface {
         let saved_attempt = frame_scope.saved_attempt();
         if frame_reports.wanted() {
             frame_reports.set_refresh(refresh_hz);
+            frame_reports.set_pacing_code(target.pacing_code());
         }
 
         let summary = {
@@ -378,7 +379,7 @@ struct PageDraw<'a> {
     gpu_telemetry: &'a mut Option<Box<AndroidGpuTelemetry>>,
     touch_latency: &'a mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
     frame_scope: FrameStageScope,
-    target: Option<Instant>,
+    target: ChoreographerTarget,
     t0: Option<Instant>,
     acquire_dur: Duration,
     armed_present_id: Option<u32>,
@@ -494,7 +495,7 @@ impl FrameHost for PageDraw<'_> {
             if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.clear_pending(); }
             let _ = harvest_and_deliver_display_timings(&self.surface.display_timing, can_harvest, surf_ref, None);
         }
-        self.frame_reports.unchanged(self.target);
+        self.frame_reports.unchanged(self.target.expected_present);
     }
 
     #[inline]
@@ -539,7 +540,7 @@ impl FrameHost for PageDraw<'_> {
         latch_touch_latency(self.touch_latency, self.frame_reports);
         let started = crate::time::now();
         self.t0 = Some(started);
-        let frame_time = self.target.unwrap_or(started);
+        let frame_time = self.target.frame_start.unwrap_or(started);
         let compositing = self.compositor_animating();
         let clock = &mut *self.clock;
         let mut stepped = (false, 0.0, 0.0);
@@ -560,7 +561,7 @@ impl FrameHost for PageDraw<'_> {
             animating,
             dt,
             update_ms,
-            presents_at: self.target,
+            presents_at: self.target.expected_present,
         }
     }
 

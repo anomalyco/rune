@@ -22,7 +22,7 @@ use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::selection_jni;
 use crate::platform::android::share::{self, ShareRequest};
 use crate::platform::android::stack::{BackOutcome, DrawTopOutcome};
-use crate::platform::android::surface::AndroidSurface;
+use crate::platform::android::surface::{AndroidSurface, ChoreographerTarget};
 use crate::platform::android::a11y;
 
 use super::ime::PendingImeCalls;
@@ -165,7 +165,7 @@ pub(super) fn dispatch(
     event: Event,
     pending_window: *mut rune_core::android_ffi::ANativeWindow,
 ) -> bool {
-    dispatch_with_target(env, view_obj, event, pending_window, None)
+    dispatch_with_target(env, view_obj, event, pending_window, ChoreographerTarget::default())
 }
 
 pub(super) fn dispatch_with_target(
@@ -173,7 +173,7 @@ pub(super) fn dispatch_with_target(
     view_obj: jobject,
     event: Event,
     pending_window: *mut rune_core::android_ffi::ANativeWindow,
-    frame_target: Option<crate::time::Instant>,
+    frame_target: ChoreographerTarget,
 ) -> bool {
     let mut consumed_back = false;
     let mut pending_window = PendingWindowGuard(pending_window);

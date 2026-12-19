@@ -525,38 +525,6 @@ fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
 }
 
 #[test]
-fn android_choreographer_lag_anchors_frame_target_within_bounds() {
-    use super::{MAX_CHOREOGRAPHER_LAG_NANOS, MAX_CHOREOGRAPHER_LEAD_NANOS, frame_target_from_lag_nanos};
-    use std::time::Duration;
-
-    let base = crate::time::now();
-    let now = base + Duration::from_secs(1);
-
-    assert_eq!(frame_target_from_lag_nanos(now, 0), None);
-    assert_eq!(
-        frame_target_from_lag_nanos(now, 1_500_000),
-        Some(now - Duration::from_nanos(1_500_000)),
-    );
-    assert_eq!(
-        frame_target_from_lag_nanos(now, MAX_CHOREOGRAPHER_LAG_NANOS),
-        Some(now - Duration::from_nanos(MAX_CHOREOGRAPHER_LAG_NANOS as u64)),
-    );
-    assert_eq!(frame_target_from_lag_nanos(now, MAX_CHOREOGRAPHER_LAG_NANOS + 1), None);
-
-    assert_eq!(
-        frame_target_from_lag_nanos(now, -2_000_000),
-        Some(now + Duration::from_nanos(2_000_000)),
-    );
-    assert_eq!(
-        frame_target_from_lag_nanos(now, -MAX_CHOREOGRAPHER_LEAD_NANOS),
-        Some(now + Duration::from_nanos(MAX_CHOREOGRAPHER_LEAD_NANOS as u64)),
-    );
-    assert_eq!(frame_target_from_lag_nanos(now, -MAX_CHOREOGRAPHER_LEAD_NANOS - 1), None);
-    assert_eq!(frame_target_from_lag_nanos(now, i64::MIN), None);
-    assert_eq!(frame_target_from_lag_nanos(now, i64::MAX), None);
-}
-
-#[test]
 fn select_android_gpu_and_surface_configured_falls_back_to_gl_after_vulkan_configure_oom() {
     let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let active_surfaces = std::rc::Rc::new(std::cell::Cell::new(0usize));

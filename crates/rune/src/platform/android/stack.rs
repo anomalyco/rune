@@ -36,7 +36,7 @@ use super::picker::{PickAnswer, PickStep};
 use super::presence::PresenceStep;
 use super::share::{ShareRequest, ShareStep};
 #[cfg(target_os = "android")]
-use super::surface::AndroidSurface;
+use super::surface::{AndroidSurface, ChoreographerTarget};
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 pub(crate) mod inspect;
@@ -679,7 +679,7 @@ impl PageStack {
     pub(crate) fn draw_top(
         &mut self,
         surface: &mut AndroidSurface,
-        target: Option<crate::time::Instant>,
+        target: ChoreographerTarget,
     ) -> DrawTopOutcome {
         if self.render_fallback.is_failed() {
             return DrawTopOutcome::None;
