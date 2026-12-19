@@ -2,6 +2,11 @@
 //! mask, per node index, from its stack's tracks.
 use super::*;
 
+#[inline]
+fn settled_top_tol(y: f64, top_rel: f64) -> f32 {
+    (1e-3_f32).max((y.abs().max(top_rel.abs()) as f32) * (8.0 * f32::EPSILON))
+}
+
 /// Split-borrow variant of [`RuntimeCore::virtual_growth_origin`] for callers holding `&mut rt.paint`.
 #[inline]
 #[doc(hidden)] pub fn virtual_growth_origin_in(
@@ -185,10 +190,10 @@ impl RuntimeCore {
             }
             self.paint.ensure_growth_rows(n_nodes);
             // Rows live in the list's scene space: layout less `scene_before`.
-            let (origin, scene_before) = self.commit.virtuals
+            let scene_before = self.commit.virtuals
                 .get(self.tree.node(ci).path.as_str())
                 .filter(|v| v.uses_growth_rows())
-                .map_or((0.0, 0.0), |v| (v.before_f64, v.scene_before()));
+                .map_or(0.0, |v| v.scene_before());
             // `v.scene_origin()` stays out of `f32` `row_dy[ci]` so small animated row shifts are not
             // swallowed at large offsets; `scroll_pose::apply_row_dy` adds `virtual_origin` in `f64`.
             let mut y = f64::from(stack.pad_top) - scene_before;
@@ -221,7 +226,7 @@ impl RuntimeCore {
                     any_row_unsettled |= row_unsettled;
                     let diff64 = cur - top_rel;
                     let diff = diff64 as f32;
-                    if !(settled_prefix && origin != 0.0 && diff.abs() <= 1e-3) {
+                    if !(settled_prefix && diff.abs() <= settled_top_tol(cur, top_rel)) {
                         self.paint.row_dy[ri] += diff;
                         if diff64 != 0.0 || !self.paint.row_dy_exact.is_empty() {
                             self.paint.ensure_row_phases(n_nodes);
@@ -576,10 +581,10 @@ impl RuntimeCore {
         if (cp.rect.h - c_layout_h).abs() > 1e-4 {
             return false;
         }
-        let (origin, scene_before) = self.commit.virtuals
+        let scene_before = self.commit.virtuals
             .get(cn.path.as_str())
             .filter(|v| v.uses_growth_rows())
-            .map_or((0.0, 0.0), |v| (v.before_f64, v.scene_before()));
+            .map_or(0.0, |v| v.scene_before());
         if scene_before != 0.0
             && (crate::runtime::paint::state::own_paints(cn) > 0
                 || cn.vis.clip.is_some()
@@ -633,7 +638,7 @@ impl RuntimeCore {
             }
             let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
             let diff = (y - top_rel) as f32;
-            if diff != 0.0 && !(origin != 0.0 && diff.abs() <= 1e-3) {
+            if diff.abs() > settled_top_tol(y, top_rel) {
                 return false;
             }
             let rel_y = f64::from(rp.rect.y) - f64::from(cp.rect.y);

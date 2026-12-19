@@ -1,6 +1,6 @@
 //! Marks nodes affected by focus, link interaction, or lifted painting.
 
-use super::{NodeId, PaintKeep, RuntimeCore, SCAN_LIFTED_EXCL, SCAN_MOVED};
+use super::{NodeId, PaintKeep, RuntimeCore, SCAN_DYNAMIC_EXCL, SCAN_LIFTED_EXCL, SCAN_MOVED, state};
 use crate::runtime::paint::PaintSlotExt;
 
 /// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
@@ -166,4 +166,175 @@ use crate::runtime::paint::PaintSlotExt;
             k.scan_flags[p] |= SCAN_LIFTED_EXCL;
         }
     }
+}
+
+/// Marks every strict ancestor (stopping before the nearest vertical scroll viewport) of any node
+/// with non-zero `row_dy_exact` or `row_phase_pt` in `SCAN_DYNAMIC_EXCL`, so a wrapper above a
+/// row carrying exact sub-pixel growth pose is never copied as a whole subtree while the row
+/// itself stays eligible when its own keys match.
+///
+/// Must run before any other `SCAN_DYNAMIC_EXCL` writer in `prepare_scan_ctx` so stopping on an
+/// already-set `SCAN_DYNAMIC_EXCL` bit stays exact and `O(N)`.
+pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
+    let state::PaintState { row_dy_exact, row_phase_pt, keep, .. } = &mut rt.paint;
+    if row_dy_exact.is_empty() && row_phase_pt.is_empty() {
+        return;
+    }
+    let nodes = &rt.tree.nodes;
+    let scan_flags = &mut keep.or_insert().scan_flags;
+    let n = nodes.len().min(scan_flags.len());
+    let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
+    for j in 0..limit {
+        let has_dy = row_dy_exact.get(j).copied().unwrap_or(0.0) != 0.0;
+        let has_phase = row_phase_pt.get(j).copied().unwrap_or(0.0) != 0.0;
+        if !has_dy && !has_phase {
+            continue;
+        }
+        let mut cur = nodes[j].parent();
+        while let Some(p) = cur {
+            if nodes[p].scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
+                break;
+            }
+            scan_flags[p] |= SCAN_DYNAMIC_EXCL;
+            cur = nodes[p].parent();
+        }
+    }
+}
+
+/// Exact predicate mirror of [`mark_row_pose_ancestors`] used by `dynamic_ok` (and by
+/// `own_and_keep`'s debug consistency check): returns `true` iff `i` is not a vertical scroll
+/// viewport and has a strict descendant `j` with non-zero `row_dy_exact` or `row_phase_pt`
+/// without crossing any intermediate vertical scroll viewport.
+pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
+    let row_dy_exact = &rt.paint.row_dy_exact;
+    let row_phase_pt = &rt.paint.row_phase_pt;
+    if row_dy_exact.is_empty() && row_phase_pt.is_empty() {
+        return false;
+    }
+    let nodes = &rt.tree.nodes;
+    if nodes[i].scroll.is_some() {
+        return false;
+    }
+    let limit = nodes.len().min(row_dy_exact.len().max(row_phase_pt.len()));
+    let mut skip_scroll: Option<usize> = None;
+    for j in i + 1..limit {
+        let Some(p) = nodes[j].parent() else { break };
+        if p < i {
+            break;
+        }
+        if let Some(s) = skip_scroll {
+            if p >= s {
+                continue;
+            }
+            skip_scroll = None;
+        }
+        if row_dy_exact.get(j).copied().unwrap_or(0.0) != 0.0
+            || row_phase_pt.get(j).copied().unwrap_or(0.0) != 0.0
+        {
+            return true;
+        }
+        if nodes[j].scroll.is_some() {
+            skip_scroll = Some(j);
+        }
+    }
+    false
+}
+
+/// Releases excess scratch and cache capacity on `PaintState` when a window or overlay rests.
+impl PaintStateKeepScanExt for state::PaintState {
+    #[inline]
+    fn idle_paint_state_ready(&self) -> bool {
+        self.keep.get().is_none_or(|keep| keep.moved.is_empty())
+            && self.idle_paint_state_ready_ignoring_moved()
+    }
+
+    #[inline]
+    fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
+        (self.keep.get().is_none_or(|keep| !keep.off_once)
+            || self.fast.get().is_some_and(|fast| fast.headless_step && fast.headless_geom_only))
+            && self.paint_rank.is_none()
+            && self.layer_motion_blurs.is_empty()
+            && self
+                .element_shaders
+                .iter()
+                .all(|d| d.textures.iter().all(|t| t.page.is_none()))
+            && self.scale_frame.is_none()
+            && self.pixel_snap.get().is_none_or(|snap| !snap.easing())
+    }
+
+    #[inline]
+    fn material_flags_bits(&self) -> u8 {
+        #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
+        let acrylic = (self.windows_acrylic_materials as u8) << 2;
+        #[cfg(not(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material"))))]
+        let acrylic = 0;
+        (self.native_materials as u8)
+            | ((self.wayland_blur_materials as u8) << 1)
+            | acrylic
+            | ((self.native_dot_cycles as u8) << 3)
+            | ((self.suppress_under_punch as u8) << 4)
+    }
+
+    /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
+    #[inline]
+    fn keep_off_once(&self) -> bool {
+        self.keep.get().is_some_and(|keep| keep.off_once)
+    }
+
+    /// Advances `PaintKeep::frame` without clearing `drawn_rect_wrote`, preserving
+    /// `layout_settle_pending()` across same-frame Hold -> Live fallback repaints.
+    #[inline]
+    fn advance_keep_frame(&mut self) {
+        self.keep.or_insert().frame += 1;
+    }
+
+    #[inline]
+    fn record_idle_skip_hits(&mut self, node_count: usize) {
+        let keep = self.keep.or_insert();
+        keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
+        keep.frame_misses = 0;
+    }
+
+    #[inline] fn clear_web_images(&mut self) { self.web_images.clear(); }
+    #[inline] fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) { self.web_images.push(draw); }
+    #[inline] fn web_images(&self) -> &[crate::web_image::WebImageDraw] { &self.web_images }
+    #[inline] fn clear_native_views(&mut self) { self.native_views.clear(); }
+    #[inline] fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) { self.native_views.push(draw); }
+    #[inline] fn native_views(&self) -> &[crate::native_view::NativeViewDraw] { &self.native_views }
+    #[inline] fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw] { &mut self.native_views }
+
+    fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
+        if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
+            return false;
+        }
+        if self.unresolved_anchor_warnings.len() >= state::MAX_UNRESOLVED_ANCHOR_WARNINGS {
+            return false;
+        }
+        self.unresolved_anchor_warnings.insert((path.to_owned(), key.to_owned()))
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw) {
+        self.element_shaders.push(draw);
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+#[doc(hidden)] pub trait PaintStateKeepScanExt {
+    fn idle_paint_state_ready(&self) -> bool;
+    fn idle_paint_state_ready_ignoring_moved(&self) -> bool;
+    fn material_flags_bits(&self) -> u8;
+    fn keep_off_once(&self) -> bool;
+    fn advance_keep_frame(&mut self);
+    fn record_idle_skip_hits(&mut self, node_count: usize);
+    fn clear_web_images(&mut self);
+    fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw);
+    fn web_images(&self) -> &[crate::web_image::WebImageDraw];
+    fn clear_native_views(&mut self);
+    fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw);
+    fn native_views(&self) -> &[crate::native_view::NativeViewDraw];
+    fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw];
+    fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool;
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw);
 }

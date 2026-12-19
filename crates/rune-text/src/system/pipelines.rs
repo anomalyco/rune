@@ -287,6 +287,13 @@ impl TextSystem {
         self.raster.begin_text(&self.atlas, self.smoothing, node, moving)
     }
 
+    /// Whether text `node` is on its one-frame `RasterPath::Landing` transition this frame.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_landing_text(&self, node: u64) -> bool {
+        self.raster.is_landing_text(node)
+    }
+
     /// Draws the glyphs placed from here on `emit`'s way, until the next text.
     #[doc(hidden)]
     #[inline]

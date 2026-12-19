@@ -84,6 +84,13 @@ impl Paths {
         self.now.is_empty()
     }
 
+    /// Whether `node` is on its one-frame `RasterPath::Landing` transition while resting atlas
+    /// masks are placed for the next frame.
+    #[inline]
+    pub fn is_landing(&self, node: u64) -> bool {
+        !self.now.is_empty() && self.now.get(&node) == Some(&RasterPath::Landing)
+    }
+
     pub fn begin_frame(&mut self) {
         std::mem::swap(&mut self.now, &mut self.last);
         self.now.clear();
