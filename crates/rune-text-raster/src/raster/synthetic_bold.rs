@@ -26,6 +26,40 @@ pub fn stroke(ppem: f32) -> f32 {
     ppem * (1.0 / 24.0 + t * (1.0 / 32.0 - 1.0 / 24.0))
 }
 
+#[cfg(any(test, all(target_vendor = "apple", not(target_family = "wasm"))))]
+fn dilate_1d(src: &[u8], w: usize, h: usize, sx: usize, sy: usize, len: usize, radius: f32) -> Vec<u8> {
+    let (full, frac) = (radius.floor() as usize, radius - radius.floor());
+    let edge = full + 1;
+    let mut dst = vec![0u8; w * h];
+    for outer in 0..(w * h / len) {
+        let base = outer * sy;
+        for i in 0..len {
+            let mut m = 0u8;
+            for j in i.saturating_sub(full)..=(i + full).min(len - 1) {
+                m = m.max(src[base + j * sx]);
+            }
+            if frac > 0.0 {
+                if let Some(lo) = i.checked_sub(edge) {
+                    m = m.max((f32::from(src[base + lo * sx]) * frac).round() as u8);
+                }
+                if i + edge < len {
+                    m = m.max((f32::from(src[base + (i + edge) * sx]) * frac).round() as u8);
+                }
+            }
+            dst[base + i * sx] = m;
+        }
+    }
+    dst
+}
+
+/// Separable square max-dilation by `radius` px (integer core plus fractional edge weight),
+/// used for platform-rasterized alpha masks (such as Apple `hvgl`) that lack extractable outlines.
+#[cfg(any(test, all(target_vendor = "apple", not(target_family = "wasm"))))]
+pub(crate) fn dilate_alpha(src: &[u8], w: usize, h: usize, radius: f32) -> Vec<u8> {
+    let horiz = dilate_1d(src, w, h, 1, w, w, radius);
+    dilate_1d(&horiz, w, h, w, 1, h, radius)
+}
+
 #[derive(Default)]
 struct BoldScratch {
     location: Vec<F2Dot14>,

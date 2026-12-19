@@ -311,18 +311,22 @@ pub fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<u8>, u3
     Some((dst, bw, bh, rad))
 }
 
-/// Alpha fallback for bitmap or colour glyphs (e.g. emoji) when outline extraction returns `None`.
+/// Alpha fallback for bitmap, colour, or Apple `hvgl`-only glyphs when outline extraction returns `None`.
 fn bitmap_or_color_alpha(
     color_faces: &mut crate::raster::color_glyph::ColorFaces,
-    font_data: &crate::fonts::blob::FontData,
+    hvgl_faces: &mut crate::raster::apple_hvgl::Faces,
+    face: &Face,
     font: &FontRef<'_>,
     coords: &[i16],
     glyph: u32,
     ppem: f32,
+    phase_x: f32,
+    shift_y: f32,
+    smooth: bool,
 ) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
     if let Some((rgba, at)) = crate::raster::colr::rasterize_rgba(font, glyph, ppem, coords)
         .or_else(|| crate::raster::bitmap::rasterize_color_rgba(font, glyph, ppem))
-        .or_else(|| crate::raster::color_glyph::platform_rgba(color_faces, font_data, font, glyph, ppem))
+        .or_else(|| crate::raster::color_glyph::platform_rgba(color_faces, &face.font, font, glyph, ppem))
     {
         let (w, h) = (at.width, at.height);
         if w > 0 && h > 0 && w <= MAX_EFFECT_DIM && h <= MAX_EFFECT_DIM && rgba.len() == (w as usize) * (h as usize) * 4
@@ -333,7 +337,25 @@ fn bitmap_or_color_alpha(
             }
         }
     }
-    let (alpha, at) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem)?;
+    let (alpha, at) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem).or_else(|| {
+        crate::raster::apple_hvgl::rasterize_alpha(
+            hvgl_faces,
+            &crate::raster::apple_hvgl::Job {
+                blob: &face.font.data,
+                index: face.font.index,
+                font,
+                coords,
+                coords_key: face.coords_key,
+                glyph,
+                ppem,
+                phase_x,
+                shift_y,
+                skew: face.skew,
+                bold: face.bold,
+                smooth,
+            },
+        )
+    })?;
     let (w, h) = (at.width, at.height);
     if w == 0
         || h == 0
@@ -420,7 +442,20 @@ impl RasterState {
                         }
                     })
                     .or_else(|| {
-                        bitmap_or_color_alpha(&mut self.color_faces, font, &font_ref, coords, glyph, font_size)
+                        let smooth = crate::raster::apple_hvgl::is_hvgl_only(&font_ref)
+                            && (self.apple.resolve().dilate || smoothing == FontSmoothing::Windfoil);
+                        bitmap_or_color_alpha(
+                            &mut self.color_faces,
+                            &mut self.hvgl_faces,
+                            face,
+                            &font_ref,
+                            coords,
+                            glyph,
+                            font_size,
+                            phase_x,
+                            shift_y,
+                            smooth,
+                        )
                     });
                 base.and_then(|(data, w, h, left, top)| {
                     let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);

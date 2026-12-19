@@ -531,6 +531,7 @@ impl TextSystem {
         if idle_rest {
             self.feature_cache.clear();
             self.raster.color_faces.clear();
+            self.raster.hvgl_faces.clear();
             if !self.font_state.isolated {
                 crate::fonts::system_fonts::rest_platform();
             }

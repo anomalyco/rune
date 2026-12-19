@@ -5,6 +5,7 @@ use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
 use rune_image::pixels::Pixels;
 
+use super::apple_hvgl::Faces as HvglFaces;
 use super::color_glyph::ColorFaces;
 use super::coretext_match;
 use super::macos;
@@ -28,6 +29,8 @@ pub struct RasterState {
     pub color_glyphs: GlyphMap<ColorGlyph>,
     /// The faces the platform draws colour glyphs from (`raster::color_glyph`), a bounded few.
     pub color_faces: ColorFaces,
+    /// The faces CoreText has opened for `hvgl`-only fonts (`raster::apple_hvgl`), a bounded few.
+    pub hvgl_faces: HvglFaces,
     pub color_pixels: Vec<Pixels>,
     /// Per-slot drawn-this-frame flags parallel to `color_pixels`, touched in O(1) by inline mask
     /// replays without hashing `color_glyphs`.
@@ -87,6 +90,7 @@ impl RasterState {
         Self {
             color_glyphs: GlyphMap::default(),
             color_faces: Default::default(),
+            hvgl_faces: Default::default(),
             color_pixels: Vec::new(),
             color_used: Vec::new(),
             color_epoch: 0,
@@ -177,6 +181,7 @@ impl RasterState {
         }
         self.color_glyphs = GlyphMap::default();
         self.color_faces = Default::default();
+        self.hvgl_faces = Default::default();
         self.color_pixels = Vec::new();
         self.color_used = Vec::new();
         self.color_epoch = self.color_epoch.wrapping_add(1);
