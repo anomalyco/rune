@@ -288,6 +288,11 @@ pub(in crate::video::web) trait WebMediaHost {
     fn is_custom_source(&self) -> bool {
         false
     }
+    /// Whether a `Player::web_custom` attach callback is still pending or executing (including
+    /// across reentrant `drive`/`pull` turns), so `prime_play` must wait until it returns.
+    fn is_custom_attaching(&self) -> bool {
+        false
+    }
     fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String>;
     /// The URL to hand `create_element` for an in-memory stream. Hosts that can serve bytes
     /// produce an object URL; the default refuses.
@@ -473,7 +478,7 @@ fn run_web_turn_inner(
     // If the user already pressed play while metadata is still loading, prime `play()` right now
     // so it runs synchronously within the user gesture stack.
     if !c.stage.ready() {
-        if c.playing() {
+        if c.playing() && !host.is_custom_attaching() {
             host.prime_play(c.rate);
         }
         return true;

@@ -105,6 +105,17 @@ impl Native {
             false
         }
     }
+
+    pub(super) fn is_custom_attaching(&self) -> bool {
+        #[cfg(feature = "web-video")]
+        {
+            self.custom.is_attaching()
+        }
+        #[cfg(not(feature = "web-video"))]
+        {
+            false
+        }
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -162,22 +173,55 @@ pub(super) fn create_custom(
     Player { surface: NativeSurface::with_video_source(shared.clone()), shared }
 }
 
+/// Runs a web turn under `Shared::native` and `Shared::ctl` while keeping deferred custom-source
+/// callbacks outside the lock scope so every attach, cleanup, and uninvoked-callback drop runs
+/// strictly after both mutexes release (including on unwind).
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-fn finish_custom_hooks(
+fn with_custom_turn<R>(
     shared: &Arc<Shared>,
-    cleanups: Vec<custom::CustomCleanup>,
-    pending: Option<custom::PendingAttach>,
-) {
-    for cleanup in cleanups {
+    f: impl FnOnce(&mut Native, &mut Control, &mut custom::DeferredCustomHooks) -> R,
+) -> R {
+    struct TurnDeferred<'a>(&'a Shared, custom::DeferredCustomHooks);
+    impl Drop for TurnDeferred<'_> {
+        fn drop(&mut self) {
+            let deferred = std::mem::take(&mut self.1);
+            if deferred.pending_attach.is_some() {
+                lock(&self.0.native).custom.finish_attach();
+            }
+            drop(deferred);
+        }
+    }
+    let mut deferred = TurnDeferred(shared.as_ref(), custom::DeferredCustomHooks::default());
+    let out = {
+        let mut native = lock(&shared.native);
+        let mut ctl = lock(&shared.ctl);
+        f(&mut native, &mut ctl, &mut deferred.1)
+    };
+    let hooks = std::mem::take(&mut deferred.1);
+    drop(deferred);
+    finish_custom_hooks(shared, hooks);
+    out
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+fn finish_custom_hooks(shared: &Arc<Shared>, deferred: custom::DeferredCustomHooks) {
+    let mut attach_guard = custom::AttachGuard::new(deferred.pending_attach.is_some(), || {
+        lock(&shared.native).custom.finish_attach();
+    });
+    drop(deferred.dropped_attaches);
+    for cleanup in deferred.pending_cleanups {
         cleanup();
     }
-    let Some(pending) = pending else {
+    let Some(pending) = deferred.pending_attach else {
         return;
     };
     let cleanup = (pending.attach)(pending.element);
     let mut stale_cleanup = None;
+    let mut replaced_cleanup = None;
     {
         let mut native = lock(&shared.native);
+        native.custom.finish_attach();
+        attach_guard.disarm();
         let ctl = lock(&shared.ctl);
         let same_element = native
             .element
@@ -185,7 +229,7 @@ fn finish_custom_hooks(
             .filter(|el| Rc::ptr_eq(&el.play_gen, &pending.play_gen));
         match same_element {
             Some(el) => {
-                el.custom_cleanup = cleanup;
+                replaced_cleanup = std::mem::replace(&mut el.custom_cleanup, cleanup);
                 if !ctl.failed() && ctl.playing() && !ctl.stage.ready() && !el.primed_play {
                     el.primed_play = true;
                     element::set_playback_rate(&el.media, ctl.rate);
@@ -199,6 +243,7 @@ fn finish_custom_hooks(
             }
         }
     }
+    drop(replaced_cleanup);
     if let Some(cleanup) = stale_cleanup {
         cleanup();
     }
@@ -346,15 +391,10 @@ pub(super) fn apply(shared: &Arc<Shared>) {
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 pub(super) fn drive(shared: &Arc<Shared>) {
     #[cfg(feature = "web-video")]
-    let (pending_cleanups, pending_attach) = {
-        let mut native = lock(&shared.native);
-        let mut ctl = lock(&shared.ctl);
-        let mut host = DomMediaHost::new(shared, &mut native);
-        let _ = run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), false);
-        (host.pending_cleanups, host.pending_attach)
-    };
-    #[cfg(feature = "web-video")]
-    finish_custom_hooks(shared, pending_cleanups, pending_attach);
+    with_custom_turn(shared, |native, ctl, deferred| {
+        let mut host = DomMediaHost::new(shared, native, deferred);
+        let _ = run_web_turn(ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), false);
+    });
     #[cfg(not(feature = "web-video"))]
     {
         let mut native = lock(&shared.native);
@@ -429,22 +469,19 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
     }
     #[cfg(feature = "web-video")]
     {
-        let (active, wake, pending_cleanups, pending_attach) = {
-            let mut native = lock(&shared.native);
-            let mut ctl = lock(&shared.ctl);
-            let mut host = DomMediaHost::new(shared, &mut native);
+        let (active, wake) = with_custom_turn(shared, |native, ctl, deferred| {
+            let mut host = DomMediaHost::new(shared, native, deferred);
             host.surface = Some(surface);
             let active = run_web_turn(
-                &mut ctl,
+                ctl,
                 &shared.source,
                 &shared.headers,
                 &mut host,
                 rune_core::time::now(),
                 true,
             );
-            (active, host.surface_wake, host.pending_cleanups, host.pending_attach)
-        };
-        finish_custom_hooks(shared, pending_cleanups, pending_attach);
+            (active, host.surface_wake)
+        });
         if let Some(wake) = wake {
             wake();
         }

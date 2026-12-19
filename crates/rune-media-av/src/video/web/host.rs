@@ -4,7 +4,7 @@ use super::super::phases::Item;
 use super::super::{Kind, MediaStream, Meta, Shared};
 use super::Native;
 #[cfg(feature = "web-video")]
-use super::custom::{CustomCleanup, PendingAttach};
+use super::custom::{DeferredCustomHooks, PendingAttach};
 use super::element::{WebElement, WebSource, set_playback_rate, set_sink_id};
 #[cfg(feature = "web-video")]
 use super::state::FrameSample;
@@ -29,16 +29,18 @@ pub(super) struct DomMediaHost<'a> {
     pub(super) surface_wake: Option<rune_core::Waker>,
     /// The object URL `stream_url` made for the element `create_element` is about to make.
     pub(super) pending_url: Option<String>,
-    /// Deferred `Player::web_custom` attach hook to invoke once player locks drop.
+    /// Deferred `Player::web_custom` callbacks held outside the `Shared::native` and
+    /// `Shared::ctl` lock scope so they run or drop strictly after both mutexes release.
     #[cfg(feature = "web-video")]
-    pub(super) pending_attach: Option<PendingAttach>,
-    /// Deferred `Player::web_custom` teardown callbacks extracted before dropping an element.
-    #[cfg(feature = "web-video")]
-    pub(super) pending_cleanups: Vec<CustomCleanup>,
+    pub(super) deferred: &'a mut DeferredCustomHooks,
 }
 
 impl<'a> DomMediaHost<'a> {
-    pub(super) fn new(shared: &'a Arc<Shared>, native: &'a mut Native) -> Self {
+    pub(super) fn new(
+        shared: &'a Arc<Shared>,
+        native: &'a mut Native,
+        #[cfg(feature = "web-video")] deferred: &'a mut DeferredCustomHooks,
+    ) -> Self {
         Self {
             shared,
             native,
@@ -48,9 +50,7 @@ impl<'a> DomMediaHost<'a> {
             surface_wake: None,
             pending_url: None,
             #[cfg(feature = "web-video")]
-            pending_attach: None,
-            #[cfg(feature = "web-video")]
-            pending_cleanups: Vec::new(),
+            deferred,
         }
     }
 }
@@ -66,7 +66,7 @@ impl DomMediaHost<'_> {
             .as_mut()
             .and_then(|el| el.custom_cleanup.take())
         {
-            self.pending_cleanups.push(cleanup);
+            self.deferred.pending_cleanups.push(cleanup);
         }
         self.native.element = None;
     }
@@ -97,6 +97,10 @@ impl WebMediaHost for DomMediaHost<'_> {
 
     fn is_custom_source(&self) -> bool {
         self.native.is_custom_source()
+    }
+
+    fn is_custom_attaching(&self) -> bool {
+        self.native.is_custom_attaching()
     }
 
     fn stream_url(&mut self, stream: &MediaStream) -> Result<String, String> {
@@ -162,15 +166,20 @@ impl WebMediaHost for DomMediaHost<'_> {
             ) {
                 Ok(el) => el,
                 Err(err) => {
-                    self.native.custom.close();
+                    self.deferred.dropped_attaches.push(attach);
+                    if let Some(uninvoked) = self.native.custom.close() {
+                        self.deferred.dropped_attaches.push(uninvoked);
+                    }
                     return Err(err);
                 }
             };
-            self.pending_attach = Some(PendingAttach {
+            if let Some(prev) = self.deferred.pending_attach.replace(PendingAttach {
                 attach,
                 element: JsValue::from(el.media.clone()),
                 play_gen: Rc::clone(&el.play_gen),
-            });
+            }) {
+                self.deferred.dropped_attaches.push(prev.attach);
+            }
             self.attach_element(el);
             return Ok(());
         }
@@ -201,9 +210,13 @@ impl WebMediaHost for DomMediaHost<'_> {
         self.drop_current_element();
         #[cfg(feature = "web-video")]
         {
-            self.pending_attach = None;
+            if let Some(pending) = self.deferred.pending_attach.take() {
+                self.deferred.dropped_attaches.push(pending.attach);
+            }
             self.native.live_stream.close();
-            self.native.custom.close();
+            if let Some(uninvoked) = self.native.custom.close() {
+                self.deferred.dropped_attaches.push(uninvoked);
+            }
             self.native.pip_active = false;
             let _ = self.native.tracks.clear_active_cues();
         }
@@ -347,7 +360,7 @@ impl WebMediaHost for DomMediaHost<'_> {
 
     fn prime_play(&mut self, rate: f32) {
         #[cfg(feature = "web-video")]
-        if self.pending_attach.is_some() {
+        if self.native.custom.is_attaching() {
             return;
         }
         let Some(el) = &mut self.native.element else {
