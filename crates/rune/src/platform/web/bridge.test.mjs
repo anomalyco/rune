@@ -16629,8 +16629,11 @@ test('scheduleA11yIdle captures requestIdleCallback and cancelIdleCallback toget
             (fn) => { dueFn = fn; return 55; },
             () => { throw new Error('boom cancelIdleCallback'); },
         );
+        let clearCalls = 0;
         globalThis.setTimeout = () => 66;
-        globalThis.clearTimeout = () => { throw new Error('boom clearTimeout'); };
+        globalThis.clearTimeout = (id) => {
+            if (id === 66) { clearCalls += 1; throw new Error('boom clearTimeout'); }
+        };
         Object.defineProperty(globalThis, 'requestAnimationFrame', { value: () => 77, configurable: true, writable: true });
         Object.defineProperty(globalThis, 'cancelAnimationFrame', {
             value: () => { throw new Error('boom cancelAnimationFrame'); },
@@ -16645,6 +16648,7 @@ test('scheduleA11yIdle captures requestIdleCallback and cancelIdleCallback toget
         bridge.scheduleA11yIdle(h, 3, 100);
         bridge.scheduleTouchHoldConfirm(h, 4);
         assert.doesNotThrow(() => bridge.destroy(h));
+        assert.ok(clearCalls >= 2, 'throwing clearTimeout stub must be invoked for tested timer IDs');
     } finally {
         if (!h.disposed) bridge.destroy(h);
         globalThis.setTimeout = origSetTimeout;
