@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use crate::fonts::blob::FontBlob as Blob;
 
 use super::{
-    BlobCache, IDLE_BLOB_BYTES, IDLE_BLOB_ENTRIES, load_blob, mapped_file_bytes, preload_paths,
-    trim_idle, try_cached_blob, try_cached_paths,
+    BlobCache, IDLE_BLOB_BYTES, IDLE_BLOB_ENTRIES, load_blob, mapped_file_bytes, path_for_blob_id,
+    preload_paths, trim_idle, try_cached_blob, try_cached_paths,
 };
 
 fn bundled_font(name: &str) -> PathBuf {
@@ -52,6 +52,8 @@ fn blob_cache_loads_bundled_font_and_hits_memory_cache() {
 
     let cached = try_cached_blob(&path).expect("path must now be cached").expect("cached blob");
     assert_eq!(cached.id(), first.id(), "cached lookup must return the same shared Blob handle");
+    assert_eq!(path_for_blob_id(first.id()).as_ref(), Some(&path));
+    assert_eq!(path_for_blob_id(Blob::from_vec(vec![0u8; 4]).id()), None);
 
     let missing = PathBuf::from("definitely-nonexistent-rune-font-file.ttf");
     assert!(load_blob(&missing).is_none());
@@ -189,6 +191,7 @@ fn blob_cache_insert_into_collects_evicted_and_overwrites_negative_with_positive
     assert_eq!(cache.mapped_file_bytes(), 100);
     assert_eq!(cache.bytes(), a_path.as_os_str().len() + 100);
     assert_eq!(cache.get(&a_path).flatten().map(|b| b.id()), Some(a_blob.id()));
+    assert_eq!(cache.path_for_id(a_blob.id()), Some(a_path.clone()));
 
     // A later negative or competing positive insert must not overwrite an existing positive entry.
     cache.insert_into(a_path.clone(), None, &mut evicted);
@@ -201,6 +204,9 @@ fn blob_cache_insert_into_collects_evicted_and_overwrites_negative_with_positive
     cache.insert_into(c_path.clone(), Some(c_blob.clone()), &mut evicted);
     assert_eq!(evicted.len(), 1, "capacity eviction must hand oldest blob back for off-lock drop");
     assert_eq!(evicted[0].id(), a_blob.id());
+    assert_eq!(cache.path_for_id(a_blob.id()), None);
+    assert_eq!(cache.path_for_id(b_blob.id()), Some(b_path));
+    assert_eq!(cache.path_for_id(c_blob.id()), Some(c_path));
     assert_eq!(cache.len(), 2);
     assert_eq!(cache.mapped_file_bytes(), 500);
 }

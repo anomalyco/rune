@@ -39,6 +39,22 @@ pub fn has_supported_outline_tags(tags: impl IntoIterator<Item = CTFontTableTag>
     tags.into_iter().any(is_supported_outline_table_tag)
 }
 
+/// Returns `true` when `tags` contains standard SFNT outline tables (`glyf`, `CFF `, or `CFF2`)
+/// without `hvgl`, proving a font cannot match an `hvgl`-only face.
+#[inline]
+pub fn has_non_hvgl_outline_tags(tags: impl IntoIterator<Item = CTFontTableTag>) -> bool {
+    let mut has_hvgl = false;
+    let mut has_other = false;
+    for tag in tags {
+        if tag == kCTFontTableHvgl {
+            has_hvgl = true;
+        } else if is_supported_outline_table_tag(tag) {
+            has_other = true;
+        }
+    }
+    has_other && !has_hvgl
+}
+
 define_bitflags! {
     /// Options accepted by `CTFontCopyAvailableTables` (`CTFontTableOptions`).
     pub struct CTFontTableOptions(u32) {

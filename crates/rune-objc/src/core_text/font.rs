@@ -31,7 +31,7 @@ use super::sys::{
 use super::sys::{CTFontCopyGraphicsFont, CTFontCreatePathForGlyph, CTFontDrawGlyphs};
 use super::types::{
     CGGlyph, CTFontOrientation, CTFontSymbolicTraits, CTFontTableOptions, CTFontUIFontType,
-    has_supported_outline_tags,
+    has_non_hvgl_outline_tags, has_supported_outline_tags,
 };
 
 fn check_string_range(utf16_len: usize, range: CFRange) {
@@ -300,6 +300,19 @@ impl CTFont {
             return false;
         };
         has_supported_outline_tags((0..tables.len()).filter_map(|i| {
+            // `CTFontCopyAvailableTables` packs `u32` table tags zero-extended into pointer slots.
+            u32::try_from(tables.get_raw(i)?.addr()).ok()
+        }))
+    }
+
+    /// Returns `true` if `CTFontCopyAvailableTables` exposes `glyf`, `CFF `, or `CFF2` without
+    /// `hvgl`.
+    #[inline]
+    pub fn has_non_hvgl_outlines(&self) -> bool {
+        let Some(tables) = self.copy_available_tables(CTFontTableOptions::NoOptions) else {
+            return false;
+        };
+        has_non_hvgl_outline_tags((0..tables.len()).filter_map(|i| {
             // `CTFontCopyAvailableTables` packs `u32` table tags zero-extended into pointer slots.
             u32::try_from(tables.get_raw(i)?.addr()).ok()
         }))
@@ -608,11 +621,25 @@ mod tests {
         assert!(has_supported_outline_tags([CMAP, kCTFontTableGlyf, HEAD]));
         assert!(has_supported_outline_tags([kCTFontTableCFF]));
         assert!(has_supported_outline_tags([HEAD, kCTFontTableCFF2]));
-        assert!(has_supported_outline_tags([kCTFontTableHvgl, kCTFontTableGlyf]));
+        assert!(has_supported_outline_tags([
+            kCTFontTableHvgl,
+            kCTFontTableGlyf
+        ]));
         assert!(has_supported_outline_tags([kCTFontTableHvgl]));
         assert!(has_supported_outline_tags([CMAP, HEAD, kCTFontTableHvgl]));
         assert!(!has_supported_outline_tags([CMAP, HEAD]));
         assert!(!has_supported_outline_tags(core::iter::empty()));
+
+        assert!(has_non_hvgl_outline_tags([CMAP, kCTFontTableCFF]));
+        assert!(has_non_hvgl_outline_tags([kCTFontTableGlyf]));
+        assert!(has_non_hvgl_outline_tags([kCTFontTableCFF2]));
+        assert!(!has_non_hvgl_outline_tags([CMAP, kCTFontTableHvgl]));
+        assert!(!has_non_hvgl_outline_tags([
+            kCTFontTableHvgl,
+            kCTFontTableGlyf
+        ]));
+        assert!(!has_non_hvgl_outline_tags([CMAP, HEAD]));
+        assert!(!has_non_hvgl_outline_tags(core::iter::empty()));
     }
 
     #[test]

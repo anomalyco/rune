@@ -78,6 +78,12 @@ impl BlobCache {
         self.map.get(path).cloned()
     }
 
+    fn path_for_id(&self, blob_id: u64) -> Option<PathBuf> {
+        self.map.iter().find_map(|(path, entry)| {
+            entry.as_ref().filter(|b| b.id() == blob_id).map(|_| path.clone())
+        })
+    }
+
     fn insert_into(&mut self, path: PathBuf, blob: Option<FontBlob>, evicted: &mut Vec<FontBlob>) {
         match self.map.get(&path) {
             Some(Some(_)) => return,
@@ -240,6 +246,15 @@ pub fn load_blob(path: &Path) -> Option<FontBlob> {
 #[cfg(target_arch = "wasm32")]
 pub fn load_blob(_: &std::path::Path) -> Option<FontBlob> {
     None
+}
+
+/// Returns the filesystem path that a cached [`FontBlob`] was mapped from, if still resident in
+/// the shared blob cache.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn path_for_blob_id(blob_id: u64) -> Option<PathBuf> {
+    let cache = CACHE.get()?;
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.path_for_id(blob_id)
 }
 
 #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
