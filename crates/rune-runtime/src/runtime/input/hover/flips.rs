@@ -93,7 +93,9 @@ impl RuntimeCore {
             if self.tree.has_hover_scale || self.tree.has_group_scale { self.push_scale_flips(i, top, captured, alone, shared, flips); }
             if !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()) || self.subtree_exiting(i) { continue; }
             if let Some(f) = self.hover_flip(i, top, captured, alone, shared)
-                && (f.changed || n.hover_motion(&self.tree.tables).is_some())
+                && (f.changed
+                    || (n.hover_motion(&self.tree.tables).is_some()
+                        && (f.on || self.scene.store().is_animating(n.id, P_HOVER))))
             {
                 flips.push(f);
             }

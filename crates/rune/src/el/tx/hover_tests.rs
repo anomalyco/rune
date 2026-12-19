@@ -581,3 +581,99 @@ fn hover_change_poll_and_multiple_runtimes_stay_consistent_and_isolated() {
     assert!(rt1.state.poll_over_b);
     assert!(!check_hover(&mut rt2, "b"));
 }
+
+#[test]
+fn resting_hover_motion_does_not_allocate_hover_track() {
+    use crate::runtime::motion::props::P_HOVER;
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().w(100.0)
+            .h(100.0)
+            .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+            .child(
+                el().key("btn")
+                    .w(40.0)
+                    .h(40.0)
+                    .fill(Color::BLACK)
+                    .hover(Color::WHITE),
+            )
+    }
+    let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.path.ends_with("/btn"))
+        .expect("btn mounted")
+        .id;
+    assert!(
+        !rt.core().scene.store().has(id, P_HOVER),
+        "resting hover_motion node should not allocate P_HOVER"
+    );
+
+    // Hovering creates and drives the track; once settled at 1.0, unchanged updates stay quiet.
+    rt.pointer_move(10.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().target(id, P_HOVER), Some(1.0));
+    let _ = rt.core_mut().scene.frame();
+    rt.update_interaction(Some(false));
+    assert!(
+        rt.core_mut().scene.frame().changed.is_empty(),
+        "settled lit hover_motion node should not dirty scene poses"
+    );
+    rt.pointer_move(90.0, 90.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().target(id, P_HOVER), Some(0.0));
+}
+
+#[test]
+fn animating_hover_motion_retargets_when_curve_changes() {
+    use crate::runtime::motion::props::P_HOVER;
+    fn view(instant_exit: &bool, _: &mut Cx<bool>) -> El {
+        let exit: Anim = if *instant_exit {
+            Anim::INSTANT
+        } else {
+            rune_motion::Curve::tween(0.5, rune_motion::Easing::LINEAR).into()
+        };
+        el().w(100.0)
+            .h(100.0)
+            .child(
+                el().key("btn")
+                    .w(40.0)
+                    .h(40.0)
+                    .fill(Color::BLACK)
+                    .hover(Color::WHITE)
+                    .hover_motion(Anim::INSTANT, exit),
+            )
+    }
+    let mut rt = Runtime::new(false, view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.path.ends_with("/btn"))
+        .expect("btn mounted")
+        .id;
+
+    rt.pointer_move(10.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.get(id, P_HOVER), Some(1.0));
+
+    // Begin slow 0.5 s exit tween.
+    rt.pointer_move(90.0, 90.0);
+    rt.frame(1.0 / 60.0);
+    let mid = rt.core().scene.get(id, P_HOVER).unwrap_or(0.0);
+    assert!(
+        mid > 0.0 && rt.core().scene.store().is_animating(id, P_HOVER),
+        "expected mid-exit tween, got {mid}"
+    );
+
+    // Flip exit curve to INSTANT while still unhovered (`f.changed == false`): must retarget and snap to 0.
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.get(id, P_HOVER), Some(0.0));
+}

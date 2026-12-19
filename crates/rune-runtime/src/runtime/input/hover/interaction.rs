@@ -399,9 +399,15 @@ impl RuntimeCore {
         let mut unseen: Option<Vec<bool>> = None;
         for f in flips.drain(..) {
             if !f.changed {
+                let target = f.on as u8 as f32;
                 if f.on { track_active_id(&mut active_tracks, f.id); }
-                if !self.scene.store().has(f.id, P_HOVER) { self.scene.set(f.id, P_HOVER, 0.0); }
-                self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
+                let store = self.scene.store();
+                if (store.is_animating(f.id, P_HOVER)
+                    || store.target(f.id, P_HOVER).unwrap_or(0.0) != target)
+                    && paint_tracks::ready_from_rest(&mut self.scene, f.id, P_HOVER, 0.0, target)
+                {
+                    self.scene.animate(f.id, P_HOVER, target, f.anim);
+                }
                 continue;
             }
             if held && !f.now && (f.on || !self.hand_carries(f.i)) { continue; }
