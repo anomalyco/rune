@@ -185,7 +185,7 @@ pub(super) unsafe fn mutate_text_session(
         return;
     }
     let mut pending_ui = selection::PendingSelectionUi::default();
-    let (needs_wake, reload_traits) = {
+    let (needs_wake, notify_document_changed, reload_traits) = {
         // SAFETY: `cell` stays alive while `view` is retained on the main thread.
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return;
@@ -203,7 +203,11 @@ pub(super) unsafe fn mutate_text_session(
         for edit in outcome.edits {
             inner.app.queue_keyboard_edit(outcome.target.clone(), edit);
         }
-        (has_edits, outcome.reload_traits)
+        (
+            has_edits,
+            outcome.notify_document_changed,
+            outcome.reload_traits,
+        )
     };
     if !pending_ui.is_empty() {
         // SAFETY: `cell` is live on the main thread and `cell.inner` borrow has ended.
@@ -217,17 +221,24 @@ pub(super) unsafe fn mutate_text_session(
             );
         }
     }
-    if let Some((reload_id, traits)) = reload_traits {
+    if notify_document_changed || reload_traits.is_some() {
+        let mut effects = Vec::with_capacity(2);
+        if notify_document_changed {
+            effects.push(SessionEffect::NotifyDocumentChanged { id });
+        }
+        if let Some((reload_id, traits)) = reload_traits {
+            effects.push(SessionEffect::ReloadTraits {
+                id: reload_id,
+                traits,
+            });
+        }
         // SAFETY: `cell` is live on the main thread and `cell.inner` borrow has ended.
         unsafe {
             text_input_host::apply_effects(
                 &(*cell).text_host,
                 &**view,
                 &(*cell).slot,
-                vec![SessionEffect::ReloadTraits {
-                    id: reload_id,
-                    traits,
-                }],
+                effects,
                 (*cell).slot.is_alive(),
             );
         }

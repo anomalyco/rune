@@ -37,6 +37,8 @@ mod return_tests;
 #[cfg(test)]
 mod session_reuse_tests;
 #[cfg(test)]
+mod terminal_delete_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod undo_tests;

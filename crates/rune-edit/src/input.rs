@@ -324,11 +324,13 @@ impl TextEdit {
                 }
             }
             Key::Tab => {
-                if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() {
+                if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() && !self.is_plain() {
                     if self.active_block() == Block::Code && !m.shift {
                         self.insert_with("\t", EditKind::Text, EditOrigin::User);
                     } else if m.shift {
-                        self.outdent_list();
+                        if self.can_outdent_list() {
+                            self.outdent_list();
+                        }
                     } else {
                         self.indent_list();
                     }
