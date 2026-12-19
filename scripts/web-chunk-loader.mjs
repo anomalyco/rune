@@ -848,14 +848,14 @@ export function createSplitLoader(options = {}) {
     if (target) {
         try {
             const prev = target[SPLIT_LOAD_GLOBAL];
-            if (typeof prev === 'function') {
+            target[SPLIT_LOAD_GLOBAL] = fn;
+            if (target[SPLIT_LOAD_GLOBAL] === fn && prev !== fn && typeof prev === 'function') {
                 const prevId = publishedBuildIds.get(prev);
                 if (prevId !== undefined && target[BUILD_ID_GLOBAL] === prevId) {
                     delete target[BUILD_ID_GLOBAL];
                 }
                 publishedBuildIds.delete(prev);
             }
-            target[SPLIT_LOAD_GLOBAL] = fn;
             target[SPLIT_PREFETCH_GLOBAL] = prefetchFn;
             target[SPLIT_CHUNKS_GLOBAL] = chunksFn;
         } catch {

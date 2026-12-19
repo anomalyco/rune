@@ -4620,4 +4620,17 @@ test('web-chunk-loader.mjs scopes __runeBuildId ownership to the active __runeSp
         c.destroy();
         assert.equal(target.__runeBuildId, 'custom-external');
     }
+
+    // 4) Non-writable __runeSplitLoad leaves the previous hook and its build ID intact.
+    {
+        const target = {};
+        const a = installSplitLoader({}, { global: target, manifest: { build_id: idA }, mainBuildId: idA });
+        const active = target.__runeSplitLoad;
+        Object.defineProperty(target, '__runeSplitLoad', { value: active, writable: false, configurable: true });
+        const b = createSplitLoader({ global: target, manifest: { build_id: idB }, mainBuildId: idB });
+        assert.equal(target.__runeSplitLoad, active);
+        assert.equal(target.__runeBuildId, idA);
+        b.destroy();
+        a.destroy();
+    }
 });

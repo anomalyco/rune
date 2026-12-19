@@ -1,1 +1,1 @@
-- **Scope split-loader `__runeBuildId` ownership to the active hook.** `scripts/web-chunk-loader.mjs` now checks `__runeSplitLoad` hook identity before publishing or deleting `__runeBuildId` and clears a superseded loader's published build ID on replacement (Closes #10393).
+- **Scope split-loader `__runeBuildId` ownership to the active hook.** `scripts/web-chunk-loader.mjs` now checks `__runeSplitLoad` hook identity before publishing or deleting `__runeBuildId` and clears a superseded loader's published build ID on replacement (Closes #10393)
