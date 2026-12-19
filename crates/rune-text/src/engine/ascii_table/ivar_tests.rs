@@ -775,3 +775,44 @@ fn inter_variable_nonzero_coords_keeps_ascii_eligible_and_matches_shaper_0ulp() 
         "variable kerning must differ between default and heavy opsz"
     );
 }
+
+#[test]
+fn resolve_gsub_active_rejects_corrupt_lookup_list_when_empty() {
+    use rune_font::audit::Gsub;
+
+    let make_gsub = |lookup_off: u16, with_lookup: bool| {
+        let mut g = Vec::new();
+        pu16(&mut g, 1); // majorVersion
+        pu16(&mut g, 0); // minorVersion
+        pu16(&mut g, 10); // scriptListOffset
+        pu16(&mut g, 22); // featureListOffset
+        pu16(&mut g, lookup_off); // lookupListOffset
+        // ScriptList at 10: 1 record `latn` -> Script at 10 + 8 = 18
+        pu16(&mut g, 1);
+        g.extend_from_slice(b"latn");
+        pu16(&mut g, 8);
+        // Script at 18: defaultLangSys=0, langSysCount=0
+        pu16(&mut g, 0);
+        pu16(&mut g, 0);
+        // FeatureList at 22: featureCount=0
+        pu16(&mut g, 0);
+        if with_lookup {
+            // LookupList at 24: lookupCount=0
+            pu16(&mut g, 0);
+        } else {
+            // Truncated LookupList at 24: claims 100 lookup offsets with 0 trailing bytes
+            pu16(&mut g, 100);
+        }
+        build_sfnt(vec![(Tag::new(*b"GSUB"), g)])
+    };
+
+    let valid_sfnt = make_gsub(24, true);
+    let valid_font = FontRef::from_index(&valid_sfnt, 0).expect("valid sfnt");
+    let valid_gsub = Gsub::from_font(&valid_font).expect("valid gsub").expect("present");
+    assert_eq!(super::audit::resolve_gsub_active(&valid_gsub, &[], false), Some(Vec::new()));
+
+    let bad_sfnt = make_gsub(24, false);
+    let bad_font = FontRef::from_index(&bad_sfnt, 0).expect("bad sfnt");
+    let bad_gsub = Gsub::from_font(&bad_font).expect("bad gsub header").expect("present");
+    assert_eq!(super::audit::resolve_gsub_active(&bad_gsub, &[], false), None);
+}

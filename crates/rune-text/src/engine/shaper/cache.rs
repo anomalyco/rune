@@ -452,6 +452,7 @@ impl Shaper {
             + plan_key_bytes
             + metrics_key_bytes
             + ascii_bytes
+            + self.face_audit_cache.heap_bytes()
     }
 
     pub(super) fn scratch_retained_bytes(&self) -> usize {
@@ -484,6 +485,7 @@ impl Shaper {
             | self.plan_cache.take_dirty()
             | self.metrics_cache.take_dirty()
             | self.ascii_cache.take_dirty()
+            | self.face_audit_cache.take_dirty()
             | masks_changed
     }
 
