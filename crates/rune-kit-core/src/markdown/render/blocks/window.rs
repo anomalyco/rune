@@ -747,7 +747,6 @@ impl Renderer<'_> {
             .key("vblocks")
             .w_full()
             .transition(rune::Transition::none())
-            .growth(rune::GrowthSpec::default())
             .virtual_selection_skip_eager(true)
             .virtual_rows_erased(
                 block_count,
@@ -761,6 +760,11 @@ impl Renderer<'_> {
             .virtual_row_heights_erased(move |_, i| est_snap.estimate_block(i))
             .virtual_row_heights_version(est_ver);
 
+        // Omit GrowthSpec when settled so `vblocks` matches flat `blocks.rs` (`col().w_full()`) and
+        // does not inherit `whole_rows` rounding (e.g. 34.4 -> 34.0 pt/block) from an outer timeline.
+        if self.streaming {
+            vblocks = vblocks.growth(rune::GrowthSpec::default());
+        }
         if self.selectable {
             vblocks = vblocks.virtual_document_copy(copy_rev, move |range| copy_snap.copy_range(range));
         }
