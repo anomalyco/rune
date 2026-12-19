@@ -22,12 +22,30 @@ pub(crate) const MACOS_SETTINGS_URL: &str =
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const WINDOWS_SETTINGS_URI: &str = "ms-settings:notifications";
 
+/// Android 8.0+ (API 26+) `Settings.ACTION_APP_NOTIFICATION_SETTINGS` intent action.
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_ACTION_APP_NOTIFICATION_SETTINGS: &str =
+    "android.settings.APP_NOTIFICATION_SETTINGS";
+
+/// Android 8.0+ (API 26+) `Settings.EXTRA_APP_PACKAGE` intent string extra key.
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_EXTRA_APP_PACKAGE: &str = "android.provider.extra.APP_PACKAGE";
+
+/// Android `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` fallback intent action.
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_ACTION_APP_DETAILS_SETTINGS: &str =
+    "android.settings.APPLICATION_DETAILS_SETTINGS";
+
+/// Android URI scheme used by `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` (`package:<pkg>`).
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_PACKAGE_URI_SCHEME: &str = "package";
+
 /// Why opening the system's notification settings failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OpenSettingsError {
     /// This platform or OS version does not provide a notification settings page that can be
-    /// opened directly (for example Linux desktop, web, or Android).
+    /// opened directly (for example Linux desktop or web).
     Unsupported(String),
     /// The operating system refused or failed to open the notification settings page.
     Failed(String),
@@ -114,13 +132,18 @@ pub(crate) fn swap_headless_for_thread(headless: Option<bool>) -> Option<bool> {
 }
 
 /// Whether this platform provides a system notification settings page that
-/// [`crate::open_settings`] can open (`true` on macOS, Windows, and iOS; `false` on Linux, web,
-/// Android, and elsewhere).
+/// [`crate::open_settings`] can open (`true` on macOS, Windows, iOS, and Android; `false` on
+/// Linux, web, and elsewhere).
 ///
 /// Apps can check this before rendering an "Open Notification Settings" button when
 /// [`crate::permission`] reports [`crate::Permission::Denied`].
 pub const fn open_settings_supported() -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows", target_os = "ios"))
+    cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android"
+    ))
 }
 
 /// Percent-encodes `value` for a URI query parameter value, keeping only RFC 3986 unreserved
@@ -223,9 +246,129 @@ pub(crate) fn select_ios_settings_url<'a>(
         .or_else(|| app_settings_url.filter(|s| !s.is_empty()))
 }
 
+/// Kind of Android settings `Intent` built by [`android_settings_candidates`].
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AndroidSettingsIntentKind {
+    /// `Settings.ACTION_APP_NOTIFICATION_SETTINGS` carrying `Settings.EXTRA_APP_PACKAGE`.
+    AppNotifications,
+    /// `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` carrying `Uri.fromParts("package", pkg, null)`.
+    AppDetails,
+}
+
+/// Candidate Android settings `Intent` specification in preference order.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AndroidSettingsIntent {
+    pub kind: AndroidSettingsIntentKind,
+    pub action: &'static str,
+    pub package: String,
+    pub flags: i32,
+}
+
+/// Computes `Intent` launch flags for opening Android settings: `0` when launched from a live
+/// `Activity`, or `Intent.FLAG_ACTIVITY_NEW_TASK` when launched from an `Application` context.
+#[cfg(any(target_os = "android", test))]
+pub(crate) const fn android_settings_intent_flags(from_activity: bool) -> i32 {
+    if from_activity {
+        0
+    } else {
+        crate::android_format::INTENT_FLAG_ACTIVITY_NEW_TASK
+    }
+}
+
+/// Returns whether `Settings.ACTION_APP_NOTIFICATION_SETTINGS` with `Settings.EXTRA_APP_PACKAGE`
+/// applies on `api_level` (Android 8.0 / API 26+, or unknown `0` when `SDK_INT` could not be
+/// read, falling back to App Details if launching fails).
+#[cfg(any(target_os = "android", test))]
+pub(crate) const fn android_supports_app_notification_settings(api_level: i32) -> bool {
+    api_level == 0 || api_level >= crate::android_format::API_NOTIFICATION_CHANNELS
+}
+
+/// Validates and trims an Android package name, rejecting empty strings and NUL/control characters.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn sanitize_android_package_name(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Candidate Android settings `Intent`s in preference order:
+/// `Settings.ACTION_APP_NOTIFICATION_SETTINGS` (API 26+) followed by
+/// `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` (`package:<pkg>`).
+///
+/// Returns an empty list when `package_name` is absent, empty, or contains NUL/control characters.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn android_settings_candidates(
+    package_name: Option<&str>,
+    api_level: i32,
+    from_activity: bool,
+) -> Vec<AndroidSettingsIntent> {
+    let Some(package) = sanitize_android_package_name(package_name) else {
+        return Vec::new();
+    };
+    let flags = android_settings_intent_flags(from_activity);
+    let mut out = Vec::with_capacity(2);
+    if android_supports_app_notification_settings(api_level) {
+        out.push(AndroidSettingsIntent {
+            kind: AndroidSettingsIntentKind::AppNotifications,
+            action: ANDROID_ACTION_APP_NOTIFICATION_SETTINGS,
+            package: package.to_owned(),
+            flags,
+        });
+    }
+    out.push(AndroidSettingsIntent {
+        kind: AndroidSettingsIntentKind::AppDetails,
+        action: ANDROID_ACTION_APP_DETAILS_SETTINGS,
+        package: package.to_owned(),
+        flags,
+    });
+    out
+}
+
+/// Dispatches Android notification settings opening across [`android_settings_candidates`], trying
+/// `Settings.ACTION_APP_NOTIFICATION_SETTINGS` first on API 26+ and falling back to
+/// `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` if the primary intent is unresolved or fails.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn dispatch_android_open_settings(
+    package_name: Option<&str>,
+    api_level: i32,
+    from_activity: bool,
+    mut launch: impl FnMut(&AndroidSettingsIntent) -> Result<(), OpenSettingsError>,
+) -> Result<(), OpenSettingsError> {
+    let candidates = android_settings_candidates(package_name, api_level, from_activity);
+    if candidates.is_empty() {
+        return Err(OpenSettingsError::Failed(
+            "Android package name unavailable".into(),
+        ));
+    }
+    let mut last_err = None;
+    for intent in &candidates {
+        match launch(intent) {
+            Ok(()) => return Ok(()),
+            Err(err @ OpenSettingsError::Unsupported(_)) => return Err(err),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        OpenSettingsError::Failed("no Android notification settings intent succeeded".into())
+    }))
+}
+
 /// Returns the platform-appropriate [`OpenSettingsError::Unsupported`] for targets without a
 /// shared system notification settings page.
-#[cfg(any(not(any(target_os = "macos", target_os = "windows", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android"
+    )),
+    test
+))]
 pub(crate) fn unsupported_for_platform() -> OpenSettingsError {
     #[cfg(target_os = "linux")]
     {
