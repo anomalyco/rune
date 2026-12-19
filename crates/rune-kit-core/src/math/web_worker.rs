@@ -17,7 +17,7 @@
 //! - The lifecycles are [`super::web_assets`] and [`super::worker_machine`]; this file carries
 //!   their effects out.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use std::sync::Arc;
 use js_sys::{Array, ArrayBuffer, Object, Reflect, Uint8Array};
 use rune::Color;
 use rune::machine::Attempt;
+use rune_core::time::web_timers::{self, WebTimerCancel};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
@@ -196,8 +197,9 @@ fn declared_content_length(headers: &Headers) -> Option<u64> {
 
 struct FetchGuard {
     controller: Option<AbortController>,
-    timeout_handle: Option<i32>,
-    _timeout_cb: Option<Closure<dyn FnMut()>>,
+    active: Rc<Cell<bool>>,
+    timeout_handle: Option<WebTimerCancel>,
+    timeout_cb: Option<Closure<dyn FnMut()>>,
 }
 
 impl FetchGuard {
@@ -208,32 +210,23 @@ impl FetchGuard {
         asset: MathAsset,
         attempt: Attempt,
     ) -> Option<Self> {
-        let abort_ctrl = controller.clone();
+        let active = Rc::new(Cell::new(true));
+        let (cb_active, abort_ctrl) = (Rc::clone(&active), controller.clone());
         let cb = Closure::<dyn FnMut()>::new(move || {
-            if let Some(ctrl) = abort_ctrl.as_ref() {
-                ctrl.abort();
-            }
+            if !cb_active.replace(false) { return; }
+            if let Some(ctrl) = abort_ctrl.as_ref() { ctrl.abort(); }
             let tracked = cell.borrow_mut().take_in_flight(asset, attempt);
-            if let Some(g) = tracked {
-                drop(g.borrow_mut().take());
-            }
+            if let Some(g) = tracked { drop(g.borrow_mut().take()); }
             drive_assets(&cell, AssetEvent::Fetched { asset, attempt, bytes: None });
         });
-        let Ok(handle) = win
-            .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), ASSET_FETCH_TIMEOUT_MS)
-        else {
-            return None;
-        };
-        Some(Self { controller, timeout_handle: Some(handle), _timeout_cb: Some(cb) })
+        let handle = web_timers::set_timeout(win.as_ref(), cb.as_ref(), ASSET_FETCH_TIMEOUT_MS)?;
+        Some(Self { controller, active, timeout_handle: Some(handle), timeout_cb: Some(cb) })
     }
 
     fn cancel(&mut self) {
-        if let Some(handle) = self.timeout_handle.take()
-            && let Some(win) = web_sys::window()
-        {
-            win.clear_timeout_with_handle(handle);
-        }
-        self._timeout_cb = None;
+        let was_active = self.active.replace(false);
+        let cancelled = self.timeout_handle.take().is_none_or(|h| !was_active || h.cancel());
+        if let Some(cb) = self.timeout_cb.take() { web_timers::drop_or_disarm_closure(cancelled, cb); }
     }
 
     fn abort(&mut self) {

@@ -10,6 +10,7 @@ use super::state::{
     LIVE_LIVENESS_POLL, StreamProbe, StreamTrackSnapshot, evaluate_stream_ended,
     validate_initial_stream_tracks, validate_media_stream_probe,
 };
+use rune_core::time::web_timers::IntervalTimer;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, TryLockError, Weak};
@@ -143,7 +144,7 @@ pub(super) struct LiveStreamBinding {
     watched_tracks: Rc<RefCell<Vec<JsValue>>>,
     inactive: Rc<Cell<bool>>,
     detached: Rc<Cell<bool>>,
-    liveness_poll: Option<(i32, Closure<dyn FnMut()>)>,
+    liveness_poll: Option<IntervalTimer>,
 }
 
 impl LiveStreamBinding {
@@ -234,7 +235,8 @@ impl LiveStreamBinding {
         let stream_ref = self.stream.clone();
         let inactive_ref = Rc::clone(&self.inactive);
         let detached_ref = Rc::clone(&self.detached);
-        let cb = Closure::<dyn FnMut()>::new(move || {
+        let interval_ms = LIVE_LIVENESS_POLL.as_millis() as i32;
+        self.liveness_poll = IntervalTimer::start(window.as_ref(), interval_ms, move || {
             if detached_ref.get() {
                 return;
             }
@@ -249,21 +251,10 @@ impl LiveStreamBinding {
                 drive_if_unlocked(&shared, false);
             }
         });
-        let interval_ms = LIVE_LIVENESS_POLL.as_millis() as i32;
-        if let Ok(id) = window.set_interval_with_callback_and_timeout_and_arguments_0(
-            cb.as_ref().unchecked_ref(),
-            interval_ms,
-        ) {
-            self.liveness_poll = Some((id, cb));
-        }
     }
 
     fn cancel_liveness_poll(&mut self) {
-        if let Some((id, _cb)) = self.liveness_poll.take()
-            && let Some(window) = web_sys::window()
-        {
-            window.clear_interval_with_handle(id);
-        }
+        drop(self.liveness_poll.take());
     }
 }
 

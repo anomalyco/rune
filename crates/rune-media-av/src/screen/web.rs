@@ -83,6 +83,7 @@ mod dom {
         ThumbnailCallback,
     };
     use rune_core::HashMap;
+    use rune_core::time::web_timers::IntervalTimer;
     use rune_core::web_promise::{JsFuture, spawn_local};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
@@ -117,7 +118,7 @@ mod dom {
         detached: Rc<Cell<bool>>,
         rvfc_handle: Rc<Cell<Option<u32>>>,
         _rvfc_slot: RvfcSlot,
-        poll_handle: Option<(i32, Closure<dyn FnMut()>)>,
+        poll_handle: Option<IntervalTimer>,
         on_ended: Closure<dyn FnMut(web_sys::Event)>,
         ended_targets: Vec<(web_sys::EventTarget, &'static str)>,
     }
@@ -137,11 +138,7 @@ mod dom {
         fn drop(&mut self) {
             self.detached.set(true);
             cancel_rvfc(&self.video, &self.rvfc_handle);
-            if let Some((handle, _cb)) = self.poll_handle.take()
-                && let Some(window) = web_sys::window()
-            {
-                window.clear_interval_with_handle(handle);
-            }
+            drop(self.poll_handle.take());
             let cb_fn: &js_sys::Function = self.on_ended.as_ref().unchecked_ref();
             for (target, event) in self.ended_targets.drain(..) {
                 target
@@ -468,24 +465,22 @@ mod dom {
             let media_c = media.clone();
             let surface_c = surface.clone();
             let seq_c = Rc::clone(&frame_seq);
-            let cb = Closure::<dyn FnMut()>::new(move || {
-                if detached_c.get() {
-                    return;
-                }
-                push_video_frame(&video_c, &media_c, &surface_c, &seq_c);
-            });
-            let id = window
-                .set_interval_with_callback_and_timeout_and_arguments_0(
-                    cb.as_ref().unchecked_ref(),
-                    fallback_poll_interval_ms(fps),
+            let handle = IntervalTimer::start(
+                window.as_ref(),
+                fallback_poll_interval_ms(fps),
+                move || {
+                    if !detached_c.get() {
+                        push_video_frame(&video_c, &media_c, &surface_c, &seq_c);
+                    }
+                },
+            )
+            .ok_or_else(|| {
+                clear_media_src(&media);
+                ScreenCaptureError::Backend(
+                    "couldn't register polling timer for screen capture".into(),
                 )
-                .map_err(|_| {
-                    clear_media_src(&media);
-                    ScreenCaptureError::Backend(
-                        "couldn't register polling timer for screen capture".into(),
-                    )
-                })?;
-            Some((id, cb))
+            })?;
+            Some(handle)
         };
 
         let detached_end = Rc::clone(&detached);

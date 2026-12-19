@@ -7,7 +7,7 @@ import { resolve, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { inputSmoke } from './web-input-smoke.mjs';
-import { clockSmoke } from './web-clock-smoke.mjs';
+import { clockSmoke, cpuClickClockSmoke } from './web-clock-smoke.mjs';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const CHANNELS_BY_COLOR_TYPE = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
@@ -342,7 +342,7 @@ async function main() {
         console.log(JSON.stringify({ ok: true, checks: ['image bytes', 'image cursor', 'full Inter faces'] }));
         assert.deepEqual(await page.evaluate(() => window.__proof.gpuErrors), []);
         assert.deepEqual(errors.filter(e => !e.includes('404')), []);
-        if (engine === 'chromium') { await clockSmoke(browser, url); console.log(JSON.stringify({ ok: true, checks: ['page clock'] })); }
+        if (engine === 'chromium') { await clockSmoke(browser, url); await cpuClickClockSmoke(browser, url); console.log(JSON.stringify({ ok: true, checks: ['page clock', 'cpu click page clock'] })); }
         }
     } finally {
         await browser.close();

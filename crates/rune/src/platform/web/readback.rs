@@ -78,33 +78,45 @@ pub(super) fn drift_wanted() -> bool {
 
 type TimeoutCleanup = RefCell<Option<super::panic_hook::CleanupGuard>>;
 
-fn cancel_timeout_slot(window: &web_sys::Window, handle: &Cell<Option<i32>>, cleanup: &TimeoutCleanup) {
-    if let Some(id) = handle.take() {
-        window.clear_timeout_with_handle(id);
+struct TimeoutSlot {
+    handle: Cell<Option<rune_core::time::web_timers::WebTimerCancel>>,
+    active: Cell<bool>,
+    uncancelled: Cell<bool>,
+    pending: Cell<Option<(EventLoopProxy<Wake>, Wake)>>,
+    cleanup: TimeoutCleanup,
+}
+
+impl TimeoutSlot {
+    fn cancel_handle(&self) {
+        self.active.set(false);
+        let _ = self.pending.take();
+        if let Some(timer) = self.handle.take() && !timer.cancel() {
+            self.uncancelled.set(true);
+        }
     }
-    if let Ok(mut slot) = cleanup.try_borrow_mut() {
-        let _ = slot.take();
+
+    fn cancel(&self) {
+        self.cancel_handle();
+        if let Ok(mut slot) = self.cleanup.try_borrow_mut() {
+            let _ = slot.take();
+        }
     }
 }
 
 struct BarrierTimeoutCancel {
-    window: web_sys::Window,
-    handle: Rc<Cell<Option<i32>>>,
-    cleanup: Rc<TimeoutCleanup>,
+    slot: Rc<TimeoutSlot>,
 }
 
 impl BarrierTimeoutCancel {
     fn cancel(&self) {
-        cancel_timeout_slot(&self.window, &self.handle, &self.cleanup);
+        self.slot.cancel();
     }
 }
 
 /// One-shot WebGPU barrier timeout cancelled when the barrier resolves, drops, or panics.
 struct BarrierTimeout {
-    window: web_sys::Window,
-    handle: Rc<Cell<Option<i32>>>,
-    cleanup: Rc<TimeoutCleanup>,
-    _closure: Closure<dyn FnMut()>,
+    slot: Rc<TimeoutSlot>,
+    closure: Option<Closure<dyn FnMut()>>,
 }
 
 impl BarrierTimeout {
@@ -118,58 +130,60 @@ impl BarrierTimeout {
             return None;
         }
         let window = web_sys::window()?;
-        let handle = Rc::new(Cell::new(None::<i32>));
-        let cleanup: Rc<TimeoutCleanup> = Rc::default();
+        let slot = Rc::new(TimeoutSlot {
+            handle: Cell::new(None),
+            active: Cell::new(true),
+            uncancelled: Cell::new(false),
+            pending: Cell::new(Some((proxy, wake))),
+            cleanup: RefCell::new(None),
+        });
         let weak_done: Weak<Cell<bool>> = Rc::downgrade(done);
-        let cb_handle = Rc::clone(&handle);
-        let cb_cleanup = Rc::clone(&cleanup);
-        let mut pending = Some((proxy, wake));
+        let cb_slot = Rc::clone(&slot);
         let closure = Closure::<dyn FnMut()>::new(move || {
-            cb_handle.set(None);
-            if let Ok(mut slot) = cb_cleanup.try_borrow_mut() {
-                let _ = slot.take();
+            let _ = cb_slot.handle.take();
+            if let Ok(mut guard) = cb_slot.cleanup.try_borrow_mut() {
+                let _ = guard.take();
             }
-            if super::panic_hook::is_panicked() {
+            let pending = cb_slot.pending.take();
+            if !cb_slot.active.get() || super::panic_hook::is_panicked() {
                 return;
             }
             // Leave `done` false so `on_handover_built_timeout` sees the barrier still pending
             // (and still ignores this wake if `on_submitted_work_done` races ahead before dispatch).
             if weak_done.upgrade().is_some_and(|flag| !flag.get())
-                && let Some((proxy, wake)) = pending.take()
+                && let Some((proxy, wake)) = pending
             {
                 proxy.send_event(wake).ok();
             }
         });
         let delay_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        let Ok(timer_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-            closure.as_ref().unchecked_ref(),
+        let timer = rune_core::time::web_timers::set_timeout(
+            window.as_ref(),
+            closure.as_ref(),
             delay_ms,
-        ) else {
-            return None;
-        };
-        handle.set(Some(timer_id));
-        let cleanup_win = window.clone();
-        let cleanup_handle = Rc::clone(&handle);
-        *cleanup.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
-            if let Some(id) = cleanup_handle.take() {
-                cleanup_win.clear_timeout_with_handle(id);
-            }
+        )?;
+        slot.handle.set(Some(timer));
+        let cleanup_slot = Rc::clone(&slot);
+        *slot.cleanup.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
+            cleanup_slot.cancel_handle();
         }));
-        Some(Self { window, handle, cleanup, _closure: closure })
+        Some(Self { slot, closure: Some(closure) })
     }
 
     fn cancel_handle(&self) -> BarrierTimeoutCancel {
-        BarrierTimeoutCancel {
-            window: self.window.clone(),
-            handle: Rc::clone(&self.handle),
-            cleanup: Rc::clone(&self.cleanup),
-        }
+        BarrierTimeoutCancel { slot: Rc::clone(&self.slot) }
     }
 }
 
 impl Drop for BarrierTimeout {
     fn drop(&mut self) {
-        cancel_timeout_slot(&self.window, &self.handle, &self.cleanup);
+        self.slot.cancel();
+        if let Some(closure) = self.closure.take() {
+            rune_core::time::web_timers::drop_or_disarm_closure(
+                !self.slot.uncancelled.get(),
+                closure,
+            );
+        }
     }
 }
 
@@ -277,13 +291,11 @@ pub(super) fn poll_until_done(
                 GlSyncPollEffect::RequestAnimationFrame { attempt } => {
                     if super::panic_hook::is_panicked() { return; }
                     let Some(window) = web_sys::window() else { return };
-                    let lp_cb = std::panic::AssertUnwindSafe(Rc::clone(lp));
-                    let cleanup_slot: Rc<RefCell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
-                    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
-                    let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
-                        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
-                        let std::panic::AssertUnwindSafe(lp_cb) = lp_cb;
-                        let _ = cb_slot.borrow_mut().take();
+                    let lp_cb = Rc::clone(lp);
+                    let cleanup_slot: Rc<Cell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
+                    let cb_slot = Rc::clone(&cleanup_slot);
+                    match rune_core::time::web_timers::OneShotTimer::animation_frame(window.as_ref(), move || {
+                        let _ = cb_slot.take();
                         if super::panic_hook::is_panicked() { return; }
                         let event = match lp_cb.weak.upgrade() {
                             Some(flag) if !flag.get() => {
@@ -293,15 +305,12 @@ pub(super) fn poll_until_done(
                         };
                         let eff = lp_cb.state.borrow_mut().step(&mut lp_cb.seq.borrow_mut(), event);
                         apply(&lp_cb, eff);
-                    });
-                    match window.request_animation_frame(cb.unchecked_ref()) {
-                        Ok(raf_id) => {
-                            let cleanup_win = window.clone();
-                            *cleanup_slot.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
-                                cleanup_win.cancel_animation_frame(raf_id).ok();
-                            }));
+                    }) {
+                        Some(raf) if raf.is_pending() && !super::panic_hook::is_panicked() => {
+                            cleanup_slot.set(Some(super::panic_hook::register_cleanup(move || drop(raf))));
                         }
-                        Err(_) => {
+                        Some(_) => {}
+                        None => {
                             let _ = lp.state.borrow_mut().step(&mut lp.seq.borrow_mut(), GlSyncPollEvent::Cancel);
                         }
                     }

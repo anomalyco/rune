@@ -779,20 +779,28 @@ export function scheduleIdleTask(cb, timeoutMs = 200, fallbackMs = 50) {
     const fallback = typeof fallbackMs === 'number' && Number.isFinite(fallbackMs) && fallbackMs >= 0 ? fallbackMs : 50;
     let done = false;
     let idleId = null;
+    let idleCancel = null;
     let timerId = null;
+    let timerCancel = null;
 
     const clearTimers = () => {
         if (idleId !== null) {
             const id = idleId;
+            const cancelFn = idleCancel;
             idleId = null;
-            if (typeof globalThis.cancelIdleCallback === 'function') {
-                try { globalThis.cancelIdleCallback(id); } catch {}
+            idleCancel = null;
+            if (typeof cancelFn === 'function') {
+                try { cancelFn.call(globalThis, id); } catch {}
             }
         }
         if (timerId !== null) {
             const id = timerId;
+            const cancelFn = timerCancel;
             timerId = null;
-            try { clearTimeout(id); } catch {}
+            timerCancel = null;
+            if (typeof cancelFn === 'function') {
+                try { cancelFn.call(globalThis, id); } catch {}
+            }
         }
     };
 
@@ -813,25 +821,39 @@ export function scheduleIdleTask(cb, timeoutMs = 200, fallbackMs = 50) {
 
     const onIdle = () => {
         idleId = null;
+        idleCancel = null;
         finish();
     };
 
     const onTimer = () => {
         timerId = null;
+        timerCancel = null;
         finish();
+    };
+
+    const armTimeout = (delay) => {
+        const setFn = globalThis.setTimeout;
+        const cancelFn = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+        timerCancel = cancelFn;
+        timerId = setFn.call(globalThis, onTimer, delay);
+        if (done && timerId !== null) clearTimers();
     };
 
     activeIdleTaskCancels.add(cancel);
     if (typeof globalThis.requestIdleCallback === 'function') {
         try {
-            idleId = globalThis.requestIdleCallback(onIdle, { timeout });
-            timerId = setTimeout(onTimer, timeout + 50);
+            const ricFn = globalThis.requestIdleCallback;
+            idleCancel = typeof globalThis.cancelIdleCallback === 'function' ? globalThis.cancelIdleCallback : null;
+            idleId = ricFn.call(globalThis, onIdle, { timeout });
+            if (!done) armTimeout(timeout + 50);
+            else if (idleId !== null) clearTimers();
         } catch {
             idleId = null;
-            timerId = setTimeout(onTimer, fallback);
+            idleCancel = null;
+            if (!done) armTimeout(fallback);
         }
     } else {
-        timerId = setTimeout(onTimer, fallback);
+        armTimeout(fallback);
     }
     return cancel;
 }

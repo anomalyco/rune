@@ -29,11 +29,7 @@ use super::prefetch::{
     IdlePrefetchPolicy, IdlePrefetchQueue, idle_prefetch_policy, should_skip_idle_prefetch,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IdleTimer {
-    IdleCallback(i32),
-    Timeout(i32),
-}
+type IdleTimer = rune_core::time::web_timers::OneShotTimer;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ConnectionHints {
@@ -250,7 +246,7 @@ fn has_js_split_load() -> bool {
 }
 
 fn drain_one_idle_chunk() {
-    with_runtime(|rt| rt.idle_timer = None);
+    drop(with_runtime(|rt| rt.idle_timer.take()));
     if stale_build() {
         with_runtime(|rt| rt.idle_queue.clear());
         return;
@@ -278,48 +274,28 @@ fn drain_one_idle_chunk() {
 }
 
 fn cancel_idle_timer(timer: IdleTimer) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    match timer {
-        IdleTimer::IdleCallback(id) => {
-            if let Ok(prop) = js_sys::Reflect::get(&window, &JsValue::from_str("cancelIdleCallback"))
-                && let Ok(func) = prop.dyn_into::<js_sys::Function>()
-            {
-                let _ = func.call1(&window, &JsValue::from_f64(f64::from(id)));
-            }
-        }
-        IdleTimer::Timeout(id) => {
-            window.clear_timeout_with_handle(id);
-        }
-    }
+    drop(timer);
 }
 
 fn schedule_next_idle_slice() {
     let Some(window) = web_sys::window() else {
-        with_runtime(|rt| rt.idle_timer = None);
+        drop(with_runtime(|rt| rt.idle_timer.take()));
         return;
     };
-    let cb = wasm_bindgen::closure::Closure::once_into_js(drain_one_idle_chunk);
-    let ric = js_sys::Reflect::get(&window, &JsValue::from_str("requestIdleCallback"))
-        .ok()
-        .and_then(|prop| prop.dyn_into::<js_sys::Function>().ok())
-        .and_then(|func| func.call1(&window, &cb).ok());
-    let timer = if let Some(val) = ric {
-        let id = val
-            .as_f64()
-            .filter(|n| n.is_finite() && *n >= f64::from(i32::MIN) && *n <= f64::from(i32::MAX))
-            .map_or(0, |n| n as i32);
-        Some(IdleTimer::IdleCallback(id))
-    } else {
-        window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 50)
-            .ok()
-            .map(IdleTimer::Timeout)
+    let Some(timer) = IdleTimer::idle_or_timeout(window.as_ref(), None, 50, drain_one_idle_chunk)
+        .filter(IdleTimer::is_pending)
+    else {
+        return;
     };
-    with_runtime(|rt| {
-        rt.idle_timer = (!rt.idle_queue.is_empty()).then_some(timer).flatten();
+    let stale = with_runtime(|rt| {
+        if rt.idle_queue.is_empty() || rt.idle_timer.is_some() {
+            Some(timer)
+        } else {
+            rt.idle_timer = Some(timer);
+            None
+        }
     });
+    drop(stale);
 }
 
 /// Directly invokes `window.__runeSplitLoad(logical_name)` (emitted by

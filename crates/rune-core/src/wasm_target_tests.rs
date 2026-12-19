@@ -195,6 +195,7 @@ fn core_production_cfgs_do_not_conflate_wasm32_with_browser() {
         "src/time.rs",
         "src/time/local.rs",
         "src/time/page_clock.rs",
+        "src/time/web_timers.rs",
     ];
     for rel in files {
         let src = read_crate_file("rune-core", rel);

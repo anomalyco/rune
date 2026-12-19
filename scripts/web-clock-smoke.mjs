@@ -7,6 +7,8 @@ export async function clockSmoke(browser, url) {
     // Its own context: Playwright's clock belongs to a context, and would pause the other pages.
     const context = await browser.newContext({ viewport: { width: 390, height: 760 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true });
     const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
     try {
         await page.addInitScript((forceGpuFirst) => {
             if (forceGpuFirst) window.RUNE_CPU_FIRST = 'off';
@@ -28,7 +30,9 @@ export async function clockSmoke(browser, url) {
         }
         await touch('touchEnd', 480);
         await page.clock.runFor(16);
-        // Two seconds of real time with the page clock paused: the fling must not move on.
+        // Two seconds of real time with the page clock paused: the fling must not move on, and any
+        // pre-`clock.install()` browser timers replaced after `touchStart` must have been cancelled
+        // against the original `clearTimeout` rather than firing into a dropped closure.
         await page.waitForTimeout(2000);
         await page.clock.runFor(16);
         const a = await page.screenshot();
@@ -38,6 +42,32 @@ export async function clockSmoke(browser, url) {
         const settled = await page.screenshot();
         await page.clock.runFor(100);
         assert.ok(settled.equals(await page.screenshot()), 'momentum settles as the page clock runs');
+        assert.deepEqual(pageErrors, [], 'no pageerror during touch-fling page clock smoke');
+    } finally {
+        await context.close();
+    }
+}
+
+// Installing Playwright's clock after CPU-first boot and clicking triggers a `ControlFlow::WaitUntil`
+// timer replacement whose fake-clock ID exceeds `i32::MAX` (`1_000_000_000_000+`). Advancing past
+// the 2 s rest deadline must complete without rejecting or emitting a `pageerror`.
+export async function cpuClickClockSmoke(browser, url) {
+    const context = await browser.newContext({ viewport: { width: 390, height: 760 } });
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    try {
+        await page.addInitScript(() => {
+            window.RUNE_CPU_FIRST = 'only';
+            window.__runeCpuFrames = [];
+        });
+        await page.goto(url);
+        await page.waitForFunction(() => window.__runeCpuFrames.length > 0, { timeout: 30000 });
+        await page.clock.install();
+        await page.mouse.click(180, 180);
+        await page.clock.runFor(5000);
+        await page.waitForTimeout(100);
+        assert.deepEqual(pageErrors, [], 'no pageerror after CPU-first click and clock.runFor(5000)');
     } finally {
         await context.close();
     }
