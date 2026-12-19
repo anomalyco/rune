@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { chromiumArgs, inspectPngUniformity, assertRenderedPng } from './web-smoke.mjs';
+import { RUNE_CANVAS_SELECTOR } from './web-input-smoke.mjs';
 
 const CRC_TABLE = (() => {
     const table = new Uint32Array(256);
@@ -210,4 +212,16 @@ test('inspectPngUniformity handles indexed, 1-bit, and 16-bit PNGs and rejects c
     });
 
     assert.throws(() => inspectPngUniformity(Buffer.from('not a png')));
+});
+
+test('web smoke scripts select canvas[data-rune-canvas] instead of bare canvas', async () => {
+    assert.equal(RUNE_CANVAS_SELECTOR, 'canvas[data-rune-canvas]');
+    for (const file of ['./web-input-smoke.mjs', './web-smoke.mjs']) {
+        const source = await readFile(new URL(file, import.meta.url), 'utf8');
+        assert.doesNotMatch(
+            source,
+            /(?<![\w$])(?:querySelector(?:All)?|locator|getElementsByTagName|\$\$?(?:eval)?)\(\s*['"]canvas['"]\s*[,)]/,
+            `${file} must select canvas[data-rune-canvas] instead of bare canvas`,
+        );
+    }
 });

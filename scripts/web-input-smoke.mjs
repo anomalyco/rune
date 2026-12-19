@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 
+export const RUNE_CANVAS_SELECTOR = 'canvas[data-rune-canvas]';
+
 export async function inputSmoke(page, url) {
     await page.goto(`${url}/?input-proof`);
     await page.waitForFunction(() => window.__inputProof);
@@ -25,11 +27,11 @@ export async function inputSmoke(page, url) {
 
     // WebKit on iOS 27 still dispatches a tap's compatibility mousedown to the canvas after a
     // prevented pointerdown; bridge.js must prevent it so the canvas does not steal focus back.
-    const compatMousedownPrevented = await page.evaluate(() => {
+    const compatMousedownPrevented = await page.evaluate(selector => {
         const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: 100, clientY: 36 });
-        document.querySelector('canvas[data-rune-canvas]').dispatchEvent(event);
+        document.querySelector(selector).dispatchEvent(event);
         return event.defaultPrevented;
-    });
+    }, RUNE_CANVAS_SELECTOR);
     assert.equal(compatMousedownPrevented, true, 'compatibility mousedown on canvas must be prevented');
     assert.equal(await page.evaluate(() => document.activeElement.tagName), 'TEXTAREA');
     assert.equal(await page.evaluate(() => window.__editorBlurs), 0);
@@ -131,16 +133,16 @@ export async function inputSmoke(page, url) {
     await page.touchscreen.tap(300, 500); // Background tap dismisses the editor.
     assert.equal(await page.evaluate(() => document.activeElement.tagName), 'CANVAS');
     // Dispatch a burst in one JS turn: movement/wheels must wait for rAF, not run frames.
-    const polls = await page.evaluate(() => {
+    const polls = await page.evaluate(selector => {
         const before = window.__inputProof.polls;
-        const canvas = document.querySelector('canvas[data-rune-canvas]');
+        const canvas = document.querySelector(selector);
         for (let i = 0; i < 20; i++) {
             canvas.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', pointerId: 1,
                 button: -1, buttons: 0, clientX: 100 + i, clientY: 500 }));
             canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: 1, clientX: 100, clientY: 500 }));
         }
         return window.__inputProof.polls - before;
-    });
+    }, RUNE_CANVAS_SELECTOR);
     assert.equal(polls, 0, 'continuous pointer events must not run synchronous frames');
     // Each change reaches `poll`, which reads it with `Tx::window_visible`.
     const hiddenPolls = (await snapshot()).polls;
