@@ -256,6 +256,7 @@ impl Measurement<'_> {
         );
         let top_known = list.is_some() || !self.pass.trusts_estimates();
         let can_anchor = nested_anchor::list_may_own_anchor(self.virtuals, path, top_known, raw_scroll_offset);
+        let has_pending_scroll_request = prefix::has_pending_scroll_request(self, scroll_path, tx);
         let v = self.virtuals.get_mut(path).expect("inserted above");
         let source = el.cold.virtual_rows.as_ref();
         let state = self.app.states_ref();
@@ -275,9 +276,6 @@ impl Measurement<'_> {
         let prev_prefix_version = v.keys_prefix_version;
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
         let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
-        let has_pending_scroll_request = self.scroll_requests.owns(scroll_path)
-            || self.scroll_requests.reveals().any(|r| r.viewport == scroll_path)
-            || tx.cold().is_some_and(|c| c.scrolls());
         let prev_prefix_total = v.prefix_bootstrap.as_ref().map(|p| p.total_items);
         let prev_append_probes = v.prefix_bootstrap.as_ref().and_then(|p| p.append_probes.clone());
         let selected_row = el.cold.focus.selected_row.as_ref().and_then(|s| s.as_deref());

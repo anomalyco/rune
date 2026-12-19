@@ -37,6 +37,60 @@ pub(super) struct PrefixContext<'a> {
     pub selected_row: Option<&'a str>,
 }
 
+/// Returns `true` when `scroll_requests` or `tx` holds a pending scroll request that may affect
+/// `scroll_path`, ignoring full-path `scroll_to` reveals (such as focus-reveal on `Key::Tab`)
+/// pointing at a live committed node outside `scroll_path`.
+pub(super) fn has_pending_scroll_request(m: &Measurement<'_>, scroll_path: &str, tx: &Tx) -> bool {
+    if m.scroll_requests.owns(scroll_path)
+        || m.scroll_requests
+            .reveals()
+            .any(|r| r.viewport == scroll_path)
+    {
+        return true;
+    }
+    let Some(cold) = tx.cold().filter(|c| c.scrolls()) else {
+        return false;
+    };
+    if cold.scroll_affects_path_ignoring_reveals(scroll_path) {
+        return true;
+    }
+    let present_len = m.memo.present_len.min(m.nodes.len());
+    cold.scroll_to.iter().any(|r| {
+        if !crate::runtime::element_path::in_scope(scroll_path, r.scope.as_deref()) {
+            return false;
+        }
+        if r.key.is_empty() || r.highlight.is_some() {
+            return true;
+        }
+        // A full-path reveal targeting a live committed node outside `scroll_path` cannot target
+        // this list; even if that node unmounts during this commit, `finish_scroll_requests` calls
+        // `hydrate_virtual_prefixes_for_reveal` against the newly committed tree afterward.
+        let Some(idx) = m.committed_node(&r.key).filter(|&i| i < present_len) else {
+            return true;
+        };
+        let n = &m.nodes[idx];
+        if n.path.as_str() != r.key.as_str()
+            || n.is_moved_stub()
+            || n.hidden()
+            || m.exiting_boxes.contains_key(&n.id)
+            || m.layout.mounted_node_index(n.id.0) != Some(idx)
+        {
+            return true;
+        }
+        if r.scope.is_some()
+            && !n.parent().is_some_and(|p| {
+                crate::runtime::element_path::in_scope(&m.nodes[p].path, r.scope.as_deref())
+            })
+        {
+            return true;
+        }
+        r.key == scroll_path
+            || r.key
+                .strip_prefix(scroll_path)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// Returns `true` only when `focused` points inside a direct row of the virtual list at `path`
 /// whose decoded key is absent from `v.keys` (so focusing a sibling input does not disable
 /// demand-driven prefix hydration).

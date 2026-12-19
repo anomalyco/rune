@@ -678,6 +678,8 @@ fn reclaim_for_budget_skips_ring_scans_via_refcounts_even_with_nonempty_eviction
         || unreachable!(),
     );
     steady.end_for(1);
+    // Clear transient `present` / `next_present` slack from the 401-element frame (matching `t.trim_unused()` above).
+    steady.trim_unused();
     let evicted0 = steady.evicted_frames;
     steady.max_bytes = steady.heap_bytes().saturating_sub(1);
     assert!(
