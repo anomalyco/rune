@@ -309,7 +309,7 @@ fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fad
                     let mut painter = CpuPainter::new(1);
                     let mut buf = vec![0u8; (w * h * 4) as usize];
                     let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4])
-                        .fade_stops(rt.fade_stops());
+                        .fade_stops(rt.fade_stops()).spatial_nodes(rt.spatial_nodes());
                     assert_eq!(scene.needs_gpu(), None);
                     painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU co-located scroll fade");
                     let alpha_at = |x: u32, y: u32| buf[((y * w + x) * 4 + 3) as usize];

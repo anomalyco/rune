@@ -157,7 +157,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
             if support == Some(Support::MasksOnly) {
                 let _rep = painter.fill_masks(&mut cached.text.atlas);
                 let scene = Scene::new(&cached.instances, &cached.text.atlas, &cached.images, (pw, ph), cached.clear_color())
-                    .lcd(cached.text.atlas.lcd);
+                    .lcd(cached.text.atlas.lcd).spatial_nodes(cached.spatial_nodes());
                 assert_eq!(scene.needs_gpu(), None);
                 painter
                     .paint(&scene, &mut Target::new(&mut buf, pw, ph))

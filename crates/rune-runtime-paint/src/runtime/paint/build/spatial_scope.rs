@@ -430,7 +430,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         } else {
             try_commit_spatial_rigid_scroll(self, len, s, vp, &next_offsets, (&next_fade_sids, &next_fades, next_fade_len))
         };
-        // On failure, `flatten_within_populated` restores prior `nodes[1..].(offset, clip)` so
+        // On failure, `flatten_within_populated` restores prior `nodes[1..].(offset, clip)` and `offsets_pt[1..]` so
         // `build.rs:48`'s `begin_pass(false, ...)` snapshots accurate `prev_scopes` geometry.
         if !committed { return false; }
         if let Some((ime_sid, prev_off)) = ime_prev
@@ -442,11 +442,12 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             area[0] += (sn.offset[0] - prev_off[0]) / s;
             area[1] += (sn.offset[1] - prev_off[1]) / s;
         }
-        if self.paint.spatial.content_hash() != prev_hash {
+        let hash_changed = self.paint.spatial.content_hash() != prev_hash;
+        if hash_changed || offset_changed[1..len].iter().any(|&c| c) {
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
             self.paint.bump_drawn_gen();
             #[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
-            if self.spatial_pure_scroll_drag_changed(&prev_nodes[..len]) {
+            if hash_changed && self.spatial_pure_scroll_drag_changed(&prev_nodes[..len]) {
                 self.tree.drag_hit_gen = self.tree.drag_hit_gen.wrapping_add(1);
             }
         }

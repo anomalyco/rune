@@ -734,7 +734,7 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
         assert!(glyph_count > 0);
         assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0));
         let masks0 = rt.text.atlas.glyph_entries();
-        let rest_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+        let rest_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
         assert_eq!(rest_scene.needs_gpu(), None);
         painter.paint(&rest_scene, &mut Target::new(&mut buf, w, h)).expect("resting CPU Windfoil frame");
 
@@ -751,7 +751,7 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
                 "{mode:?} integer step={step}: CPU Windfoil scroll must stay on Emit::Atlas"
             );
             painter.fill_masks(&mut rt.text.atlas);
-            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
             assert_eq!(scene.needs_gpu(), None);
             painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU Windfoil scroll frame");
             assert_eq!(rt.paint_keep_mismatches(), 0, "{mode:?} integer step={step}: PaintKeep mismatch");
@@ -769,7 +769,7 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
                 "{mode:?} glide step={step}: CPU Windfoil glide must stay on Emit::Atlas"
             );
             painter.fill_masks(&mut rt.text.atlas);
-            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
             assert_eq!(scene.needs_gpu(), None);
             painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU Windfoil glide frame");
             assert_eq!(rt.paint_keep_mismatches(), 0, "{mode:?} glide step={step}: PaintKeep mismatch");
@@ -881,7 +881,7 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
     rt_cpu.frame(0.0);
     assert!(painter.fill_masks(&mut rt_cpu.text.atlas).masks > 0);
     let masks0 = rt_cpu.text.atlas.glyph_entries();
-    let rest_scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color());
+    let rest_scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color()).spatial_nodes(rt_cpu.spatial_nodes());
     assert_eq!(rest_scene.needs_gpu(), None);
     painter.paint(&rest_scene, &mut Target::new(&mut buf, w, h)).expect("CPU resting scroll frame");
 
@@ -917,7 +917,7 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
             masks0,
             "step={step}: CPU scroll must not populate extra GLIDE_PHASES glyph masks"
         );
-        let scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color());
+        let scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color()).spatial_nodes(rt_cpu.spatial_nodes());
         assert_eq!(scene.needs_gpu(), None);
         let painted = painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU scroll frame");
         if dy != 0.0 {

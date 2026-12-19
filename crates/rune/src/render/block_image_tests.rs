@@ -236,7 +236,7 @@ fn astc_gpu_upload_no_expansion_gpu_only_and_software_fallback_parity() {
     }
 
     // CpuPainter also draws the ASTC image cleanly via software decode (never blank!).
-    let scene = cpu_boot::Scene::new(&rt_fb.instances, &rt_fb.text.atlas, &rt_fb.images, (128, 72), [0.0; 4]).srgb_blend(true);
+    let scene = cpu_boot::Scene::new(&rt_fb.instances, &rt_fb.text.atlas, &rt_fb.images, (128, 72), [0.0; 4]).srgb_blend(true).spatial_nodes(rt_fb.spatial_nodes());
     let mut cpu_bgra = vec![0u8; 128 * 72 * 4];
     cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_bgra, 128, 72), 1).unwrap();
     // cpu_boot::Target writes BGRA8.
@@ -544,7 +544,7 @@ fn cpu_boot_paints_ktx2_and_blocks_matching_gpu_and_cpu_backing() {
 
     // Pass 1: lazy decode via read_page_rgba when page.data is empty.
     let mut bgra1 = vec![0u8; 24 * 8 * 4];
-    let scene1 = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (24, 8), [0.0; 4]).srgb_blend(true);
+    let scene1 = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (24, 8), [0.0; 4]).srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     cpu_boot::CpuPainter::new(1)
         .paint(&scene1, &mut cpu_boot::Target::new(&mut bgra1, 24, 8))
         .unwrap();
@@ -554,7 +554,7 @@ fn cpu_boot_paints_ktx2_and_blocks_matching_gpu_and_cpu_backing() {
     rt.images.set_backing(crate::pixels::Backing::Cpu);
     assert!(rt.images.cpu_bytes() > 0, "Backing::Cpu should materialize block page RGBA");
     let mut bgra2 = vec![0u8; 24 * 8 * 4];
-    let scene2 = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (24, 8), [0.0; 4]).srgb_blend(true);
+    let scene2 = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (24, 8), [0.0; 4]).srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     cpu_boot::CpuPainter::new(1)
         .paint(&scene2, &mut cpu_boot::Target::new(&mut bgra2, 24, 8))
         .unwrap();
@@ -622,7 +622,7 @@ fn bt2020_block_image_sets_flag_and_converts_gamut_on_cpu_and_gpu() {
     );
 
     let mut bgra = vec![0u8; 8 * 8 * 4];
-    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (8, 8), [0.0; 4]).srgb_blend(true);
+    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (8, 8), [0.0; 4]).srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     cpu_boot::CpuPainter::new(1)
         .paint(&scene, &mut cpu_boot::Target::new(&mut bgra, 8, 8))
         .unwrap();

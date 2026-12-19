@@ -216,7 +216,7 @@ fn hairline_and_shape_siblings_match_fresh_byte_for_byte_across_non_dyadic_scale
 
 fn cpu_render_frame<S: 'static>(rt: &Runtime<S>, vp: (f32, f32), scale: f32) -> Vec<u8> {
     let (dw, dh) = ((vp.0 * scale).round() as u32, (vp.1 * scale).round() as u32);
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (dw, dh), rt.clear_color());
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (dw, dh), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None, "scrolled shape scene must be CPU-paintable");
     let mut buf = vec![0u8; (dw * dh * 4) as usize];
     let mut painter = CpuPainter::new(1);

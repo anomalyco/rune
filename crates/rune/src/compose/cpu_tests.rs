@@ -126,7 +126,7 @@ fn default_compositor_and_gpu_only_painter_keep_supports_cpu_false_and_needs_gpu
     rt.frame(0.0);
     let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0; 4])
         .compositor(true)
-        .effect_backdrops(rt.core().effect_backdrops());
+        .effect_backdrops(rt.core().effect_backdrops()).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::Effect));
     let mut painter = CpuPainter::new(1);
     let mut buf = vec![0u8; 64 * 64 * 4];

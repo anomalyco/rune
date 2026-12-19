@@ -366,45 +366,42 @@ impl RuntimeCore {
     #[inline(always)]
     #[doc(hidden)]
     pub fn spatial_offset_edges(&self, i: usize, r: [f32; 4]) -> [f32; 4] {
-        let nodes = self.paint.spatial.nodes();
-        if nodes.is_empty() {
+        if !self.paint.spatial.is_active() {
             return r;
         }
         let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return r;
         }
-        let [dx, dy] = spatial_offset_pt(nodes, sid, safe_scale(self.env.scale));
+        let [dx, dy] = self.paint.spatial.exact_offset_pt(sid);
         [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn spatial_offset_xywh(&self, i: usize, r: [f32; 4]) -> [f32; 4] {
-        let nodes = self.paint.spatial.nodes();
-        if nodes.is_empty() {
+        if !self.paint.spatial.is_active() {
             return r;
         }
         let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return r;
         }
-        let [dx, dy] = spatial_offset_pt(nodes, sid, safe_scale(self.env.scale));
+        let [dx, dy] = self.paint.spatial.exact_offset_pt(sid);
         [r[0] + dx, r[1] + dy, r[2], r[3]]
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn spatial_offset_point(&self, i: usize, x0: f32, y0: f32) -> [f32; 2] {
-        let nodes = self.paint.spatial.nodes();
-        if nodes.is_empty() {
+        if !self.paint.spatial.is_active() {
             return [x0, y0];
         }
         let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return [x0, y0];
         }
-        let [dx, dy] = spatial_offset_pt(nodes, sid, safe_scale(self.env.scale));
+        let [dx, dy] = self.paint.spatial.exact_offset_pt(sid);
         [x0 + dx, y0 + dy]
     }
 

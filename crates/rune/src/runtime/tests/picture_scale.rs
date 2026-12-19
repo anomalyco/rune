@@ -658,7 +658,7 @@ fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
         rt.frame(0.0);
         let (pw, ph) = ((size_pt[0] * scale).round() as u32, (size_pt[1] * scale).round() as u32);
         let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (pw, ph), [0.0, 0.0, 0.0, 1.0])
-            .srgb_blend(true);
+            .srgb_blend(true).spatial_nodes(rt.spatial_nodes());
         let mut buf = vec![0u8; (pw * ph * 4) as usize];
         paint(&scene, &mut Target::new(&mut buf, pw, ph), 1).expect("cpu_boot paint succeeds");
 
