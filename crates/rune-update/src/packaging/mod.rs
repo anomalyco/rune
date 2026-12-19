@@ -13,6 +13,7 @@ pub use bundle_receipt::{
 };
 pub use manifest::{
     DeltaArtifactInput, Ed25519Keypair, ManifestBuildInput, TargetArtifactInput,
-    build_and_sign_manifest, generate_keypair, sha256_checksum, sha256_reader,
+    build_and_sign_manifest, generate_keypair, sha256_checksum, sha256_checksum_with_digest,
+    sha256_reader, sha256_reader_with_digest,
 };
 pub use plist::{DocumentType, InfoPlist, UrlScheme, escape_xml, render_info_plist};

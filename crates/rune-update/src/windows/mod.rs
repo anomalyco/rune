@@ -42,7 +42,7 @@ pub use bundle::{
 };
 pub use detect::{is_externally_managed, verify_publisher_policy_supported};
 pub use handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
-pub use supervisor::{run_if_asked, run_if_asked_with};
+pub use supervisor::{run_if_asked, run_if_asked_with, run_if_asked_with_digest};
 
 pub(super) static SEQ: AtomicU64 = AtomicU64::new(1);
 /// Thin-launcher executables are small stubs (< 4 MiB) that load a companion DLL; legacy

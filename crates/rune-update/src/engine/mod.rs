@@ -18,7 +18,9 @@ use crate::model::{
     TargetPlatform, UpdateError,
 };
 use crate::store::{StoreData, UpdateStore};
-use crate::crypto::{DigestProvider, Ed25519Verifier, SignatureVerifier, default_digest_provider};
+use crate::crypto::{
+    DigestProvider, Ed25519Verifier, SignatureVerifier, SigningKeySet, default_digest_provider,
+};
 use crate::transport::{
     HttpRequest, HttpResponse, Transport, TransportError, copy_verified_with_digest,
 };
@@ -96,6 +98,7 @@ pub struct UpdateEngine {
     store: Arc<dyn UpdateStore>,
     cache: ManifestCache,
     verifier: Arc<dyn SignatureVerifier>,
+    signing_keys: Option<SigningKeySet>,
     digest: Arc<dyn DigestProvider>,
 }
 
@@ -110,8 +113,7 @@ impl UpdateEngine {
         // startup channel so switching channels and hitting `UpToDate` before restart never causes
         // the new channel to inherit the old channel's high-water mark.
         store.modify(&mut |data| data.seed_legacy_sequence(&config.feed_channel)).ok();
-        let verifier: Arc<dyn SignatureVerifier> =
-            Arc::new(Ed25519Verifier::new(config.trust.ed25519_public_keys.clone()));
+        let verifier: Arc<dyn SignatureVerifier> = Arc::new(Ed25519Verifier);
         let active = RwLock::new(ActiveFeed {
             channel: config.feed_channel.clone(),
             feed,
@@ -125,20 +127,30 @@ impl UpdateEngine {
             store,
             cache: ManifestCache::new(),
             verifier,
+            signing_keys: None,
             digest: default_digest_provider(),
         }
     }
 
-    /// Replaces the default Ed25519 verifier while keeping [`crate::trust::TrustPolicy`] mode and
-    /// monotonic-sequence checks. The verifier owns its trusted keys and revocation checks.
+    /// Replaces the default [`Ed25519Verifier`] while keeping [`crate::trust::TrustPolicy`] mode,
+    /// active-key/revocation filtering, 1-of-N threshold, and monotonic-sequence checks in the
+    /// engine. RFC 8032 Ed25519's internal SHA-512 hash is intrinsic to `Ed25519Verifier`, so
+    /// OS/FIPS manifest verification must replace `SignatureVerifier` here.
     pub fn with_signature_verifier(mut self, verifier: Arc<dyn SignatureVerifier>) -> Self {
         self.verifier = verifier; self
     }
-    /// Replaces the default SHA-256/SHA-512 [`DigestProvider`] for payload and delta verification.
+    /// Installs a sidecar [`SigningKeySet`] for revocation filtering before calling `verifier`
+    /// (when unset, `TrustPolicy::ed25519_public_keys` is resolved instead).
+    pub fn with_signing_keys(mut self, keys: SigningKeySet) -> Self {
+        self.signing_keys = Some(keys); self
+    }
+    /// Replaces the default SHA-256/SHA-512 [`DigestProvider`] for payload, artifact, delta, and
+    /// rollout-bucket hashing (does not replace `Ed25519Verifier`'s internal RFC 8032 SHA-512).
     pub fn with_digest_provider(mut self, digest: Arc<dyn DigestProvider>) -> Self {
         self.digest = digest; self
     }
     pub fn signature_verifier(&self) -> &Arc<dyn SignatureVerifier> { &self.verifier }
+    pub fn signing_keys(&self) -> Option<&SigningKeySet> { self.signing_keys.as_ref() }
     pub fn digest_provider(&self) -> &Arc<dyn DigestProvider> { &self.digest }
 
     pub fn config(&self) -> &UpdaterConfig {
@@ -309,7 +321,11 @@ impl UpdateEngine {
                 chosen = bucket;
                 false
             } else {
-                let bucket = derive_rollout_bucket(&self.config.app_slug, &self.config.bundle_id);
+                let bucket = derive_rollout_bucket(
+                    &self.config.app_slug,
+                    &self.config.bundle_id,
+                    self.digest.as_ref(),
+                );
                 data.rollout_bucket = Some(bucket);
                 chosen = bucket;
                 true
@@ -463,37 +479,33 @@ impl UpdateEngine {
             .filter(|u| !u.is_empty())
     }
 
-    /// Verifies a candidate's target signature and monotonic `sequence` against `TrustPolicy`,
-    /// persisting the new sequence high-water mark only *after* cryptographic verification passes
-    /// and skipping redundant disk writes when `prev_seq` already equals the verified state.
-    pub fn verify_candidate(
-        &self,
-        cand: &FeedCandidate,
-        prev_seq: Option<&crate::trust::SequenceState>,
-    ) -> Result<(), UpdateError> {
-        let Some(ref payload) = cand.offer.payload else {
-            return Ok(());
-        };
-        let meta = TargetSigningMeta {
-            app: &cand.app,
-            artifact: &cand.artifact,
-            channel: &cand.channel,
-            sequence: cand.offer.sequence.unwrap_or(0),
-            version: &cand.offer.version,
-            target_key: &cand.target_key,
-            size: payload.size,
-            checksum: payload.checksum,
-        };
-        let next_seq = self.config.trust.verify_target_with(
-            meta,
-            payload.signature.as_deref(),
-            prev_seq,
-            self.verifier.as_ref(),
-        )?;
+    fn verify_target_policy(
+        &self, meta: TargetSigningMeta<'_>, sig: Option<&str>,
+        prev: Option<&crate::trust::SequenceState>,
+    ) -> Result<Option<crate::trust::SequenceState>, UpdateError> {
+        match &self.signing_keys {
+            Some(keys) => self.config.trust.verify_target_with_keys(meta, None, sig, prev, keys, self.verifier.as_ref()),
+            None => self.config.trust.verify_target_with(meta, sig, prev, self.verifier.as_ref()),
+        }
+    }
 
-        if let Some(seq_state) = next_seq
-            && prev_seq != Some(&seq_state)
-        {
+    /// Verifies a candidate's target signature and monotonic `sequence` against `TrustPolicy`,
+    /// persisting the new sequence high-water mark only *after* verification passes and skipping
+    /// redundant disk writes when `prev_seq` matches. `schema: 1` manifests carry no `key_id`
+    /// field, so `key_id` is `None`; `self.digest` is unused here (replace `SignatureVerifier` for
+    /// OS/FIPS manifest signing).
+    pub fn verify_candidate(
+        &self, cand: &FeedCandidate, prev_seq: Option<&crate::trust::SequenceState>,
+    ) -> Result<(), UpdateError> {
+        let Some(ref payload) = cand.offer.payload else { return Ok(()); };
+        let meta = TargetSigningMeta {
+            app: &cand.app, artifact: &cand.artifact, channel: &cand.channel,
+            sequence: cand.offer.sequence.unwrap_or(0), version: &cand.offer.version,
+            target_key: &cand.target_key, size: payload.size, checksum: payload.checksum,
+        };
+        let next_seq = self.verify_target_policy(meta, payload.signature.as_deref(), prev_seq)?;
+
+        if let Some(seq_state) = next_seq && prev_seq != Some(&seq_state) {
             let seq_channel = if cand.channel.trim().is_empty() {
                 self.feed_channel()
             } else {
@@ -501,64 +513,40 @@ impl UpdateEngine {
             };
             self.store.modify(&mut |data| {
                 data.record_channel_sequence(
-                    &seq_channel,
-                    &self.config.feed_channel,
-                    seq_state.clone(),
+                    &seq_channel, &self.config.feed_channel, seq_state.clone(),
                 )
             })?;
         }
         Ok(())
     }
 
-    /// Verifies a fallback payload's Ed25519 target signature against `TrustPolicy` without
-    /// re-checking monotonic sequence against the primary payload's digest from the same release.
+    /// Verifies a fallback payload's target signature against `TrustPolicy` without re-checking
+    /// monotonic sequence against the primary payload's digest from the same release.
     pub fn verify_fallback_payload(
-        &self,
-        cand: &FeedCandidate,
-        fallback_target_key: &str,
-        payload: &Payload,
+        &self, cand: &FeedCandidate, fallback_target_key: &str, payload: &Payload,
     ) -> Result<(), UpdateError> {
         let meta = TargetSigningMeta {
-            app: &cand.app,
-            artifact: &cand.artifact,
-            channel: &cand.channel,
-            sequence: cand.offer.sequence.unwrap_or(0),
-            version: &cand.offer.version,
-            target_key: fallback_target_key,
-            size: payload.size,
-            checksum: payload.checksum,
+            app: &cand.app, artifact: &cand.artifact, channel: &cand.channel,
+            sequence: cand.offer.sequence.unwrap_or(0), version: &cand.offer.version,
+            target_key: fallback_target_key, size: payload.size, checksum: payload.checksum,
         };
-        self.config.trust.verify_target_with(
-            meta,
-            payload.signature.as_deref(),
-            None,
-            self.verifier.as_ref(),
-        )?;
+        self.verify_target_policy(meta, payload.signature.as_deref(), None)?;
         Ok(())
     }
 
-    /// Verifies a delta patch's 11-field Ed25519 signature against `TrustPolicy`.
-    pub fn verify_delta(
-        &self,
-        cand: &FeedCandidate,
-        patch: &DeltaPatch,
-    ) -> Result<(), UpdateError> {
+    /// Verifies a delta patch's 11-field signature against `TrustPolicy`.
+    pub fn verify_delta(&self, cand: &FeedCandidate, patch: &DeltaPatch) -> Result<(), UpdateError> {
         let meta = PatchSigningMeta {
-            app: &cand.app,
-            artifact: &cand.artifact,
-            channel: &cand.channel,
-            sequence: cand.offer.sequence.unwrap_or(0),
-            version: &cand.offer.version,
-            target_key: &cand.target_key,
-            patch_format: patch.format,
-            from_sha256: &patch.from_sha256,
-            target_sha256: &patch.to_sha256,
-            patch_size: patch.size,
-            patch_checksum: patch.checksum,
+            app: &cand.app, artifact: &cand.artifact, channel: &cand.channel,
+            sequence: cand.offer.sequence.unwrap_or(0), version: &cand.offer.version,
+            target_key: &cand.target_key, patch_format: patch.format,
+            from_sha256: &patch.from_sha256, target_sha256: &patch.to_sha256,
+            patch_size: patch.size, patch_checksum: patch.checksum,
         };
-        self.config
-            .trust
-            .verify_patch_with(meta, patch.signature.as_deref(), self.verifier.as_ref())
+        match &self.signing_keys {
+            Some(keys) => self.config.trust.verify_patch_with_keys(meta, None, patch.signature.as_deref(), keys, self.verifier.as_ref()),
+            None => self.config.trust.verify_patch_with(meta, patch.signature.as_deref(), self.verifier.as_ref()),
+        }
     }
 
     /// Downloads `payload` to a fresh non-executable file inside `dest_dir`, enforcing exact byte
@@ -740,8 +728,9 @@ impl Drop for TempFileGuard {
 }
 
 /// Derives a uniform rollout bucket in `0..100` from wall-clock nanos, process ID, an atomic
-/// monotonic salt, stack address, and app identity.
-fn derive_rollout_bucket(app_slug: &str, bundle_id: &str) -> u8 {
+/// monotonic salt, stack address, and app identity, routing SHA-256 through `digest` when
+/// available and falling back to FNV-1a otherwise (e.g. `wasm32` / mobile).
+fn derive_rollout_bucket(app_slug: &str, bundle_id: &str, digest: &dyn DigestProvider) -> u8 {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SALT: AtomicU64 = AtomicU64::new(0);
@@ -752,43 +741,32 @@ fn derive_rollout_bucket(app_slug: &str, bundle_id: &str) -> u8 {
     let pid = std::process::id();
     let stack_anchor = std::ptr::from_ref(&salt) as usize as u64;
 
-    #[cfg(all(
-        feature = "sha",
-        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-    ))]
-    {
-        let mut h = rune_sha::Sha256::new();
-        h.update(nanos.to_le_bytes());
-        h.update(pid.to_le_bytes());
-        h.update(salt.to_le_bytes());
-        h.update(stack_anchor.to_le_bytes());
+    if let Ok(mut h) = digest.sha256() {
+        h.update(&nanos.to_le_bytes());
+        h.update(&pid.to_le_bytes());
+        h.update(&salt.to_le_bytes());
+        h.update(&stack_anchor.to_le_bytes());
         h.update(app_slug.as_bytes());
         h.update(b"\0");
         h.update(bundle_id.as_bytes());
-        let digest = h.finalize();
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&digest[..8]);
-        (u64::from_le_bytes(word) % 100) as u8
+        if let Ok(crate::model::Checksum::Sha256(sum)) = h.finalize() {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&sum[..8]);
+            return (u64::from_le_bytes(word) % 100) as u8;
+        }
     }
-
-    #[cfg(not(all(
-        feature = "sha",
-        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-    )))]
-    {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let mix = |h: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= u64::from(b);
-                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        mix(&mut hash, &nanos.to_le_bytes());
-        mix(&mut hash, &pid.to_le_bytes());
-        mix(&mut hash, &salt.to_le_bytes());
-        mix(&mut hash, &stack_anchor.to_le_bytes());
-        mix(&mut hash, app_slug.as_bytes());
-        mix(&mut hash, bundle_id.as_bytes());
-        (hash % 100) as u8
-    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut hash, &nanos.to_le_bytes());
+    mix(&mut hash, &pid.to_le_bytes());
+    mix(&mut hash, &salt.to_le_bytes());
+    mix(&mut hash, &stack_anchor.to_le_bytes());
+    mix(&mut hash, app_slug.as_bytes());
+    mix(&mut hash, bundle_id.as_bytes());
+    (hash % 100) as u8
 }

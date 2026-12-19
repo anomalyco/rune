@@ -91,9 +91,6 @@ pub struct SupervisorConfig {
     /// Override replacement readiness timeout (`None` uses `WINDOWS_READY_TIMEOUT` = 30 s, or
     /// `FaultPlan` in tests).
     pub ready_timeout: Option<Duration>,
-    /// Optional cryptographic digest provider used when identifying and verifying bundles
-    /// (`None` defaults to [`ShaDigestProvider`]).
-    pub digest_provider: Option<Arc<dyn DigestProvider>>,
 }
 
 struct SwapToken {
@@ -110,6 +107,15 @@ pub fn run_if_asked(_data_dir: impl FnOnce() -> Option<PathBuf>) {
 /// across `v1 -> v2` handoffs while still allowing explicit `RUNE_UPDATE_*` env overrides from
 /// `v2` callers.
 pub fn run_if_asked_with(make_cfg: impl FnOnce() -> SupervisorConfig) {
+    run_if_asked_with_digest(make_cfg, &ShaDigestProvider);
+}
+
+/// Like [`run_if_asked_with`], identifying and verifying bundles through `digest` without adding
+/// fields to [`SupervisorConfig`].
+pub fn run_if_asked_with_digest(
+    make_cfg: impl FnOnce() -> SupervisorConfig,
+    digest: &dyn DigestProvider,
+) {
     let args_os: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args_os.first().and_then(|a| a.to_str()) != Some("--apply-update") {
         return;
@@ -131,7 +137,7 @@ pub fn run_if_asked_with(make_cfg: impl FnOnce() -> SupervisorConfig) {
     {
         cfg.registry_base = Some(base);
     }
-    std::process::exit(run_apply_args(&args, &cfg));
+    std::process::exit(run_apply_args_with_digest(&args, &cfg, digest));
 }
 
 /// Infers `<exe_stem>.dll` when `configured` is `None` and a regular non-reparse companion library
@@ -157,6 +163,16 @@ pub(crate) fn infer_companion_dll(
 
 /// Runs the Windows `--apply-update` supervisor state machine to completion and returns its exit code.
 pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
+    run_apply_args_with_digest(args, cfg, &ShaDigestProvider)
+}
+
+/// Like [`run_apply_args`], identifying and verifying bundles through `digest_provider` without
+/// adding fields to [`SupervisorConfig`].
+pub fn run_apply_args_with_digest(
+    args: &WindowsApplyArgs,
+    cfg: &SupervisorConfig,
+    digest_provider: &dyn DigestProvider,
+) -> i32 {
     let mut effective_cfg = cfg.clone();
     effective_cfg.companion_dll =
         infer_companion_dll(&args.staged, &args.exe, cfg.companion_dll.as_deref());
@@ -232,10 +248,6 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                         continue;
                     }
                 }
-                let digest_provider: &dyn DigestProvider = effective_cfg
-                    .digest_provider
-                    .as_deref()
-                    .unwrap_or(&ShaDigestProvider);
                 let dll = effective_cfg.companion_dll.as_deref();
                 let expected = match bundle::identify_with(
                     &args.staged,
@@ -431,7 +443,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 break 1;
             }
             HandoffEffect::FinalizeQuitOnly { swap } => {
-                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, &log);
+                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
                 break 0;
             }
             HandoffEffect::FinalizeRelaunch {
@@ -441,7 +453,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             } => {
                 drop(ready_pipe);
                 drop(child);
-                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, &log);
+                recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
                 break 0;
             }
             HandoffEffect::Unexpected { reason, .. } => {

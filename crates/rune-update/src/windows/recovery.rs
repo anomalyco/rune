@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::apply::WindowsApplyArgs;
-use crate::crypto::{DigestProvider, ShaDigestProvider};
+use crate::crypto::DigestProvider;
+#[cfg(test)]
+use crate::crypto::ShaDigestProvider;
 use crate::handoff::windows::{PublishFailure, post_publish_mismatch_outcome};
 use crate::store::UpdateStore;
 
@@ -21,6 +23,7 @@ pub(super) fn finalize_cleanup(
     args: &WindowsApplyArgs,
     cfg: &SupervisorConfig,
     old_dir: &Path,
+    digest: &dyn DigestProvider,
     log: &ApplyLog,
 ) {
     // Refresh HKCU DisplayVersion strictly after readiness (or quit-only swap) succeeds so an
@@ -30,10 +33,6 @@ pub(super) fn finalize_cleanup(
         Ok(m) => log.line(&format!("retired previous bundle ({})", m.label())),
         Err(e) => log.line(&format!("previous bundle kept for later launch: {e}")),
     }
-    let digest: &dyn DigestProvider = cfg
-        .digest_provider
-        .as_deref()
-        .unwrap_or(&ShaDigestProvider);
     let swept = sweep::sweep_post_apply_with_digest(
         &args.root,
         &args.staged,

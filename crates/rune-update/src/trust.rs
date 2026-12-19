@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use crate::crypto::{Ed25519Verifier, SignatureVerifier};
+pub use crate::crypto::{Ed25519Verifier, SignatureVerifier, SigningKeySet, VerificationKey};
 use crate::model::{Checksum, PatchFormat, UpdateError};
 
 /// Domain separator prefix for all canonical `rune-update` signing tuples.
@@ -530,12 +530,33 @@ impl TrustPolicy {
         })
     }
 
+    /// Resolves `self.ed25519_public_keys` into the non-empty active [`VerificationKey`] set
+    /// passed to [`SignatureVerifier::verify`], failing closed when no keys are configured.
+    pub fn resolve_active_keys(&self) -> Result<Vec<VerificationKey>, UpdateError> {
+        if self.ed25519_public_keys.is_empty() {
+            return Err(UpdateError::verification(
+                "no active trusted signing keys configured in TrustPolicy",
+            ));
+        }
+        Ok(self
+            .ed25519_public_keys
+            .iter()
+            .copied()
+            .map(VerificationKey::ed25519)
+            .collect())
+    }
+
     /// Like [`Self::verify_target`], delegating cryptographic verification to `verifier`.
     ///
     /// Preserves canonical tuple construction, [`Self::signature_mode`] enforcement (rejecting
     /// missing or blank signatures under [`SignatureMode::Required`] before invoking `verifier`),
-    /// and post-verification monotonic `sequence` checks. `self.ed25519_public_keys` is not
-    /// consulted; `verifier` owns its keys and any key-ID or revocation checks.
+    /// active-key resolution from `self.ed25519_public_keys` (failing closed when empty before
+    /// invoking `verifier`), and post-verification monotonic `sequence` checks. Threshold
+    /// semantics follow [`TrustPolicy`] (currently 1-of-N: any single active key satisfies
+    /// verification).
+    ///
+    /// For non-Ed25519 keys, explicit key-ID lookup, or revocation filtering, use
+    /// [`Self::verify_target_with_keys`] with a [`SigningKeySet`].
     pub fn verify_target_with(
         &self,
         meta: TargetSigningMeta<'_>,
@@ -544,7 +565,30 @@ impl TrustPolicy {
         verifier: &dyn SignatureVerifier,
     ) -> Result<Option<SequenceState>, UpdateError> {
         self.verify_target_inner(meta, signature, previous_sequence, |m, sig| {
-            verifier.verify(m, sig)
+            let allowed_keys = self.resolve_active_keys()?;
+            verifier.verify(&allowed_keys, m, sig)
+        })
+    }
+
+    /// Like [`Self::verify_target_with`], performing key-ID lookup and revocation filtering
+    /// against `keys` *before* invoking `verifier`.
+    ///
+    /// Blank, unknown, or revoked `key_id` values, revoked key bytes, and empty active key sets
+    /// fail closed without calling `verifier`. Threshold semantics follow [`TrustPolicy`]
+    /// (currently 1-of-N across the resolved non-revoked slice; narrowed to the matching key ID
+    /// when `key_id` is `Some`).
+    pub fn verify_target_with_keys(
+        &self,
+        meta: TargetSigningMeta<'_>,
+        key_id: Option<&str>,
+        signature: Option<&str>,
+        previous_sequence: Option<&SequenceState>,
+        keys: &SigningKeySet,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<Option<SequenceState>, UpdateError> {
+        self.verify_target_inner(meta, signature, previous_sequence, |m, sig| {
+            let allowed_keys = keys.resolve(key_id)?;
+            verifier.verify(&allowed_keys, m, sig)
         })
     }
 
@@ -579,7 +623,8 @@ impl TrustPolicy {
         })
     }
 
-    /// Like [`Self::verify_patch`], delegating cryptographic verification to `verifier`.
+    /// Like [`Self::verify_patch`], resolving `self.ed25519_public_keys` first and delegating
+    /// cryptographic verification to `verifier` (failing closed when empty).
     pub fn verify_patch_with(
         &self,
         meta: PatchSigningMeta<'_>,
@@ -587,7 +632,27 @@ impl TrustPolicy {
         verifier: &dyn SignatureVerifier,
     ) -> Result<(), UpdateError> {
         let msg = patch_signing_message(meta)?;
-        self.verify_message_signature_with(&msg, signature, |m, sig| verifier.verify(m, sig))
+        self.verify_message_signature_with(&msg, signature, |m, sig| {
+            let allowed_keys = self.resolve_active_keys()?;
+            verifier.verify(&allowed_keys, m, sig)
+        })
+    }
+
+    /// Like [`Self::verify_patch_with`], performing key-ID lookup and revocation filtering against
+    /// `keys` *before* invoking `verifier` (preserving [`TrustPolicy`]'s 1-of-N threshold).
+    pub fn verify_patch_with_keys(
+        &self,
+        meta: PatchSigningMeta<'_>,
+        key_id: Option<&str>,
+        signature: Option<&str>,
+        keys: &SigningKeySet,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<(), UpdateError> {
+        let msg = patch_signing_message(meta)?;
+        self.verify_message_signature_with(&msg, signature, |m, sig| {
+            let allowed_keys = keys.resolve(key_id)?;
+            verifier.verify(&allowed_keys, m, sig)
+        })
     }
 
     fn verify_message_signature_with(

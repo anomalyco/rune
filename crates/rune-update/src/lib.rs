@@ -54,7 +54,7 @@ pub mod trust;
 #[cfg(feature = "runtime")]
 pub use crate::crypto::{
     DigestHasher, DigestProvider, Ed25519Verifier, ShaDigestProvider, SignatureVerifier,
-    default_digest_provider,
+    SigningKeySet, VerificationKey, default_digest_provider,
 };
 #[cfg(feature = "runtime")]
 pub use crate::trust::{MacCertificate, MacTeamPolicy};

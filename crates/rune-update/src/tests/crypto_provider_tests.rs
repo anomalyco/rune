@@ -3,10 +3,12 @@
 #![forbid(unsafe_code)]
 
 use std::io::{Cursor, ErrorKind, Read as _};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::crypto::{
-    DigestHasher, DigestProvider, SignatureVerifier, default_digest_provider,
+    DigestHasher, DigestProvider, SignatureVerifier, SigningKeySet, VerificationKey,
+    default_digest_provider,
 };
 use crate::model::{Checksum, PatchFormat, UpdateError, UpdateErrorKind};
 use crate::transport::{VerifiedBodyReader, copy_verified_with_digest};
@@ -16,7 +18,9 @@ use crate::trust::{
 
 struct TagVerifier {
     expected_sig: &'static str,
+    required_key_bytes: Option<&'static [u8]>,
     calls: AtomicUsize,
+    last_key_ids: Mutex<Vec<Option<String>>>,
     io_error: bool,
 }
 
@@ -24,7 +28,9 @@ impl TagVerifier {
     fn new(expected_sig: &'static str) -> Self {
         Self {
             expected_sig,
+            required_key_bytes: None,
             calls: AtomicUsize::new(0),
+            last_key_ids: Mutex::new(Vec::new()),
             io_error: false,
         }
     }
@@ -32,11 +38,32 @@ impl TagVerifier {
     fn count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    fn last_key_ids(&self) -> Vec<Option<String>> {
+        self.last_key_ids.lock().unwrap().clone()
+    }
 }
 
 impl SignatureVerifier for TagVerifier {
-    fn verify(&self, message: &[u8], signature: &str) -> Result<(), UpdateError> {
+    fn verify(
+        &self,
+        allowed_keys: &[VerificationKey],
+        message: &[u8],
+        signature: &str,
+    ) -> Result<(), UpdateError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_key_ids.lock().unwrap() = allowed_keys
+            .iter()
+            .map(|k| k.id().map(str::to_owned))
+            .collect();
+        if allowed_keys.is_empty() {
+            return Err(UpdateError::verification("empty allowed key set"));
+        }
+        if let Some(want) = self.required_key_bytes {
+            if !allowed_keys.iter().any(|k| k.bytes() == want) {
+                return Err(UpdateError::verification("required key not in allowed set"));
+            }
+        }
         if self.io_error {
             return Err(UpdateError::io("backend unavailable"));
         }
@@ -184,15 +211,27 @@ fn sample_meta(sequence: u64, checksum: Checksum) -> TargetSigningMeta<'static> 
 fn custom_signature_verifier_accepts_rejects_and_preserves_policy() {
     let cs = Checksum::Sha256(toy_sha256(b"hello-world!"));
     let meta = sample_meta(10, cs);
-    // Empty `ed25519_public_keys`: custom verifier owns its own keys.
-    let policy = TrustPolicy {
+    let verifier = TagVerifier::new("sig-ok");
+    // Empty `ed25519_public_keys` fails closed BEFORE invoking the custom verifier.
+    let empty_policy = TrustPolicy {
         ed25519_public_keys: Vec::new(),
         signature_mode: SignatureMode::Required,
         enforce_monotonic_sequence: true,
         ..TrustPolicy::default()
     };
+    let empty_err = empty_policy
+        .verify_target_with(meta, Some("sig-ok"), None, &verifier)
+        .expect_err("empty key set must fail closed");
+    assert!(matches!(empty_err.kind(), UpdateErrorKind::Verification(_)));
+    assert_eq!(verifier.count(), 0);
 
-    let verifier = TagVerifier::new("sig-ok");
+    let policy = TrustPolicy {
+        ed25519_public_keys: vec![[0x11u8; 32]],
+        signature_mode: SignatureMode::Required,
+        enforce_monotonic_sequence: true,
+        ..TrustPolicy::default()
+    };
+
     // Leading/trailing whitespace is trimmed before reaching the verifier.
     let next = policy
         .verify_target_with(meta, Some("  sig-ok \n"), None, &verifier)
@@ -200,6 +239,7 @@ fn custom_signature_verifier_accepts_rejects_and_preserves_policy() {
         .expect("sequence state");
     assert_eq!(next.last_sequence, 10);
     assert_eq!(verifier.count(), 1);
+    assert_eq!(verifier.last_key_ids(), vec![None]);
 
     // Wrong signature fails closed.
     let err = policy
@@ -252,8 +292,18 @@ fn custom_signature_verifier_accepts_rejects_and_preserves_policy() {
         .expect_err("backend error must fail closed");
     assert!(matches!(err.kind(), UpdateErrorKind::Io(_)));
 
-    // `WhenPresent` allows absent signatures and rejects bad ones.
+    // `WhenPresent` allows absent signatures (even with empty keys) and rejects bad ones.
+    let when_present_empty = TrustPolicy {
+        signature_mode: SignatureMode::WhenPresent,
+        ..TrustPolicy::default()
+    };
+    assert!(
+        when_present_empty
+            .verify_target_with(meta, None, None, &verifier)
+            .is_ok()
+    );
     let when_present = TrustPolicy {
+        ed25519_public_keys: vec![[0x11u8; 32]],
         signature_mode: SignatureMode::WhenPresent,
         ..TrustPolicy::default()
     };
@@ -309,6 +359,78 @@ fn custom_signature_verifier_accepts_rejects_and_preserves_policy() {
             .verify_patch_with(patch_meta, Some("sig-bad"), &verifier)
             .is_err()
     );
+
+    // Sidecar `SigningKeySet` performs key-ID lookup and revocation filtering BEFORE `verify`.
+    let key_set = SigningKeySet::new()
+        .with_key(VerificationKey::with_id("old", b"old-key-bytes".to_vec()))
+        .with_key(VerificationKey::with_id("k1", b"k1-bytes".to_vec()))
+        .with_key(VerificationKey::with_id("k2", b"k2-bytes".to_vec()))
+        .with_key(VerificationKey::with_id("alias", b"leaked".to_vec()))
+        .revoke_id("old")
+        .revoke_key_bytes(b"leaked".to_vec());
+
+    let before = verifier.count();
+    for bad_id in [Some("old"), Some("alias"), Some("unknown"), Some("   ")] {
+        let err = policy
+            .verify_target_with_keys(meta, bad_id, Some("sig-ok"), None, &key_set, &verifier)
+            .expect_err("revoked/unknown/blank key_id must fail closed");
+        assert!(matches!(err.kind(), UpdateErrorKind::Verification(_)));
+    }
+    assert_eq!(
+        verifier.count(),
+        before,
+        "revoked/unknown/blank key_id must fail before invoking verifier"
+    );
+
+    // Without key_id, all non-revoked active keys (k1, k2) are passed (1-of-N threshold).
+    policy
+        .verify_target_with_keys(meta, None, Some("sig-ok"), None, &key_set, &verifier)
+        .expect("1-of-N active key set passes");
+    assert_eq!(
+        verifier.last_key_ids(),
+        vec![Some("k1".to_owned()), Some("k2".to_owned())]
+    );
+
+    // With key_id = Some("k2"), verifier receives ONLY k2, so a k1-only signature is rejected.
+    let k1_only = TagVerifier {
+        required_key_bytes: Some(b"k1-bytes"),
+        ..TagVerifier::new("sig-ok")
+    };
+    assert!(
+        policy
+            .verify_target_with_keys(meta, Some("k1"), Some("sig-ok"), None, &key_set, &k1_only)
+            .is_ok()
+    );
+    assert_eq!(k1_only.last_key_ids(), vec![Some("k1".to_owned())]);
+    assert!(
+        policy
+            .verify_target_with_keys(meta, Some("k2"), Some("sig-ok"), None, &key_set, &k1_only)
+            .is_err()
+    );
+    assert_eq!(k1_only.last_key_ids(), vec![Some("k2".to_owned())]);
+
+    // Patch verification with `SigningKeySet` also enforces key-ID lookup and revocation.
+    assert!(
+        policy
+            .verify_patch_with_keys(patch_meta, Some("old"), Some("sig-ok"), &key_set, &verifier)
+            .is_err()
+    );
+    assert!(
+        policy
+            .verify_patch_with_keys(patch_meta, Some("k2"), Some("sig-ok"), &key_set, &verifier)
+            .is_ok()
+    );
+
+    // All-revoked key set fails closed without calling `verifier`.
+    let all_revoked = SigningKeySet::from_ed25519_keys(&[[0x99u8; 32]])
+        .revoke_key_bytes([0x99u8; 32].to_vec());
+    let before = verifier.count();
+    assert!(
+        policy
+            .verify_target_with_keys(meta, None, Some("sig-ok"), None, &all_revoked, &verifier)
+            .is_err()
+    );
+    assert_eq!(verifier.count(), before);
 }
 
 #[test]
@@ -468,11 +590,15 @@ fn default_ed25519_verifier_preserved() {
     let msg = b"rune-update-v1\0target\0demo\0";
     let sig = sign_message(&sk, msg);
 
-    let verifier = Ed25519Verifier::new(vec![pk]);
-    assert_eq!(verifier.public_keys(), &[pk]);
-    assert!(verifier.verify(msg, &sig).is_ok());
-    assert!(verifier.verify(b"tampered", &sig).is_err());
-    assert!(Ed25519Verifier::default().verify(msg, &sig).is_err());
+    let allowed = [VerificationKey::ed25519(pk)];
+    assert!(Ed25519Verifier.verify(&allowed, msg, &sig).is_ok());
+    assert!(Ed25519Verifier.verify(&allowed, b"tampered", &sig).is_err());
+    assert!(Ed25519Verifier.verify(&[], msg, &sig).is_err());
+    assert!(
+        Ed25519Verifier
+            .verify(&[VerificationKey::new(vec![0xabu8; 65])], msg, &sig)
+            .is_err()
+    );
 }
 
 #[cfg(all(
@@ -482,7 +608,7 @@ fn default_ed25519_verifier_preserved() {
 #[test]
 fn update_engine_and_apply_host_config_use_injected_providers() {
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use crate::apply::ApplyHostConfig;
     use crate::config::UpdaterConfig;
@@ -558,14 +684,33 @@ fn update_engine_and_apply_host_config_use_injected_providers() {
     let store = Arc::new(MemoryUpdateStore::default());
     let verifier = Arc::new(TagVerifier::new("custom-ok"));
     let digest = Arc::new(ToyDigestProvider::new());
+    // Without `ed25519_public_keys` or `with_signing_keys`, `UpdateEngine` fails closed before
+    // calling the custom verifier.
+    let keyless_engine = UpdateEngine::new(
+        cfg.clone(),
+        feed.clone(),
+        Arc::new(StaticTransport(body.clone())),
+        Arc::new(MemoryUpdateStore::default()),
+    )
+    .with_signature_verifier(verifier.clone())
+    .with_digest_provider(digest.clone());
+    assert!(keyless_engine.verify_candidate(&cand, None).is_err());
+    assert_eq!(verifier.count(), 0);
+
+    let key_set = SigningKeySet::new()
+        .with_key(VerificationKey::with_id("revoked", b"old-pk".to_vec()))
+        .with_key(VerificationKey::with_id("active", b"new-pk".to_vec()))
+        .revoke_id("revoked");
     let engine = UpdateEngine::new(
         cfg,
         feed.clone(),
         Arc::new(StaticTransport(body.clone())),
         store.clone(),
     )
+    .with_signing_keys(key_set)
     .with_signature_verifier(verifier.clone())
     .with_digest_provider(digest.clone());
+    assert_eq!(engine.signing_keys().map(|k| k.keys().len()), Some(2));
 
     let platform = TargetPlatform {
         os: TargetOs::Linux,
@@ -639,11 +784,15 @@ fn update_engine_and_apply_host_config_use_injected_providers() {
         DIR_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::remove_dir_all(&dir).ok();
+    // `check_feed` filtered revoked keys and also routed rollout-bucket SHA-256 through `digest`.
+    assert_eq!(verifier.last_key_ids(), vec![Some("active".to_owned())]);
+    let before_dl = digest.count();
+    assert!(before_dl >= 1);
     let saved = engine
         .download_verified_payload(&payload, &dir, "ok.bin", |_| {})
         .expect("matching custom digest download");
     assert_eq!(std::fs::read(&saved).unwrap(), body);
-    assert_eq!(digest.count(), 1);
+    assert_eq!(digest.count(), before_dl + 1);
 
     let mut wrong_cs_payload = payload;
     wrong_cs_payload.checksum = Checksum::Sha256(toy_sha256(b"other-bytes"));
@@ -654,11 +803,33 @@ fn update_engine_and_apply_host_config_use_injected_providers() {
     assert!(!dir.join("bad.bin").exists());
     std::fs::remove_dir_all(&dir).ok();
 
-    // ApplyHostConfig retains the injected digest provider for supervisor parity.
-    let host_cfg =
-        ApplyHostConfig::new(|| Option::<PathBuf>::None).with_digest_provider(digest.clone());
-    assert!(host_cfg.digest_provider.is_some());
-    assert!(engine.signature_verifier().verify(b"rune-update-v1\0probe", "custom-ok").is_ok());
+    // `ApplyHostConfig` remains unchanged for exhaustive struct literals; custom digests pass via
+    // `apply::run_if_asked_with_digest`.
+    fn no_dir() -> Option<PathBuf> {
+        None
+    }
+    let host_cfg = ApplyHostConfig {
+        data_dir: no_dir as fn() -> Option<PathBuf>,
+        #[cfg(target_os = "linux")]
+        linux: None,
+        #[cfg(target_os = "macos")]
+        macos: None,
+        #[cfg(windows)]
+        windows: None,
+    };
+    let run_with_digest: fn(ApplyHostConfig<fn() -> Option<PathBuf>>, &dyn DigestProvider) =
+        crate::apply::run_if_asked_with_digest;
+    let _ = (host_cfg, run_with_digest);
+    assert!(
+        engine
+            .signature_verifier()
+            .verify(
+                &[VerificationKey::with_id("active", b"new-pk".to_vec())],
+                b"rune-update-v1\0probe",
+                "custom-ok",
+            )
+            .is_ok()
+    );
 }
 
 #[cfg(all(
@@ -698,11 +869,27 @@ fn file_hashing_and_supervisor_configs_use_custom_digest_provider() {
             .expect("windows identify_with");
         assert_eq!(id.exe_len, content.len() as u64);
         assert_eq!(id.exe_sha256, want_hex);
+        // `SupervisorConfig` stays exhaustive-struct-literal compatible; custom digests pass via
+        // sibling `run_if_asked_with_digest` / `run_apply_args_with_digest` helpers.
         let sup = crate::windows::supervisor::SupervisorConfig {
-            digest_provider: Some(std::sync::Arc::new(ToyDigestProvider::new())),
-            ..Default::default()
+            companion_dll: None,
+            #[cfg(feature = "win-install")]
+            product: None,
+            #[cfg(feature = "win-install")]
+            registry_base: None,
+            on_post_publish_refresh: None,
+            store: None,
+            exit_wait_ms: None,
+            ready_timeout: None,
         };
-        assert!(sup.digest_provider.is_some());
+        let run_with: fn(fn() -> crate::windows::supervisor::SupervisorConfig, &dyn DigestProvider) =
+            crate::windows::run_if_asked_with_digest;
+        let run_args: fn(
+            &crate::apply::WindowsApplyArgs,
+            &crate::windows::supervisor::SupervisorConfig,
+            &dyn DigestProvider,
+        ) -> i32 = crate::windows::supervisor::run_apply_args_with_digest;
+        let _ = (sup, run_with, run_args);
     }
 
     #[cfg(all(target_os = "linux", feature = "in-app"))]
@@ -711,6 +898,18 @@ fn file_hashing_and_supervisor_configs_use_custom_digest_provider() {
             .expect("linux sha256_regular_file_with");
         assert_eq!(len, content.len() as u64);
         assert_eq!(hex, want_hex);
+    }
+
+    #[cfg(feature = "manifest-sign")]
+    {
+        let cs = crate::packaging::sha256_checksum_with_digest(content, &provider)
+            .expect("manifest sha256_checksum_with_digest");
+        assert_eq!(cs.to_hex(), want_hex);
+        let mut cursor = Cursor::new(content.as_slice());
+        let (len, rcs) = crate::packaging::sha256_reader_with_digest(&mut cursor, &provider)
+            .expect("manifest sha256_reader_with_digest");
+        assert_eq!(len, content.len() as u64);
+        assert_eq!(rcs.to_hex(), want_hex);
     }
 
     assert!(provider.count() >= 1);
