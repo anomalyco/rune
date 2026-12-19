@@ -39,8 +39,8 @@ use crate::flags::EMPTY_FLAG_SET;
 use crate::flags::Flag;
 use crate::flags::FlagMode;
 use crate::flags::FlagSetPool;
+use crate::flags::decode_raw_single_flag;
 use crate::flags::decode_single_flag;
-use crate::flags::is_variation_selector;
 use crate::flags::push_flag_alias;
 use crate::flags::resolve_flag_set;
 
@@ -681,7 +681,7 @@ fn push_compound_rule(
             let (inner, after) = inner_and_rest
                 .split_once(')')
                 .ok_or(HunspellError::InvalidDirective { line })?;
-            let flag = decode_single_flag(mode, inner, line, scratch)?;
+            let flag = decode_raw_single_flag(mode, inner, line, scratch)?;
             (flag, after)
         } else {
             let mut chars = rest.chars();
@@ -690,15 +690,9 @@ fn push_compound_rule(
                 return Err(HunspellError::InvalidDirective { line });
             }
             match mode {
-                FlagMode::Short => {
+                FlagMode::Short | FlagMode::Utf8 => {
                     let (tok, after) = rest.split_at(first.len_utf8());
-                    let flag = decode_single_flag(mode, tok, line, scratch)?;
-                    (flag, after)
-                }
-                FlagMode::Utf8 => {
-                    let (tok, after_base) = rest.split_at(first.len_utf8());
-                    let flag = decode_single_flag(mode, tok, line, scratch)?;
-                    let after = after_base.trim_start_matches(is_variation_selector);
+                    let flag = decode_raw_single_flag(mode, tok, line, scratch)?;
                     (flag, after)
                 }
                 FlagMode::Long => {
@@ -707,7 +701,7 @@ fn push_compound_rule(
                         return Err(HunspellError::InvalidDirective { line });
                     }
                     let (tok, after) = rest.split_at(first.len_utf8() + second.len_utf8());
-                    let flag = decode_single_flag(mode, tok, line, scratch)?;
+                    let flag = decode_raw_single_flag(mode, tok, line, scratch)?;
                     (flag, after)
                 }
                 FlagMode::Num => return Err(HunspellError::InvalidFlag { line }),

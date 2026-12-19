@@ -15,7 +15,7 @@ use crate::error::MAX_FLAGS_PER_SET;
 /// - [`FlagMode::Short`]: `0..=0xFF` (one byte).
 /// - [`FlagMode::Long`]: `0..=0xFFFF` (two bytes packed big-endian).
 /// - [`FlagMode::Num`]: `0..=0xFFFF` (parsed decimal `u16`).
-/// - [`FlagMode::Utf8`]: `0..=0x10_FFFF` (Unicode scalar; trailing variation selectors ignored).
+/// - [`FlagMode::Utf8`]: `0..=0x10_FFFF` (Unicode scalar value).
 pub(crate) type Flag = u32;
 
 /// Index of the canonical empty flag set inside [`FlagSetPool`].
@@ -31,7 +31,11 @@ pub enum FlagMode {
     Long,
     /// Comma-separated unsigned 16-bit decimal numbers (`FLAG num`).
     Num,
-    /// Single Unicode scalar value per flag (`FLAG UTF-8`), ignoring trailing variation selectors.
+    /// Single Unicode scalar value per flag (`FLAG UTF-8`).
+    ///
+    /// Single-flag `.aff` fields (such as `PFX`, `SFX`, and `FORBIDDENWORD`) accept a base scalar
+    /// followed by trailing Unicode variation selectors and store the base scalar, while flag
+    /// lists and `COMPOUNDRULE` patterns preserve every scalar (matching Hunspell v1.7.6).
     Utf8,
 }
 
@@ -72,7 +76,7 @@ const fn single_byte_flag(ch: char) -> Option<u8> {
 /// Returns `true` if `ch` is a Unicode variation selector (`U+FE00..=U+FE0F` or
 /// `U+E0100..=U+E01EF`), which only modifies the preceding scalar's presentation.
 #[inline]
-pub(crate) const fn is_variation_selector(ch: char) -> bool {
+const fn is_variation_selector(ch: char) -> bool {
     matches!(ch, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
@@ -126,12 +130,6 @@ pub(crate) fn decode_flags(
         }
         FlagMode::Utf8 => {
             for ch in raw.chars() {
-                if is_variation_selector(ch) {
-                    if out.is_empty() {
-                        return Err(HunspellError::InvalidFlag { line });
-                    }
-                    continue;
-                }
                 if out.len() >= MAX_FLAGS_PER_SET * 2 {
                     return Err(HunspellError::LimitExceeded);
                 }
@@ -200,7 +198,32 @@ pub(crate) fn push_flag_alias(
 }
 
 /// Decodes a token that must represent exactly one Hunspell flag.
+///
+/// In [`FlagMode::Utf8`], a single base scalar followed by trailing Unicode variation selectors
+/// (such as `☎️` = `U+260E U+FE0F`) returns the base scalar, matching Hunspell v1.7.6's
+/// `decode_flag` `w[0]` semantics, while still rejecting multi-flag tokens and bare variation
+/// selectors.
 pub(crate) fn decode_single_flag(
+    mode: FlagMode,
+    raw: &str,
+    line: usize,
+    scratch: &mut Vec<Flag>,
+) -> Result<Flag, HunspellError> {
+    if mode == FlagMode::Utf8 {
+        scratch.clear();
+        let mut chars = raw.chars();
+        let first = chars.next().ok_or(HunspellError::InvalidFlag { line })?;
+        if is_variation_selector(first) || !chars.all(is_variation_selector) {
+            return Err(HunspellError::InvalidFlag { line });
+        }
+        return Ok(Flag::from(first));
+    }
+    decode_raw_single_flag(mode, raw, line, scratch)
+}
+
+/// Decodes a token that must represent exactly one literal flag without stripping variation
+/// selectors, used by `COMPOUNDRULE` atoms where every UTF-8 scalar remains its own flag.
+pub(crate) fn decode_raw_single_flag(
     mode: FlagMode,
     raw: &str,
     line: usize,
