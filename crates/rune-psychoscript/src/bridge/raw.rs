@@ -6,7 +6,7 @@ use std::rc::{Rc, Weak};
 use super::ctx::HostCtx;
 use super::{DirectArgs, JsonParseRoot, SlotKind, UserDataMap, UserDataTable, Val};
 
-thread_local! {
+rune_core::tls::thread_local! {
     static NEXT_FRAME_GEN: Cell<u32> = const { Cell::new(1) };
 }
 

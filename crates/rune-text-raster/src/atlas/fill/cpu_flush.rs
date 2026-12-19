@@ -57,7 +57,7 @@ impl CpuFlushScratch {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     pub static CPU_FLUSH_SCRATCH: RefCell<CpuFlushScratch> = RefCell::new(CpuFlushScratch::default());
 }
 

@@ -73,7 +73,7 @@ use rollup::Rollup;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub const PHASE_NAMES: [&str; PHASES] = ["rune.view_ms", "rune.commit_ms", "rune.layout_ms", "rune.text_ms", "rune.paint_ms", "rune.apply_ms"];
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// A timed frame is underway on this thread: phases time themselves into `TIMES`.
     #[doc(hidden)] pub static ACTIVE: Cell<bool> = const { Cell::new(false) };
     #[doc(hidden)] pub static TIMES: Cell<[f64; PHASES]> = const { Cell::new([0.0; PHASES]) };
@@ -100,7 +100,7 @@ thread_local! {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     /// A fixed threshold for tests that drive the real runtime: a local `RUNE_PERF_SLOW_MS`
     /// must not change what they measure. Per thread, so tests running in parallel can't see
     /// each other's.
@@ -339,7 +339,7 @@ impl Drop for Tracker {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static SENT: std::cell::RefCell<Vec<Slow>> = const { std::cell::RefCell::new(Vec::new()) };
     #[doc(hidden)] pub static FRAMES: std::cell::RefCell<Vec<SlowFrame>> = const { std::cell::RefCell::new(Vec::new()) };
     #[doc(hidden)] pub static OVERLOADED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

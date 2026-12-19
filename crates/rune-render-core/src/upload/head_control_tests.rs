@@ -128,7 +128,7 @@ fn managed_head_texture_is_send_and_sync() {
 
 #[test]
 fn pinned_same_thread_release_and_drop_only() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -181,7 +181,7 @@ fn pinned_same_thread_release_and_drop_only() {
 
 #[test]
 fn pinned_explicit_clear_reclaims_without_tls_drop_and_allows_recreation() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -243,7 +243,7 @@ fn pinned_explicit_clear_reclaims_without_tls_drop_and_allows_recreation() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pinned_off_thread_release_defers_destroy_to_owner_thread() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -283,7 +283,7 @@ fn pinned_off_thread_release_defers_destroy_to_owner_thread() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pinned_off_thread_drop_without_release_drops_without_destroy() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -320,7 +320,7 @@ fn pinned_off_thread_drop_without_release_drops_without_destroy() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pinned_owner_thread_exit_reclaims_and_ignores_late_off_thread_release() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -389,7 +389,7 @@ fn pinned_owner_thread_exit_reclaims_and_ignores_late_off_thread_release() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pinned_concurrent_workers_lock_free_push_and_drain() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {

@@ -205,7 +205,7 @@ impl Drop for HookCallFuture {
     }
 }
 
-thread_local! {
+rune::tls::thread_local! {
     static CONTROLLER: RefCell<SplitController> = RefCell::new(SplitController::new());
 }
 

@@ -252,7 +252,7 @@ fn wall_now() -> f64 {
     ORIGIN.get_or_init(rune_core::time::now).elapsed().as_secs_f64()
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Fake recorders following this thread's headless clock.
     static HEADLESS: std::cell::RefCell<Vec<Weak<Shared>>> = const { std::cell::RefCell::new(Vec::new()) };
 }

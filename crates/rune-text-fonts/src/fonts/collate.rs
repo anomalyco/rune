@@ -156,7 +156,7 @@ fn collate(a: &str, b: &str) -> Ordering {
 fn collate(a: &str, b: &str) -> Ordering {
     use std::cell::RefCell;
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static TAG: RefCell<(u64, Option<String>)> = const { RefCell::new((u64::MAX, None)) };
     }
     TAG.with_borrow_mut(|(epoch, tag)| {

@@ -25,7 +25,7 @@ impl Drop for StrokerScratchGuard<'_> {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static EFFECT_STROKER: RefCell<PathStroker> = RefCell::new(PathStroker::new());
 }
 

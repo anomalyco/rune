@@ -123,7 +123,7 @@ impl WordStartCache {
     #[doc(hidden)] pub fn bytes(&self) -> usize { self.bytes }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static WORD_STARTS: RefCell<WordStartCache> = RefCell::new(WordStartCache::default());
 }
 

@@ -15,7 +15,7 @@ use crate::wire::worker::{
 };
 use crate::wire::{MAX_CODE_RANGES, MAX_MEASURED_LINES, MAX_STR_BYTES};
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ACTIVE_FONT: Cell<Option<TextStyle>> = const { Cell::new(None) };
 }
 

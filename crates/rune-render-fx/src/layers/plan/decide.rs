@@ -410,7 +410,7 @@ impl Planner {
                 // No texture that size can be made: drawn unisolated beats failing the frame.
                 static LOGGED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                thread_local! {
+                rune_core::tls::thread_local! {
                     static LAST_LISTENER_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
                 }
                 let first_log = !LOGGED.load(std::sync::atomic::Ordering::Relaxed)

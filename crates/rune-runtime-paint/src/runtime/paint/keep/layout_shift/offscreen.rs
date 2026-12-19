@@ -759,7 +759,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static OFFSCREEN_SUBTREE_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =

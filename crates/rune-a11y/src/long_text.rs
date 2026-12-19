@@ -57,7 +57,7 @@ struct CheckpointRing {
     next: usize,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CHECKPOINTS: RefCell<CheckpointRing> = const {
         RefCell::new(CheckpointRing {
             slots: [None, None, None, None],

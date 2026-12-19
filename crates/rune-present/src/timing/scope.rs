@@ -195,7 +195,7 @@ struct ActiveSink {
     interrupted: bool,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static OBS_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static SINK: RefCell<Option<ActiveSink>> = const { RefCell::new(None) };

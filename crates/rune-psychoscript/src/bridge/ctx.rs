@@ -9,7 +9,7 @@ use std::rc::Weak;
 
 use super::raw::{ObjEntries, RawHost, UiPropEntries, UiPropKey};
 
-thread_local! {
+rune_core::tls::thread_local! {
     static OBJ_ENTRIES_POOL: RefCell<Vec<ObjEntries>> = const { RefCell::new(Vec::new()) };
     static UI_PROP_ENTRIES_POOL: RefCell<Vec<UiPropEntries>> = const { RefCell::new(Vec::new()) };
 }

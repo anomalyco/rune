@@ -58,7 +58,7 @@ impl Default for FakeMicrophone {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static INSTALLED: std::cell::RefCell<Option<FakeMicrophone>> = const { std::cell::RefCell::new(None) };
 }
 

@@ -126,7 +126,7 @@ pub(crate) type ReopenFn =
     Arc<dyn Fn(&ReopenSpec) -> Result<OpenedSink, AudioOutputError> + Send + Sync>;
 
 static HEADLESS_AUDIO: AtomicBool = AtomicBool::new(false);
-thread_local! {
+rune_core::tls::thread_local! {
     static HEADLESS_AUDIO_LOCAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 

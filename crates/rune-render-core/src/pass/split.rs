@@ -102,7 +102,7 @@ pub(super) const MAX_THREAD_DEDUP_KEYS: usize = 64;
 pub(crate) fn should_emit_diagnostic_for_epoch(fingerprint: u64, epoch: u64) -> bool {
     use std::cell::RefCell;
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static SEEN_DIAG: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
     }
 

@@ -485,7 +485,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SHIFTED_SIBLING_BULK_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHIFTED_SIBLING_ABSORBED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

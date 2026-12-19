@@ -32,7 +32,7 @@ struct Counters {
     allocated: u64,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static STATS: Cell<Counters> = const { Cell::new(Counters {
         converted: 0,
         classified: 0,

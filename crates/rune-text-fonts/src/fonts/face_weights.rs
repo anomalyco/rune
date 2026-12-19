@@ -263,7 +263,7 @@ pub fn warm_fonts(fonts: &'static [&'static [u8]]) {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-thread_local! {
+rune_core::tls::thread_local! {
     static BOOT_ASYNC_WAKER: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
         const { std::cell::RefCell::new(None) };
 }

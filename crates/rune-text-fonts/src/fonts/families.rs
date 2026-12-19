@@ -91,7 +91,7 @@ struct Chosen {
     emoji: Option<Option<String>>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// The families and emoji family last chosen for every window (`Tx::set_font_families`,
     /// `Tx::set_emoji_family`), numbered by change. Windows and overlays share the main thread;
     /// each text system follows on its next frame.

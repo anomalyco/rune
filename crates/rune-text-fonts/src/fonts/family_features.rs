@@ -58,7 +58,7 @@ struct ChosenFamilyFeatures {
     map: FamilyFeatureMap,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Per-thread per-family default OpenType features chosen via [`set_family_features`],
     /// `Tx::set_family_features`, or `Runtime::set_family_features`. Windows, overlays, and
     /// [`TextSystem`]s on this thread follow on their next layout while parallel test threads stay

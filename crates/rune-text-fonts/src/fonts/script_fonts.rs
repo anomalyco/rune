@@ -27,7 +27,7 @@ struct ChosenScripts {
     map: ScriptFallbackMap,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Per-thread script fallback font map chosen via [`set_script_fonts`],
     /// `Tx::set_script_fallback`, or `Runtime::set_script_fallback`. Windows, overlays, and
     /// [`TextSystem`]s on this thread follow on their next layout while parallel test threads stay

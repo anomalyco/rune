@@ -51,7 +51,7 @@ use super::*;
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static TEST_SCROLL_PIXEL_SNAP: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
 }
 

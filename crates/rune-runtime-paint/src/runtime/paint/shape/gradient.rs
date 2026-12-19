@@ -110,7 +110,7 @@ fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
     if v.capacity() > max_cap { *v = Vec::new(); }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static GRADIENT_SCRATCH: RefCell<GradientScratch> = const { RefCell::new(GradientScratch::new()) };
 }
 

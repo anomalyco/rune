@@ -56,7 +56,7 @@ pub use crate::app::{
 #[cfg(all(not(any(test, feature = "test-hooks")), any(feature = "json", target_arch = "wasm32")))]
 #[doc(hidden)] pub static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! { #[doc(hidden)] pub static TREE_HOOK: std::cell::RefCell<Option<TreeHook>> = const { std::cell::RefCell::new(None) }; }
+rune_core::tls::thread_local! { #[doc(hidden)] pub static TREE_HOOK: std::cell::RefCell<Option<TreeHook>> = const { std::cell::RefCell::new(None) }; }
 
 /// Scopes headless runtime, audio, `headless_run()`, timing gate, and virtual display state to
 /// the current thread, restoring every slot on drop (including during unwind).

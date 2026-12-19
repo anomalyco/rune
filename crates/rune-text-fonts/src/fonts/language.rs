@@ -27,7 +27,7 @@ struct LocalLanguage {
     chosen: Option<Language>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static LOCAL: RefCell<LocalLanguage> = const {
         RefCell::new(LocalLanguage { active: false, epoch: 0, chosen: None })
     };

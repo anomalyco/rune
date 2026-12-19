@@ -19,7 +19,7 @@ pub struct ImageUploadThreadCounters {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static THREAD_COUNTERS: std::cell::Cell<ImageUploadThreadCounters> =
         const { std::cell::Cell::new(ImageUploadThreadCounters {
             textures_created: 0,

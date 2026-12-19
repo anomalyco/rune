@@ -93,7 +93,7 @@ pub(crate) const LAZY_MIP_MAX_PIXELS: u64 =
         * (crate::gpu_upload::STANDALONE_IMAGE_THRESHOLD as u64);
 
 #[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SUB_MIP_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

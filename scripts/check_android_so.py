@@ -7,6 +7,9 @@ Checks that:
 2. Every `DT_NEEDED` shared library resolves in the Android NDK sysroot for the target clang.
 3. Every strong undefined dynamic symbol (`U`) is provided by those `DT_NEEDED` libraries
    (weak undefined symbols `w` are ignored because bionic resolves missing weak symbols to null).
+4. When `--max-tls-keys` is passed and `.symtab` is present, the number of unique
+   `std::thread_local!` emulated-TLS key storage symbols (`RUST_STD_INTERNAL_VAL`) does not exceed
+   the given limit (stripped libraries without `.symtab` skip this check with a note).
 
 Usage:
     python3 scripts/check_android_so.py \
@@ -28,6 +31,15 @@ import sys
 from typing import Callable, Iterable, Sequence
 
 NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
+# Matches Rust's per-`std::thread_local!` `os::Storage` static (both legacy/v0 mangled
+# `21RUST_STD_INTERNAL_VAL` and demangled `::RUST_STD_INTERNAL_VAL`, including optional hashes
+# and ThinLTO `.llvm.<id>` suffixes).
+TLS_KEY_RE = re.compile(
+    r"(?:^|::|(?<!\d)21)RUST_STD_INTERNAL_VAL(?:$|::|17h[0-9a-fA-F]{16}E|\.)"
+)
+# Defined data/BSS symbol types in `llvm-nm` (excludes `t`/`T` helper functions so `__getit` or
+# `os::Storage::get` are never double-counted alongside the static storage symbol).
+DATA_SYMBOL_KINDS = frozenset("bBdDgGrRsSuvV")
 
 
 def strip_symbol_version(symbol: str) -> str:
@@ -82,12 +94,66 @@ def parse_nm_defined(nm_output: str) -> set[str]:
     return symbols
 
 
+def parse_nm_tls_keys(nm_output: str) -> tuple[list[str], bool]:
+    """Return `(sorted_tls_key_symbols, has_symtab)` from `llvm-nm --defined-only` output.
+
+    `has_symtab` is `False` when no defined symbols were parsed (e.g. a stripped `.so`).
+    """
+    keys: set[str] = set()
+    has_symtab = False
+    for raw_line in nm_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 2)
+        if len(parts) == 3 and len(parts[1]) == 1:
+            kind, name = parts[1], parts[2]
+        elif len(parts) == 2 and len(parts[0]) == 1:
+            kind, name = parts[0], parts[1]
+        else:
+            continue
+        if kind in ("U", "w"):
+            continue
+        has_symtab = True
+        if kind not in DATA_SYMBOL_KINDS:
+            continue
+        clean = strip_symbol_version(name)
+        if TLS_KEY_RE.search(clean):
+            keys.add(clean)
+    return sorted(keys), has_symtab
+
+
 def run_tool(cmd: Sequence[str]) -> str:
     proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}"
         raise RuntimeError(f"command failed ({' '.join(cmd)}): {detail}")
     return proc.stdout
+
+
+def inspect_tls_keys(
+    so_path: Path,
+    nm: str,
+    runner: Callable[[Sequence[str]], str] = run_tool,
+) -> list[str] | None:
+    """Return sorted unique emulated-TLS key symbols from `.symtab`, or `None` if stripped."""
+    try:
+        output = runner([nm, "--defined-only", str(so_path)])
+    except RuntimeError as exc:
+        if "no symbols" in str(exc).lower():
+            return None
+        raise
+    keys, has_symtab = parse_nm_tls_keys(output)
+    return keys if has_symtab else None
+
+
+def format_tls_key_error(so_name: str, keys: Sequence[str], max_tls_keys: int) -> str:
+    preview = ", ".join(keys[:20])
+    extra = f" (and {len(keys) - 20} more)" if len(keys) > 20 else ""
+    return (
+        f"{so_name} defines {len(keys)} std::thread_local! TLS key symbol(s), exceeding "
+        f"--max-tls-keys {max_tls_keys}: {preview}{extra}"
+    )
 
 
 def resolve_ndk_lib(clang: str, lib_name: str, runner: Callable[[Sequence[str]], str]) -> Path | None:
@@ -106,6 +172,7 @@ def verify_android_so(
     require_symbols: Iterable[str] = (),
     runner: Callable[[Sequence[str]], str] = run_tool,
     resolve_lib: Callable[[str], Path | None] | None = None,
+    max_tls_keys: int | None = None,
 ) -> tuple[list[str], int, int]:
     """Return `(errors, undefined_count, resolved_lib_count)` for `so_path`."""
     errors: list[str] = []
@@ -145,6 +212,11 @@ def verify_android_so(
     for sym in missing:
         errors.append(f"unresolved strong undefined symbol in {so_path.name}: {sym}")
 
+    if max_tls_keys is not None:
+        tls_keys = inspect_tls_keys(so_path, nm, runner=runner)
+        if tls_keys is not None and len(tls_keys) > max_tls_keys:
+            errors.append(format_tls_key_error(so_path.name, tls_keys, max_tls_keys))
+
     return errors, len(undefined), resolved_count
 
 
@@ -160,12 +232,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[],
         help="Symbol that must be exported by the .so (repeatable)",
     )
+    parser.add_argument(
+        "--max-tls-keys",
+        type=int,
+        default=None,
+        help="Maximum allowed unique std::thread_local! key symbols in .symtab (skipped if stripped)",
+    )
     args = parser.parse_args(argv)
+
+    if args.max_tls_keys is not None and args.max_tls_keys < 0:
+        parser.error("--max-tls-keys must be >= 0")
 
     if not args.so.is_file():
         print(f"error: shared library not found: {args.so}", file=sys.stderr)
         return 1
 
+    tls_note = ""
     try:
         errors, undef_count, lib_count = verify_android_so(
             so_path=args.so,
@@ -173,7 +255,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             nm=args.nm,
             readelf=args.readelf,
             require_symbols=args.require_symbol,
+            runner=run_tool,
         )
+        if args.max_tls_keys is not None:
+            tls_keys = inspect_tls_keys(args.so, args.nm, runner=run_tool)
+            if tls_keys is None:
+                tls_note = "; TLS keys: skipped (stripped .so has no .symtab)"
+            else:
+                tls_note = f"; TLS keys: {len(tls_keys)}/{args.max_tls_keys}"
+                if len(tls_keys) > args.max_tls_keys:
+                    errors.append(
+                        format_tls_key_error(args.so.name, tls_keys, args.max_tls_keys)
+                    )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -188,7 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         req_note = f"; required exports present: {', '.join(args.require_symbol)}"
     print(
         f"Verified {args.so.name}: all {undef_count} strong undefined dynamic symbols "
-        f"resolved across {lib_count} NDK DT_NEEDED libraries{req_note}"
+        f"resolved across {lib_count} NDK DT_NEEDED libraries{req_note}{tls_note}"
     )
     return 0
 

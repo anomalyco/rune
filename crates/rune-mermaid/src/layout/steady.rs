@@ -52,7 +52,7 @@ struct Build {
     next: Memory,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Scoped synchronous layout-build scratch restored on `Drop` by `build`; never persists across builds.
     static BUILD: RefCell<Option<Build>> = const { RefCell::new(None) };
 }

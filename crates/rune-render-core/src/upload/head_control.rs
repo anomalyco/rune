@@ -96,7 +96,7 @@ mod wasm_store {
 
     use super::pinned::{self, Disposition, OwnerInbox, OwnerTable};
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<OwnerTable<rune_gpu::Texture>>> = const { RefCell::new(None) };
     }
 

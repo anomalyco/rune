@@ -11,7 +11,7 @@ use rune_vector::{LottieAnimation, LottieControl, LottieError};
 use crate::Image;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-std::thread_local! {
+rune_core::tls::thread_local! {
     static IN_LOTTIE_WAKER: Cell<usize> = const { Cell::new(0) };
 }
 

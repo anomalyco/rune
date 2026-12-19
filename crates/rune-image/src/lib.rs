@@ -552,7 +552,7 @@ const WAIT_READY: u8 = 2;
 type ReadyWait = (std::sync::Mutex<u8>, std::sync::Condvar);
 
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-std::thread_local! {
+rune_core::tls::thread_local! {
     /// Stack of `ReadyWait` allocation addresses whose post-ready notifications
     /// (`pixels.notify_all`, follower drains, cache `waker`) are currently running on this thread
     /// so a re-entrant `Image::wait()` on the same image returns immediately instead of

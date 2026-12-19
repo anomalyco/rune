@@ -121,7 +121,7 @@ struct StampKeyId {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static LAST_STAMP_STATS: std::cell::Cell<StampStats> = const {
         std::cell::Cell::new(StampStats {
             cache_hit: false,

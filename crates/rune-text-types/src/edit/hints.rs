@@ -241,7 +241,7 @@ impl EditHint {
 
 const EDIT_HINT_SLOTS: usize = 8;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static EDIT_HINTS: std::cell::RefCell<([Option<EditHint>; EDIT_HINT_SLOTS], usize)> =
         const { std::cell::RefCell::new(([None; EDIT_HINT_SLOTS], 0)) };
 }

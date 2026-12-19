@@ -397,7 +397,7 @@ impl StrokeCache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static PAINT_STROKE_SCRATCH: RefCell<PaintStrokeScratch> =
         const { RefCell::new(PaintStrokeScratch::new()) };
     static STROKE_CACHE: RefCell<StrokeCache> = const { RefCell::new(StrokeCache::new()) };

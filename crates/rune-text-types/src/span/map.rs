@@ -6,7 +6,7 @@ use std::collections::BinaryHeap;
 use std::ops::Range;
 
 #[cfg(any(test, debug_assertions))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SPAN_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
 }
 

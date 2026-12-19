@@ -53,7 +53,7 @@ impl ActiveBurst {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static NEXT_BURST_TOKEN: Cell<u64> = const { Cell::new(1) };
     static ACTIVE_BURST: Cell<Option<ActiveBurst>> = const { Cell::new(None) };
     #[cfg(any(test, debug_assertions))]

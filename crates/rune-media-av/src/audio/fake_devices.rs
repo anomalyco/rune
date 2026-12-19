@@ -107,7 +107,7 @@ fn wake_sinks(handles: Vec<Arc<FakeSinkHandle>>) {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static INSTALLED_FAKE: RefCell<Option<FakeAudioDevices>> = const { RefCell::new(None) };
 }
 

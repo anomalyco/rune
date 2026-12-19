@@ -96,7 +96,7 @@ use std::sync::{Mutex, OnceLock};
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -108,7 +108,7 @@ thread_local! {
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static FAKE_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -144,7 +144,7 @@ impl Drop for FakeEnabled {
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static FAKE_STALL: std::cell::Cell<Option<FakeSample>> = const { std::cell::Cell::new(None) };
 }
 

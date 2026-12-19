@@ -21,7 +21,7 @@ const REPLY_PATIENCE: Duration = Duration::from_secs(5);
 /// Scratch buffer length in interleaved `f32` samples per ring read.
 const DRAIN_SCRATCH_SAMPLES: usize = 4_096;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ON_RECORDER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
