@@ -197,6 +197,7 @@ fn sibling_focus_preserves_prefix_and_duplicate_tail_rolls_back() {
             .child(
                 text_input(&s.edit, style)
                     .key("input")
+                    .label("input")
                     .size(240.0, 24.0)
                     .on_edit(|s: &mut App| &mut s.edit),
             )
@@ -238,11 +239,13 @@ fn sibling_focus_preserves_prefix_and_duplicate_tail_rolls_back() {
     assert!(rt_ver.core().commit.virtuals[list_path].has_unhydrated_prefix());
     assert!(rt_ver.core().commit.virtuals[list_path].keys.len() < 64);
 
-    // 2. Unversioned list stays unhydrated on state-unchanged sibling focus, then hydrates the
-    //    tail once on state-dirty typing without re-reading the prefix twice.
+    // 2. Unversioned list stays unhydrated while a sibling input is focused without state edits,
+    //    then hydrates the tail once on state-dirty typing without re-reading the prefix twice.
+    let mut edit = TextEdit::default();
+    edit.focused = true;
     let mut rt_unver = Runtime::new(
         App {
-            edit: TextEdit::default(),
+            edit,
             version: false,
             keys: Cell::new(0),
         },
@@ -251,11 +254,8 @@ fn sibling_focus_preserves_prefix_and_duplicate_tail_rolls_back() {
         Env::new(true, 1.0),
     );
     rt_unver.frame(0.0);
-    rt_unver.update_if(|_, tx| {
-        tx.focus("input", true);
-        false
-    });
     rt_unver.frame(1.0 / 120.0);
+    assert_eq!(rt_unver.presented_focus_key(), Some("input"));
     assert!(rt_unver.core().commit.virtuals[list_path].has_unhydrated_prefix());
     assert!(rt_unver.core().commit.virtuals[list_path].keys.len() < 64);
     rt_unver.state.keys.set(0);
@@ -474,11 +474,12 @@ fn off_prefix_focus_group_caret_selection_a11y_and_undo() {
     labels[300] = "Zephyr".into();
     let mut rt_fg = Runtime::new(labels, fg_view, (240.0, VIEW_H), Env::new(true, 1.0));
     rt_fg.frame(0.0);
-    rt_fg.update_if(|_, tx| {
-        tx.focus("row-0", true);
-        false
+    rt_fg.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
     });
     rt_fg.frame(1.0 / 120.0);
+    assert_eq!(rt_fg.presented_focus_key(), Some("row-0"));
     assert!(rt_fg.core().commit.virtuals["vp/list"].has_unhydrated_prefix());
     rt_fg.key(KeyEvent {
         key: Key::Down,
@@ -963,12 +964,14 @@ fn cross_list_selection_host_selection_key_precedence_and_padded_paging() {
         Env::new(true, 1.0),
     );
     rt_pad.frame(0.0);
-    rt_pad.update_if(|_, tx| {
-        tx.focus("p-0", true);
-        false
+    rt_pad.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
     });
     rt_pad.frame(1.0 / 120.0);
+    assert_eq!(rt_pad.presented_focus_key(), Some("p-0"));
     let keys_before = rt_pad.core().commit.virtuals["vp/list"].keys.len();
+    assert!(rt_pad.core().commit.virtuals["vp/list"].has_unhydrated_prefix());
     for _ in 0..2 {
         rt_pad.key(KeyEvent {
             key: Key::PageDown,
@@ -978,8 +981,8 @@ fn cross_list_selection_host_selection_key_precedence_and_padded_paging() {
     }
     let vp = &rt_pad.core().commit.virtuals["vp/list"];
     assert!(
-        vp.keys.len() > keys_before,
-        "padded PageDown must hydrate past {keys_before}"
+        vp.keys.len() > keys_before && vp.has_unhydrated_prefix(),
+        "padded PageDown must extend past {keys_before} without full hydration"
     );
     assert_eq!(rt_pad.presented_focus_key(), Some("p-8"));
 }

@@ -509,8 +509,11 @@ impl RuntimeCore {
                 .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
             let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
-            if let Some(handled) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, physical_key, tx) {
-                if handled { return Handled; }
+            if let Some(outcome) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, physical_key, tx) {
+                if outcome != Ignored {
+                    let cur_is_input = self.focused_index().is_some_and(|fi| self.tree.nodes[fi].input.is_some());
+                    return if outcome == Local && cur_is_input { Handled } else { outcome };
+                }
             } else if !items.is_empty() {
                 let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
                 let clamped = focus_group_clamped(&self.tree.nodes[g]);

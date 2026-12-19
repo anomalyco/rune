@@ -167,6 +167,10 @@ impl RuntimeCore {
     /// measured geometry once the glide enters the destination overscan window (`GlideRevealState`).
     #[doc(hidden)] pub fn reveal_row(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId]) {
         self.hydrate_virtual_prefixes_for_reveal(app, r);
+        self.reveal_row_resolved(app, r, instant, released);
+    }
+
+    #[doc(hidden)] pub fn reveal_row_resolved(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId]) {
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         self.resolve_stale_virtuals_for_reveal(app, scope, key);
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;

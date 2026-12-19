@@ -45,8 +45,8 @@ impl RuntimeCore {
     /// Returns:
     /// - `None` when `g` is not a pure virtual focus group (or on type-select without
     ///   `El::virtual_row_labels`, so the existing mounted-item path runs unchanged).
-    /// - `Some(true)` when the key was handled.
-    /// - `Some(false)` when `g` is a virtual focus group but this key is not a handled group
+    /// - `Some(FocusKeyOutcome::Local | Handled)` when the key was handled.
+    /// - `Some(FocusKeyOutcome::Ignored)` when `g` is a virtual focus group but this key is not a handled group
     ///   navigation / matching type-select key (so Space/Enter, scroll, or fallback keys still
     ///   run).
     #[allow(clippy::too_many_arguments)]
@@ -60,7 +60,8 @@ impl RuntimeCore {
         items: &[usize],
         physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
-    ) -> Option<bool> {
+    ) -> Option<FocusKeyOutcome> {
+        let outcome = |cb: bool| if cb { FocusKeyOutcome::Handled } else { FocusKeyOutcome::Local };
         let (vl, list_path) = self.group_virtual_list(g, items)?;
         let (len, row_labels, cur_row) = {
             let v = self.commit.virtuals.get(&list_path)?;
@@ -99,9 +100,9 @@ impl RuntimeCore {
                     physical_key,
                     tx,
                 );
-                return Some(matched);
+                return Some(matched.map_or(FocusKeyOutcome::Ignored, outcome));
             }
-            return Some(false);
+            return Some(FocusKeyOutcome::Ignored);
         }
 
         self.kbd.type_select.reset();
@@ -130,7 +131,7 @@ impl RuntimeCore {
                             || (!down && paged == 0 && v.range.start > 0)
                     });
                     if !at_mounted_edge {
-                        self.focus_group_item(
+                        let cb = self.focus_group_item(
                             app,
                             &group_path,
                             &list_path,
@@ -139,7 +140,7 @@ impl RuntimeCore {
                             physical_key,
                             tx,
                         );
-                        return Some(true);
+                        return Some(outcome(cb));
                     }
                 }
                 if down
@@ -167,7 +168,7 @@ impl RuntimeCore {
                 if backward && !self.tree.nodes[focused].focus.selected && !wrap_disabled {
                     (len - 1, true, -1, clamped)
                 } else {
-                    self.focus_group_item(
+                    let cb = self.focus_group_item(
                         app,
                         &group_path,
                         &list_path,
@@ -176,7 +177,7 @@ impl RuntimeCore {
                         physical_key,
                         tx,
                     );
-                    return Some(true);
+                    return Some(outcome(cb));
                 }
             }
             (Some(row), _) => {
@@ -188,7 +189,7 @@ impl RuntimeCore {
                 if let Some(rk) = row_key.as_deref()
                     && let Some(sibling) = self.sibling_in_mounted_row(&group_path, &list_path, rk, focused, forward)
                 {
-                    self.focus_group_item(
+                    let cb = self.focus_group_item(
                         app,
                         &group_path,
                         &list_path,
@@ -197,12 +198,12 @@ impl RuntimeCore {
                         physical_key,
                         tx,
                     );
-                    return Some(true);
+                    return Some(outcome(cb));
                 }
                 if backward {
                     if row == 0 {
                         if clamped {
-                            self.focus_group_item(
+                            let cb = self.focus_group_item(
                                 app,
                                 &group_path,
                                 &list_path,
@@ -211,7 +212,7 @@ impl RuntimeCore {
                                 physical_key,
                                 tx,
                             );
-                            return Some(true);
+                            return Some(outcome(cb));
                         }
                         (len - 1, true, -1, clamped)
                     } else {
@@ -219,7 +220,7 @@ impl RuntimeCore {
                     }
                 } else if row + 1 >= len {
                     if clamped {
-                        self.focus_group_item(
+                        let cb = self.focus_group_item(
                             app,
                             &group_path,
                             &list_path,
@@ -228,7 +229,7 @@ impl RuntimeCore {
                             physical_key,
                             tx,
                         );
-                        return Some(true);
+                        return Some(outcome(cb));
                     }
                     (0, false, 1, clamped)
                 } else {
@@ -237,21 +238,24 @@ impl RuntimeCore {
             }
         };
 
-        if !self.focus_virtual_row(
-            app,
-            &group_path,
-            &list_path,
-            prev_focus.as_deref(),
-            target_row,
-            prefer_last,
-            scan_dir,
-            clamp_scan,
-            physical_key,
-            tx,
-        ) {
-            tx.local_only = true;
-        }
-        Some(true)
+        let cb = self
+            .focus_virtual_row(
+                app,
+                &group_path,
+                &list_path,
+                prev_focus.as_deref(),
+                target_row,
+                prefer_last,
+                scan_dir,
+                clamp_scan,
+                physical_key,
+                tx,
+            )
+            .unwrap_or_else(|| {
+                tx.local_only = true;
+                false
+            });
+        Some(outcome(cb))
     }
 
     /// Returns the virtual list node index when focus group `g` wraps a single live, reachable
@@ -481,7 +485,7 @@ impl RuntimeCore {
         target: usize,
         physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
-    ) {
+    ) -> bool {
         let moved = self
             .live(group_path)
             .is_some_and(|g| self.tree.nodes[g].focus.on_group_move.is_some())
@@ -489,12 +493,14 @@ impl RuntimeCore {
         let move_info = moved
             .then(|| self.virtual_focus_group_move(list_path, target))
             .flatten();
-        self.focus_and_reveal(app, target, tx);
-        if let Some(g) = self.live(group_path) {
-            self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx);
+        let (changed, cb_changed) = self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::None, tx);
+        let ran = if let Some(g) = self.live(group_path) {
+            self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx)
         } else {
             tx.local_only = true;
-        }
+            false
+        };
+        changed || cb_changed || ran
     }
 
     /// Completes a virtual focus transfer whose focus already landed inside `row_path` during
@@ -510,7 +516,7 @@ impl RuntimeCore {
         prev_focus: Option<&str>,
         physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
-    ) {
+    ) -> bool {
         if let Some(target) = self.focused_index()
             && let Some(anchor) = self.live(row_path)
             && path_inside(&self.tree.nodes, target, anchor)
@@ -527,11 +533,11 @@ impl RuntimeCore {
                 let move_info = moved
                     .then(|| self.virtual_focus_group_move(list_path, target))
                     .flatten();
-                self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx);
-                return;
+                return self.run_focus_group_callbacks(app, g, target, moved, move_info, physical_key, tx);
             }
         }
         tx.local_only = true;
+        false
     }
 
     /// Scrolls to, mounts (if unmounted), and focuses row `start_row` of virtual list `list_path`
@@ -550,7 +556,7 @@ impl RuntimeCore {
         clamped: bool,
         physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
-    ) -> bool {
+    ) -> Option<bool> {
         let mut cur = start_row;
         for _ in 0..MAX_SKIP_ROWS {
             if self
@@ -572,8 +578,7 @@ impl RuntimeCore {
                     self.mounted_row_group_items(group_path, list_path, &row_key)
                 {
                     let target = if prefer_last { last } else { first };
-                    self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx);
-                    return true;
+                    return Some(self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
                 }
                 let Some(next) = next_row_in_dir(cur, len, scan_dir, clamped, start_row) else {
                     break;
@@ -591,7 +596,7 @@ impl RuntimeCore {
                 prefer_last,
                 ring: true,
             });
-            self.reveal_row(
+            self.reveal_row_resolved(
                 app,
                 &crate::runtime::ScrollReveal::into_view(None, row_path.clone()),
                 true,
@@ -605,7 +610,7 @@ impl RuntimeCore {
                 self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             }
             if self.kbd.pending_virtual_focus.is_none() {
-                self.finish_landed_virtual_focus(
+                return Some(self.finish_landed_virtual_focus(
                     app,
                     group_path,
                     list_path,
@@ -613,16 +618,14 @@ impl RuntimeCore {
                     prev_focus,
                     physical_key,
                     tx,
-                );
-                return true;
+                ));
             }
             if let Some((first, last)) =
                 self.mounted_row_group_items(group_path, list_path, &row_key)
             {
                 self.kbd.pending_virtual_focus = None;
                 let target = if prefer_last { last } else { first };
-                self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx);
-                return true;
+                return Some(self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
             }
             if self.live(&row_path).is_some() {
                 self.kbd.pending_virtual_focus = None;
@@ -634,10 +637,10 @@ impl RuntimeCore {
                 continue;
             }
             tx.local_only = true;
-            return true;
+            return Some(false);
         }
         self.kbd.pending_virtual_focus = None;
-        false
+        None
     }
 
     /// Type-select across all `0..len` rows of virtual list `list_path` using `El::virtual_row_labels`.
@@ -653,12 +656,10 @@ impl RuntimeCore {
         typed: &str,
         physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
-    ) -> bool {
+    ) -> Option<bool> {
         let now = self.now_clock();
         let buffer = self.kbd.type_select.typed(typed, now).to_owned();
-        let Some(first) = buffer.chars().next() else {
-            return false;
-        };
+        let first = buffer.chars().next()?;
         let cycle = buffer.chars().all(|c| c == first);
         let mut one = [0u8; 4];
         let prefix: &str = if cycle {
@@ -668,9 +669,7 @@ impl RuntimeCore {
         };
 
         let candidates: Vec<usize> = {
-            let Some(v) = self.commit.virtuals.get(list_path) else {
-                return false;
-            };
+            let v = self.commit.virtuals.get(list_path)?;
             let len = v.logical_item_count();
             let state = app.states_ref();
             let mut out = Vec::new();
@@ -702,7 +701,7 @@ impl RuntimeCore {
         };
 
         for row_idx in candidates {
-            if self.focus_virtual_row(
+            if let Some(cb) = self.focus_virtual_row(
                 app,
                 group_path,
                 list_path,
@@ -714,9 +713,9 @@ impl RuntimeCore {
                 physical_key,
                 tx,
             ) {
-                return true;
+                return Some(cb);
             }
         }
-        false
+        None
     }
 }
