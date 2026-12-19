@@ -1,9 +1,10 @@
 name: ios
 
 # Check core crates for iOS device (aarch64-apple-ios), build the iOS Simulator XCFramework and
-# standalone .app/.ipa for examples/ios-hello via scripts/ios-lib and scripts/ios-app, and verify
-# the ios/RuneView Swift package on macOS. Runs on iOS-touching PRs and on a SHA-gated 2-hourly
-# schedule against dev.
+# standalone .app/.ipa for examples/ios-hello via scripts/ios-lib and scripts/ios-app, verify the
+# ios/RuneView Swift package on macOS, and audit the built default-feature artifacts for private
+# Apple APIs via scripts/check-apple-private-apis.sh. Runs on iOS-touching PRs and on a SHA-gated
+# 2-hourly schedule against dev.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -11,6 +12,9 @@ on:
       - "ios/**"
       - "examples/ios-hello/**"
       - "scripts/ios-*"
+      - "scripts/check-apple-private-apis.sh"
+      - "crates/rune-text/Cargo.toml"
+      - "crates/rune-text/src/segmenter/**"
       - "crates/rune/src/platform/ios.rs"
       - "crates/rune/src/platform/ios/**"
       - "crates/rune-host/src/platform/target_hooks/**"
@@ -102,6 +106,7 @@ jobs:
         run: |
           bash -n scripts/ios-lib
           bash -n scripts/ios-app
+          bash -n scripts/check-apple-private-apis.sh
       - name: Check iOS device target (aarch64-apple-ios)
         run: >-
           cargo check --target aarch64-apple-ios
@@ -124,3 +129,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
       - name: Bundle ios-hello.app and .ipa for iOS Simulator (scripts/ios-app)
         run: bash scripts/ios-app --target sim --debug --ipa
+      - name: Audit default iOS artifacts for private Apple APIs
+        run: >-
+          bash scripts/check-apple-private-apis.sh
+          target/aarch64-apple-ios-sim/debug/libios_hello.a
+          target/aarch64-apple-ios-sim/debug/ios-hello
