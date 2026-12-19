@@ -102,14 +102,14 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
         .core()
         .instances
         .iter()
-        .find(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 40.0)
+        .find(|q| q.kind() == Some(crate::render::Kind::Image) && q.rect[0] == 40.0)
         .copied()
         .expect("stream KIND_IMAGE");
     let steady_inst = rt
         .core()
         .instances
         .iter()
-        .find(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 200.0)
+        .find(|q| q.kind() == Some(crate::render::Kind::Image) && q.rect[0] == 200.0)
         .copied()
         .expect("steady KIND_IMAGE");
     let stream_slot = [
@@ -196,7 +196,7 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
         rt.core()
             .instances
             .iter()
-            .find(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 200.0)
+            .find(|q| q.kind() == Some(crate::render::Kind::Image) && q.rect[0] == 200.0)
             .map(bytemuck::bytes_of),
         Some(bytemuck::bytes_of(&steady_inst)),
     );
@@ -254,7 +254,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
     let prev = rt.core().instances.clone();
     let stream_idx = prev
         .iter()
-        .position(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 40.0)
+        .position(|q| q.kind() == Some(crate::render::Kind::Image) && q.rect[0] == 40.0)
         .expect("stream instance index");
     let mut damage = Damage::default();
     let atlas = GlyphAtlas::of(&rt.core().text.atlas);

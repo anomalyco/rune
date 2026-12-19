@@ -23,7 +23,7 @@ fn approx_color(inst: &[f32; 4], c: Color) -> bool {
 fn rects_of_color<S: 'static>(rt: &Runtime<S>, c: Color) -> Vec<[f32; 4]> {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, c))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, c))
         .map(|q| q.rect)
         .collect()
 }

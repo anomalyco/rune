@@ -91,7 +91,7 @@ fn raised_children_keep_the_ancestors_per_corner_clip() {
     }
     let mut rt = Runtime::new((), view, (64.0, 48.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let masks: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER && i.fade[3] != 0).collect();
+    let masks: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Layer) && i.fade[3] != 0).collect();
     assert!(!masks.is_empty());
     for mask in masks {
         assert_eq!(mask.clip, [8.0, 8.0, 56.0, 40.0]);
@@ -190,7 +190,7 @@ fn rounded_clip_blurred_exiting_chip_stays_inside_capsule() {
             }
         } }
         assert!(removed && retained, "clip removes the halo but keeps off-wall source contributions");
-        let layer = clipped.instances.iter().find(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0).unwrap();
+        let layer = clipped.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0).unwrap();
         assert_eq!(layer.clip, [48.0, 48.0, 848.0, 128.0]);
         assert_eq!(f32::from_bits(layer.fade[3]), 40.0);
         assert_eq!(layer.uv, [0.0; 4]);
@@ -342,7 +342,7 @@ fn live_text_clear_of_rounded_corners_draws_without_a_layer() {
             let mut outputs = Vec::new();
             for rt in [&mut plain, &mut clipped] {
                 rt.frame(0.0);
-                assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "scale={scale} words={words}: no layer");
+                assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)), "scale={scale} words={words}: no layer");
                 renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
                 outputs.push(pixels(&gpu, &renderer, &target));
             }
@@ -368,12 +368,12 @@ fn rounded_clip_and_dissolve_follow_retained_presence() {
     }
     let mut rt = Runtime::new(true, view, (80.0, 40.0), Env { scale: 2.0, system_dark: true });
     rt.frame(0.0);
-    assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
     rt.state = false; rt.invalidate(); rt.frame(0.0); rt.frame(0.04);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[0] == 1.0 && f32::from_bits(i.fade[3]) == 40.0));
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[0] == 1.0 && f32::from_bits(i.fade[3]) == 40.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0));
     for _ in 0..120 { rt.frame(1.0 / 120.0); }
-    assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -605,8 +605,8 @@ fn radius_plus_same_radius_clip_rounded_matches_single_aa() {
     for mode in 0..4u8 {
         let mut rt = Runtime::new(mode, view, (120.0, 120.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "mode={mode}: stays direct");
-        let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).collect();
+        assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)), "mode={mode}: stays direct");
+        let rects: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).collect();
         match mode {
             0 | 1 => {
                 assert_eq!(rects.len(), 1);
@@ -715,9 +715,9 @@ fn radius_plus_clip_rounded_preserves_borders_continuous_mismatched_and_layers()
     }
     let mut rt_cached = Runtime::new((true, true), layer_card, (120.0, 120.0), Env::new(true, 1.0));
     rt_cached.frame(0.0);
-    let cache_layer = rt_cached.instances.iter().find(|i| i.params[1] == KIND_LAYER).expect("cache layer");
+    let cache_layer = rt_cached.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Layer)).expect("cache layer");
     assert_eq!(unpack_clip_radii(cache_layer.fade[3]), [20.0; 4], "cache layer carries rounded clip");
-    let cache_fill = rt_cached.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("cache card fill");
+    let cache_fill = rt_cached.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("cache card fill");
     assert_eq!(cache_fill.radii, [0.0; 4], "cache card fill drops redundant corner radii");
 
     // 3. Mixed continuous corners match single-AA and still clip overflowing children.
@@ -752,17 +752,17 @@ fn radius_plus_clip_rounded_preserves_borders_continuous_mismatched_and_layers()
     // Check instance fade[3] expectations directly.
     let mut rt_tight = Runtime::new(0u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
     rt_tight.frame(0.0);
-    let r_tight = rt_tight.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("tight rect");
+    let r_tight = rt_tight.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("tight rect");
     assert_eq!(unpack_clip_radii(r_tight.fade[3]), [20.0; 4], "tighter clip_corners must stay active");
 
     let mut rt_loose = Runtime::new(2u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
     rt_loose.frame(0.0);
-    let r_loose = rt_loose.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("loose rect");
+    let r_loose = rt_loose.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("loose rect");
     assert_eq!(r_loose.fade[3], 0, "looser clip_corners is redundant with tighter fill radius");
 
     let mut rt_partial = Runtime::new(4u8, mismatched, (120.0, 120.0), Env::new(true, 1.0));
     rt_partial.frame(0.0);
-    let r_partial = rt_partial.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("partial rect");
+    let r_partial = rt_partial.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("partial rect");
     assert_eq!(unpack_clip_radii(r_partial.fade[3]), [0.0, 0.0, 20.0, 20.0], "only unmatched bottom corners stay in clip mask");
 
     let tight_got = capture_rgba(0u8, mismatched);
@@ -840,7 +840,7 @@ fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
         let mut rt = Runtime::new((mode, white_img.clone()), card_view, (80.0, 80.0), Env::new(true, 1.0));
         rt.frame(0.0);
         if mode <= 4 {
-            assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), "mode={mode} stays direct (extra_passes == 0)");
+            assert!(!rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)), "mode={mode} stays direct (extra_passes == 0)");
         }
         if mode == 0 && let Some(gpu) = Gpu::test_headless() {
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
@@ -848,7 +848,7 @@ fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
             assert_eq!(renderer.layer_stats().extra_passes, 0, "ordinary bordered card uses 0 extra passes");
         }
         let child_inst = rt.instances.iter().rev()
-            .find(|i| i.params[1] == KIND_RECT || i.params[1] == KIND_IMAGE)
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) || i.kind() == Some(crate::render::Kind::Image))
             .expect("child primitive");
         match mode {
             0 | 1 | 5 | 6 => {
@@ -904,7 +904,7 @@ fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
     let mut rt_raised = Runtime::new((), raised_view, (64.0, 48.0), Env::new(true, 1.0));
     rt_raised.frame(0.0);
     let raised_layer = rt_raised.instances.iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.fade[3] != 0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.fade[3] != 0)
         .expect("reopened raised rounded clip layer");
     assert_eq!(raised_layer.clip, [10.0, 10.0, 54.0, 38.0]);
     assert_eq!(unpack_clip_radii(raised_layer.fade[3]), [10.0; 4]);

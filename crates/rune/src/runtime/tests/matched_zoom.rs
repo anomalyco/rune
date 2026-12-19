@@ -410,7 +410,6 @@ fn matched_offset_motion_gate() {
 
 #[test]
 fn rotated_matched_flight_emits_turned_layer_every_frame() {
-    use crate::render::KIND_LAYER;
     fn view(moved: &bool, _: &mut Cx<bool>) -> El {
         let mut root = el().key("root").size(400.0, 300.0);
         if !*moved {
@@ -427,7 +426,7 @@ fn rotated_matched_flight_emits_turned_layer_every_frame() {
     let mut flew = 0usize;
     for frame in 0..180 {
         rt.frame(1.0 / 120.0);
-        let turned = rt.instances.iter().find(|q| q.params[1] == KIND_LAYER && q.border[1].abs() > 1e-6);
+        let turned = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Layer) && q.border[1].abs() > 1e-6);
         let layer = turned.unwrap_or_else(|| panic!("frame {frame}: missing turned layer during rotated flight"));
         let angle = layer.border[1];
         assert!(angle >= prev_angle - 1e-3 && angle <= 0.7 + 1e-3, "frame {frame}: angle {prev_angle} -> {angle}");

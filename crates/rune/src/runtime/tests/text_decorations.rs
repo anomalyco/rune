@@ -6,7 +6,7 @@ use super::*;
 use crate::color::Color;
 use crate::el::{TextCold, TextSpec, col, rich, text, text_input};
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{Instance, KIND_DASHED, KIND_RECT, NO_CLIP};
+use crate::render::{Instance, NO_CLIP};
 use crate::text::DecoPattern;
 use crate::{
     DecorationLine, DecorationStyle, Direction, Env, Ime, Link, LinkPaint, Span, TextCase,
@@ -88,16 +88,16 @@ fn dotted_dashed_and_wavy_emit_one_quad_and_render_distinct_cpu_pixels() {
     rt.frame(0.0);
 
     let dotted: Vec<_> = rt.instances.iter()
-        .filter(|q| q.params[1] == KIND_DASHED && q.uv[3] == DecoPattern::DOTTED && approx_color(&q.fill, RED))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Dashed) && q.uv[3] == DecoPattern::DOTTED && approx_color(&q.fill, RED))
         .collect();
     let dashed: Vec<_> = rt.instances.iter()
-        .filter(|q| q.params[1] == KIND_DASHED && q.uv[3] == DecoPattern::DASHED && approx_color(&q.fill, GREEN))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Dashed) && q.uv[3] == DecoPattern::DASHED && approx_color(&q.fill, GREEN))
         .collect();
     let wavy: Vec<_> = rt.instances.iter()
-        .filter(|q| q.params[1] == KIND_DASHED && q.uv[3] == DecoPattern::WAVY && approx_color(&q.fill, BLUE))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Dashed) && q.uv[3] == DecoPattern::WAVY && approx_color(&q.fill, BLUE))
         .collect();
     let solid_and_double: Vec<_> = rt.instances.iter()
-        .filter(|q| q.params[1] == KIND_RECT && approx_color(&q.fill, AMBER))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, AMBER))
         .collect();
 
     assert_eq!(dotted.len(), 1, "dotted emits 1 quad");
@@ -192,14 +192,14 @@ fn styled_decorations_never_reshape_text_and_trigger_epoch_and_live_check() {
     assert!(print0.first_difference(&rt.core().view_print()).is_some());
 
     // Shifting offset downward moves the quad down without reshaping.
-    let y_before = rt.instances.iter().find(|q| q.params[1] == KIND_DASHED).unwrap().rect[1];
+    let y_before = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Dashed)).unwrap().rect[1];
     rt.update(|s, _| {
         s.thickness = 2.5;
         s.offset = 3.0;
     });
     rt.frame(0.032);
     assert_eq!(rt.text.shaped, shaped_base, "updating thickness/offset must not reshape text");
-    let inst_after = rt.instances.iter().find(|q| q.params[1] == KIND_DASHED).unwrap();
+    let inst_after = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Dashed)).unwrap();
     assert!((inst_after.params[0] - 2.5).abs() < 1e-3);
     assert!((inst_after.rect[1] - (y_before + 3.0)).abs() <= 1.0);
 }
@@ -221,7 +221,7 @@ fn push_spelling_marker_emits_single_quad_at_hidpi_and_paints_pixels() {
     );
     assert_eq!(out.len(), 1, "spelling marker must emit exactly 1 instance, got {}", out.len());
     let inst = out[0];
-    assert_eq!(inst.params[1], KIND_DASHED);
+    assert_eq!(inst.kind(), Some(crate::render::Kind::Dashed));
     let want_mode = if cfg!(target_os = "macos") { DecoPattern::DOTTED } else { DecoPattern::WAVY };
     assert_eq!(inst.uv[3], want_mode);
 
@@ -295,7 +295,7 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
     });
     rt.frame(0.0);
     assert!(decos_of(&rt).is_empty());
-    assert!(!rt.instances.iter().any(|q| q.params[1] == KIND_DASHED));
+    assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Dashed)));
 
     // dir_by_paragraph clips styled decorations onto each paragraph.
     let bidi = "english\nمرحبا";
@@ -323,11 +323,11 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
     }
     let mut lrt = Runtime::new((), link_view, (200.0, 60.0), Env::new(true, 1.0));
     lrt.frame(0.0);
-    let wave = *lrt.instances.iter().find(|q| q.params[1] == KIND_DASHED && approx_color(&q.fill, BLUE)).unwrap();
+    let wave = *lrt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Dashed) && approx_color(&q.fill, BLUE)).unwrap();
     lrt.pointer_move(wave.rect[0] + wave.rect[2] * 0.5, wave.rect[1] - 6.0);
     lrt.frame(0.0);
-    assert!(lrt.instances.iter().any(|q| q.params[1] == KIND_RECT && approx_color(&q.fill, AMBER)));
-    assert!(lrt.instances.iter().any(|q| q.params[1] == KIND_DASHED && approx_color(&q.fill, BLUE)));
+    assert!(lrt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, AMBER)));
+    assert!(lrt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Dashed) && approx_color(&q.fill, BLUE)));
 }
 
 #[test]

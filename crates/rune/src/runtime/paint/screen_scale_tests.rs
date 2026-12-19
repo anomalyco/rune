@@ -7,7 +7,7 @@ use std::mem::size_of;
 use super::{Inh, InhCold, InhMod, inh_keys};
 use crate::el::{ScreenUnitOverride, Visual};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{Instance, KIND_DASHED, KIND_GLYPH, KIND_LAYER, KIND_RECT, KIND_SEGMENT};
+use crate::render::Instance;
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::runtime::types::Node;
 use crate::{
@@ -63,7 +63,7 @@ fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 fn segment_widths(instances: &[Instance]) -> Vec<f32> {
     instances
         .iter()
-        .filter(|inst| inst.params[1] == KIND_SEGMENT)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Segment))
         .map(|inst| inst.params[0] * 2.0)
         .collect()
 }
@@ -71,7 +71,7 @@ fn segment_widths(instances: &[Instance]) -> Vec<f32> {
 fn glyph_heights(instances: &[Instance]) -> Vec<f32> {
     instances
         .iter()
-        .filter(|inst| inst.params[1] == KIND_GLYPH)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
         .map(|inst| inst.rect[3])
         .collect()
 }
@@ -93,7 +93,7 @@ fn normalize_glyph_atlas_origin(instances: &[Instance]) -> Vec<Instance> {
         .map(|mut inst| {
             // Atlas shelf allocation origin (`uv[0..2]`) depends on prior rasterization history
             // across different zoom scales; keep mask size (`uv[2..4]`) and every other field exact.
-            if inst.params[1] == KIND_GLYPH && inst.radii[3] == 0.0 {
+            if inst.kind() == Some(crate::render::Kind::Glyph) && inst.radii[3] == 0.0 {
                 inst.uv[0] = 0.0;
                 inst.uv[1] = 0.0;
             }
@@ -206,7 +206,7 @@ fn sweep_1x_to_025x_keeps_strokes_and_glyphs_in_screen_units() {
         .core()
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == KIND_SEGMENT)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Segment))
         .map(|inst| inst.radii)
         .collect();
     assert_eq!(baseline_segs.len(), 64);
@@ -249,7 +249,7 @@ fn sweep_1x_to_025x_keeps_strokes_and_glyphs_in_screen_units() {
             .core()
             .instances
             .iter()
-            .filter(|inst| inst.params[1] == KIND_SEGMENT)
+            .filter(|inst| inst.kind() == Some(crate::render::Kind::Segment))
             .collect();
         assert_eq!(segs.len(), 64, "step {step}: all plan strokes emitted");
         for (si, seg) in segs.iter().enumerate() {
@@ -416,7 +416,7 @@ fn non_scaling_strokes_preserves_borders_dashes_outlines_while_scaling_shape_rad
         let insts = &rt.core().instances;
 
         // Shape stroke stays `1.5 * env_scale` device px.
-        let seg = insts.iter().find(|i| i.params[1] == KIND_SEGMENT).expect("segment");
+        let seg = insts.iter().find(|i| i.kind() == Some(crate::render::Kind::Segment)).expect("segment");
         assert!(
             (seg.params[0] * 2.0 - 1.5 * env_scale).abs() <= 1e-4,
             "s={env_scale}: stroke width={}",
@@ -426,7 +426,7 @@ fn non_scaling_strokes_preserves_borders_dashes_outlines_while_scaling_shape_rad
         // Filled Shape::rounded_rect corner radius still scales by `0.25 * env_scale`.
         let shape_rect = insts
             .iter()
-            .find(|i| i.params[1] == KIND_RECT && i.fill[0] < 0.01 && i.fill[1] < 0.01 && i.fill[2] > 0.99)
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[0] < 0.01 && i.fill[1] < 0.01 && i.fill[2] > 0.99)
             .expect("shape rounded rect");
         assert!(
             (shape_rect.radii[0] - 12.0 * 0.25 * env_scale).abs() <= 1e-3,
@@ -438,7 +438,7 @@ fn non_scaling_strokes_preserves_borders_dashes_outlines_while_scaling_shape_rad
         // Solid box: corner radii scale (`16 * 0.25 * s`), border width stays `2 * s`.
         let solid = insts
             .iter()
-            .find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.5 && i.border[3] > 0.5)
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.5 && i.border[3] > 0.5)
             .expect("solid bordered box");
         assert!((solid.params[0] - 2.0 * env_scale).abs() <= 1e-4, "border width={}", solid.params[0]);
         assert!((solid.radii[0] - 16.0 * 0.25 * env_scale).abs() <= 1e-3, "box radius={}", solid.radii[0]);
@@ -446,7 +446,7 @@ fn non_scaling_strokes_preserves_borders_dashes_outlines_while_scaling_shape_rad
         // Outline: width stays `2 * s` and expands rect by `offset(3*s) + width(2*s) = 5*s`.
         let outline = insts
             .iter()
-            .find(|i| i.params[1] == KIND_RECT && i.fill == [0.0; 4] && i.border[0] > 0.9 && i.border[1] < 0.1)
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == [0.0; 4] && i.border[0] > 0.9 && i.border[1] < 0.1)
             .expect("outline");
         assert!((outline.params[0] - 2.0 * env_scale).abs() <= 1e-4);
         assert!(
@@ -456,7 +456,7 @@ fn non_scaling_strokes_preserves_borders_dashes_outlines_while_scaling_shape_rad
         );
 
         // Dashed border: width `1 * s`, uv `[6*s, 4*s, 2*s, 0]`.
-        let dashed = insts.iter().find(|i| i.params[1] == KIND_DASHED).expect("dashed");
+        let dashed = insts.iter().find(|i| i.kind() == Some(crate::render::Kind::Dashed)).expect("dashed");
         assert!((dashed.params[0] - env_scale).abs() <= 1e-4);
         assert!((dashed.uv[0] - 6.0 * env_scale).abs() <= 1e-4);
         assert!((dashed.uv[1] - 4.0 * env_scale).abs() <= 1e-4);
@@ -465,7 +465,7 @@ fn non_scaling_strokes_preserves_borders_dashes_outlines_while_scaling_shape_rad
         // Per-side border widths stay `[1*s, 2*s, 3*s, 4*s]`.
         let sides = insts
             .iter()
-            .find(|i| i.params[1] == KIND_RECT && i.fill == [0.0; 4] && i.uv[3] > 0.5)
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == [0.0; 4] && i.uv[3] > 0.5)
             .expect("border_sides");
         for (a, exp) in sides.uv.iter().zip([1.0, 2.0, 3.0, 4.0]) {
             assert!((*a - exp * env_scale).abs() <= 1e-4, "side={a}, exp={}", exp * env_scale);
@@ -555,7 +555,7 @@ fn nested_scales_static_scale_and_per_element_overrides() {
     assert!((widths[3] - 2.0).abs() <= 1e-4, "optin_line={}", widths[3]);
 
     // Check segment length scaling on inherited_line: 100 * 0.25 = 25 px.
-    let seg0 = rt.core().instances.iter().find(|i| i.params[1] == KIND_SEGMENT).expect("inherited segment");
+    let seg0 = rt.core().instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Segment)).expect("inherited segment");
     assert!((seg0.radii[2] - seg0.radii[0] - 25.0).abs() <= 0.1);
 
     let inh_t = idx_of(&rt, "inherited_text");
@@ -745,7 +745,7 @@ fn el_cache_skips_elision_on_zoom_keeps_pan_hit_and_overhang_with_cpu_painter() 
             .core()
             .instances
             .iter()
-            .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
             .expect("cache marker");
         assert!(
             marker.rect[2] >= 120.0,

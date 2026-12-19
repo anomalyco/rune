@@ -8,7 +8,6 @@ use super::{
     FAST_WHEEL_SNAP_ENTER_PX_PER_SEC, FAST_WHEEL_SNAP_EXIT_PX_PER_SEC, TEST_SCROLL_PIXEL_SNAP,
     should_snap_fast_wheel_axis,
 };
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::text::outline::Support;
 use crate::{
     Color, Cx, El, Env, FontSmoothing, GesturePhase, Runtime, ScrollSpec, TextStyle, WheelCurve,
@@ -37,7 +36,7 @@ fn whole(v: f32) -> bool {
 fn fill_coord_by_alpha<S: 'static>(rt: &Runtime<S>, alpha: f32, axis: usize) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - alpha).abs() < 0.02)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.fill[3] - alpha).abs() < 0.02)
         .unwrap_or_else(|| panic!("missing KIND_RECT with alpha ~ {alpha}"))
         .rect[axis]
 }
@@ -178,7 +177,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
                 let glyphs: Vec<_> = rt
                     .instances
                     .iter()
-                    .filter(|q| q.params[1] == KIND_GLYPH)
+                    .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
                     .collect();
                 assert!(!glyphs.is_empty());
                 if glyphs.iter().all(|g| g.radii[3] == 0.0) {
@@ -197,7 +196,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
                 let glyphs: Vec<_> = rt
                     .instances
                     .iter()
-                    .filter(|q| q.params[1] == KIND_GLYPH)
+                    .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
                     .collect();
                 assert!(!glyphs.is_empty());
                 if glyphs.iter().all(|g| g.radii[3] == 1.0) {
@@ -247,7 +246,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
         assert!(
             rt.instances
                 .iter()
-                .filter(|q| q.params[1] == KIND_GLYPH)
+                .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
                 .all(|g| g.radii[3] == 0.0),
             "scale={scale} curve={curve:?}: settled text must return to Emit::Atlas"
         );
@@ -448,7 +447,7 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
                 && rt
                     .instances
                     .iter()
-                    .filter(|q| q.params[1] == KIND_GLYPH)
+                    .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
                     .all(|g| g.radii[3] == 1.0)
             {
                 frac_outline_frames += 1;
@@ -670,7 +669,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
     let _default_env = ScopedScrollPixelSnap::set(None);
     let scale = 1.5_f32;
     let assert_all_atlas = |rt: &Runtime<()>, label: &str| {
-        let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty(), "{label}: must emit glyphs");
         assert!(
             glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -741,7 +740,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
             let moving = rt.frame(1.0 / 120.0);
             if !rt.paint.inh_cold_of(&rt.paint.inh_scratch[scroll_idx]).rigid_gliding[1] {
                 snapped_frames += 1;
-                if rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0) {
+                if rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0) {
                     snapped_atlas += 1;
                 }
             }
@@ -783,7 +782,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
             let moving = rt.frame(1.0 / 120.0);
             if !rt.paint.inh_cold_of(&rt.paint.inh_scratch[scroll_idx]).rigid_gliding[1] {
                 snapped_frames += 1;
-                if rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0) {
+                if rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0) {
                     snapped_atlas += 1;
                 }
             }
@@ -844,7 +843,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
         if !gliding {
             snapped_frames += 1;
             assert!(whole(fill_coord_by_alpha(&fast, 0.85, 1)), "step={step}: fast direct pan must snap to whole px");
-            let glyphs: Vec<_> = fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = fast.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty(), "step={step}: fast direct pan must emit glyphs");
             // Only the immediate `gliding -> !gliding` transition frame runs `RasterPath::Landing`
             // (`PlaceMasks`); every subsequent snapped frame must stay strictly on `Emit::Atlas`.
@@ -889,7 +888,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
         if !gliding {
             mixed_snapped += 1;
             assert!(whole(fill_coord_by_alpha(&mixed, 0.85, 1)), "tick={tick}: 60Hz-on-120Hz fast pan must snap");
-            let glyphs: Vec<_> = mixed.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = mixed.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty(), "tick={tick}: 60Hz-on-120Hz fast pan must emit glyphs");
             if !mixed_prev_gliding {
                 assert!(
@@ -931,6 +930,6 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     for _ in 0..40 {
         if !slow.frame(1.0 / 120.0) { break; }
     }
-    assert!(slow.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+    assert!(slow.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0));
     assert_eq!(slow.paint_keep_mismatches(), 0, "slow pan settled");
 }

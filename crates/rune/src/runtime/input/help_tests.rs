@@ -496,7 +496,6 @@ fn help_look_side_places_by_default_flips_and_is_overridden_by_el_help_side() {
 
 #[test]
 fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
-    use crate::render::{KIND_RECT, KIND_TRIANGLE};
     use crate::{Color, HelpLook, Side};
 
     struct Cfg {
@@ -534,7 +533,7 @@ fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
     for size in [0.0, -4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let (rt, _) = open_at(Cfg { side: Side::Top, arrow: size, gap: 4.0 }, "mid", 2.0);
         assert!(rt.help_tooltip().is_some());
-        let tris = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count();
+        let tris = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count();
         assert_eq!(tris, 0, "arrow({size}) must emit no KIND_TRIANGLE");
     }
 
@@ -544,11 +543,11 @@ fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
     for side in [Side::Top, Side::Bottom, Side::Left, Side::Right] {
         let (rt, b) = open_at(Cfg { side, arrow: 5.0, gap: 4.0 }, "mid", s);
         let (_, tip) = rt.help_tooltip().expect("tooltip open");
-        let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+        let tris: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).collect();
         assert_eq!(tris.len(), 1, "side {side:?}: expected 1 triangle");
         let tri = tris[0];
         assert_eq!(tri.params[0], 6.0, "side {side:?}: base hard, slanted legs AA");
-        let card = rt.instances.iter().rev().find(|i| i.params[1] == KIND_RECT && i.fill == tri.fill).expect("matching card rect");
+        let card = rt.instances.iter().rev().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == tri.fill).expect("matching card rect");
         assert_eq!(tri.fill, card.fill);
         let [ax, ay, bx, by] = tri.radii;
         let [cx, cy] = [tri.uv[0], tri.uv[1]];
@@ -583,13 +582,12 @@ fn help_look_arrow_emits_triangle_facing_anchor_and_omits_when_disabled() {
     let (rt, b) = open_at(Cfg { side: Side::Top, arrow: 5.0, gap: 4.0 }, "near_top", s);
     let (_, tip) = rt.help_tooltip().expect("flipped tooltip");
     assert!(tip[1] >= b[3], "flipped below anchor");
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("flipped arrow");
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("flipped arrow");
     assert!(tri.uv[1] < tri.radii[1], "flipped arrow points upward toward anchor");
 }
 
 #[test]
 fn help_look_arrow_clamps_inside_corner_radii_and_handles_edge_cases() {
-    use crate::render::{KIND_RECT, KIND_TRIANGLE};
     use crate::{HelpLook, Side};
 
     struct Cfg {
@@ -619,15 +617,15 @@ fn help_look_arrow_clamps_inside_corner_radii_and_handles_edge_cases() {
     // Anchor pinned at the left window edge: card clamps to margin, arrow clamps inside
     // [card.x + radius, card.x + card.w - radius].
     let rt = open(Cfg { side: Side::Top, radius: 8.0, arrow: 5.0, anchor_x: 2.0 });
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("clamped arrow");
-    let card = rt.instances.iter().rev().find(|i| i.params[1] == KIND_RECT && i.fill == tri.fill).unwrap();
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("clamped arrow");
+    let card = rt.instances.iter().rev().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == tri.fill).unwrap();
     assert!(tri.radii[0] >= card.rect[0] + 8.0 - 0.01, "arrow left base stays clear of corner radius: {tri:?} vs {card:?}");
     assert!(tri.radii[2] <= card.rect[0] + card.rect[2] - 8.0 + 0.01, "arrow right base stays clear of corner radius");
 
     // Huge arrow clamps cleanly to the flat span between corner radii without panicking.
     let rt = open(Cfg { side: Side::Top, radius: 6.0, arrow: 500.0, anchor_x: 140.0 });
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("huge arrow clamped");
-    let card = rt.instances.iter().rev().find(|i| i.params[1] == KIND_RECT && i.fill == tri.fill).unwrap();
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("huge arrow clamped");
+    let card = rt.instances.iter().rev().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == tri.fill).unwrap();
     assert!(tri.radii.iter().chain(&tri.uv).all(|v| v.is_finite()));
     assert!(tri.radii[0] >= card.rect[0] + 6.0 - 0.01);
     assert!(tri.radii[2] <= card.rect[0] + card.rect[2] - 6.0 + 0.01);
@@ -635,12 +633,11 @@ fn help_look_arrow_clamps_inside_corner_radii_and_handles_edge_cases() {
     // Pill radius on a vertical edge leaves zero flat span: no degenerate triangle emitted.
     let rt = open(Cfg { side: Side::Right, radius: 40.0, arrow: 5.0, anchor_x: 40.0 });
     assert!(rt.help_tooltip().is_some());
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count(), 0);
 }
 
 #[test]
 fn help_look_arrow_fades_scales_and_respects_reduced_motion() {
-    use crate::render::{KIND_RECT, KIND_TRIANGLE};
     use crate::{HelpLook, Side};
 
     fn view(reduced: &bool, cx: &mut Cx<bool>) -> El {
@@ -657,8 +654,8 @@ fn help_look_arrow_fades_scales_and_respects_reduced_motion() {
     rt.frame(1.0 / 60.0);
     rt.frame(rt.help_delay);
     rt.frame(0.05);
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("fading arrow");
-    let card = rt.instances.iter().rev().find(|i| i.params[1] == KIND_RECT && i.fill == tri.fill).expect("fading card");
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("fading arrow");
+    let card = rt.instances.iter().rev().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill == tri.fill).expect("fading card");
     assert!(tri.fill[3] > 0.0 && tri.fill[3] < 1.0, "arrow fades in: alpha {}", tri.fill[3]);
     assert!((tri.radii[1] - (card.rect[1] + card.rect[3])).abs() < 0.01, "arrow base stays flush with scaled card edge");
     assert!(tri.rect[3] < 5.0, "arrow height scales down with fade_scale");
@@ -669,14 +666,13 @@ fn help_look_arrow_fades_scales_and_respects_reduced_motion() {
     rt.pointer_move(160.0, 150.0);
     rt.frame(1.0 / 60.0);
     rt.frame(rt.help_delay);
-    let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("reduced motion arrow");
+    let tri = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Triangle)).expect("reduced motion arrow");
     assert!((tri.fill[3] - 1.0).abs() < 1e-4, "reduced motion opens at full alpha");
     assert!((tri.rect[3] - 5.0).abs() < 0.01, "reduced motion opens at full arrow scale");
 }
 
 #[test]
 fn help_look_side_and_arrow_update_a11y_tooltip_on_keyboard_focus() {
-    use crate::render::KIND_TRIANGLE;
     use crate::{HelpLook, Key, KeyEvent, Mods, Side};
 
     fn view(_: &(), cx: &mut Cx<()>) -> El {
@@ -702,7 +698,7 @@ fn help_look_side_and_arrow_update_a11y_tooltip_on_keyboard_focus() {
     let (tip_text, tip_rect) = rt.help_tooltip().expect("keyboard focus opens tooltip");
     assert_eq!(tip_text, "Save changes");
     assert!(tip_rect[1] + tip_rect[3] <= anchor[1], "keyboard tooltip respects HelpLook::side(Side::Top)");
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 1);
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count(), 1);
 
     let update = rt.a11y_update().expect("a11y tree updated for tooltip");
     let tip_node = update.nodes.iter().find(|(_, n)| n.role() == rune_a11y::Role::Tooltip).expect("Tooltip role in a11y tree");

@@ -2,7 +2,6 @@
 use rune_runtime_paint::paint_ext::*;
 use super::*;
 use crate::el::row;
-use crate::render::KIND_LAYER;
 use crate::runtime::commit::memo_reuse;
 use crate::runtime::motion::props::{P_GROUP_SCALE, P_HOVER, P_HOVER_SCALE, P_PRESS_SCALE};
 use crate::{Anim, Color, Curve, Key, KeyEvent, Live, Mods, Tx};
@@ -608,7 +607,7 @@ fn cache_invalidation_paint_keep_observe_pointer_memo_and_size_invariants() {
     let cache_sig = |rt: &Runtime<()>| -> [u32; 4] {
         rt.instances
             .iter()
-            .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
             .expect("cached layer marker")
             .uv
             .map(f32::to_bits)

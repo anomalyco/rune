@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::el::{El, ScrollSpec, col, el};
-use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END, KIND_RECT, NO_CLIP, STOP_FADE_BIAS, unpack_fade};
+use crate::render::{Instance, NO_CLIP, STOP_FADE_BIAS, unpack_fade};
 use crate::runtime::{Env, Runtime};
 use crate::{Color, Cx, RendererKind, ScrollFade};
 
@@ -46,11 +46,11 @@ fn eval_clip_alpha_2d(px: f32, py: f32, clip: [f32; 4], packed: [u32; 4]) -> f32
 fn eval_white_rect_stack(instances: &[Instance], px: f32, py: f32) -> StackSample {
     let mut stack: Vec<&Instance> = Vec::new();
     for inst in instances {
-        if inst.params[1] == KIND_LAYER {
+        if inst.kind() == Some(crate::render::Kind::Layer) {
             stack.push(inst);
-        } else if inst.params[1] == KIND_LAYER_END {
+        } else if inst.kind() == Some(crate::render::Kind::LayerEnd) {
             stack.pop();
-        } else if inst.params[1] == KIND_RECT && inst.fill[3] > 0.99 {
+        } else if inst.kind() == Some(crate::render::Kind::Rect) && inst.fill[3] > 0.99 {
             let mut alpha = eval_clip_alpha_2d(px, py, inst.clip, inst.fade);
             for layer in &stack {
                 alpha *= eval_clip_alpha_2d(px, py, layer.clip, layer.fade);
@@ -279,7 +279,7 @@ fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fad
 
                 // Co-located mixed bottom fade must keep the scrollport at `depth = 0` (zero KIND_LAYER).
                 assert!(
-                    rt.instances.iter().all(|i| i.params[1] != KIND_LAYER),
+                    rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)),
                     "{kind:?} outer={outer_edge} off={scroll_offset}: co-located scroll fade must not isolate scrollport"
                 );
 

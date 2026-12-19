@@ -6,7 +6,7 @@ use super::{
     stroke_cache_stats, trim_stroke_cache,
 };
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{Instance, KIND_SEGMENT, KIND_TRIANGLE};
+use crate::render::Instance;
 use crate::runtime::paint::blend::premul;
 use crate::runtime::paint::pixel_snap::quantize_px;
 use super::super::push_triangles;
@@ -89,7 +89,7 @@ fn translucent_1024_segment_polyline_matches_direct_expand_and_does_not_double_b
             &pts, false, 3.0, &style, [2.0, 3.0], [1.0, 1.0], 1.0, true, None, fill, clip, fade,
         );
         assert!(!expected.is_empty());
-        assert!(expected.iter().all(|i| i.params[1] == KIND_TRIANGLE));
+        assert!(expected.iter().all(|i| i.kind() == Some(crate::render::Kind::Triangle)));
 
         // First call populates cache; second call with shifted origin & tint hits cache and
         // still produces bit-identical bytes to direct expansion.
@@ -122,8 +122,8 @@ fn translucent_1024_segment_polyline_matches_direct_expand_and_does_not_double_b
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 0);
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Triangle)));
 
     let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (280, 48), rt.clear_color());
     let mut buf = vec![0u8; 280 * 48 * 4];
@@ -245,8 +245,8 @@ fn translucent_1024_closed_miter_single_anchor_drag_has_no_double_blending_or_se
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count(), 0);
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Triangle)));
 
     let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (240, 220), rt.clear_color());
     let mut buf = vec![0u8; 240 * 220 * 4];
@@ -464,7 +464,7 @@ fn continuous_pan_of_200_gradient_style_miter_strokes_keeps_cache_and_scratch_bo
     for frame in 0..120usize {
         rt.update(|s, _| *s = frame);
         rt.frame(1.0 / 60.0);
-        assert!(rt.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+        assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Triangle)));
         assert_eq!(
             stroke_cache_detail_stats(),
             (0, 0, 0, 0),

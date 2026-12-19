@@ -3,7 +3,6 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
-use crate::render::KIND_GLYPH;
 use crate::text::outline::Support;
 use crate::{
     Color, Cx, El, Env, Family, FontSmoothing, Live, Runtime, ScrollSpec, Spring, TextStyle, col,
@@ -11,7 +10,7 @@ use crate::{
 };
 
 fn glyph_instances<S>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect()
 }
 
 /// With `outline_gliding = false` (low-fill-rate legacy Intel iGPU / software GPU) and

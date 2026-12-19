@@ -2,7 +2,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{KIND_LAYER, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE};
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Shape, canvas, canvas_with, col, el};
 
 const BAR_COLOR: Color = Color { r: 0.25, g: 0.55, b: 0.92, a: 1.0 };
@@ -63,7 +62,7 @@ fn cpu_render<S: 'static>(rt: &Runtime<S>, w: f32, h: f32, scale: f32) -> Vec<u8
 fn rect_instances<S: 'static>(rt: &Runtime<S>) -> Vec<([f32; 4], [f32; 4], [f32; 4])> {
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0)
         .map(|i| (i.rect, i.radii, i.fill))
         .collect()
 }
@@ -321,7 +320,7 @@ fn scrolled_canvas_with_keeps_spacing_and_passes_paint_keep_strict_shift() {
             let rects = rect_instances(&rt);
             assert!(rects.iter().all(|(r, _, _)| r.iter().all(|v| v.fract() == 0.0)), "scale {scale}: {rects:?}");
             // Every bar rect retains its exact device-pixel width across scroll offsets.
-            assert!(rt.instances.iter().any(|q| q.params[1] == KIND_SEGMENT));
+            assert!(rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Segment)));
         }
         // Scrolling rows whose size/scale did not change should not rebuild already-cached rows.
         assert!(calls.get() <= 12, "scale {scale}: expected at most 12 row builds, got {} (initial {initial_calls})", calls.get());
@@ -343,7 +342,7 @@ fn fading_canvas_with_isolates_only_when_shape_overlaps() {
         Env::new(true, 2.0),
     );
     single.frame(0.0);
-    assert!(!single.instances.iter().any(|i| i.params[1] == KIND_LAYER), "single rect does not need layer");
+    assert!(!single.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)), "single rect does not need layer");
 
     let mut multi = Runtime::new(
         (),
@@ -362,7 +361,7 @@ fn fading_canvas_with_isolates_only_when_shape_overlaps() {
         Env::new(true, 2.0),
     );
     multi.frame(0.0);
-    assert!(multi.instances.iter().any(|i| i.params[1] == KIND_LAYER), "multi-rect faded shape isolates into layer");
+    assert!(multi.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)), "multi-rect faded shape isolates into layer");
 }
 
 #[test]
@@ -464,7 +463,7 @@ fn shape_triangles_suppresses_aa_on_shared_interior_edges_and_eliminates_seams()
     );
     rt.frame(0.0);
 
-    let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+    let tris: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).collect();
     assert_eq!(tris.len(), 2, "two ready-made triangles emitted");
 
     let aa0 = (tris[0].params[0] + 0.5) as u32;
@@ -532,7 +531,7 @@ fn shape_triangles_repeats_last_color_skips_invisible_and_non_finite_and_exports
     rt.page_mode();
     rt.frame(0.0);
 
-    let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+    let tris: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).collect();
     // 3 finite visible triangles from multi + 1 visible triangle from with_clear_neighbor.
     assert_eq!(tris.len(), 4);
     assert_eq!(tris[0].fill, c0.premul_srgb(1.0));
@@ -582,7 +581,7 @@ fn fill_svg_crisp_repro_3913_has_zero_gray_pixels_across_scales() {
         );
         rt.frame(0.0);
 
-        let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+        let tris: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).collect();
         assert!(!tris.is_empty(), "scale {scale}: crisp fill emits triangles");
         for (idx, t) in tris.iter().enumerate() {
             assert_eq!(t.params[0], 0.0, "scale {scale}: tri {idx} must have zero AA mask");
@@ -717,7 +716,7 @@ fn crisp_fills_support_fill_rules_translucency_rotation_mixed_ops_and_degenerate
     let masks: Vec<u32> = rt_mix
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_TRIANGLE)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Triangle))
         .map(|i| (i.params[0] + 0.5) as u32)
         .collect();
     assert!(masks.contains(&0), "crisp ops emit aa_mask == 0");
@@ -748,7 +747,7 @@ fn crisp_fills_support_fill_rules_translucency_rotation_mixed_ops_and_degenerate
     );
     rt_zero.frame(0.0);
     assert_eq!(
-        rt_zero.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(),
+        rt_zero.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count(),
         0,
         "collinear crisp triangles must be skipped"
     );
@@ -788,7 +787,7 @@ fn packed_ops_paint_and_export_svg_identically_across_rect_corners_styled_tris_a
     let rects: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_RECT)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect))
         .map(|i| i.radii)
         .collect();
     assert!(rects.contains(&[3.0; 4]), "uniform Op::Rect must emit [3, 3, 3, 3] radii: {rects:?}");
@@ -797,7 +796,7 @@ fn packed_ops_paint_and_export_svg_identically_across_rect_corners_styled_tris_a
         "non-uniform Op::RectCorners must emit [3, 1, 0, 2] radii: {rects:?}"
     );
     assert!(
-        rt.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE),
+        rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Triangle)),
         "styled stroke and triangles must emit KIND_TRIANGLE instances"
     );
 

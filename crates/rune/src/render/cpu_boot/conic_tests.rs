@@ -1,7 +1,7 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use super::{CpuPainter, Scene, Target};
-use crate::render::{Gpu, KIND_RADIAL, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::{Color, Cx, El, Env, Runtime, el};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -115,7 +115,7 @@ fn conic_gradient_validation_stop_cap_and_direct_angle() {
     }
     let mut rt = Runtime::new((), edge_view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let radials: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RADIAL).collect();
+    let radials: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Radial)).collect();
     assert_eq!(radials.len(), 15, "18 stops capped at 16 stops (15 segments), invalid specs dropped");
     assert!(radials.iter().all(|i| i.uv[2] < 0.0 && (i.uv[3] - 0.25).abs() < 1e-6));
 
@@ -125,7 +125,7 @@ fn conic_gradient_validation_stop_cap_and_direct_angle() {
     rot_rt.update(|a, _| *a = 0.1);
     rot_rt.frame(0.016);
     assert!(!rot_rt.animating, "changing conic from_angle must not start a spring");
-    let first = rot_rt.instances.iter().find(|i| i.params[1] == KIND_RADIAL).unwrap();
+    let first = rot_rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Radial)).unwrap();
     assert!((first.uv[3] - 0.1).abs() < 1e-6, "from_angle landed directly: {}", first.uv[3]);
 }
 

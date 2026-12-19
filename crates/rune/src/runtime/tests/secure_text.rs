@@ -51,7 +51,7 @@ fn an_exiting_secure_field_paints_dots_without_its_secret() {
     }
     let mut rt = Runtime::new(Card { pw: TextEdit::new("hunter2").secure(), open: true }, view, (200.0, 100.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let painted = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    let painted = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
     rt.update(|s, _| { s.pw.clear(); s.open = false; });
     assert!(rt.frame(1.0 / 60.0));
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pw")).expect("exiting field stays drawn");
@@ -61,7 +61,7 @@ fn an_exiting_secure_field_paints_dots_without_its_secret() {
     assert!(!edit.has_history() && !edit.focused);
     assert_eq!(n.text().unwrap().content, "•".repeat(7));
     // Exit blur adds balanced layer markers; compare the actual dots, not scope records.
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count(), painted, "the same dots, no placeholder");
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), painted, "the same dots, no placeholder");
     assert!(!format!("{:?}", rt.elements()).contains("hunter2"));
 
     // A revealed secure field must also conceal to bullets on the very first exit frame,
@@ -85,7 +85,7 @@ fn an_exiting_secure_field_paints_dots_without_its_secret() {
     assert!(!edit.is_revealed(), "conceal resets revealed on exit");
     assert_eq!(edit.text, "•".repeat(7), "only the mask remains");
     assert_eq!(n.text().unwrap().content, "•".repeat(7));
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count(), painted, "exiting revealed field paints bullets");
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), painted, "exiting revealed field paints bullets");
     assert!(!format!("{:?}", rt.elements()).contains("hunter2"));
     assert!(!format!("{:?}", n.input).contains("hunter2"));
     assert!(!format!("{:?}", n.text()).contains("hunter2"));
@@ -182,7 +182,7 @@ fn revealed_secure_input_matches_plain_layout_and_keeps_protections() {
     assert_eq!(lp.full_width(), ls.full_width(), "revealed layout width matches plain text");
     let secret_caret = secret_el.caret.expect("focused revealed field has caret");
     let secret_sel: Vec<[f32; 4]> = rt.instances.iter()
-        .filter(|i| i.params[1] == KIND_RECT && i.rect[1] >= secret_el.rect[1] && i.rect[1] < secret_el.rect[1] + secret_el.rect[3])
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[1] >= secret_el.rect[1] && i.rect[1] < secret_el.rect[1] + secret_el.rect[3])
         .map(|i| [i.rect[0] - secret_el.rect[0], i.rect[1] - secret_el.rect[1], i.rect[2], i.rect[3]])
         .collect();
     assert!(!secret_sel.is_empty());
@@ -195,7 +195,7 @@ fn revealed_secure_input_matches_plain_layout_and_keeps_protections() {
     assert_eq!([plain_caret[0] - plain_el.rect[0], plain_caret[1] - plain_el.rect[1], plain_caret[2], plain_caret[3]],
         [secret_caret[0] - secret_el.rect[0], secret_caret[1] - secret_el.rect[1], secret_caret[2], secret_caret[3]]);
     let plain_sel: Vec<[f32; 4]> = rt.instances.iter()
-        .filter(|i| i.params[1] == KIND_RECT && i.rect[1] >= plain_el.rect[1] && i.rect[1] < plain_el.rect[1] + plain_el.rect[3])
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[1] >= plain_el.rect[1] && i.rect[1] < plain_el.rect[1] + plain_el.rect[3])
         .map(|i| [i.rect[0] - plain_el.rect[0], i.rect[1] - plain_el.rect[1], i.rect[2], i.rect[3]])
         .collect();
     assert_eq!(plain_sel, secret_sel);
@@ -283,8 +283,8 @@ fn multiline_secure_input_hides_length_and_lines_wraps_anywhere_and_conceals_on_
     assert_eq!(l_short.len(), 1);
     assert_eq!(l_long.len(), 1);
     assert_eq!(l_short.full_width(), l_long.full_width());
-    let glyphs_short = rt_short.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
-    let glyphs_long = rt_long.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    let glyphs_short = rt_short.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
+    let glyphs_long = rt_long.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
     assert_eq!(glyphs_short, 12);
     assert_eq!(glyphs_long, 12);
 

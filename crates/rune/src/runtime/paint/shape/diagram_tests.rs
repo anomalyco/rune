@@ -1,5 +1,4 @@
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{KIND_GLYPH, KIND_TRIANGLE};
 use crate::shape::{DiagramPaintKind, DiagramPathSpec, FillRule, PathBudget, PathCommand};
 use crate::text::outline::Support;
 use crate::{Color, Env, Runtime, Shape, canvas, el};
@@ -25,12 +24,12 @@ fn rgba_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 fn outline_instances<S: 'static>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH && i.radii[3] > 0.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.radii[3] > 0.0)
         .collect()
 }
 
 fn triangle_count<S: 'static>(rt: &Runtime<S>) -> usize {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count()
 }
 
 #[test]

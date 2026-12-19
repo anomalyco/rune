@@ -38,9 +38,9 @@ fn placed_full<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
         .iter()
         .map(|i| {
             let k = i.params[1];
-            let extra = if k == crate::render::KIND_SEGMENT {
+            let extra = if i.kind() == Some(crate::render::Kind::Segment) {
                 (i.radii, [0.0; 2])
-            } else if k == crate::render::KIND_TRIANGLE {
+            } else if i.kind() == Some(crate::render::Kind::Triangle) {
                 (i.radii, [i.uv[0], i.uv[1]])
             } else {
                 ([0.0; 4], [0.0; 2])

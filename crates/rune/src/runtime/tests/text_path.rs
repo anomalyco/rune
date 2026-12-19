@@ -8,7 +8,6 @@ use crate::color::Color;
 use crate::edit::TextEdit;
 use crate::el::{col, el, rich, text, text_input};
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
 use crate::{FontSmoothing, Path, Span, TextAnchor, TextPath, TextStyle};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -22,13 +21,13 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32, clear: [f32; 4]) -> V
 }
 
 fn glyph_instances<S: 'static>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect()
 }
 
 fn layer_count<S: 'static>(rt: &Runtime<S>) -> usize {
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == KIND_LAYER || i.params[1] == KIND_LAYER_END)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Layer) || i.kind() == Some(crate::render::Kind::LayerEnd))
         .count()
 }
 
@@ -488,7 +487,7 @@ fn make_colr_x_font() -> Vec<u8> {
 #[test]
 fn color_glyph_rotates_via_turned_layer_on_curve_and_stays_layerless_when_upright() {
     use std::f32::consts::FRAC_PI_2;
-    use crate::render::{KIND_IMAGE, NO_CLIP};
+    use crate::render::NO_CLIP;
     use crate::text::{FontConfig, TextSystem};
     use crate::Family;
 
@@ -529,7 +528,7 @@ fn color_glyph_rotates_via_turned_layer_on_curve_and_stays_layerless_when_uprigh
     assert_eq!(layer_count(&horiz), 0, "upright colour glyph needs no turned layer");
     assert_eq!(glyph_instances(&horiz).len(), 2, "'A' and 'B' remain monochrome KIND_GLYPH");
     assert_eq!(
-        horiz.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).count(),
+        horiz.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).count(),
         1,
         "'X' emits one KIND_IMAGE"
     );
@@ -546,14 +545,14 @@ fn color_glyph_rotates_via_turned_layer_on_curve_and_stays_layerless_when_uprigh
     let layer_idx = vert
         .instances
         .iter()
-        .position(|i| i.params[1] == KIND_LAYER)
+        .position(|i| i.kind() == Some(crate::render::Kind::Layer))
         .expect("rotated colour glyph must emit turned KIND_LAYER");
     let layer = &vert.instances[layer_idx];
     let img = &vert.instances[layer_idx + 1];
     let end = &vert.instances[layer_idx + 2];
-    assert_eq!(img.params[1], KIND_IMAGE);
+    assert_eq!(img.kind(), Some(crate::render::Kind::Image));
     assert_eq!(img.clip, NO_CLIP);
-    assert_eq!(end.params[1], KIND_LAYER_END);
+    assert_eq!(end.kind(), Some(crate::render::Kind::LayerEnd));
     assert!((layer.border[1] - FRAC_PI_2).abs() < 1e-4, "turned layer angle: {}", layer.border[1]);
     assert!(
         (layer.border[2] - glyph_center_x(img)).abs() < 1e-3
@@ -579,7 +578,7 @@ fn color_glyph_rotates_via_turned_layer_on_curve_and_stays_layerless_when_uprigh
     let arc_layer = arc
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer))
         .expect("curved colour glyph must emit turned KIND_LAYER");
     assert!(
         (arc_layer.border[1] - FRAC_PI_4).abs() < 0.08,

@@ -6,7 +6,6 @@ use rune_objc::quartz_core::CAMetalLayer;
 
 use super::LayerHost;
 use crate::compose::{Compositor, Frame};
-use crate::render::KIND_EFFECT;
 use crate::testing::MainThreadMarker;
 use crate::app::AppSpec;
 use crate::{Cx, El, col, effect};
@@ -16,7 +15,7 @@ struct MarkProbe(Arc<AtomicU32>);
 impl Compositor<()> for MarkProbe {
     fn render(&mut self, f: &mut Frame<'_, ()>) {
         for (idx, inst) in f.rt.instances.iter().enumerate() {
-            if inst.params[1] == KIND_EFFECT {
+            if inst.kind() == Some(crate::render::Kind::Effect) {
                 self.0.store(f.rt.marks.get(idx).copied().unwrap_or(0), Ordering::Relaxed);
             }
         }

@@ -518,7 +518,7 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     fn glyph_quads(instances: &[crate::render::Instance]) -> Vec<([f32; 4], [f32; 4], [f32; 4])> {
         instances
             .iter()
-            .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .map(|i| (i.rect, i.uv, i.params))
             .collect()
     }

@@ -4,8 +4,8 @@
 
 use super::instance::OpacityFields;
 use super::{
-    Gpu, Instance, KIND_IMAGE, KIND_LAYER, Kind, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
-    OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, cpu_boot, end_layer,
+    Gpu, Instance, Kind, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen,
+    Renderer, cpu_boot, end_layer,
 };
 
 #[test]
@@ -45,9 +45,9 @@ fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_and_cpu_boot
     rt_half.frame(0.0);
 
     // Every single-child opacity layer must flatten via `end_layer` with no `KIND_LAYER` left.
-    assert!(rt_half.instances.iter().all(|i| i.params[1] != KIND_LAYER), "single-child layers must flatten");
-    let full_imgs: Vec<_> = rt_full.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
-    let half_imgs: Vec<_> = rt_half.instances.iter().filter(|i| i.params[1] == KIND_IMAGE).collect();
+    assert!(rt_half.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)), "single-child layers must flatten");
+    let full_imgs: Vec<_> = rt_full.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
+    let half_imgs: Vec<_> = rt_half.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image)).collect();
     assert_eq!(full_imgs.len(), 4);
     assert_eq!(half_imgs.len(), 4);
     for (idx, (a, b)) in full_imgs.iter().zip(&half_imgs).enumerate() {

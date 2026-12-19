@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::*;
 use crate::el::{ClipAxes, TextSpec, TxHandler, Visual};
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_RECT, NO_CLIP, unpack_fade};
+use crate::render::{Instance, NO_CLIP, unpack_fade};
 use crate::{Color, Direction, El, Env, ScrollSpec, TextStyle, col, el, row, text};
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
@@ -124,7 +124,7 @@ fn clip_x_clips_horizontally_and_preserves_vertical_overflow_in_cpu_boot() {
     let rect = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect))
         .expect("white rect instance");
     assert_eq!(rect.clip, [40.0, NO_CLIP[1], 120.0, NO_CLIP[3]]);
 
@@ -166,13 +166,13 @@ fn clip_fade_x_preserves_glyph_vertical_bounds_and_avoids_extra_layer() {
         !unenclosed
             .instances
             .iter()
-            .any(|i| i.params[1] == KIND_LAYER),
+            .any(|i| i.kind() == Some(crate::render::Kind::Layer)),
         "single-leaf text inside clip_fade_x_linear must not allocate an offscreen layer"
     );
     let glyphs: Vec<&Instance> = unenclosed
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
         .collect();
     assert!(!glyphs.is_empty(), "expected painted glyph instances");
     for g in glyphs {
@@ -216,7 +216,7 @@ fn clip_fade_x_preserves_glyph_vertical_bounds_and_avoids_extra_layer() {
     for g in enclosed
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
     {
         assert_eq!((g.clip[1], g.clip[3]), (25.0, 100.0));
         assert!((g.clip[0] - 20.0).abs() <= 0.5 && (g.clip[2] - 120.0).abs() <= 0.5);
@@ -252,7 +252,7 @@ fn clip_fade_x_fades_horizontally_and_preserves_parent_vertical_fade() {
     let rect = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect))
         .expect("rect instance");
     assert_eq!(rect.clip, [20.0, 10.0, 120.0, 110.0]);
     let (widths, _) = unpack_fade(rect.fade);
@@ -299,7 +299,7 @@ fn clip_fade_x_fades_horizontally_and_preserves_parent_vertical_fade() {
     let eased_rect = eased
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect))
         .expect("eased rect");
     assert_eq!(eased_rect.clip, [10.0, NO_CLIP[1], 110.0, NO_CLIP[3]]);
     let (ew, _) = unpack_fade(eased_rect.fade);
@@ -328,7 +328,7 @@ fn clip_fade_x_mirrors_horizontally_in_rtl_containers() {
         let rect = rt
             .instances
             .iter()
-            .find(|i| i.params[1] == KIND_RECT)
+            .find(|i| i.kind() == Some(crate::render::Kind::Rect))
             .expect("rtl rect");
         assert_eq!((rect.clip[1], rect.clip[3]), (NO_CLIP[1], NO_CLIP[3]));
         let (w, _) = unpack_fade(rect.fade);
@@ -368,7 +368,7 @@ fn nested_clip_x_intersects_only_x_and_preserves_outer_fade_origin() {
     let rect = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect))
         .expect("nested rect");
     // X intersects to [30, 130]; Y stays on outer clip [10, 130] (not 40..60 or 46..54).
     assert_eq!(rect.clip, [30.0, 10.0, 130.0, 130.0]);
@@ -399,7 +399,7 @@ fn clip_y_clips_vertically_and_preserves_horizontal_overflow() {
     let rect = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect))
         .expect("rect instance");
     assert_eq!(rect.clip, [NO_CLIP[0], 40.0, NO_CLIP[2], 70.0]);
 
@@ -435,7 +435,7 @@ fn scroll_viewport_with_clip_fade_x_still_clips_both_axes() {
     let rect = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect))
         .expect("scroll child rect");
     assert_eq!(rect.clip, [10.0, 20.0, 110.0, 70.0]);
     let (w, _) = unpack_fade(rect.fade);
@@ -508,13 +508,13 @@ fn rounded_clip_ancestor_with_inner_clip_x_strips_in_central_strip() {
     rt.frame(0.0);
 
     assert!(
-        !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER),
+        !rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)),
         "clip_x inside rounded clip's central strip should not isolate a layer"
     );
     let rect = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect))
         .expect("rect");
     assert_eq!(rect.clip, [16.0, 0.0, 104.0, 60.0]);
 }
@@ -692,7 +692,7 @@ fn scroll_shift_preserves_clip_x_inherited_vertical_bounds() {
     let rects: Vec<&Instance> = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_RECT)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect))
         .collect();
     assert!(!rects.is_empty(), "expected visible scrolled rects");
     for r in rects {

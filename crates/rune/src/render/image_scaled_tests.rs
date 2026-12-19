@@ -41,7 +41,7 @@ fn scaled_image_over_8192_source_side_renders_in_runtime_when_opted_in() {
     let mut rt = Runtime::new(img.pixels().clone(), view, (450.0, 20.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(
-        rt.instances.iter().any(|i| i.params[1] == crate::render::KIND_IMAGE),
+        rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Image)),
         "downscaled >8192 px source must emit a KIND_IMAGE instance"
     );
 

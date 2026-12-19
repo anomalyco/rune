@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
-use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
+use crate::render::Instance;
 use crate::{Color, Cx, Easing, El, Env, LoopSpec, Runtime, TextStyle, Tx, el, row, text};
 
 fn inst_bytes(instances: &[Instance]) -> &[u8] {
@@ -268,8 +268,8 @@ fn marquee_loop_step_matches_ordinary_paint_bit_for_bit_and_preserves_clip_fade(
             .iter()
             .map(|q| (q.clip, q.fade))
             .collect();
-        assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_GLYPH));
-        assert!(stepped.instances.iter().any(|q| q.params[1] == KIND_RECT));
+        assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
+        assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect)));
         assert!(initial_clips.iter().any(|(_, fade)| fade[0] != 0 || fade[1] != 0), "clip_fade active");
 
         let dt = 1.0 / 30.0;
@@ -851,13 +851,13 @@ fn counter_slide_short_label_sweeps_via_loop_step_with_parity_and_long_text_stay
         let initial_glyphs = fast
             .instances
             .iter()
-            .filter(|q| q.params[1] == KIND_GLYPH)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
             .count();
         assert!(
             initial_glyphs >= 30,
             "scale={scale}: short counter-slide label must emit all visible outer-clipped glyphs (got {initial_glyphs})"
         );
-        for q in fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH) {
+        for q in fast.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)) {
             assert!(
                 q.clip[2] - q.clip[0] <= 60.0 * scale + 1.0,
                 "scale={scale}: emitted glyph must still carry the narrow moving sheen clip: {:?}",
@@ -909,7 +909,7 @@ fn counter_slide_short_label_sweeps_via_loop_step_with_parity_and_long_text_stay
     let long_glyphs = long_rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_GLYPH)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
         .count();
     assert!(
         long_glyphs > 0 && long_glyphs < 100,

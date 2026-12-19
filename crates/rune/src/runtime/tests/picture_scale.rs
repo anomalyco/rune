@@ -19,7 +19,7 @@ fn text_inside_a_scale_draws_at_that_size() {
     // Device px: the glyphs' bounding box, and whether all of them sample their atlas 1:1
     // (neither filtered atlas masks nor moving outline glyphs).
     fn glyphs(rt: &Runtime<State>) -> ([f32; 4], bool) {
-        let gs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+        let gs: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(gs.len() >= 10, "the label draws its glyphs");
         let b = gs.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, q| {
             [b[0].min(q.rect[0]), b[1].min(q.rect[1]), b[2].max(q.rect[0] + q.rect[2]), b[3].max(q.rect[1] + q.rect[3])]
@@ -150,7 +150,7 @@ fn a_changing_static_scale_keeps_the_glyph_atlas_bounded() {
             .child(el().key("card").size(200.0, 80.0).scale(s.k).scale_motion(rune_motion::Curve::Instant)
                 .child(crate::el::text("Hamburgefonstiv")))
     }
-    let crisp = |rt: &Runtime<State>| rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|q| q.uv[2] == 0.0 && q.radii[3] == 0.0);
+    let crisp = |rt: &Runtime<State>| rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).all(|q| q.uv[2] == 0.0 && q.radii[3] == 0.0);
     let mut rt = Runtime::new(State { k: 1.0 }, view, (300.0, 200.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let rest = rt.text.atlas.glyph_entries();
@@ -373,7 +373,7 @@ fn press_offset_shifts_subtree_keeps_rest_hits_cancels_on_scroll_and_respects_re
     // 3. Cached subtree invalidates when instant press_offset changes.
     let cache_sig = |rt: &Runtime<State>| -> [u32; 4] {
         rt.instances.iter()
-            .find(|i| i.params[1] == crate::render::KIND_LAYER && i.params[3] == 1.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
             .expect("cached layer marker")
             .uv.map(f32::to_bits)
     };
@@ -564,7 +564,6 @@ fn pictures_in_an_exit_wake_until_it_ends() {
 
 #[test]
 fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
-    use crate::render::KIND_IMAGE;
     use crate::render::cpu_boot::{Scene, Target, paint};
     use crate::{Align, ImageFilter, Pixels, SurfaceFit, SurfacePlace, Tx};
 
@@ -603,7 +602,7 @@ fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
                 let inst = rt
                     .instances
                     .iter()
-                    .find(|q| q.params[1] == KIND_IMAGE)
+                    .find(|q| q.kind() == Some(crate::render::Kind::Image))
                     .expect("expected KIND_IMAGE instance");
                 let (want_rect, _) = fit
                     .placement_scaled(place, ELEM, wide.size(), scale)
@@ -691,7 +690,6 @@ fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
 
 #[test]
 fn pixels_fit_exact_aspect_covers_snapped_box_without_slivers_or_jitter() {
-    use crate::render::{KIND_IMAGE, KIND_RECT};
     use crate::{Color, Live, Pixels, SurfaceFit, Tx};
 
     assert_eq!(std::mem::size_of::<El>(), 160);
@@ -716,8 +714,8 @@ fn pixels_fit_exact_aspect_covers_snapped_box_without_slivers_or_jitter() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let box_rect = rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[3] > 0.0).unwrap().rect;
-    let img_rect = rt.instances.iter().find(|q| q.params[1] == KIND_IMAGE).unwrap().rect;
+    let box_rect = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.0).unwrap().rect;
+    let img_rect = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image)).unwrap().rect;
     assert_eq!(box_rect, [8.0, 118.0, 590.0, 331.0]);
     assert_eq!(img_rect, box_rect, "16:9 image must cover snapped box with no left/right slivers");
 
@@ -760,8 +758,8 @@ fn pixels_fit_exact_aspect_covers_snapped_box_without_slivers_or_jitter() {
                     let y = 11.0 + ((step * 3 + 1) % 8) as f32 * 0.13;
                     live.set([x, y, w, h]);
                     rt.frame(1.0 / 60.0);
-                    let bg = rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[3] > 0.0).unwrap().rect;
-                    let im = rt.instances.iter().find(|q| q.params[1] == KIND_IMAGE).unwrap().rect;
+                    let bg = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.0).unwrap().rect;
+                    let im = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image)).unwrap().rect;
                     assert_eq!(
                         im, bg,
                         "sliver at scale={scale} aspect=({iw}x{ih}) pos=({x},{y}) size=({w},{h}): bg={bg:?} im={im:?}",
@@ -783,8 +781,8 @@ fn pixels_fit_exact_aspect_covers_snapped_box_without_slivers_or_jitter() {
     for step in 0..10 {
         live.set([10.0 + step as f32 * 0.1, 20.0, 589.4, 442.05]);
         rt.frame(1.0 / 60.0);
-        let bg = rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[3] > 0.0).unwrap().rect;
-        let im = rt.instances.iter().find(|q| q.params[1] == KIND_IMAGE).unwrap().rect;
+        let bg = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.0).unwrap().rect;
+        let im = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image)).unwrap().rect;
         widths_seen.0 |= bg[2] == 589.0;
         widths_seen.1 |= bg[2] == 590.0;
         assert_eq!(im[0], bg[0], "step {step}: unexpected left pillarbox");

@@ -75,7 +75,7 @@ fn zero_size_grid_cells_emit_no_row_fill_rects() {
     for (cw, ch) in [(0.0, 18.0), (8.0, 0.0), (0.0, 0.0), (-8.0, 18.0), (8.0, -18.0)] {
         let mut rt = Runtime::new((cw, ch), view, (240.0, 40.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let rect_count = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_RECT).count();
+        let rect_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).count();
         assert_eq!(rect_count, 0, "zero/negative cell ({cw}, {ch}) emitted fill rects: {:?}", rt.instances);
     }
 }
@@ -202,9 +202,9 @@ fn placed_full<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
         .iter()
         .map(|i| {
             let k = i.params[1];
-            let extra = if k == crate::render::KIND_SEGMENT {
+            let extra = if i.kind() == Some(crate::render::Kind::Segment) {
                 (i.radii, [0.0; 2])
-            } else if k == crate::render::KIND_TRIANGLE {
+            } else if i.kind() == Some(crate::render::Kind::Triangle) {
                 (i.radii, [i.uv[0], i.uv[1]])
             } else {
                 ([0.0; 4], [0.0; 2])
@@ -691,7 +691,7 @@ fn render_grid_pixels_and_masks<S: 'static>(
     let stride = crate::text::ATLAS_SIZE as usize;
     let mut masks = Vec::new();
     for inst in &rt.instances {
-        if inst.params[1] != crate::render::KIND_GLYPH || inst.radii[3] > 0.0 {
+        if inst.kind() != Some(crate::render::Kind::Glyph) || inst.radii[3] > 0.0 {
             continue;
         }
         let page = inst.params[2].round() as usize;

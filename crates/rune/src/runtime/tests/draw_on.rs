@@ -8,7 +8,7 @@ fn line_view(s: &(bool, Transition), _: &mut Cx<(bool, Transition)>) -> El {
 }
 
 fn segments(rt: &Runtime<(bool, Transition)>) -> usize {
-    rt.instances.iter().filter(|q| q.params[1] == KIND_SEGMENT).count()
+    rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Segment)).count()
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn a_live_trim_cuts_a_shape_every_frame_without_rebuilding() {
         let line: Vec<[f32; 2]> = (0..=10).map(|i| [i as f32 * 10.0, 20.0]).collect();
         col().size(200.0, 100.0).child(canvas(Shape::new().stroke(line, 2.0, crate::Color::WHITE)).key("line").size(120.0, 40.0).live_trim(s))
     }
-    let count = |rt: &Runtime<S>| rt.instances.iter().filter(|q| q.params[1] == KIND_SEGMENT).count();
+    let count = |rt: &Runtime<S>| rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Segment)).count();
     let tween = crate::Tween::linear([0.0, 1.0], [1.0, 1.0], std::time::Duration::from_secs(1));
     let mut rt = Runtime::new(tween, view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);

@@ -358,7 +358,7 @@ fn animated_image_playback_tracks_wall_clock_with_and_without_high_rate_hover() 
         let inst = rt
             .instances
             .iter()
-            .find(|i| i.params[1] == crate::render::KIND_IMAGE)
+            .find(|i| i.kind() == Some(crate::render::Kind::Image))
             .expect("animated GIF emits a KIND_IMAGE instance");
         let page = &rt.images.pages[inst.params[0] as usize];
         let x = inst.uv[0] as u32;

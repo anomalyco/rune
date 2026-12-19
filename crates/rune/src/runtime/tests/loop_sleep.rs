@@ -216,7 +216,7 @@ fn paced_rotation_wakes_on_its_own_timer_turns_icon_and_keeps_default_continuous
         rt.core()
             .instances
             .iter()
-            .find(|q| q.params[1] == crate::render::KIND_GLYPH)
+            .find(|q| q.kind() == Some(crate::render::Kind::Glyph))
             .expect("spinner icon instance drawn")
             .params[0]
     };

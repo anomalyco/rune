@@ -10,8 +10,8 @@ use crate::color::srgb_decode;
 use crate::el::Visual;
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Blend, BlendMode, Gpu, Instance, KIND_LAYER, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen,
-    Renderer, blend_mode_state, blend_state,
+    Blend, BlendMode, Gpu, Instance, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
+    blend_mode_state, blend_state,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Runtime, Tx, el};
@@ -142,7 +142,7 @@ fn normal_blend_mode_has_zero_cold_alloc_and_zero_layer_overhead() {
     );
     rt.frame(0.0);
     assert!(
-        rt.instances.iter().all(|i| i.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)),
         "BlendMode::Normal must emit zero KIND_LAYER markers"
     );
 
@@ -291,7 +291,7 @@ fn cpu_boot_nested_layer_dissolve_and_quarter_turn_parity() {
     let dissolve_layer = rt_dissolve
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_LAYER && i.layer_blend_mode() == BlendMode::Screen)
+        .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.layer_blend_mode() == BlendMode::Screen)
         .expect("dissolve + blend_mode layer");
     assert_eq!(dissolve_layer.layer_blend(), Blend::PlusLighter);
     let dissolve_bgra = render_cpu(&rt_dissolve, 32, 32, [0.0, 0.0, 0.0, 0.0]);
@@ -392,7 +392,7 @@ fn paint_keep_same_visual_and_snapshot_invalidation() {
         let layer_modes: Vec<BlendMode> = rt
             .instances
             .iter()
-            .filter(|i| i.params[1] == KIND_LAYER)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Layer))
             .map(Instance::layer_blend_mode)
             .collect();
         if mode.is_normal() {

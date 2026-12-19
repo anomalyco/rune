@@ -4,7 +4,7 @@
 //! zero reshaping, exact paint rect emission, `Tx::read_layout`, `Tx::read_highlights_after_layout`,
 //! and `El`/`Node` size invariants.
 
-use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
+use crate::render::Instance;
 use crate::runtime::PaintCommand;
 use crate::{
     Color, Cx, Direction, El, Env, HighlightLayoutBatch, HighlightLayoutQuery, Ime, Runtime,
@@ -25,7 +25,7 @@ fn find_color_rects<S: 'static>(rt: &Runtime<S>, color: Color) -> Vec<(usize, In
         .copied()
         .enumerate()
         .filter(|(_, q)| {
-            q.params[1] == KIND_RECT
+            q.kind() == Some(crate::render::Kind::Rect)
                 && q.fill[3] > 0.0
                 && (q.fill[0] - color.r * color.a).abs() < 0.02
                 && (q.fill[1] - color.g * color.a).abs() < 0.02
@@ -38,7 +38,7 @@ fn find_color_rects<S: 'static>(rt: &Runtime<S>, color: Color) -> Vec<(usize, In
 fn glyph_rects<S: 'static>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == KIND_GLYPH)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
         .map(|q| q.rect)
         .collect()
 }
@@ -126,7 +126,7 @@ fn collapsed_caret_paints_above_glyphs_without_reshaping_and_reads_layout() {
 
     let glyphs_0 = glyph_rects(&rt);
     assert!(!glyphs_0.is_empty(), "text must emit glyphs");
-    let last_glyph_idx = rt.instances.iter().rposition(|q| q.params[1] == KIND_GLYPH).unwrap();
+    let last_glyph_idx = rt.instances.iter().rposition(|q| q.kind() == Some(crate::render::Kind::Glyph)).unwrap();
     let reds_0 = find_color_rects(&rt, RED);
     assert_eq!(reds_0.len(), 1, "caret at 0..0 must emit exactly 1 rect");
     assert!(reds_0[0].0 > last_glyph_idx, "caret marker must paint above glyphs");

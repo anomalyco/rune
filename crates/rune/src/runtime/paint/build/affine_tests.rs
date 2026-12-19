@@ -9,7 +9,7 @@ use std::hash::Hasher;
 
 use crate::render::cpu_boot::{self, NeedsGpu, Scene, Target};
 use crate::render::{
-    Instance, KIND_LAYER, LAYER_AFFINE_PARAM, LayerSpec, LayerTransform, NO_CLIP, affine_bounds,
+    Instance, LAYER_AFFINE_PARAM, LayerSpec, LayerTransform, NO_CLIP, affine_bounds,
     invert_affine_2x3, unturn_point_2x3,
 };
 use crate::runtime::commit::memo_reuse::same_visual;
@@ -86,7 +86,7 @@ fn uniform_positive_scale_xy_uses_crisp_scale_path_without_layer() {
     );
     rt.frame(0.0);
     assert!(
-        rt.instances.iter().all(|q| q.params[1] != KIND_LAYER),
+        rt.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)),
         "uniform positive scale_xy(2, 2) must not allocate an isolated layer",
     );
     // Centered at (70, 60), scaled 2x -> [30, 40, 80, 40]

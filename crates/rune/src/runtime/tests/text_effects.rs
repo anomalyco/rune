@@ -4,7 +4,6 @@
 use super::*;
 use crate::color::Color;
 use crate::el::{col, el, text};
-use crate::render::KIND_GLYPH;
 use crate::render::cpu_boot::{self, Scene, Target};
 use crate::window::damage::{Damage, GlyphAtlas, Plan};
 use crate::{Env, TextShadow, TextStyle};
@@ -21,7 +20,7 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
 }
 
 fn glyph_instances<S: 'static>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect()
 }
 
 #[test]

@@ -6,7 +6,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::el::{El, PassiveShapeMode, col, el, icon};
-use crate::render::KIND_RECT;
 use crate::rewind::Rewind;
 use rune_motion::AnimExt;
 
@@ -72,7 +71,7 @@ fn rotation_icon_loop_step_matches_ordinary_frames_across_scales_and_wraps() {
                 .unwrap_or_else(|why| panic!("scale {scale} frame {frame}: loop_step refused: {why}"));
             assert_eq!(patched.len(), 1, "scale {scale} frame {frame}: patches only the spinner glyph");
             let idx = patched[0] as usize;
-            assert_eq!(stepped.instances[idx].params[1], KIND_GLYPH);
+            assert_eq!(stepped.instances[idx].kind(), Some(crate::render::Kind::Glyph));
             if stepped.instances[idx].params[0] > 0.0 {
                 saw_nonzero = true;
             }
@@ -230,7 +229,7 @@ fn reduced_motion_keeps_rotating_icon_resting_and_unfiltered() {
     rt.set_system_reduced_motion(true);
     rt.wall_start = Some(crate::time::now());
     assert!(!rt.frame(0.0), "reduced motion stops rotation loop");
-    let glyph = rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("icon glyph");
+    let glyph = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).expect("icon glyph");
     assert_eq!(glyph.params[0], 0.0, "holds calm 0-radian pose");
     assert_eq!(glyph.uv[2], 0.0, "stays on crisp 1:1 resting icon path");
     // A loop reduced motion holds still is not one a step has to draw.
@@ -352,7 +351,7 @@ fn rotation_spinner_in_faded_parent_steps_when_layer_folds_and_when_it_stays_ope
 
         assert!(stepped.frame(0.0), "{label}: rotation loop animates");
         assert!(ordinary.frame(0.0));
-        let has_layer = stepped.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER);
+        let has_layer = stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer));
         assert_eq!(has_layer, expect_layer, "{label}: layer fold expectation");
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame 0"));
 
@@ -513,7 +512,7 @@ fn cycle_dot_in_faded_parent_steps_when_layer_folds_and_when_it_stays_open() {
         assert!(stepped.frame(0.0), "{label}: cycle animates");
         ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         assert!(ordinary.frame(0.0));
-        let has_layer = stepped.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER);
+        let has_layer = stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer));
         assert_eq!(has_layer, expect_layer, "{label}: layer fold expectation");
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame 0"));
 
@@ -669,7 +668,7 @@ fn single_primitive_slide_in_faded_box_steps_when_layer_folds() {
         let mut rt = Runtime::new((), view, (100.0, 40.0), Env::new(true, 1.0));
         assert!(rt.frame(0.0));
         assert!(
-            !rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER),
+            !rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)),
             "{label}: single-primitive slide inside faded box should fold its layer"
         );
         // Settle anchor on a second frame, then check loop_step_checked parity.
@@ -902,7 +901,7 @@ fn arm_shape_tick(rt: &mut Runtime<ShapeTickState>) {
 fn bar_index(rt: &Runtime<ShapeTickState>, w: f32) -> usize {
     rt.instances
         .iter()
-        .position(|q| q.params[1] == KIND_RECT && (q.rect[2] - w).abs() < 0.01)
+        .position(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.rect[2] - w).abs() < 0.01)
         .unwrap_or_else(|| panic!("a {w} wide bar"))
 }
 

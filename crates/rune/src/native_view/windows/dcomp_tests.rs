@@ -18,7 +18,6 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::platform::win32::dcomp_handover::Handover;
-use crate::render::KIND_LAYER;
 use crate::{BlendMode, Env, NativeView, NativeViewPlacement, Runtime, el};
 
 use super::NativeViews;
@@ -276,7 +275,7 @@ fn windows_child_hwnd_forces_native_view_under_to_degrade_to_above() {
     assert!(
         !rt.instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "degraded child-HWND slot must never emit a DstOut hole punch"
     );
 

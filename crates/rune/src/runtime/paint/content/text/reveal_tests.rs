@@ -34,7 +34,7 @@ fn instance_bytes<S>(rt: &Runtime<S>) -> Vec<u8> {
 fn glyph_pages<S>(rt: &Runtime<S>) -> Vec<(u16, usize)> {
     let mut counts: Vec<(u16, usize)> = Vec::new();
     for inst in &rt.instances {
-        if inst.params[1] == KIND_GLYPH {
+        if inst.kind() == Some(crate::render::Kind::Glyph) {
             let page = inst.params[2] as u16;
             match counts.iter_mut().find(|p| p.0 == page) {
                 Some(p) => p.1 += 1,
@@ -619,7 +619,7 @@ fn color_glyph_miss_in_settled_paragraph_matches_uncached_while_plain_sibling_hi
     uncached.frame(0.0);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
     assert!(
-        cached.instances.iter().any(|i| i.params[1] == KIND_IMAGE),
+        cached.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Image)),
         "COLR glyph 'X' must emit a KIND_IMAGE quad"
     );
     let id = node_id_by_key(&cached, "colr");

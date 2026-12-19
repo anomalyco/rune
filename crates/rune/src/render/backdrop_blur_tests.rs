@@ -42,7 +42,7 @@ fn collect_inputs(instances: &[Instance], viewport: (u32, u32)) -> Vec<PreparedI
         .iter()
         .enumerate()
         .filter_map(|(i, inst)| {
-            if inst.params[1] != KIND_BACKDROP_BLUR { return None; }
+            if inst.kind() != Some(crate::render::Kind::BackdropBlur) { return None; }
             Some(PreparedInput { at: i as u32, target: None, batchable: true, plan: plan_region(inst, viewport)? })
         })
         .collect()

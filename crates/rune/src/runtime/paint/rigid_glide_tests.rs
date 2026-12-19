@@ -1,5 +1,4 @@
 use crate::el::{GrowthSpec, ScrollSpec};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{
     Color, Cx, El, Env, FontSmoothing, GesturePhase, RendererKind, Runtime, Spring, TextStyle,
     WheelCurve, WheelEvent, col, el, text,
@@ -12,7 +11,7 @@ fn whole(v: f32) -> bool {
 fn fill_y_by_alpha<S: 'static>(rt: &Runtime<S>, alpha: f32) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - alpha).abs() < 0.02)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.fill[3] - alpha).abs() < 0.02)
         .unwrap_or_else(|| panic!("missing KIND_RECT with alpha ~ {alpha}"))
         .rect[1]
 }
@@ -236,7 +235,7 @@ fn windfoil_text_emits_unquantized_outline_pen_during_translation_and_lands_on_a
     rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.frame(0.0);
 
-    let rest_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let rest_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!rest_glyphs.is_empty(), "text emits glyphs at rest");
     assert!(
         rest_glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -251,7 +250,7 @@ fn windfoil_text_emits_unquantized_outline_pen_during_translation_and_lands_on_a
         rt.wheel(100.0, 90.0, -0.22);
         rt.frame(1.0 / 160.0);
         let box_y = fill_y_by_alpha(&rt, 0.8);
-        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty());
         if (box_y - box_y.round()).abs() >= 1.0 / 256.0 {
             assert!(
@@ -286,7 +285,7 @@ fn windfoil_text_emits_unquantized_outline_pen_during_translation_and_lands_on_a
             break;
         }
     }
-    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!settled_glyphs.is_empty());
     assert!(
         settled_glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -318,13 +317,13 @@ fn classic_font_smoothing_stays_on_atlas_during_rigid_glide() {
     rt.set_system_reduced_motion(false);
     rt.set_font_smoothing(FontSmoothing::On);
     rt.frame(0.0);
-    let glyph_count = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+    let glyph_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
     let masks0 = rt.text.atlas.glyph_entries();
 
     for step in 1..=10 {
         rt.wheel(100.0, 90.0, -0.22);
         rt.frame(1.0 / 160.0);
-        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty());
         assert!(
             glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -550,7 +549,7 @@ fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
         rt.wheel(100.0, 90.0, -0.5);
         rt.frame(1.0 / 120.0);
         let box_y = fill_y_by_alpha(&rt, 0.8);
-        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty());
         assert!(
             glyphs.iter().all(|g| g.radii[3] == 1.0),
@@ -567,7 +566,7 @@ fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
             break;
         }
     }
-    let settled: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let settled: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!settled.is_empty());
     assert!(
         settled.iter().all(|g| g.radii[3] == 0.0),
@@ -655,7 +654,7 @@ fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
 
     let y0 = fill_y_by_alpha(&rt, 0.8);
     assert!(whole(y0), "resting fallback frame must land crisp on whole pixel: {y0}");
-    let g0: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let g0: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!g0.is_empty());
     assert!(g0.iter().all(|g| g.radii[3] == 0.0), "resting fallback text uses Emit::Atlas");
 
@@ -670,7 +669,7 @@ fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
         "retained fallback 0.49 -> 0.51 px must ease smoothly without a 1 px step: y0={y0}, y1={y1}"
     );
     assert!(moving, "easing fallback must keep runtime clock awake until settled");
-    let g1: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let g1: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!g1.is_empty());
     assert!(
         g1.iter().all(|g| g.radii[3] == 1.0),
@@ -689,7 +688,7 @@ fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
         whole(*ys.last().unwrap()),
         "retained fallback must land crisp on exact whole pixel at rest: {ys:?}"
     );
-    let g_end: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let g_end: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!g_end.is_empty());
     assert!(
         g_end.iter().all(|g| g.radii[3] == 0.0),
@@ -731,9 +730,9 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
         rt.frame(0.0);
         assert!(rt.text.atlas.has_pending_fills(), "{mode:?} on CPU must queue masks for fill_masks");
         assert!(painter.fill_masks(&mut rt.text.atlas).masks > 0);
-        let glyph_count = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        let glyph_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count();
         assert!(glyph_count > 0);
-        assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+        assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).all(|g| g.radii[3] == 0.0));
         let masks0 = rt.text.atlas.glyph_entries();
         let rest_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
         assert_eq!(rest_scene.needs_gpu(), None);
@@ -745,7 +744,7 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
             rt.wheel(100.0, 90.0, -4.0);
             rt.frame(1.0 / 120.0);
             max_kept = max_kept.max(rt.paint_keep_last_kept());
-            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty());
             assert!(
                 glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -763,7 +762,7 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
         for step in 1..=6 {
             rt.wheel(100.0, 90.0, -0.22);
             rt.frame(1.0 / 160.0);
-            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty());
             assert!(
                 glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -904,7 +903,7 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
             rt_cpu
                 .instances
                 .iter()
-                .filter(|i| i.params[1] == KIND_GLYPH)
+                .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
                 .all(|g| whole(g.rect[1]) && g.radii[3] == 0.0),
             "step={step}: CPU scroll glyphs must stay integer-positioned Emit::Atlas"
         );

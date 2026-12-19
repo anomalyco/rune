@@ -14,7 +14,7 @@ fn advance_in_off_grapheme_draws_as_plain_text() {
     }
     let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    assert_eq!(rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).count(), 2);
+    assert_eq!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(), 2);
 }
 
 /// A window narrowing re-breaks its wrapped texts without shaping them, and draws what a
@@ -30,7 +30,7 @@ fn resizing_a_window_rebreaks_wrapped_text_and_draws_as_a_fresh_one() {
         }))
     }
     let glyphs = |rt: &Runtime<()>| {
-        rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).map(|i| i.rect.map(f32::to_bits)).collect::<Vec<_>>()
+        rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).map(|i| i.rect.map(f32::to_bits)).collect::<Vec<_>>()
     };
     let mut rt = Runtime::new((), view, (700.0, 900.0), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -53,7 +53,7 @@ fn a_handler_switches_font_smoothing_at_run_time() {
     let mut rt = Runtime::new((), view, (300.0, 100.0), Env::new(false, 2.0));
     rt.set_font_smoothing(FontSmoothing::On);
     rt.frame(0.0);
-    let glyphs = |rt: &Runtime<()>| rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).map(|i| (i.rect, i.uv)).collect::<Vec<_>>();
+    let glyphs = |rt: &Runtime<()>| rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).map(|i| (i.rect, i.uv)).collect::<Vec<_>>();
     let before = (glyphs(&rt), rt.text.atlas.rasterized());
     assert!(!rt.update_if(|_, tx| { tx.set_font_smoothing(FontSmoothing::On); false }), "the current mode asks for no frame");
     assert!(rt.update_if(|_, tx| { tx.set_font_smoothing(FontSmoothing::Off); false }), "a new mode asks for a frame");
@@ -78,7 +78,7 @@ fn line_spans(content: &str, align: crate::Align, justify: bool) -> Vec<(f32, f3
     let mut rt = Runtime::new((content.to_string(), align, justify), view, (300.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let mut quads: Vec<[f32; 4]> =
-        rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).map(|i| i.rect).collect();
+        rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).map(|i| i.rect).collect();
     quads.sort_by(|a, b| (a[1] + a[3] / 2.0).total_cmp(&(b[1] + b[3] / 2.0)));
     let mut lines: Vec<(f32, f32, f32)> = Vec::new();
     for q in quads {
@@ -127,7 +127,6 @@ fn wrapped_right_to_left_text_aligns_and_justifies_from_the_right() {
 #[test]
 fn span_ring_subranges_case_elision_and_cache_changes() {
     use crate::{Cx, El, Env, Link, LinkPaint, Runtime, TextCase, col, rich};
-    use crate::render::KIND_RECT;
 
     fn view(color: &Color, _: &mut Cx<Color>) -> El {
         col().child(rich("aa Straße zz", vec![Span::new(0, 13).bg(Color::WHITE, 3.0)])
@@ -138,14 +137,14 @@ fn span_ring_subranges_case_elision_and_cache_changes() {
     let mut rt = Runtime::new(Color::BLACK, view, (300.0, 80.0), Env::new(false, 1.0));
     rt.set_srgb_blend(false);
     rt.frame(0.0);
-    let ring = *rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.params[0] == 1.0).unwrap();
-    let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).collect();
+    let ring = *rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] == 1.0).unwrap();
+    let rects: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).collect();
     assert_eq!(rects.len(), 3, "ring boundaries split one background into three pieces");
     assert!(ring.rect[0] > rects[0].rect[0] && ring.rect[2] < rects.iter().map(|i| i.rect[2]).sum());
     let bounds = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("whole")).unwrap().rect;
     rt.pointer_move(bounds[0] + 2.0, bounds[1] + 2.0);
     rt.frame(0.01);
-    let hovered: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).collect();
+    let hovered: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).collect();
     assert_eq!(hovered.len(), 3, "hover recolors split backgrounds in place");
     assert_eq!(hovered.iter().filter(|i| i.params[0] == 1.0).count(), 1, "hover does not extend the ring outside its range");
     assert_eq!(hovered.iter().find(|i| i.params[0] == 1.0).unwrap().rect, ring.rect);
@@ -155,7 +154,7 @@ fn span_ring_subranges_case_elision_and_cache_changes() {
     rt.invalidate();
     rt.settle_all();
     rt.frame(0.0);
-    let changed = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.params[0] == 1.0).unwrap();
+    let changed = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] == 1.0).unwrap();
     assert_eq!(changed.border, Color::WHITE.premul(1.0), "ring color invalidates cached paint");
     assert_eq!(changed.rect, ring.rect);
 
@@ -172,7 +171,7 @@ fn span_ring_subranges_case_elision_and_cache_changes() {
     }
     let mut cut = Runtime::new((), truncated, (60.0, 40.0), Env::new(false, 1.0));
     cut.frame(0.0);
-    let rings: Vec<_> = cut.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.params[0] == 1.0).collect();
+    let rings: Vec<_> = cut.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] == 1.0).collect();
     assert_eq!(rings.len(), 1, "head truncation remaps the suffix ring");
     assert!(rings[0].rect[0] >= 0.0 && rings[0].rect[2] <= 64.0);
 }
@@ -180,11 +179,10 @@ fn span_ring_subranges_case_elision_and_cache_changes() {
 #[test]
 fn span_ring_without_background_is_empty_and_reveal_fades_the_chip() {
     use crate::{Cx, El, Env, Runtime, col, rich, text};
-    use crate::render::KIND_RECT;
     fn plain(_: &(), _: &mut Cx<()>) -> El { text("plain").span_ring(0, 5, Color::BLACK, 1.0) }
     let mut plain = Runtime::new((), plain, (100.0, 40.0), Env::new(false, 1.0));
     plain.frame(0.0);
-    assert!(!plain.instances.iter().any(|i| i.params[1] == KIND_RECT && i.params[0] > 0.0));
+    assert!(!plain.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] > 0.0));
 
     fn view(s: &String, _: &mut Cx<String>) -> El {
         col().key("root").streaming(true).child(rich(s, vec![Span::new(0, s.len()).bg(Color::WHITE, 3.0)])
@@ -195,19 +193,19 @@ fn span_ring_without_background_is_empty_and_reveal_fades_the_chip() {
     rt.state.push_str(" two");
     rt.invalidate();
     rt.frame(0.01);
-    let initial = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.params[0] == 1.0).unwrap().border[3];
+    let initial = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] == 1.0).unwrap().border[3];
     assert!(initial < 0.2, "new chip is not opaque before its final word: {initial}");
     rt.frame(0.11);
-    let middle = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.params[0] == 1.0).unwrap();
+    let middle = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] == 1.0).unwrap();
     assert!(middle.border[3] > initial && middle.border[3] < 1.0);
     assert_eq!(middle.border[3], middle.fill[3]);
     rt.frame(1.0);
-    assert_eq!(rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.params[0] == 1.0).unwrap().border[3], 1.0);
+    assert_eq!(rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] == 1.0).unwrap().border[3], 1.0);
 }
 
 #[test]
 fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hover() {
-    use crate::render::{Gpu, KIND_RECT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
+    use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
     use crate::{Cx, El, Env, Link, LinkPaint, Runtime, col, rich};
 
     const PAGE: Color = Color { r: 0.96, g: 0.96, b: 0.97, a: 1.0 };
@@ -243,7 +241,7 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
     let mut rt = Runtime::new(1.0f32, view, (200.0, 44.0), Env::new(false, 2.0));
     rt.set_srgb_blend(false);
     rt.frame(0.0);
-    let chips: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.params[0] > 0.0).copied().collect();
+    let chips: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] > 0.0).copied().collect();
     assert_eq!(chips.len(), 1, "plain, bold and mono runs merge into one ringed chip: {chips:?}");
     let chip = chips[0];
     assert_eq!((chip.radii, chip.params[0]), ([8.0; 4], 2.0), "4 pt radius and 1 pt ring at 2x");
@@ -294,7 +292,7 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
     }
     let mut partial_rt = Runtime::new((), partial, (200.0, 44.0), Env::new(false, 1.5));
     partial_rt.frame(0.0);
-    let partial_chip = partial_rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.params[0] > 0.0).unwrap();
+    let partial_chip = partial_rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] > 0.0).unwrap();
     renderer.prepare(&gpu.device, &gpu.queue, &mut partial_rt.text.atlas, &partial_rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
@@ -310,7 +308,7 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
     let link_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("chip")).unwrap();
     rt.pointer_move(link_el.rect[0] + 4.0, link_el.rect[1] + 4.0);
     rt.frame(1.0 / 60.0);
-    let hovered = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.params[0] > 0.0).unwrap();
+    let hovered = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] > 0.0).unwrap();
     assert_eq!((hovered.rect, hovered.fill, hovered.border, hovered.params[0]), (chip.rect, HOVER.premul(1.0), RING.premul(1.0), 2.0));
 
     // Fading the text element scales both the fill and the ring border alpha.
@@ -319,7 +317,7 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
     rt.invalidate();
     rt.settle_all();
     rt.frame(0.0);
-    let faded = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.params[0] > 0.0).unwrap();
+    let faded = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] > 0.0).unwrap();
     assert!((faded.fill[3] - FILL.premul(0.5)[3]).abs() < 1e-3 && (faded.border[3] - RING.premul(0.5)[3]).abs() < 1e-3);
 
     // Fractional scale (1.5x) and wrapping across lines: each wrapped line gets its own ringed chip.
@@ -334,7 +332,7 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
     let mut wrap_rt = Runtime::new((), wrapped, (90.0, 120.0), Env::new(false, 1.5));
     wrap_rt.set_srgb_blend(false);
     wrap_rt.frame(0.0);
-    let lines: Vec<_> = wrap_rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.params[0] > 0.0).collect();
+    let lines: Vec<_> = wrap_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] > 0.0).collect();
     assert!(lines.len() >= 2, "wrapped span splits into one ringed rect per line: {lines:?}");
     for d in &lines {
         assert_eq!((d.radii, d.params[0], d.border), ([6.0; 4], 1.5, RING.premul(1.0)));
@@ -353,7 +351,7 @@ fn underlines(words: &[&str]) -> Vec<(f32, f32)> {
     let mut rt = Runtime::new(words.iter().map(|w| w.to_string()).collect(), view, (600.0, 100.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let mut out: Vec<(f32, f32)> = rt.instances.iter()
-        .filter(|i| i.params[1] == crate::render::KIND_RECT && i.rect[3] == 2.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[3] == 2.0)
         .map(|i| (i.rect[0], i.rect[0] + i.rect[2]))
         .collect();
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -377,7 +375,6 @@ fn underlined_words_in_a_row_meet_without_gaps() {
 #[test]
 fn ringless_inline_code_pill_fades_with_streaming_word_reveal() {
     use crate::el::{col, rich};
-    use crate::render::KIND_RECT;
     use crate::{Color, Cx, El, Env, Runtime};
 
     const PILL: Color = Color { r: 0.25, g: 0.25, b: 0.28, a: 1.0 };
@@ -402,7 +399,7 @@ fn ringless_inline_code_pill_fades_with_streaming_word_reveal() {
     let pill_alpha_t0 = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.radii[0] > 0.0)
         .map_or(0.0, |i| i.fill[3]);
     assert!(
         pill_alpha_t0 < 0.05,
@@ -416,7 +413,7 @@ fn ringless_inline_code_pill_fades_with_streaming_word_reveal() {
     let pill_alpha_mid = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.radii[0] > 0.0)
         .expect("pill rect mounted mid-fade")
         .fill[3];
     assert!(
@@ -431,7 +428,7 @@ fn ringless_inline_code_pill_fades_with_streaming_word_reveal() {
     let pill_alpha_end = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.radii[0] > 0.0)
         .expect("pill rect present at rest")
         .fill[3];
     assert!((pill_alpha_end - 1.0).abs() < 1e-3, "settled pill must reach 1.0 alpha, got {pill_alpha_end}");
@@ -444,7 +441,6 @@ fn ringless_inline_code_pill_fades_with_streaming_word_reveal() {
 #[test]
 fn multi_paragraph_reveal_remaps_pill_icon_start_and_wrapped_link_decos() {
     use crate::el::{PillStyle, col, text};
-    use crate::render::{KIND_GLYPH, KIND_RECT};
     use crate::text::{Icon, Link, LinkPaint};
     use crate::{Color, Cx, El, Env, Runtime};
 
@@ -478,7 +474,7 @@ fn multi_paragraph_reveal_remaps_pill_icon_start_and_wrapped_link_decos() {
     let icon_uv = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_GLYPH && i.rect[2] == i.rect[3] && i.rect[2] >= 16.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.rect[2] == i.rect[3] && i.rect[2] >= 16.0)
         .map(|i| (i.uv[0], i.uv[1], i.params[2]))
         .expect("paragraph 1 pill icon mounted");
     let icon_alphas = |rt: &Runtime<String>| -> Vec<f32> {
@@ -486,7 +482,7 @@ fn multi_paragraph_reveal_remaps_pill_icon_start_and_wrapped_link_decos() {
             .instances
             .iter()
             .filter(|i| {
-                i.params[1] == KIND_GLYPH
+                i.kind() == Some(crate::render::Kind::Glyph)
                     && (i.uv[0] - icon_uv.0).abs() <= 1.5
                     && (i.uv[1] - icon_uv.1).abs() <= 1.5
                     && i.params[2] == icon_uv.2
@@ -550,7 +546,7 @@ fn multi_paragraph_reveal_remaps_pill_icon_start_and_wrapped_link_decos() {
         let mut uls: Vec<(f32, f32)> = lrt
             .instances
             .iter()
-            .filter(|i| i.params[1] == KIND_RECT && i.radii[0] == 0.0 && i.rect[3] <= 2.0)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.radii[0] == 0.0 && i.rect[3] <= 2.0)
             .map(|i| (i.rect[1], i.fill[3]))
             .collect();
         uls.sort_by(|a, b| a.0.total_cmp(&b.0));

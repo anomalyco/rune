@@ -979,7 +979,7 @@ fn cached_card_with_offscreen_backdrop_blur_or_clip_in_scroll_descendant_renders
     assert!(rt_c.paint.cache_live_scratch[node_idx(&rt_c, "blur-card")], "backdrop_blur descendant stays live");
     assert!(rt_c.paint.cache_live_scratch[node_idx(&rt_c, "clip-card")], "clip_in_scroll descendant stays live");
     assert!(
-        !rt_c.instances.iter().any(|q| q.params[1] == crate::render::KIND_BACKDROP_BLUR),
+        !rt_c.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::BackdropBlur)),
         "off-screen backdrop_blur starts culled"
     );
 
@@ -989,7 +989,7 @@ fn cached_card_with_offscreen_backdrop_blur_or_clip_in_scroll_descendant_renders
     rt_u.frame(1.0 / 60.0);
 
     assert!(
-        rt_c.instances.iter().any(|q| q.params[1] == crate::render::KIND_BACKDROP_BLUR),
+        rt_c.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::BackdropBlur)),
         "backdrop_blur appears once scrolled into view"
     );
     assert_pixels_eq(&render_cpu(&rt_c, 160, 100), &render_cpu(&rt_u, 160, 100), 160, "scrolled backdrop_blur pixel parity");

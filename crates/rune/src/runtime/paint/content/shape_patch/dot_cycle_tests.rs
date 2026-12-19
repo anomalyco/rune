@@ -12,7 +12,6 @@ use super::tests::{
     BAR_A, BAR_B, BG, CYCLE_STOPS, DT, SIBLING, assert_instances_bit_identical,
 };
 use crate::el::PassiveShapeMode;
-use crate::render::KIND_LAYER;
 use crate::runtime::RuntimeCore;
 use crate::{Color, Cx, Cycle, DotCycle, DotCycleDot, El, Env, Runtime, col, el};
 
@@ -435,7 +434,7 @@ fn paint_cycle_tick_tree_order_open_layer_advances_paint_id_for_arm_cycle() {
         web.core()
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER)
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer))
     );
     let paint0 = web.core().cycle_paint().0;
 

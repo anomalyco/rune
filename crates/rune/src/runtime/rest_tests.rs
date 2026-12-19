@@ -208,7 +208,7 @@ fn hidden_rest_drops_pixels_across_elements_memos_pills_menus_and_virtual_lists(
     rt.set_live_visible(true);
     rt.frame(0.0);
     assert!(!rt.images.pages.is_empty());
-    assert!(rt.instances.iter().any(|i| i.params[1] == crate::render::KIND_IMAGE));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Image)));
 
     rt.set_live_visible(false);
     rt.rest();
@@ -218,7 +218,7 @@ fn hidden_rest_drops_pixels_across_elements_memos_pills_menus_and_virtual_lists(
     rt.set_live_visible(true);
     rt.frame(0.0);
     assert!(!rt.images.pages.is_empty(), "showing again rebuilds and re-uploads kept Pixels");
-    assert!(rt.instances.iter().any(|i| i.params[1] == crate::render::KIND_IMAGE));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Image)));
 }
 
 #[test]

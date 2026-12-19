@@ -1,6 +1,5 @@
 use super::*;
 use crate::PaintCommand;
-use crate::render::KIND_RECT;
 
 fn focused() -> (Runtime<App>, NodeId) {
     let mut rt = runtime();
@@ -18,7 +17,7 @@ fn focused() -> (Runtime<App>, NodeId) {
 fn painted(rt: &Runtime<App>) -> f32 {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == KIND_RECT && q.rect[2] > 0.0 && q.rect[2] <= 4.0 && q.rect[3] > 6.0)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] > 0.0 && q.rect[2] <= 4.0 && q.rect[3] > 6.0)
         .map(|q| q.fill[3])
         .fold(0.0, f32::max)
 }

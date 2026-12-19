@@ -4,7 +4,6 @@ use std::rc::Rc;
 
 use super::*;
 use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-use crate::render::KIND_GLYPH;
 use crate::{
     Color, Cx, El, Env, Ime, PaintCommand, Runtime, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
     text, text_input,
@@ -132,7 +131,7 @@ fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
 fn glyph_quads(instances: &[Instance]) -> Vec<([u32; 4], [u32; 4], [u32; 4])> {
     instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
         .map(|i| {
             (
                 i.rect.map(f32::to_bits),

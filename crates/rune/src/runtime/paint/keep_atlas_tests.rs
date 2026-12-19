@@ -458,7 +458,7 @@ fn glyph_instance_count<S: 'static>(rt: &Runtime<S>) -> usize {
     rt.core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
         .count()
 }
 

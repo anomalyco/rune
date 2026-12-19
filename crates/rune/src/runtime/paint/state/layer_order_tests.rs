@@ -1,5 +1,4 @@
 use crate::el::{Align, Side};
-use crate::render::KIND_RECT;
 use crate::runtime::types::Node;
 use crate::{Color, Cx, El, Env, Runtime, Transition, col, el};
 use rune_motion::Curve;
@@ -10,7 +9,7 @@ fn quad_widths<S: 'static>(rt: &Runtime<S>) -> Vec<u32> {
     rt.core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_RECT)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect))
         .map(|i| i.rect[2].round() as u32)
         .collect()
 }

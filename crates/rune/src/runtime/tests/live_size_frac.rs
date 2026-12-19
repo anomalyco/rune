@@ -10,7 +10,6 @@ use std::time::Duration;
 use super::*;
 use crate::color::Color;
 use crate::el::{col, el, row};
-use crate::render::KIND_LAYER_END;
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target};
 use crate::{Anim, Curve, Easing, Env, Live, Spring, Transition, Tween};
 
@@ -127,7 +126,7 @@ fn live_h_frac_and_live_w_frac_origins_clamping_and_zero_commits() {
     assert_eq!(builds.load(Ordering::Relaxed), builds0, "live frac must not rebuild view");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     assert_eq!(
-        rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER_END).count(),
+        rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::LayerEnd)).count(),
         0,
         "live frac must not allocate offscreen layers"
     );

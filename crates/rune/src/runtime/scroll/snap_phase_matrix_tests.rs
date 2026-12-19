@@ -1,4 +1,3 @@
-use crate::render::KIND_GLYPH;
 use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollPos, ScrollSpec, col, el, text};
 use std::{cell::Cell, rc::Rc};
 
@@ -147,7 +146,7 @@ fn sample(rt: &Runtime<State>) -> Sample {
     let spacer = els.iter().find(|e| e.key.as_deref() == Some("spacer")).unwrap();
     assert!(ink.rect[3] > 0. && ink.visible[3] >= ink.rect[3] - 0.01);
     let glyphs: Vec<_> =
-        rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect();
+        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect[1]).collect();
     assert_eq!(glyphs.len(), 10, "the label must remain painted: {ink:?}");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     Sample {
@@ -370,7 +369,6 @@ fn compensated_pinned_reflow_sweep_across_scales_and_subpixel_insets() {
 #[test]
 fn pixel_snap_false_keeps_unquantized_fill_edges_while_cancelling_reflow() {
     use crate::Color;
-    use crate::render::KIND_RECT;
 
     struct St {
         extra: f32,
@@ -412,7 +410,7 @@ fn pixel_snap_false_keeps_unquantized_fill_edges_while_cancelling_reflow() {
     let chip_y = |rt: &Runtime<St>| {
         rt.instances
             .iter()
-            .find(|q| q.params[1] == KIND_RECT && (q.rect[2] - 40.0 * scale).abs() < 1.0)
+            .find(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.rect[2] - 40.0 * scale).abs() < 1.0)
             .map(|q| q.rect[1])
             .unwrap()
     };
@@ -489,7 +487,7 @@ fn combined_animated_scaled_rotated_and_zoom_reflow_stay_locked() {
         col().size(300.0, 420.0).pt(40.25).child(vp)
     }
     let glyphs = |rt: &Runtime<St>| -> Vec<f32> {
-        rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect()
+        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect[1]).collect()
     };
     let combos = [
         (Combo { animated: true, no_snap: true, scale_label: false, rotate_label: false, zoom_with: false, nested: false, outer_scale: false }, 1.8f32, 4.157986f32, 8.375f32),

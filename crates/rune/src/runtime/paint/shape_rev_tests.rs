@@ -6,7 +6,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::el::{PassiveShapeMode, ShapeBuilder};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::runtime::RuntimeCore;
 use crate::window::Presented;
 use crate::{Color, Cx, El, Env, Runtime, Shape, col, el, icon, row};
@@ -38,7 +37,7 @@ fn surface_config(width: u32, height: u32) -> rune_gpu::SurfaceConfiguration {
 fn rect_widths<S: 'static>(rt: &Runtime<S>) -> Vec<f32> {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == KIND_RECT)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect))
         .map(|q| q.rect[2])
         .collect()
 }
@@ -434,7 +433,7 @@ fn loop_step_declines_when_versioned_shape_rev_changes_and_quiet_repaint_keeps_l
     let glyph_turn = |rt: &Runtime<St>| {
         rt.instances
             .iter()
-            .find(|q| q.params[1] == KIND_GLYPH)
+            .find(|q| q.kind() == Some(crate::render::Kind::Glyph))
             .expect("spinner glyph")
             .params[0]
     };

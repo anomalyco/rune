@@ -549,7 +549,6 @@ fn subtract_rects_enforces_strict_1024_rect_cap_without_uncovering_holes() {
 #[test]
 fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_punch() {
     use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
-    use crate::render::KIND_LAYER;
 
     // 1. Public API degrades gracefully to `Above` where `!NativeView::under_supported()`.
     let api_slot = NativeView::new();
@@ -644,7 +643,7 @@ fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_pun
         !rt_iso
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "isolated under-host must not emit a DstOut hole punch"
     );
 
@@ -706,7 +705,6 @@ fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_pun
 #[test]
 fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
     use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
-    use crate::render::KIND_LAYER;
 
     let slot = NativeView::new();
     let mut rt = Runtime::new(
@@ -736,7 +734,7 @@ fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
     let punch_layers = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut)
         .count();
     assert_eq!(punch_layers, 1, "duplicate Under slot must emit exactly one DstOut hole punch");
 
@@ -787,7 +785,7 @@ fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
         !rt_override
             .instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "Above winner must neutralize an earlier Under punch for the same NativeView slot"
     );
 }
@@ -860,7 +858,6 @@ fn under_host_descendant_controls_produce_hit_test_cutouts_while_above_excludes_
 #[test]
 fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
     use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
-    use crate::render::KIND_LAYER;
 
     let slot = NativeView::new();
     let mut rt = Runtime::new(
@@ -887,7 +884,7 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
     assert!(
         !rt.instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "suppress_under_punch(true) must omit DstOut hole punch"
     );
 
@@ -911,7 +908,7 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
     assert!(
         rt.instances
             .iter()
-            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+            .any(|q| q.kind() == Some(crate::render::Kind::Layer) && q.layer_blend_mode() == BlendMode::DstOut),
         "clearing suppress_under_punch must emit DstOut hole punch"
     );
     bgra.fill(0);

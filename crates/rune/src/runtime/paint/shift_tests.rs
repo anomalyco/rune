@@ -757,8 +757,8 @@ fn rows_with_strokes_and_wrapped_images_copy_on_scroll_and_match_fresh_paint() {
         for _ in 0..120 { if !rt.frame(1.0 / 120.0) { break; } }
         rt.update(|_, tx| { tx.scroll_to_y("list", 100.0 * ROW_H); });
         for _ in 0..120 { rt.frame(1.0 / 120.0); }
-        let wrapped = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_IMAGE && i.params[3] > 1.5).count();
-        let segments = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_SEGMENT).count();
+        let wrapped = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image) && i.params[3] > 1.5).count();
+        let segments = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count();
         assert!(wrapped > 10 && segments > 10, "scale={scale}: rows draw wrapped images ({wrapped}) and strokes ({segments})");
         let mut kept = 0usize;
         for step in 0..8 {

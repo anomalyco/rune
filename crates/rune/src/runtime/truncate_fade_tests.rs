@@ -18,7 +18,7 @@ fn view(s: &S, _: &mut Cx<S>) -> El {
 /// The widest right-edge fade on the label's glyphs, in device px.
 fn fade<T>(rt: &Runtime<T>) -> f32 {
     rt.instances.iter()
-        .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
         .map(|i| crate::render::unpack_fade(i.fade).0[2])
         .fold(0.0, f32::max)
 }
@@ -74,7 +74,7 @@ fn a_label_that_fits_its_layout_never_fades_while_its_box_grows_to_it() {
             let label = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("label")).unwrap();
             grew |= label.rect[2] + 1.0 < label.target[2];
             assert_eq!(fade(&rt), 0.0, "{scale}x frame {f}: drawn {:?}, laid out {:?}", label.rect, label.target);
-            let right = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+            let right = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
                 .map(|i| i.clip[2] - (i.rect[0] + i.rect[2])).fold(f32::MAX, f32::min);
             assert!(right >= -1.0, "{scale}x frame {f}: a glyph ends {} px past its clip", -right);
         }
@@ -89,7 +89,7 @@ const FRACTIONAL_Y_PX: [f32; 6] = [0.0, 0.25, 0.4, 0.5, 0.6, 0.75];
 /// `clip.wgsl`'s `ramp(d, 0.0) = clamp(d + 0.5, 0.0, 1.0)` yields full `1.0` coverage on both top
 /// ascender and bottom descender AA pixel rows.
 fn assert_glyphs_unclipped_vertically<T>(rt: &Runtime<T>, outer_y: [f32; 2], ctx: &str) {
-    let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).collect();
+    let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!glyphs.is_empty(), "{ctx}: expected painted glyphs");
     for g in glyphs {
         assert_eq!(g.clip[1], outer_y[0], "{ctx}: top clip {:?} narrowed from outer {outer_y:?}", g.clip);
@@ -143,14 +143,14 @@ fn truncate_and_truncate_fade_never_clip_ascenders_or_descenders_vertically_acro
                         assert_glyphs_unclipped_vertically(&rt, outer_y, &tag);
                         if fade && !expect_overflow {
                             assert_eq!(fade_right(&rt), 0.0, "{tag}: fitting truncate_fade must not fade");
-                            for g in rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH) {
+                            for g in rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
                                 assert_eq!(g.clip, crate::render::NO_CLIP, "{tag}: fitting truncate_fade keeps outer clip");
                             }
                         } else if fade && expect_overflow {
                             assert!(fade_right(&rt) > 0.0, "{tag}: overflowing truncate_fade must still fade");
                             let lbl = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("lbl")).unwrap();
                             let right_px = (lbl.rect[0] + lbl.rect[2]) * scale;
-                            for g in rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH) {
+                            for g in rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
                                 assert!(g.clip[2] <= right_px + 0.5, "{tag}: horizontal clip {:?} escaped {right_px}", g.clip);
                             }
                         }
@@ -187,7 +187,7 @@ fn truncate_fade_still_respects_explicit_ancestor_vertical_clip_and_rtl_fade() {
         Env::new(true, 1.25),
     );
     rt.frame(0.0);
-    for g in rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH) {
+    for g in rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
         assert_eq!((g.clip[1], g.clip[3]), (20.0, 50.0), "inherits parent vertical clip [16..40]*1.25: {:?}", g.clip);
         assert!(g.clip[2] <= (16.0 + 80.0) * 1.25 + 0.5, "still clips horizontally: {:?}", g.clip);
     }
@@ -210,7 +210,7 @@ fn truncate_fade_still_respects_explicit_ancestor_vertical_clip_and_rtl_fade() {
     );
     rtl.frame(0.0);
     let left_fade = rtl.instances.iter()
-        .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
         .map(|i| crate::render::unpack_fade(i.fade).0[0])
         .fold(0.0f32, f32::max);
     assert!(left_fade > 0.0, "RTL overflowing truncate_fade must fade on the left");
@@ -234,7 +234,7 @@ fn truncate_fade_still_respects_explicit_ancestor_vertical_clip_and_rtl_fade() {
     );
     zero_h.frame(0.0);
     assert_eq!(
-        zero_h.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).count(),
+        zero_h.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).count(),
         0,
         "zero-height truncate_fade must emit no glyphs",
     );
@@ -277,7 +277,7 @@ fn live_text_skips_vertical_clip_when_fitting_and_clips_multiline_overflow() {
         let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
         let (y0, y1) = (r[1] * scale - 6.0, (r[1] + r[3]) * scale + 6.0);
         rt.instances.iter()
-            .filter(|i| i.params[1] == crate::render::KIND_GLYPH && {
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && {
                 let cy = i.rect[1] + i.rect[3] * 0.5;
                 cy >= y0 && cy <= y1
             })
@@ -372,7 +372,7 @@ fn single_line_text_input_and_placeholder_never_shave_descenders_and_ignore_trun
                 if expect_x_clip {
                     let inp = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("inp")).unwrap();
                     let right_px = (inp.rect[0] + inp.rect[2]) * scale;
-                    for g in rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH) {
+                    for g in rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
                         assert!(g.clip[2] <= right_px + 0.5, "{tag}: overflowing field escaped {right_px}: {:?}", g.clip);
                     }
                 }
@@ -434,7 +434,7 @@ fn grid_row_text_leaves_vertical_bounds_on_outer_clip() {
         rt.frame(0.0);
         assert_glyphs_unclipped_vertically(&rt, [crate::render::NO_CLIP[1], crate::render::NO_CLIP[3]], &format!("grid scale={scale}"));
         let clipped_x = rt.instances.iter()
-            .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
             .any(|i| i.clip[2] <= 80.0 * scale + 0.5);
         assert!(clipped_x, "scale={scale}: overflowing grid row must still clip horizontally");
     }

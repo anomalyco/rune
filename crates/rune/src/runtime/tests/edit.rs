@@ -352,7 +352,6 @@ fn a_pill_copied_from_one_rich_field_pastes_whole_into_another() {
 
 #[test]
 fn strike_on_text_input_survives_spans_and_follows_preedit() {
-    use crate::render::KIND_RECT;
 
     const STRIKE_COLOR: Color = Color { r: 0.9, g: 0.2, b: 0.3, a: 1.0 };
     struct App {
@@ -393,7 +392,7 @@ fn strike_on_text_input_survives_spans_and_follows_preedit() {
     };
     let strike_rects = |rt: &Runtime<App>| -> Vec<[f32; 4]> {
         rt.instances.iter()
-            .filter(|q| q.params[1] == KIND_RECT
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect)
                 && (q.fill[0] - STRIKE_COLOR.r).abs() < 0.02
                 && (q.fill[1] - STRIKE_COLOR.g).abs() < 0.02
                 && (q.fill[2] - STRIKE_COLOR.b).abs() < 0.02
@@ -429,7 +428,6 @@ fn strike_on_text_input_survives_spans_and_follows_preedit() {
 
 #[test]
 fn text_input_paints_color_marks_and_keeps_links_and_selection_on_top() {
-    use crate::render::{KIND_GLYPH, KIND_RECT};
     use crate::{RichStyle, color::hex};
 
     struct App {
@@ -493,12 +491,12 @@ fn text_input_paints_color_marks_and_keeps_links_and_selection_on_top() {
 
     // Painted instances include red glyphs for "red", link-coloured glyphs for "link", and a selection rect.
     let has_red_glyph = rt.instances.iter().any(|q| {
-        q.params[1] == KIND_GLYPH && q.fill[0] > 0.9 && q.fill[1] < 0.05 && q.fill[2] < 0.05 && q.fill[3] > 0.9
+        q.kind() == Some(crate::render::Kind::Glyph) && q.fill[0] > 0.9 && q.fill[1] < 0.05 && q.fill[2] < 0.05 && q.fill[3] > 0.9
     });
     let link_srgb = link.premul_srgb(1.0);
     let link_lin = link.premul(1.0);
     let has_link_glyph = rt.instances.iter().any(|q| {
-        q.params[1] == KIND_GLYPH
+        q.kind() == Some(crate::render::Kind::Glyph)
             && (((q.fill[0] - link_srgb[0]).abs() < 0.03
                 && (q.fill[1] - link_srgb[1]).abs() < 0.03
                 && (q.fill[2] - link_srgb[2]).abs() < 0.03)
@@ -507,7 +505,7 @@ fn text_input_paints_color_marks_and_keeps_links_and_selection_on_top() {
                     && (q.fill[2] - link_lin[2]).abs() < 0.03))
     });
     let has_sel_rect = rt.instances.iter().any(|q| {
-        q.params[1] == KIND_RECT && q.fill[1] > q.fill[0] + 0.1 && q.fill[1] > q.fill[2] + 0.1 && q.rect[2] > 0.0
+        q.kind() == Some(crate::render::Kind::Rect) && q.fill[1] > q.fill[0] + 0.1 && q.fill[1] > q.fill[2] + 0.1 && q.rect[2] > 0.0
     });
     assert!(has_red_glyph, "expected red-tinted glyph quads for Mark::Color");
     assert!(has_link_glyph, "expected link-coloured glyph quads on top of Mark::Color");

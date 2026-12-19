@@ -1,9 +1,6 @@
 use super::*;
 use crate::el::icon;
 use crate::memo::memo;
-use crate::render::KIND_GLYPH;
-#[cfg(feature = "svg")]
-use crate::render::KIND_IMAGE;
 use crate::text::Icon;
 
 /// Literal `Icon { name, view, body }` stays 100% source-compatible with no new pub fields.
@@ -33,7 +30,7 @@ fn icon_stroke_scale_propagates_sanitizes_and_invalidates_memo_reuse() {
     rt.frame(0.0);
 
     let glyph_uv = |rt: &Runtime<State>| -> [f32; 4] {
-        rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("glyph instance").uv
+        rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).expect("glyph instance").uv
     };
     let uv_one = glyph_uv(&rt);
 
@@ -71,7 +68,7 @@ fn color_icon_stroke_scale_updates_image_across_memo_reuse() {
     rt.frame(0.0);
 
     let img_uv = |rt: &Runtime<State>| -> [f32; 4] {
-        rt.instances.iter().find(|i| i.params[1] == KIND_IMAGE).expect("image instance").uv
+        rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).expect("image instance").uv
     };
     let uv_one = img_uv(&rt);
 

@@ -1,7 +1,7 @@
 use std::f32::consts::FRAC_PI_2;
 
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{CLIP_WGSL, Instance, KIND_DASHED, KIND_GRADIENT, KIND_RADIAL, KIND_RECT, NO_CLIP};
+use crate::render::{CLIP_WGSL, Instance, KIND_RADIAL, KIND_RECT, NO_CLIP};
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::{Anim, Color, Cx, El, Env, Runtime, Tx, col, el, text};
 
@@ -115,7 +115,7 @@ fn slanted_uniform_border_and_outline_lean_without_banding_or_fill_fringe() {
     );
     rt.frame(0.0);
 
-    let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).collect();
+    let rects: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).collect();
     assert_eq!(rects.len(), 2, "box + outline emit 2 slanted KIND_RECTs (no banding)");
     for inst in &rects {
         assert_eq!(inst.uv[2], 0.0);
@@ -168,7 +168,7 @@ fn linear_gradient_leans_while_vertical_radial_conic_dashed_and_per_side_stay_up
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let lin = rt.instances.iter().find(|i| i.params[1] == KIND_RADIAL).expect("linear gradient");
+    let lin = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Radial)).expect("linear gradient");
     assert_eq!(lin.uv[2], 0.0);
     assert!((lin.uv[3] - 0.5).abs() < 1e-5, "linear gradient carries slant tangent in uv[3]");
     let px = render_cpu(&rt, 100, 40);
@@ -195,13 +195,13 @@ fn linear_gradient_leans_while_vertical_radial_conic_dashed_and_per_side_stay_up
         Env::new(false, 1.0),
     );
     mixed.frame(0.0);
-    assert!(mixed.instances.iter().any(|i| i.params[1] == KIND_GRADIENT), "vertical gradient emitted");
-    assert!(mixed.instances.iter().any(|i| i.params[1] == KIND_RADIAL && i.uv[2] > 0.0), "radial stays radial");
-    assert!(mixed.instances.iter().any(|i| i.params[1] == KIND_RADIAL && i.uv[2] < 0.0 && (i.uv[3] - 0.2).abs() < 1e-5), "conic keeps from_angle in uv[3]");
-    assert!(mixed.instances.iter().any(|i| i.params[1] == KIND_DASHED), "dashed stays KIND_DASHED");
+    assert!(mixed.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Gradient)), "vertical gradient emitted");
+    assert!(mixed.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Radial) && i.uv[2] > 0.0), "radial stays radial");
+    assert!(mixed.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Radial) && i.uv[2] < 0.0 && (i.uv[3] - 0.2).abs() < 1e-5), "conic keeps from_angle in uv[3]");
+    assert!(mixed.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Dashed)), "dashed stays KIND_DASHED");
     // Per-side border box splits into slanted fill + upright per-side ring.
-    let per_side_fill = mixed.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.params[0] == 0.0 && i.uv[3] < 0.0).count();
-    let per_side_ring = mixed.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.params[0] > 0.0 && i.uv == [2.0, 0.0, 2.0, 0.0]).count();
+    let per_side_fill = mixed.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] == 0.0 && i.uv[3] < 0.0).count();
+    let per_side_ring = mixed.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.params[0] > 0.0 && i.uv == [2.0, 0.0, 2.0, 0.0]).count();
     assert_eq!(per_side_fill, 2, "both dashed and per-side boxes keep slanted fill");
     assert_eq!(per_side_ring, 1, "per-side border stays upright");
 }
@@ -253,7 +253,7 @@ fn hover_overlay_and_layer_opacity_preserve_slant() {
     rt.frame(0.0);
     rt.pointer_move(50.0, 20.0);
     rt.frame(0.016);
-    let ov = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).expect("hover overlay");
+    let ov = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).expect("hover overlay");
     assert_eq!(ov.uv[2], 0.0);
     assert!(ov.uv[3] < 0.0);
     assert!((ov.uv[0] - 0.5).abs() < 1e-5, "layered hover overlay carries slant");

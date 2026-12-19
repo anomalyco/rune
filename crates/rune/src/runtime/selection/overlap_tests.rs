@@ -19,7 +19,7 @@ fn selection_instances(instances: &[Instance]) -> Vec<&Instance> {
     instances
         .iter()
         .filter(|i| {
-            i.params[1] == KIND_RECT
+            i.kind() == Some(crate::render::Kind::Rect)
                 && i.params[0] == 0.0
                 && i.fill[3] > 0.05
                 && i.fill[3] < 0.95

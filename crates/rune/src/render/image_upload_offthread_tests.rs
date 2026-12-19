@@ -558,7 +558,7 @@ fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
 
     rt.frame(0.0);
     assert!(
-        rt.instances.iter().any(|i| i.params[1] == crate::render::KIND_IMAGE),
+        rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Image)),
         "resident gpu_only standalone image must emit a KIND_IMAGE instance on frame 0"
     );
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);

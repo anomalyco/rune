@@ -75,7 +75,7 @@ fn blur_live_springs_curves_and_zero_bypass() {
     assert_eq!(rt.instances.len(), 1);
     let commits = rt.stats.commits;
     rt.state.set(2.0); rt.frame(0.0);
-    assert_eq!(rt.instances[0].params[1], KIND_LAYER);
+    assert_eq!(rt.instances[0].kind(), Some(crate::render::Kind::Layer));
     assert_eq!(rt.instances[0].params[2], 4.0);
     assert_eq!(rt.instances[1].params[2], 0.0, "do not also blur each primitive");
     rt.state.set(0.0); rt.frame(0.0);
@@ -113,7 +113,7 @@ fn runtime_keeps_offscreen_blur_sources_and_presence_transitions() {
     let target = Offscreen::new(&gpu.device, 64, 48);
     let mut rt = Runtime::new((), offscreen, (64.0, 48.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_RECT && i.rect[0] < 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[0] < 0.0));
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 48));
     let out = pixels(&gpu, &renderer, &target);
     assert!(out[(18 * 64) * 4 + 3] > 0, "offscreen paint contributes to the visible halo");
@@ -124,10 +124,10 @@ fn runtime_keeps_offscreen_blur_sources_and_presence_transitions() {
     }
     let mut rt = Runtime::new(false, presence, (64.0, 48.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0); rt.state = true; rt.invalidate(); rt.frame(0.0); rt.frame(0.05);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0));
-    assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).all(|i| i.params[2] == 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0));
+    assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).all(|i| i.params[2] == 0.0));
     for _ in 0..120 { rt.frame(1.0 / 120.0); }
-    assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -388,11 +388,11 @@ fn blur_replace_cost_and_appearance() {
                     // a linear SDF ramp on rects, half-radius added to shadows, no glyph blur.
                     let mut depth = 0;
                     for i in &mut rt.instances {
-                        match i.params[1] {
-                            KIND_LAYER => { depth += 1; i.params[2] = 0.0; }
-                            KIND_LAYER_END => depth -= 1,
-                            KIND_RECT if depth > 0 => i.params[2] = 4.0 * (1.0 - alpha) * 2.0,
-                            KIND_SHADOW if depth > 0 => i.params[2] += 4.0 * (1.0 - alpha),
+                        match i.kind() {
+                            Some(crate::render::Kind::Layer) => { depth += 1; i.params[2] = 0.0; }
+                            Some(crate::render::Kind::LayerEnd) => depth -= 1,
+                            Some(crate::render::Kind::Rect) if depth > 0 => i.params[2] = 4.0 * (1.0 - alpha) * 2.0,
+                            Some(crate::render::Kind::Shadow) if depth > 0 => i.params[2] += 4.0 * (1.0 - alpha),
                             _ => {},
                         }
                     }

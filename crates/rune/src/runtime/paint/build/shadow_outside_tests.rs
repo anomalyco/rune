@@ -1,9 +1,6 @@
 use crate::el::Visual;
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{
-    Gpu, Instance, KIND_INSET, KIND_SHADOW, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen,
-    Renderer,
-};
+use crate::render::{Gpu, Instance, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::Node;
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::{Color, Cx, El, Env, Runtime, Shadow, col, el};
@@ -83,7 +80,7 @@ fn sd_continuous(px: f32, py: f32, rect: [f32; 4], r: f32) -> f32 {
 fn first_shadow(instances: &[Instance]) -> Instance {
     *instances
         .iter()
-        .find(|i| i.params[1] == KIND_SHADOW)
+        .find(|i| i.kind() == Some(crate::render::Kind::Shadow))
         .expect("expected a KIND_SHADOW instance")
 }
 
@@ -417,7 +414,7 @@ fn crisp_offset_inset_gradient_opaque_slant_and_stuck_shadow_edges() {
     rt_inset.frame(0.0);
     assert_eq!(first_shadow(&rt_inset.instances).uv, [0.0, -8.0, 100.0, 60.0]);
     assert!(
-        rt_inset.instances.iter().any(|i| i.params[1] == KIND_INSET),
+        rt_inset.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Inset)),
         "inset shadow must still be emitted",
     );
 

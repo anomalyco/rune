@@ -2,7 +2,6 @@ use super::{Overlay, OverlayHost};
 use crate::window::DriverBridge;
 use crate::compose::{Compositor, Frame};
 use crate::overlay::OverlaySpec;
-use crate::render::KIND_EFFECT;
 use crate::{App, AppSpec, Cx, El, FontSmoothing, WindowSpec, col, effect};
 
 #[test]
@@ -33,7 +32,7 @@ fn overlay_runtime_tracks_marks_only_when_compositor_is_attached() {
         .instances
         .iter()
         .enumerate()
-        .filter(|(_, inst)| inst.params[1] == KIND_EFFECT)
+        .filter(|(_, inst)| inst.kind() == Some(crate::render::Kind::Effect))
         .map(|(i, _)| overlay_with.rt.marks[i])
         .collect();
     assert_eq!(effect_marks, [42]);
@@ -57,7 +56,7 @@ fn overlay_runtime_tracks_marks_only_when_compositor_is_attached() {
         .instances
         .iter()
         .enumerate()
-        .filter(|(_, inst)| inst.params[1] == KIND_EFFECT)
+        .filter(|(_, inst)| inst.kind() == Some(crate::render::Kind::Effect))
         .map(|(i, _)| host_with.app.rt().marks[i])
         .collect();
     assert_eq!(host_marks, [42]);

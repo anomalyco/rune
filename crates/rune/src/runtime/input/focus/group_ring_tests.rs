@@ -11,7 +11,7 @@ use rune_runtime_paint::paint_ext::*;
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::edit::TextEdit;
-use crate::render::{Instance, KIND_RECT};
+use crate::render::Instance;
 use crate::runtime::paint::cache_layer::RasterPhase;
 use crate::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextStyle, Tx, col, el, row, text_input};
 
@@ -29,7 +29,7 @@ fn approx4(a: [f32; 4], b: [f32; 4]) -> bool {
 fn ring_colors<S: 'static>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
     rt.instances
         .iter()
-        .filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.params[1] == KIND_RECT)
+        .filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.kind() == Some(crate::render::Kind::Rect))
         .map(|i| i.border)
         .collect()
 }

@@ -157,12 +157,12 @@ fn pixels_update_size_change_clear_and_reload_repaint_cleanly() {
     // Steady sibling was still copied even though panel had to descend for mutable.
     assert!(copy.core().paint.keep.or_init().last_kept >= 1, "unchanged sibling still copied");
     let slot_off = {
-        let img = copy.core().instances.iter().filter(|q| q.params[1] == KIND_IMAGE).nth(1).unwrap();
+        let img = copy.core().instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Image)).nth(1).unwrap();
         let (x, y) = (img.uv[0] as usize, img.uv[1] as usize);
         let page = &copy.core().images.pages[img.params[0] as usize];
         (y * page.width as usize + x) * 4
     };
-    let img_page = copy.core().instances.iter().filter(|q| q.params[1] == KIND_IMAGE).nth(1).unwrap().params[0] as usize;
+    let img_page = copy.core().instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Image)).nth(1).unwrap().params[0] as usize;
     assert_eq!(&copy.core().images.pages[img_page].data()[slot_off..slot_off + 4], &[0, 255, 0, 255]);
 
     // Next frame copies the whole panel again.
@@ -185,7 +185,7 @@ fn pixels_update_size_change_clear_and_reload_repaint_cleanly() {
     mutable.set(4, 4, [255, 255, 0, 255].repeat(16));
     step(&mut strict, &mut copy, &mut fresh, "refilled after empty");
     assert_eq!(
-        copy.core().instances.iter().filter(|q| q.params[1] == KIND_IMAGE).count(),
+        copy.core().instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Image)).count(),
         2,
         "refilled pixels must draw again immediately",
     );

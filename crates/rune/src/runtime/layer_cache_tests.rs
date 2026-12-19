@@ -188,14 +188,14 @@ fn cache_draws_live_while_subtree_animates_and_recaches_when_settled() {
     rt.frame(0.0);
     for _ in 0..3 {
         rt.frame(0.05);
-        assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "must draw live while animating");
+        assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)), "must draw live while animating");
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (48, 24));
         assert_eq!(renderer.layer_stats().extra_passes, 0, "no offscreen pass thrash while animating");
     }
 
     // Advance past animation duration so it settles: re-caches once at the new position, then hits cache.
     rt.frame(2.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0), "re-cached once settled");
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0), "re-cached once settled");
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (48, 24));
     assert_eq!(renderer.layer_stats().extra_passes, 1, "rasterize once on settle");
     let out = pixels(&gpu, &renderer, &target);
@@ -361,7 +361,7 @@ fn same_as_uncached<T: Clone + 'static>(state: T, view: fn(&(bool, T), &mut Cx<(
             stats.push((format!("{name}/{f}"), runs[1].1.layer_stats()));
         }
     }
-    assert!(runs[1].0.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0), "the subtree stays cached");
+    assert!(runs[1].0.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0), "the subtree stays cached");
     Some(stats)
 }
 
@@ -779,7 +779,7 @@ fn glyph_atlas_survives_four_hundred_scales_and_renders_fresh_and_cached_text() 
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (360, 120));
     let out = pixels(&gpu, &renderer, &target);
 
-    let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+    let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).collect();
     let expected = rt.state.banner.chars().filter(|c| !c.is_whitespace()).count()
         + rt.state.card_text.chars().filter(|c| !c.is_whitespace()).count();
     assert_eq!(glyphs.len(), expected, "every glyph in both fresh and cached text must be emitted");
@@ -823,8 +823,8 @@ fn single_frame_spanning_multiple_glyph_atlas_pages_draws_all_pages() {
     rt.frame(0.0);
     assert!(rt.text.atlas.page_count() >= 2, "single frame must allocate >= 2 pages (got {})", rt.text.atlas.page_count());
     assert_eq!(rt.text.atlas.resets(), 0, "single frame must not reset a live page mid-frame");
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH && i.params[2] == 0.0), "has page 0 glyphs");
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH && i.params[2] >= 1.0), "has page 1+ glyphs");
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.params[2] == 0.0), "has page 0 glyphs");
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.params[2] >= 1.0), "has page 1+ glyphs");
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (512, 512));
     let out = pixels(&gpu, &renderer, &target);
@@ -832,7 +832,7 @@ fn single_frame_spanning_multiple_glyph_atlas_pages_draws_all_pages() {
         let g = rt
             .instances
             .iter()
-            .find(|i| i.params[1] == KIND_GLYPH && i.params[2] == page && i.rect[0] >= 0.0 && i.rect[1] >= 0.0 && i.rect[0] + i.rect[2] <= 512.0 && i.rect[1] + i.rect[3] <= 512.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.params[2] == page && i.rect[0] >= 0.0 && i.rect[1] >= 0.0 && i.rect[0] + i.rect[2] <= 512.0 && i.rect[1] + i.rect[3] <= 512.0)
             .unwrap_or_else(|| panic!("expected in-viewport glyph on page {page}"));
         let (x0, y0) = (g.rect[0].floor() as u32, g.rect[1].floor() as u32);
         let (x1, y1) = ((g.rect[0] + g.rect[2]).ceil() as u32, (g.rect[1] + g.rect[3]).ceil() as u32);
@@ -879,14 +879,14 @@ fn live_scale_zoom_sweep_buckets_during_motion_and_settles_crisp() {
     zoom.set(1.13);
     rt.frame(1.0 / 120.0);
     assert!(
-        rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).any(|q| q.uv[2] > 0.0 || q.radii[3] > 0.0),
+        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).any(|q| q.uv[2] > 0.0 || q.radii[3] > 0.0),
         "filtered atlas masks or live outlines while moving"
     );
     for _ in 0..20 {
         rt.frame(1.0 / 120.0);
     }
     assert!(
-        rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|q| q.uv[2] == 0.0 && q.radii[3] == 0.0),
+        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).all(|q| q.uv[2] == 0.0 && q.radii[3] == 0.0),
         "crisp 1:1 glyphs once live_scale settles at 1.13"
     );
     assert!(!rt.frame(1.0 / 120.0), "nothing keeps animating after live_scale settles");

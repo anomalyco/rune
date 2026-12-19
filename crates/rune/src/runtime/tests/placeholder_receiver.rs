@@ -1,7 +1,6 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
-use crate::render::KIND_GLYPH;
 use crate::runtime::motion::flights::VisibleRect;
 use crate::runtime::paint::cache_layer::RasterPhase;
 use crate::{Color, Cx, El, Env, Ime, ScrollSpec, TextEdit, TextStyle, col, el, text, text_input};
@@ -105,7 +104,7 @@ fn glyphs_in<S>(rt: &Runtime<S>, node: NodeId) -> usize {
     rt.instances
         .iter()
         .filter(|q| {
-            q.params[1] == KIND_GLYPH
+            q.kind() == Some(crate::render::Kind::Glyph)
                 && q.rect[0] + q.rect[2] > x0
                 && q.rect[0] < x1
                 && q.rect[1] + q.rect[3] > y0
@@ -122,7 +121,7 @@ fn max_white_glyph_alpha_in<S>(rt: &Runtime<S>, node: NodeId) -> f32 {
     rt.instances
         .iter()
         .filter(|q| {
-            q.params[1] == KIND_GLYPH
+            q.kind() == Some(crate::render::Kind::Glyph)
                 && q.fill[0] > 0.0
                 && q.rect[0] + q.rect[2] > x0
                 && q.rect[0] < x1

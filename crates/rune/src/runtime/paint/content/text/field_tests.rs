@@ -252,7 +252,7 @@ fn glyph_x_bounds<S: 'static>(rt: &Runtime<S>, key: &str, scale: f32) -> (f32, f
     let mut hi = f32::NEG_INFINITY;
     let mut count = 0usize;
     for inst in &rt.instances {
-        if inst.params[1] != crate::render::KIND_GLYPH || inst.fill[3] <= 0.0 {
+        if inst.kind() != Some(crate::render::Kind::Glyph) || inst.fill[3] <= 0.0 {
             continue;
         }
         let cy = inst.rect[1] + inst.rect[3] * 0.5;

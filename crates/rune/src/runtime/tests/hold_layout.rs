@@ -298,7 +298,7 @@ fn collapsing_exiting_node_clips_own_text_and_children_to_collapsing_rect() {
     let child_clips: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_RECT && inst.fill[0] > inst.fill[2] + 0.1)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Rect) && inst.fill[0] > inst.fill[2] + 0.1)
         .map(|inst| inst.clip)
         .collect();
     assert!(!child_clips.is_empty(), "expected child rect instance for b-child");
@@ -332,7 +332,7 @@ fn collapsing_exiting_node_clips_own_text_and_children_to_collapsing_rect() {
     let glyph_clips: Vec<[f32; 4]> = rt
         .instances
         .iter()
-        .filter(|inst| inst.params[1] == crate::render::KIND_GLYPH && inst.fill[0] > inst.fill[2] + 0.05)
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph) && inst.fill[0] > inst.fill[2] + 0.05)
         .map(|inst| inst.clip)
         .collect();
     assert!(!glyph_clips.is_empty(), "expected glyph instances for collapsing leaf text");

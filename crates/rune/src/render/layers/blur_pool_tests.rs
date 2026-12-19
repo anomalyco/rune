@@ -255,7 +255,7 @@ fn transition_blur_pass_and_state_switches_are_constant_from_n8_to_n256_and_rele
         let blurred_layers = rt
             .instances
             .iter()
-            .filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0)
+            .filter(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0)
             .count();
         assert_eq!(blurred_layers, count, "all {count} entering tiles must blur (zero cap)");
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1600, 1600));
@@ -543,7 +543,7 @@ fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
     rt.frame(0.0);
-    let static_blurred = rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0).count();
+    let static_blurred = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0).count();
     assert_eq!(static_blurred, EXPLICIT);
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (400, 320));
@@ -554,7 +554,7 @@ fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
     rt.invalidate();
     rt.frame(0.0);
     rt.frame(0.05);
-    let active_blurred = rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0).count();
+    let active_blurred = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0).count();
     assert_eq!(active_blurred, EXPLICIT + BURST, "all 48 explicit + transition blurs stay active");
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (400, 320));
@@ -672,7 +672,7 @@ fn cached_sharp_capture_skips_pass_0_across_presence_scale_opacity_sigma_animati
     let mut ds_blurs_after_first = 0u64;
     for step in 1..=8 {
         rt.frame(1.0 / 60.0);
-        if !rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0) {
+        if !rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0) {
             continue;
         }
         renderer.set_layer_drop_shadows(rt.layer_drop_shadows());

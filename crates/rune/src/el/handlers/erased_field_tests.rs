@@ -572,7 +572,7 @@ fn runtime_pill_press_secondary_and_field_menu_handlers_across_two_state_types()
     let chip = rt_a
         .instances
         .iter()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.2)
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.2)
         .expect("pill chip rect")
         .rect;
     let (px, py) = (chip[0] + chip[2] * 0.5, chip[1] + chip[3] * 0.5);
@@ -646,7 +646,7 @@ fn runtime_pill_press_secondary_and_field_menu_handlers_across_two_state_types()
     let chip_b = rt_b
         .instances
         .iter()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.2)
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[3] > 0.2)
         .expect("pill chip rect")
         .rect;
     let (bx, by) = (chip_b[0] + chip_b[2] * 0.5, chip_b[1] + chip_b[3] * 0.5);

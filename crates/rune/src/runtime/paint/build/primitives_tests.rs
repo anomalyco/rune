@@ -145,7 +145,6 @@ fn zero_area_images_emit_nothing_and_paint_nothing() {
 
 #[test]
 fn focus_ring_radius_overrides_explicit_default_and_within_rings_without_touching_outline() {
-    use crate::render::KIND_RECT;
 
     #[derive(Clone, Copy)]
     enum Case {
@@ -216,7 +215,7 @@ fn focus_ring_radius_overrides_explicit_default_and_within_rings_without_touchin
         }
         rt.instances
             .iter()
-            .filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.params[1] == KIND_RECT)
+            .filter(|i| i.fill == [0.0; 4] && i.border[3] > 0.0 && i.kind() == Some(crate::render::Kind::Rect))
             .map(|i| i.radii)
             .collect()
     };
@@ -242,7 +241,6 @@ fn focus_ring_radius_overrides_explicit_default_and_within_rings_without_touchin
 
 #[test]
 fn focus_border_replaces_border_colour_only_while_focus_visible() {
-    use crate::render::{KIND_DASHED, KIND_GRADIENT, KIND_RECT};
 
     let rest = hex("#666666").unwrap();
     let focus_col = hex("#009FFF").unwrap();
@@ -301,7 +299,7 @@ fn focus_border_replaces_border_colour_only_while_focus_visible() {
 
     // 1. Solid border: resting -> rest, pointer focus -> rest, keyboard focus -> focus_col.
     let mut rt = make(Case::Solid);
-    let solid_border = |rt: &Runtime<Case>| rt.instances.iter().find(|i| i.params[0] > 0.0 && i.params[1] == KIND_RECT).unwrap().border;
+    let solid_border = |rt: &Runtime<Case>| rt.instances.iter().find(|i| i.params[0] > 0.0 && i.kind() == Some(crate::render::Kind::Rect)).unwrap().border;
     assert!(approx(solid_border(&rt), rest), "resting border stays rest colour");
 
     rt.update(|_, tx| tx.focus("t", false));
@@ -316,23 +314,23 @@ fn focus_border_replaces_border_colour_only_while_focus_visible() {
     let mut rt = make(Case::Dashed);
     rt.update(|_, tx| tx.focus("t", true));
     rt.frame(0.0);
-    let dashed = rt.instances.iter().find(|i| i.params[1] == KIND_DASHED).unwrap();
+    let dashed = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Dashed)).unwrap();
     assert!(approx(dashed.fill, focus_col) && approx(dashed.border, focus_col));
 
     // 3. Per-side border keeps side widths and replaces colour.
     let mut rt = make(Case::PerSide);
     rt.update(|_, tx| tx.focus("t", true));
     rt.frame(0.0);
-    let side = rt.instances.iter().find(|i| i.params[0] > 0.0 && i.params[1] == KIND_RECT).unwrap();
+    let side = rt.instances.iter().find(|i| i.params[0] > 0.0 && i.kind() == Some(crate::render::Kind::Rect)).unwrap();
     assert!(approx(side.border, focus_col));
     assert_eq!(side.uv, [1.0, 0.0, 2.0, 0.0]);
 
     // 4. Gradient border switches to solid focus_border when keyboard-focused, restores gradient on blur.
     let mut rt = make(Case::Gradient);
-    assert!(rt.instances.iter().any(|i| i.params[0] > 0.0 && i.params[1] == KIND_GRADIENT));
+    assert!(rt.instances.iter().any(|i| i.params[0] > 0.0 && i.kind() == Some(crate::render::Kind::Gradient)));
     rt.update(|_, tx| tx.focus("t", true));
     rt.frame(0.0);
-    assert!(!rt.instances.iter().any(|i| i.params[0] > 0.0 && i.params[1] == KIND_GRADIENT));
+    assert!(!rt.instances.iter().any(|i| i.params[0] > 0.0 && i.kind() == Some(crate::render::Kind::Gradient)));
     assert!(approx(solid_border(&rt), focus_col));
 
     // 5. Transparent resting border becomes visible with focus_border on keyboard focus.
@@ -362,7 +360,7 @@ fn focus_border_replaces_border_colour_only_while_focus_visible() {
     let mut rt = make(Case::OutlineUnaffected);
     rt.update(|_, tx| tx.focus("t", true));
     rt.frame(0.0);
-    let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[0] > 0.0 && i.params[1] == KIND_RECT).collect();
+    let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[0] > 0.0 && i.kind() == Some(crate::render::Kind::Rect)).collect();
     assert!(rects.iter().any(|i| approx(i.border, focus_col)), "border took focus_border");
     assert!(rects.iter().any(|i| approx(i.border, outline_col)), "outline kept its own colour");
 }
@@ -526,7 +524,7 @@ fn hover_and_press_fill_suppress_gradients_and_border_gradient() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
     let at = |rt: &Runtime<()>, x: f32, kind: f32| {
-        rt.instances.iter().filter(|i| (i.rect[0] - x).abs() < 1.0 && i.params[1] == kind).copied().collect::<Vec<_>>()
+        rt.instances.iter().filter(|i| (i.rect[0] - x).abs() < 1.0 && i.kind() == crate::render::Kind::from_f32(kind)).copied().collect::<Vec<_>>()
     };
 
     // At rest: vertical gradient + gradient border on `grad`, radial gradient on `rad`.
@@ -570,7 +568,6 @@ fn hover_and_press_fill_suppress_gradients_and_border_gradient() {
 fn hover_and_press_replacements_compose_with_overlays_live_colors_focus_ring_and_cache() {
     use crate::color::{Color, over};
     use crate::live::Live;
-    use crate::render::KIND_LAYER;
     use rune_motion::Anim;
 
     let rest = hex("#204080").unwrap();
@@ -650,7 +647,7 @@ fn hover_and_press_replacements_compose_with_overlays_live_colors_focus_ring_and
     // Cache invalidation: marker signature changes on instant hover_fill and instant press_fill.
     let cache_sig = |rt: &Runtime<S>| -> [u32; 4] {
         rt.instances.iter()
-            .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+            .find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0)
             .expect("cached layer marker")
             .uv.map(f32::to_bits)
     };

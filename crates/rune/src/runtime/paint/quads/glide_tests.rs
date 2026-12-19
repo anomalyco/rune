@@ -127,7 +127,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
                 rt.paint.keep.or_insert().off_once = true;
                 rt.frame(1.0 / 120.0);
             }
-            let glyphs: Vec<_> = cached.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+            let glyphs: Vec<_> = cached.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
             assert!(!glyphs.is_empty(), "{mode:?}/{order:?}/{support:?} step={step}: must emit glyphs");
             assert!(
                 glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -242,7 +242,7 @@ fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_clearty
                     cached
                         .instances
                         .iter()
-                        .filter(|i| i.params[1] == KIND_GLYPH)
+                        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
                         .all(|g| g.radii[3] == 0.0
                             && matches!(
                                 classify_glyph_instance(g, Some(g.params[2] as u32)),
@@ -600,7 +600,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
         press_rt.text.atlas.outlines.set_support(Support::Drawn);
         press_rt.frame(0.0);
 
-        let rest_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let rest_g: Vec<_> = press_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!rest_g.is_empty());
         assert!(
             rest_g.iter().all(|g| g.radii[3] == 0.0
@@ -614,7 +614,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
         press_rt.pointer_move(60.0, 30.0);
         press_rt.pointer_down(60.0, 30.0);
         press_rt.frame(1.0 / 120.0);
-        let moving_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let moving_g: Vec<_> = press_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!moving_g.is_empty());
         assert!(
             moving_g.iter().all(|g| g.radii[3] > 0.0),
@@ -627,7 +627,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
                 break;
             }
         }
-        let landed_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let landed_g: Vec<_> = press_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!landed_g.is_empty());
         assert!(
             landed_g.iter().all(|g| g.radii[3] == 0.0
@@ -656,7 +656,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
         zr_rt.set_outline_gliding(false);
         zr_rt.frame(0.0);
 
-        let rot_rest: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let rot_rest: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!rot_rest.is_empty());
         assert!(
             rot_rest.iter().all(|g| g.radii[3] > 0.0),
@@ -665,7 +665,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
 
         zoom.set(1.35);
         zr_rt.frame(1.0 / 120.0);
-        let rot_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let rot_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!rot_zoom.is_empty() && rot_zoom.iter().all(|g| g.radii[3] > 0.0));
 
         for _ in 0..60 {
@@ -673,7 +673,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
                 break;
             }
         }
-        let rot_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let rot_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(
             !rot_settled.is_empty() && rot_settled.iter().all(|g| g.radii[3] > 0.0),
             "{mode:?}: settled rotated + zoomed text must remain on Emit::Outline"
@@ -689,7 +689,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
                 break;
             }
         }
-        let upright_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let upright_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!upright_settled.is_empty());
         assert!(
             upright_settled.iter().all(|g| g.radii[3] == 0.0
@@ -703,7 +703,7 @@ fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_use
         // Unrotated live_scale zoom still emits Emit::Outline while changing.
         zoom.set(1.75);
         zr_rt.frame(1.0 / 120.0);
-        let upright_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let upright_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(
             !upright_zoom.is_empty() && upright_zoom.iter().all(|g| g.radii[3] > 0.0),
             "{mode:?}: active unrotated ScaleMotion::Live zoom must keep Emit::Outline"

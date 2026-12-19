@@ -612,7 +612,7 @@ fn bt2020_block_image_sets_flag_and_converts_gamut_on_cpu_and_gpu() {
     let img_inst = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == crate::render::KIND_IMAGE)
+        .find(|i| i.kind() == Some(crate::render::Kind::Image))
         .expect("KIND_IMAGE instance");
     let flags = (img_inst.params[2] + 0.5) as u32;
     assert_ne!(

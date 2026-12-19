@@ -590,7 +590,6 @@ mod tests {
     #[test]
     fn state_helpers_match_manual_elements_bit_for_bit() {
         use rune::{Cx, Env, Runtime, col, el};
-        use rune::render::{KIND_LAYER, KIND_LAYER_END};
 
         fn build_helpers(_: &(), _: &mut Cx<()>) -> El {
             let k = Kit::neutral(true);
@@ -620,8 +619,8 @@ mod tests {
         for (ia, ib) in a.instances.iter().zip(&b.instances) {
             assert_eq!((ia.rect, ia.fill, ia.border, ia.params), (ib.rect, ib.fill, ib.border, ib.params));
         }
-        let opens = a.instances.iter().filter(|i| i.params[1] == KIND_LAYER).count();
-        let closes = a.instances.iter().filter(|i| i.params[1] == KIND_LAYER_END).count();
+        let opens = a.instances.iter().filter(|i| i.kind() == Some(rune::render::Kind::Layer)).count();
+        let closes = a.instances.iter().filter(|i| i.kind() == Some(rune::render::Kind::LayerEnd)).count();
         assert!(opens >= 1 && opens == closes, "disabled_dim balances compositing layers");
     }
 
@@ -645,7 +644,6 @@ mod tests {
 
     #[test]
     fn text_input_with_empty_input_elevation_emits_no_box_shadow() {
-        use rune::render::{KIND_INSET, KIND_SHADOW};
         use rune::{Cx, Env, Runtime, TextEdit, col};
 
         struct State {
@@ -684,7 +682,7 @@ mod tests {
         );
         rt_cleared.frame(0.0);
         assert!(rt_cleared.presented_pose("field").unwrap().shadows().is_empty());
-        assert!(!rt_cleared.instances.iter().any(|i| i.params[1] == KIND_SHADOW || i.params[1] == KIND_INSET));
+        assert!(!rt_cleared.instances.iter().any(|i| i.kind() == Some(rune::render::Kind::Shadow) || i.kind() == Some(rune::render::Kind::Inset)));
     }
 
     #[test]

@@ -389,7 +389,7 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
     let mut marks = Vec::new();
     end_layer(&mut folded, &mut [], &mut marks, 1, 0);
     assert_eq!(folded.len(), 1 + children.len(), "disjoint faded row must fold inline");
-    assert!(folded.iter().all(|i| i.params[1] != KIND_LAYER));
+    assert!(folded.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
 
     // Explicit isolated reference stream (exact same scope + children + LayerEnd).
     let mut isolated = vec![bg, scope];

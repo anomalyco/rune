@@ -1,5 +1,5 @@
 use super::{rounded_contains, trim_round_mask};
-use crate::render::{CONTINUOUS_K, KIND_GLYPH, KIND_LAYER, KIND_RECT, shader_consts, unpack_clip_radii};
+use crate::render::{CONTINUOUS_K, shader_consts, unpack_clip_radii};
 use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input};
 
 fn sd_continuous_oracle(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
@@ -54,7 +54,7 @@ fn clip_alpha_oracle(px: f32, py: f32, rect: [f32; 4], radii: Option<[f32; 4]>) 
 }
 
 fn layer_count<S: 'static>(rt: &Runtime<S>) -> usize {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER).count()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Layer)).count()
 }
 
 #[test]
@@ -253,7 +253,7 @@ fn scroll_viewport_inside_rounded_pane_skips_or_opens_layer_by_geometry() {
         )
     });
     assert_eq!(layer_count(&rt), 0, "diagonally clear scroll viewport skips layer");
-    let fill = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(fill.clip, [6.0, 6.0, 234.0, 194.0]);
     assert_eq!(fill.fade[3], 0);
 
@@ -268,7 +268,7 @@ fn scroll_viewport_inside_rounded_pane_skips_or_opens_layer_by_geometry() {
             )
     });
     assert_eq!(layer_count(&rt), 0, "scroll viewport below header skips layer");
-    let fill = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(fill.clip, [0.0, 48.0, 240.0, 200.0]);
     assert_eq!(unpack_clip_radii(fill.fade[3]), [0.0, 0.0, 16.0, 16.0]);
 
@@ -280,7 +280,7 @@ fn scroll_viewport_inside_rounded_pane_skips_or_opens_layer_by_geometry() {
         )
     });
     assert_eq!(layer_count(&rt), 0, "left sidebar trims right corners without a layer");
-    let fill = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(unpack_clip_radii(fill.fade[3]), [16.0, 0.0, 0.0, 16.0]);
 
     // 4. Non-uniform diagonal clip_corners cleared individually.
@@ -291,7 +291,7 @@ fn scroll_viewport_inside_rounded_pane_skips_or_opens_layer_by_geometry() {
         )
     });
     assert_eq!(layer_count(&rt), 0, "diagonal non-uniform corners cleared without a layer");
-    let fill = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(fill.fade[3], 0);
 
     // 5. Scroll viewport slicing straight across top r=16 corner requires a layer.
@@ -315,7 +315,7 @@ fn scroll_viewport_inside_rounded_pane_skips_or_opens_layer_by_geometry() {
             )
     });
     assert_eq!(layer_count(&rt_clear), 0);
-    let fill = rt_clear.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt_clear.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(unpack_clip_radii(fill.fade[3]), [0.0, 0.0, -16.0, -16.0]);
 
     let rt_cut = run(|_, _| {
@@ -343,7 +343,7 @@ fn nested_rounded_clips_skip_layer_when_contained_and_isolate_on_overlap() {
         )
     });
     assert_eq!(layer_count(&rt), 0);
-    let fill = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(fill.clip, [16.0, 60.0, 224.0, 104.0]);
     assert_eq!(unpack_clip_radii(fill.fade[3]), [8.0; 4]);
 
@@ -382,7 +382,7 @@ fn nested_rounded_clips_skip_layer_when_contained_and_isolate_on_overlap() {
         )
     });
     assert_eq!(layer_count(&rt), 0);
-    let fill = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(fill.fade[3], 0);
 
     // Tall rounded card partially scrolled off bottom of rounded scroll pane trims to [8, 8, 0, 0].
@@ -397,7 +397,7 @@ fn nested_rounded_clips_skip_layer_when_contained_and_isolate_on_overlap() {
             )
     });
     assert_eq!(layer_count(&rt), 0);
-    let fill = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(unpack_clip_radii(fill.fade[3]), [8.0, 8.0, 0.0, 0.0]);
 
     // Continuous outer containing circular inner keeps inner's positive radii with zero layers.
@@ -408,7 +408,7 @@ fn nested_rounded_clips_skip_layer_when_contained_and_isolate_on_overlap() {
         )
     });
     assert_eq!(layer_count(&rt), 0);
-    let fill = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("fill");
+    let fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("fill");
     assert_eq!(unpack_clip_radii(fill.fade[3]), [8.0; 4]);
 
     // Overlapping small inner radius (pokes past outer r=16 corner) requires a layer.
@@ -457,9 +457,9 @@ fn truncated_and_single_line_text_inside_rounded_card_skip_layer_when_clear() {
     );
     rt_clear.frame(0.0);
     assert_eq!(layer_count(&rt_clear), 0, "clear overflowing truncate() label skips layer");
-    let card_fill = rt_clear.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("card fill");
+    let card_fill = rt_clear.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("card fill");
     assert_eq!(unpack_clip_radii(card_fill.fade[3]), [12.0; 4]);
-    for g in rt_clear.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+    for g in rt_clear.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
         assert_eq!(g.fade[3], 0, "narrowed truncate_clip glyph must not receive recentered mask radii");
     }
 
@@ -476,7 +476,7 @@ fn truncated_and_single_line_text_inside_rounded_card_skip_layer_when_clear() {
         Env::new(true, 1.0),
     );
     rt_corner.frame(0.0);
-    if rt_corner.instances.iter().any(|i| i.params[1] == KIND_GLYPH) {
+    if rt_corner.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
         assert!(layer_count(&rt_corner) >= 1, "overflowing truncate() touching corner must isolate");
     }
 
@@ -509,7 +509,7 @@ fn truncated_and_single_line_text_inside_rounded_card_skip_layer_when_clear() {
     );
     rt_in_over.frame(0.0);
     assert_eq!(layer_count(&rt_in_over), 0, "clear overflowing single_line input skips layer");
-    for g in rt_in_over.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && i.clip != [0.0, 0.0, 160.0, 80.0]) {
+    for g in rt_in_over.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.clip != [0.0, 0.0, 160.0, 80.0]) {
         assert_eq!(g.fade[3], 0, "narrowed single_line glyph must not receive recentered mask radii");
     }
 
@@ -526,7 +526,7 @@ fn truncated_and_single_line_text_inside_rounded_card_skip_layer_when_clear() {
     );
     rt_in_fit.frame(0.0);
     assert_eq!(layer_count(&rt_in_fit), 0, "clear fitting single_line input skips layer");
-    for g in rt_in_fit.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && i.clip == [0.0, 0.0, 160.0, 80.0]) {
+    for g in rt_in_fit.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.clip == [0.0, 0.0, 160.0, 80.0]) {
         assert_eq!(unpack_clip_radii(g.fade[3]), [12.0; 4], "un-narrowed glyph retains ancestor mask radii");
     }
 
@@ -557,7 +557,7 @@ fn truncated_and_single_line_text_inside_rounded_card_skip_layer_when_clear() {
     );
     rt_in_flush.frame(0.0);
     assert_eq!(layer_count(&rt_in_flush), 0, "full-width single_line matching mask skips layer");
-    for g in rt_in_flush.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+    for g in rt_in_flush.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
         assert_eq!(unpack_clip_radii(g.fade[3]), [12.0; 4]);
     }
 
@@ -573,7 +573,7 @@ fn truncated_and_single_line_text_inside_rounded_card_skip_layer_when_clear() {
         Env::new(true, 1.0),
     );
     rt_in_corner.frame(0.0);
-    if rt_in_corner.instances.iter().any(|i| i.params[1] == KIND_GLYPH) {
+    if rt_in_corner.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
         assert!(layer_count(&rt_in_corner) >= 1, "single_line input touching rounded corner must isolate");
     }
 }
@@ -658,7 +658,7 @@ fn empty_fractional_clip_emits_no_layers_or_rects_for_isolated_turned_or_cached_
         let mut rt = Runtime::new((), view, (120.0, 120.0), Env::new(true, scale));
         rt.frame(0.0);
         assert_eq!(layer_count(&rt), 0, "scale={scale}: empty fractional clip must emit zero KIND_LAYER scopes");
-        let rect_count = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).count();
+        let rect_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).count();
         assert_eq!(rect_count, 0, "scale={scale}: empty fractional clip must emit zero KIND_RECT instances");
     }
 }
@@ -685,12 +685,12 @@ fn bordered_rounded_card_with_covering_child_clip_corners_skips_layer() {
     });
     assert_eq!(layer_count(&rt1), 0, "1 px bordered card with matching row clip_corners skips layer");
     let top_fill = rt1.instances.iter()
-        .find(|i| i.params[1] == KIND_RECT && i.rect == [0.0, 0.0, 300.0, 72.0])
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect == [0.0, 0.0, 300.0, 72.0])
         .expect("top row fill");
     assert_eq!(top_fill.clip, [1.0, 1.0, 299.0, 72.0]);
     assert_eq!(unpack_clip_radii(top_fill.fade[3]), [15.0, 15.0, 0.0, 0.0]);
     let bot_fill = rt1.instances.iter()
-        .find(|i| i.params[1] == KIND_RECT && i.rect == [0.0, 72.0, 300.0, 72.0])
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect == [0.0, 72.0, 300.0, 72.0])
         .expect("bottom row fill");
     assert_eq!(bot_fill.clip, [1.0, 72.0, 299.0, 143.0]);
     assert_eq!(unpack_clip_radii(bot_fill.fade[3]), [0.0, 0.0, 15.0, 15.0]);

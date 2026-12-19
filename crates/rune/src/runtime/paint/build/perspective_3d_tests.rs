@@ -6,7 +6,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::el::Visual;
-use crate::render::{Instance, KIND_LAYER, KIND_RECT, LAYER_PERSPECTIVE_PARAM, LayerTransform};
+use crate::render::{Instance, LAYER_PERSPECTIVE_PARAM, LayerTransform};
 use crate::runtime::Node;
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::{Color, Curve, Cx, Easing, El, Env, Live, Runtime, Spring, Tx, el, row, text};
@@ -345,7 +345,7 @@ fn rotate_3d_matches_cardinal_axes_and_handles_diagonal_and_zero_axis() {
 
     let rt_zero = run_single(|| el().key("c").absolute(100.0, 100.0).size(100.0, 100.0).fill(RED).rotate_3d(0.0, 0.0, 0.0, FRAC_PI_4).hit());
     let zero_idx = rt_zero.core().tree.selects_index("c").unwrap();
-    assert!(rt_zero.instances.iter().all(|q| q.params[1] != KIND_LAYER), "zero-axis rotate_3d must emit zero layers");
+    assert!(rt_zero.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)), "zero-axis rotate_3d must emit zero layers");
     assert_eq!(rt_zero.core().top_hit(150.0, 150.0), Some(zero_idx));
 }
 
@@ -503,7 +503,7 @@ fn transform_4x4_projection_equivalence_composition_hidpi_and_degenerate_failsaf
     );
     rt_nan.frame(0.0);
     let ok_idx = rt_nan.core().tree.selects_index("ok").unwrap();
-    assert!(rt_nan.instances.iter().all(|q| q.params[1] != KIND_LAYER), "NaN 4x4 resets to identity with zero layers");
+    assert!(rt_nan.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)), "NaN 4x4 resets to identity with zero layers");
     assert_eq!(rt_nan.core().top_hit(100.0, 90.0), Some(ok_idx));
 }
 
@@ -535,7 +535,7 @@ fn transform_4x4_backface_culling_applies_after_full_matrix_composition() {
         );
         rt.frame(0.0);
         assert!(
-            rt.instances.iter().all(|q| !q.is_perspective_layer() && q.params[1] != KIND_RECT),
+            rt.instances.iter().all(|q| !q.is_perspective_layer() && q.kind() != Some(crate::render::Kind::Rect)),
             "case {idx}: back-facing/edge-on transform_4x4 must not paint or emit a layer",
         );
         let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
@@ -567,7 +567,7 @@ fn transform_4x4_backface_culling_applies_after_full_matrix_composition() {
         );
         rt.frame(0.0);
         assert!(
-            rt.instances.iter().any(|q| q.params[1] == KIND_RECT),
+            rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect)),
             "cancel {idx}: two cancelling 180° X rotations must paint",
         );
         let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();

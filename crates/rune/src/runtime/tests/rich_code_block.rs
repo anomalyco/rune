@@ -6,7 +6,6 @@ use crate::text::Affinity;
 
 use super::*;
 use crate::el::{col, text_input};
-use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{Block, CodeBlockStyle, Color, RichStyle, TextEdit, TextStyle};
 
 struct CodeApp {
@@ -111,7 +110,7 @@ fn rich_code_block_padding_and_spacing_layout_and_background_geometry() {
     let bg = rt
         .instances
         .iter()
-        .find(|q| q.params[1] == KIND_RECT && q.rect[2] >= 200.0 && q.fill[2] > q.fill[0] + 0.1)
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] >= 200.0 && q.fill[2] > q.fill[0] + 0.1)
         .expect("code block background rect");
     let expected_bg_top = lines[1].top - 10.0;
     let expected_bg_bot = lines[2].bottom + 10.0;
@@ -162,12 +161,12 @@ fn rich_code_block_line_numbers_gutter_glyphs_divider_and_colors() {
     let bg = rt
         .instances
         .iter()
-        .find(|q| q.params[1] == KIND_RECT && q.rect[2] >= 200.0 && q.fill[2] > q.fill[0] + 0.1)
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] >= 200.0 && q.fill[2] > q.fill[0] + 0.1)
         .expect("code block background rect");
     let divider = rt
         .instances
         .iter()
-        .find(|q| q.params[1] == KIND_RECT && (q.rect[2] - 1.0).abs() < 0.5 && q.fill[1] > q.fill[0] + 0.3)
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.rect[2] - 1.0).abs() < 0.5 && q.fill[1] > q.fill[0] + 0.3)
         .expect("gutter divider rect");
     assert!((divider.rect[0] - div_x).abs() < 0.5, "divider x {} != {div_x}", divider.rect[0]);
     assert!((divider.rect[1] - bg.rect[1]).abs() < 0.5, "divider top matches bg top");
@@ -177,7 +176,7 @@ fn rich_code_block_line_numbers_gutter_glyphs_divider_and_colors() {
     let gutter_glyphs: Vec<_> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_GLYPH && q.fill[0] > q.fill[1] + 0.3 && q.fill[0] > q.fill[2] + 0.3)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Glyph) && q.fill[0] > q.fill[1] + 0.3 && q.fill[0] > q.fill[2] + 0.3)
         .collect();
     assert_eq!(gutter_glyphs.len(), 3, "3 single-digit line numbers ('1', '2', '3') -> 3 gutter glyphs");
     for g in &gutter_glyphs {
@@ -195,7 +194,7 @@ fn rich_code_block_line_numbers_gutter_glyphs_divider_and_colors() {
     let code_glyphs: Vec<_> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_GLYPH && q.fill[0] > 0.95 && q.fill[1] > 0.95 && q.fill[2] > 0.95)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Glyph) && q.fill[0] > 0.95 && q.fill[1] > 0.95 && q.fill[2] > 0.95)
         .collect();
     assert!(!code_glyphs.is_empty(), "expected code body glyphs");
     for g in &code_glyphs {
@@ -219,12 +218,12 @@ fn rich_code_block_line_numbers_gutter_glyphs_divider_and_colors() {
     let has_div = rt_no_div
         .instances
         .iter()
-        .any(|q| q.params[1] == KIND_RECT && (q.rect[2] - 1.0).abs() < 0.5 && (q.rect[0] - div_x).abs() < 1.0);
+        .any(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.rect[2] - 1.0).abs() < 0.5 && (q.rect[0] - div_x).abs() < 1.0);
     assert!(!has_div, "Color::TRANSPARENT should suppress the gutter divider");
     let num_glyphs_no_div = rt_no_div
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_GLYPH && q.fill[0] > q.fill[1] + 0.3 && q.fill[0] > q.fill[2] + 0.3)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Glyph) && q.fill[0] > q.fill[1] + 0.3 && q.fill[0] > q.fill[2] + 0.3)
         .count();
     assert_eq!(num_glyphs_no_div, 3, "line numbers still emit without a divider");
 }
@@ -276,7 +275,7 @@ fn rich_code_block_wrapped_lines_number_once_per_logical_line() {
     let mut gutter_ys: Vec<i32> = rt
         .instances
         .iter()
-        .filter(|q| q.params[1] == KIND_GLYPH && q.fill[0] > q.fill[1] + 0.3 && q.fill[0] > q.fill[2] + 0.3)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Glyph) && q.fill[0] > q.fill[1] + 0.3 && q.fill[0] > q.fill[2] + 0.3)
         .map(|q| q.rect[1].round() as i32)
         .collect();
     gutter_ys.sort_unstable();

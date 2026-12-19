@@ -360,7 +360,6 @@ fn help_changes_and_over_ref_match_element_link_forced_and_suppressed_transition
 
 #[test]
 fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_atlas_churn() {
-    use crate::render::KIND_GLYPH;
     use crate::text::outline::{Emit, Support};
     use crate::FontSmoothing;
 
@@ -407,7 +406,7 @@ fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_a
     for step in 1..=8u64 {
         rt.frame(1.0 / 120.0);
         assert_eq!(rt.text.emit(), Emit::Atlas, "step {step}: draw_tip_text must restore Emit");
-        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
         assert!(!glyphs.is_empty(), "step {step}: fading tooltip must emit glyphs");
         assert!(
             glyphs.iter().all(|g| g.radii[3] > 0.0),
@@ -458,7 +457,7 @@ fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_a
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.tree.build_gen, build_gen_before_fade, "fade-in landing must stay overlay-only");
-    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!settled_glyphs.is_empty());
     assert!(
         settled_glyphs.iter().all(|g| g.radii[3] == 0.0),
@@ -474,7 +473,7 @@ fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_a
     let commits_before_out = rt.commit.commits;
     rt.core_mut().dismiss_help();
     rt.frame(0.05);
-    let out_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    let out_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect();
     assert!(!out_glyphs.is_empty(), "fading-out tooltip must still emit glyphs");
     assert!(
         out_glyphs.iter().all(|g| g.radii[3] > 0.0),

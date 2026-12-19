@@ -9,7 +9,6 @@ use std::borrow::Cow;
 
 use super::layout_shift::offscreen::take_deferred_cull_skip_ranges;
 use super::layout_shift_tests::{assert_triple_parity, make_triple, rgb, step_triple};
-use crate::render::KIND_RECT;
 use crate::{
     Color, Cx, DotCycle, DotCycleDot, El, GrowthSpec, ScrollSpec, Spring, TextStyle, col, el, row,
     text,
@@ -64,7 +63,7 @@ fn cross_binade_640pt_spring_glide_kind_rect_width_invariant_1_5x() {
         assert_triple_parity(&rts, &label);
         let mut found = 0usize;
         for q in &rts[1].instances {
-            if q.params[1] == KIND_RECT && (q.rect[3] - 120.0).abs() < 1e-3 {
+            if q.kind() == Some(crate::render::Kind::Rect) && (q.rect[3] - 120.0).abs() < 1e-3 {
                 assert_eq!(
                     q.rect[2].to_bits(),
                     expected_w_bits,

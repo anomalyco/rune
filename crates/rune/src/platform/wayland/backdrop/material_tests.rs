@@ -321,14 +321,13 @@ fn paint_handles_translucent_missing_opaque_fills_shadow_hole_cap_and_opacity() 
         rt
     };
 
-    use crate::render::{KIND_RECT, KIND_SHADOW};
     // 1. Translucent fill: kept as tint fill, shadow hole punched (uv > 0, radii[3] == 12), emitted for blur.
     let translucent = build_rt(true, Color { r: 0.1, g: 0.12, b: 0.15, a: 0.75 }, 1.0);
     assert_eq!(translucent.core().paint.wayland_material_blurs().len(), 1);
-    let shadows: Vec<_> = translucent.core().instances.iter().filter(|i| i.params[1] == KIND_SHADOW).collect();
+    let shadows: Vec<_> = translucent.core().instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Shadow)).collect();
     assert!(!shadows.is_empty(), "outer shadow emitted");
     assert!(shadows.iter().all(|s| s.uv[2] > 0.0 && s.uv[3] > 0.0 && (s.radii[3] - 12.0).abs() < 1e-3), "outer shadow must punch interior hole");
-    let rects: Vec<_> = translucent.core().instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).collect();
+    let rects: Vec<_> = translucent.core().instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).collect();
     assert_eq!(rects.len(), 1, "translucent tint fill kept");
     assert!(rects[0].fill[3] > 0.7 && rects[0].fill[3] < 0.8);
 
@@ -336,16 +335,16 @@ fn paint_handles_translucent_missing_opaque_fills_shadow_hole_cap_and_opacity() 
     // punches shadow hole, and emits for blur.
     let missing = build_rt(true, Color::TRANSPARENT, 1.0);
     assert_eq!(missing.core().paint.wayland_material_blurs().len(), 1);
-    let missing_shadows: Vec<_> = missing.core().instances.iter().filter(|i| i.params[1] == KIND_SHADOW).collect();
+    let missing_shadows: Vec<_> = missing.core().instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Shadow)).collect();
     assert!(!missing_shadows.is_empty());
     assert!(missing_shadows.iter().all(|s| s.uv[2] > 0.0 && s.uv[3] > 0.0 && (s.radii[3] - 12.0).abs() < 1e-3));
-    let missing_fills: Vec<_> = missing.core().instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).collect();
+    let missing_fills: Vec<_> = missing.core().instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).collect();
     assert!(missing_fills.is_empty(), "no-fill material draws transparent under Wayland blur");
 
     // 3. Opaque fill (fill.a * o >= 1.0, e.g. rune-kit Toolbar): stays opaque, NOT emitted for blur.
     let opaque = build_rt(true, Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 }, 1.0);
     assert!(opaque.core().paint.wayland_material_blurs().is_empty(), "opaque fill gets no blur rect");
-    let opaque_fills: Vec<_> = opaque.core().instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] >= 0.99).collect();
+    let opaque_fills: Vec<_> = opaque.core().instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] >= 0.99).collect();
     assert_eq!(opaque_fills.len(), 1, "opaque fill preserved unchanged");
 
     // 4. Opacity below 0.10 drops from wayland_material_blurs.
@@ -355,7 +354,7 @@ fn paint_handles_translucent_missing_opaque_fills_shadow_hole_cap_and_opacity() 
     // 5. Fallback when Wayland blur mode is off (headless/X11/unsupported): bit-identical fallback fill.
     let fallback = build_rt(false, Color::TRANSPARENT, 1.0);
     assert!(fallback.core().paint.wayland_material_blurs().is_empty());
-    let fallback_fills: Vec<_> = fallback.core().instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.9).collect();
+    let fallback_fills: Vec<_> = fallback.core().instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.9).collect();
     assert_eq!(fallback_fills.len(), 1, "headless/unsupported keeps fallback_fill");
 
     // 6. Respects max_native_materials cap.

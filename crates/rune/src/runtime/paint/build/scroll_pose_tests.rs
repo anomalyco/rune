@@ -109,7 +109,6 @@ fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
     // End-to-end runtime check: with `RUNE_SCROLL_PIXEL_SNAP=1` at fractional high-DPI scale
     // (2.625x), fractional scroll deltas produce exact integer physical pixel translations
     // across every frame (ready for `ScrollBlit` and `PaintKeep`).
-    use crate::render::KIND_RECT;
     use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
 
     fn grid_view(_: &(), _: &mut Cx<()>) -> El {
@@ -132,7 +131,7 @@ fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
     let card_ys = |rt: &Runtime<()>| -> Vec<f32> {
         rt.instances
             .iter()
-            .filter(|q| q.params[1] == KIND_RECT && q.rect[2] > 500.0)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] > 500.0)
             .map(|q| q.rect[1])
             .collect()
     };
