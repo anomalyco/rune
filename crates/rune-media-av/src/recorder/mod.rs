@@ -115,18 +115,23 @@ pub enum RecorderState {
     Failed(String),
 }
 
-/// Microphone access, as the system reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MicPermission {
+/// Capture device access (microphone or camera), as the system reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaPermission {
+    /// Access is granted.
     Granted,
-    /// The user said no; only System Settings can change it.
+    /// The user said no; only system settings can change it.
     Denied,
-    /// Not asked yet: [`Recorder::request_permission`] (or `start`) asks.
+    /// Not asked yet: [`Recorder::request_permission`], [`Recorder::start`], or
+    /// [`Camera::request_permission`](crate::Camera::request_permission) asks.
     Undetermined,
-    /// The system won't allow recording (device management, parental controls), or this
-    /// platform can't record.
+    /// The system won't allow capture (device management, parental controls), or this
+    /// platform cannot query or capture media.
     Restricted,
 }
+
+/// Compatibility alias for [`MediaPermission`], kept for existing microphone callers.
+pub type MicPermission = MediaPermission;
 
 /// A finished recording.
 #[derive(Clone, Debug, PartialEq)]

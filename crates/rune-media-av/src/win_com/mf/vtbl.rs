@@ -3,7 +3,7 @@
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use rune_win32::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use rune_win32::core::{BOOL, PCWSTR};
+use rune_win32::core::{BOOL, PCWSTR, PWSTR};
 
 use super::{MF2DBuffer_LockFlags, MFBYTESTREAM_SEEK_ORIGIN, MF_OBJECT_TYPE};
 use crate::win_com::{Guid, HResult, IUnknownVtbl};
@@ -16,7 +16,14 @@ pub(crate) struct IMFAttributesVtbl {
         unsafe extern "system" fn(this: *mut c_void, key: *const Guid, value: *mut u32) -> HResult,
     pub GetUINT64:
         unsafe extern "system" fn(this: *mut c_void, key: *const Guid, value: *mut u64) -> HResult,
-    pub _pad_9_14: [usize; 6],
+    pub _pad_9_12: [usize; 4],
+    pub GetAllocatedString: unsafe extern "system" fn(
+        this: *mut c_void,
+        key: *const Guid,
+        value: *mut PWSTR,
+        length: *mut u32,
+    ) -> HResult,
+    pub _pad_14: usize,
     pub GetBlob: unsafe extern "system" fn(
         this: *mut c_void,
         key: *const Guid,
@@ -40,6 +47,12 @@ pub(crate) struct IMFAttributesVtbl {
         unknown: *mut c_void,
     ) -> HResult,
     pub _pad_28_32: [usize; 5],
+}
+
+#[repr(C)]
+pub(crate) struct IMFActivateVtbl {
+    pub base: IMFAttributesVtbl,
+    pub _pad_33_35: [usize; 3],
 }
 
 #[repr(C)]
@@ -346,7 +359,9 @@ const _: () = {
     assert!(size_of::<IMFAttributesVtbl>() == 33 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, GetUINT32) == 7 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, GetUINT64) == 8 * PTR);
+    assert!(offset_of!(IMFAttributesVtbl, GetAllocatedString) == 13 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, GetBlob) == 15 * PTR);
+    assert!(size_of::<IMFActivateVtbl>() == 36 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, SetUINT32) == 21 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, SetGUID) == 24 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, SetUnknown) == 27 * PTR);

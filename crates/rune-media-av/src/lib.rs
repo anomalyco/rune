@@ -2,6 +2,7 @@
 //! reach these types through `rune`, which re-exports them.
 
 pub mod audio;
+pub mod camera;
 pub mod clock;
 pub mod frame;
 pub mod grade;
@@ -86,6 +87,11 @@ pub use audio::list_audio_input_devices_async;
 pub use audio::list_audio_output_devices;
 pub use audio::list_audio_output_devices_async;
 pub use audio::step_shuttle;
+pub use camera::Camera;
+pub use camera::CameraDevice;
+pub use camera::CameraPosition;
+pub use camera::FakeCamera;
+pub use camera::FakeCameraGuard;
 pub use clock::BarrierFailure;
 pub use clock::BarrierStatus;
 pub use clock::ClockError;
@@ -140,6 +146,7 @@ pub use native_surface::SurfaceFit;
 pub use native_surface::SurfacePlace;
 pub use recorder::FakeMicrophone;
 pub use recorder::Level;
+pub use recorder::MediaPermission;
 pub use recorder::MicPermission;
 pub use recorder::RecordFormat;
 pub use recorder::Recorder;

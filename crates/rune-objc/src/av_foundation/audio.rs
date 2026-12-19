@@ -6,18 +6,21 @@ use core::ptr;
 
 use crate::cf::{CFTimeInterval, NSString};
 #[cfg(feature = "foundation")]
-use crate::foundation::{FoundationResult, NSDictionary, NSError, NSURL};
-#[cfg(any(feature = "foundation", target_os = "ios"))]
+use crate::foundation::{FoundationResult, NSArray, NSDictionary, NSError, NSURL};
+#[cfg(feature = "foundation")]
+use crate::macros::opt_ns_str;
+use crate::macros::responds_to;
 use crate::retained::Retained;
-#[cfg(any(feature = "foundation", target_os = "ios"))]
 use crate::runtime::AnyObject;
 #[cfg(target_os = "ios")]
 use crate::runtime::NSInteger;
 use crate::runtime::{BOOL, NSUInteger, from_objc_bool, objc_bool};
-use crate::{class, msg_send};
+use crate::{class, msg_send, sel};
 
 #[cfg(target_os = "ios")]
 use super::sys::AVAudioSession;
+#[cfg(feature = "foundation")]
+use super::sys::AVCaptureDeviceDiscoverySession;
 #[cfg(all(feature = "foundation", target_os = "ios"))]
 use super::sys::finish_bool_err;
 #[cfg(feature = "foundation")]
@@ -25,7 +28,7 @@ use super::sys::finish_retained_err;
 use super::sys::{AVAudioRecorder, AVCaptureDevice};
 #[cfg(all(feature = "foundation", target_os = "ios"))]
 use super::types::{AVAudioSessionCategoryOptions, AVAudioSessionSetActiveOptions};
-use super::types::{AVAuthorizationStatus, AVBoolCompletionBlock};
+use super::types::{AVAuthorizationStatus, AVBoolCompletionBlock, AVCaptureDevicePosition};
 
 impl AVCaptureDevice {
     /// Returns the hardware authorization status for `media_type`
@@ -69,6 +72,98 @@ impl AVCaptureDevice {
                 completionHandler: completion_handler.as_ptr()
             ];
         }
+    }
+
+    /// Returns the default capture device for `media_type`, if one is available
+    /// (`+[AVCaptureDevice defaultDeviceWithMediaType:]`).
+    #[inline]
+    pub fn default_device_with_media_type(media_type: &NSString) -> Option<Retained<Self>> {
+        let cls = class!(AVCaptureDevice);
+        // SAFETY: `cls` is `AVCaptureDevice` and `media_type` is a valid `NSString`; returns a
+        // nullable `+0` autoreleased `AVCaptureDevice *`.
+        let raw: *mut Self =
+            unsafe { msg_send![cls, defaultDeviceWithMediaType: media_type.as_objc_ptr()] };
+        // SAFETY: Retains `raw` when non-null.
+        unsafe { Retained::retain_raw(raw) }
+    }
+
+    /// Returns the device's persistent unique identifier (`-[AVCaptureDevice uniqueID]`).
+    #[inline]
+    pub fn unique_id(&self) -> Option<NSString> {
+        // SAFETY: `self` is a valid `AVCaptureDevice`.
+        let raw: *const AnyObject = unsafe { msg_send![self.as_objc_ptr(), uniqueID] };
+        // SAFETY: Retains the toll-free bridged `NSString *` when non-null.
+        unsafe { NSString::retain_ptr(raw) }
+    }
+
+    /// Returns the device's localized display name (`-[AVCaptureDevice localizedName]`).
+    #[inline]
+    pub fn localized_name(&self) -> Option<NSString> {
+        // SAFETY: `self` is a valid `AVCaptureDevice`.
+        let raw: *const AnyObject = unsafe { msg_send![self.as_objc_ptr(), localizedName] };
+        // SAFETY: Retains the toll-free bridged `NSString *` when non-null.
+        unsafe { NSString::retain_ptr(raw) }
+    }
+
+    /// Returns the physical mounting position of the device (`-[AVCaptureDevice position]`).
+    #[inline]
+    pub fn position(&self) -> AVCaptureDevicePosition {
+        // SAFETY: `self` is a valid `AVCaptureDevice`; `AVCaptureDevicePosition` is
+        // `#[repr(transparent)]` over `NSInteger`.
+        unsafe { msg_send![self.as_objc_ptr(), position] }
+    }
+
+    /// Returns the `AVCaptureDeviceType` string when supported by the OS
+    /// (`-[AVCaptureDevice deviceType]`; macOS 10.15+ / iOS 10.0+).
+    #[inline]
+    pub fn device_type(&self) -> Option<NSString> {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `obj` is a valid non-null `AVCaptureDevice`.
+        if !unsafe { responds_to(obj, sel!(deviceType)) } {
+            return None;
+        }
+        // SAFETY: `respondsToSelector:` confirmed `deviceType` is implemented on `self`.
+        let raw: *const AnyObject = unsafe { msg_send![obj, deviceType] };
+        // SAFETY: Retains the toll-free bridged `NSString *` when non-null.
+        unsafe { NSString::retain_ptr(raw) }
+    }
+}
+
+#[cfg(feature = "foundation")]
+impl AVCaptureDeviceDiscoverySession {
+    /// Creates a discovery session for `device_types`, optional `media_type`, and `position`
+    /// (`+[AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:mediaType:position:]`;
+    /// requires `foundation`, macOS 10.15+ / iOS 10.0+).
+    #[inline]
+    pub fn with_device_types(
+        device_types: &NSArray,
+        media_type: Option<&NSString>,
+        position: AVCaptureDevicePosition,
+    ) -> Option<Retained<Self>> {
+        let cls = class!(AVCaptureDeviceDiscoverySession);
+        // SAFETY: `cls` is `AVCaptureDeviceDiscoverySession`, `device_types` is a valid
+        // `NSArray`, `media_type` is null or a valid `NSString`, and `position` is
+        // `#[repr(transparent)]` over `NSInteger`. Returns `+0` autoreleased.
+        let raw: *mut Self = unsafe {
+            msg_send![
+                cls,
+                discoverySessionWithDeviceTypes: device_types.as_ptr(),
+                mediaType: opt_ns_str(media_type),
+                position: position
+            ]
+        };
+        // SAFETY: Retains `raw` when non-null.
+        unsafe { Retained::retain_raw(raw) }
+    }
+
+    /// Returns the currently connected [`AVCaptureDevice`] instances matching this session
+    /// (`-[AVCaptureDeviceDiscoverySession devices]`; requires `foundation`).
+    #[inline]
+    pub fn devices(&self) -> Option<Retained<NSArray>> {
+        // SAFETY: `self` is a valid `AVCaptureDeviceDiscoverySession`.
+        let raw: *mut NSArray = unsafe { msg_send![self.as_objc_ptr(), devices] };
+        // SAFETY: Retains the returned `NSArray` when non-null.
+        unsafe { Retained::retain_raw(raw) }
     }
 }
 
