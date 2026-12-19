@@ -209,7 +209,7 @@ fn release_view_lease(owner: &Dx12Buffer, range: &Range<u64>, is_write: bool) {
         }
         leases.is_empty()
     };
-    if !became_empty {
+    if !became_empty || owner.mapped_ptr.is_some() {
         return;
     }
     // Preserve global lock order (`map_state -> map_leases -> creation_staging`) and re-check
@@ -749,11 +749,11 @@ impl Dx12Buffer {
                 ));
             }
             let cancelled = self.map_state.cancel(&mut st, BufferMapEvent::Unmap);
-            let staged = self
-                .creation_staging
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let staged = if self.mapped_ptr.is_none() {
+                self.creation_staging.lock().unwrap_or_else(|e| e.into_inner()).take()
+            } else {
+                None
+            };
             let dropped_staged = if let Some(slice) = staged {
                 if *st == BufferMapState::Destroyed {
                     Some(slice)

@@ -152,7 +152,7 @@ pub use self::unfocused::{
         let proof = rt.upload_prefix_proof(looped.is_some());
         let upload_paint = rt.upload_baseline_paint(looped.is_some());
         rt.note_upload_prefix_submitted(upload_paint, proof, rt.instances.len());
-        renderer.next_instances_with_prefix(upload_paint, looped.cloned(), proof, &rt.instances);
+        renderer.next_instances_with_prefix(upload_paint, looped.map(Vec::as_slice), proof, &rt.instances);
         upload_paint
     };
     let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
@@ -560,12 +560,14 @@ pub use self::unfocused::{
         && !host.poll_gpu_loss()
         && let Some((gpu, renderer)) = host.gpu.as_mut()
     {
-        let invalidated = prepare_default_ui_for_upload(
+        // `prepare_gpu_resources_with` already ran `sync_effect_slices` on this frame.
+        let invalidated = prepare_default_ui_for_upload_inner(
             gpu,
             renderer,
             host.app.rt_mut(),
             size,
             upload_paint,
+            false,
         );
         (true, invalidated)
     } else {
@@ -603,8 +605,21 @@ pub use self::unfocused::{
     size: (u32, u32),
     upload_paint: u64,
 ) -> bool {
+    prepare_default_ui_for_upload_inner(gpu, renderer, rt, size, upload_paint, true)
+}
+
+fn prepare_default_ui_for_upload_inner(
+    gpu: &crate::render::Gpu,
+    renderer: &mut crate::render::Renderer,
+    rt: &mut crate::runtime::RuntimeCore,
+    size: (u32, u32),
+    upload_paint: u64,
+    sync_effects: bool,
+) -> bool {
     renderer.set_fade_stops(rt.fade_stops());
-    crate::frame::host_step::sync_effect_slices(renderer, rt);
+    if sync_effects {
+        crate::frame::host_step::sync_effect_slices(renderer, rt);
+    }
     let before = (
         rt.text.atlas.clock(),
         rt.text.atlas.outlines.generation(),

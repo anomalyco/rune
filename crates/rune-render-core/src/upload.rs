@@ -677,7 +677,7 @@ impl Renderer {
             .uploads
             .next
             .as_ref()
-            .is_some_and(|(_, patched, expected)| *expected == id && patched.is_some())
+            .is_some_and(|(_, has_patched, expected)| *expected == id && *has_patched)
             && self
                 .uploads
                 .next_prefix

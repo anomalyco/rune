@@ -856,8 +856,6 @@ impl Dx12SyncState {
             list: Some(list),
             drain_marker,
             scratch,
-            pending_maps: Vec::new(),
-            pending_work_done: Vec::new(),
         }))
     }
 }
@@ -895,8 +893,8 @@ impl Drop for Dx12SyncState {
                     let (mut staged_work, mut staged_maps) = (Vec::new(), Vec::new());
                     for sub in &mut remaining {
                         for cb in &mut sub.buffers {
-                            staged_work.append(&mut cb.pending_work_done);
-                            staged_maps.append(&mut cb.pending_maps);
+                            staged_work.append(&mut cb.scratch.pending_work_done);
+                            staged_maps.append(&mut cb.scratch.pending_maps);
                         }
                     }
                     std::mem::forget(remaining);
@@ -1180,10 +1178,10 @@ impl Dx12Queue {
             } else {
                 // P1-8: bind encoder-staged map & work-done callbacks to this exact submission serial.
                 for cb in &mut submitted_buffers {
-                    if cb.pending_maps.is_empty() {
+                    if cb.scratch.pending_maps.is_empty() {
                         continue;
                     }
-                    for m in cb.pending_maps.drain(..) {
+                    for m in cb.scratch.pending_maps.drain(..) {
                         // Pass `defer_ready = true` so even already-completed valid maps stay in
                         // `PendingMap` until the end-of-submit drain (preserving `Err(BufferAsyncError)`
                         // if the device is lost before drain, and keeping map-before-work ordering).
@@ -1202,14 +1200,14 @@ impl Dx12Queue {
                 let mut work_lock = None;
                 let mut added_work = 0usize;
                 for cb in &mut submitted_buffers {
-                    if cb.pending_work_done.is_empty() {
+                    if cb.scratch.pending_work_done.is_empty() {
                         continue;
                     }
                     let wq = work_lock.get_or_insert_with(|| {
                         self.sync.work_callbacks.lock().unwrap_or_else(|e| e.into_inner())
                     });
-                    added_work += cb.pending_work_done.len();
-                    for work_cb in cb.pending_work_done.drain(..) {
+                    added_work += cb.scratch.pending_work_done.len();
+                    for work_cb in cb.scratch.pending_work_done.drain(..) {
                         wq.push(PendingWorkCallback { submission: serial, callback: work_cb });
                     }
                 }

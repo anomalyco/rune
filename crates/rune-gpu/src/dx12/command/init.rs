@@ -37,7 +37,7 @@ use crate::win_com::d3d12::*;
 #[cfg(all(test, not(feature = "test-gpu-noop")))]
 use super::clear::{d3d12_plane_count, dsv_clear_flags_for_aspect};
 use super::clear::{dsv_clear_planes, view_layer_range, view_mip_range};
-use super::{Dx12CommandBuffer, Dx12CommandEncoder, RetainedResources, SubmissionStats};
+use super::{Dx12CommandBuffer, Dx12CommandEncoder, EncoderRecorder, RetainedResources, SubmissionStats};
 
 /// Summary of one encoder's operations on a single `(mip, layer, plane)` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,7 +574,6 @@ pub(crate) fn build_lazy_init_preamble(
             stats: SubmissionStats { lists: 1, commands },
             list: Some(list),
             drain_marker, scratch,
-            pending_maps: Vec::new(), pending_work_done: Vec::new(),
         })
     };
     for buf in bufs { shadow.mark_buffer_zeroed(buf); }
@@ -737,7 +736,7 @@ pub(super) fn push_depth_stencil_lazy_init<'a>(
     }
 }
 
-impl Dx12CommandEncoder {
+impl EncoderRecorder<'_> {
     fn emit_prepared_inline_clear(
         &mut self,
         texture: &Dx12Texture,
@@ -873,7 +872,7 @@ impl Dx12CommandEncoder {
         ops.push(PendingLazyInit { texture, mip, layer, planes, len });
         let clears = self.prepare_inline_clears(&ops)?;
         if !clears.is_empty() {
-            let _ = self.ensure_list()?;
+            self.ensure_list()?;
         }
         self.commit_prepared_lazy_init(clears, &ops);
         Ok(())
@@ -939,6 +938,36 @@ impl Dx12CommandEncoder {
         Ok(())
     }
 
+}
+
+impl Dx12CommandEncoder {
+    pub(super) fn record_full_color_clear(
+        &mut self,
+        texture: &Dx12Texture,
+        mip: u32,
+        layer: u32,
+    ) -> Result<(), Dx12Error> {
+        self.recorder().record_full_color_clear(texture, mip, layer)
+    }
+
+    pub(super) fn record_dsv_clear_planes(
+        &mut self,
+        texture: &Dx12Texture,
+        mip: u32,
+        layer: u32,
+        flags: D3D12_CLEAR_FLAGS,
+    ) -> Result<(), Dx12Error> {
+        self.recorder().record_dsv_clear_planes(texture, mip, layer, flags)
+    }
+
+    pub(super) fn record_subresource_use(
+        &mut self,
+        texture: &Dx12Texture,
+        mip: u32,
+        layer: u32,
+    ) -> Result<(), Dx12Error> {
+        self.recorder().record_subresource_use(texture, mip, layer)
+    }
 }
 
 #[cfg(all(test, not(feature = "test-gpu-noop")))]

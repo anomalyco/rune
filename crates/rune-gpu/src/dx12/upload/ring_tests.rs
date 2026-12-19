@@ -727,3 +727,100 @@ fn upload_ring_has_staged_tracks_buffer_texture_and_flush() {
     queue.submit([]).expect("flush staged texture write");
     assert!(!ring.has_staged());
 }
+
+#[test]
+fn staged_upload_guard_recycles_and_caps_copies_capacity() {
+    use super::ring::STAGED_COPIES_RETAIN_CAP;
+    use super::UploadRing;
+
+    let ring = UploadRing::new();
+    assert_eq!(ring.staged_buf_for_test().0, 0);
+    assert_eq!(ring.drop_empty_guard_with_capacity_for_test(0), 0);
+
+    let cap = ring.drop_empty_guard_with_capacity_for_test(16);
+    assert!(cap >= 16 && cap <= STAGED_COPIES_RETAIN_CAP);
+    let ptr = ring.staged_buf_for_test().1;
+
+    // A smaller recycled vector must not displace a larger retained buffer.
+    assert_eq!(ring.drop_empty_guard_with_capacity_for_test(4), cap);
+    assert_eq!(ring.staged_buf_for_test().1, ptr);
+
+    // An oversized burst vector is shrunk to the retain cap before recycling.
+    let capped = ring.drop_empty_guard_with_capacity_for_test(STAGED_COPIES_RETAIN_CAP * 4);
+    assert!(capped >= cap && capped <= STAGED_COPIES_RETAIN_CAP);
+}
+
+#[test]
+fn upload_ring_batches_copy_dest_barriers_and_reuses_staged_vec() {
+    use crate::dx12::Dx12Instance;
+    use crate::types::{
+        BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, RequestAdapterOptions,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    };
+    use crate::win_com::d3d12::D3D12_RESOURCE_STATE_COPY_DEST;
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_upload_ring_batched_barriers"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let ring = &device.sync.upload_ring;
+    let mk_buf = || {
+        device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size: 64,
+                usage: BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create default buffer")
+    };
+    let (buf_a, buf_b, buf_c) = (mk_buf(), mk_buf(), mk_buf());
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("create texture");
+    let layout = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) };
+    let ext = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+
+    // 6 staged copies across 4 unique destinations (buf_a and tex repeated) -> 1 ResourceBarrier
+    // call with 4 deduplicated transitions.
+    queue.write_buffer(&buf_a, 0, &[1, 2, 3, 4]).expect("a1");
+    queue.write_buffer(&buf_b, 0, &[5, 6, 7, 8]).expect("b");
+    queue.write_buffer(&buf_a, 4, &[9, 10, 11, 12]).expect("a2");
+    queue.write_buffer(&buf_c, 0, &[13, 14, 15, 16]).expect("c");
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &[0xAA; 64], layout, ext).expect("t1");
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &[0xBB; 64], layout, ext).expect("t2");
+    let (cap1, ptr1) = ring.staged_buf_for_test();
+    assert!(cap1 >= 6);
+
+    queue.submit([]).expect("flush batch 1");
+    assert_eq!(ring.last_barrier_batch_for_test(), (1, 4));
+    assert_eq!(ring.staged_buf_for_test(), (cap1, ptr1));
+    assert_eq!(buf_a.committed_state(), D3D12_RESOURCE_STATE_COPY_DEST);
+    assert_eq!(tex.committed_subresource_state(0), D3D12_RESOURCE_STATE_COPY_DEST);
+
+    // Re-writing already-COPY_DEST destinations reuses the exact staged Vec and emits 0 barriers.
+    queue.write_buffer(&buf_a, 0, &[0; 4]).expect("a3");
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &[0xCC; 64], layout, ext).expect("t3");
+    assert_eq!(ring.staged_buf_for_test(), (cap1, ptr1));
+    queue.submit([]).expect("flush batch 2");
+    assert_eq!(ring.last_barrier_batch_for_test(), (0, 0));
+    assert_eq!(ring.staged_buf_for_test(), (cap1, ptr1));
+}

@@ -226,6 +226,26 @@ impl Dx12Buffer {
         Arc::as_ptr(&self.inner).addr()
     }
 
+    /// Advances `self.state` to `D3D12_RESOURCE_STATE_COPY_DEST` for a `DEFAULT` buffer,
+    /// snapshotting the prior state into `shadow` and returning `Some(prev)` when a barrier is
+    /// needed before copying.
+    pub(crate) fn take_copy_dest_transition(
+        &self,
+        shadow: &mut crate::dx12::command::LazyInitShadow,
+    ) -> Option<D3D12_RESOURCE_STATES> {
+        if self.heap_type != D3D12_HEAP_TYPE_DEFAULT {
+            return None;
+        }
+        let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *cur;
+        if prev == D3D12_RESOURCE_STATE_COPY_DEST {
+            return None;
+        }
+        shadow.save_buf_state_snapshot(self, prev);
+        *cur = D3D12_RESOURCE_STATE_COPY_DEST;
+        Some(prev)
+    }
+
     pub(crate) fn transition_on(
         &self,
         list: &ID3D12GraphicsCommandList,
