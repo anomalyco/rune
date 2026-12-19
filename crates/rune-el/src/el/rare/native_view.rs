@@ -84,11 +84,15 @@ impl fmt::Debug for HostedNativeView {
 }
 
 /// Conversion from a concrete native-view handle (such as [`NativeView`](crate::NativeView)) into
-/// an opaque [`HostedNativeView`] accepted by [`El::native_view`] and [`El::native_view_under`].
-#[doc(hidden)]
+/// an opaque hosted native-view handle accepted by [`El::native_view`] and
+/// [`El::native_view_under`].
+///
+/// Implemented by Rune's own hosted native-view handles; its conversion method is hidden and not
+/// intended for external implementation.
 pub trait AsHostedNativeView {
-    /// Returns a [`HostedNativeView`] configured for placement beneath Rune's canvas when
+    /// Returns a `HostedNativeView` configured for placement beneath Rune's canvas when
     /// `under` is `true` and supported by the current target, or above it otherwise.
+    #[doc(hidden)]
     fn to_hosted_native_view(&self, under: bool) -> HostedNativeView;
 }
 

@@ -21,6 +21,7 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 use crate::Tx;
+use crate::states::StateAccess;
 
 use super::{
     AnswerFn, Call, DialogAnswer, DialogOutcome, FileDialogError, FileDialogKind,
@@ -239,14 +240,33 @@ impl Tx {
         options: PhotoPickerOptions,
         on_answer: impl FnOnce(&mut S, PhotoPickerResult, &mut Tx) + 'static,
     ) {
-        crate::el::used::mark_file_dialog();
-        let multiple = options.is_multiple();
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        self.push_pick_photos(options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() {
                 on_answer(s, outcome_to_photo_result(result), tx);
             }
-        });
+        }));
+    }
+
+    /// [`Self::pick_photos`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can observe photo picker answers without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
+    /// dropped.
+    pub fn pick_photos_erased(
+        &mut self,
+        options: PhotoPickerOptions,
+        on_answer: impl FnOnce(StateAccess<'_>, PhotoPickerResult, &mut Tx) + 'static,
+    ) {
+        self.push_pick_photos(options, Box::new(move |s, result, tx| {
+            on_answer(StateAccess::new(s), outcome_to_photo_result(result), tx);
+        }));
+    }
+
+    #[inline(never)]
+    fn push_pick_photos(&mut self, options: PhotoPickerOptions, on_answer: AnswerFn) {
+        crate::el::used::mark_file_dialog();
+        let multiple = options.is_multiple();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Open,
             multiple,

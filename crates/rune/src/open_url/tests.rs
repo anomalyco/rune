@@ -363,6 +363,126 @@ fn open_url_redacted_variants_validate_record_headless_and_mark_links() {
 }
 
 #[test]
+fn open_url_then_erased_matches_generic_flags_and_delivery() {
+    type Seen = Vec<(&'static str, Result<(), OpenUrlError>)>;
+    struct DroppedStage;
+
+    fn open_redacted_non_generic(tx: &mut Tx, url: &str) -> Result<(), OpenUrlError> {
+        tx.open_url_redacted_then_erased(url, |mut s: crate::StateAccess<'_>, result, _| {
+            assert!(s.reborrow().cast::<DroppedStage>().is_none());
+            if let Some(seen) = s.cast::<Seen>() {
+                seen.push(("redacted", result));
+            }
+        })
+    }
+
+    let mut rt = Runtime::new(Seen::new(), |_, _| el().size(10.0, 10.0), (50.0, 50.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let mut refused = Vec::new();
+    rt.update(|_, tx| {
+        tx.open_url_then_erased("https://example.com/plain", |s, res, _| {
+            s.downcast::<Seen>().push(("plain", res));
+        })
+        .unwrap();
+        open_redacted_non_generic(tx, "https://auth.example.com/magic?token=secret").unwrap();
+        tx.open_url_same_tab_then_erased("https://example.com/same", |s, res, _| {
+            s.downcast::<Seen>().push(("same", res));
+        })
+        .unwrap();
+        tx.open_url_same_tab_redacted_then_erased(
+            "https://auth.example.com/same?token=secret",
+            |s, res, _| {
+                s.downcast::<Seen>().push(("same_redacted", res));
+            },
+        )
+        .unwrap();
+        refused.push(tx.open_url_then_erased("file:///etc/hosts", |s, res, _| {
+            s.downcast::<Seen>().push(("bad_plain", res));
+        }));
+        refused.push(open_redacted_non_generic(tx, "javascript:alert(1)"));
+        refused.push(tx.open_url_same_tab_then_erased("", |s, res, _| {
+            s.downcast::<Seen>().push(("bad_same", res));
+        }));
+        refused.push(tx.open_url_same_tab_redacted_then_erased("file:///etc/passwd", |s, res, _| {
+            s.downcast::<Seen>().push(("bad_same_redacted", res));
+        }));
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        refused,
+        [
+            Err(OpenUrlError::UnsupportedScheme("file".into())),
+            Err(OpenUrlError::UnsupportedScheme("javascript".into())),
+            Err(OpenUrlError::Empty),
+            Err(OpenUrlError::UnsupportedScheme("file".into())),
+        ]
+    );
+    assert_eq!(
+        rt.state,
+        [
+            ("plain", Ok(())),
+            ("redacted", Ok(())),
+            ("same", Ok(())),
+            ("same_redacted", Ok(())),
+        ]
+    );
+    assert_eq!(
+        rt.take_url_requests(),
+        [
+            "https://example.com/plain",
+            "https://auth.example.com/magic?token=secret",
+            "https://example.com/same",
+            "https://auth.example.com/same?token=secret",
+        ]
+    );
+
+    let mut tx = Tx::at(0.0);
+    tx.open_url_then_erased("https://example.com/a", |s, res, _| {
+        s.downcast::<Seen>().push(("a", res));
+    })
+    .unwrap();
+    tx.open_url_redacted_then_erased("https://auth.example.com/b?t=1", |s, res, _| {
+        s.downcast::<Seen>().push(("b", res));
+    })
+    .unwrap();
+    tx.open_url_same_tab_then_erased("https://example.com/c", |_, _, _| {}).unwrap();
+    tx.open_url_same_tab_redacted_then_erased("https://auth.example.com/d?t=2", |_, _, _| {})
+        .unwrap();
+
+    let queued = tx.take_cold(|cold| &mut cold.open_urls);
+    let summary: Vec<(&str, bool, bool, bool)> = queued
+        .iter()
+        .map(|l| (l.url.as_str(), l.same_tab, l.redact_logs, l.opened.is_some()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("https://example.com/a", false, false, true),
+            ("https://auth.example.com/b?t=1", false, true, true),
+            ("https://example.com/c", true, false, true),
+            ("https://auth.example.com/d?t=2", true, true, true),
+        ]
+    );
+
+    rt.state.clear();
+    rt.core_mut().open_urls_with(queued, |_, link| {
+        if link.url.ends_with("/a") {
+            Ok(())
+        } else {
+            Err(OpenUrlError::Failed("blocked".into()))
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state,
+        [("a", Ok(())), ("b", Err(OpenUrlError::Failed("blocked".into())))]
+    );
+}
+
+#[test]
 fn macos_url_prep_preserves_host_and_encodes_rest() {
     assert_eq!(encode_outside_host("https://münchen.de"), "https://münchen.de");
     assert_eq!(
