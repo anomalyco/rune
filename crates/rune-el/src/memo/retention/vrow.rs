@@ -100,6 +100,11 @@ impl DroppedVirtualRows {
     }
 
     #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self, Self::Tags(tags) if tags.is_empty())
+    }
+
+    #[inline]
     pub(super) fn contains(&self, tag: u64) -> bool {
         match self {
             Self::Tags(tags) => !tags.is_empty() && tags.contains(&tag),
@@ -160,6 +165,13 @@ impl MemoCache {
         let prev = self.virtual_row_cold_budget;
         self.virtual_row_cold_budget = next;
         let shrank = next.max_bytes < prev.max_bytes || next.max_entries < prev.max_entries;
+        if shrank {
+            let had_wheel = self.retention.cold_wheel.is_some();
+            self.retention.invalidate();
+            if had_wheel {
+                self.sync_tables_gauge();
+            }
+        }
         if !shrank || self.is_empty() {
             return false;
         }

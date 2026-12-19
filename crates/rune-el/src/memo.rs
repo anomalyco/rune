@@ -65,6 +65,8 @@ pub mod provided;
 #[cfg(test)]
 mod derived_tests;
 #[cfg(test)]
+mod cold_wheel_tests;
+#[cfg(test)]
 mod diet_tests;
 #[doc(hidden)] pub mod entry;
 #[doc(hidden)] pub mod key;
@@ -170,6 +172,7 @@ pub use verify::{
     #[doc(hidden)] pub keep_epoch: u64,
     #[doc(hidden)] pub hits: u64,
     pub misses: u64,
+    retention: retention::RetentionTrack,
     #[doc(hidden)] pub gauges: retention::MemoGauges,
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub verify_mode: Option<verify::MemoVerifyMode>,
@@ -199,6 +202,7 @@ impl MemoCache {
         self.ghost.clear();
         self.present_len = 0;
         self.last_since = 0;
+        self.retention.clear();
         self.gauges.clear();
         self.sync_tables_gauge();
     }
@@ -335,6 +339,7 @@ impl MemoCache {
         }
         let evicted = self.entries.len() + self.digest_entries.len() < before;
         if evicted {
+            self.retention.invalidate();
             self.sync_gauges();
         }
         evicted
@@ -385,6 +390,7 @@ thread_local! {
     layout: LayoutRects,
 ) -> Guard {
     cache.pass += 1;
+    cache.retention.begin_touch_window(cache.pass);
     cache.pure_counts.clear();
     cache.retained_keep_pass = 0;
     cache.retained_dirty.clear();
@@ -506,13 +512,13 @@ fn with_scope_field<R>(value: u64, slot: fn(&mut Scope) -> &mut u64, f: impl FnO
 #[doc(hidden)] pub fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { cached::in_virtual_row_eager(tag, f) }
 
 fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bool) {
+    cache.retention.begin_touch_window(pass);
     let mut nested = std::mem::take(&mut cache.nested_scratch);
     nested.clear();
     let live_since = cache.last_since;
     for e in cache.entries.values_mut().chain(cache.digest_entries.values_mut()) {
         if e.pass >= live_since && keep(e) {
-            e.pass = pass;
-            retention::revive_entry(&mut cache.gauges, e);
+            retention::touch_and_revive(&mut cache.gauges, &mut cache.retention, e, pass);
             if let Some(c) = e.cold.get()
                 && !c.nested.is_empty()
             {
@@ -783,12 +789,11 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
         if let Some(e) = entry
             && e.pass != pass
         {
-            e.pass = pass;
             if promote && e.commit != keep_epoch {
                 e.promoted = true;
                 e.commit = keep_epoch;
             }
-            retention::revive_entry(&mut cache.gauges, e);
+            retention::touch_and_revive(&mut cache.gauges, &mut cache.retention, e, pass);
             let eff_vrow = if e.virtual_row != 0 { e.virtual_row } else { virtual_row };
             e.virtual_row = eff_vrow;
             if let Some(c) = e.cold.get()
