@@ -107,6 +107,8 @@ impl LayersRestFxExt for crate::Renderer {
             fx.pipelines.clear();
             fx.blend_pipelines.clear();
             fx.affine = None;
+            fx.filtered_affine = None;
+            fx.mipmap_gen = None;
             fx.mask = None;
             fx.cutout = None;
             fx.motion_blur = None;
@@ -123,6 +125,7 @@ impl LayersRestFxExt for crate::Renderer {
                 fx.release_blur_pool();
                 fx.spare.clear();
                 fx.slabs.clear();
+                fx.mip_sampler = None;
             }
         }
         if self.breakers.blur_atlas.working() {

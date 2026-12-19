@@ -327,6 +327,8 @@ fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: u
         || n.vis.has_layer_affine()
         || !n.vis.cutouts.is_empty()
         || !n.vis.blend_mode().is_normal()
+        || !n.vis.layer_filter().is_linear()
+        || n.vis.layer_mips()
         || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
         || n.vis.resolve_screen_units(pcold.screen_units).any()
         || subtree_blocks_gpu_presence_scale(nodes, present_len, i)

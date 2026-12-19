@@ -105,7 +105,19 @@ impl LayersDescriptorFxExt for crate::Renderer {
         } else {
             quad.radii = l.hole;
         }
-        if let Some(lt) = l.turn {
+        if l.uses_filtered_composite() {
+            let lt = match l.turn {
+                Some(x @ (LayerTransform::Affine(_) | LayerTransform::Perspective(_))) => x,
+                Some(LayerTransform::Rotate { angle, pivot }) => {
+                    LayerTransform::Affine(super::filter::rotate_to_affine(angle, pivot))
+                }
+                None => LayerTransform::Affine([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            };
+            quad = quad
+                .with_layer_transform(lt)
+                .with_layer_filter(l.filter)
+                .with_layer_mips(l.mips && t.texture.mip_level_count() > 1);
+        } else if let Some(lt) = l.turn {
             quad = quad.with_layer_transform(lt);
             if l.hw_bilinear && matches!(lt, LayerTransform::Affine(_)) {
                 quad.fill[0] = 1.0;

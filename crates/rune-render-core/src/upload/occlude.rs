@@ -759,6 +759,8 @@ pub fn is_pure_inline_layer_marker(inst: &Instance) -> bool {
         && inst.layer_blend() == Blend::SourceOver
         && inst.layer_blend_mode().is_normal()
         && !inst.layer_isolated()
+        && inst.layer_filter().is_linear()
+        && !inst.layer_mips()
         && rune_paint::layer_blur_sigma(inst.params[2]) == 0.0
         && inst.params[3] == 0.0
         && inst.fade == [0; 4]

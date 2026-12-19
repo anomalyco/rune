@@ -346,8 +346,8 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                                 pass.set_vertex_buffer(0, quad);
                                 self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
-                            } else if matches!(l.turn, Some(crate::LayerTransform::Affine(_) | crate::LayerTransform::Perspective(_)))
-                                && let Some(p) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode))
+                            } else if (l.uses_filtered_composite() || matches!(l.turn, Some(crate::LayerTransform::Affine(_) | crate::LayerTransform::Perspective(_))))
+                                && let Some(p) = crate::layers::filter::lookup_pipeline(fx, format, blend_mode, l.uses_filtered_composite())
                             {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);

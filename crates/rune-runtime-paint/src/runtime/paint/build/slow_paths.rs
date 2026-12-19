@@ -243,9 +243,12 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             gpu_presence_k.unwrap_or(1.0),
         );
         let node_id = self.tree.nodes[i].id;
+        let own_layer_filter = self.tree.nodes[i].vis.layer_filter();
+        let own_layer_mips = self.tree.nodes[i].vis.layer_mips();
+        let has_layer_sampling = !own_layer_filter.is_linear() || own_layer_mips;
         let direct_turn = match own_turn {
             Some(crate::render::LayerTransform::Rotate { angle, pivot })
-                if !self.motion.has_retreating_shadows(node_id) =>
+                if !has_layer_sampling && !self.motion.has_retreating_shadows(node_id) =>
             {
                 can_direct_rotate_leaf(
                     &self.tree.nodes,
@@ -309,6 +312,9 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                     (clip, fade, fade_origin, rounded),
                     s,
                 );
+                if has_layer_sampling && let Some(t_idx) = turned_layer_idx {
+                    self.instances[t_idx] = self.instances[t_idx].with_layer_filter(own_layer_filter).with_layer_mips(own_layer_mips);
+                }
                 if gpu_presence_k.is_some()
                     && let Some(t_idx) = turned_layer_idx
                 {

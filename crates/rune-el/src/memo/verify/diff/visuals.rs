@@ -157,6 +157,8 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
         color_matrix,
         ignores_invert_colors,
         blend_mode,
+        layer_filter,
+        layer_mips,
         paint_contain,
         motion_snaps,
         reflow_motion,
@@ -308,6 +310,8 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_opt_box!(a.color_matrix, color_matrix, "color_matrix");
     cmp_opt_eq!(a.ignores_invert_colors, ignores_invert_colors, "ignores_invert_colors");
     cmp_eq!(a.blend_mode, blend_mode, "blend_mode");
+    cmp_eq!(a.layer_filter, layer_filter, "layer_filter");
+    cmp_eq!(a.layer_mips, layer_mips, "layer_mips");
     cmp_opt_eq!(a.paint_contain, paint_contain, "paint_contain");
     cmp_eq!(a.motion_snaps, motion_snaps, "motion_snaps");
     cmp_eq!(a.reflow_motion, reflow_motion, "reflow_motion");

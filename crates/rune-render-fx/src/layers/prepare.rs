@@ -408,7 +408,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             } else {
                 &self.globals
             };
-            let composite = slab::bind_group(device, &self.bind_layout, globals_buf, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, parent_proj);
+            let composite = super::filter::composite_bind_group(device, &self.bind_layout, globals_buf, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, fx.mip_sampler.as_ref(), parent_proj);
             let t = fx.targets[index].as_mut().unwrap();
             t.composite = composite;
             t.composite_parent = parent_key;
@@ -681,7 +681,8 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                     self.layers.fx.layers_mut().unwrap().targets[slot] = Some(t);
                 }
                 Move::Create { slot, size } => {
-                    let t = self.make_target(device, size);
+                    let mips = self.layers.fx.layers_ref().unwrap().plan[slot].mips;
+                    let t = self.make_target_with_mips(device, size, mips);
                     self.layers.fx.layers_mut().unwrap().targets[slot] = Some(t);
                 }
                 Move::Unblur(slot) => {
@@ -886,7 +887,7 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                     }
                 }
                 let l = &mut fx.plan[i];
-                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false;
+                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false; l.filter = LayerFilter::Linear; l.mips = false;
             }
         }
         }

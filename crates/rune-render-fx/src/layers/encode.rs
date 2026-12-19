@@ -366,6 +366,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             if l.drop_shadow.is_some() {
                 self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
             }
+            if l.mips { super::filter::generate_layer_mipmaps(fx, encoder, &target.texture); }
             let seq = self.layers.encode_tracker.alloc_seq();
             target.encode_sync.on_record(seq);
             recorded_targets.push((Arc::clone(&target.encode_sync), seq));
@@ -448,8 +449,8 @@ impl LayersEncodeFxExt for crate::Renderer {
                     self.draw_motion_blur_layer(pass, format, blend_mode, t, mb_idx);
                 } else if let Some(mask_idx) = l.mask {
                     self.draw_masked_layer(pass, format, blend_mode, t, mask_idx);
-                } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
-                    if let Some(pipeline) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode)) {
+                } else if l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+                    if let Some(pipeline) = super::filter::lookup_pipeline(fx, format, blend_mode, l.uses_filtered_composite()) {
                         if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &t.composite, &[]);
@@ -592,7 +593,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
                 continue;
             }
-            if l.mask.is_some() || l.motion_blur.is_some() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+            if l.mask.is_some() || l.motion_blur.is_some() || l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
                 continue;
             }
             mode_bits |= 1u16 << l.blend_mode.as_u8();

@@ -13,7 +13,7 @@ pub use pack::{
     unpack_u64_f32,
 };
 
-use crate::layer::{ClipCurve, LayerSpec, encode_signed_clip_radius, layer_blur_sigma};
+use crate::layer::{ClipCurve, LayerFilter, LayerSpec, encode_signed_clip_radius, layer_blur_sigma};
 use crate::shader_consts;
 
 /// Primitive kind stored in [`Instance::params`]`[1]`.
@@ -472,7 +472,7 @@ impl Instance {
     #[inline]
     pub fn with_blend_mode(mut self, mode: BlendMode) -> Self {
         if matches!(self.kind(), Some(Kind::Layer)) {
-            let preserve = self.layer_flags().unwrap_or(0) & (1 | LAYER_ISOLATE_BIT);
+            let preserve = self.layer_flags().unwrap_or(0) & (1 | LAYER_ISOLATE_BIT | (LAYER_FILTER_MASK << LAYER_FILTER_SHIFT) | LAYER_MIPS_BIT);
             self.params[0] = (preserve | (u32::from(mode.as_u8()) << 1)) as f32;
         }
         self
@@ -503,6 +503,42 @@ impl Instance {
     #[inline]
     pub fn isolated(self) -> Self {
         self.with_isolated(true)
+    }
+
+    /// Decodes the composite [`LayerFilter`] (`params[0]` bits `9..=10`) from a `Kind::Layer` record.
+    #[inline]
+    pub fn layer_filter(&self) -> LayerFilter {
+        self.layer_flags()
+            .and_then(|f| LayerFilter::from_u8(((f >> LAYER_FILTER_SHIFT) & LAYER_FILTER_MASK) as u8))
+            .unwrap_or(LayerFilter::Linear)
+    }
+
+    /// Sets the composite [`LayerFilter`] (`params[0]` bits `9..=10`) on a `Kind::Layer` record,
+    /// preserving inner `PlusLighter`, composite [`BlendMode`], isolation, and mip flags.
+    #[inline]
+    pub fn with_layer_filter(mut self, filter: LayerFilter) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            let flags = self.layer_flags().unwrap_or(0) & !(LAYER_FILTER_MASK << LAYER_FILTER_SHIFT);
+            self.params[0] = (flags | (u32::from(filter.as_u8()) << LAYER_FILTER_SHIFT)) as f32;
+        }
+        self
+    }
+
+    /// Returns `true` when this `Kind::Layer` record opts into mip-chain generation (`params[0]` bit 11).
+    #[inline]
+    pub fn layer_mips(&self) -> bool {
+        self.layer_flags().is_some_and(|f| f & LAYER_MIPS_BIT != 0)
+    }
+
+    /// Sets or clears opt-in mip-chain generation (`params[0]` bit 11) on a `Kind::Layer` record,
+    /// preserving inner `PlusLighter`, composite [`BlendMode`], isolation, and [`LayerFilter`] flags.
+    #[inline]
+    pub fn with_layer_mips(mut self, mips: bool) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            let flags = self.layer_flags().unwrap_or(0);
+            self.params[0] = (if mips { flags | LAYER_MIPS_BIT } else { flags & !LAYER_MIPS_BIT }) as f32;
+        }
+        self
     }
 
     /// Attaches an explicit per-layer `ScrollFade::stops` curve (`fill[0..2]`) to a `Kind::Layer`
@@ -715,6 +751,9 @@ impl Instance {
 const LAYER_BLEND_MODE_MASK: u32 = 0x7F;
 /// Bit 8 of `Kind::Layer` `params[0]` marking explicit offscreen isolation (CSS `isolation: isolate`).
 const LAYER_ISOLATE_BIT: u32 = 1 << 8;
+const LAYER_FILTER_SHIFT: u32 = 9;
+const LAYER_FILTER_MASK: u32 = 0x3;
+const LAYER_MIPS_BIT: u32 = 1 << 11;
 
 /// Sentinel tag in bits `16..24` of `fill[2]` on `KIND_EFFECT` records carrying a CPU fallback
 /// (`0x00A5_0000..=0x00A5_FFFF < 2^24`, exact in `f32`). Prevents normalized `0.0..=1.0` floats

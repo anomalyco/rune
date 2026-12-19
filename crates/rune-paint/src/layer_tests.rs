@@ -270,3 +270,70 @@ fn layer_isolated_bit_roundtrips_orthogonally_with_blend_and_blend_mode() {
         }
     }
 }
+
+#[test]
+fn layer_filter_and_mips_defaults_sizes_and_mip_counts() {
+    use std::mem::{align_of, size_of};
+    use crate::{LayerFilter, layer_mip_level_count};
+
+    assert_eq!(LayerFilter::default(), LayerFilter::Linear);
+    assert!(LayerFilter::Linear.is_linear());
+    assert!(!LayerFilter::Nearest.is_linear());
+    assert!(!LayerFilter::Sharp.is_linear());
+    assert_eq!(size_of::<LayerFilter>(), 1);
+    assert_eq!(align_of::<LayerFilter>(), 1);
+    assert_eq!(size_of::<Option<LayerFilter>>(), 1);
+    assert_eq!(LayerFilter::from_u8(0), Some(LayerFilter::Linear));
+    assert_eq!(LayerFilter::from_u8(1), Some(LayerFilter::Nearest));
+    assert_eq!(LayerFilter::from_u8(2), Some(LayerFilter::Sharp));
+    assert_eq!(LayerFilter::from_u8(3), None);
+
+    assert_eq!(layer_mip_level_count(0, 0), 1);
+    assert_eq!(layer_mip_level_count(1, 1), 1);
+    assert_eq!(layer_mip_level_count(2, 1), 2);
+    assert_eq!(layer_mip_level_count(3, 2), 2);
+    assert_eq!(layer_mip_level_count(4, 4), 3);
+    assert_eq!(layer_mip_level_count(64, 64), 7);
+    assert_eq!(layer_mip_level_count(256, 128), 9);
+    assert_eq!(layer_mip_level_count(u32::MAX, 1), 32);
+}
+
+#[test]
+fn layer_filter_and_mips_roundtrip_orthogonally_with_layer_flags() {
+    use crate::{BlendMode, LayerFilter};
+
+    let end = Instance::end_layer().with_layer_filter(LayerFilter::Sharp).with_layer_mips(true);
+    assert_eq!(end.layer_filter(), LayerFilter::Linear);
+    assert!(!end.layer_mips());
+    assert_eq!(end.params[0], 0.0);
+
+    for blend in [Blend::SourceOver, Blend::PlusLighter] {
+        for &mode in &[BlendMode::Normal, BlendMode::Multiply, BlendMode::SrcIn] {
+            for isolated in [false, true] {
+                let base = Instance::begin_layer(BOUNDS, CLIP, LayerSpec { blend, ..Default::default() })
+                    .with_blend_mode(mode)
+                    .with_isolated(isolated);
+                for filter in [LayerFilter::Linear, LayerFilter::Nearest, LayerFilter::Sharp] {
+                    for mips in [false, true] {
+                        let inst = base.with_layer_filter(filter).with_layer_mips(mips);
+                        assert_eq!(inst.layer_filter(), filter);
+                        assert_eq!(inst.layer_mips(), mips);
+                        assert_eq!(inst.layer_blend(), blend);
+                        assert_eq!(inst.layer_blend_mode(), mode);
+                        assert_eq!(inst.layer_isolated(), isolated);
+
+                        // Updating blend_mode and isolation preserves filter and mips.
+                        let rebound = inst.with_blend_mode(BlendMode::Screen).with_isolated(!isolated);
+                        assert_eq!(rebound.layer_filter(), filter);
+                        assert_eq!(rebound.layer_mips(), mips);
+                        assert_eq!(rebound.layer_blend(), blend);
+
+                        // Resetting filter and mips restores the exact legacy encoding.
+                        let reset = inst.with_layer_filter(LayerFilter::Linear).with_layer_mips(false);
+                        assert_eq!(reset.params[0], base.params[0]);
+                    }
+                }
+            }
+        }
+    }
+}

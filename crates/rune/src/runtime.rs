@@ -2521,6 +2521,8 @@ pub mod paint {
         mod blend_mode_tests;
         #[path = "paint/color_matrix_tests.rs"]
         mod color_matrix_tests;
+        #[path = "paint/layer_filter_tests.rs"]
+        mod layer_filter_tests;
     }
     #[doc(hidden)]
     #[path = "."]

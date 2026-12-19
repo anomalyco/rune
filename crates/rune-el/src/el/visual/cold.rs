@@ -253,6 +253,10 @@ pub struct VisualRare {
     #[doc(hidden)] pub ignores_invert_colors: Option<bool>,
     /// `El::blend_mode`: hardware-expressible composite blend mode (`Normal` adds zero layer cost).
     #[doc(hidden)] pub blend_mode: crate::blend_mode::BlendMode,
+    /// `El::layer_filter`: sampling filter for transformed or isolated layer composites (`Linear` by default).
+    #[doc(hidden)] pub layer_filter: crate::LayerFilter,
+    /// `El::layer_mips`: opt-in mip-chain generation for transformed or isolated layers (`false` by default).
+    #[doc(hidden)] pub layer_mips: bool,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
     #[doc(hidden)] pub paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
@@ -545,6 +549,8 @@ impl Empty for VisualRare {
         color_matrix: None,
         ignores_invert_colors: None,
         blend_mode: crate::blend_mode::BlendMode::Normal,
+        layer_filter: crate::LayerFilter::Linear,
+        layer_mips: false,
         paint_contain: None,
         motion_snaps: false,
         reflow_motion: false,

@@ -349,7 +349,8 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
         );
         let flags = NonZeroU8::new(
             0x80 | u8::from(l.blend == Blend::PlusLighter)
-                | LayerRenderSig::format_and_srgb_bits(self.layer_format(), self.srgb_blend),
+                | LayerRenderSig::format_and_srgb_bits(self.layer_format(), self.srgb_blend)
+                | (u8::from(l.mips) << 5),
         )
         .expect("0x80 sentinel is non-zero");
         Some((

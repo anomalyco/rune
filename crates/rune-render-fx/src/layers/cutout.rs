@@ -112,6 +112,8 @@ fn layer_is_plain_cutout(l: &Layer) -> bool {
         && l.blend == Blend::SourceOver
         && l.blend_mode.is_normal()
         && !l.isolated
+        && l.filter.is_linear()
+        && !l.mips
         && l.blur == 0.0
         && l.turn.is_none()
 }
@@ -426,7 +428,7 @@ mod tests {
             opacity: 1.0,
             blend: Blend::SourceOver,
             blend_mode: BlendMode::Normal,
-            isolated: false,
+            isolated: false, filter: crate::LayerFilter::Linear, mips: false,
             blur: 0.0,
             blur_atlas: false,
             shader: None,
