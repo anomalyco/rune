@@ -417,9 +417,16 @@ tx_cold_fields! {
             /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
             /// consumed immediately after the `on_wheel` handler returns.
             wheel_route: Option<crate::input::canvas_input::WheelRoute>,
-            /// `Tx::forward_wheel_event_to`: optional transformed `WheelEvent` paired with
-            /// `wheel_route`, consumed immediately after the `on_wheel` handler returns.
+            /// `Tx::forward_wheel_event_to` / `Tx::forward_wheel_with`: optional transformed
+            /// `WheelEvent` paired with `wheel_route`, consumed immediately after the `on_wheel`
+            /// handler returns.
             wheel_forward_event: Option<Box<crate::input::canvas_input::WheelEvent>>,
+            /// `Tx::forward_wheel_with`: optional per-gesture `WheelCurve` override paired with
+            /// `wheel_route`, consumed immediately after the `on_wheel` handler returns.
+            wheel_forward_curve: Option<crate::WheelCurve>,
+            /// `Tx::forward_wheel_event_to` / `Tx::forward_wheel_with`: retain the calling
+            /// `on_wheel` handler across subsequent deltas of the gesture.
+            wheel_forward_keep_handler: bool,
             /// `Tx::link_rect`.
             link_rect: Option<[f32; 4]>,
             /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
@@ -626,7 +633,7 @@ impl TxCold {
     fn local_clean(local: TxColdLocalRef<'_>) -> bool {
         let TxColdLocalRef {
             drop_op_set, drop_desc_set, drag_repeat_after, defer_hover_enter, wheel_route,
-            wheel_forward_event,
+            wheel_forward_event, wheel_forward_curve, wheel_forward_keep_handler,
             link_rect, shortcut_activation_token,
             // Read-only context snapshots populated by dispatch / transaction construction.
             app_drag_pointer: _, input_visual: _, virtual_selection: _, keymap_snapshot: _,
@@ -638,6 +645,8 @@ impl TxCold {
             && defer_hover_enter.is_none()
             && wheel_route.is_none()
             && wheel_forward_event.is_none()
+            && wheel_forward_curve.is_none()
+            && !*wheel_forward_keep_handler
             && link_rect.is_none()
             && shortcut_activation_token.is_none()
             && !*retained_only
