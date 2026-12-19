@@ -308,11 +308,8 @@ impl Running {
         } else {
             let unsuspended = !hidden && self.resume_if_laid_out(window);
             let was_gpu_unconfigured = self.draw.gpu().is_some_and(super::super::gpu::is_unconfigured);
-            let gpu_reveal = web_math::gpu_reveal_needs_redraw(
-                outcome.reveal_redraw || unsuspended,
-                was_gpu_unconfigured,
-                hidden,
-                self.suspended,
+            let gpu_reveal = web_math::gpu_reveal_needs_redraw_for(
+                outcome.reveal_redraw || unsuspended, was_gpu_unconfigured, self.presented, hidden, self.suspended,
             );
             let reveal_redraw = self.draw.cpu_mut().map_or(gpu_reveal, |cpu| {
                 web_math::cpu_canvas::cpu_reveal_needs_redraw(

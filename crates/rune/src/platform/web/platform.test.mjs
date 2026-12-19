@@ -2001,6 +2001,183 @@ test('fetchBytes enforces Content-Length preflight, streaming byte cap, timeout,
         ext.abort();
         await assert.rejects(() => pending, (err) => err.name === 'AbortError');
         assert.equal(extSignalSeen.aborted, true);
+
+        // 6. Stalled reader.cancel() / body.cancel() never hang timeout or external abort.
+        const makeStuckCancelResp = ({ ok = true, status = 200, headers = {} } = {}) => {
+            const headerMap = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+            let bodyCancelCalls = 0;
+            let readerCancelCalls = 0;
+            let lockReleased = false;
+            return {
+                response: {
+                    ok,
+                    status,
+                    headers: { get: (n) => headerMap.get(n.toLowerCase()) ?? null },
+                    body: {
+                        cancel() { bodyCancelCalls += 1; return new Promise(() => {}); },
+                        getReader() {
+                            return {
+                                read() { return new Promise(() => {}); },
+                                cancel() { readerCancelCalls += 1; return new Promise(() => {}); },
+                                releaseLock() { lockReleased = true; },
+                            };
+                        },
+                    },
+                },
+                stats: () => ({ bodyCancelCalls, readerCancelCalls, lockReleased }),
+            };
+        };
+
+        const stuckTimeout = makeStuckCancelResp();
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => stuckTimeout.response,
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stuck-cancel-timeout.woff2', 1024, 25),
+            (err) => err.name === 'TimeoutError',
+        );
+        assert.equal(stuckTimeout.stats().readerCancelCalls, 1);
+        assert.equal(stuckTimeout.stats().lockReleased, true);
+
+        const stuckAbort = makeStuckCancelResp();
+        const ext2 = new AbortController();
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => stuckAbort.response,
+            configurable: true,
+            writable: true,
+        });
+        const pendingStuck = platform.fetchBytes('fonts/stuck-cancel-abort.woff2', 1024, 5000, ext2.signal);
+        setTimeout(() => ext2.abort(), 10);
+        await assert.rejects(() => pendingStuck, (err) => err.name === 'AbortError');
+        assert.equal(stuckAbort.stats().readerCancelCalls, 1);
+        assert.equal(stuckAbort.stats().lockReleased, true);
+
+        const stuckHttp = makeStuckCancelResp({ ok: false, status: 500 });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => stuckHttp.response,
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stuck-http.woff2', 1024, 25),
+            (err) => err.name === 'TimeoutError',
+        );
+        assert.equal(stuckHttp.stats().bodyCancelCalls, 1);
+
+        const stuckHuge = makeStuckCancelResp({ headers: { 'content-length': '9999' } });
+        let hugeSignal = null;
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_u, init) => { hugeSignal = init?.signal; return stuckHuge.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stuck-huge.woff2', 32, 25),
+            (err) => err.name === 'TimeoutError',
+        );
+        assert.equal(stuckHuge.stats().bodyCancelCalls, 1);
+        assert.equal(hugeSignal.aborted, true);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});
+
+test('fetchBytes rejects with abort reason on real ReadableStream instead of returning truncated bytes', async () => {
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+        let pulls = 0;
+        let cancelReason = null;
+        let onSecondPull;
+        const secondPull = new Promise((resolve) => { onSecondPull = resolve; });
+        const stream = new ReadableStream({
+            pull(ctrl) {
+                pulls += 1;
+                if (pulls === 1) {
+                    ctrl.enqueue(new Uint8Array([1, 2, 3]));
+                } else {
+                    onSecondPull();
+                }
+            },
+            cancel(reason) {
+                cancelReason = reason;
+            },
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => new Response(stream, { status: 200 }),
+            configurable: true,
+            writable: true,
+        });
+        const ext = new AbortController();
+        const abortReason = new Error('cancelled mid-stream');
+        abortReason.name = 'AbortError';
+        const pending = platform.fetchBytes('fonts/truncated.woff2', 1024, 5000, ext.signal);
+        await secondPull;
+        ext.abort(abortReason);
+        await assert.rejects(() => pending, (err) => err === abortReason);
+        assert.equal(cancelReason, abortReason);
+        assert.equal(stream.locked, false);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});
+
+test('fetchBytes preserves original read error and releases lock when reader.cancel rejects', async () => {
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+        const stream = new ReadableStream({ pull() {} });
+        const realGetReader = stream.getReader.bind(stream);
+        let cancelCalls = 0;
+        let lockReleased = false;
+        const boom = new Error('boom');
+        stream.getReader = () => {
+            const inner = realGetReader();
+            return {
+                async read() { throw boom; },
+                cancel() {
+                    cancelCalls += 1;
+                    return Promise.reject(new Error('cancel failed'));
+                },
+                releaseLock() {
+                    lockReleased = true;
+                    inner.releaseLock();
+                },
+            };
+        };
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => ({
+                ok: true,
+                status: 200,
+                headers: { get: () => null },
+                body: stream,
+                async arrayBuffer() { throw new Error('unexpected arrayBuffer'); },
+            }),
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(() => platform.fetchBytes('fonts/boom.woff2', 1024, 5000), (err) => err === boom);
+        assert.equal(cancelCalls, 1);
+        assert.equal(lockReleased, true);
+        assert.equal(stream.locked, false);
     } finally {
         if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
         else delete globalThis.fetch;

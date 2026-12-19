@@ -61,8 +61,8 @@ impl Default for HandoverState {
 pub(crate) enum HandoverEvent {
     /// The initial empty-queue `onSubmittedWorkDone` after `Renderer::try_new` resolved.
     Built { checking_gpu: bool },
-    /// The initial empty-queue WebGL2 barrier exhausted `FINISH_LIMIT` of active animation-frame
-    /// polling without resolving.
+    /// The initial empty-queue GPU barrier exhausted `FINISH_LIMIT` without resolving (active
+    /// animation-frame polling on WebGL2, or browser timeout timer on WebGPU).
     BuildTimeout,
     /// An async browser error-scope check (`uber_check` or feature breaker) resolved.
     ChecksSettled { still_checking: bool },
@@ -392,6 +392,29 @@ pub(crate) const fn should_redraw_after_gpu_check(
     has_last_presented: bool,
 ) -> bool {
     !checking_gpu && (breaker_settled || !has_last_presented)
+}
+
+/// How `readback::when_done_with_timeout` waits for a GPU queue completion barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarrierWaitKind {
+    /// Wait passively for the browser promise callback (WebGPU with no timeout requested).
+    None,
+    /// Poll `Device::poll(PollType::Poll)` on rAF until completion or `FINISH_LIMIT` (WebGL2).
+    DevicePoll,
+    /// Arm a cancellable `FINISH_LIMIT` browser timer alongside the WebGPU promise callback.
+    Timer,
+}
+
+/// Chooses the wait mechanism for a queue completion barrier on `backend`.
+#[inline]
+pub(crate) fn barrier_wait_kind(backend: rune_gpu::Backend, has_timeout: bool) -> BarrierWaitKind {
+    if super::needs_device_poll(backend) {
+        BarrierWaitKind::DevicePoll
+    } else if has_timeout {
+        BarrierWaitKind::Timer
+    } else {
+        BarrierWaitKind::None
+    }
 }
 
 #[cfg(test)]

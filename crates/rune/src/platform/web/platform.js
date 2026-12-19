@@ -907,20 +907,35 @@ export async function fetchBytes(
     const abortPromise = new Promise((_, reject) => {
         abortReject = reject;
     });
-    abortPromise.catch(() => {});
+    const abortSettled = abortPromise.catch(() => {});
+
+    // Avoid hanging on a stuck ReadableStream/body cancel after timeout or external abort.
+    const settleCancel = (cancel) => {
+        let pending;
+        try {
+            pending = cancel();
+        } catch {
+            return Promise.resolve();
+        }
+        const safe = Promise.resolve(pending).catch(() => {});
+        if (aborted) return Promise.resolve();
+        return Promise.race([safe, abortSettled]);
+    };
 
     const triggerAbort = (reason) => {
         if (aborted) return;
         aborted = true;
         const reader = activeReader;
         activeReader = null;
+        // Reject before cancelling/aborting so a native ReadableStream cannot resolve a pending
+        // read() with { done: true } ahead of abortPromise and return truncated bytes.
+        abortReject(reason);
         if (reader) {
-            try { reader.cancel(reason).catch(() => {}); } catch {}
+            try { Promise.resolve(reader.cancel(reason)).catch(() => {}); } catch {}
         }
         if (controller && !controller.signal.aborted) {
             controller.abort(reason);
         }
-        abortReject(reason);
     };
 
     const raceAbort = (promise) => {
@@ -951,14 +966,14 @@ export async function fetchBytes(
         }, () => {});
         const response = await raceAbort(fetchPromise);
         if (!response.ok) {
-            await cancelFetchBody(response.body);
+            await settleCancel(() => cancelFetchBody(response.body));
             throw new Error(`HTTP ${response.status}`);
         }
         const declared = parseFetchContentLength(response.headers);
         if (declared !== null && declared > cap) {
             const err = fetchSizeLimitError(cap);
-            await cancelFetchBody(response.body);
             if (controller && !controller.signal.aborted) controller.abort(err);
+            await settleCancel(() => cancelFetchBody(response.body));
             throw err;
         }
         if (response.body && typeof response.body.getReader === 'function') {
@@ -990,11 +1005,15 @@ export async function fetchBytes(
                     total += chunk.byteLength;
                 }
             } finally {
-                if (activeReader === reader) activeReader = null;
-                if (!completed) {
-                    try { await reader.cancel(); } catch {}
+                const wasActive = activeReader === reader;
+                if (wasActive) activeReader = null;
+                try {
+                    if (!completed && wasActive) {
+                        await settleCancel(() => reader.cancel());
+                    }
+                } finally {
+                    try { reader.releaseLock(); } catch {}
                 }
-                try { reader.releaseLock(); } catch {}
             }
             if (chunks.length === 0) return new Uint8Array(0);
             if (chunks.length === 1) {
