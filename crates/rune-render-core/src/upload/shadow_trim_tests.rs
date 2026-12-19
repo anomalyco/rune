@@ -6,10 +6,14 @@ use std::time::Duration;
 
 use bytemuck::Zeroable;
 
-use super::super::block_hash::{BLOCK, Baseline, BlockDigest, SHADOW_QUIET_AFTER};
+use super::super::block_hash::{
+    BLOCK, Baseline, BlockDigest, SHADOW_QUIET_AFTER, SHADOW_SHRINK_FRAMES, SHADOW_SHRINK_MIN_CAP,
+    same,
+};
 use super::super::image_fast::SpanImageScan;
+use super::super::prefix::ShadowPrefixStamp;
 use super::{HashesWake, Uploads};
-use crate::{Instance, KIND_RECT, NO_CLIP};
+use crate::{DeviceKey, Instance, KIND_RECT, NO_CLIP};
 
 fn rect_inst(x: f32, y: f32) -> Instance {
     Instance {
@@ -331,4 +335,196 @@ fn reclamation_entry_points_exist_across_native_and_wasm32() {
         crate::Renderer::prune_images;
     let _sync_outlines: fn(&mut crate::Renderer, u32) = crate::Renderer::sync_outline_used_rows;
     let _sync_atlas: fn(&mut crate::Renderer, &dyn crate::GlyphAtlas) = crate::Renderer::sync_atlas_used_rows;
+}
+
+fn sample_shadow_stamp() -> ShadowPrefixStamp {
+    ShadowPrefixStamp {
+        device_key: DeviceKey::next(),
+        buffer_gen: 3,
+        buffer_size: (32_768 * size_of::<Instance>()) as u64,
+        buffer_capacity: 32_768,
+        stream_gen: 11,
+        atlas_resets: 2,
+        atlas_binding_gen: 5,
+        atlas_page_count: 1,
+        atlas_structural_gen: 9,
+        lcd_frame: false,
+        text_emit_key: 0xABCD_1234,
+        image_epoch: 4,
+        scale_bits: 2.0f32.to_bits(),
+        paint_vp_bits: [800.0f32.to_bits(), 600.0f32.to_bits()],
+        target_viewport: (800, 600),
+        srgb_mode: (true, true, [0.0f32.to_bits(), 0.0f32.to_bits()]),
+        nonlayered: true,
+        has_effect_or_backdrop: false,
+    }
+}
+
+fn set_shadow_len(uploads: &mut Uploads, len: usize) {
+    let Baseline::Shadow { instances, .. } = &mut uploads.baseline else {
+        panic!("expected active Baseline::Shadow");
+    };
+    if len <= instances.len() {
+        instances.truncate(len);
+    } else {
+        let start = instances.len();
+        instances.reserve_exact(len - start);
+        for i in start..len {
+            instances.push(rect_inst((i % 64) as f32, (i / 64) as f32));
+        }
+    }
+}
+
+#[test]
+fn active_shadow_hysteresis_shrinks_on_64th_small_frame_preserving_baseline_and_gauge() {
+    assert_eq!(SHADOW_SHRINK_FRAMES, 64);
+    assert_eq!(SHADOW_SHRINK_MIN_CAP, 2_048);
+
+    let mut uploads = Uploads::default();
+    let mut vec = Vec::with_capacity(32_768);
+    for i in 0..32_768 {
+        vec.push(rect_inst((i % 128) as f32, (i / 128) as f32));
+    }
+    vec.truncate(640);
+    let expected = vec.clone();
+    let stamp = sample_shadow_stamp();
+    uploads.baseline = Baseline::shadow(vec, Some(42));
+    uploads.shadow_stamp = Some(stamp);
+    let gen_before = uploads.buffer_gen;
+    let seq_before = uploads.prepare_seq;
+    let peak_cap = uploads.shadow_capacity();
+    assert!(peak_cap >= 32_768);
+    uploads.sync_gauge();
+    let gauge_before = uploads.gauge.bytes();
+
+    // 63 consecutive small active frames after a 32,768-instance peak must not shrink yet.
+    for frame in 1..SHADOW_SHRINK_FRAMES {
+        assert!(
+            !uploads.record_shadow_usage(expected.len()),
+            "frame {frame} must not shrink before {SHADOW_SHRINK_FRAMES} consecutive small frames",
+        );
+        assert_eq!(uploads.shadow_capacity(), peak_cap);
+        assert_eq!(uploads.shadow_stamp, Some(stamp));
+        if procwatch::gauges_enabled() {
+            assert_eq!(uploads.gauge.bytes(), gauge_before);
+        }
+    }
+
+    // The 64th consecutive small frame shrinks in place toward (640 * 2).max(1_024) = 1_280,
+    // preserving held contents, held_paint, shadow_stamp, and updating the heap gauge.
+    assert!(uploads.record_shadow_usage(expected.len()));
+    let shrunk_cap = uploads.shadow_capacity();
+    assert!(
+        (1_280..=2_048).contains(&shrunk_cap),
+        "shrunk shadow cap should land near 1,280 (<= 2,048), got {shrunk_cap}",
+    );
+    match &uploads.baseline {
+        Baseline::Shadow {
+            instances,
+            held_paint,
+            ..
+        } => {
+            assert_eq!(*held_paint, Some(42));
+            assert_eq!(instances.len(), expected.len());
+            assert!(same(instances, &expected));
+        }
+        _ => panic!("hysteresis shrink must preserve Baseline::Shadow"),
+    }
+    assert_eq!(uploads.shadow_stamp, Some(stamp));
+    assert_eq!(uploads.buffer_gen, gen_before);
+    assert_eq!(uploads.prepare_seq, seq_before);
+    assert_eq!((uploads.shadow_small_frames, uploads.shadow_small_peak), (0, 0));
+    if procwatch::gauges_enabled() {
+        let expected_bytes = shrunk_cap * size_of::<Instance>() + uploads.occlusion.heap_bytes();
+        assert_eq!(uploads.gauge.bytes(), expected_bytes);
+        assert!(uploads.gauge.bytes() < gauge_before);
+    }
+
+    // Steady-state small frames must not oscillate or re-shrink.
+    for _ in 0..(SHADOW_SHRINK_FRAMES as usize * 2) {
+        assert!(!uploads.record_shadow_usage(expected.len()));
+        assert_eq!(uploads.shadow_capacity(), shrunk_cap);
+    }
+}
+
+#[test]
+fn active_shadow_hysteresis_tracks_window_peak_resets_on_boundary_and_respects_floor() {
+    let mut uploads = Uploads::default();
+    let mut vec = Vec::with_capacity(32_768);
+    for i in 0..1_000 {
+        vec.push(rect_inst((i % 64) as f32, (i / 64) as f32));
+    }
+    uploads.baseline = Baseline::shadow(vec, Some(7));
+    let peak_cap = uploads.shadow_capacity();
+
+    // 63 small frames followed by an exact 1/4-capacity frame reset the streak without shrinking.
+    for _ in 1..SHADOW_SHRINK_FRAMES {
+        assert!(!uploads.record_shadow_usage(1_000));
+    }
+    let quarter = peak_cap.div_ceil(4);
+    set_shadow_len(&mut uploads, quarter);
+    assert!(!uploads.record_shadow_usage(quarter));
+    assert_eq!(uploads.shadow_capacity(), peak_cap);
+    assert_eq!((uploads.shadow_small_frames, uploads.shadow_small_peak), (0, 0));
+
+    // A full 64-frame streak with a 2,000-instance peak targets (2,000 * 2).max(1,024) = 4,000
+    // and stays idle afterward without oscillating at 2,000.
+    set_shadow_len(&mut uploads, 2_000);
+    assert!(!uploads.record_shadow_usage(2_000));
+    set_shadow_len(&mut uploads, 1_000);
+    for _ in 2..SHADOW_SHRINK_FRAMES {
+        assert!(!uploads.record_shadow_usage(1_000));
+        assert_eq!(uploads.shadow_capacity(), peak_cap);
+    }
+    assert!(uploads.record_shadow_usage(1_000));
+    let mid_cap = uploads.shadow_capacity();
+    assert!(
+        (4_000..8_000).contains(&mid_cap),
+        "expected cap in [4_000, 8_000) for window peak 2,000, got {mid_cap}",
+    );
+    set_shadow_len(&mut uploads, 2_000);
+    for _ in 0..SHADOW_SHRINK_FRAMES {
+        assert!(!uploads.record_shadow_usage(2_000));
+    }
+    assert_eq!(uploads.shadow_capacity(), mid_cap);
+
+    // A tiny active scene after a peak respects the 1,024-slot floor, and capacity <= 2,048 stays
+    // untouched.
+    let mut tiny = Vec::with_capacity(32_768);
+    tiny.resize(64, rect_inst(1.0, 2.0));
+    uploads.baseline = Baseline::shadow(tiny, None);
+    uploads.reset_shadow_hysteresis();
+    for _ in 1..SHADOW_SHRINK_FRAMES {
+        assert!(!uploads.record_shadow_usage(64));
+    }
+    assert!(uploads.record_shadow_usage(64));
+    let floor_cap = uploads.shadow_capacity();
+    assert!(
+        (1_024..=SHADOW_SHRINK_MIN_CAP).contains(&floor_cap),
+        "tiny scene must shrink to [1_024, {SHADOW_SHRINK_MIN_CAP}], got {floor_cap}",
+    );
+    for _ in 0..SHADOW_SHRINK_FRAMES {
+        assert!(!uploads.record_shadow_usage(64));
+    }
+    assert_eq!(uploads.shadow_capacity(), floor_cap);
+
+    // Non-oversized cap at the exact SHADOW_SHRINK_MIN_CAP threshold never shrinks, and
+    // forget_instances clears any in-progress streak.
+    let mut at_min = Vec::with_capacity(SHADOW_SHRINK_MIN_CAP);
+    at_min.resize(64, rect_inst(1.0, 2.0));
+    if at_min.capacity() == SHADOW_SHRINK_MIN_CAP {
+        uploads.baseline = Baseline::shadow(at_min, None);
+        for _ in 0..=SHADOW_SHRINK_FRAMES {
+            assert!(!uploads.record_shadow_usage(64));
+        }
+        assert_eq!(uploads.shadow_capacity(), SHADOW_SHRINK_MIN_CAP);
+    }
+
+    let mut pending = Vec::with_capacity(32_768);
+    pending.resize(64, rect_inst(0.0, 0.0));
+    uploads.baseline = Baseline::shadow(pending, Some(1));
+    assert!(!uploads.record_shadow_usage(64));
+    assert_eq!((uploads.shadow_small_frames, uploads.shadow_small_peak), (1, 64));
+    uploads.forget_instances();
+    assert_eq!((uploads.shadow_small_frames, uploads.shadow_small_peak), (0, 0));
 }
