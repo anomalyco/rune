@@ -798,8 +798,8 @@ minify_bindgen_js() {
     fi
     local f tmp
     for f in ${files[@]+"${files[@]}"}; do
-        tmp="${f}.min.js"
-        esbuild "$f" --minify --loader=js --outfile="$tmp" || { rm -f "$tmp"; return 1; }
+        tmp="$(mktemp "$(dirname -- "$f")/.rune-min-XXXXXX")" || return 1
+        esbuild "$f" --minify --outfile="$tmp" || { rm -f "$tmp"; return 1; }
         mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
     done
 }

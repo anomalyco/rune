@@ -3503,16 +3503,22 @@ printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
             `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${toPosix(esbuildLog)}"
-in_file=$1
-shift
+in_file=
 out_file=
+loader_no_ext=false
 while (($#)); do
     case "$1" in
         --outfile=*) out_file="\${1#--outfile=}"; shift ;;
         --bundle) echo "unexpected --bundle flag" >&2; exit 9 ;;
-        *) shift ;;
+        --loader=*) loader_no_ext=true; shift ;;
+        -*) shift ;;
+        *) in_file=$1; shift ;;
     esac
 done
+if $loader_no_ext && [[ -n $in_file ]]; then
+    echo 'X [ERROR] "loader" without extension only applies when reading from stdin' >&2
+    exit 1
+fi
 sed -e '/^\\/\\//d' -e 's/  */ /g' "$in_file" > "$out_file"
 `,
         );
@@ -3538,6 +3544,8 @@ sed -e '/^\\/\\//d' -e 's/  */ /g' "$in_file" > "$out_file"
         for (const call of calls) {
             assert.match(call, /--minify\b/);
             assert.ok(!call.includes('--bundle'), `esbuild must run per-file without --bundle: ${call}`);
+            assert.ok(!/(?:^|\s)--loader=/.test(call), `esbuild must not pass --loader=<name> for file inputs: ${call}`);
+            assert.match(call, /(?:^|\s)--outfile=.*[/\\]\.rune-min-[A-Za-z0-9_-]{6}$/, `esbuild must write to a unique temp file: ${call}`);
         }
         const defaultSnipDirs = readdirSync(join(defaultOut, 'snippets'));
         const minSnipDirs = readdirSync(join(minOut, 'snippets'));
@@ -3552,10 +3560,14 @@ sed -e '/^\\/\\//d' -e 's/  */ /g' "$in_file" > "$out_file"
         assert.ok(minApp.includes(`./snippets/${minSnipDirs[0]}/bridge.js`), minApp);
         const minSnip = readFileSync(join(minOut, 'snippets', minSnipDirs[0], 'bridge.js'), 'utf8');
         assert.ok(!minSnip.includes('// snippet comment'), minSnip);
-        assert.equal(
-            existsSync(join(minOut, 'snippets', minSnipDirs[0], 'bridge.js.min.js')),
-            false,
-            'temporary .min.js files must not remain in output',
+        assert.deepEqual(
+            readdirSync(join(minOut, 'snippets', minSnipDirs[0])),
+            ['bridge.js'],
+            'temporary minification files must not remain in snippet output',
+        );
+        assert.ok(
+            !readdirSync(minOut).some((name) => name.startsWith('.rune-min-') || name.endsWith('.min.js')),
+            'temporary minification files must not remain in output root',
         );
 
         // 3. --size without esbuild on PATH skips JS minification with a clear note and succeeds.
