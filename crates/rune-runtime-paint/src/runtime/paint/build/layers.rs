@@ -332,10 +332,26 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         let blend_mode_isolate = !own_blend_mode.is_normal() && outer_node_layer.is_none();
         let shader_isolate = has_own_shader && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
         *isolate |= open_cache || rounded_isolate || shader_isolate || blend_mode_isolate;
-        let (soft_fade_isolate, text_fade_isolate) = if visible && effective_opacity > 0.001
-            && (fade[0].to_bits() | fade[1].to_bits() | fade[2].to_bits() | fade[3].to_bits()) != 0
-        {
-            self.check_soft_fade_isolate_cold(i, r, r_exact, w, h, sc, pmod.group, next, *clip, *fade, *fade_origin)
+        let (soft_fade_isolate, text_fade_isolate) = if visible && effective_opacity > 0.001 {
+            if spatial::has_nonzero_fade(*fade) {
+                self.check_soft_fade_isolate_cold(i, r, r_exact, w, h, sc, pmod.group, next, *clip, *fade, *fade_origin)
+            } else if !self.paint.spatial.needs_retry && self.paint.spatial.has_open() {
+                let cur_sid = self.paint.spatial.cur_sid();
+                if self.paint.spatial.has_soft_fade(cur_sid)
+                    && let Some((off, sp_clip, sp_fade, sp_origin)) = self.paint.spatial.active_fade_window(cur_sid)
+                {
+                    let wr = [r[0] + off[0], r[1] + off[1], r[2] + off[0], r[3] + off[1]];
+                    let wr_exact = [r_exact[0] + off[0], r_exact[1] + off[1], r_exact[2] + off[0], r_exact[3] + off[1]];
+                    let wclip = intersect(sp_clip, spatial::translate_clip(*clip, off));
+                    let (sf, tf) = self.check_soft_fade_isolate_cold(
+                        i, wr, wr_exact, w, h, sc, pmod.group, next, wclip, sp_fade, sp_origin,
+                    );
+                    if sf || tf { self.spill_active_spatial(); }
+                }
+                (false, false)
+            } else {
+                (false, false)
+            }
         } else {
             (false, false)
         };

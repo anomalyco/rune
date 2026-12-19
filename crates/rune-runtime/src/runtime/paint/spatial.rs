@@ -25,6 +25,8 @@ use crate::runtime::scroll::sticky;
 #[doc(hidden)] pub const SPATIAL_NODES_ENV: &str = "RUNE_SPATIAL_NODES";
 const OPEN_EDGE: f32 = 1e6 - 1.0;
 const MAX_FADE_CHAIN_DEPTH: u8 = 4;
+const SPILL_INITIAL_TTL: u16 = 60;
+const SPILL_MAX_TTL: u16 = 240;
 
 #[cfg(any(test, feature = "test-helpers"))]
 rune_core::tls::thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
@@ -77,9 +79,11 @@ rune_core::tls::thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Optio
     #[doc(hidden)] pub scroll_axes: [bool; 2], #[doc(hidden)] pub anc_scroll: [bool; 2],
     #[doc(hidden)] pub has_edge_fade: bool, #[doc(hidden)] pub has_soft_fade: bool,
     #[doc(hidden)] pub has_potential_fade: bool, #[doc(hidden)] pub has_active_growth: bool,
-    #[doc(hidden)] pub snap_int: [bool; 2], #[doc(hidden)] pub max_chain_depth: u8,
-    /// Relative translation `[dx, dy]` (points, `f64`), snap phase (px, `f64`), and rigid glide corr (px, `f32`).
-    #[doc(hidden)] pub offset_pt: [f64; 2], #[doc(hidden)] pub snap_phase_px: [f64; 2], #[doc(hidden)] pub rigid_corr_px: [f32; 2],
+    #[doc(hidden)] pub snap_int: [bool; 2], #[doc(hidden)] pub outline_glide: bool, #[doc(hidden)] pub max_chain_depth: u8,
+    /// Relative translation `[dx, dy]` (points, `f64`), inherited pre-scroll rigid origin (points, `f32`),
+    /// snap phase (px, `f64`), and rigid glide corr (px, `f32`).
+    #[doc(hidden)] pub offset_pt: [f64; 2], #[doc(hidden)] pub pre_rigid_pt: [f32; 2],
+    #[doc(hidden)] pub snap_phase_px: [f64; 2], #[doc(hidden)] pub rigid_corr_px: [f32; 2],
     #[doc(hidden)] pub local_clip_px: [f32; 4], #[doc(hidden)] pub own_bounds_px: [f32; 4],
     #[doc(hidden)] pub authored_fade_pt: [f32; 4],
     #[doc(hidden)] pub outer_fade: ([f32; 4], [f32; 4]), #[doc(hidden)] pub fade: ([f32; 4], [f32; 4]),
@@ -94,8 +98,9 @@ impl SpatialEntry {
         parent: 0, node_id: NodeId(0), node_idx: 0, is_sticky: false, scroll_axes: [false; 2],
         has_scroll_y_state: false, pixel_locked_y: false, anc_scroll: [false; 2], has_edge_fade: false,
         has_soft_fade: false, has_potential_fade: false, has_active_growth: false,
-        snap_int: [true; 2], max_chain_depth: 0, offset_pt: [0.0; 2], snap_phase_px: [0.0; 2],
-        rigid_corr_px: [0.0; 2], local_clip_px: NO_CLIP, own_bounds_px: NO_CLIP,
+        snap_int: [true; 2], outline_glide: false, max_chain_depth: 0, offset_pt: [0.0; 2],
+        pre_rigid_pt: [0.0; 2], snap_phase_px: [0.0; 2], rigid_corr_px: [0.0; 2],
+        local_clip_px: NO_CLIP, own_bounds_px: NO_CLIP,
         authored_fade_pt: [0.0; 4], outer_fade: ([0.0; 4], NO_CLIP), fade: ([0.0; 4], NO_CLIP),
         round_clip: None, presented_bottom_pt: 0.0, opacity: 1.0, flags: 0,
         populated_local_rect: [0.0; 4], cull_local_rect: [0.0; 4], sticky: None,
@@ -132,14 +137,33 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub digest: [u8; 32],
 }
 
+/// Prior-frame scope window and outline-glide mode cached for sticky cull hysteresis and `PaintKeep`.
+#[derive(Clone, Copy, PartialEq)]
+#[doc(hidden)] pub struct PrevSpatialScope {
+    #[doc(hidden)] pub node_id: NodeId,
+    #[doc(hidden)] pub is_sticky: bool,
+    #[doc(hidden)] pub outline_glide: bool,
+    #[doc(hidden)] pub populated_local_rect: [f32; 4],
+    #[doc(hidden)] pub cull_local_rect: [f32; 4],
+}
+
+/// Spill cooldown entry suppressing repeated open-and-retry passes across consecutive commits.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)] pub struct SpilledScope {
+    #[doc(hidden)] pub id: NodeId,
+    #[doc(hidden)] pub ttl: u16,
+    #[doc(hidden)] pub backoff: u16,
+}
+
 /// Per-frame CPU spatial hierarchy and flattened GPU/CPU [`SpatialNode`] uniform table.
 #[derive(Default)]
 #[doc(hidden)] pub struct SpatialTree {
     #[doc(hidden)] pub nodes: Vec<SpatialNode>, #[doc(hidden)] pub entries: Vec<SpatialEntry>,
-    #[doc(hidden)] pub active_stack: Vec<(usize, u16)>, #[doc(hidden)] pub prev_scopes: Vec<(NodeId, [f32; 4])>,
+    #[doc(hidden)] pub active_stack: Vec<(usize, u16)>, #[doc(hidden)] pub prev_scopes: Vec<PrevSpatialScope>,
     #[doc(hidden)] pub prev_node_sid: Vec<u16>, #[doc(hidden)] pub cur_node_sid: Vec<u16>,
-    #[doc(hidden)] pub spilled_nodes: Vec<NodeId>, #[doc(hidden)] pub spilled_gen: u64,
+    #[doc(hidden)] pub spilled_nodes: Vec<SpilledScope>, #[doc(hidden)] pub spilled_gen: u64,
     #[doc(hidden)] pub draw_chunks: Vec<DrawChunk>, #[doc(hidden)] pub prev_draw_chunks: Vec<PrevDrawChunk>,
+    #[doc(hidden)] pub prev_draw_chunks_scratch: Vec<PrevDrawChunk>,
     #[doc(hidden)] pub draw_chunks_stamp: (u64, u64, u64, usize), #[doc(hidden)] pub next_chunk_rev: u64,
     #[doc(hidden)] pub has_layer_effects_in_chunks: bool,
     #[doc(hidden)] pub frame_vp: [f32; 4], #[doc(hidden)] pub frame_enabled: bool,
@@ -155,7 +179,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.entries.is_empty() && self.active_stack.is_empty() && self.cur_node_sid.is_empty() && self.draw_chunks.is_empty() }
     #[inline(always)] #[doc(hidden)] pub fn draw_chunks(&self) -> &[DrawChunk] { if self.nodes.len() > 1 { &self.draw_chunks } else { &[] } }
     #[inline(always)] #[doc(hidden)] pub fn is_chunks_valid_for(&self, stamp: (u64, u64, u64, usize)) -> bool { self.nodes.len() > 1 && !self.draw_chunks.is_empty() && self.draw_chunks_stamp == stamp }
-    #[inline(always)] #[doc(hidden)] pub fn clear_draw_chunks(&mut self, clear_prev: bool) { self.draw_chunks.clear(); self.draw_chunks_stamp = (0, 0, 0, 0); self.has_layer_effects_in_chunks = false; if clear_prev { self.prev_draw_chunks.clear(); } }
+    #[inline(always)] #[doc(hidden)] pub fn clear_draw_chunks(&mut self, clear_prev: bool) { self.draw_chunks.clear(); self.draw_chunks_stamp = (0, 0, 0, 0); self.has_layer_effects_in_chunks = false; if clear_prev { self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); } }
     #[inline(always)] #[doc(hidden)] pub fn is_active(&self) -> bool { self.nodes.len() > 1 }
     #[inline(always)] #[doc(hidden)] pub fn is_active_entries(&self) -> bool { self.entries.len() > 1 }
     #[inline(always)] #[doc(hidden)] pub fn has_open(&self) -> bool { !self.active_stack.is_empty() }
@@ -163,13 +187,34 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn can_push(&self) -> bool { self.entries.len() < MAX_SPATIAL_NODES }
     #[inline(always)] #[doc(hidden)] pub fn is_owner_of_top(&self, idx: usize) -> bool { self.active_stack.last().is_some_and(|&(o, _)| o == idx) }
     #[inline(always)] #[doc(hidden)] pub fn current_is_sticky(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.is_sticky) }
-    #[inline(always)] #[doc(hidden)] pub fn is_spilled(&self, id: NodeId) -> bool { self.spilled_nodes.contains(&id) }
+    #[inline(always)] #[doc(hidden)] pub fn cur_outline_glide(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.outline_glide) }
+    #[inline(always)] #[doc(hidden)] pub fn is_spilled(&self, id: NodeId) -> bool { self.spilled_nodes.iter().any(|s| s.id == id && s.ttl > 0) }
     #[inline(always)] #[doc(hidden)] pub fn content_hash(&self) -> u64 { if self.nodes.len() > 1 { self.content_hash } else { 0 } }
     #[inline(always)] #[doc(hidden)] pub fn has_soft_fade(&self, sid: u16) -> bool { self.entries.get(usize::from(sid)).is_some_and(|e| e.has_soft_fade) }
     #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { self.prev_node_sid.get(o).copied().unwrap_or(0) }
     #[inline(always)] #[doc(hidden)] pub fn cur_sid_of(&self, i: usize) -> u16 { self.cur_node_sid.get(i).copied().unwrap_or(0) }
     #[inline] #[doc(hidden)] pub fn sticky_owner_parent(&self, sid: u16, i: usize) -> Option<u16> {
         self.entries.get(usize::from(sid)).filter(|e| e.is_sticky && e.node_idx == i).map(|e| e.parent)
+    }
+    /// Returns `(node_offset, win_clip, fade, win_fade_origin)` when active scope `sid` owns or
+    /// inherits a non-zero soft fade (walking through sticky/nested ancestors).
+    #[inline] #[doc(hidden)] pub fn active_fade_window(&self, sid: u16) -> Option<([f32; 2], [f32; 4], [f32; 4], [f32; 4])> {
+        let s_idx = usize::from(sid);
+        let cur_node = self.nodes.get(s_idx)?;
+        let mut cur = s_idx;
+        let mut win_clip = cur_node.clip;
+        while cur != 0 {
+            let e = self.entries.get(cur)?;
+            win_clip = intersect(win_clip, self.nodes.get(cur)?.clip);
+            if !e.is_sticky && has_nonzero_fade(e.fade.0) {
+                let p_off = self.nodes.get(usize::from(e.parent)).map_or([0.0; 2], |p| p.offset);
+                return Some((cur_node.offset, win_clip, e.fade.0, translate_clip(e.fade.1, p_off)));
+            }
+            let next = usize::from(e.parent);
+            if next >= cur { break; }
+            cur = next;
+        }
+        None
     }
     #[inline] #[doc(hidden)] pub fn scroll_scope_owned_by(&self, i: usize) -> u16 {
         self.entries.iter().enumerate().skip(1).find_map(|(sid, e)| (!e.is_sticky && e.node_idx == i).then_some(sid as u16)).unwrap_or(0)
@@ -206,7 +251,7 @@ impl SpatialTree {
         if self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return false; }
         if cur_sid == 0 { return true; }
         match (self.entries.get(usize::from(cur_sid)), self.prev_scopes.get(usize::from(cur_sid))) {
-            (Some(e), Some(&(pid, pc))) => pid == e.node_id && pc.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
+            (Some(e), Some(ps)) => ps.node_id == e.node_id && ps.is_sticky == e.is_sticky && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
             _ => false,
         }
     }
@@ -217,22 +262,46 @@ impl SpatialTree {
         if !retry {
             (self.retry_count, self.prev_had_spatial) = (0, self.entries.len() > 1);
             if self.prev_had_spatial {
-                self.prev_scopes.extend(self.entries.iter().map(|e| (e.node_id, e.cull_local_rect)));
+                self.prev_scopes.extend(self.entries.iter().map(|e| PrevSpatialScope {
+                    node_id: e.node_id, is_sticky: e.is_sticky, outline_glide: e.outline_glide,
+                    populated_local_rect: e.populated_local_rect, cull_local_rect: e.cull_local_rect,
+                }));
                 swap(&mut self.prev_node_sid, &mut self.cur_node_sid);
-            } else { self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); }
-            if self.spilled_gen != nodes_gen { self.spilled_nodes.clear(); self.spilled_gen = nodes_gen; }
+            } else { self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); }
+            if self.spilled_gen != nodes_gen {
+                self.spilled_gen = nodes_gen;
+                self.spilled_nodes.retain_mut(|s| {
+                    if s.ttl == 0 { return false; }
+                    s.ttl -= 1;
+                    true
+                });
+            }
         }
         self.cur_node_sid.clear(); self.nodes.clear(); self.entries.clear(); self.active_stack.clear(); self.scratch.clear();
         self.clear_draw_chunks(false);
         (self.frame_vp, self.frame_enabled, self.needs_retry, self.pure_scroll_stamp, self.content_hash) = (vp, allow, false, None, 0);
     }
 
+    /// Records scrollport `id` as spilled (doubling its cooldown on immediate re-spill after a
+    /// re-probe). Returns `true` when `id` newly enters an active spill cooldown.
+    #[inline] #[doc(hidden)] pub fn record_spilled(&mut self, id: NodeId) -> bool {
+        if let Some(s) = self.spilled_nodes.iter_mut().find(|s| s.id == id) {
+            if s.ttl > 0 { return false; }
+            s.backoff = s.backoff.saturating_mul(2).clamp(SPILL_INITIAL_TTL, SPILL_MAX_TTL);
+            s.ttl = s.backoff;
+            return true;
+        }
+        self.spilled_nodes.push(SpilledScope { id, ttl: SPILL_INITIAL_TTL, backoff: SPILL_INITIAL_TTL });
+        true
+    }
+
     /// Records every currently open scrollport in `spilled_nodes` and requests a retry pass.
     #[doc(hidden)] pub fn mark_active_spilled(&mut self) {
         let mut added = false;
-        for &(_, sid) in &self.active_stack {
-            if let Some(e) = self.entries.get(usize::from(sid)) && !e.is_sticky && !self.spilled_nodes.contains(&e.node_id) {
-                self.spilled_nodes.push(e.node_id);
+        for idx in 0..self.active_stack.len() {
+            let sid = usize::from(self.active_stack[idx].1);
+            let node_id = self.entries.get(sid).filter(|e| !e.is_sticky).map(|e| e.node_id);
+            if let Some(id) = node_id && self.record_spilled(id) {
                 added = true;
             }
         }
@@ -242,7 +311,7 @@ impl SpatialTree {
 
     #[doc(hidden)] pub fn clear(&mut self) {
         self.begin_pass(true, [0.0; 4], self.spilled_gen, false);
-        self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_had_spatial = false; self.retry_count = 0;
+        self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_had_spatial = false; self.retry_count = 0;
     }
 
     /// Appends `entry` (lazily seeding slot `0`), flattens it against its parent, and records its
@@ -276,11 +345,29 @@ impl SpatialTree {
         let vw = self.scratch[sid].vis_win;
         let (pop, cull) = if vw[2] > vw[0] && vw[3] > vw[1] {
             let off = self.nodes[sid].offset;
+            let vis = [vw[0] - off[0], vw[1] - off[1], vw[2] - off[0], vw[3] - off[1]];
             let pad = |span: f32, on: bool| if on { (span * 0.5).max(32.0 * scale).min(2048.0 * scale) } else { 0.0 };
             let (px, py) = (pad(vw[2] - vw[0], entry.anc_scroll[0]), pad(vw[3] - vw[1], entry.anc_scroll[1]));
-            let (mx, my) = (if entry.anc_scroll[0] { 2.0 } else { 0.0 }, if entry.anc_scroll[1] { 2.0 } else { 0.0 });
-            let pop = [vw[0] - off[0] - px, vw[1] - off[1] - py, vw[2] - off[0] + px, vw[3] - off[1] + py];
-            (pop, [pop[0] - mx, pop[1] - my, pop[2] + mx, pop[3] + my])
+            let prev_hit = self.prev_scopes.get(sid)
+                .filter(|ps| ps.node_id == entry.node_id && ps.is_sticky == entry.is_sticky)
+                .or_else(|| self.prev_scopes.iter().skip(1).find(|ps| ps.node_id == entry.node_id && ps.is_sticky == entry.is_sticky))
+                .copied()
+                .filter(|ps| {
+                    let pp = ps.populated_local_rect;
+                    pp[2] > pp[0] && pp[3] > pp[1]
+                        && vis[0] >= pp[0] && vis[1] >= pp[1] && vis[2] <= pp[2] && vis[3] <= pp[3]
+                        && (pp[2] - pp[0]) <= (vw[2] - vw[0]) + px * 3.0 + 8.0
+                        && (pp[3] - pp[1]) <= (vw[3] - vw[1]) + py * 3.0 + 8.0
+                        && (entry.anc_scroll[0] || (pp[0].to_bits() == vis[0].to_bits() && pp[2].to_bits() == vis[2].to_bits()))
+                        && (entry.anc_scroll[1] || (pp[1].to_bits() == vis[1].to_bits() && pp[3].to_bits() == vis[3].to_bits()))
+                });
+            if let Some(ps) = prev_hit {
+                (ps.populated_local_rect, ps.cull_local_rect)
+            } else {
+                let (mx, my) = (if entry.anc_scroll[0] { 2.0 } else { 0.0 }, if entry.anc_scroll[1] { 2.0 } else { 0.0 });
+                let pop = [vis[0] - px, vis[1] - py, vis[2] + px, vis[3] + py];
+                (pop, [pop[0] - mx, pop[1] - my, pop[2] + mx, pop[3] + my])
+            }
         } else { ([0.0; 4], [0.0; 4]) };
         (self.entries[sid].populated_local_rect, self.entries[sid].cull_local_rect) = (pop, cull);
         Some(sid as u16)
@@ -377,7 +464,7 @@ impl SpatialTree {
         #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
         vb(&self.nodes) + vb(&self.entries) + vb(&self.active_stack) + vb(&self.prev_scopes)
             + vb(&self.prev_node_sid) + vb(&self.cur_node_sid) + vb(&self.spilled_nodes) + vb(&self.scratch)
-            + vb(&self.draw_chunks) + vb(&self.prev_draw_chunks)
+            + vb(&self.draw_chunks) + vb(&self.prev_draw_chunks) + vb(&self.prev_draw_chunks_scratch)
     }
 
     /// Trims transient scratch buffers on rest while keeping live `nodes` / `entries` intact.
@@ -390,13 +477,13 @@ impl SpatialTree {
         if idle_rest {
             (self.prev_scopes, self.prev_node_sid) = (Vec::new(), Vec::new());
             if self.spilled_nodes.is_empty() { self.spilled_nodes = Vec::new(); } else { self.spilled_nodes.shrink_to_fit(); }
-            self.prev_draw_chunks = Vec::new(); self.draw_chunks.shrink_to_fit();
+            (self.prev_draw_chunks, self.prev_draw_chunks_scratch) = (Vec::new(), Vec::new()); self.draw_chunks.shrink_to_fit();
             self.nodes.shrink_to_fit(); self.entries.shrink_to_fit(); self.cur_node_sid.shrink_to_fit();
         } else {
             shrink_live_vec(&mut self.nodes, 8, false); shrink_live_vec(&mut self.entries, 8, false);
             shrink_live_vec(&mut self.prev_scopes, 8, false); shrink_live_vec(&mut self.prev_node_sid, 64, false);
             shrink_live_vec(&mut self.cur_node_sid, 64, false);
-            shrink_live_vec(&mut self.draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks, 8, false);
+            shrink_live_vec(&mut self.draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks_scratch, 8, false);
         }
     }
 
@@ -428,7 +515,7 @@ fn eval_sticky(st: &SpatialSticky, p_off_pt: [f64; 2], slots: &[FlattenSlot]) ->
     (if snap_int { round(q) } else { q + rigid_corr }) + 0.0
 }
 
-#[inline(always)] fn translate_clip(clip: [f32; 4], offset: [f32; 2]) -> [f32; 4] {
+#[inline(always)] #[doc(hidden)] pub fn translate_clip(clip: [f32; 4], offset: [f32; 2]) -> [f32; 4] {
     if offset == [0.0, 0.0] { return clip; }
     let sh = |e: f32, d: f32, open: f32| if e.abs() >= OPEN_EDGE { open } else { e + d };
     [sh(clip[0], offset[0], NO_CLIP[0]), sh(clip[1], offset[1], NO_CLIP[1]), sh(clip[2], offset[0], NO_CLIP[2]), sh(clip[3], offset[1], NO_CLIP[3])]

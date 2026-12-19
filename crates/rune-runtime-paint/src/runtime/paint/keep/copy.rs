@@ -360,7 +360,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 }
                 return None;
             }
-            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
+            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 && !(self.paint.spatial.cur_outline_glide() && self.text.draws_outline_glides()) {
                 let s = self.env.scale;
                 let rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
                 let ry = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);

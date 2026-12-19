@@ -54,8 +54,9 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
     let instances = &rt.instances;
     let sp = &mut rt.paint.spatial;
     let mut prev = std::mem::take(&mut sp.prev_draw_chunks);
+    let mut next_prev = std::mem::take(&mut sp.prev_draw_chunks_scratch);
+    next_prev.clear();
     sp.draw_chunks.clear();
-    let mut next_prev = Vec::with_capacity(prev.capacity().max(4));
     let mut ordinals = [0u32; MAX_SPATIAL_NODES];
 
     let mut start = 0usize;
@@ -68,8 +69,9 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
             sp.draw_chunks.clear();
             sp.draw_chunks_stamp = (0, 0, 0, 0);
             sp.has_layer_effects_in_chunks = true;
-            sp.prev_draw_chunks = prev;
-            sp.prev_draw_chunks.clear();
+            prev.clear();
+            next_prev.clear();
+            (sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = (prev, next_prev);
             return;
         }
         let sid = first.spatial_id();
@@ -78,8 +80,9 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
             sp.draw_chunks.clear();
             sp.draw_chunks_stamp = (0, 0, 0, 0);
             sp.has_layer_effects_in_chunks = false;
-            sp.prev_draw_chunks = prev;
-            sp.prev_draw_chunks.clear();
+            prev.clear();
+            next_prev.clear();
+            (sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = (prev, next_prev);
             return;
         }
         let mut end = start + 1;
@@ -92,8 +95,9 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
                 sp.draw_chunks.clear();
                 sp.draw_chunks_stamp = (0, 0, 0, 0);
                 sp.has_layer_effects_in_chunks = true;
-                sp.prev_draw_chunks = prev;
-                sp.prev_draw_chunks.clear();
+                prev.clear();
+                next_prev.clear();
+                (sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = (prev, next_prev);
                 return;
             }
             if inst.spatial_id() != sid {
@@ -143,7 +147,7 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
     }
 
     prev.clear();
-    sp.prev_draw_chunks = next_prev;
+    (sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = (next_prev, prev);
     sp.draw_chunks_stamp = stamp;
     sp.has_layer_effects_in_chunks = false;
 }

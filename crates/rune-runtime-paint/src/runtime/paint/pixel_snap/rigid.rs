@@ -58,6 +58,19 @@ enum RigidPhase {
     },
 }
 
+/// Snapshot of scalar per-frame [`Glides`] fields for rollback on speculative spatial pure-scroll.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct RigidFrameSnap {
+    frame: u32,
+    t: f64,
+    size: [f32; 2],
+    easing: bool,
+    snapped_y_this_frame: bool,
+    settled: bool,
+    reduced_motion: bool,
+    cpu_integer_rigid: bool,
+}
+
 /// Per-rigid-owner (scroll viewport or growth stack) continuous sub-pixel correction state.
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct RigidTrack {
@@ -567,6 +580,44 @@ impl Glides {
             .or_insert_with(|| RigidTrack::new(raw, rest_corr, [RigidPhase::Rest; 2], frame));
         if snapped_y {
             self.snapped_y_this_frame = true;
+        }
+    }
+
+    /// Advances only the scalar frame fields needed by `step_node_rigid_glide` during a spatial
+    /// pure-scroll attempt, returning a snapshot for [`Self::restore_rigid_frame`] on fallback.
+    #[inline]
+    #[doc(hidden)] pub fn begin_rigid_frame(&mut self, t: f64, size: [f32; 2], settled: bool, reduced_motion: bool, cpu_integer_rigid: bool) -> RigidFrameSnap {
+        let snap = RigidFrameSnap {
+            frame: self.frame, t: self.t, size: self.size, easing: self.easing,
+            snapped_y_this_frame: self.snapped_y_this_frame, settled: self.settled,
+            reduced_motion: self.reduced_motion, cpu_integer_rigid: self.cpu_integer_rigid,
+        };
+        self.frame = self.frame.wrapping_add(1);
+        (self.t, self.size, self.easing, self.snapped_y_this_frame) = (t, size, false, false);
+        (self.settled, self.reduced_motion, self.cpu_integer_rigid) = (settled, reduced_motion, cpu_integer_rigid);
+        snap
+    }
+
+    /// Restores scalar frame fields captured by [`Self::begin_rigid_frame`] when falling back to `build`.
+    #[inline]
+    #[doc(hidden)] pub fn restore_rigid_frame(&mut self, snap: RigidFrameSnap) {
+        (self.frame, self.t, self.size, self.easing) = (snap.frame, snap.t, snap.size, snap.easing);
+        (self.snapped_y_this_frame, self.settled, self.reduced_motion, self.cpu_integer_rigid) =
+            (snap.snapped_y_this_frame, snap.settled, snap.reduced_motion, snap.cpu_integer_rigid);
+    }
+
+    /// Copies `id`'s current [`RigidTrack`] (if any) for speculative rollback.
+    #[inline]
+    #[doc(hidden)] pub fn rigid_track(&self, id: NodeId) -> Option<RigidTrack> {
+        self.rigid_tracks.get(&id).copied()
+    }
+
+    /// Restores `id`'s prior [`RigidTrack`] (removing any newly inserted entry when `None`).
+    #[inline]
+    #[doc(hidden)] pub fn restore_rigid_track(&mut self, id: NodeId, prev: Option<RigidTrack>) {
+        match prev {
+            Some(tr) => { self.rigid_tracks.insert(id, tr); }
+            None => { self.rigid_tracks.remove(&id); }
         }
     }
 
