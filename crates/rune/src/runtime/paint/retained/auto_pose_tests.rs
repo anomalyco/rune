@@ -818,8 +818,7 @@ fn armed_pose_admits_unchanged_after_presented_frames_without_disarming() {
     }
 
     let mut rt = Runtime::new((), view, (320.0, 300.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    while rt.frame(1.0 / 60.0) {}
+    settle_initial(&mut rt);
     // Initiate a scroll step so auto-pose captures the retained virtual scrollport, then arm before it settles stationary.
     rt.update(|_, tx| { tx.live_only(); tx.scroll_to_y("scroll", 10.0); });
     rt.frame(1.0 / 60.0);
