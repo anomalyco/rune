@@ -81,7 +81,7 @@ enum AfterLayout {
     let scroll_idx = input.scroll_idx;
     let scroll_id = nodes[scroll_idx].id;
     let overscroll = nodes[scroll_idx].scroll_edges.overscroll(v.horizontal);
-    let (held, anchor_owned) = (input.held, input.anchor_owned);
+    let (held, anchor_owned, fallback_offset) = (input.held, input.anchor_owned, input.fallback_offset);
     let mode = crate::runtime::virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
         tx: input.tx,
         first: input.first,
@@ -103,7 +103,7 @@ enum AfterLayout {
                     proportions.note_anchor_shift(scroll_id, st.offset - before);
                 }
             }
-            let off = scrolls.get(&scroll_id).map_or(input.fallback_offset, |st| {
+            let off = scrolls.get(&scroll_id).map_or(fallback_offset, |st| {
                 if v.horizontal { st.x.offset } else { st.offset }
             });
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
