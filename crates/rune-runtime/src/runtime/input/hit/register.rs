@@ -14,7 +14,7 @@ impl RuntimeCore {
         if !visible || effective_opacity <= 0.001 {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let may_hit = n.vis_flags.hit()
             || n.vis_flags.raise()
             || n.handlers.get().is_some()
@@ -52,7 +52,7 @@ impl RuntimeCore {
         (press_k, press_xy, press_anchor, press_off): (f32, Option<[f32; 2]>, [f32; 2], [f32; 2]),
     ) {
         let s = self.env.scale;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let hits_before = self.hit.hits_len();
         let wheel_before = self.hit.wheel_hits.len();
         let overlay_before = self.hit.overlay_hits.len();
@@ -108,7 +108,7 @@ impl RuntimeCore {
                 let rect = if n.parent().is_some() { cr } else { rect_pt };
                 let node_id = n.id;
                 if modal_ok {
-                    let full_text_hit = self.tree.nodes[i]
+                    let full_text_hit = self.tree.node(i)
                         .text()
                         .is_some_and(|t| t.cold.on_hover_offset.is_some());
                     if full_text_hit || !self.push_link_hits(i, rect_pt, rect) {
@@ -147,7 +147,7 @@ impl RuntimeCore {
         // panel, a sticky element), whatever their fill, so a wheel over any of them starts there,
         // not on what lies beneath. Other boxes without a handler let the wheel through, as an
         // element with `pointer-events: none` does.
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if (self.hit.hits_len() > hits_before
             || n.scroll.is_some()
             || n.above.is_some()
@@ -163,33 +163,33 @@ impl RuntimeCore {
             } else { rect_pt };
             self.hit.push_wheel_hit(n.id, r);
         }
-        if self.tree.nodes[i].cold.get().is_some_and(|c| c.help.is_some() && (!c.help_cut || c.help_cut_target.is_some() || c.help_cut_rest > 0 || self.tree.nodes[i].text_cut(self.geom(), s))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
-            let c = if self.tree.nodes[i].parent().is_some() { pinh_clip } else { NO_CLIP };
+        if self.tree.node(i).cold.get().is_some_and(|c| c.help.is_some() && (!c.help_cut || c.help_cut_target.is_some() || c.help_cut_rest > 0 || self.tree.node(i).text_cut(self.geom(), s))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.node(i).parent().is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
-            self.hit.push_help_hit(self.tree.nodes[i].id, r, hits_before, None);
+            self.hit.push_help_hit(self.tree.node(i).id, r, hits_before, None);
             // The cold block the test above read: a held-open tooltip costs nothing to find later.
-            if self.hit.help_held.is_none() && r[2] > r[0] && r[3] > r[1] && self.tree.nodes[i].cold.get().is_some_and(|c| c.help_open) {
-                let id = self.tree.nodes[i].id;
+            if self.hit.help_held.is_none() && r[2] > r[0] && r[3] > r[1] && self.tree.node(i).cold.get().is_some_and(|c| c.help_open) {
+                let id = self.tree.node(i).id;
                 let held_r = if self.paint.spatial.cur_sid_of(i) != 0 { self.hit_screen_rect(id, r) } else { r };
                 if held_r[2] > held_r[0] && held_r[3] > held_r[1] { self.hit.help_held = Some(id); }
             }
         }
-        if self.tree.has_link_help && self.tree.nodes[i].text().and_then(|t| t.cold.get()).is_some_and(|c| c.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
-            let c = if self.tree.nodes[i].parent().is_some() { pinh_clip } else { NO_CLIP };
+        if self.tree.has_link_help && self.tree.node(i).text().and_then(|t| t.cold.get()).is_some_and(|c| c.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.node(i).parent().is_some() { pinh_clip } else { NO_CLIP };
             self.push_link_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
-        if self.tree.has_text_help && self.tree.nodes[i].text().and_then(|t| t.cold.get()).is_some_and(|c| !c.helps.is_empty()) && !self.tree.nodes[i].is_secure() && !self.is_text_hidden(i) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
-            let c = if self.tree.nodes[i].parent().is_some() { pinh_clip } else { NO_CLIP };
+        if self.tree.has_text_help && self.tree.node(i).text().and_then(|t| t.cold.get()).is_some_and(|c| !c.helps.is_empty()) && !self.tree.node(i).is_secure() && !self.is_text_hidden(i) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.node(i).parent().is_some() { pinh_clip } else { NO_CLIP };
             self.push_text_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
-        if self.tree.has_icon_help && self.tree.nodes[i].text().and_then(|t| t.cold.get()).is_some_and(|c| c.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
-            let c = if self.tree.nodes[i].parent().is_some() { pinh_clip } else { NO_CLIP };
+        if self.tree.has_icon_help && self.tree.node(i).text().and_then(|t| t.cold.get()).is_some_and(|c| c.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.node(i).parent().is_some() { pinh_clip } else { NO_CLIP };
             self.push_icon_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
-        if self.tree.nodes[i].handlers.get().is_some_and(|h| h.drop.is_some() || h.app_drop.is_some()) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
-            let c = if self.tree.nodes[i].parent().is_some() { pinh_clip } else { NO_CLIP };
+        if self.tree.node(i).handlers.get().is_some_and(|h| h.drop.is_some() || h.app_drop.is_some()) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+            let c = if self.tree.node(i).parent().is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
-            self.hit.push_drop_hit(self.tree.nodes[i].id, r, hits_before);
+            self.hit.push_drop_hit(self.tree.node(i).id, r, hits_before);
         }
         if self.paint.spatial.is_active_entries() {
             let sid = self.paint.spatial.cur_sid_of(i);
@@ -208,7 +208,7 @@ impl RuntimeCore {
     ) -> [f32; 4] {
         let mut cur = start;
         while let Some(p) = cur {
-            let pn = &self.tree.nodes[p];
+            let pn = self.tree.node(p);
             if self.paint.inh_scratch.get(p).map_or(0, |h| self.paint.inh_mod_of(h).turn) != turn_k {
                 break;
             }
@@ -248,7 +248,7 @@ impl RuntimeCore {
     /// `register_node_hits` so turned `node_contains` and conservative bounds keep resting bounds.
     #[inline]
     #[doc(hidden)] pub fn unscale_press_xy_rect(&self, i: usize, mut rect: [f32; 4]) -> [f32; 4] {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(h) = n.handlers.get() else {
             return rect;
         };

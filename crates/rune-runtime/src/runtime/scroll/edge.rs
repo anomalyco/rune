@@ -130,7 +130,7 @@ impl RuntimeCore {
     /// Fade the clipped part of a growth card as its enclosing row folds.
     /// Other motion-gated masks follow descendant translation and presence.
     #[doc(hidden)] pub fn motion_fade(&self, i: usize, f: [f32; 4], r: [f32; 4], k: f32) -> [f32; 4] {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if !n.vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) {
             return f;
         }
@@ -146,13 +146,24 @@ impl RuntimeCore {
             return [f[0], f[1], f[2], f[3].clamp(-depth, depth)];
         }
         let store = self.scene.store();
-        if store.active_len() > 0 && (i + 1..self.tree.nodes.len())
-            .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
-            .any(|j| {
-                let id = self.tree.nodes[j].id;
-                store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::PRESENCE)
-            })
-        { f } else { [0.0; 4] }
+        let mut animating = false;
+        if store.active_len() > 0 {
+            let root_present = self.tree.is_present(i);
+            let mut cur = self.tree.walk_preorder_skip(i);
+            cur.next();
+            while let Some(j) = cur.next() {
+                if root_present && self.tree.is_exiting(j) {
+                    cur.skip_subtree(j);
+                    continue;
+                }
+                let id = self.tree.node(j).id;
+                if store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::PRESENCE) {
+                    animating = true;
+                    break;
+                }
+            }
+        }
+        if animating { f } else { [0.0; 4] }
     }
 
     /// Node `i`'s own soft-clip widths `f` (points) as a device-pixel fade and the rect its ramps
@@ -161,7 +172,7 @@ impl RuntimeCore {
     /// presented bottom edge (see `stuck_offset`).
     #[doc(hidden)] pub fn scroll_edge_fade(&self, i: usize, f: [f32; 4], r: [f32; 4], k: f32, bottom: f32) -> ([f32; 4], [f32; 4]) {
         let f = self.motion_fade(i, f, r, k);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         self.scroll.edge_fade(n, f, r, k, stuck)
     }
@@ -177,7 +188,7 @@ impl RuntimeCore {
         bottom: f32,
     ) -> ([f32; 4], [f32; 4], Option<([crate::render::ScrollFadeBlurEdge; 4], [f32; 4], [f32; 4])>) {
         let f = self.motion_fade(i, f, r, k);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         let allow_blur = !self.host.system_reduced_transparency;
         let sticky_x_mask = if allow_blur
@@ -200,23 +211,18 @@ impl RuntimeCore {
             return 0;
         }
         let nodes = &self.tree.nodes;
+        let vp_present = self.tree.is_present(vp);
         let mut mask = 0u8;
-        let mut j = vp + 1;
-        while j < nodes.len() {
-            let Some(p) = nodes[j].parent() else { break };
-            if p < vp {
-                break;
-            }
-            if nodes[j].scroll.is_some() && nodes[j].scroll_axes.x() {
-                let nested = j;
-                j += 1;
-                while j < nodes.len() && nodes[j].parent().is_some_and(|pr| pr >= nested) {
-                    j += 1;
-                }
+        let mut cur = self.tree.walk_preorder_skip(vp);
+        cur.next();
+        while let Some(j) = cur.next() {
+            let n = self.tree.node(j);
+            if (vp_present && self.tree.is_exiting(j)) || (n.scroll.is_some() && n.scroll_axes.x()) {
+                cur.skip_subtree(j);
                 continue;
             }
-            if !nodes[j].hidden()
-                && nodes[j].above.is_none()
+            if !n.hidden()
+                && n.above.is_none()
                 && let Some((edge, _)) = self.scroll.sticky_x_of(nodes, j)
             {
                 match edge {
@@ -228,7 +234,6 @@ impl RuntimeCore {
                     break;
                 }
             }
-            j += 1;
         }
         mask
     }
@@ -243,12 +248,12 @@ impl RuntimeCore {
     /// header. The header keeps the clip it had (`sticky_bands`).
     #[doc(hidden)] pub fn fade_below_header(&mut self, section: usize, s: f32) {
         let h = section + 1;
-        if self.tree.nodes.get(h).is_none_or(|c| c.parent() != Some(section)) { return; }
+        if self.tree.get_node(h).is_none_or(|c| c.parent() != Some(section)) { return; }
         let Some((crate::el::StickyEdge::Top, inset, false)) = self.sticky_y_of(h) else { return };
         let (frame, Some(viewport)) = self.sticky_frame_of(h, crate::el::StickyEdge::Top) else { return };
-        let edges = self.tree.nodes[viewport].scroll_edges;
+        let edges = self.tree.node(viewport).scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 { return; }
-        let n = &self.tree.nodes[h];
+        let n = self.tree.node(h);
         let Some(p) = self.scene.presented(n.id) else { return };
         let own = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let inh = self.paint.inh_scratch[section];
@@ -258,7 +263,7 @@ impl RuntimeCore {
         let height = if row_h >= 0.0 { row_h } else { p.rect.h };
         let shift = sticky::shift(crate::el::StickyEdge::Top, inset, [top, top + height, left, left + p.rect.w], frame);
         let (band, hidden) = (frame[0] + inset, frame[0] + inset - top);
-        let pad_bottom = if self.tree.nodes[section].virtual_list() { 0.0 } else { self.node_inset(&self.tree.nodes[section])[3] };
+        let pad_bottom = if self.tree.node(section).virtual_list() { 0.0 } else { self.node_inset(self.tree.node(section))[3] };
         let next_top = frame[3] + pad_bottom;
         if shift <= 0.0 { return; }
         let pushed = next_top - band < height;

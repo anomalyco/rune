@@ -53,7 +53,7 @@ impl LargeContentItem {
 impl RuntimeCore {
     #[inline]
     fn is_large_content_occluder(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         n.vis_flags.hit()
             || n.vis.fill.a > 0.0
             || n.vis.border_width() > 0.0
@@ -81,7 +81,7 @@ impl RuntimeCore {
             if self.subtree_exiting(j) || self.subtree_unmounted(j) || !self.allowed(j) {
                 return None;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if n.large_content().is_some_and(|s| !s.is_empty()) {
                 return Some(j);
             }
@@ -129,7 +129,7 @@ impl RuntimeCore {
                 continue;
             }
             if let Some(target) = self.large_content_ancestor(i) {
-                let node = &self.tree.nodes[target];
+                let node = self.tree.node(target);
                 let spec = node.large_content()?.clone();
                 return Some(LargeContentItem {
                     node_id: node.id,
@@ -163,7 +163,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || self.subtree_unmounted(i) || !self.allowed(i) {
             return false;
         }
-        if self.tree.nodes[i].large_content().is_none_or(crate::el::LargeContentSpec::is_empty) {
+        if self.tree.node(i).large_content().is_none_or(crate::el::LargeContentSpec::is_empty) {
             return false;
         }
         if self.node_disabled(i) {
@@ -179,7 +179,7 @@ impl RuntimeCore {
             {
                 break;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if n.handlers.get().is_some_and(|h| h.on_press.is_some()) {
                 press_idx = Some(j);
                 break;
@@ -196,7 +196,7 @@ impl RuntimeCore {
         let press_point = point
             .filter(|&(x, y)| x.is_finite() && y.is_finite())
             .map(|(x, y)| self.pointer_event(target, x, y).with_touch(true));
-        let path = self.tree.nodes[target].path.to_string();
+        let path = self.tree.node(target).path.to_string();
         self.frame.queue.push(crate::runtime::input::action::Action::Press(
             path,
             crate::PointerButton::Primary,

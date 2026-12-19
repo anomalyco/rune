@@ -32,7 +32,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn node(&self, path: &str) -> Option<&Node> {
-        self.node_index(path).map(|i| &self.tree.nodes[i])
+        self.node_index(path).map(|i| self.tree.node(i))
     }
 
     fn input_at(&self, path: &str) -> Option<&InputSpec> {
@@ -48,7 +48,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn focused_layout(&mut self) -> Option<TextLayout> {
         let path = self.kbd.focus.path()?;
         let s = self.env.scale;
-        let i = self.node_index(path)?; let n = &self.tree.nodes[i];
+        let i = self.node_index(path)?; let n = self.tree.node(i);
         // The field shows its edit's display text: the layout it drew is that text's. A secret
         // draws its mask, so the keys move through a layout of what it holds.
         if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
@@ -81,15 +81,15 @@ impl RuntimeCore {
     /// Whether node `i` or any of its ancestors marks it read-only (`El::read_only(true)`),
     /// or its `InputSpec` carries `read_only`.
     #[doc(hidden)] pub fn is_node_read_only(&self, i: usize) -> bool {
-        if self.tree.nodes[i]
+        if self.tree.node(i)
             .input
             .as_ref()
             .is_some_and(|inp| inp.read_only)
         {
             return true;
         }
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
-            self.tree.nodes[k]
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).any(|k| {
+            self.tree.node(k)
                 .a11y
                 .more
                 .as_ref()
@@ -125,7 +125,7 @@ impl RuntimeCore {
             Some(i) => !self.is_node_read_only(i)
                 && !self.node_disabled(i)
                 && if !self.subtree_exiting(i) && !self.subtree_unmounted(i) {
-                    self.tree.nodes[i].input.is_some()
+                    self.tree.node(i).input.is_some()
                         || self.commit.virtual_inputs.contains_key(path)
                 } else {
                     self.input_at(path).is_some()
@@ -143,12 +143,12 @@ impl RuntimeCore {
     /// [`Self::focused_key`], given [`Self::focused_index`].
     #[doc(hidden)] pub fn focused_key_at(&self, focused: Option<usize>) -> Option<String> {
         let path = self.kbd.focus.path()?;
-        if let Some(id) = focused.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])) {
+        if let Some(id) = focused.and_then(|i| self.edit.focused_link_id(self.tree.node(i))) {
             return Some(id);
         }
         Some(
             focused
-                .and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned))
+                .and_then(|i| self.tree.node(i).key.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| {
                     let last = path.rsplit('/').next().unwrap_or(path);
                     element_path::decode_key_segment(last)

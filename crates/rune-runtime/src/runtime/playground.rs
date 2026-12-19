@@ -271,7 +271,7 @@ impl RuntimeCore {
     fn filter_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
         use crate::Key::*;
         let plain = !ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.shift;
-        if self.focused_index().and_then(|i| self.tree.nodes[i].key.as_deref()) != Some(FILTER) || !plain { return false; }
+        if self.focused_index().and_then(|i| self.tree.node(i).key.as_deref()) != Some(FILTER) || !plain { return false; }
         let Some(playground) = app.playground_mut() else { return false };
         let to = match ev.key {
             Escape if playground.clear_filter() => {
@@ -374,7 +374,7 @@ impl RuntimeCore {
     /// The keyboard is on the open story's side controls that take keys (`Story::side_keys`),
     /// whose slot is focusable only then.
     fn on_side_keys(&self) -> bool {
-        !self.kbd.focus.hovered() && self.focused_index().is_some_and(|i| self.tree.nodes[i].key.as_deref().is_some_and(|k| k.starts_with("playground-slot-")))
+        !self.kbd.focus.hovered() && self.focused_index().is_some_and(|i| self.tree.node(i).key.as_deref().is_some_and(|k| k.starts_with("playground-slot-")))
     }
 
     /// Tells the keyboard whether the side controls that take keys have focus, so their view
@@ -386,7 +386,7 @@ impl RuntimeCore {
 
     /// The paths of the focusable controls in the playground's side column, in order.
     fn playground_side(&self) -> Vec<String> {
-        (0..self.tree.nodes.len()).filter(|&i| self.can_focus(i) && self.tree.under(i, |k| k == "playground-side")).map(|i| self.tree.nodes[i].path.to_string()).collect()
+        self.tree.walk_present().filter(|&i| self.can_focus(i) && self.tree.under(i, |k| k == "playground-side")).map(|i| self.tree.node(i).path.to_string()).collect()
     }
 }
 

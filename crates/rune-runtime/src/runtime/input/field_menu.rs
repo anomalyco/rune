@@ -99,7 +99,7 @@ impl RuntimeCore {
         y: f32,
         range: (usize, usize),
     ) -> bool {
-        let Some(n) = self.tree.nodes.get(i) else {
+        let Some(n) = self.tree.get_node(i) else {
             return false;
         };
         let geom_lines = n
@@ -146,7 +146,7 @@ impl RuntimeCore {
         at: (f32, f32),
         hit_offset: Option<usize>,
     ) -> Option<(PopupMenu, FieldMenu)> {
-        let input = self.tree.nodes[i].input.as_deref()?;
+        let input = self.tree.node(i).input.as_deref()?;
         if input.field_menu_disabled {
             return None;
         }
@@ -155,10 +155,10 @@ impl RuntimeCore {
         let secure = input.edit.is_secure() || self.tree.node_is_secure(i);
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
-        let toggle = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .find_map(|j| self.tree.nodes[j].handlers.on_spellcheck.clone());
-        let keep = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .find_map(|j| self.tree.nodes[j].handlers.on_spellcheck_languages.clone());
+        let toggle = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+            .find_map(|j| self.tree.node(j).handlers.on_spellcheck.clone());
+        let keep = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+            .find_map(|j| self.tree.node(j).handlers.on_spellcheck_languages.clone());
         let (a, b, caret, word, suggestions, has_selection) = {
             let e = access(app.states())?;
             let (a, b) = e.range();
@@ -241,8 +241,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn field_menu_impl(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, from_touch: bool, one: &mut Tx) -> bool {
         let Some(i) = self.live(&path) else { return false };
         if self.node_disabled(i) { return false; }
-        let field_key = self.tree.nodes[i].key.clone();
-        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        let field_key = self.tree.node(i).key.clone();
+        let Some(input) = self.tree.node(i).input.as_deref() else { return false };
         if let (Some(f), Some((hx, hy))) = (input.on_pill_secondary.clone(), hit_at)
             && let Some(pill_id) = self.input_pill_at(i, hx, hy)
             && f(app.states(), &pill_id, crate::PointerPress { x: at.0, y: at.1 }, one)
@@ -256,9 +256,9 @@ impl RuntimeCore {
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
         let overrides = super::input_click::ViewEditOverrides::from_input(input);
-        let geometry = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.geometry.clone());
+        let geometry = self.tree.node(i).input.as_deref().and_then(|inp| inp.geometry.clone());
         let geom_point = geometry.as_ref().and_then(|_| hit_at.and_then(|(x, y)| self.input_geometry_point(i, x, y)));
-        let layout = self.tree.nodes[i].text_layout().cloned();
+        let layout = self.tree.node(i).text_layout().cloned();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
         let select_word = self.host.text_menus || from_touch;
@@ -463,7 +463,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        let Some(input) = self.tree.node(i).input.as_deref() else { return false };
         if !input.spellcheck
             || input.edit.is_secure()
             || input.is_spellcheck_explicitly_skipped(a, b)

@@ -399,7 +399,7 @@ impl RuntimeCore {
                 break;
             }
             chain.push(j);
-            cur = self.tree.nodes.get(j).and_then(|n| n.parent());
+            cur = self.tree.get_node(j).and_then(|n| n.parent());
         }
         chain
     }
@@ -415,7 +415,7 @@ impl RuntimeCore {
         let mut cur = Some(start);
         while let Some(j) = cur {
             if j >= len
-                || self.tree.nodes[j].inert()
+                || self.tree.node(j).inert()
                 || self.subtree_exiting(j)
                 || chain.contains(&j)
             {
@@ -425,10 +425,10 @@ impl RuntimeCore {
             if j == app_root {
                 break;
             }
-            cur = self.tree.nodes.get(j).and_then(|n| n.parent());
+            cur = self.tree.get_node(j).and_then(|n| n.parent());
         }
         if app_root < len
-            && !self.tree.nodes[app_root].inert()
+            && !self.tree.node(app_root).inert()
             && !self.subtree_exiting(app_root)
             && !chain.contains(&app_root)
         {
@@ -473,7 +473,7 @@ impl RuntimeCore {
         PendingScope {
             focus_gen: self.kbd.focus_gen,
             focus_path: self.kbd.focus.owned(),
-            layer_path: layer_scope.and_then(|l| self.tree.nodes.get(l)).map(|n| n.path.to_string()),
+            layer_path: layer_scope.and_then(|l| self.tree.get_node(l)).map(|n| n.path.to_string()),
             modal_top: self.kbd.modal_focus.top().map(str::to_owned),
             context,
         }
@@ -517,7 +517,7 @@ impl RuntimeCore {
             if self.node_disabled(j) {
                 continue;
             }
-            if let Some(spec) = self.tree.nodes.get(j).and_then(|n| n.handlers.get()).and_then(|h| h.keymap.as_deref()) {
+            if let Some(spec) = self.tree.get_node(j).and_then(|n| n.handlers.get()).and_then(|h| h.keymap.as_deref()) {
                 for entry in &spec.actions {
                     available_actions.push(entry.id.clone());
                 }

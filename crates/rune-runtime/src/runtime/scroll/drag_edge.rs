@@ -409,7 +409,7 @@ impl RuntimeCore {
                 .tree
                 .node_index
                 .get(&id)
-                .and_then(|&i| self.tree.nodes[i].scroll)
+                .and_then(|&i| self.tree.node(i).scroll)
                 .is_some_and(|s| s.stick_bottom);
         let moved = {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
@@ -475,7 +475,7 @@ impl RuntimeCore {
             if !self.drags_with(i, button) {
                 return false;
             }
-            (self.tree.nodes[i].path.clone(), self.to_local(i, x, y))
+            (self.tree.node(i).path.clone(), self.to_local(i, x, y))
         } else if self.virtual_drag_alive(path) {
             (types::NodePath::from(path), [d.start_x + dx, d.start_y + dy])
         } else {
@@ -539,12 +539,12 @@ impl RuntimeCore {
                 at_end_fallback.get_or_insert(edge);
             }
             let hand = (!handed)
-                .then(|| self.tree.nodes[i].wheel_scrolls.as_deref())
+                .then(|| self.tree.node(i).wheel_scrolls.as_deref())
                 .flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
-            cur = hand.or_else(|| self.tree.nodes[i].parent());
+            cur = hand.or_else(|| self.tree.node(i).parent());
         }
         at_end_fallback
     }
@@ -556,7 +556,7 @@ impl RuntimeCore {
         at: f32,
         kind: DragKind,
     ) -> Option<AxisEdge> {
-        let config = match self.tree.nodes[i].scroll_edges.drag_auto_scroll {
+        let config = match self.tree.node(i).scroll_edges.drag_auto_scroll {
             Some(cfg) => cfg,
             None => match kind {
                 DragKind::Payload => DragAutoScroll::default(),
@@ -569,10 +569,10 @@ impl RuntimeCore {
         if kind == DragKind::PointerDrag && !config.allows_pointer_drag() {
             return None;
         }
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         let st = self.scroll.scrolls.get(&id)?;
         let clip = self
-            .screen_clip_of_parent(self.tree.nodes[i].parent())
+            .screen_clip_of_parent(self.tree.node(i).parent())
             .map(|v| v / self.env.scale);
         let [left, top, right, bottom] = intersect(
             intersect(self.drawn_edges(i), clip),

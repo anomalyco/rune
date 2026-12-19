@@ -359,13 +359,13 @@ impl RuntimeCore {
         let mut at = self.chain_start(mid.0, mid.1);
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) { break; }
-            if let Some(g) = self.tree.nodes[i].handlers.gestures.as_deref() {
+            if let Some(g) = self.tree.node(i).handlers.gestures.as_deref() {
                 targets.wheel |= g.wheel.is_some();
                 targets.magnify |= g.magnify.is_some();
                 targets.rotate |= g.rotate.is_some();
                 if targets.wheel && targets.magnify && targets.rotate { break; }
             }
-            at = self.tree.nodes[i].parent();
+            at = self.tree.node(i).parent();
         }
         targets
     }
@@ -704,7 +704,7 @@ impl RuntimeCore {
         focus::ancestor_indices(&self.tree.nodes, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
-                let n = &self.tree.nodes[p];
+                let n = self.tree.node(p);
                 let h = &*n.handlers;
                 let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
                 let has_drag = !self.drags_out(n) && h.on_drag.is_some();
@@ -715,7 +715,7 @@ impl RuntimeCore {
     /// Returns the held drag/payload source's handlers and whether it is an in-app payload source
     /// (`true`) vs a direct `on_drag` source (`false`).
     fn press_drag_source(&self) -> Option<(&crate::el::Handlers, bool)> {
-        let n = &self.tree.nodes[self.live_index(self.pointer.press.path()?)?];
+        let n = self.tree.node(self.live_index(self.pointer.press.path()?)?);
         let h = &*n.handlers;
         if h.app_drag.as_ref().is_some_and(|s| s.payload.is_some()) { return Some((h, true)); }
         (!self.drags_out(n) && h.on_drag.is_some()).then_some((h, false))
@@ -752,7 +752,7 @@ impl RuntimeCore {
         if target.and_then(|t| self.textbox_input(t)).is_none() { self.edit.clear_input_click(); }
         self.press_selection(target, x, y);
         if target.is_some_and(|t| {
-            let h = &self.tree.nodes[t].handlers;
+            let h = &self.tree.node(t).handlers;
             h.on_drag.is_some() || h.drag_out.is_some() || h.app_drag.is_some()
         }) {
             self.select_step(selectable::phase::Event::Release);

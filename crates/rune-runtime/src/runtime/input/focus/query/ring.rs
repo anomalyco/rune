@@ -21,11 +21,11 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn focus_ring_owner_focused(&self, i: usize) -> bool {
         for j in ancestor_indices(&self.tree.nodes, Some(i)) {
-            if self.kbd.focus.is(&self.tree.nodes[j].path) {
+            if self.kbd.focus.is(&self.tree.node(j).path) {
                 return true;
             }
             // A nested focusable owns its ring, never inherit another control's focus.
-            if self.takes_focus(&self.tree.nodes[j]) {
+            if self.takes_focus(self.tree.node(j)) {
                 return false;
             }
         }
@@ -48,7 +48,7 @@ impl RuntimeCore {
         let Some(focused) = self.kbd.focus.path() else {
             return false;
         };
-        let path = self.tree.nodes[i].path.as_str();
+        let path = self.tree.node(i).path.as_str();
         let Some(rest) = focused.strip_prefix(path) else {
             return false;
         };
@@ -74,7 +74,7 @@ impl RuntimeCore {
         if default_ring == Some(i) || self.forced_default_ring(i) {
             return Some(self.default_focus_ring());
         }
-        let fc = self.tree.nodes[i].focus.get()?;
+        let fc = self.tree.node(i).focus.get()?;
         let ring = fc.ring?;
         let active = if let Some(key) = fc.ring_for.as_deref() {
             (fc.ring_always || self.kbd.focus.keyboard())
@@ -99,7 +99,7 @@ impl RuntimeCore {
             return None;
         }
         let i = self.focused_index()?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         // A focused link shows its focus with its own hover look.
         // A modal that holds focus itself (`Cx::web_focus`) shows none, as a web dialog doesn't.
         // A hosted native view that holds platform first responder draws its own native ring.
@@ -114,8 +114,8 @@ impl RuntimeCore {
             return None;
         }
         if self.focus_group(i).is_some_and(|g| {
-            LIST_ROLES.contains(&self.tree.nodes[g].role())
-                || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())
+            LIST_ROLES.contains(&self.tree.node(g).role())
+                || VERTICAL_ROLES.contains(&self.tree.node(g).role())
         }) {
             return None;
         }
@@ -132,13 +132,13 @@ impl RuntimeCore {
         if !self.commit.defaults.force_focus_rings || !self.can_focus(i) {
             return false;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.input.is_some() || n.focus.highlight.is_some() || links::link_count(n) > 0 {
             return false;
         }
         if self.focus_group(i).is_some_and(|g| {
-            LIST_ROLES.contains(&self.tree.nodes[g].role())
-                || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())
+            LIST_ROLES.contains(&self.tree.node(g).role())
+                || VERTICAL_ROLES.contains(&self.tree.node(g).role())
         }) {
             return false;
         }

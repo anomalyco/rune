@@ -74,14 +74,14 @@ impl RuntimeCore {
                 .flatten();
             (len, v.row_labels.clone(), cur_row)
         };
-        let has_move_cb = self.tree.nodes[g].focus.on_group_move.is_some();
+        let has_move_cb = self.tree.node(g).focus.on_group_move.is_some();
         let prev_focus = has_move_cb.then(|| self.kbd.focus.owned()).flatten();
-        let group_path = self.tree.nodes[g].path.to_string();
-        let role = self.tree.nodes[g].role();
-        let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
+        let group_path = self.tree.node(g).path.to_string();
+        let role = self.tree.node(g).role();
+        let (backward, forward) = focus_group_arrow_dir(self.tree.node(g), &ev.key);
         let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&role);
-        let clamped = focus_group_clamped(&self.tree.nodes[g]);
-        let wrap_disabled = self.tree.nodes[g].focus.group_wrap == Some(false);
+        let clamped = focus_group_clamped(self.tree.node(g));
+        let wrap_disabled = self.tree.node(g).focus.group_wrap == Some(false);
 
         if !(backward || forward || page || matches!(ev.key, Key::Home | Key::End)) {
             if let Key::Text(t) = &ev.key
@@ -164,8 +164,8 @@ impl RuntimeCore {
                     (target, true, -1, true)
                 }
             }
-            (Some(_), _) if self.tree.nodes[focused].focus.highlight.is_some() && !shown => {
-                if backward && !self.tree.nodes[focused].focus.selected && !wrap_disabled {
+            (Some(_), _) if self.tree.node(focused).focus.highlight.is_some() && !shown => {
+                if backward && !self.tree.node(focused).focus.selected && !wrap_disabled {
                     (len - 1, true, -1, clamped)
                 } else {
                     let cb = self.focus_group_item(
@@ -265,10 +265,11 @@ impl RuntimeCore {
             return None;
         }
         let nodes = &self.tree.nodes;
+        let g_present = self.tree.is_present(g);
         let mut found: Option<usize> = None;
-        for j in g..nodes.len() {
-            if j != g && !node_in_subtree(nodes, j, g) {
-                break;
+        for j in self.tree.walk_preorder(g) {
+            if g_present && self.tree.is_exiting(j) {
+                continue;
             }
             if !self.commit.virtuals.contains_key(nodes[j].path.as_str()) {
                 continue;
@@ -305,7 +306,7 @@ impl RuntimeCore {
     /// list and has no mounted focusable group items outside that list.
     fn group_virtual_list(&self, g: usize, items: &[usize]) -> Option<(usize, String)> {
         let vl = self.group_virtual_list_index(g, items)?;
-        Some((vl, self.tree.nodes[vl].path.to_string()))
+        Some((vl, self.tree.node(vl).path.to_string()))
     }
 
     /// Returns the logical item index in `v` whose direct row child of `vl` contains `node_idx`.
@@ -328,14 +329,14 @@ impl RuntimeCore {
         let g = self.live(group_path)?;
         let row_path = crate::runtime::commit::path::node_path(list_path, Some(row_key), 0);
         let anchor = self.live(&row_path)?;
-        let nodes = &self.tree.nodes;
+        let a_present = self.tree.is_present(anchor);
         let mut first = None;
         let mut last = None;
-        for j in anchor..nodes.len() {
-            if j != anchor && !node_in_subtree(nodes, j, anchor) {
-                break;
-            }
-            if self.can_focus(j) && self.focus_group(j) == Some(g) {
+        for j in self.tree.walk_preorder(anchor) {
+            if !(a_present && self.tree.is_exiting(j))
+                && self.can_focus(j)
+                && self.focus_group(j) == Some(g)
+            {
                 if first.is_none() {
                     first = Some(j);
                 }
@@ -358,23 +359,29 @@ impl RuntimeCore {
         let g = self.live(group_path)?;
         let row_path = crate::runtime::commit::path::node_path(list_path, Some(row_key), 0);
         let anchor = self.live(&row_path)?;
-        let nodes = &self.tree.nodes;
+        let a_present = self.tree.is_present(anchor);
+        let mut seen_focused = false;
         let mut prev = None;
-        for j in anchor..nodes.len() {
-            if j != anchor && !node_in_subtree(nodes, j, anchor) {
-                break;
+        for j in self.tree.walk_preorder(anchor) {
+            if a_present && self.tree.is_exiting(j) {
+                continue;
+            }
+            if j == focused {
+                seen_focused = true;
+                if !forward {
+                    break;
+                }
+                continue;
             }
             if !self.can_focus(j) || self.focus_group(j) != Some(g) {
                 continue;
             }
             if forward {
-                if j > focused {
+                if seen_focused {
                     return Some(j);
                 }
-            } else if j < focused {
-                prev = Some(j);
             } else {
-                break;
+                prev = Some(j);
             }
         }
         prev
@@ -391,7 +398,7 @@ impl RuntimeCore {
         let vp_extent = self
             .live(&v.scroll_path)
             .map(|s| {
-                let n = &self.tree.nodes[s];
+                let n = self.tree.node(s);
                 f64::from(if v.horizontal { self.node_w(n) } else { self.node_h(n) })
             })
             .filter(|&e| e > 0.0)
@@ -442,7 +449,7 @@ impl RuntimeCore {
     ) -> Option<crate::FocusGroupMove> {
         let v = self.commit.virtuals.get(list_path)?;
         let index = self.virtual_row_of_node(vl, v, target)?;
-        let key = self.tree.nodes[target]
+        let key = self.tree.node(target)
             .key
             .as_deref()
             .map(str::to_owned)
@@ -470,7 +477,7 @@ impl RuntimeCore {
         target: usize,
     ) -> Option<crate::FocusGroupMove> {
         let vl = self.group_virtual_list_index(g, items)?;
-        self.virtual_focus_group_move_at(vl, self.tree.nodes[vl].path.as_str(), target)
+        self.virtual_focus_group_move_at(vl, self.tree.node(vl).path.as_str(), target)
     }
 
     /// Focuses mounted group member `target`, reveals it, and triggers `focus_follows` (`on_press`)
@@ -488,8 +495,8 @@ impl RuntimeCore {
     ) -> bool {
         let moved = self
             .live(group_path)
-            .is_some_and(|g| self.tree.nodes[g].focus.on_group_move.is_some())
-            && prev_focus != Some(self.tree.nodes[target].path.as_str());
+            .is_some_and(|g| self.tree.node(g).focus.on_group_move.is_some())
+            && prev_focus != Some(self.tree.node(target).path.as_str());
         let move_info = moved
             .then(|| self.virtual_focus_group_move(list_path, target))
             .flatten();
@@ -522,14 +529,14 @@ impl RuntimeCore {
             && path_inside(&self.tree.nodes, target, anchor)
         {
             if target != anchor {
-                let target_path = self.tree.nodes[target].path.to_string();
+                let target_path = self.tree.node(target).path.to_string();
                 tx.cold_mut()
                     .scroll_to
                     .push(crate::runtime::ScrollReveal::into_view(None, target_path));
             }
             if let Some(g) = self.live(group_path) {
-                let moved = self.tree.nodes[g].focus.on_group_move.is_some()
-                    && prev_focus != Some(self.tree.nodes[target].path.as_str());
+                let moved = self.tree.node(g).focus.on_group_move.is_some()
+                    && prev_focus != Some(self.tree.node(target).path.as_str());
                 let move_info = moved
                     .then(|| self.virtual_focus_group_move(list_path, target))
                     .flatten();

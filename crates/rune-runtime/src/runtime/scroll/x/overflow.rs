@@ -96,8 +96,8 @@ impl RuntimeCore {
     /// clamped at 0 (physical right in LTR, physical left in RTL).
     #[inline]
     #[doc(hidden)] pub fn scroll_end_inset_x(&self, i: usize) -> f32 {
-        let ins = self.node_inset(&self.tree.nodes[i]);
-        (match self.tree.nodes[i].flow() {
+        let ins = self.node_inset(self.tree.node(i));
+        (match self.tree.node(i).flow() {
             crate::el::Flow::Ltr => ins[2],
             crate::el::Flow::Rtl => ins[0],
         })
@@ -108,13 +108,13 @@ impl RuntimeCore {
     /// left right to left), negative while it fits.
     #[doc(hidden)] pub fn scroll_overflow_x(&self, i: usize) -> f64 {
         let view = self.node_target(i);
-        let flow = self.tree.nodes[i].flow();
+        let flow = self.tree.node(i).flow();
         let end_pad = f64::from(self.scroll_end_inset_x(i));
         let s = self.env.scale;
         let mut content_w = self
             .scroll_children(i)
             .map(|c| {
-                let child = &self.tree.nodes[c];
+                let child = self.tree.node(c);
                 // A reflow can outlive the commit that narrowed the content. Clamp to
                 // its current local layout edge, without counting paint offsets or scale.
                 if self.scene.store().is_reflowing(child.id, prop::FRAME)
@@ -134,22 +134,13 @@ impl RuntimeCore {
             .reduce(f64::max)
             .unwrap_or(0.0);
         // Per-line `LineLayout { nowrap: true }` can overflow a fixed-width wrapped text leaf.
-        let mut skip_under: Option<usize> = None;
-        for j in i + 1..self.tree.nodes.len() {
-            let n = &self.tree.nodes[j];
-            if n.parent() < Some(i) {
-                break;
-            }
-            if let Some(su) = skip_under {
-                if std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
-                    .any(|p| p == su)
-                {
-                    continue;
-                }
-                skip_under = None;
-            }
-            if self.is_exiting(n.id) || !self.scene.contains(n.id) {
-                skip_under = Some(j);
+        let vp_present = self.tree.is_present(i);
+        let mut cur = self.tree.walk_preorder_skip(i);
+        cur.next();
+        while let Some(j) = cur.next() {
+            let n = self.tree.node(j);
+            if (vp_present && self.tree.is_exiting(j)) || self.is_exiting(n.id) || !self.scene.contains(n.id) {
+                cur.skip_subtree(j);
                 continue;
             }
             if let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout())
@@ -182,7 +173,7 @@ impl RuntimeCore {
             if (n.vis.clip.is_some() && n.vis.clip_axes.x())
                 || (n.scroll.is_some() && n.scroll_axes.x())
             {
-                skip_under = Some(j);
+                cur.skip_subtree(j);
             }
         }
         content_w - f64::from(view[2] - view[0])
@@ -196,7 +187,7 @@ impl RuntimeCore {
         catch_up: bool,
         shared_t_stop: Option<f64>,
     ) -> bool {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         let overflow = self.scroll_overflow_x(i);
         if let Some(active) = self.step_touch_scroll(id, overflow, dt, true) {
             self.scroll.scroll_motion_frame = self.frame.last_outer_frame_id();
@@ -246,14 +237,14 @@ impl RuntimeCore {
                 )
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
-                    let v = std::iter::successors(self.tree.nodes[i].parent(), |&p| {
-                        self.tree.nodes[p].parent()
+                    let v = std::iter::successors(self.tree.node(i).parent(), |&p| {
+                        self.tree.node(p).parent()
                     })
-                    .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
+                    .take_while(|&p| in_scope(&self.tree.node(p).path, scope))
                     .find(|&p| {
-                        self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()
+                        self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.x()
                     })?;
-                    let view = &self.tree.nodes[v];
+                    let view = self.tree.node(v);
                     let vt = self.node_target(v);
                     let start = match view.flow() {
                         crate::el::Flow::Ltr => target_x - vt[0],
@@ -283,7 +274,7 @@ impl RuntimeCore {
                         }
                         let id = *self.tree.path_ids.get(sx_path)?;
                         let v = *self.tree.node_index.get(&id)?;
-                        let view = &self.tree.nodes[v];
+                        let view = self.tree.node(v);
                         if !view.scroll_axes.x() {
                             return None;
                         }
@@ -300,12 +291,12 @@ impl RuntimeCore {
             let Some((v, left, width, viewport)) = geometry else {
                 return;
             };
-            if self.tree.nodes[v].hidden() {
+            if self.tree.node(v).hidden() {
                 return;
             }
             let (margin, id) = (
-                f64::from(self.tree.nodes[v].scroll_edges.margin),
-                self.tree.nodes[v].id,
+                f64::from(self.tree.node(v).scroll_edges.margin),
+                self.tree.node(v).id,
             );
             let max = super::super::snap::clamp_max(self.scroll_overflow_x(v));
             let cur = {

@@ -106,11 +106,16 @@ impl RuntimeCore {
         let anc_slice = ancestors.as_slice();
         let mut matched = 0usize;
         let mut max_bottom: Option<f32> = None;
-        let mut j = parent + 1;
-        while j < i && matched < anc_slice.len() {
-            let n = &self.tree.nodes[j];
-            if n.parent() == Some(parent)
-                && n.sticky.is_some()
+        let i_present = self.tree.is_present(i);
+        for j in self.tree.children(parent) {
+            if j == i || matched >= anc_slice.len() {
+                break;
+            }
+            if i_present && self.tree.is_exiting(j) {
+                continue;
+            }
+            let n = self.tree.node(j);
+            if n.sticky.is_some()
                 && !n.hidden()
                 && let Some(key) = n.key.as_deref()
                 && let Some(rel) = anc_slice[matched..]
@@ -187,7 +192,6 @@ impl RuntimeCore {
                     max_bottom = Some(max_bottom.map_or(bottom_px, |b| b.max(bottom_px)));
                 }
             }
-            j += 1;
         }
         max_bottom
     }

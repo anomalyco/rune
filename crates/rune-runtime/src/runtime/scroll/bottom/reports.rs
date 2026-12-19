@@ -12,7 +12,7 @@ impl RuntimeCore {
         min: f32,
         basis: &crate::el::FarFromBottomBasis,
     ) -> f32 {
-        let n = &self.tree.nodes[viewport_idx];
+        let n = self.tree.node(viewport_idx);
         match basis {
             crate::el::FarFromBottomBasis::Viewport => min.max(self.node_h(n)),
             crate::el::FarFromBottomBasis::Frame(k) => {
@@ -22,10 +22,10 @@ impl RuntimeCore {
                 while limit > 0 {
                     limit -= 1;
                     let next = commit::portal::portal_owner_index(&self.tree, cur)
-                        .or_else(|| self.tree.nodes[cur].parent());
+                        .or_else(|| self.tree.node(cur).parent());
                     let Some(p) = next else { break };
-                    if self.tree.nodes[p].key.as_deref() == Some(k.as_ref()) {
-                        tall = self.node_h(&self.tree.nodes[p]);
+                    if self.tree.node(p).key.as_deref() == Some(k.as_ref()) {
+                        tall = self.node_h(self.tree.node(p));
                         break;
                     }
                     cur = p;
@@ -51,7 +51,7 @@ impl RuntimeCore {
     fn report_at_bottom_cold(&mut self) {
         let lists = self.node_lists();
         for &i in &lists.at_bottom {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(h) = n
                 .handlers
                 .get()
@@ -66,7 +66,7 @@ impl RuntimeCore {
                 .on_far_from_bottom
                 .as_ref()
                 .map(|(min, basis, _)| self.far_from_bottom_threshold(i, *min, basis));
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(h) = n.handlers.get() else { continue };
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else {
                 continue;
@@ -107,7 +107,7 @@ impl RuntimeCore {
     fn report_near_top_cold(&mut self) {
         let lists = self.node_lists();
         for &i in &lists.at_bottom {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some((threshold, _)) = n.handlers.get().and_then(|h| h.on_near_top.as_ref()) else {
                 continue;
             };
@@ -131,7 +131,7 @@ impl RuntimeCore {
     /// as of the last frame.
     pub fn scroll_at_bottom(&self, key: &str) -> Option<bool> {
         let i = self.scroll_viewport(key)?;
-        self.scroll.at_bottom(self.tree.nodes[i].id)
+        self.scroll.at_bottom(self.tree.node(i).id)
     }
 
     /// Whether the vertical scroll viewport keyed `key` (or the nearest one containing it) is
@@ -140,7 +140,7 @@ impl RuntimeCore {
         let i = self.scroll_viewport(key)?;
         self.scroll
             .scrolls
-            .get(&self.tree.nodes[i].id)
+            .get(&self.tree.node(i).id)
             .map(|st| st.pinned())
     }
 }

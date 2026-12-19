@@ -54,7 +54,7 @@ impl RuntimeCore {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
-        let Some(spec) = self.tree.nodes[i].handlers.app_drag.as_deref().cloned() else {
+        let Some(spec) = self.tree.node(i).handlers.app_drag.as_deref().cloned() else {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };

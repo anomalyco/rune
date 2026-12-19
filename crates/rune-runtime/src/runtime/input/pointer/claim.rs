@@ -148,7 +148,7 @@ impl RuntimeCore {
             return None;
         }
         let i = self.live_index(&held.path)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if self.drags_out(n)
             || n.handlers.app_drag.is_some()
             || self.is_selectable(i)
@@ -174,7 +174,7 @@ impl RuntimeCore {
         let Some((i, only_axis)) = self.mouse_claim_target() else {
             return ClaimCandidates::default();
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut candidates = ClaimCandidates::default();
         let mut p = n.parent();
         while let Some(a) = p {
@@ -182,22 +182,22 @@ impl RuntimeCore {
                 && !self.subtree_unmounted(a)
                 && self.allowed(a)
                 && self.drags_with(a, crate::PointerButton::Primary)
-                && let Some(axis) = self.tree.nodes[a].handlers.claims_drag_axis
+                && let Some(axis) = self.tree.node(a).handlers.claims_drag_axis
                 && only_axis.is_none_or(|want| want == axis)
             {
                 let slot = if axis { &mut candidates.horizontal } else { &mut candidates.vertical };
                 if slot.is_none() {
-                    let threshold = self.tree.nodes[a]
+                    let threshold = self.tree.node(a)
                         .handlers
                         .drag_threshold
                         .unwrap_or(crate::drag_out::DRAG_THRESHOLD);
-                    *slot = Some(ClaimAxis { node: self.tree.nodes[a].id, threshold });
+                    *slot = Some(ClaimAxis { node: self.tree.node(a).id, threshold });
                 }
                 if only_axis.is_some() || (candidates.horizontal.is_some() && candidates.vertical.is_some()) {
                     break;
                 }
             }
-            p = self.tree.nodes[a].parent();
+            p = self.tree.node(a).parent();
         }
         candidates
     }
@@ -208,20 +208,20 @@ impl RuntimeCore {
         horizontal: bool,
         same_axis_scroll: Option<NodeId>,
     ) -> Option<NodeId> {
-        let mut p = self.tree.nodes[start].parent();
+        let mut p = self.tree.node(start).parent();
         while let Some(a) = p {
             if !self.subtree_exiting(a)
                 && !self.subtree_unmounted(a)
                 && self.allowed(a)
                 && self.drags_with(a, crate::PointerButton::Primary)
-                && self.tree.nodes[a].handlers.claims_drag_axis == Some(horizontal)
+                && self.tree.node(a).handlers.claims_drag_axis == Some(horizontal)
             {
                 let inner_scroll_wins = same_axis_scroll
                     .and_then(|sid| self.tree.node_index.get(&sid).copied())
                     .is_some_and(|si| si != a && self.node_holds(a, si));
-                return (!inner_scroll_wins).then_some(self.tree.nodes[a].id);
+                return (!inner_scroll_wins).then_some(self.tree.node(a).id);
             }
-            p = self.tree.nodes[a].parent();
+            p = self.tree.node(a).parent();
         }
         None
     }
@@ -243,7 +243,7 @@ impl RuntimeCore {
             return None;
         }
         let i = self.live_index(&held.path)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if self.drags_out(n) {
             return None;
         }
@@ -267,7 +267,7 @@ impl RuntimeCore {
     ) -> Option<NodeId> {
         let start = self.primary_target(origin.0, origin.1)
             .or_else(|| self.chain_start(origin.0, origin.1))?;
-        let n = &self.tree.nodes[start];
+        let n = self.tree.node(start);
         if self.drags_out(n) || n.handlers.on_drag.is_some() || n.handlers.app_drag.is_some() {
             return None;
         }
@@ -281,14 +281,14 @@ impl RuntimeCore {
         let Some(held) = self.pointer.press.held() else { return };
         let Some(fallback) = held.drag_handler.clone() else { return };
         let live = self.node_index(&held.path).filter(|&i| self.drags_with(i, held.button));
-        let handler = live.and_then(|i| self.tree.nodes[i].handlers.on_drag.clone()).unwrap_or(fallback);
-        let node_path = live.map_or_else(|| types::NodePath::from(held.path.as_str()), |i| self.tree.nodes[i].path.clone());
+        let handler = live.and_then(|i| self.tree.node(i).handlers.on_drag.clone()).unwrap_or(fallback);
+        let node_path = live.map_or_else(|| types::NodePath::from(held.path.as_str()), |i| self.tree.node(i).path.clone());
         let (path, at, button, activation, prev_drag, time) =
             (held.path.clone(), held.at, held.button, held.activation, held.drag, self.sample_drag_time(&held.vel));
         let (x, y) = self.pointer.pos.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => self.to_local(i, x, y),
+            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => self.to_local(i, x, y),
             _ => [prev_drag.start_x + dx, prev_drag.start_y + dy],
         };
         let screen = self.screen_at(x, y);
@@ -322,11 +322,11 @@ impl RuntimeCore {
             || self.subtree_unmounted(ai)
             || !self.allowed(ai)
             || !self.drags_with(ai, crate::PointerButton::Primary)
-            || self.tree.nodes[ai].handlers.claims_drag_axis != Some(horizontal)
+            || self.tree.node(ai).handlers.claims_drag_axis != Some(horizontal)
         {
             return false;
         }
-        let Some(handler) = self.tree.nodes[ai].handlers.on_drag.clone() else { return false };
+        let Some(handler) = self.tree.node(ai).handlers.on_drag.clone() else { return false };
         if let Some((at, touch, activation, press_mods, down_time)) = self
             .pointer
             .press
@@ -346,7 +346,7 @@ impl RuntimeCore {
                 self.cancel_app_drag_with(false);
             }
             self.queue_cancelled_held_drag();
-            let path = self.tree.nodes[ai].path.clone();
+            let path = self.tree.node(ai).path.clone();
             let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, touch) };
             let Some(held) = self.pointer.press.held_mut() else { return false };
             held.path = path.to_string();
@@ -370,7 +370,7 @@ impl RuntimeCore {
         let now = self.now_clock();
         let press_mods = self.pointer.touch.down_mods;
         let down_time = self.pointer.touch.down_time;
-        let path = self.tree.nodes[ai].path.clone();
+        let path = self.tree.node(ai).path.clone();
         let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, true) };
         self.pointer.note_primary_down(true);
         let mut held = capture::Held::new(path.to_string(), down, crate::PointerButton::Primary, at, now, false, None)

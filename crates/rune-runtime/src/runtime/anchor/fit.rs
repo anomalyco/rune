@@ -109,6 +109,7 @@ impl Measurement<'_> {
     /// on the main axis (neither side of its anchor fits) or the cross axis (wider/taller than the
     /// bounds minus margins), through its style. Records each clamped node's unclamped style in
     /// `saved` so a later `Relayout` can restore it before re-fitting. True when any changed.
+    // EG2-PR7A: pre-finalize_apply (operates on uncommitted `nodes: &[Node]` during `commit/`).
     #[doc(hidden)] pub fn fit_anchored(&self, taffy: &mut LayoutEngine, nodes: &[Node], saved: &mut Vec<(usize, CompactStyle)>) -> bool {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {

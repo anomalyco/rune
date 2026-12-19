@@ -224,10 +224,18 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn is_menu_or_listbox_modal(&self, i: usize) -> bool {
-        let menu = |j: usize| self.tree.nodes.get(j).is_some_and(|n| MENU_ROLES.contains(&n.role()));
-        menu(i) || (i.saturating_add(1)..self.tree.nodes.len())
-            .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
-            .any(|j| self.tree.nodes[j].parent() == Some(i) && menu(j))
+        let menu = |j: usize| self.tree.get_node(j).is_some_and(|n| MENU_ROLES.contains(&n.role()));
+        if i >= self.tree.nodes.len() { return false; }
+        if menu(i) { return true; }
+        if self.tree.fresh_input_indices().is_some() {
+            let i_present = self.tree.is_present(i);
+            self.tree.children(i).any(|j| !(i_present && self.tree.is_exiting(j)) && menu(j))
+        } else {
+            // EG2-PR7A: fallback when `tree.nodes_replaced()` ran without `sync_topo()`.
+            (i.saturating_add(1)..self.tree.nodes.len())
+                .take_while(|&j| self.tree.node(j).parent().is_some_and(|p| p >= i))
+                .any(|j| self.tree.node(j).parent() == Some(i) && menu(j))
+        }
     }
 
     /// Feeds the modal focus machine what this commit shows: modals that went (innermost first),
@@ -242,7 +250,7 @@ impl RuntimeCore {
         // `dialogA.close(); dialogB.showModal()` in the HTML specification.
         let new_layers: rune_core::SmallVec<usize, INLINE_MODAL_LAYERS> = self.kbd.modal_scope.as_ref()
             .map(|scope| scope.layers.iter().map(|l| l.index)
-                .filter(|&idx| self.tree.nodes.get(idx).is_some_and(|n| !self.kbd.modal_holds(&n.path)))
+                .filter(|&idx| self.tree.get_node(idx).is_some_and(|n| !self.kbd.modal_holds(&n.path)))
                 .collect())
             .unwrap_or_default();
         if let Some(&first_new) = new_layers.first() {
@@ -257,9 +265,9 @@ impl RuntimeCore {
                 let fallback = (!inside_top && !returned).then(|| self.kbd.focus.path()).flatten()
                     .and_then(|p| self.node_index(p))
                     .filter(|&idx| self.can_focus_unblocked(idx))
-                    .map(|idx| self.tree.nodes[idx].path.clone());
+                    .map(|idx| self.tree.node(idx).path.clone());
                 let restore = carried.or(fallback);
-                let first_path = self.tree.nodes[first_new].path.clone();
+                let first_path = self.tree.node(first_new).path.clone();
                 let first_opened = if self.is_menu_or_listbox_modal(first_new)
                     && (!self.kbd.focus.keyboard() || carried_pointer_menu)
                 {
@@ -274,7 +282,7 @@ impl RuntimeCore {
                     opened: first_opened,
                 });
                 for &idx in &new_layers[1..] {
-                    let path = self.tree.nodes[idx].path.clone();
+                    let path = self.tree.node(idx).path.clone();
                     let opened = if self.is_menu_or_listbox_modal(idx) && !self.kbd.focus.keyboard() {
                         Opened::PointerMenu
                     } else {
@@ -282,7 +290,7 @@ impl RuntimeCore {
                     };
                     cb_dirty |= self.modal_step(app, ModalEvent::Opened { path, restore: None, opened });
                 }
-                let top_path = self.tree.nodes[top_new].path.clone();
+                let top_path = self.tree.node(top_new).path.clone();
                 if !self.focused_index().is_some_and(|j| self.modal_own_member(top_new, j)) {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: top_path });
                 }
@@ -314,7 +322,7 @@ impl RuntimeCore {
             && self.focused_index().is_none()
             && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {
                 layers.iter().any(|&(idx, sc)| {
-                    sc && self.tree.nodes.get(idx).is_some_and(|n| {
+                    sc && self.tree.get_node(idx).is_some_and(|n| {
                         self.kbd.modal_holds(&n.path)
                             && p.strip_prefix(n.path.as_str())
                                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -322,7 +330,7 @@ impl RuntimeCore {
                 })
             });
         for (i, scoped) in layers {
-            let Some(node) = self.tree.nodes.get(i) else { continue };
+            let Some(node) = self.tree.get_node(i) else { continue };
             let path = node.path.clone();
             let was_new = !self.kbd.modal_holds(&path);
             let inside = self.focused_index().is_some_and(|j| self.modal_own_member(i, j));
@@ -356,7 +364,7 @@ impl RuntimeCore {
                 // mask, or if a focused control inside this modal unmounted during the commit.
                 let focused_disallowed = self.focused_index().is_some_and(|j| {
                     !self.allowed(j)
-                        && (self.tree.nodes.get(j).is_some_and(|n| n.inert())
+                        && (self.tree.get_node(j).is_some_and(|n| n.inert())
                             || self.kbd.modal_scope.as_ref().is_some_and(|scope| {
                                 scope.layers.iter().find(|l| l.index == i).is_some_and(|l| {
                                     l.host_nodes
@@ -433,13 +441,13 @@ impl RuntimeCore {
     fn modal_initial_focus(&self, modal_path: &str) -> Option<String> {
         let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
         let inside = |j: usize| j != i && self.modal_own_member(i, j);
-        let autofocus = (0..self.tree.nodes.len()).find(|&j| inside(j) && self.tree.nodes[j].focus.autofocus && self.can_focus(j));
+        let autofocus = self.tree.walk_present().find(|&j| inside(j) && self.tree.node(j).focus.autofocus && self.can_focus(j));
         let first = if self.commit.defaults.web_focus {
-            (0..self.tree.nodes.len()).find(|&j| inside(j) && self.tree.nodes[j].input.is_some() && self.can_focus(j))
+            self.tree.walk_present().find(|&j| inside(j) && self.tree.node(j).input.is_some() && self.can_focus(j))
         } else {
             self.tab_order().into_iter().find(|&j| inside(j))
         };
-        Some(autofocus.or(first).map_or_else(|| self.tree.nodes[i].path.clone(), |j| self.tree.nodes[j].path.clone()).to_string())
+        Some(autofocus.or(first).map_or_else(|| self.tree.node(i).path.clone(), |j| self.tree.node(j).path.clone()).to_string())
     }
 }
 

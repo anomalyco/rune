@@ -163,7 +163,7 @@ impl RuntimeCore {
         if held.drag_handler.is_none() { return false; }
         let Some(i) = self.live_index(&held.path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
         if !self.drags_with(i, held.button) { return false; }
-        let node = &self.tree.nodes[i];
+        let node = self.tree.node(i);
         if !keys.iter().any(|k| node.named(k)) { return false; }
         let path = node.path.clone();
         self.pointer.arm_press_repeat(&path, self.clock)
@@ -187,7 +187,7 @@ impl RuntimeCore {
         let (dx, dy) = (x - at.0, y - at.1);
         let (node_path, [lx, ly]) = if let Some(i) = self.live_index(&path) {
             if !self.allowed(i) || self.node_disabled(i) { return; }
-            (self.tree.nodes[i].path.clone(), self.to_local(i, x, y))
+            (self.tree.node(i).path.clone(), self.to_local(i, x, y))
         } else if held.drag_handler.is_some() && self.virtual_drag_alive(&path) {
             (path, [d.start_x + dx, d.start_y + dy])
         } else {

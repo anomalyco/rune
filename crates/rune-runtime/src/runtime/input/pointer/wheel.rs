@@ -31,7 +31,7 @@ fn fold_slack_sanitized(st: &mut ScrollState) -> f64 {
 impl RuntimeCore {
     /// Whether node `i` is a live, reachable scroll viewport on the horizontal or vertical axis.
     #[doc(hidden)] pub fn is_scroll_viewport(&self, i: usize, horizontal: bool) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         n.scroll.is_some()
             && n.scroll_axes.has(horizontal)
             && !self.subtree_exiting(i)
@@ -45,7 +45,7 @@ impl RuntimeCore {
         i: usize,
         horizontal: bool,
     ) -> crate::OverscrollBehavior {
-        self.tree.nodes[i].scroll_edges.overscroll(horizontal)
+        self.tree.node(i).scroll_edges.overscroll(horizontal)
     }
 
     /// Configured [`crate::OverscrollBehavior`] for live viewport `id` on `horizontal`, defaulting
@@ -93,12 +93,12 @@ impl RuntimeCore {
                 return true;
             }
             let hand = (!handed)
-                .then(|| self.tree.nodes[i].wheel_scrolls.as_deref())
+                .then(|| self.tree.node(i).wheel_scrolls.as_deref())
                 .flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or_else(|| self.tree.nodes[i].parent());
+            at = hand.or_else(|| self.tree.node(i).parent());
         }
         false
     }
@@ -124,22 +124,22 @@ impl RuntimeCore {
                 if self
                     .scroll
                     .scrolls
-                    .get(&self.tree.nodes[i].id)
+                    .get(&self.tree.node(i).id)
                     .is_some_and(|st| has_room(i, st))
                 {
-                    return Some(self.tree.nodes[i].id);
+                    return Some(self.tree.node(i).id);
                 }
                 if self.node_overscroll(i, horizontal).stops_chaining() {
                     return None;
                 }
             }
             let hand = (!handed)
-                .then(|| self.tree.nodes[i].wheel_scrolls.as_deref())
+                .then(|| self.tree.node(i).wheel_scrolls.as_deref())
                 .flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or_else(|| self.tree.nodes[i].parent());
+            at = hand.or_else(|| self.tree.node(i).parent());
         }
         None
     }
@@ -157,7 +157,7 @@ impl RuntimeCore {
     ) -> Option<usize> {
         let mut at = Some(from);
         while let Some(a) = at {
-            let scope = &self.tree.nodes[a].path;
+            let scope = &self.tree.node(a).path;
             if let Some(i) = self
                 .tree
                 .nodes
@@ -166,7 +166,7 @@ impl RuntimeCore {
             {
                 return (!self.subtree_exiting(i) && self.allowed(i)).then_some(i);
             }
-            at = self.tree.nodes[a].parent();
+            at = self.tree.node(a).parent();
         }
         None
     }
@@ -283,7 +283,7 @@ impl RuntimeCore {
         };
         let mut handed = false;
         while let Some(i) = at {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if n.scroll.is_some()
                 && !self.subtree_exiting(i)
                 && self.allowed(i)
@@ -503,7 +503,7 @@ impl RuntimeCore {
             st.let_down && !st.pinned() && st.offset >= st.max - 0.5
         })?;
         let &i = self.tree.node_index.get(&id)?;
-        self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom).then_some((id, i))
+        self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom).then_some((id, i))
     }
 
     /// Whether a vertical wheel delta that cannot scroll further still triggers an edge hook
@@ -517,7 +517,7 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) -> bool {
         if let Some(id) = self.scroll_at_axis_from(x, y, false, start) {
-            let path = self.tree.node_index.get(&id).map(|&i| self.tree.nodes[i].path.as_str());
+            let path = self.tree.node_index.get(&id).map(|&i| self.tree.node(i).path.as_str());
             if self.scroll.requests.has_reveal_for_viewport(id, path) {
                 return true;
             }
@@ -599,7 +599,7 @@ impl RuntimeCore {
             .tree
             .node_index
             .get(&id)
-            .and_then(|&i| self.tree.nodes[i].scroll)
+            .and_then(|&i| self.tree.node(i).scroll)
             .is_some_and(|s| s.stick_bottom);
         Some(WheelPick {
             now,

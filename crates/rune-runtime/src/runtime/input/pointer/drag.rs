@@ -162,13 +162,13 @@ impl RuntimeCore {
         let Some(held) = self.pointer.press.held() else { return false };
         let Some(fallback) = held.drag_handler.clone() else { return false };
         let live = self.node_index(&held.path).filter(|&i| self.drags_with(i, held.button));
-        let handler = live.and_then(|i| self.tree.nodes[i].handlers.on_drag.clone()).unwrap_or(fallback);
-        let node_path = live.map_or_else(|| types::NodePath::from(held.path.as_str()), |i| self.tree.nodes[i].path.clone());
+        let handler = live.and_then(|i| self.tree.node(i).handlers.on_drag.clone()).unwrap_or(fallback);
+        let node_path = live.map_or_else(|| types::NodePath::from(held.path.as_str()), |i| self.tree.node(i).path.clone());
         let at = held.at;
         let (x, y) = point.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => self.to_local(i, x, y),
+            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => self.to_local(i, x, y),
             _ => [held.drag.start_x + dx, held.drag.start_y + dy],
         };
         let screen = self.screen_at(x, y);
@@ -267,7 +267,7 @@ impl RuntimeCore {
             && !self.node_disabled(i)
             && self.drags_with(i, button)
         {
-            let fresh = self.tree.nodes[i].handlers.on_drag.clone();
+            let fresh = self.tree.node(i).handlers.on_drag.clone();
             if let Some(held) = self.pointer.press.held_mut() {
                 held.drag_handler = fresh;
             }
@@ -294,9 +294,9 @@ impl RuntimeCore {
         held.drag_out = None;
         let (press, activation) = (held.at, held.activation);
         let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
-        let Some(f) = self.tree.nodes[i].handlers.drag_out.clone() else { return false };
+        let Some(f) = self.tree.node(i).handlers.drag_out.clone() else { return false };
         let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let node_path = n.path.clone();
         let r = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
         let clip = self.presented_clip_for(i, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
@@ -334,7 +334,7 @@ impl RuntimeCore {
     ) -> bool {
         self.host.titlebar.other_press();
         let now = self.now_clock();
-        let path = self.tree.nodes[ti].path.clone();
+        let path = self.tree.node(ti).path.clone();
         let clicks = self.pointer.press_click(
             &path,
             crate::PointerButton::Primary,
@@ -346,7 +346,7 @@ impl RuntimeCore {
         if !touch {
             self.apply_press_focus(ti, x, y, false);
         }
-        let n = &self.tree.nodes[ti];
+        let n = self.tree.node(ti);
         let d = self.down_drag(ti, x, y, clicks, touch);
         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
         let click_slop = n.handlers.click_slop.filter(|_| !touch);

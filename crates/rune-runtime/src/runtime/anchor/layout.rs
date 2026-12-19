@@ -328,6 +328,7 @@ impl Measurement<'_> {
 
     /// Places every node from `taffy`'s layout: ids, local and window rects, insets, and
     /// anchored overlays beside their anchors.
+    // EG2-PR7A: pre-finalize_apply (operates on uncommitted `nodes: &mut [Node]` during `commit/`).
     #[doc(hidden)] pub fn place(&mut self, taffy: &LayoutEngine, nodes: &mut [Node]) {
         let _ = self.place_with_reused_inner(taffy, nodes, &[], None, false, &mut PlaceScratch::default());
     }

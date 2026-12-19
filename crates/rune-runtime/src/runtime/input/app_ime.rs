@@ -291,7 +291,8 @@ impl RuntimeCore {
                 composition_gen: self.edit.composition_gen,
             });
         }
-        for (i, n) in self.tree.nodes.iter().enumerate() {
+        for i in self.tree.walk_present() {
+            let n = self.tree.node(i);
             if n.ime_cursor()
                 && self.allowed(i)
                 && !self.subtree_exiting(i)

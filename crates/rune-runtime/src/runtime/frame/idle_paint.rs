@@ -72,7 +72,7 @@ impl RuntimeCore {
             };
             let Some(s) = self
                 .viewport_of(i)
-                .filter(|&s| self.tree.nodes[s].path == keep.viewport)
+                .filter(|&s| self.tree.node(s).path == keep.viewport)
             else {
                 return false;
             };
@@ -84,7 +84,7 @@ impl RuntimeCore {
             if !delta.is_finite() || delta.abs() >= 1.0 / 64.0 {
                 return false;
             }
-            let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[s].id) else {
+            let Some(st) = self.scroll.scrolls.get(&self.tree.node(s).id) else {
                 return false;
             };
             if self.pointer.touch_scroll().is_some() {

@@ -375,7 +375,7 @@ impl RuntimeCore {
         self.kbd.modal_scope.as_ref().is_some_and(|m| {
             m.layers
                 .iter()
-                .any(|l| self.tree.nodes.get(l.index).is_some_and(|n| n.path == path))
+                .any(|l| self.tree.get_node(l.index).is_some_and(|n| n.path == path))
         })
     }
 
@@ -506,7 +506,7 @@ impl RuntimeCore {
     /// `El::aria_disabled_pressable(true)`.
     #[doc(hidden)] pub fn node_press_disabled(&self, i: usize) -> bool {
         ancestor_indices(&self.tree.nodes, Some(i)).any(|k| {
-            let n = &self.tree.nodes[k];
+            let n = self.tree.node(k);
             n.focus.disabled || (n.a11y.disabled && !n.a11y.disabled_pressable())
         })
     }
@@ -544,7 +544,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn can_focus(&self, i: usize) -> bool {
-        self.locally_focusable(&self.tree.nodes[i])
+        self.locally_focusable(self.tree.node(i))
             && self.reachable(i)
             && !ancestor_disabled(&self.tree.nodes, i)
     }
@@ -552,8 +552,8 @@ impl RuntimeCore {
     /// Whether `i` can take focus once any modal covering it closes (same as [`Self::can_focus`]
     /// without the active modal's membership check).
     #[doc(hidden)] pub fn can_focus_unblocked(&self, i: usize) -> bool {
-        self.locally_focusable(&self.tree.nodes[i])
-            && !self.tree.nodes[i].inert()
+        self.locally_focusable(self.tree.node(i))
+            && !self.tree.node(i).inert()
             && node_sized(&self.tree.nodes, self.geom(), i)
             && !self.subtree_exiting(i)
             && node_visible(&self.tree.nodes, i)
@@ -575,11 +575,11 @@ impl RuntimeCore {
     /// the group's setting applies; otherwise `tab` and `radio` items auto-press while other roles
     /// (such as a trailing overflow `button` inside a tab strip) do not.
     #[doc(hidden)] pub fn roving_follows(&self, group: usize, item: usize) -> bool {
-        let n = &self.tree.nodes[item];
+        let n = self.tree.node(item);
         match n.focus.follows {
             crate::el::FocusFollows::Never => false,
             crate::el::FocusFollows::Always => true,
-            crate::el::FocusFollows::Default => match self.tree.nodes[group].focus.follows {
+            crate::el::FocusFollows::Default => match self.tree.node(group).focus.follows {
                 crate::el::FocusFollows::Never => false,
                 crate::el::FocusFollows::Always => true,
                 crate::el::FocusFollows::Default => matches!(n.role(), "radio" | "tab"),
@@ -594,7 +594,7 @@ impl RuntimeCore {
     /// focusable control with `on_press` activates on Return too, unless opted out via
     /// [`El::no_press_on_return`].
     #[doc(hidden)] pub fn takes_return(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.focus.press_on_return == Some(false) {
             return false;
         }
@@ -606,8 +606,8 @@ impl RuntimeCore {
                 && n.handlers.on_press.is_some()
                 && self.takes_focus(n))
             || self.focus_group(i).is_some_and(|g| {
-                LIST_ROLES.contains(&self.tree.nodes[g].role())
-                    || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())
+                LIST_ROLES.contains(&self.tree.node(g).role())
+                    || VERTICAL_ROLES.contains(&self.tree.node(g).role())
                     || (n.role() == "tab"
                         && n.handlers.on_press.is_some()
                         && self.takes_focus(n)
@@ -660,7 +660,7 @@ impl RuntimeCore {
     /// The `focus_highlight` row that `i` (a pointer target) belongs to.
     #[doc(hidden)] pub fn highlight_row(&self, i: usize) -> Option<usize> {
         for j in ancestor_indices(&self.tree.nodes, Some(i)) {
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if self.takes_focus(n) {
                 return (n.focus.highlight.is_some() && self.can_focus(j)).then_some(j);
             }
@@ -686,14 +686,14 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn menu_held_input(&self) -> Option<usize> {
         let focused = self.focused_index();
         let modal_start = match focused {
-            Some(f) if self.tree.nodes[f].input.is_none() => {
+            Some(f) if self.tree.node(f).input.is_none() => {
                 self.modal_containing(f).filter(|&m| self.is_menu_modal(m))
             }
             None => self.active_modal().filter(|&m| self.is_menu_modal(m)),
             _ => None,
         };
         let modal_path = modal_start.and_then(|m| {
-            let start = self.tree.nodes[m].path.as_str();
+            let start = self.tree.node(m).path.as_str();
             self.kbd.modal_menu_restore(
                 Some(start),
                 |p| self.node_index(p).is_some_and(|idx| self.is_menu_modal(idx)),
@@ -716,9 +716,9 @@ impl RuntimeCore {
             let in_menu = match focused {
                 None => true,
                 Some(f) => {
-                    self.tree.nodes[f].input.is_none()
+                    self.tree.node(f).input.is_none()
                         && ancestor_indices(&self.tree.nodes, Some(f))
-                            .any(|a| self.tree.nodes[a].role() == "menu")
+                            .any(|a| self.tree.node(a).role() == "menu")
                 }
             };
             in_menu.then_some(fallback_path)
@@ -727,7 +727,7 @@ impl RuntimeCore {
         if self.node_disabled(i) {
             return None;
         }
-        self.tree.nodes[i]
+        self.tree.node(i)
             .input
             .as_ref()
             .is_some_and(|inp| !inp.edit.focused && inp.edit.has_any_selection())

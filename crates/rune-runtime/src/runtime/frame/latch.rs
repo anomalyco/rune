@@ -626,12 +626,12 @@ impl RuntimeCore {
         let focused_at = self.focused_index();
         let link = focused_at.and_then(|i| {
             let k = self.edit.link_focus()?;
-            self.tree.nodes[i].text_spec()?.cold.links.get(k).map(|l| l.id.as_str())
+            self.tree.node(i).text_spec()?.cold.links.get(k).map(|l| l.id.as_str())
         });
         let decoded;
         let key = if let Some(id) = link {
             id
-        } else if let Some(k) = focused_at.and_then(|i| self.tree.nodes[i].key.as_deref()) {
+        } else if let Some(k) = focused_at.and_then(|i| self.tree.node(i).key.as_deref()) {
             k
         } else {
             let last = path.rsplit('/').next().unwrap_or(path);

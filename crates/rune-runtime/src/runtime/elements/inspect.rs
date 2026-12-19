@@ -84,11 +84,11 @@ impl RuntimeCore {
     /// Snapshot of the last commit's rebuilt/repainted element paths and the last presented
     /// frame's damage rectangles (in logical window points).
     pub fn frame_damage(&self) -> FrameDamage {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut rebuilt = Vec::new();
         let mut repainted = Vec::new();
         if self.commit.commits > 0 {
-            for n in &self.tree.nodes[..present_len] {
+            for i in self.tree.walk_present() {
+                let n = self.tree.node(i);
                 if n.rebuilt() {
                     rebuilt.push(n.path.to_string());
                     if n.repainted() {
@@ -273,8 +273,8 @@ impl types::TreeState {
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
     /// multiplied by every ancestor's, clamped to `0.0..=1.0`.
     #[doc(hidden)] pub fn effective_layer_opacity(&self, i: usize) -> f32 {
-        std::iter::successors(Some(i), |&j| self.nodes[j].parent())
-            .map(|j| self.nodes[j].vis.layer_opacity)
+        std::iter::successors(Some(i), |&j| self.node(j).parent())
+            .map(|j| self.node(j).vis.layer_opacity)
             .product::<f32>()
             .clamp(0.0, 1.0)
     }
@@ -286,7 +286,7 @@ impl RuntimeCore {
     /// `focus_fill` / `hover` / `press` overlays, prior to element opacity. Returns `None` when
     /// transparent (`alpha <= 0.0005`).
     #[doc(hidden)] pub fn effective_surface_fill(&self, i: usize) -> Option<Color> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let node_id = n.id;
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let store = self.scene.store();

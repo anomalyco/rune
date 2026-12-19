@@ -373,7 +373,7 @@ impl RuntimeCore {
                 return None;
             }
             let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.nodes[i].focus.hover_below)
+            (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.node(i).focus.hover_below)
                 .then_some(i)
         })
     }
@@ -402,7 +402,7 @@ impl RuntimeCore {
             if k == vi {
                 return true;
             }
-            let n = &self.tree.nodes[k];
+            let n = self.tree.node(k);
             if n.above.is_some() {
                 break;
             }
@@ -448,9 +448,9 @@ impl RuntimeCore {
     /// Element `i` sits inside a viewport carried by a hand scroll at `self.clock`.
     #[doc(hidden)] pub fn hand_carries(&self, i: usize) -> bool {
         !self.scroll.scrolls.is_empty()
-            && std::iter::successors(self.tree.nodes[i].parent(), |&k| self.tree.nodes[k].parent())
+            && std::iter::successors(self.tree.node(i).parent(), |&k| self.tree.node(k).parent())
                 .any(|k| {
-                    let id = self.tree.nodes[k].id;
+                    let id = self.tree.node(k).id;
                     self.scroll.scrolls.get(&id).is_some_and(|s| {
                         scroll_hand_carries(s, self.clock) || self.scroll.wheel_phased_carries(id, self.clock)
                     })
@@ -469,7 +469,7 @@ impl RuntimeCore {
     /// Whether `prev` stays in `hover_within` while hover is held.
     #[doc(hidden)] pub fn within_stays(&self, prev: &str, inside: &[usize]) -> bool {
         let Some(i) = self.hover_live(prev) else { return false };
-        inside.iter().any(|&j| self.tree.nodes[j].path == prev) || !self.hand_carries(i)
+        inside.iter().any(|&j| self.tree.node(j).path == prev) || !self.hand_carries(i)
     }
 
     /// Whether a hovered link stays under `held`: under a hand scroll, it leaves as soon as the
@@ -496,20 +496,20 @@ impl RuntimeCore {
         let (captured, prev_alone) = (self.hover_captured_path(), self.pointer.hover_hold.active_alone);
         candidates.iter().map(|&idx| idx as usize)
             .filter(|&i| {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 n.vis.cold.get().is_some_and(|c| c.hover_alone)
                     && !self.subtree_exiting(i)
                     && self.allowed(i)
                     && self.pointer_hovers(i, top)
                     && self.capture_allows_within(i, captured, prev_alone == Some(n.id))
             })
-            .max_by_key(|&i| self.tree.nodes[i].path.len())
+            .max_by_key(|&i| self.tree.node(i).path.len())
     }
 
     /// Whether `start` or any of its ancestors belongs to `hover_group_shared(key)`.
     #[doc(hidden)] pub fn ancestor_has_hover_share(&self, start: usize, key: &Rc<str>) -> bool {
         focus::ancestor_indices(&self.tree.nodes, Some(start)).any(|k| {
-            self.tree.nodes[k].vis.cold.get().and_then(|c| c.hover_share.as_ref()) == Some(key)
+            self.tree.node(k).vis.cold.get().and_then(|c| c.hover_share.as_ref()) == Some(key)
         })
     }
 
@@ -525,7 +525,7 @@ impl RuntimeCore {
         sel_anchor: Option<usize>,
     ) -> bool {
         let Some(cap) = captured else { return true };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         holds(&n.path, cap)
             || (holds(cap, &n.path) && self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0) > 0.0)
             || sel_anchor.is_some_and(|a| self.ancestor_has_hover_share(a, key))
@@ -542,7 +542,7 @@ impl RuntimeCore {
             .and_then(|s| self.tree.index_of_path(&s.path));
         for &idx in candidates {
             let i = idx as usize;
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(vc) = n.vis.cold.get() else { continue };
             let Some(key) = vc.hover_share.as_ref() else { continue };
             let ptr = self.pointer_hovers(i, top)
@@ -569,7 +569,7 @@ impl RuntimeCore {
         alone: Option<usize>,
         shared: &[Rc<str>],
     ) -> Option<Flip> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let vc = n.vis.cold.get()?;
         let scale = vc.hover_scale?;
         if self.subtree_exiting(i) { return None; }
@@ -582,7 +582,7 @@ impl RuntimeCore {
         let inside = pointer_inside || shared_on || kbd_hit;
         let held = self.pointer.hovers() && captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let enabled = self.hover_scale_enabled(i);
-        let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
+        let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.node(a).path));
         let prev = self.scene.store().target(n.id, P_HOVER_SCALE).unwrap_or(1.0);
         let on = enabled && (inside || held) && !shadowed
             && captured.is_none_or(|p| {
@@ -603,7 +603,7 @@ impl RuntimeCore {
         alone: Option<usize>,
         shared: &[Rc<str>],
     ) -> Option<Flip> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let vc = n.vis.cold.get()?;
         let scale = vc.group_scale?;
         if self.subtree_exiting(i) { return None; }
@@ -617,7 +617,7 @@ impl RuntimeCore {
         let target = if active { scale } else { 1.0 };
         let prev = self.scene.store().target(n.id, P_GROUP_SCALE).unwrap_or(1.0);
         let curves = vc.group_motion.as_deref().copied()
-            .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion(&self.tree.tables)))
+            .or_else(|| group_idx.and_then(|g| self.tree.node(g).hover_motion(&self.tree.tables)))
             .or_else(|| n.hover_motion(&self.tree.tables));
         let anim = hover_scale_anim(curves, active);
         let now = (!on && !enabled) || (!active && self.reduced_motion);
@@ -657,7 +657,7 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn include_offscreen_group_candidate(&self, i: usize, paint_seen: &crate::runtime::paint::state::BitVec) -> bool {
-        let Some(c) = self.tree.nodes[i].vis.cold.get() else { return false };
+        let Some(c) = self.tree.node(i).vis.cold.get() else { return false };
         c.group_motion.is_some()
             || c.hover_share.is_some()
             || (c.group_scale.is_some()
@@ -673,7 +673,7 @@ impl RuntimeCore {
             return false;
         }
         let Some((x, y)) = self.pointer.pos else { return false };
-        let id = self.tree.nodes[k].id;
+        let id = self.tree.node(k).id;
         if !self.motion.flying.iter().any(|f| f.0 == id) {
             return false;
         }
@@ -688,7 +688,7 @@ impl RuntimeCore {
     /// Whether `k`'s `prop::FRAME` spring moves `child` (or `k` itself, when `child` is `None`).
     fn frame_carries(&self, k: usize, child: Option<usize>) -> bool {
         let store = self.scene.store();
-        let n = &self.tree.nodes[k];
+        let n = self.tree.node(k);
         let id = n.id;
         if !store.is_animating(id, prop::FRAME) { return false; }
         let Some(c) = child else { return true };
@@ -698,8 +698,8 @@ impl RuntimeCore {
             || presented_press_scale_xy(&self.scene, n, self.node_target(k)).is_some()
             || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }
-        let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };
-        let ride_y = self.scene.ride_vertical(self.tree.nodes[c].id);
+        let x_lane = if self.tree.node(c).vis_flags.ride_trailing() { 2 } else { 0 };
+        let ride_y = self.scene.ride_vertical(self.tree.node(c).id);
         let y_moves = if ride_y >= 1.0 {
             store.is_lane_animating(id, prop::FRAME, 3)
         } else if ride_y > 0.0 {
@@ -716,7 +716,7 @@ impl RuntimeCore {
         let mut at = Some(i);
         let mut child = None;
         while let Some(k) = at {
-            let id = self.tree.nodes[k].id;
+            let id = self.tree.node(k).id;
             let moves = self.frame_carries(k, child)
                 || store.is_animating(id, prop::OFFSET)
                 || store.is_animating(id, prop::TRAVEL);
@@ -731,7 +731,7 @@ impl RuntimeCore {
                 return true;
             }
             child = Some(k);
-            at = self.tree.nodes[k].parent();
+            at = self.tree.node(k).parent();
         }
         false
     }

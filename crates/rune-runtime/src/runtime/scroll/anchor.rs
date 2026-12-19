@@ -69,7 +69,7 @@ struct AnchorWindow {
 impl AnchorWindow {
     #[inline]
     fn drawn_idx(self, j: usize) -> usize {
-        self.old_s + (j - self.s)
+        super::sticky::shifted_idx(self.old_s, self.s, j)
     }
 }
 
@@ -126,7 +126,7 @@ impl RuntimeCore {
         let mut candidates = AnchorCandidates::new();
         for &s in &lists.scrolls {
             {
-                let n = &self.tree.nodes[s];
+                let n = self.tree.node(s);
                 if !n.scroll_edges.viewport_anchor() || n.scroll_edges.no_anchor || !n.scroll_axes.y() {
                     continue;
                 }
@@ -200,7 +200,7 @@ impl RuntimeCore {
                 let Some(&s) = self.tree.node_index.get(&id).filter(|&&s| s < present_len) else {
                     continue;
                 };
-                let n = &self.tree.nodes[s];
+                let n = self.tree.node(s);
                 if !n.scroll_edges.viewport_anchor()
                     || n.scroll_edges.no_anchor
                     || !n.scroll_axes.y()
@@ -208,9 +208,10 @@ impl RuntimeCore {
                 {
                     continue;
                 }
+                // EG2-PR7A: verifies a contiguous slice matching `built_ids[old_s..old_end]`.
                 let mut sub_end = s + 1;
                 while sub_end < present_len
-                    && self.tree.nodes[sub_end].parent().is_some_and(|p| p >= s)
+                    && self.tree.node(sub_end).parent().is_some_and(|p| p >= s)
                 {
                     sub_end += 1;
                 }
@@ -237,8 +238,8 @@ impl RuntimeCore {
             && h > 0.0
             && y + h > top + 0.5
             && y < bottom
-            && self.tree.nodes[j].sticky.is_none()
-            && !self.tree.nodes[j].scroll_edges.no_anchor
+            && self.tree.node(j).sticky.is_none()
+            && !self.tree.node(j).scroll_edges.no_anchor
             && !self.subtree_exiting(j)
     }
 
@@ -254,7 +255,7 @@ impl RuntimeCore {
         out: &mut AnchorCandidates,
     ) {
         out.clear();
-        if self.commit.virtuals.contains_key(self.tree.nodes[s].path.as_str()) {
+        if self.commit.virtuals.contains_key(self.tree.node(s).path.as_str()) {
             return;
         }
         let top = self.paint.drawn[old_s][1];
@@ -273,20 +274,19 @@ impl RuntimeCore {
         depth_left: usize,
         out: &mut AnchorCandidates,
     ) -> bool {
-        let mut j = parent + 1;
-        while j < win.limit && self.tree.nodes[j].parent().is_some_and(|p| p >= parent) {
-            let child = j;
-            j += 1;
-            while j < win.limit && self.tree.nodes[j].parent().is_some_and(|p| p >= child) {
-                j += 1;
-            }
-            if self.tree.nodes[child].parent() != Some(parent) { continue; }
+        let parent_present = self.tree.is_present(parent);
+        for child in self.tree.children(parent) {
+            if (win.old_s != win.s && child < win.s) || child >= win.limit || (parent_present && self.tree.is_exiting(child)) { continue; }
             let old_child = win.drawn_idx(child);
             if !self.anchor_candidate_ok(child, old_child, win.top, win.bottom) { continue; }
 
-            let is_virtual = self.commit.virtuals.contains_key(self.tree.nodes[child].path.as_str());
-            let inner_scroller = self.tree.nodes[child].scroll.is_some() && self.tree.nodes[child].scroll_axes.y();
-            let has_children = depth_left > 0 && !inner_scroller && child + 1 < j;
+            let cn = self.tree.node(child);
+            let is_virtual = self.commit.virtuals.contains_key(cn.path.as_str());
+            let inner_scroller = cn.scroll.is_some() && cn.scroll_axes.y();
+            let child_present = self.tree.is_present(child);
+            let has_children = depth_left > 0
+                && !inner_scroller
+                && self.tree.children(child).any(|c| !(win.old_s != win.s && c < win.s) && c < win.limit && !(child_present && self.tree.is_exiting(c)));
             let starts_above = self.paint.drawn[old_child][1] < win.top - 0.5;
 
             if is_virtual {
@@ -348,8 +348,8 @@ impl RuntimeCore {
     /// when `i` sits inside a horizontal `VirtualList` (`El::virtual_cols`).
     fn anchor_viewport_for(&self, i: usize, allow_horiz_virtual: bool) -> Option<(usize, bool)> {
         let mut in_horiz_virtual = false;
-        for p in std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()) {
-            let n = &self.tree.nodes[p];
+        for p in std::iter::successors(Some(i), |&p| self.tree.node(p).parent()) {
+            let n = self.tree.node(p);
             if allow_horiz_virtual
                 && n.virtual_list()
                 && self.commit.virtuals.get(n.path.as_str()).is_some_and(|vl| vl.horizontal)
@@ -396,7 +396,7 @@ impl RuntimeCore {
             self.live_named(scope, key)
                 .map(|i| {
                     let y0 = self.node_target(i)[1];
-                    (i, false, if center { y0 + self.node_h(&self.tree.nodes[i]) * 0.5 } else { y0 })
+                    (i, false, if center { y0 + self.node_h(self.tree.node(i)) * 0.5 } else { y0 })
                 })
                 .or_else(|| {
                     let (i, [_, y0, _, y1]) = if center {
@@ -414,7 +414,7 @@ impl RuntimeCore {
         if let Some((i, is_hl, y)) = target {
             let (v, horiz) = self.anchor_viewport_for(i, allow_horiz_virtual && !is_hl)?;
             if horiz {
-                let (n, vn) = (&self.tree.nodes[i], &self.tree.nodes[v]);
+                let (n, vn) = (self.tree.node(i), self.tree.node(v));
                 let (nt, vt) = (self.node_target(i), self.node_target(v));
                 let start = match vn.flow() {
                     crate::el::Flow::Ltr => nt[0] - vt[0],
@@ -434,7 +434,7 @@ impl RuntimeCore {
         let (list, index) = self.resolve_virtual_row(None, key)?;
         if list.horizontal && !allow_horiz_virtual { return None; }
         let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
-        let axes = self.tree.nodes[v].scroll_axes;
+        let axes = self.tree.node(v).scroll_axes;
         if if list.horizontal { !axes.x() } else { !axes.y() } { return None; }
         let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };
         Some((v, list.horizontal, (list.top + list.pad_start_f64() + list.prefix(list.row_of_item(index)) + mid - at).max(0.0)))

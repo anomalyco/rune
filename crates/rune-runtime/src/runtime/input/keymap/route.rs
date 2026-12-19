@@ -53,7 +53,7 @@ impl RuntimeCore {
             .copied()
             .filter(|&j| !self.node_disabled(j))
             .filter_map(|j| {
-                let node = self.tree.nodes.get(j)?;
+                let node = self.tree.get_node(j)?;
                 let node_id = node.id;
                 if tried
                     .as_deref()
@@ -76,7 +76,7 @@ impl RuntimeCore {
                 key_repeat: one.key_repeat,
                 key_inferred: one.key_inferred,
                 key_fallback: one.key_fallback,
-                key_rtl: self.tree.nodes.get(j).is_some_and(|n| n.flow() == crate::el::Flow::Rtl),
+                key_rtl: self.tree.get_node(j).is_some_and(|n| n.flow() == crate::el::Flow::Rtl),
                 by_keys: one.by_keys,
                 mods: one.mods,
                 key_modifier_state: one.key_modifier_state,
@@ -402,7 +402,7 @@ impl RuntimeCore {
                 let pending_scope = PendingScope {
                     focus_gen: self.kbd.focus_gen,
                     focus_path: self.kbd.focus.owned(),
-                    layer_path: layer_scope.and_then(|l| self.tree.nodes.get(l)).map(|n| n.path.to_string()),
+                    layer_path: layer_scope.and_then(|l| self.tree.get_node(l)).map(|n| n.path.to_string()),
                     modal_top: self.kbd.modal_focus.top().map(str::to_owned),
                     context: resolved,
                 };

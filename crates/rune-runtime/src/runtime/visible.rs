@@ -253,7 +253,7 @@ impl VisibleInput {
 impl RuntimeCore {
     fn find_ancestor_named(&self, mut cursor: Option<usize>, selector: &str) -> Option<usize> {
         while let Some(a) = cursor {
-            let node = &self.tree.nodes[a];
+            let node = self.tree.node(a);
             if node.named(selector) {
                 return Some(a);
             }
@@ -286,7 +286,7 @@ impl RuntimeCore {
             if a == root_idx {
                 break;
             }
-            let an = &self.tree.nodes[a];
+            let an = self.tree.node(a);
             if let Some(&ad) = self.paint.drawn.get(a) {
                 let clips_both = an.scroll.is_some()
                     || an.collapsing()
@@ -317,7 +317,7 @@ impl RuntimeCore {
     }
 
     fn compute_visible_meta(&self, i: usize) -> VisibleMeta {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let static_layer_opaque = self.tree.effective_layer_opacity(i) > 0.0;
         let mut resolved_root_idx = u32::MAX;
         let mut has_intermediate_clips = false;
@@ -334,7 +334,7 @@ impl RuntimeCore {
                 if a == root_idx {
                     break;
                 }
-                let an = &self.tree.nodes[a];
+                let an = self.tree.node(a);
                 let static_clip = an.scroll.is_some()
                     || an.collapsing()
                     || an.vis.cold.get().is_some_and(|vc| {
@@ -363,7 +363,7 @@ impl RuntimeCore {
         top: f32,
         meta: VisibleMeta,
     ) -> VisibleInput {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let drawn = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
         let presented = self.scene.presented(n.id).is_some();
         // `meta.static_layer_opaque` caches only commit-invariant `vis.layer_opacity`; animated
@@ -411,7 +411,7 @@ impl RuntimeCore {
             return None;
         }
         let drawn = inp.drawn()?.map(f32::from_bits);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let h = n.handlers.get()?;
         let has_vis = h.on_visible.is_some();
         let has_int = h.on_intersection.is_some();
@@ -473,7 +473,7 @@ impl RuntimeCore {
             *queued = true;
         }
         if let Some(entry) = queue_int {
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             self.frame
                 .queue
                 .retain(|a| !matches!(a, Action::Intersection(p, _) if *p == path));
@@ -503,8 +503,7 @@ impl RuntimeCore {
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
         let retained_splices = self.commit.retained.stats.splices;
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        let no_exiting = self.scene.exiting().is_empty() && self.tree.nodes.len() == present_len;
+        let no_exiting = self.scene.exiting().is_empty() && self.tree.exiting_slots().is_empty();
         let (top_bits, view_bits, vp_w_bits, scale_bits) =
             (top.to_bits(), view.to_bits(), self.viewport.0.to_bits(), s.to_bits());
         let same_topo_rebuilds = self.tree.report_gates.same_topo_rebuilds();
@@ -609,7 +608,7 @@ impl RuntimeCore {
                 for &k in &changed {
                     let k = k as usize;
                     let i = observers.on_visible[k];
-                    let id = self.tree.nodes[i].id;
+                    let id = self.tree.node(i).id;
                     let prev = self.commit.visible_fired_get(id).unwrap_or_default();
                     match self.eval_visible_observer(
                         i,
@@ -656,7 +655,7 @@ impl RuntimeCore {
         let (last, mut seen) = self.commit.take_visible_fired();
         let mut queued = false;
         for (&i, &inp) in observers.on_visible.iter().zip(&entries) {
-            let id = self.tree.nodes[i].id;
+            let id = self.tree.node(i).id;
             let prev = last.get(&id).copied().unwrap_or_default();
             if let Some(next) =
                 self.eval_visible_observer(i, inp, top, view, s, prev, &mut queued)

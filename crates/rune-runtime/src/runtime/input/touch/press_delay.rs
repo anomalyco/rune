@@ -136,23 +136,23 @@ impl RuntimeCore {
             return;
         }
         self.flash_node_press_visual(i);
-        if self.tree.nodes[i].is_press_group() {
-            let end = self.tree.nodes.len();
-            let mut j = i + 1;
-            while j < end && self.tree.nodes[j].parent() >= Some(i) {
-                if self.tree.nodes[j].is_group_press()
+        if self.tree.node(i).is_press_group() {
+            let i_present = self.tree.is_present(i);
+            let mut next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, i);
+            while let Some(j) = next {
+                next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, j);
+                if self.tree.node(j).is_group_press()
                     && self.press_group_above(j) == Some(i)
                     && self.node_own_press_visual(j)
                 {
                     self.flash_node_press_visual(j);
                 }
-                j += 1;
             }
         }
     }
 
     fn flash_node_press_visual(&mut self, i: usize) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let id = n.id;
         let tracks_press = n.vis.tracks_press();
         let press_scale = n.press_scale_opt(self.node_target(i));
@@ -190,16 +190,16 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn snap_touch_press_tracks_to_rest(&mut self, id: NodeId) {
         self.snap_one_touch_press_track(id);
         if let Some(&i) = self.tree.node_index.get(&id)
-            && self.tree.nodes[i].is_press_group()
+            && self.tree.node(i).is_press_group()
         {
-            let end = self.tree.nodes.len();
-            let mut j = i + 1;
-            while j < end && self.tree.nodes[j].parent() >= Some(i) {
-                if self.tree.nodes[j].is_group_press() && self.press_group_above(j) == Some(i) {
-                    let cid = self.tree.nodes[j].id;
+            let i_present = self.tree.is_present(i);
+            let mut next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, i);
+            while let Some(j) = next {
+                next = crate::runtime::input::next_preorder_descendant(&self.tree, i, i_present, j);
+                if self.tree.node(j).is_group_press() && self.press_group_above(j) == Some(i) {
+                    let cid = self.tree.node(j).id;
                     self.snap_one_touch_press_track(cid);
                 }
-                j += 1;
             }
         }
     }
@@ -230,7 +230,7 @@ impl RuntimeCore {
         if !self.allowed(i) || self.node_disabled(i) || self.subtree_exiting(i) {
             return false;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         n.vis.tracks_press()
             || n.has_press_scale()
             || n.handlers.get().is_some_and(|h| h.press_offset.is_some())
@@ -245,28 +245,23 @@ impl RuntimeCore {
         if self.node_own_press_visual(i) {
             return true;
         }
-        if !self.tree.nodes[i].is_press_group() {
+        if !self.tree.node(i).is_press_group() {
             return false;
         }
-        let end = self.tree.nodes.len();
-        let mut j = i + 1;
-        while j < end && self.tree.nodes[j].parent() >= Some(i) {
-            if self.tree.nodes[j].is_group_press()
+        let i_present = self.tree.is_present(i);
+        self.tree.walk_preorder(i).skip(1).any(|j| {
+            !(i_present && self.tree.is_exiting(j))
+                && self.tree.node(j).is_group_press()
                 && self.press_group_above(j) == Some(i)
                 && self.node_own_press_visual(j)
-            {
-                return true;
-            }
-            j += 1;
-        }
-        false
+        })
     }
 
     /// Whether node `i` has a strict ancestor scroll viewport that can actually scroll along at
     /// least one axis (`max > 0.0` vertically or `x.max > 0.0` horizontally).
     fn node_has_scrollable_ancestor(&self, i: usize) -> bool {
-        std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent()).any(|p| {
-            let id = self.tree.nodes[p].id;
+        std::iter::successors(self.tree.node(i).parent(), |&p| self.tree.node(p).parent()).any(|p| {
+            let id = self.tree.node(p).id;
             let Some(st) = self.scroll.scrolls.get(&id) else {
                 return false;
             };

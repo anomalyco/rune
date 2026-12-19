@@ -381,7 +381,7 @@ impl Host {
             runtime_transparent: rt.transparent(),
             is_panel: w.is_panel(),
             has_native_materials: w.native.materials.native() || rt.paint.native_materials(),
-            has_root: rt.tree.nodes.get(rt.tree.app_root()).is_some(),
+            has_root: rt.tree.get_node(rt.tree.app_root()).is_some(),
             clear_color: rt.clear_color(),
             srgb_blend: rt.srgb_blend(),
             color_space: self.macos_window.color_space,

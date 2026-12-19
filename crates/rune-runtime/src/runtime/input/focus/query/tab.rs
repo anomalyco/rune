@@ -4,20 +4,21 @@ use super::*;
 
 impl RuntimeCore {
     #[doc(hidden)] pub fn tab_order(&self) -> Vec<usize> {
-        let mut all: Vec<_> = (0..self.tree.nodes.len())
-            .filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i))
+        let mut all: Vec<_> = self.tree
+            .walk_present()
+            .filter(|&i| self.tree.node(i).focus.order >= 0 && self.can_focus(i))
             .collect();
         if all
             .iter()
-            .any(|&i| self.tree.nodes[i].native_view.is_some())
+            .any(|&i| self.tree.node(i).native_view.is_some())
         {
             let mut write = 0;
             for pos in 0..all.len() {
                 let i = all[pos];
-                if let Some(nv) = self.tree.nodes[i].native_view.as_ref() {
+                if let Some(nv) = self.tree.node(i).native_view.as_ref() {
                     let id = nv.id();
                     if all[pos + 1..].iter().any(|&j| {
-                        self.tree.nodes[j]
+                        self.tree.node(j)
                             .native_view
                             .as_ref()
                             .is_some_and(|o| o.id() == id)
@@ -36,7 +37,7 @@ impl RuntimeCore {
         // Tab and Shift+Tab leave the group instead of jumping back to its fallback stop.
         let focused_neg_member = self
             .focused_index()
-            .filter(|&f| self.tree.nodes[f].focus.order < 0 && self.can_focus(f))
+            .filter(|&f| self.tree.node(f).focus.order < 0 && self.can_focus(f))
             .and_then(|f| self.focus_group(f).map(|g| (g, f)));
         struct GroupPick {
             focused: Option<usize>,
@@ -52,8 +53,8 @@ impl RuntimeCore {
             match self.focus_group(i) {
                 None => order.push((i, tab_sort_key(&self.tree.nodes, i))),
                 Some(g) => {
-                    let node = &self.tree.nodes[i];
-                    let group = &self.tree.nodes[g];
+                    let node = self.tree.node(i);
+                    let group = self.tree.node(g);
                     let is_focused = self.kbd.focus.is(&node.path);
                     let gextra = group.focus_extra();
                     let is_active = gextra
@@ -95,8 +96,8 @@ impl RuntimeCore {
             let entry = if let Some((fg, fi)) = focused_neg_member
                 && fg == g
             {
-                let key = if self.tree.nodes[i].focus.order > 0 {
-                    (self.tree.nodes[i].focus.order, fi)
+                let key = if self.tree.node(i).focus.order > 0 {
+                    (self.tree.node(i).focus.order, fi)
                 } else {
                     tab_sort_key(&self.tree.nodes, fi)
                 };
@@ -202,24 +203,32 @@ impl RuntimeCore {
         let layer_scope = ctx.layer_scope_path.as_deref().and_then(|p| self.live(p));
         let clamp_scope = ctx.clamp_scope_path.as_deref().map(|p| self.clamp_scope_node(p));
         let group_member_in_view = |g: usize| {
-            let end = (g + 1..nodes.len())
-                .find(|&m| nodes[m].parent() < Some(g))
-                .unwrap_or(nodes.len());
-            let ok = |&m: &usize| {
-                self.locally_focusable(&nodes[m])
+            let g_present = self.tree.is_present(g);
+            let ok = |m: usize| {
+                m != g
+                    && !(g_present && self.tree.is_exiting(m))
+                    && self.locally_focusable(self.tree.node(m))
                     && path_inside(nodes, m, v)
                     && overlaps_view(m)
                     && self.focus_group(m) == Some(g)
                     && self.can_focus(m)
                     && trap_modal.is_none_or(|modal| self.modal_own_member(modal, m))
                     && layer_scope.is_none_or(|layer| path_inside(nodes, m, layer))
-                    && clamp_scope.is_none_or(|opt| opt.is_some_and(|scope| m != scope && node_in_subtree(nodes, m, scope)))
+                    && clamp_scope.is_none_or(|opt| {
+                        opt.is_some_and(|scope| m != scope && self.tree.contains_descendant(scope, m))
+                    })
                     && self.tab_mode_admits(m, ctx.option_tab)
             };
             if back {
-                (g + 1..end).rfind(ok)
+                crate::runtime::input::for_each_rev_preorder(&self.tree, g, |m| {
+                    if ok(m) {
+                        std::ops::ControlFlow::Break(m)
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    }
+                })
             } else {
-                (g + 1..end).find(ok)
+                self.tree.walk_preorder(g).skip(1).find(|&m| ok(m))
             }
         };
         let resolve = |j: usize| {

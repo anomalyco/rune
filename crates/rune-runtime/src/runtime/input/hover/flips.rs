@@ -37,7 +37,7 @@ impl RuntimeCore {
         let mut add_chain = |mut cur: Option<usize>| {
             while let Some(k) = cur {
                 if k < n_nodes && !paint_seen[k] { out.push(k as u32); }
-                cur = self.tree.nodes.get(k).and_then(|n| n.parent());
+                cur = self.tree.get_node(k).and_then(|n| n.parent());
             }
         };
         add_chain(top);
@@ -86,7 +86,7 @@ impl RuntimeCore {
         self.fill_shared_hovered(top, candidates, shared);
         for &idx in candidates {
             let i = idx as usize;
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if self.tree.has_group_motion && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) && let Some(f) = self.member_flip(i, top, captured, alone, shared) && f.changed {
                 flips.push(f);
             }
@@ -98,7 +98,7 @@ impl RuntimeCore {
                 flips.push(f);
             }
         }
-        alone.map(|i| self.tree.nodes[i].id)
+        alone.map(|i| self.tree.node(i).id)
     }
 
     /// Whether moving layout holds hover this pass, decided once before any of its three states
@@ -108,13 +108,13 @@ impl RuntimeCore {
         if !self.pointer.hovers() || !self.pointer.hover_may_hold() || !self.layout_moving() { return false; }
         let carried = |this: &Self, i: usize| this.layout_carries(i);
         let was = |this: &Self, p: &str| this.hover_live(p).is_some_and(|i| carried(this, i));
-        if hovered.map(|i| self.tree.nodes[i].path.as_str()) != self.pointer.hovered.as_deref()
+        if hovered.map(|i| self.tree.node(i).path.as_str()) != self.pointer.hovered.as_deref()
             && (hovered.is_some_and(|i| carried(self, i)) || self.pointer.hovered.as_deref().is_some_and(|p| was(self, p)))
         {
             return true;
         }
         if let Some(w) = within
-            && (w.entering.iter().any(|&i| carried(self, i)) || self.pointer.hover_within.iter().any(|p| !w.inside.iter().any(|&j| self.tree.nodes[j].path == *p) && was(self, p)))
+            && (w.entering.iter().any(|&i| carried(self, i)) || self.pointer.hover_within.iter().any(|p| !w.inside.iter().any(|&j| self.tree.node(j).path == *p) && was(self, p)))
         {
             return true;
         }
@@ -170,7 +170,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn hover_flip(&self, i: usize, top: Option<usize>, captured: Option<&str>, alone: Option<usize>, shared: &[Rc<str>]) -> Option<Flip> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()) || self.subtree_exiting(i) { return None; }
         let (vc, pointer_inside) = (n.vis.cold.get(), self.pointer_hovers(i, top));
         let shared_on = !shared.is_empty() && vc.and_then(|c| c.hover_share.as_ref()).is_some_and(|k| shared.contains(k));
@@ -179,7 +179,7 @@ impl RuntimeCore {
             || (n.vis_flags.hover_group() && !vc.is_some_and(|c| c.hover_pointer_only) && self.keyboard_within(i));
         let held = self.pointer.hovers() && captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let allowed = self.allowed(i) && !(self.tree.has_disabled && self.node_disabled(i));
-        let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
+        let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.node(a).path));
         let prev = self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0);
         // `shared` is already capture-authorized by `fill_shared_hovered`; keep already-lit
         // descendants of an ancestor capture on while `pointer_hovers` stays true.
@@ -196,14 +196,14 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn group_above(&self, i: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| {
-            let g = &self.tree.nodes[p];
+        std::iter::successors(self.tree.node(i).parent(), |&p| self.tree.node(p).parent()).find(|&p| {
+            let g = self.tree.node(p);
             g.vis.tracks_hover_paint() || g.vis_flags.hover_group()
         })
     }
 
     #[doc(hidden)] pub fn member_flip(&self, i: usize, top: Option<usize>, captured: Option<&str>, alone: Option<usize>, shared: &[Rc<str>]) -> Option<Flip> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (enter, exit) = n.vis.cold.get().and_then(|c| c.group_motion.as_deref()).copied()?;
         if self.subtree_exiting(i) { return None; }
         let allowed = self.allowed(i) && !(self.tree.has_disabled && self.node_disabled(i));

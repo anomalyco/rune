@@ -502,8 +502,8 @@ impl RuntimeCore {
             return false;
         };
         let focused_secure = self.focused_index().is_some_and(|i| {
-            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-                .any(|k| self.tree.nodes[k].is_secure())
+            std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+                .any(|k| self.tree.node(k).is_secure())
         });
         let cause = if cut { crate::InputCause::Cut } else { crate::InputCause::Other };
         self.with_focused_state(app, cause, |mut state, access, tx| {
@@ -608,10 +608,10 @@ impl RuntimeCore {
     fn focused_page_lines(&self, layout: Option<&TextLayout>) -> usize {
         const DEFAULT_PAGE_LINES: usize = 10;
         let Some(i) = self.focused_index() else { return DEFAULT_PAGE_LINES };
-        let view_h = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .find(|&k| self.tree.nodes[k].scroll.is_some())
-            .map(|k| self.node_h(&self.tree.nodes[k]))
-            .unwrap_or_else(|| self.node_h(&self.tree.nodes[i]));
+        let view_h = std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .find(|&k| self.tree.node(k).scroll.is_some())
+            .map(|k| self.node_h(self.tree.node(k)))
+            .unwrap_or_else(|| self.node_h(self.tree.node(i)));
         if !view_h.is_finite() || view_h <= 1.0 {
             return DEFAULT_PAGE_LINES;
         }

@@ -3,12 +3,12 @@ pub use rune_el::runtime::elements::TextHit;
 
 impl RuntimeCore {
     fn subtree_unselectable(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .any(|j| self.tree.nodes[j].a11y.unselectable)
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .any(|j| self.tree.node(j).a11y.unselectable)
     }
 
     fn is_text_hit_eligible(&self, i: usize) -> bool {
-        let Some(n) = self.tree.nodes.get(i) else { return false };
+        let Some(n) = self.tree.get_node(i) else { return false };
         if self.subtree_exiting(i)
             || self.subtree_unmounted(i)
             || !self.allowed(i)
@@ -34,7 +34,7 @@ impl RuntimeCore {
     }
 
     fn hit_offset_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         if let Some(inp) = n.input.as_deref() {
             return self.input_hit_at(i, &inp.edit, x, y, inp.single_line).map(|h| h.caret);
         }
@@ -42,7 +42,7 @@ impl RuntimeCore {
     }
 
     fn text_hit_model_len(&self, i: usize) -> usize {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if let Some(inp) = n.input.as_deref() {
             return inp.edit.text.len();
         }
@@ -50,7 +50,7 @@ impl RuntimeCore {
     }
 
     fn build_text_hit(&self, i: usize, x: f32, y: f32, offset: usize) -> TextHit {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let rect = self.offset_xywh_for_presented(
             i,
             self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)),
@@ -129,39 +129,59 @@ impl RuntimeCore {
             return None;
         }
         let scope = self.live_named(None, within)?;
-        let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
-        let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
-        for i in (0..count).rev().map(at) {
-            if self.tree.is_descendant(i, scope)
+        let check_direct = |i: usize| {
+            (self.tree.contains_descendant(scope, i)
                 && self.is_text_hit_eligible(i)
-                && self.node_contains(i, x, y)
-                && let Some(offset) = self.hit_offset_at(i, x, y)
-            {
-                return Some(self.build_text_hit(i, x, y, offset));
-            }
+                && self.node_contains(i, x, y))
+            .then(|| self.hit_offset_at(i, x, y).map(|offset| self.build_text_hit(i, x, y, offset)))
+            .flatten()
+        };
+        let order = self.paint.layer_paint_order();
+        let direct = if order.is_empty() {
+            crate::runtime::input::for_each_rev_present_safe(&self.tree, |i| match check_direct(i) {
+                Some(hit) => std::ops::ControlFlow::Break(hit),
+                None => std::ops::ControlFlow::Continue(()),
+            })
+        } else {
+            order.iter().rev().find_map(|&k| check_direct(k as usize))
+        };
+        if let Some(hit) = direct {
+            return Some(hit);
         }
         if !nearest {
             return None;
         }
-        let mut boxes: Vec<(usize, [f32; 4])> = (0..self.tree.nodes.len())
-            .filter(|&j| self.tree.is_descendant(j, scope) && self.is_text_hit_eligible(j))
-            .filter_map(|j| Some((j, self.shown_box(j)?)))
-            .collect();
-        if boxes.is_empty() {
+        let mut ordered: Vec<(usize, usize, [f32; 4])> = Vec::new();
+        let mut push_ord = |j: usize| {
+            if let Some(r) = self.shown_box(j) {
+                let ord = ordered.len();
+                ordered.push((j, ord, r));
+            }
+        };
+        if self.tree.fresh_input_indices().is_some() {
+            for j in self.tree.walk_preorder(scope) {
+                if self.tree.is_present(j) && self.is_text_hit_eligible(j) { push_ord(j); }
+            }
+        } else {
+            for j in 0..self.tree.nodes.len() {
+                if self.tree.contains_descendant(scope, j) && self.is_text_hit_eligible(j) { push_ord(j); }
+            }
+        }
+        if ordered.is_empty() {
             return None;
         }
-        rune_core::sort::small_sort_unstable_by(&mut boxes, |a, b| {
-            (rune_core::sort::f32_sort_key(a.1[1]), a.0)
-                < (rune_core::sort::f32_sort_key(b.1[1]), b.0)
+        rune_core::sort::small_sort_unstable_by(&mut ordered, |a, b| {
+            (rune_core::sort::f32_sort_key(a.2[1]), a.1)
+                < (rune_core::sort::f32_sort_key(b.2[1]), b.1)
         });
+        let boxes: Vec<(usize, [f32; 4])> = ordered.iter().map(|&(j, _, r)| (j, r)).collect();
         let bands = selection::selectable::group_bands(&boxes);
         if let Some(j) = selection::selectable::pick_band_text(&boxes, &bands, None, x, y) {
             let offset = self.hit_offset_at(j, x, y)?;
             return Some(self.build_text_hit(j, x, y, offset));
         }
-        let first_in = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0).min();
-        let last_in = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0).max();
+        let first_in = |b: &(f32, f32, usize, usize)| ordered[b.2..b.3].iter().min_by_key(|t| t.1).map(|t| t.0);
+        let last_in = |b: &(f32, f32, usize, usize)| ordered[b.2..b.3].iter().max_by_key(|t| t.1).map(|t| t.0);
         let above = bands.iter().rev().find(|b| b.1 <= y);
         let below = bands.iter().find(|b| b.0 > y);
         let (j, offset) = match (above, below) {
@@ -196,7 +216,7 @@ impl RuntimeCore {
             return None;
         }
         let i = self.live_named(None, key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() || self.tree.node_is_secure(i) {
             return None;
         }

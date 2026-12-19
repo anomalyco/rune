@@ -34,7 +34,8 @@ impl RuntimeCore {
             .filter(|h| h.inside())
             .map(|h| h.path.as_str());
 
-        for (i, n) in nodes.iter().enumerate() {
+        for i in self.tree.walk_present().chain(self.tree.exiting_slots()) {
+            let n = self.tree.node(i);
             let Some(p) = self.scene.presented(n.id) else {
                 continue;
             };

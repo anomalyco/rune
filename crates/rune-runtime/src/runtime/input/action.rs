@@ -654,21 +654,21 @@ impl RuntimeCore {
         if self.is_node_read_only(i) || self.node_disabled(i) {
             return None;
         }
-        let input = self.tree.nodes[i].input.as_deref()?;
+        let input = self.tree.node(i).input.as_deref()?;
         if !input.coalesce_edits || input.access.is_none() || input.edit.is_composing() {
             return None;
         }
         let len = self.tree.nodes.len();
         let has_preview = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .or_else(|| self.tree.get_node(j)?.parent())
                 .filter(|&p| p < len)
         })
         .take(len)
-        .any(|j| self.tree.nodes[j].focus.key_preview.is_some());
+        .any(|j| self.tree.node(j).focus.key_preview.is_some());
         let key_route_stable = !has_preview
             && input.key.is_none()
-            && self.tree.nodes[i].focus.physical.is_none()
+            && self.tree.node(i).focus.physical.is_none()
             && !app.has_on_key_capture()
             && !self.kbd.keymap.is_routing_active()
             && self.active_key_layer().is_none()

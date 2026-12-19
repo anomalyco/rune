@@ -39,7 +39,7 @@ impl RuntimeCore {
     /// The document's height in points: the root's laid-out height.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub fn page_height(&self) -> f32 {
-        self.tree.nodes.first().map_or(self.viewport.1, |root| self.node_h(root).max(0.0))
+        self.tree.root_slot().map_or(self.viewport.1, |r| self.node_h(self.tree.node(r)).max(0.0))
     }
 
     /// The band's size in points: the canvas covers `band` points of the document, of which
@@ -116,7 +116,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn set_page_scroll_x(&mut self, path: &str, x: f32) -> bool {
         if self.host.page.is_none() || !x.is_finite() { return false; }
         let Some(i) = self.live(path) else { return false };
-        let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) else { return false };
+        let Some(st) = self.scroll.scrolls.get_mut(&self.tree.node(i).id) else { return false };
         let offset = f64::from(x.max(0.0)).min(st.x.max.max(0.0));
         if (st.x.offset - offset).abs() < 0.01 { return false; }
         st.x.offset = offset;

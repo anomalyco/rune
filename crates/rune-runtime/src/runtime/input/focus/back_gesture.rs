@@ -24,12 +24,12 @@ impl RuntimeCore {
         {
             return true;
         }
-        (0..self.tree.nodes.len()).any(|i| {
+        self.tree.walk_present().any(|i| {
             self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && !self.node_disabled(i)
-                && self.tree.nodes[i]
+                && self.tree.node(i)
                     .handlers
                     .get()
                     .is_some_and(|h| h.on_back_gesture.is_some())
@@ -42,7 +42,7 @@ impl RuntimeCore {
             self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
-                && self.tree.nodes[i]
+                && self.tree.node(i)
                     .handlers
                     .get()
                     .is_some_and(|h| h.on_escape.is_some())
@@ -98,14 +98,7 @@ impl RuntimeCore {
         let mut candidates: Vec<(usize, i32, usize, crate::el::BackGestureFn)> = Vec::new();
         {
             let order = self.paint.layer_paint_order();
-            let order_pos = |i: usize| -> usize {
-                if order.is_empty() {
-                    i
-                } else {
-                    order.iter().position(|&idx| idx as usize == i).unwrap_or(i)
-                }
-            };
-            for i in 0..self.tree.nodes.len() {
+            for (ord, i) in self.tree.walk_present().enumerate() {
                 if !self.allowed(i)
                     || self.subtree_exiting(i)
                     || self.subtree_unmounted(i)
@@ -113,7 +106,7 @@ impl RuntimeCore {
                 {
                     continue;
                 }
-                let Some(handler) = self.tree.nodes[i]
+                let Some(handler) = self.tree.node(i)
                     .handlers
                     .get()
                     .and_then(|h| h.on_back_gesture.clone())
@@ -123,7 +116,11 @@ impl RuntimeCore {
                 let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree, i)
                     .unwrap_or(crate::EscapeBand::DEFAULT)
                     .rank();
-                let pos = order_pos(i);
+                let pos = if order.is_empty() {
+                    ord
+                } else {
+                    order.iter().position(|&idx| idx as usize == i).unwrap_or(ord)
+                };
                 candidates.push((i, rank, pos, handler));
             }
         }
@@ -142,7 +139,7 @@ impl RuntimeCore {
         let mut handled = false;
         for (idx, _, _, handler) in candidates {
             if Tx::took(handler(app.states(), ev, &mut one), &mut one) {
-                log_event!(self, "back_gesture {}", self.tree.nodes[idx].path);
+                log_event!(self, "back_gesture {}", self.tree.node(idx).path);
                 if self.is_node_local_only(idx) {
                     one.local_only = true;
                 }

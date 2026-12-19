@@ -69,16 +69,15 @@ impl RuntimeCore {
 
     #[inline]
     fn for_each_lifecycle_node(&self, unmount: bool, mut visit: impl FnMut(usize)) {
-        let total_len = self.tree.nodes.len();
-        if let Some((list, present_len)) = self.sparse_lifecycle_nodes(unmount) {
+        if let Some((list, _)) = self.sparse_lifecycle_nodes(unmount) {
             for &i in list {
                 visit(i);
             }
-            for i in present_len..total_len {
+            for i in self.tree.exiting_slots() {
                 visit(i);
             }
         } else {
-            for i in 0..total_len {
+            for i in self.tree.walk_present().chain(self.tree.exiting_slots()) {
                 visit(i);
             }
         }
@@ -112,7 +111,7 @@ impl RuntimeCore {
         let (mut prev_armed, mut next_armed) = self.commit.take_unmount_armed();
         if self.tree.has_unmount {
             self.for_each_lifecycle_node(true, |i| {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let Some(h) = n.handlers.get() else {
                     return;
                 };
@@ -167,17 +166,16 @@ impl RuntimeCore {
             return false;
         }
         let is_pending = |i: usize| {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             n.handlers.get().is_some_and(|h| h.on_mount.is_some())
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && !self.commit.is_mount_seen(n.id)
         };
-        if let Some((list, present_len)) = self.sparse_lifecycle_nodes(false) {
-            list.iter().copied().any(is_pending)
-                || (present_len..self.tree.nodes.len()).any(is_pending)
+        if let Some((list, _)) = self.sparse_lifecycle_nodes(false) {
+            list.iter().copied().any(is_pending) || self.tree.exiting_slots().any(is_pending)
         } else {
-            (0..self.tree.nodes.len()).any(is_pending)
+            self.tree.walk_present().any(is_pending) || self.tree.exiting_slots().any(is_pending)
         }
     }
 
@@ -229,7 +227,7 @@ impl RuntimeCore {
             let mut mounts_to_fire = Vec::new();
             if self.tree.has_mount {
                 self.for_each_lifecycle_node(false, |i| {
-                    let n = &self.tree.nodes[i];
+                    let n = self.tree.node(i);
                     let Some(h) = n.handlers.get() else {
                         return;
                     };
@@ -421,7 +419,7 @@ impl RuntimeCore {
         }
         if self.tree.has_mount {
             self.for_each_lifecycle_node(false, |i| {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 if n.handlers.get().is_none_or(|h| h.on_mount.is_none()) {
                     return;
                 }

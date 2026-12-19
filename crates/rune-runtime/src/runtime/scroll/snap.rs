@@ -48,12 +48,12 @@ const SETTLE_EPS: f64 = 0.75;
 impl RuntimeCore {
     #[inline]
     fn snap_spec(&self, i: usize) -> Option<&ScrollSnapSpec> {
-        self.tree.nodes.get(i)?.cold.get()?.scroll_snap.as_deref()
+        self.tree.get_node(i)?.cold.get()?.scroll_snap.as_deref()
     }
 
     #[inline]
     #[doc(hidden)] pub fn snap_axis_active(&self, i: usize, h: bool) -> bool {
-        self.tree.nodes.get(i).is_some_and(|n| {
+        self.tree.get_node(i).is_some_and(|n| {
             n.scroll.is_some() && n.scroll_axes.has(h)
                 && n.cold.get().and_then(|c| c.scroll_snap.as_deref()).is_some_and(|s| s.snap_type.snaps(h))
         })
@@ -63,25 +63,20 @@ impl RuntimeCore {
     /// at nested scroll containers (`n.scroll.is_some()`, after visiting `n` itself per CSS Scroll
     /// Snap Level 1 §5.1). Zero allocations.
     fn visit_snap_candidates(&self, v: usize, mut f: impl FnMut(usize, &ScrollSnapSpec)) {
-        let mut skip_under: Option<usize> = None;
-        for j in v + 1..self.tree.nodes.len() {
-            let n = &self.tree.nodes[j];
-            if n.parent() < Some(v) { break; }
-            if let Some(su) = skip_under {
-                if std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == su) {
-                    continue;
-                }
-                skip_under = None;
-            }
-            if self.is_exiting(n.id) || !self.scene.contains(n.id) {
-                skip_under = Some(j);
+        let v_present = self.tree.is_present(v);
+        let mut cur = self.tree.walk_preorder_skip(v);
+        cur.next();
+        while let Some(j) = cur.next() {
+            let n = self.tree.node(j);
+            if (v_present && self.tree.is_exiting(j)) || self.is_exiting(n.id) || !self.scene.contains(n.id) {
+                cur.skip_subtree(j);
                 continue;
             }
             if let Some(spec) = n.cold.get().and_then(|c| c.scroll_snap.as_deref()) {
                 f(j, spec);
             }
             if n.scroll.is_some() {
-                skip_under = Some(j);
+                cur.skip_subtree(j);
             }
         }
     }
@@ -100,17 +95,17 @@ impl RuntimeCore {
     ) -> Option<SnapHit> {
         let &j = self.tree.node_index.get(&node_id)?;
         if j <= v || self.is_exiting(node_id) || !self.scene.contains(node_id) { return None; }
-        let mut cur = self.tree.nodes[j].parent();
+        let mut cur = self.tree.node(j).parent();
         loop {
             let p = cur?;
             if p == v { break; }
-            if p < v || self.is_exiting(self.tree.nodes[p].id) || self.tree.nodes[p].scroll.is_some() {
+            if p < v || self.is_exiting(self.tree.node(p).id) || self.tree.node(p).scroll.is_some() {
                 return None;
             }
-            cur = self.tree.nodes[p].parent();
+            cur = self.tree.node(p).parent();
         }
         let (vspec, cspec) = (self.snap_spec(v)?, self.snap_spec(j)?);
-        let vn = &self.tree.nodes[v];
+        let vn = self.tree.node(v);
         let (vt, ct) = (self.node_target(v), self.node_target(j));
         let pad = vspec.effective_padding(vn.scroll_edges.margin);
         let port = axis_snapport(vt, pad, vn.flow(), h);
@@ -138,7 +133,7 @@ impl RuntimeCore {
         let vspec = self.snap_spec(v)?;
         if !vspec.snap_type.snaps(h) { return None; }
         let max = clamp_max(max);
-        let vn = &self.tree.nodes[v];
+        let vn = self.tree.node(v);
         let vt = self.node_target(v);
         let pad = vspec.effective_padding(vn.scroll_edges.margin);
         let port = axis_snapport(vt, pad, vn.flow(), h);
@@ -157,7 +152,7 @@ impl RuntimeCore {
         self.visit_snap_candidates(v, |j, cspec| {
             let align = cspec.align(h);
             if align == ScrollSnapAlign::None { return; }
-            let cn = &self.tree.nodes[j];
+            let cn = self.tree.node(j);
             let v_origin = self.virtual_layout_origin_between(j, v);
             let cross = match (cross_state, cross_port) {
                 (Some((cx, cmax)), Some(cport)) => {
@@ -219,7 +214,7 @@ impl RuntimeCore {
     }
 
     fn cross_axis_state(&self, i: usize, h: bool, st: &ScrollState) -> Option<(f64, f64)> {
-        self.tree.nodes.get(i)?.scroll_axes.has(!h).then(|| {
+        self.tree.get_node(i)?.scroll_axes.has(!h).then(|| {
             let (raw, max) = axis_cur_max(st, !h);
             let max = clamp_max(max);
             (if raw.is_finite() { raw.clamp(0.0, max) } else { 0.0 }, max)
@@ -236,7 +231,7 @@ impl RuntimeCore {
     }
 
     fn resolve_and_record(&mut self, i: usize, h: bool, max: f64, strategy: SnapStrategy, raw: f64) -> f64 {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         let (preferred, cross) = self.preferred_and_cross(i, id, h);
         let hit = self.resolve_snap_axis(i, h, max, strategy, preferred, cross);
         self.record_snap_hit(id, h, hit);
@@ -260,7 +255,7 @@ impl RuntimeCore {
     ) -> (f64, Option<SnapHit>) {
         let max = clamp_max(max);
         let raw = clean_intended(raw, max);
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         let (preferred, cross) = self.preferred_and_cross(i, id, h);
         let hit = self.resolve_snap_axis(i, h, max, SnapStrategy::Nearest { intended: raw }, preferred, cross);
         let snapped = hit.map_or(raw, |hit| hit.offset);
@@ -291,7 +286,7 @@ impl RuntimeCore {
     ) -> f64 {
         if !self.snap_axis_active(i, h) { return if raw.is_finite() { raw } else { 0.0 }; }
         let (offset, hit) = self.resolve_snap_reveal_hit(i, h, raw, vis, max);
-        self.record_snap_hit(self.tree.nodes[i].id, h, hit);
+        self.record_snap_hit(self.tree.node(i).id, h, hit);
         offset
     }
 
@@ -379,7 +374,7 @@ impl RuntimeCore {
         };
         let hit = self.resolve_snap_axis(i, h, max, strategy, preferred, cross);
         let instant = (self.reduced_motion && !keep_reduced) || self.settled;
-        let stick = self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom);
+        let stick = self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
         st.snap.set_pending(h, PendingSnap::None);
         let Some(hit) = hit else { st.snap.set_target(h, None, None); return false; };
@@ -415,7 +410,7 @@ impl RuntimeCore {
             let Some((cur, max)) = self.scroll.scrolls.get(&id).map(|st| axis_cur_max(st, h)) else { return };
             let snapped = self.snap_step_target(i, h, before, cur, max, delta.signum(), delta != 0.0);
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                if h { st.x.offset = snapped; } else { st.offset = snapped; st.land(self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom)); }
+                if h { st.x.offset = snapped; } else { st.offset = snapped; st.land(self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom)); }
             }
             return;
         }

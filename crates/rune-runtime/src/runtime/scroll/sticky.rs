@@ -167,9 +167,16 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 }
 
 
+/// Maps slot `idx` in a subtree rooted at `s` to its prior slot when shifted to `old_s`.
+#[inline]
+pub(super) fn shifted_idx(old_s: usize, s: usize, idx: usize) -> usize {
+    if old_s == s { idx } else { old_s + (idx - s) }
+}
+
 impl requests::ScrollTables {
     /// Read prior scene targets before this commit applies new frames. A section borrows
     /// only the height it actually lost, never height lost by its siblings or ancestors.
+    // EG2-PR7A: pre-finalize_apply (called from `commit/apply/growth.rs` on uncommitted `nodes`).
     #[doc(hidden)] pub fn capture_fold_sections(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, row: usize, prev_remaining: f32, scene: &Scene) {
         let mut captured = HashSet::default();
         for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent().is_some_and(|p| p >= row)) {
@@ -207,9 +214,8 @@ impl requests::ScrollTables {
         std::iter::successors(Some(i), |&p| nodes[p].parent())
             .take_while(|&p| p != s)
             .find(|&h| {
-                h.checked_sub(s)
-                    .and_then(|d| old_s.checked_add(d))
-                    .and_then(|oh| self.stuck.get(oh))
+                let oh = if old_s == s { Some(h) } else { h.checked_sub(s).and_then(|d| old_s.checked_add(d)) };
+                oh.and_then(|oh| self.stuck.get(oh))
                     .is_some_and(|st| st[1] > 0.0)
                     && self.sticky_y_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top)
             })
@@ -244,11 +250,11 @@ impl RuntimeCore {
     /// parents already painted this frame and needs no scratch allocation.
     #[doc(hidden)] pub fn sticky_fade(&self, i: usize, viewport: usize, slot: usize, paint: bool) -> (f32, f32) {
         if i == viewport {
-            let up = self.tree.nodes[i].parent().map_or(&InhCold::DEFAULT, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]));
+            let up = self.tree.node(i).parent().map_or(&InhCold::DEFAULT, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]));
             return if paint { (up.paint_fade[slot], up.paint_fade_origin[slot]) }
                 else { (up.fade[slot], up.fade_origin[slot]) };
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (width, origin) = self.sticky_fade(n.parent().unwrap(), viewport, slot, paint);
         let mut widths = [0.0; 4];
         let mut origins = NO_CLIP;
@@ -306,15 +312,14 @@ impl RuntimeCore {
     /// (a frame point, `dy` the offset its siblings draw at): whole until the next sticky-top
     /// sibling's top comes within `lead + span` of it, gone at `lead`.
     #[doc(hidden)] pub fn stuck_fade(&self, i: usize, drawn: f32, dy: f32) -> f32 {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some([lead, span]) = n.sticky.as_ref().and_then(|s| s.fade) else { return 1.0 };
         let n_depth = n.sticky.as_deref().map_or(0, crate::el::Sticky::depth);
-        let next = (i + 1..self.tree.nodes.len())
-            .filter(|&j| self.tree.nodes[j].parent() == n.parent())
-            .find(|&j| self.tree.nodes[j].sticky.as_deref().is_some_and(|s| s.is_top() && s.depth() <= n_depth));
-        let Some(p) = next.and_then(|j| self.scene.presented(self.tree.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
+        let next = std::iter::successors(self.tree.next_sibling(i), |&j| self.tree.next_sibling(j))
+            .find(|&j| self.tree.node(j).sticky.as_deref().is_some_and(|s| s.is_top() && s.depth() <= n_depth));
+        let Some(p) = next.and_then(|j| self.scene.presented(self.tree.node(j).id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
-        let own = self.scene.get(self.tree.nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let own = self.scene.get(self.tree.node(j).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let top = p.rect.y - own.y + dy + self.paint.row_dy_at(j) - self.paint.row_dy_at(i);
         ((top - drawn - lead) / span.max(1e-3)).clamp(0.0, 1.0)
     }
@@ -322,7 +327,7 @@ impl RuntimeCore {
     /// The bands and box node `i` sticks within along `edge` (see `shift`), from its ancestors'
     /// drawn places this frame, and the viewport it sticks to.
     #[doc(hidden)] pub fn sticky_frame_of(&self, i: usize, edge: StickyEdge) -> ([f32; 8], Option<usize>) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut frame = n.parent().map_or(UNBOUNDED, |pr| self.scroll.sticky_frame[pr]);
         let horizontal = edge.is_horizontal();
         // A sticky section header in a virtual list sticks across its section (up to the next
@@ -338,7 +343,7 @@ impl RuntimeCore {
             if depth > 0 && frame[0].is_finite() {
                 frame[0] += virtual_sticky_stack_inset(&self.tree.nodes, Some(&self.scroll), v, i, p, row_idx, depth, |an| {
                     let rh = self.paint.row_h_at(an);
-                    if rh >= 0.0 { rh } else { self.scene.presented(self.tree.nodes[an].id).map_or_else(|| self.node_h(&self.tree.nodes[an]), |pr| pr.rect.h) }
+                    if rh >= 0.0 { rh } else { self.scene.presented(self.tree.node(an).id).map_or_else(|| self.node_h(self.tree.node(an)), |pr| pr.rect.h) }
                 });
             }
         }
@@ -346,7 +351,7 @@ impl RuntimeCore {
         let mut viewport = None;
         let mut growth_parent = true;
         while let Some(a) = ancestor {
-            let nd = &self.tree.nodes[a];
+            let nd = self.tree.node(a);
             if nd.scroll.is_some() && if horizontal { nd.scroll_axes.x() } else { nd.scroll_axes.y() } {
                 viewport = Some(a);
                 break;
@@ -366,9 +371,9 @@ impl RuntimeCore {
                         && let Some(g) = self.motion.grows.get(&nd.id)
                         && (g.shutting_fold()
                             || (nd.glide.is_some()
-                                && self.scroll.fold_sections.contains_key(&(nd.id, self.tree.nodes[p].id))))
+                                && self.scroll.fold_sections.contains_key(&(nd.id, self.tree.node(p).id))))
                     {
-                        let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
+                        let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.node(p).id)).copied().unwrap_or(0.0);
                         let ndt = self.node_target(a);
                         let remaining = (row_h - (ndt[3] - ndt[1])).max(0.0);
                         if remaining > 0.0 {
@@ -392,11 +397,11 @@ impl RuntimeCore {
         let held_or_lifted_fold_hdr = self.scroll.hold_of(&n.path).is_some()
             || self.motion.fold_headers.values().any(|path| path == &n.path);
         if !horizontal && held_or_lifted_fold_hdr && let Some(p) = n.parent() {
-            let r = std::iter::successors(Some(p), |&a| self.tree.nodes[a].parent())
+            let r = std::iter::successors(Some(p), |&a| self.tree.node(a).parent())
                 .take_while(|&a| Some(a) != viewport)
                 .find(|&a| self.paint.row_h_at(a) >= 0.0)
                 .unwrap_or(p);
-            let content_bottom = |a: usize| self.node_target(a)[3] - self.node_inset(&self.tree.nodes[a])[3];
+            let content_bottom = |a: usize| self.node_target(a)[3] - self.node_inset(self.tree.node(a))[3];
             frame[2] = f32::NEG_INFINITY;
             frame[3] = self.scroll.sticky_frame[r][3] - (content_bottom(r) - content_bottom(p));
         }
@@ -418,7 +423,7 @@ impl RuntimeCore {
         let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
         let view = self.paint.drawn[s];
         let row = self.resolve_reveal_target(scope, key, highlight).map(|(i, _, _)| i).filter(|&r| self.viewport_of(r) == Some(s));
-        let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.nodes[p].parent()).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p][1] != 0.0));
+        let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.node(p).parent()).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p][1] != 0.0));
         if let (Some(r), Some(_)) = (row, holder) {
             let d = self.paint.drawn[r];
             if d[1] >= view[1] - 0.5 && d[1] + d[3] <= view[1] + view[3] + 0.5 { return None; }
@@ -533,13 +538,13 @@ impl RuntimeCore {
         if node_idx <= viewport_idx {
             return false;
         }
-        let Some(vp) = self.tree.nodes.get(viewport_idx) else {
+        let Some(vp) = self.tree.get_node(viewport_idx) else {
             return false;
         };
         if vp.scroll.is_none() || !vp.scroll_axes.y() || vp.scroll_axes.x() {
             return false;
         }
-        let Some(sticky) = self.tree.nodes.get(node_idx).and_then(|n| n.sticky.as_deref()) else {
+        let Some(sticky) = self.tree.get_node(node_idx).and_then(|n| n.sticky.as_deref()) else {
             return false;
         };
         matches!(sticky.vertical(), Some((StickyEdge::Top, _, _)))

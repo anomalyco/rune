@@ -309,7 +309,7 @@ impl RuntimeCore {
     /// nothing of its own to do with a press: a press there moves the window, and a secondary
     /// click opens the window menu.
     #[doc(hidden)] pub fn bare_drag_region(&self, t: usize) -> bool {
-        let n = &self.tree.nodes[t];
+        let n = self.tree.node(t);
         n.window_drag().is_drag() && n.handlers.on_press.is_none() && n.handlers.on_double_press.is_none() && n.handlers.on_drag.is_none()
             && n.handlers.drag_out.is_none() && self.textbox_input(t).is_none()
     }
@@ -318,7 +318,7 @@ impl RuntimeCore {
     /// there starts an interactive OS/compositor window resize from `edge`, and hover shows the
     /// matching resize cursor unless overridden.
     #[doc(hidden)] pub fn bare_resize_edge(&self, t: usize) -> Option<crate::ResizeEdge> {
-        let n = &self.tree.nodes[t];
+        let n = self.tree.node(t);
         let crate::el::WindowDrag::Resize(edge) = n.window_drag() else { return None };
         (n.handlers.on_press.is_none()
             && n.handlers.on_double_press.is_none()
@@ -341,7 +341,7 @@ impl RuntimeCore {
     /// client messages over it.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn win32_bare_drag_region(&self, t: usize) -> bool {
-        let n = &self.tree.nodes[t];
+        let n = self.tree.node(t);
         self.bare_drag_region(t)
             && n.window_drag() != crate::el::WindowDrag::Thresholded
             && n.handlers.on_secondary_press.is_none()
@@ -396,7 +396,7 @@ impl RuntimeCore {
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { return; }
                 let drag = self.win32_bare_drag_region(i) && (!exempt_only || self.is_modal_exempt(i));
-                let double_click = drag && self.tree.nodes[i].window_drag().allows_double_click();
+                let double_click = drag && self.tree.node(i).window_drag().allows_double_click();
                 out.push(DragHit { rect, drag, double_click });
             },
         );

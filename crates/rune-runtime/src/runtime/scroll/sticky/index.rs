@@ -100,9 +100,10 @@ impl RuntimeCore {
     ) {
         let nodes = &self.tree.nodes;
         if let Some(indices) = self.scroll.sticky_nodes.indices_for(self.tree.nodes_gen(), nodes) {
+            let preorder = self.tree.fresh_input_indices().is_some_and(|idx| idx.preorder);
             let start = match min_exclusive {
-                Some(s) => indices.partition_point(|&j| j <= s),
-                None => 0,
+                Some(s) if preorder => indices.partition_point(|&j| j <= s),
+                _ => 0,
             };
             for &j in &indices[start..] {
                 visit(j);
@@ -111,7 +112,7 @@ impl RuntimeCore {
                 for keep in self.scroll.requests.keeps() {
                     if let Some(hold) = &keep.hold
                         && let Some(j) = self.tree.find_path(&hold.path, |_| true)
-                        && min_exclusive.is_none_or(|s| j > s)
+                        && min_exclusive.is_none_or(|s| j != s && self.tree.contains_descendant(s, j))
                     {
                         visit(j);
                     }
@@ -121,12 +122,19 @@ impl RuntimeCore {
         }
         match min_exclusive {
             Some(s) => {
-                for j in (s + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(s)) {
+                let s_present = self.tree.is_present(s);
+                let mut cur = self.tree.walk_preorder_skip(s);
+                cur.next();
+                while let Some(j) = cur.next() {
+                    if s_present && self.tree.is_exiting(j) {
+                        cur.skip_subtree(j);
+                        continue;
+                    }
                     visit(j);
                 }
             }
             None => {
-                for j in 0..nodes.len() {
+                for j in self.tree.walk_present().chain(self.tree.exiting_slots()) {
                     visit(j);
                 }
             }

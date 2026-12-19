@@ -502,17 +502,10 @@ impl RuntimeCore {
             any(test, feature = "test-helpers")
         ))]
         {
+            // Exclusive end index retained for cross-crate `rune-runtime-a11y` callers.
             let mut j = root + 1;
-            while j < self.tree.nodes.len() {
-                if std::iter::successors(self.tree.nodes[j].parent(), |&p| {
-                    self.tree.nodes[p].parent()
-                })
-                .any(|p| p == root)
-                {
-                    j += 1;
-                } else {
-                    break;
-                }
+            while j < self.tree.nodes.len() && self.tree.contains_descendant(root, j) {
+                j += 1;
             }
             j
         }

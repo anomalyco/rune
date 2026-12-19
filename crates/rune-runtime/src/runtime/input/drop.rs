@@ -408,7 +408,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn drop_target_kinds(&self) -> (bool, bool) {
         let mut files = self.pointer.file_drag.has_window_hook;
         let mut text = false;
-        for i in 0..self.tree.nodes.len() {
+        for i in self.tree.walk_present() {
             if self.subtree_exiting(i) || !self.allowed(i) {
                 continue;
             }
@@ -499,9 +499,9 @@ impl RuntimeCore {
         let mut ran = self.clear_drop_hover(app, tx);
         let (mut claimed, mut ask_armed) = (false, false);
         if let Some(Target { i, files, rejected, .. }) = target
-            && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
+            && let Some(drop) = self.tree.node(i).handlers.drop.as_deref().cloned()
         {
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             let mut resolved_op = operation.or_else(|| base_feedback.resolved_operation(meta.mods));
             let mut had_override = drop.feedback.is_some();
             if operation.is_none() && let Some((over_path, over_op)) = prev_override && over_path == path {

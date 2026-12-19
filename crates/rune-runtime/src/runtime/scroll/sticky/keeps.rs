@@ -129,13 +129,13 @@ pub fn keep_deadband_pt(env_scale: f32) -> f32 {
 
 impl RuntimeCore {
     #[doc(hidden)] pub fn keep_virtual_row(&self, i: usize, s: usize) -> Option<(types::NodePath, String, f32)> {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
             .take_while(|&p| p != s)
             .find_map(|r| {
-                let c = self.tree.nodes[r].parent()?;
-                self.commit.virtuals.get(self.tree.nodes[c].path.as_str()).is_some_and(|v| !v.horizontal).then(|| (
-                    self.tree.nodes[c].path.clone(),
-                    self.tree.nodes[r].key.as_deref().unwrap_or_default().to_owned(),
+                let c = self.tree.node(r).parent()?;
+                self.commit.virtuals.get(self.tree.node(c).path.as_str()).is_some_and(|v| !v.horizontal).then(|| (
+                    self.tree.node(c).path.clone(),
+                    self.tree.node(r).key.as_deref().unwrap_or_default().to_owned(),
                     self.node_target(i)[1] - self.node_target(r)[1],
                 ))
             })
@@ -146,9 +146,9 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn build_keep_candidate_shifted(&self, i: usize, s: usize, old_s: usize) -> KeepCandidate {
-        let old_i = old_s + (i - s);
+        let old_i = super::shifted_idx(old_s, s, i);
         KeepCandidate {
-            path: self.tree.nodes[i].path.clone(),
+            path: self.tree.node(i).path.clone(),
             was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
         }
@@ -159,19 +159,19 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn build_keep_shifted(&self, i: usize, s: usize, old_s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
-        let old_i = old_s + (i - s);
+        let old_i = super::shifted_idx(old_s, s, i);
         let hold = (self.tree.has_sticky && self.scroll.stuck.len() == self.paint.drawn.len())
             .then(|| self.scroll.stuck_header_shifted(&self.tree.nodes, i, s, old_s))
             .flatten()
             .map(|h| Hold {
-                path: self.tree.nodes[h].path.clone(),
-                inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_s + (h - s), old_s),
+                path: self.tree.node(h).path.clone(),
+                inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, super::shifted_idx(old_s, s, h), old_s),
                 just_finished_give: false,
                 just_finished_shut_frames: 0,
             });
         Keep {
-            path: self.tree.nodes[i].path.clone(),
-            viewport: self.tree.nodes[s].path.clone(),
+            path: self.tree.node(i).path.clone(),
+            viewport: self.tree.node(s).path.clone(),
             was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
             hold,
@@ -227,15 +227,16 @@ impl RuntimeCore {
         for key in keys {
             let Some(i) = self.live_named(None, &key).filter(|&i| i < present_len) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| s < present_len) else { continue };
-            let vp_id = self.tree.nodes[s].id;
+            let vp_id = self.tree.node(s).id;
             let old_s = if self.tree.built_ids.get(s) == Some(&vp_id) {
                 Some(s)
             } else {
                 self.tree.built_ids.iter().position(|&id| id == vp_id)
             };
             let Some(old_s) = old_s else { continue };
+            // EG2-PR7A: verifies a contiguous slice matching `built_ids[old_s..old_end]`.
             let mut sub_end = s + 1;
-            while sub_end < present_len && self.tree.nodes[sub_end].parent().is_some_and(|p| p >= s) {
+            while sub_end < present_len && self.tree.node(sub_end).parent().is_some_and(|p| p >= s) {
                 sub_end += 1;
             }
             let Some(old_end) = old_s.checked_add(sub_end - s).filter(|&e| e <= drawn_len) else {
@@ -257,7 +258,7 @@ impl RuntimeCore {
     }
 
     fn vertical_scroll_at(&self, path: &str) -> Option<usize> {
-        self.tree.find_path(path, |s| self.tree.nodes[s].scroll.is_some() && self.tree.nodes[s].scroll_axes.y())
+        self.tree.find_path(path, |s| self.tree.node(s).scroll.is_some() && self.tree.node(s).scroll_axes.y())
     }
 
     fn live_in_viewport(&self, path: &str, s: usize) -> Option<usize> {
@@ -307,9 +308,9 @@ impl RuntimeCore {
                     continue;
                 }
                 let growing = self.viewport_growing(s);
-                let grew = !growing && self.scroll.scrolls.get(&self.tree.nodes[s].id)
+                let grew = !growing && self.scroll.scrolls.get(&self.tree.node(s).id)
                     .is_some_and(|st| st.pinned() && self.scroll_overflow(s) > st.offset + 0.5);
-                if (growing || grew) && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) {
+                if (growing || grew) && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.node(s).id) {
                     st.unpin();
                 }
             }
@@ -323,7 +324,7 @@ impl RuntimeCore {
                 let growing = self.viewport_growing(s);
                 let laid = match self.resolve_keep_target(k, s) {
                     ResolvedKeep::Mounted => {
-                        if growing && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) {
+                        if growing && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.node(s).id) {
                             st.unpin();
                         }
                         // Mounted anchors follow drawn geometry after the motion step.
@@ -332,8 +333,8 @@ impl RuntimeCore {
                     ResolvedKeep::VirtualLaid(laid) => laid,
                     ResolvedKeep::Missing => continue,
                 };
-                let id = self.tree.nodes[s].id;
-                let stick = self.tree.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom);
+                let id = self.tree.node(s).id;
+                let stick = self.tree.node(s).scroll.is_some_and(|sc| sc.stick_bottom);
                 let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                 st.keep_moved();
                 let max = super::super::snap::clamp_max(st.max);
@@ -382,7 +383,7 @@ impl RuntimeCore {
         let mut moved = false;
         for k in self.scroll.requests.keeps() {
             let Some(i) = self.live_index(&k.path) else { continue };
-            let Some(s) = self.viewport_of(i).filter(|&s| self.tree.nodes[s].path == k.viewport) else { continue };
+            let Some(s) = self.viewport_of(i).filter(|&s| self.tree.node(s).path == k.viewport) else { continue };
             if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
             let delta = keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s) - k.was;
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
@@ -411,18 +412,18 @@ impl RuntimeCore {
                 // `offset` onto `st.max` (setting `let_down`) right at `k.was`.
                 if k.explicit
                     && giving
-                    && self.tree.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom)
+                    && self.tree.node(s).scroll.is_some_and(|sc| sc.stick_bottom)
                     && !self.viewport_growing(s)
-                    && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id)
+                    && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.node(s).id)
                     && st.offset >= st.max - 0.5
                 {
                     st.keep_land(true);
                 }
                 continue;
             }
-            let stick = self.tree.nodes[s].scroll.is_some_and(|sc| sc.stick_bottom);
+            let stick = self.tree.node(s).scroll.is_some_and(|sc| sc.stick_bottom);
             let growing = self.viewport_growing(s);
-            let id = self.tree.nodes[s].id;
+            let id = self.tree.node(s).id;
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let max = super::super::snap::clamp_max(st.max);
             let before = st.offset;
@@ -483,11 +484,11 @@ impl RuntimeCore {
             let rel_top = f64::from((drawn_top - self.paint.drawn[s][1]) / scale) - (top_inset + vis_cover);
             let height = f64::from(drawn_h / scale) + vis_cover;
             let viewport = vis_h / scale_f64;
-            let margin = f64::from(self.tree.nodes[s].scroll_edges.margin);
-            let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
+            let margin = f64::from(self.tree.node(s).scroll_edges.margin);
+            let stick = self.tree.node(s).scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
             let snap_active = self.snap_axis_active(s, false);
-            let sid = self.tree.nodes[s].id;
+            let sid = self.tree.node(s).id;
             let Some((cur, max)) = self.scroll.scrolls.get(&sid).map(|st| (st.offset, super::super::snap::clamp_max(st.max))) else { continue };
             let top = cur + rel_top;
             let raw_to = scroll_offset::clamp_axis_offset(reveal::place(r.center, cur, top, height, viewport, margin), max);
@@ -534,7 +535,7 @@ impl RuntimeCore {
         self.scroll.requests.step(requests::EndClamps { shown: |k: &Keep| {
             let Some(i) = self.tree.find_path(&k.path, |_| true) else { return requests::Shown::Unmounted };
             let Some(s) = vertical_viewport(&self.tree.nodes, i) else { return requests::Shown::Loose };
-            if !self.scroll.scrolls.get(&self.tree.nodes[s].id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
+            if !self.scroll.scrolls.get(&self.tree.node(s).id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
             requests::Shown::Pinned(keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s))
         } });
         moved
@@ -658,7 +659,7 @@ impl RuntimeCore {
 
     fn reveal_in_viewport(&self, r: &Reveal) -> Option<(usize, usize, [f32; 4], bool)> {
         let (i, rect, is_whole) = self.resolve_reveal_target(r.scope.as_deref(), &r.key, r.highlight.as_deref())?;
-        let s = self.viewport_of(i).filter(|&s| self.tree.nodes[s].path == r.viewport)?;
+        let s = self.viewport_of(i).filter(|&s| self.tree.node(s).path == r.viewport)?;
         Some((i, s, rect, is_whole))
     }
 

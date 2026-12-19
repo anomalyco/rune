@@ -371,7 +371,7 @@ impl RuntimeCore {
     /// Whether node `i` is outside `El::inert` and was not blocked by any modal layer already
     /// active when the held key went down.
     fn allowed_at_press(&self, i: usize, press_modals: &[PressModal]) -> bool {
-        if self.tree.nodes.get(i).is_none_or(|n| n.inert()) {
+        if self.tree.get_node(i).is_none_or(|n| n.inert()) {
             return false;
         }
         if self.modal_member(i) {
@@ -393,7 +393,7 @@ impl RuntimeCore {
                     l.own.get(i).copied().unwrap_or(false)
                 } else if let Some(m) = self.live_index(&pm.path) {
                     // Underlying modal shadowed by a newer stacked modal: remain inside `m`.
-                    self.tree.nodes[m]
+                    self.tree.node(m)
                         .handlers
                         .get()
                         .is_some_and(|h| h.modal.is_some())
@@ -406,7 +406,7 @@ impl RuntimeCore {
                     .as_ref()
                     .is_some_and(|hn| hn.get(i).copied().unwrap_or(false))
             } else if let Some(m) = self.live_index(&pm.path)
-                && self.tree.nodes[m]
+                && self.tree.node(m)
                     .handlers
                     .get()
                     .is_some_and(|h| h.modal.is_some())
@@ -476,7 +476,7 @@ impl RuntimeCore {
         });
         let focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
         let secure = [pressed, focused].into_iter().flatten().any(|i| {
-            self.tree.nodes[i]
+            self.tree.node(i)
                 .input
                 .as_ref()
                 .is_some_and(|input| input.edit.is_secure())
@@ -541,7 +541,7 @@ impl RuntimeCore {
                 if !chain[..prefix_len].contains(&i)
                     && self.allowed(i)
                     && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
-                    && self.tree.nodes[i].focus.key_up.is_some()
+                    && self.tree.node(i).focus.key_up.is_some()
                 {
                     chain.push(i);
                 }
@@ -577,7 +577,7 @@ impl RuntimeCore {
                     && !self.allowed(i)
                     && self.allowed_at_press(i, modals)
                     && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
-                    && self.tree.nodes[i].focus.key_up.is_some()
+                    && self.tree.node(i).focus.key_up.is_some()
                 {
                     chain.push(i);
                 }
@@ -596,7 +596,7 @@ impl RuntimeCore {
             }
         }
         for i in chain {
-            if let Some(f) = self.tree.nodes[i].focus.key_up.clone()
+            if let Some(f) = self.tree.node(i).focus.key_up.clone()
                 && Tx::took(f(app.states(), ev, tx), tx)
             {
                 if self.is_node_local_only(i) {
@@ -654,9 +654,9 @@ impl RuntimeCore {
         self.pointer.hover_dirty = true;
         tx.by_keys = true;
         let target = self.focused_index().filter(|&i| {
-            self.tree.nodes[i].id == node
+            self.tree.node(i).id == node
                 && self.focused_link_index_on(i) == link_index
-                && self.tree.nodes[i].input.is_none()
+                && self.tree.node(i).input.is_none()
                 && self.allowed(i)
                 && self.can_focus(i)
                 && !self.node_disabled(i)
@@ -667,7 +667,7 @@ impl RuntimeCore {
             .then(|| {
                 target
                     .and_then(|i| {
-                        self.tree.nodes[i]
+                        self.tree.node(i)
                             .handlers
                             .get()
                             .and_then(|h| h.on_pressing_change.clone())
@@ -693,7 +693,7 @@ impl RuntimeCore {
                     tx.local_only = true;
                 }
                 press_ran = true;
-            } else if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+            } else if let Some(f) = self.tree.node(i).handlers.on_press.clone() {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) {
                     tx.local_only = true;

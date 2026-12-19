@@ -254,6 +254,7 @@ fn is_descendant_of(nodes: &[Node], mut idx: usize, root: usize) -> bool {
 /// `nodes[present_len..]`) uses screen-unit sizing (`screen_text` / `non_scaling_strokes`), an
 /// OS-hosted view/material (`NativeView`, `SystemMaterial`), a `NativeSurface`, or a
 /// backdrop/shader effect that cannot be hoisted unchanged into a GPU-scaled offscreen layer.
+// EG2-PR7A: kept on `&[Node]` because `gpu_presence_scale` is called cross-crate by `rune-runtime-paint`.
 fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: usize) -> bool {
     let live_end = present_len.min(nodes.len());
     if node_blocks_gpu_presence_scale(&nodes[root]) {

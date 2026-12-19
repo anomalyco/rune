@@ -8,22 +8,22 @@ impl types::TreeState {
     /// `El::origin` and `El::rotate`.
     #[doc(hidden)] pub fn static_layout(&self, geom: types::NodeGeom<'_>, i: usize) -> [f32; 4] {
         let t = geom.target(&self.nodes, i);
-        let (k, turn) = std::iter::successors(Some(i), |&p| self.nodes[p].parent())
+        let (k, turn) = std::iter::successors(Some(i), |&p| self.node(p).parent())
             .fold((1.0_f32, 0.0_f32), |(k, a), p| {
-                let [ox, oy] = self.nodes[p].vis.origin.unwrap_or([0.5, 0.5]);
-                let af = self.nodes[p].vis.cold.get().and_then(|c| c.affine.as_deref()).map_or(0.0, |t| {
+                let [ox, oy] = self.node(p).vis.origin.unwrap_or([0.5, 0.5]);
+                let af = self.node(p).vis.cold.get().and_then(|c| c.affine.as_deref()).map_or(0.0, |t| {
                     let m = t.matrix.map_or(0.0, |m| m[0] + m[1] * 2.0 + m[2] * 3.0 + m[3] * 4.0 + m[4] * 5.0 + m[5] * 6.0);
                     (t.scale_xy[0] - 1.0) * 7.0 + (t.scale_xy[1] - 1.0) * 11.0 + t.skew_xy[0] * 13.0 + t.skew_xy[1] * 17.0 + m
                 });
-                let t3d = self.nodes[p].vis.transform_3d().map_or(0.0, |t| {
+                let t3d = self.node(p).vis.transform_3d().map_or(0.0, |t| {
                     let r3 = t.rotate_3d.map_or(0.0, |r| r[0] * 29.0 + r[1] * 31.0 + r[2] * 37.0 + r[3] * 41.0);
                     let m4 = t.matrix_4x4.map_or(0.0, |m| {
                         m.iter().enumerate().fold(0.0, |acc, (k, &v)| acc + v * (k as f32 + 1.0))
                     });
                     r3 + m4
                 });
-                let persp = self.nodes[p].vis.rotate_y * 19.0 + self.nodes[p].vis.rotate_x * 23.0 + self.nodes[p].vis.perspective * 0.001 + t3d;
-                (k * self.nodes[p].static_scale * self.nodes[p].vis.uniform_scale_xy(), a + self.nodes[p].vis.rotate + af + persp + (ox - 0.5) + (oy - 0.5))
+                let persp = self.node(p).vis.rotate_y * 19.0 + self.node(p).vis.rotate_x * 23.0 + self.node(p).vis.perspective * 0.001 + t3d;
+                (k * self.node(p).static_scale * self.node(p).vis.uniform_scale_xy(), a + self.node(p).vis.rotate + af + persp + (ox - 0.5) + (oy - 0.5))
             });
         [t[0] * k + turn, t[1] * k + turn, (t[2] - t[0]) * k, (t[3] - t[1]) * k]
     }
@@ -75,6 +75,7 @@ impl Measurement<'_> {
         with_fallback_build(&seen, || f(self))
     }
 
+    // EG2-PR7A: pre-finalize_apply (runs during `commit/` measurement over `&[Node]`).
     #[doc(hidden)] pub fn with_committed_layout_fallback<R>(&self, f: impl FnOnce() -> R) -> R {
         let index = std::cell::OnceCell::new();
         with_committed_fallback(&self.layout_seen, |cfg, misses, key| {

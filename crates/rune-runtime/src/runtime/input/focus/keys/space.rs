@@ -6,7 +6,7 @@ impl RuntimeCore {
     /// Whether focused non-input control `i` activates on Space key-up rather than key-down.
     #[inline]
     #[doc(hidden)] pub fn space_activates_on_release(&self, i: usize) -> bool {
-        self.tree.nodes[i]
+        self.tree.node(i)
             .focus
             .press_on_space_release
             .unwrap_or(self.commit.defaults.press_on_space_release)
@@ -15,7 +15,7 @@ impl RuntimeCore {
     /// Focused inline link index on node `i`, or `None` when no inline link on `i` has focus.
     #[inline]
     #[doc(hidden)] pub fn focused_link_index_on(&self, i: usize) -> Option<usize> {
-        self.edit.link_focus().filter(|_| self.edit.link_focused(&self.tree.nodes[i]))
+        self.edit.link_focus().filter(|_| self.edit.link_focused(self.tree.node(i)))
     }
 
     /// Whether any mouse, pen, touch, raw-touch, or gesture-arena contact is currently active.
@@ -31,7 +31,7 @@ impl RuntimeCore {
             tx.local_only = true;
             return FocusKeyOutcome::Local;
         }
-        let node = self.tree.nodes[i].id;
+        let node = self.tree.node(i).id;
         let link_index = self.focused_link_index_on(i);
         if self.kbd.armed_space.target() == Some((node, link_index)) {
             tx.local_only = true;
@@ -46,7 +46,7 @@ impl RuntimeCore {
                 prev_flags = Some(crate::el::take_chain_flags(tx));
             }
         }
-        let pressing_cb = self.tree.nodes[i].handlers.get()
+        let pressing_cb = self.tree.node(i).handlers.get()
             .and_then(|h| h.on_pressing_change.clone())
             .map(|f| (f, self.is_node_local_only(i)));
         let delivered = pressing_cb.is_some();
@@ -101,9 +101,9 @@ impl RuntimeCore {
             return None;
         }
         self.tree.node_index.get(&node).copied()
-            .filter(|&i| self.tree.nodes.get(i).is_some_and(|n| n.id == node))
+            .filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == node))
             .and_then(|i| {
-                self.tree.nodes[i].handlers.get()?.on_pressing_change.clone()
+                self.tree.node(i).handlers.get()?.on_pressing_change.clone()
                     .map(|f| (f, self.is_node_local_only(i)))
             })
             .or(on_pressing_change)
@@ -142,12 +142,12 @@ impl RuntimeCore {
                 .node_index
                 .get(&node)
                 .copied()
-                .filter(|&i| self.tree.nodes.get(i).is_some_and(|n| n.id == node));
+                .filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == node));
             let handler = live_idx
-                .and_then(|i| self.tree.nodes[i].handlers.get()?.on_pressing_change.clone())
+                .and_then(|i| self.tree.node(i).handlers.get()?.on_pressing_change.clone())
                 .unwrap_or(fallback);
             let path = live_idx.map_or_else(types::NodePath::empty, |i| {
-                self.tree.nodes[i].path.clone()
+                self.tree.node(i).path.clone()
             });
             let id = self.pointer.next_pressing_id();
             self.pointer.push_pressing_gone(capture::PressingGone {
@@ -199,9 +199,9 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn sync_armed_space(&mut self, app: &mut dyn AppDriver) -> bool {
         let Some((node, link_index)) = self.kbd.armed_space.target() else { return false };
         let valid = self.focused_index().filter(|&i| {
-            self.tree.nodes[i].id == node
+            self.tree.node(i).id == node
                 && self.focused_link_index_on(i) == link_index
-                && self.tree.nodes[i].input.is_none()
+                && self.tree.node(i).input.is_none()
                 && self.allowed(i)
                 && self.can_focus(i)
                 && !self.node_disabled(i)
@@ -209,7 +209,7 @@ impl RuntimeCore {
                 && self.space_activates_on_release(i)
         });
         if let Some(i) = valid {
-            let fresh = self.tree.nodes[i].handlers.get()
+            let fresh = self.tree.node(i).handlers.get()
                 .and_then(|h| h.on_pressing_change.clone())
                 .map(|f| (f, self.is_node_local_only(i)));
             if let focus_machine::ArmedSpace::Held { on_pressing_change, delivered, .. } = &mut self.kbd.armed_space

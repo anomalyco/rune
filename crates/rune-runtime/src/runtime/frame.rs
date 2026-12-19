@@ -173,7 +173,7 @@ impl RuntimeCore {
             let Some(vi) = self.scroll_viewport_on(&r.key, false, true) else {
                 return false;
             };
-            if self.tree.nodes[vi].id != armed.root_node {
+            if self.tree.node(vi).id != armed.root_node {
                 return false;
             }
             let Some(raw_y) = r.y else { return false };

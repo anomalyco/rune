@@ -779,7 +779,7 @@ impl RuntimeCore {
         if velocity == 0.0 && !overscrolled {
             if !horizontal {
                 let stick = self.tree.node_index.get(&id)
-                    .and_then(|&i| self.tree.nodes[i].scroll)
+                    .and_then(|&i| self.tree.node(i).scroll)
                     .is_some_and(|s| s.stick_bottom);
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.land(stick);

@@ -95,15 +95,15 @@ impl RuntimeCore {
             return false;
         }
         let Some(viewport) =
-            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+            std::iter::successors(self.tree.node(i).parent(), |&a| self.tree.node(a).parent())
                 .find(|&a| {
-                    let nd = &self.tree.nodes[a];
+                    let nd = self.tree.node(a);
                     nd.scroll.is_some() && nd.scroll_axes.x()
                 })
         else {
             return false;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return false;
@@ -147,15 +147,15 @@ impl RuntimeCore {
         let has_top = (mask & 1) != 0;
         let has_bottom = (mask & 2) != 0;
         let Some(viewport) =
-            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+            std::iter::successors(self.tree.node(i).parent(), |&a| self.tree.node(a).parent())
                 .find(|&a| {
-                    let nd = &self.tree.nodes[a];
+                    let nd = self.tree.node(a);
                     nd.scroll.is_some() && nd.scroll_axes.y()
                 })
         else {
             return false;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return false;
@@ -250,15 +250,15 @@ impl RuntimeCore {
         if cold_in.paint_fade[0] == 0.0 && cold_in.paint_fade[2] == 0.0 {
             return;
         }
-        let Some(viewport) = std::iter::successors(Some(row), |&a| self.tree.nodes[a].parent())
+        let Some(viewport) = std::iter::successors(Some(row), |&a| self.tree.node(a).parent())
             .find(|&a| {
-                let nd = &self.tree.nodes[a];
+                let nd = self.tree.node(a);
                 nd.scroll.is_some() && nd.scroll_axes.x()
             })
         else {
             return;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return;
