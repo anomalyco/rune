@@ -450,6 +450,29 @@ tx_cold_fields! {
     follow [unclipped_flights, live_growth, tail_rooms, text_flights, launches]
 }
 
+fn scroll_selector_targets(path: &str, selector: &str) -> bool {
+    use crate::el::virtual_list::VirtualList;
+    use crate::runtime::element_path;
+
+    if path.is_empty() || selector.is_empty() {
+        return true;
+    }
+    if VirtualList::path_matches_selector(path, selector)
+        || selector
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return true;
+    }
+    // Also match keyed descendant selectors (such as `"scroll-0/row-5"`) when `path` ends with a
+    // keyed segment; skip unkeyed `#n` tails so `"root/#0"` does not match sibling `"root/sidebar"`.
+    let tail = path.rsplit_once('/').map_or(path, |(_, seg)| seg);
+    element_path::decode_key_segment(tail).is_some()
+        && selector
+            .rmatch_indices('/')
+            .any(|(at, _)| VirtualList::path_matches_selector(path, &selector[..at]))
+}
+
 impl TxCold {
     /// Folds the `custom` requests, in the order a handler's turn made them: a menu opened later
     /// supersedes an earlier action's resolution, a secret cleared before a copy is written, and a
@@ -567,6 +590,31 @@ impl TxCold {
     /// Whether a stop, a stick-bottom release, a reveal or a destination waits for `finish_scroll_requests`.
     #[doc(hidden)] pub fn scrolls(&self) -> bool {
         self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty()
+    }
+
+    /// Whether any queued scroll request may affect `scroll_path` (fail-closed).
+    ///
+    /// Viewport-targeted requests use `VirtualList::path_matches_selector` (plus paths under
+    /// `scroll_path`), reveals return `true` when their optional ancestor `scope` is absent or
+    /// encloses `scroll_path`, and keyed-anchor offset requests (`ScrollKeyAnchor != None`) return
+    /// `true` because their target viewport cannot be proven disjoint without inspecting the tree.
+    #[doc(hidden)] pub fn scroll_affects_path(&self, scroll_path: &str) -> bool {
+        use crate::runtime::{ScrollKeyAnchor, element_path};
+        if !self.scrolls() {
+            return false;
+        }
+        if scroll_path.is_empty() {
+            return true;
+        }
+        self.scroll_to.iter().any(|r| element_path::in_scope(scroll_path, r.scope.as_deref()))
+            || self.scroll_bottom.iter().any(|(k, _)| scroll_selector_targets(scroll_path, k))
+            || self.scroll_pages.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
+            || self.scroll_offsets.iter().any(|r| {
+                r.anchor != ScrollKeyAnchor::None || scroll_selector_targets(scroll_path, &r.key)
+            })
+            || self.scroll_flings.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
+            || self.scroll_stops.iter().any(|k| scroll_selector_targets(scroll_path, k))
+            || self.scroll_releases.iter().any(|k| scroll_selector_targets(scroll_path, k))
     }
 
     /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
