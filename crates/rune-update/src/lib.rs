@@ -19,6 +19,8 @@
 
 #[cfg(feature = "runtime")]
 pub mod config;
+#[cfg(feature = "runtime")]
+pub mod crypto;
 #[cfg(all(
     feature = "ed25519",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
@@ -49,6 +51,11 @@ pub mod transport;
 #[cfg(feature = "runtime")]
 pub mod trust;
 
+#[cfg(feature = "runtime")]
+pub use crate::crypto::{
+    DigestHasher, DigestProvider, Ed25519Verifier, ShaDigestProvider, SignatureVerifier,
+    SigningKeySet, VerificationKey, default_digest_provider,
+};
 #[cfg(feature = "runtime")]
 pub use crate::trust::{MacCertificate, MacTeamPolicy};
 

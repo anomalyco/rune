@@ -687,19 +687,7 @@ pub fn run_uninstall_cli(cfg: &LinuxUpdateConfig) -> i32 {
 /// Intercepts `--apply-update`, `--install-linux`, and `--uninstall-linux` early in `main` before
 /// GUI/storage initialization.
 pub fn run_if_asked(data_dir: impl FnOnce() -> Option<PathBuf>) {
-    let first = std::env::args().nth(1);
-    match first.as_deref() {
-        Some("--apply-update") => std::process::exit(super::supervisor::run(data_dir(), None)),
-        Some("--install-linux") => {
-            let cfg = LinuxUpdateConfig::from_supervisor_env("");
-            std::process::exit(run_install_cli(&cfg));
-        }
-        Some("--uninstall-linux") => {
-            let cfg = LinuxUpdateConfig::from_supervisor_env("");
-            std::process::exit(run_uninstall_cli(&cfg));
-        }
-        _ => {}
-    }
+    run_if_asked_with_digest(data_dir, None, &crate::crypto::ShaDigestProvider);
 }
 
 /// Intercepts `--apply-update`, `--install-linux`, and `--uninstall-linux` using an explicit
@@ -708,11 +696,34 @@ pub fn run_if_asked_with_config(
     data_dir: impl FnOnce() -> Option<PathBuf>,
     cfg: &LinuxUpdateConfig,
 ) {
+    run_if_asked_with_digest(data_dir, Some(cfg), &crate::crypto::ShaDigestProvider);
+}
+
+/// Like [`run_if_asked_with_config`], forwarding `digest` to the `--apply-update` supervisor.
+pub fn run_if_asked_with_digest(
+    data_dir: impl FnOnce() -> Option<PathBuf>,
+    cfg: Option<&LinuxUpdateConfig>,
+    digest: &dyn crate::crypto::DigestProvider,
+) {
     let first = std::env::args().nth(1);
     match first.as_deref() {
-        Some("--apply-update") => std::process::exit(super::supervisor::run(data_dir(), Some(cfg))),
-        Some("--install-linux") => std::process::exit(run_install_cli(cfg)),
-        Some("--uninstall-linux") => std::process::exit(run_uninstall_cli(cfg)),
+        Some("--apply-update") => {
+            std::process::exit(super::supervisor::run_with_digest(data_dir(), cfg, digest))
+        }
+        Some("--install-linux") => match cfg {
+            Some(c) => std::process::exit(run_install_cli(c)),
+            None => {
+                let default_cfg = LinuxUpdateConfig::from_supervisor_env("");
+                std::process::exit(run_install_cli(&default_cfg));
+            }
+        },
+        Some("--uninstall-linux") => match cfg {
+            Some(c) => std::process::exit(run_uninstall_cli(c)),
+            None => {
+                let default_cfg = LinuxUpdateConfig::from_supervisor_env("");
+                std::process::exit(run_uninstall_cli(&default_cfg));
+            }
+        },
         _ => {}
     }
 }

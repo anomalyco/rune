@@ -183,7 +183,8 @@ impl UpdateEngine {
 
         let download_done = AtomicBool::new(false);
         let body = self.wrap_cancellable(resp.body, cancel_gen);
-        let mut verified = VerifiedBodyReader::with_progress(
+        let digest = self.digest_provider().as_ref();
+        let mut verified = VerifiedBodyReader::with_progress_and_digest(
             body,
             patch.size,
             patch.checksum,
@@ -193,6 +194,7 @@ impl UpdateEngine {
                     download_done.store(true, Ordering::Release);
                 }
             },
+            digest,
         );
 
         let mut on_patch_progress = |written: u64, total: u64| {
@@ -201,7 +203,7 @@ impl UpdateEngine {
             }
         };
 
-        let stats = crate::delta::apply_patch_reader_with(
+        let stats = crate::delta::apply_patch_reader_with_digest(
             base_dir,
             &mut verified,
             out_dir,
@@ -211,6 +213,7 @@ impl UpdateEngine {
                 on_progress: Some(&mut on_patch_progress),
                 clone_file,
             },
+            digest,
         )
         .map_err(|e| {
             if self.is_cancelled(cancel_gen) {
@@ -267,7 +270,7 @@ impl UpdateEngine {
                 }
                 let download_done = AtomicBool::new(false);
                 let body = self.wrap_cancellable(resp.body, cancel_gen);
-                let mut verified = VerifiedBodyReader::with_progress(
+                let mut verified = VerifiedBodyReader::with_progress_and_digest(
                     body,
                     payload.size,
                     payload.checksum,
@@ -277,6 +280,7 @@ impl UpdateEngine {
                             download_done.store(true, Ordering::Release);
                         }
                     },
+                    self.digest_provider().as_ref(),
                 );
                 let mut on_unpack_progress = |read_bytes: u64| {
                     if download_done.load(Ordering::Acquire) {

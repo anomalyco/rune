@@ -18,7 +18,8 @@ pub mod format;
 mod gear;
 
 pub use apply::{
-    ApplyHooks, ApplyStats, apply_patch, apply_patch_reader_with, inspect_patch,
+    ApplyHooks, ApplyStats, apply_patch, apply_patch_reader_with, apply_patch_reader_with_digest,
+    inspect_patch,
     inspect_patch_with_format,
 };
 pub use cow::{CACHE_PAGE_SIZE, CACHE_SLOTS, CloneFileFn, DIRTY_BLOCK_BYTES, PAGE_CACHE_BYTES};

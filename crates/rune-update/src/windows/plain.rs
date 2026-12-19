@@ -9,6 +9,7 @@ use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::handoff::windows::{PublishFailure, RepairAction, repair_plan};
 use crate::store::UpdateStore;
 pub use crate::tx::windows::{
@@ -138,18 +139,20 @@ fn retire_interrupted_stage(
     exe_name: &str,
     companion_dll: Option<&str>,
     store: Option<&dyn UpdateStore>,
+    digest: &dyn DigestProvider,
 ) {
     let store_rel = store.and_then(receipt::staged);
     let (dir, is_broken) = if let Some(ref st) = store_rel {
         let path = st.staged_path(root);
         let intact = !stage_has_draining_marker(&path)
             && path.join(exe_name).is_file()
-            && bundle::matches_id_for_version(
+            && bundle::matches_id_for_version_with(
                 &path,
                 exe_name,
                 companion_dll,
                 &st.bundle,
                 &st.version,
+                digest,
             );
         (path, !intact)
     } else {
@@ -226,6 +229,16 @@ pub fn repair_interrupted(
     companion_dll: Option<&str>,
     store: Option<&dyn UpdateStore>,
 ) -> bool {
+    repair_interrupted_with(root, exe_name, companion_dll, store, &ShaDigestProvider)
+}
+
+pub(super) fn repair_interrupted_with(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    store: Option<&dyn UpdateStore>,
+    digest: &dyn DigestProvider,
+) -> bool {
     let root_intact = root.join(exe_name).is_file();
     if root_intact {
         return false;
@@ -258,12 +271,13 @@ pub fn repair_interrupted(
         if stage_has_draining_marker(&staged_dir) {
             return None;
         }
-        bundle::matches_id_for_version(
+        bundle::matches_id_for_version_with(
             &staged_dir,
             exe_name,
             companion_dll,
             &st.bundle,
             &st.version,
+            digest,
         )
         .then_some((staged_dir, st.version))
     });
@@ -294,7 +308,7 @@ pub fn repair_interrupted(
             if restored {
                 std::fs::remove_file(root.join(EVACUATION_COMPLETE_MARKER)).ok();
                 if evac_complete {
-                    retire_interrupted_stage(root, &old, exe_name, companion_dll, store);
+                    retire_interrupted_stage(root, &old, exe_name, companion_dll, store, digest);
                 }
                 super::log(&format!(
                     "updater: restored {} from {}",

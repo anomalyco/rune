@@ -574,28 +574,53 @@ fn dest_lock_filename(
     parent_id: Option<(u64, u64)>,
     dest_name: &std::ffi::OsStr,
 ) -> String {
-    use rune_sha::Sha256;
+    #[cfg(feature = "sha")]
+    {
+        use rune_sha::Sha256;
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"rune-macos-dest-lock-v1\0");
-    if let Some((dev, ino)) = parent_id {
-        hasher.update(b"id\0");
-        hasher.update(dev.to_le_bytes());
-        hasher.update(ino.to_le_bytes());
-    } else {
-        hasher.update(b"path\0");
-        hasher.update(canon_parent.as_os_str().as_bytes());
+        let mut hasher = Sha256::new();
+        hasher.update(b"rune-macos-dest-lock-v1\0");
+        if let Some((dev, ino)) = parent_id {
+            hasher.update(b"id\0");
+            hasher.update(dev.to_le_bytes());
+            hasher.update(ino.to_le_bytes());
+        } else {
+            hasher.update(b"path\0");
+            hasher.update(canon_parent.as_os_str().as_bytes());
+        }
+        hasher.update(b"\0");
+        hasher.update(dest_name.as_bytes());
+        let digest = hasher.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex16 = String::with_capacity(16);
+        for &b in &digest[..8] {
+            hex16.push(HEX[(b >> 4) as usize] as char);
+            hex16.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        format!("rune-install-{hex16}.lock")
     }
-    hasher.update(b"\0");
-    hasher.update(dest_name.as_bytes());
-    let digest = hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex16 = String::with_capacity(16);
-    for &b in &digest[..8] {
-        hex16.push(HEX[(b >> 4) as usize] as char);
-        hex16.push(HEX[(b & 0x0f) as usize] as char);
+    #[cfg(not(feature = "sha"))]
+    {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut hash, b"rune-macos-dest-lock-v1\0");
+        if let Some((dev, ino)) = parent_id {
+            mix(&mut hash, b"id\0");
+            mix(&mut hash, &dev.to_le_bytes());
+            mix(&mut hash, &ino.to_le_bytes());
+        } else {
+            mix(&mut hash, b"path\0");
+            mix(&mut hash, canon_parent.as_os_str().as_bytes());
+        }
+        mix(&mut hash, b"\0");
+        mix(&mut hash, dest_name.as_bytes());
+        format!("rune-install-{hash:016x}.lock")
     }
-    format!("rune-install-{hex16}.lock")
 }
 
 #[allow(unsafe_code)]
