@@ -234,8 +234,8 @@ fn validate_builtin_name(name: &str, span: Span) -> Result<(), WgslError> {
     }
 }
 
-fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<String>, WgslError> {
-    let mut found: Option<String> = None;
+fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<(String, Span)>, WgslError> {
+    let mut found: Option<(String, Span)> = None;
     for attr in attrs {
         if attr.name != "builtin" {
             continue;
@@ -246,21 +246,39 @@ fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<String>, WgslError> 
         let [arg] = attr.args.as_slice() else {
             return Err(WgslError::at(attr.span, "@builtin requires exactly 1 argument"));
         };
-        let name = attr_arg_ident(arg)
-            .ok_or_else(|| WgslError::at(attr.span, "@builtin argument must be an identifier"))?;
+        let AttrArg::Ident(name) = arg else {
+            return Err(WgslError::at(attr.span, "@builtin argument must be an identifier"));
+        };
         validate_builtin_name(name, attr.span)?;
-        found = Some(name.to_owned());
+        found = Some((name.clone(), attr.span));
     }
     Ok(found)
 }
 
-/// Validates any `@builtin(...)` attributes on non-entry-point function parameters or return types.
+fn reject_location_builtin_conflict(attrs: &[Attribute], span: Span) -> Result<(), WgslError> {
+    if attrs.iter().any(|a| a.name == "location") {
+        return Err(WgslError::at(span, "cannot combine @location and @builtin attributes"));
+    }
+    Ok(())
+}
+
+fn validate_helper_builtin_attrs(attrs: &[Attribute], span: Span) -> Result<(), WgslError> {
+    let Some((_, builtin_span)) = parse_builtin_attr(attrs)? else {
+        return Ok(());
+    };
+    reject_location_builtin_conflict(attrs, span)?;
+    Err(WgslError::at(
+        builtin_span,
+        "@builtin is only valid on entry-point parameters, return values, and struct fields",
+    ))
+}
+
+/// Validates and rejects direct `@builtin(...)` attributes on non-entry-point signatures.
 pub(super) fn validate_helper_builtins(f: &FnDecl) -> Result<(), WgslError> {
     for p in &f.params {
-        drop(parse_builtin_attr(&p.attrs)?);
+        validate_helper_builtin_attrs(&p.attrs, p.span)?;
     }
-    drop(parse_builtin_attr(&f.return_attrs)?);
-    Ok(())
+    validate_helper_builtin_attrs(&f.return_attrs, f.span)
 }
 
 /// Resolves `@location` / `@blend_src` / `@builtin` plus `@interpolate` / `@invariant` on an I/O item.
@@ -276,13 +294,11 @@ pub(super) fn resolve_io_item(
     }
     let location = ctx.attr_u32(attrs, "location")?;
     let builtin = parse_builtin_attr(attrs)?;
-    let binding = match (location, builtin) {
-        (Some(_), Some(_)) => {
-            return Err(WgslError::at(span, "cannot combine @location and @builtin attributes"));
-        }
-        (Some(location), None) => Some(FieldBinding::Location { location, blend_src }),
-        (None, Some(name)) => Some(FieldBinding::Builtin(name)),
-        (None, None) => None,
+    let binding = if let Some((name, _)) = builtin {
+        reject_location_builtin_conflict(attrs, span)?;
+        Some(FieldBinding::Builtin(name))
+    } else {
+        location.map(|location| FieldBinding::Location { location, blend_src })
     };
     let io = parse_io_attrs(attrs, binding.as_ref(), ty)?;
     Ok((binding, io))

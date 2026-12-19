@@ -111,6 +111,21 @@ fn rejects_malformed_duplicate_and_conflicting_builtin_attrs() {
         ),
         ("non-ident arg", "struct S { @builtin(0) x: u32, }", "identifier"),
         (
+            "parenthesized ident in struct",
+            "struct S { @builtin((position)) x: vec4<f32>, }",
+            "identifier",
+        ),
+        (
+            "parenthesized ident in entry return",
+            "@vertex fn vs() -> @builtin((position)) vec4<f32> { return vec4<f32>(0.0); }",
+            "identifier",
+        ),
+        (
+            "parenthesized ident in helper param",
+            "fn h(@builtin((position)) x: vec4<f32>) { _ = x; }",
+            "identifier",
+        ),
+        (
             "duplicate builtin",
             "struct S { @builtin(vertex_index) @builtin(instance_index) x: u32, }",
             "duplicate @builtin",
@@ -127,13 +142,42 @@ fn rejects_malformed_duplicate_and_conflicting_builtin_attrs() {
         assert_builtin_span(src, &err, label);
     }
 
-    let combined_src = "struct S { @location(0) @builtin(vertex_index) x: u32, }";
-    let combined_err = parse_and_validate(combined_src).expect_err("location + builtin");
-    assert!(
-        combined_err.message.contains("cannot combine @location and @builtin"),
-        "unexpected combined error: {combined_err}",
-    );
-    assert!(combined_err.span.is_some(), "combined error must carry a span: {combined_err}");
+    for (label, src) in [
+        ("struct field", "struct S { @location(0) @builtin(vertex_index) x: u32, }"),
+        ("helper param", "fn h(@location(0) @builtin(vertex_index) x: u32) { _ = x; }"),
+        ("helper return", "fn h() -> @location(0) @builtin(vertex_index) u32 { return 0u; }"),
+    ] {
+        let combined_err = parse_and_validate(src).expect_err(label);
+        assert!(
+            combined_err.message.contains("cannot combine @location and @builtin"),
+            "{label}: unexpected combined error: {combined_err}",
+        );
+        assert!(
+            combined_err.span.is_some(),
+            "{label}: combined error must carry a span: {combined_err}",
+        );
+    }
+}
+
+#[test]
+fn rejects_direct_builtin_attrs_on_helper_signatures() {
+    for (label, src) in [
+        ("helper param", "fn h(@builtin(vertex_index) x: u32) { _ = x; }"),
+        ("helper return", "fn h() -> @builtin(vertex_index) u32 { return 0u; }"),
+    ] {
+        let err = parse_and_validate(src).expect_err(label);
+        assert!(
+            err.message.contains("only valid on entry-point"),
+            "{label}: unexpected helper error: {err}",
+        );
+        assert_builtin_span(src, &err, label);
+    }
+
+    let struct_helper = "\
+struct S { @builtin(vertex_index) vi: u32, }
+fn id(s: S) -> S { return s; }";
+    parse_and_validate(struct_helper)
+        .unwrap_or_else(|e| panic!("helper passing @builtin struct must remain valid: {e}"));
 }
 
 #[test]

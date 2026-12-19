@@ -445,11 +445,10 @@ pub fn validate_module(
         let return_ty = f.return_ty.as_ref().map(|rt| ctx.resolve_type(rt, f.span)).transpose()?;
         if let Some(stage) = stage {
             let ep = io::collect_entry_point(&ctx, f, stage, wg_size, param_tys, return_ty)?;
-            validate_frag_depth(&ctx, f, Some(&ep))?;
+            validate_frag_depth(&ctx, f, &ep)?;
             entry_points.push(ep);
         } else {
             io::validate_helper_builtins(f)?;
-            validate_frag_depth(&ctx, f, None)?;
         }
     }
 
@@ -471,18 +470,11 @@ pub fn validate_module(
     })
 }
 
-fn validate_frag_depth(ctx: &CheckCtx, f: &FnDecl, ep: Option<&EntryPointInfo>) -> Result<(), WgslError> {
+fn validate_frag_depth(ctx: &CheckCtx, f: &FnDecl, ep: &EntryPointInfo) -> Result<(), WgslError> {
     let check = |b: Option<&FieldBinding>, ty: &Type, allow: bool| -> Result<(), WgslError> {
         if !matches!(b, Some(FieldBinding::Builtin(n)) if n == "frag_depth") { return Ok(()); }
         if !allow { return Err(WgslError::at(f.span, "@builtin(frag_depth) is only valid on fragment outputs")); }
         (*ty == Type::Scalar(Scalar::F32)).then_some(()).ok_or_else(|| WgslError::at(f.span, "@builtin(frag_depth) requires type f32"))
-    };
-    let Some(ep) = ep else {
-        let is_fd = |a: &[Attribute]| ctx.attr_ident(a, "builtin").as_deref() == Some("frag_depth");
-        if f.params.iter().any(|p| is_fd(&p.attrs)) || is_fd(&f.return_attrs) {
-            return Err(WgslError::at(f.span, "@builtin(frag_depth) is only valid on fragment outputs"));
-        }
-        return Ok(());
     };
     let out_ok = ep.stage == WgslStage::Fragment;
     for (io, allow) in ep.inputs.iter().map(|i| (i, false)).chain(ep.output.iter().map(|o| (o, out_ok))) {
@@ -520,19 +512,6 @@ impl CheckCtx {
             }
         }
         Ok(None)
-    }
-
-    pub(super) fn attr_ident(&self, attrs: &[Attribute], name: &str) -> Option<String> {
-        for a in attrs {
-            if a.name == name {
-                match a.args.first() {
-                    Some(AttrArg::Ident(s)) => return Some(s.clone()),
-                    Some(AttrArg::Expr(Expr::Ident(s))) => return Some(s.clone()),
-                    _ => {}
-                }
-            }
-        }
-        None
     }
 
     pub(super) fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {
