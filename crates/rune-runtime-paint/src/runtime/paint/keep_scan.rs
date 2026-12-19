@@ -399,7 +399,7 @@ impl PaintKeep {
     #[doc(hidden)] pub fn note_same_id_topo(
         &mut self, prev_gen: u64, cur_gen: u64, len: usize, clean_epochs_proven: bool,
         skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
-        reused: &[crate::runtime::memo_reuse::ReusedSpan], virtual_lists: &[usize], text_fill_gen: u64,
+        reused: &[crate::runtime::memo_reuse::ReusedSpan], virtual_lists: &[usize], live_nodes: &[usize], text_fill_gen: u64,
     ) {
         let prev_painted = self.cur_nodes_gen == Some(prev_gen);
         let st = &mut self.same_topo;
@@ -407,6 +407,7 @@ impl PaintKeep {
         else { (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, len, true); }
         st.clean_spans.clear();
         if !clean_epochs_proven || skip_spans.is_empty() || text_fill_gen != st.text_fill_gen_at_paint { return; }
+        debug_assert!(live_nodes.windows(2).all(|w| w[0] < w[1]));
         let mut ri = 0usize;
         for cs in skip_spans {
             let (cs_start, cs_end) = (cs.new_start, cs.new_start + cs.len);
@@ -414,16 +415,16 @@ impl PaintKeep {
             while ri < reused.len() && reused[ri].new_start + reused[ri].len <= cs_start { ri += 1; }
             let Some(rs) = reused.get(ri) else { continue };
             if !rs.same_path || !rs.moved || rs.new_start != rs.old_start || cs_start < rs.new_start || cs_end > rs.new_start + rs.len { continue; }
-            if !virtual_lists.is_empty() {
-                let lo = virtual_lists.partition_point(|&vi| vi < cs_start);
-                if lo < virtual_lists.len() && virtual_lists[lo] < cs_end { continue; }
+            if !virtual_lists.is_empty() && { let lo = virtual_lists.partition_point(|&vi| vi < cs_start); lo < virtual_lists.len() && virtual_lists[lo] < cs_end } { continue; }
+            let (mut cur, mut li) = (cs_start, if live_nodes.is_empty() { 0 } else { live_nodes.partition_point(|&i| i < cs_start) });
+            while cur < cs_end {
+                let end = live_nodes.get(li).copied().filter(|&i| i < cs_end).map_or(cs_end, |i| { li += 1; i });
+                if cur < end && let Some(last) = st.clean_spans.last_mut() && last.1 as usize == cur { last.1 = end as u32; }
+                else if cur < end { st.clean_spans.push((cur as u32, end as u32)); }
+                cur = end.saturating_add(1);
             }
-            if let Some(last) = st.clean_spans.last_mut() && last.1 as usize == cs_start { last.1 = cs_end as u32; }
-            else { st.clean_spans.push((cs_start as u32, cs_end as u32)); }
         }
-        if !st.clean_spans.is_empty() {
-            (st.clean_from_gen, st.epoch_after_apply, st.text_fill_gen_after_apply) = (prev_gen, current_epoch(), text_fill_gen);
-        }
+        if !st.clean_spans.is_empty() { (st.clean_from_gen, st.epoch_after_apply, st.text_fill_gen_after_apply) = (prev_gen, current_epoch(), text_fill_gen); }
     }
 }
 
@@ -795,3 +796,39 @@ impl PaintStateKeepScanExt for state::PaintState {
 
 #[path = "build/upload_prefix.rs"]
 #[doc(hidden)] pub mod upload_prefix;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
+
+    #[test]
+    fn note_same_id_topo_splits_clean_spans_around_live_nodes() {
+        let mut keep = PaintKeep::default();
+        keep.cur_nodes_gen = Some(1);
+        keep.same_topo.text_fill_gen_at_paint = 7;
+
+        let reused = [
+            ReusedSpan { new_start: 0, old_start: 0, len: 10, same_path: true, moved: true },
+            ReusedSpan { new_start: 10, old_start: 10, len: 5, same_path: true, moved: true },
+            ReusedSpan { new_start: 16, old_start: 16, len: 4, same_path: true, moved: true },
+            ReusedSpan { new_start: 21, old_start: 21, len: 1, same_path: true, moved: true },
+        ];
+        let skip = [
+            CleanApplySpan { new_start: 0, old_start: 0, len: 10 },
+            CleanApplySpan { new_start: 10, old_start: 10, len: 5 },
+            CleanApplySpan { new_start: 16, old_start: 16, len: 4 },
+            CleanApplySpan { new_start: 21, old_start: 21, len: 1 },
+        ];
+        keep.note_same_id_topo(1, 2, 24, true, &skip, &reused, &[], &[0, 3, 4, 9, 21], 7);
+        assert_eq!(keep.same_topo.clean_spans, vec![(1, 3), (5, 9), (10, 15), (16, 20)]);
+
+        // Adjacent spans coalesce when no live node sits on the boundary.
+        keep.note_same_id_topo(1, 2, 24, true, &skip[..2], &reused, &[], &[5], 7);
+        assert_eq!(keep.same_topo.clean_spans, vec![(0, 5), (6, 15)]);
+
+        // A virtual list inside a span still excludes only that span.
+        keep.note_same_id_topo(1, 2, 24, true, &skip, &reused, &[2], &[18], 7);
+        assert_eq!(keep.same_topo.clean_spans, vec![(10, 15), (16, 18), (19, 20), (21, 22)]);
+    }
+}

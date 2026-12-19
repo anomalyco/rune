@@ -308,6 +308,7 @@ impl PaintKeep {
         None
     }
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn note_same_id_topo(
         &mut self,
         _prev_gen: u64,
@@ -317,6 +318,7 @@ impl PaintKeep {
         _skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
         _reused: &[crate::runtime::memo_reuse::ReusedSpan],
         _virtual_lists: &[usize],
+        _live_nodes: &[usize],
         _text_fill_gen: u64,
     ) {
     }

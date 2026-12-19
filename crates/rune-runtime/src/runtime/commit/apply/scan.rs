@@ -570,7 +570,7 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
     any_gone: bool,
     has_flying: bool,
     landed: bool,
-    has_scroll_keeps: bool,
+    has_scroll_holds: bool,
     has_exiting: bool,
 ) -> bool {
     if !prev_summary_valid
@@ -580,7 +580,7 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
         || old_nodes.len() != nodes.len()
         || has_flying
         || landed
-        || has_scroll_keeps
+        || has_scroll_holds
         || has_exiting
     {
         return false;
@@ -783,7 +783,7 @@ impl RuntimeCore {
                 flags: cur_flags,
                 clean: self.tree.nodes.len() == present_len
                     && self.motion.flying.is_empty()
-                    && !self.scroll.requests.has_keeps()
+                    && !self.scroll.requests.keeps().any(|k| k.hold.is_some())
                     && !self.tree.has_above
                     && !self.tree.has_portal,
             };

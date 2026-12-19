@@ -40,6 +40,7 @@ fn note_same_id_topo(
     skip_spans: &[CleanApplySpan],
     reused: &[ReusedSpan],
     virtual_lists: &[usize],
+    live_nodes: &[usize],
     text_fill_gen: u64,
 ) {
     if let Some(keep) = ps.keep.get_mut() {
@@ -52,6 +53,7 @@ fn note_same_id_topo(
             skip_spans,
             reused,
             virtual_lists,
+            live_nodes,
             text_fill_gen,
         );
     }
