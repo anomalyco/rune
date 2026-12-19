@@ -122,6 +122,85 @@ pub(super) fn chrome_effective_press_opacity(rt: &RuntimeCore, chrome: &ArmedScr
     }
 }
 
+/// Returns `true` when `rt.scene` has at least one active track and every active track belongs to
+/// overlay fade opacity on the `"scroll-bar"` node at `track_idx` (or its non-moving
+/// `"press-strip"` / `"press-hover"` hit-strip descendants).
+#[inline]
+fn only_overlay_track_opacity_tracks_active(rt: &RuntimeCore, track_idx: usize) -> bool {
+    let store = rt.scene.store();
+    if store.active_len() == 0 {
+        return false;
+    }
+    let Some(track_node) = rt.tree.nodes.get(track_idx).map(|n| n.id) else {
+        return false;
+    };
+    let opacity_id = rune_motion::prop::OPACITY.id;
+    store.active().all(|(id, p)| {
+        if p != opacity_id {
+            return false;
+        }
+        id == track_node
+            || rt.tree.node_index.get(&id).is_some_and(|&idx| {
+                rt.is_descendant_of(idx, track_idx)
+                    && matches!(
+                        rt.tree.nodes[idx].key.as_deref(),
+                        Some("press-strip" | "press-hover")
+                    )
+                    && !store.is_moving(id, rune_motion::prop::OPACITY)
+            })
+    })
+}
+
+/// Returns `true` when every active `Scene` track belongs to `vp_idx`'s own single suffix overlay
+/// `"scroll-bar"` fade opacity (matching `only_chrome_opacity_tracks_active` before
+/// `PresentBridge::contents` is populated).
+#[inline]
+pub(in crate::runtime::paint::retained) fn only_viewport_chrome_opacity_tracks_active(
+    rt: &RuntimeCore,
+    vp_idx: usize,
+    now_clock: f64,
+) -> bool {
+    if rt.scene.store().active_len() == 0 {
+        return false;
+    }
+    let Some(vp_node) = rt.tree.nodes.get(vp_idx) else {
+        return false;
+    };
+    let Some(driver) = vp_node
+        .cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .and_then(|r| r.scroll_chrome.as_ref())
+    else {
+        return false;
+    };
+    if !driver.snapshot_vertical_native(now_clock).is_some_and(|s| s.overlay) {
+        return false;
+    }
+    let Some(outer_idx) = vp_node.parent() else {
+        return false;
+    };
+    let n_nodes = rt.tree.nodes.len();
+    let mut track_idx: Option<usize> = None;
+    for j in (outer_idx + 1)..n_nodes {
+        if !rt.is_descendant_of(j, outer_idx) {
+            break;
+        }
+        if rt.tree.nodes[j].parent() == Some(outer_idx) {
+            match rt.tree.nodes[j].key.as_deref() {
+                Some("scroll-bar") => {
+                    if track_idx.replace(j).is_some() || j <= vp_idx {
+                        return false;
+                    }
+                }
+                Some("scroll-bar-x") => return false,
+                _ => {}
+            }
+        }
+    }
+    track_idx.is_some_and(|idx| only_overlay_track_opacity_tracks_active(rt, idx))
+}
+
 impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
     #[inline]
     fn chrome_node_has_blocking_anim(
@@ -271,32 +350,14 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
 
     /// Returns `true` when every active `Scene` track belongs to overlay scroll-chrome fade
     /// opacity on `chrome`'s track/hit-strip nodes (never unrelated UI or geometry springs).
-    fn only_chrome_opacity_tracks_active(
-        &self,
-        chrome: ArmedScrollChrome,
-    ) -> bool {
-        let store = self.scene.store();
-        if !chrome.overlay || store.active_len() == 0 {
+    fn only_chrome_opacity_tracks_active(&self, chrome: ArmedScrollChrome) -> bool {
+        if !chrome.overlay || self.scene.store().active_len() == 0 {
             return false;
         }
         let Some(&track_idx) = self.tree.node_index.get(&chrome.track_node) else {
             return false;
         };
-        let opacity_id = rune_motion::prop::OPACITY.id;
-        store.active().all(|(id, p)| {
-            if p != opacity_id {
-                return false;
-            }
-            id == chrome.track_node
-                || self.tree.node_index.get(&id).is_some_and(|&idx| {
-                    self.is_descendant_of(idx, track_idx)
-                        && matches!(
-                            self.tree.nodes[idx].key.as_deref(),
-                            Some("press-strip" | "press-hover")
-                        )
-                        && !store.is_moving(id, rune_motion::prop::OPACITY)
-                })
-        })
+        only_overlay_track_opacity_tracks_active(self, track_idx)
     }
 
     /// Like [`Self::only_chrome_opacity_tracks_active`] for the currently armed/pending pose layer.

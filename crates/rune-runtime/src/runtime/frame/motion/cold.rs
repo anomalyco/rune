@@ -128,6 +128,7 @@ impl RuntimeCore {
             if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
             }
+            self.motion.sync_live_anim_source((*sources & AnimSource::LIVE) != 0);
             *build_anim |= hooks::paint::build(self);
         }
         // Reconcile synchronous `on_scroll_offset` with post-`follow_keeps()` geometry/source so
@@ -141,6 +142,7 @@ impl RuntimeCore {
             if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
             }
+            self.motion.sync_live_anim_source((*sources & AnimSource::LIVE) != 0);
             *build_anim |= hooks::paint::build(self);
         }
     }
@@ -170,6 +172,7 @@ impl RuntimeCore {
         if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
             hooks::paint::advance_keep_frame(&mut self.paint);
         }
+        self.motion.sync_live_anim_source((*sources & AnimSource::LIVE) != 0);
         let repaint_anim = hooks::paint::build(self);
         *build_anim |= repaint_anim;
         *post_anim |= repaint_anim;
