@@ -341,11 +341,11 @@ fn color_only_sorted_disjoint_spans_skip_layout_scan_with_identical_layout_and_i
         scale,
     );
 
-    // Drain deferred wrapped `by_line` runs before recolouring so `emitted_glyph_colors` verifies
-    // ink updates on shaped glyphs after the initial certified-vs-uncertified parity check above.
-    let tl_cert = match tl_cert {
+    // Drain both deferred wrapped `by_line` layouts and re-check full shaped glyph-ink parity
+    // before recolouring, keeping the initial deferred certified-vs-uncertified check above.
+    let drain = |ts: &mut TextSystem, tl: TextLayout| match tl {
         TextLayout::Paragraphs(mut pl) if pl.waiting() => {
-            let moved = ts_cert.fill_paragraphs_in_place(
+            let moved = ts.fill_paragraphs_in_place(
                 &mut pl,
                 std::time::Duration::MAX,
                 (0.0, f32::INFINITY),
@@ -357,6 +357,17 @@ fn color_only_sorted_disjoint_spans_skip_layout_scan_with_identical_layout_and_i
         }
         other => other,
     };
+    let tl_cert = drain(&mut ts_cert, tl_cert);
+    let tl_ref = drain(&mut ts_ref, tl_ref);
+    assert_flows_identical(
+        &mut ts_cert,
+        &tl_cert,
+        &mut ts_ref,
+        &tl_ref,
+        &certified,
+        code.len(),
+        scale,
+    );
 
     // Recolouring tokens with another certified colour-only span set reuses shaped paragraph
     // geometry in place while updating emitted glyph colours.

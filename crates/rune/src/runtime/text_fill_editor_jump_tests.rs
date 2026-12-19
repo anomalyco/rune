@@ -734,6 +734,55 @@ fn retained_layer_readonly_by_line_clamps_fill_to_viewport_and_keeps_partial_cov
 }
 
 #[test]
+fn non_scroll_retained_layer_readonly_by_line_stays_unclamped() {
+    struct DrawerState {
+        body: String,
+    }
+    const LAYER_ID: RetainedLayerId = RetainedLayerId(7_237);
+    fn view(s: &DrawerState, _: &mut Cx<DrawerState>) -> El {
+        // Non-scroll retained layer (`fixed_viewport_box == false`): `record_captured_text_coverage`
+        // skips it and `clip` resets to `NO_CLIP`, so off-viewport rows must stay unclamped.
+        el().w_full().h_full().fill(Color::BLACK).child(
+            col()
+                .key("drawer")
+                .absolute(10.0, 10.0)
+                .w(220.0)
+                .child(
+                    text(s.body.as_str())
+                        .key("code")
+                        .font(TextStyle::new(13.0, 400.0).mono().lh(18.0))
+                        .color(Color::WHITE)
+                        .w_full()
+                        .wrap_anywhere()
+                        .by_line(),
+                )
+                .retained_layer(RetainedLayerSpec::new(LAYER_ID)),
+        )
+    }
+
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        DrawerState {
+            body: make_lines(40),
+        },
+        view,
+        (260.0, 180.0),
+        Env::new(true, 1.0),
+        embedded_text_system(),
+    );
+    init_without_bg_fill(&mut rt);
+
+    // Line 35 sits at y = 640 pt, well past the 180 pt window viewport; non-scroll capture must
+    // synchronously shape every line so translated/non-scroll layers never capture blank rows.
+    assert!(
+        !editor_layout(&rt, "code").waiting(),
+        "non-scroll retained by_line block must not leave waiting lines"
+    );
+    assert_eq!(shaped_count(&rt, "code"), 40);
+    assert!(is_line_shaped(&rt, "code", 35));
+}
+
+#[test]
 fn editor_jump_preserves_inplace_rc_cow_snapshot_ime_edit_and_settles_to_idle() {
     struct EditorState {
         edit: TextEdit,

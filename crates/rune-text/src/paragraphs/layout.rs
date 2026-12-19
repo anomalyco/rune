@@ -703,7 +703,7 @@ impl TextSystem {
                         last_placed_flow = flow;
                         return;
                     }
-                    defer_rebreak::rebreak_waiting_run(ts, ascii, spec, &layout_spans, layout_disjoint, input, scale, max_width, style_key, forced, can_defer, can_fw_now && (input || source.prev().and_then(|p| p.lazy.as_deref()).is_some_and(|l| l.ascii.fixed_pitch && l.ascii.kern.is_none() && l.ascii.all_positive)), can_rebreak_fw_cached, (eager_s, eager_e), &pair_cache, prev_wrap_cache.as_deref(), prev_doc_len, epoch_start, family_features_hash, &mut wrap_cursor, &mut wrap_stage, f.0, f.1, old_span, meta, from, &mut again);
+                    defer_rebreak::rebreak_waiting_run(ts, ascii, spec, &layout_spans, layout_disjoint, input, scale, max_width, style_key, forced, can_defer, can_fw_now, can_rebreak_fw_cached, (eager_s, eager_e), &pair_cache, prev_wrap_cache.as_deref(), prev_doc_len, epoch_start, family_features_hash, &mut wrap_cursor, &mut wrap_stage, f.0, f.1, old_span, meta, from, &mut again);
                     for rf in again.drain(..) {
                         let flow = rf.2;
                         place_one(ts, ascii, source, rf, None);

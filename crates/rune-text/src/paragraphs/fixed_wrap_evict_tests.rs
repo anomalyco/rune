@@ -893,60 +893,21 @@ fn readonly_by_line_wrap_anywhere_eligibility_and_200_line_parity() {
     let sans = TextStyle::new(13.0, 400.0).lh(18.0);
     let base = TextInput { by_line: true, ..editor_input("abc", mono, 4, true) };
 
-    assert!(lazy::FixedWrapCfg::input_eligible(false, &base, Alignment::Start, true));
-    assert!(lazy::FixedWrapCfg::input_eligible(
-        false,
-        &TextInput { style: sys_mono, ..base },
-        Alignment::Start,
-        true,
-    ));
+    let elig = |s: TextInput<'_>, a, d| lazy::FixedWrapCfg::input_eligible(false, &s, a, d);
+    assert!(elig(base, Alignment::Start, true));
+    assert!(elig(TextInput { style: sys_mono, ..base }, Alignment::Start, true));
     // Proportional, non-by_line, non-Start alignment, non-wrap_anywhere, RTL, pretty,
     // letter-spacing (tracking), redacted, and !can_defer must stay ineligible.
-    assert!(!lazy::FixedWrapCfg::input_eligible(
-        false,
-        &TextInput { style: sans, ..base },
-        Alignment::Start,
-        true,
-    ));
-    assert!(!lazy::FixedWrapCfg::input_eligible(
-        false,
-        &TextInput { by_line: false, ..base },
-        Alignment::Start,
-        true,
-    ));
-    assert!(!lazy::FixedWrapCfg::input_eligible(false, &base, Alignment::Center, true));
-    assert!(!lazy::FixedWrapCfg::input_eligible(false, &base, Alignment::End, true));
-    assert!(!lazy::FixedWrapCfg::input_eligible(
-        false,
-        &TextInput { wrap_anywhere: false, ..base },
-        Alignment::Start,
-        true,
-    ));
-    assert!(!lazy::FixedWrapCfg::input_eligible(
-        false,
-        &TextInput { dir: TextDir::Fixed(Flow::Rtl), ..base },
-        Alignment::Start,
-        true,
-    ));
-    assert!(!lazy::FixedWrapCfg::input_eligible(
-        false,
-        &TextInput { pretty: true, ..base },
-        Alignment::Start,
-        true,
-    ));
-    assert!(!lazy::FixedWrapCfg::input_eligible(
-        false,
-        &TextInput { style: mono.tracking(0.5), ..base },
-        Alignment::Start,
-        true,
-    ));
-    assert!(!lazy::FixedWrapCfg::input_eligible(
-        false,
-        &TextInput { redacted: true, ..base },
-        Alignment::Start,
-        true,
-    ));
-    assert!(!lazy::FixedWrapCfg::input_eligible(false, &base, Alignment::Start, false));
+    assert!(!elig(TextInput { style: sans, ..base }, Alignment::Start, true));
+    assert!(!elig(TextInput { by_line: false, ..base }, Alignment::Start, true));
+    assert!(!elig(base, Alignment::Center, true));
+    assert!(!elig(base, Alignment::End, true));
+    assert!(!elig(TextInput { wrap_anywhere: false, ..base }, Alignment::Start, true));
+    assert!(!elig(TextInput { dir: TextDir::Fixed(Flow::Rtl), ..base }, Alignment::Start, true));
+    assert!(!elig(TextInput { pretty: true, ..base }, Alignment::Start, true));
+    assert!(!elig(TextInput { style: mono.tracking(0.5), ..base }, Alignment::Start, true));
+    assert!(!elig(TextInput { redacted: true, ..base }, Alignment::Start, true));
+    assert!(!elig(base, Alignment::Start, false));
 
     let (doc, _) = make_wrapped_tab_doc(200, "\n");
     let spec = TextInput { by_line: true, ..editor_input(&doc, mono, 4, true) };
@@ -997,4 +958,21 @@ fn readonly_by_line_wrap_anywhere_eligibility_and_200_line_parity() {
         pl.full_width,
         filled.full_width
     );
+
+    // Width rebreak must also avoid attaching an unreadable FixedWrapCache for read-only by_line.
+    let prev_tl = TextLayout::Paragraphs(Rc::clone(&pl));
+    let pl_narrow = unwrap_pl(ts.layout_text(
+        &spec,
+        false,
+        1.0,
+        Some(110.0),
+        Alignment::Start,
+        Some(&prev_tl),
+    ));
+    assert!(pl_narrow.waiting(), "width-rebroken read-only by_line must remain deferred");
+    assert!(
+        pl_narrow.lazy.as_deref().is_some_and(|l| l.wrap_cache.is_none()),
+        "width-rebroken read-only by_line must not attach FixedWrapCache"
+    );
+    assert_eq!(pl_narrow.total_visual_lines(), drain_clone(&pl_narrow).total_visual_lines());
 }

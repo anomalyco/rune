@@ -205,24 +205,29 @@ impl PaintTextFillCoreExt for RuntimeCore {
             .as_deref()
             .and_then(|pr| pr.open_capture.as_ref())
             .filter(|c| c.children_active);
-        // Clamp read-only `by_line` blocks during an active retained capture to the visible
-        // viewport so overscan and `NO_CLIP` captures stay deferred for incremental `fill_text`
-        // instead of shaping synchronously with `Duration::MAX`. Leave cached or turned read-only
-        // subtrees (and all non-capture callers such as `El::cache` / subtree snapshots) unclamped
-        // so offscreen cached layers and rotated text never capture blank bands.
-        let clamp_to_capture = open_cap.is_some()
-            && (is_input
-                || !(n.vis_flags.cache()
-                    || n.vis.has_layer_affine()
-                    || n.vis.slant != 0.0
-                    || has_presented_3d(&self.scene, n)
-                    || presented_press_scale_xy(&self.scene, n).is_some()
-                    || self.scene.presented(node_id).is_some_and(|pr| {
-                        pr.transform.rotate.is_finite() && pr.transform.rotate.abs() > 1e-6
-                    })
-                    || n.parent()
-                        .and_then(|pi| self.paint.inh_scratch.get(pi))
-                        .is_some_and(|h| h.in_cache() || self.paint.inh_mod_of(h).turn != 0)));
+        // Clamp read-only `by_line` blocks during a stationary scrollable retained capture
+        // (`fixed_viewport_box`) to the visible viewport so `±8 vp` overscan stays deferred for
+        // incremental `fill_text` instead of shaping synchronously with `Duration::MAX`.
+        // `fixed_viewport_box` guarantees `early_fallback.is_none() && spec.scroll.is_some()` and
+        // an identity box pose (including `IDENTITY_FALLBACK_POSE` on late close-time fallback), so
+        // `record_captured_text_coverage_impl` narrows `proven_interval` around every unshaped
+        // row and non-scroll, translated, `early_fallback`, cached, turned, and non-capture
+        // subtrees stay unclamped.
+        let clamp_to_capture = open_cap.is_some_and(|cap| {
+            is_input
+                || (cap.fixed_viewport_box
+                    && !(n.vis_flags.cache()
+                        || n.vis.has_layer_affine()
+                        || n.vis.slant != 0.0
+                        || has_presented_3d(&self.scene, n)
+                        || presented_press_scale_xy(&self.scene, n).is_some()
+                        || self.scene.presented(node_id).is_some_and(|pr| {
+                            pr.transform.rotate.is_finite() && pr.transform.rotate.abs() > 1e-6
+                        })
+                        || n.parent()
+                            .and_then(|pi| self.paint.inh_scratch.get(pi))
+                            .is_some_and(|h| h.in_cache() || self.paint.inh_mod_of(h).turn != 0)))
+        });
         if let Some(cap) = open_cap.filter(|_| clamp_to_capture) {
             sh = [
                 sh[0].max(cap.outer_clip_px[1]),
