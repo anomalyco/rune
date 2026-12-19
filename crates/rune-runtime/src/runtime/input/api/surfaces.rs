@@ -107,6 +107,10 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         core_mut pub fn set_safe_area(&mut self, insets: [f32; 4]);
+        /// Safe-area insets in logical points, in `[top, right, bottom, left]` order, matching
+        /// [`Cx::safe_area`](crate::Cx::safe_area): the host override from
+        /// [`Self::set_safe_area`], else browser insets on the web, else `[0.0; 4]`.
+        core pub fn safe_area(&self) -> [f32; 4];
         /// Sets the bottom overlap of an on-screen software keyboard in logical points reported by
         /// [`Cx::keyboard_inset`](crate::Cx::keyboard_inset) (for example, Android
         /// `WindowInsets.Type.ime()` under `adjustNothing` or iOS `keyboardLayoutGuide`).
