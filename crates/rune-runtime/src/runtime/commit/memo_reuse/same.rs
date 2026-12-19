@@ -600,7 +600,7 @@ fn same_app_drop(
 
 #[path = "same/handlers.rs"]
 #[doc(hidden)] pub mod handlers;
-use handlers::same_handlers;
+pub(crate) use handlers::same_handlers;
 
 /// Exhaustively checks that `el` has not been mutated by builders after `Built::placeholder`
 /// returned it (apart from `key` and `virtual_mount`, which flattening handles explicitly).
