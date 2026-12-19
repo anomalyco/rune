@@ -11,6 +11,7 @@ pub use hoist::{
 
 use super::super::variant;
 use super::super::{Instance, Kind, shader_consts, unpack_clip_radii};
+use crate::upload::occlude::all_instance_floats_finite;
 
 /// Most runs a non-Vulkan span is split into (`few_pipeline_runs`), and fewest instances per run.
 pub const MAX_RUNS: usize = 64;
@@ -210,13 +211,10 @@ fn is_exact_int_coord(v: f32) -> bool {
 /// (`fade == [0; 4]`) — eligible for `rect_fast.wgsl`.
 #[inline]
 pub fn is_fast_rect(inst: &Instance) -> bool {
-    if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] {
+    if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] || !all_instance_floats_finite(inst) {
         return false;
     }
-    if !inst.radii.iter().all(|&r| r.is_finite() && r >= 0.0) {
-        return false;
-    }
-    if !inst.uv.iter().all(|&v| v.is_finite()) {
+    if !inst.radii.iter().all(|&r| r >= 0.0) {
         return false;
     }
     // Reject slanted rects (`uv[2] == 0 && uv[3] < 0`) and per-side borders (`uv != 0 && uv[2] >= 0`).
@@ -224,15 +222,7 @@ pub fn is_fast_rect(inst: &Instance) -> bool {
     if inst.uv != [0.0; 4] && inst.uv[2] >= 0.0 {
         return false;
     }
-    inst.rect.iter().all(|&v| v.is_finite())
-        && inst.rect[2] >= 0.0
-        && inst.rect[3] >= 0.0
-        && inst.fill.iter().all(|&v| v.is_finite())
-        && inst.border.iter().all(|&v| v.is_finite())
-        && inst.params.iter().all(|&v| v.is_finite())
-        && inst.params[0] >= 0.0
-        && inst.params[2] >= 0.0
-        && inst.clip.iter().all(|&v| v.is_finite())
+    inst.rect[2] >= 0.0 && inst.rect[3] >= 0.0 && inst.params[0] >= 0.0 && inst.params[2] >= 0.0
 }
 
 /// Tail check for [`is_opaque_flat_rect`] assuming [`is_fast_rect`] already holds.

@@ -240,6 +240,7 @@ fn ref_diff_with_hashes(
     let (mut spans, mut written) = (0u64, 0u64);
     let shared_blocks = new_blocks.min(hashes.len());
     hashes.resize(new_blocks, BlockDigest::ZERO);
+    let mut first_changed: Option<usize> = None;
     let mut open: Option<std::ops::Range<usize>> = None;
     for b in 0..new_blocks {
         let start = b * BLOCK;
@@ -254,6 +255,9 @@ fn ref_diff_with_hashes(
                 });
             }
             continue;
+        }
+        if first_changed.is_none() {
+            first_changed = Some(start);
         }
         let batch_hash = hash_block_batch(&next[start..end]);
         if b >= shared_blocks || hashes[b].batch != batch_hash {
@@ -282,7 +286,12 @@ fn ref_diff_with_hashes(
         });
     }
     let cap = scratch.capacity();
-    (DiffOutcome::full(changed, rebatch, spans, written), writes, hashes, cap)
+    let shared = next.len().min(prev.len());
+    let mut outcome = DiffOutcome::full(changed, rebatch, spans, written);
+    outcome.first_changed = first_changed
+        .map(|fc| fc.min(shared))
+        .or_else(|| (next.len() != prev.len()).then_some(shared));
+    (outcome, writes, hashes, cap)
 }
 
 fn assert_shadow_and_hash_parity(

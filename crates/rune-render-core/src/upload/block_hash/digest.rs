@@ -3,7 +3,7 @@
 use rune_staging::Staging;
 
 use super::super::image_fast::{self, SpanImageScan};
-use super::super::{INSTANCE_WORDS, Instance, Kind, RunKind};
+use super::super::{Instance, Kind, RunKind};
 use super::{BLOCK, DiffOutcome};
 
 /// 128-bit content hash plus 64-bit batch-key hash for one [`BLOCK`]-sized slice of instances.
@@ -21,7 +21,7 @@ impl BlockDigest {
 
 const _: () = {
     assert!(std::mem::size_of::<BlockDigest>() == 24);
-    assert!(INSTANCE_WORDS % 4 == 0);
+    assert!(std::mem::size_of::<Instance>() % 32 == 0);
 };
 
 #[inline]
@@ -30,10 +30,19 @@ fn mix64(mut x: u64, k: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 /// 128-bit content digest over `block`'s raw bytes and length.
 ///
-/// Reads `u32` words (matching `Instance`'s 4-byte alignment) so any validly aligned
-/// `&[Instance]` hashes with zero `unsafe`.
+/// Casts to 1-byte-aligned `[u8; 32]` chunks (`size_of::<Instance>() == 128`, 4-byte aligned) and
+/// accumulates four independent `u64` multiply-xor-rotate lanes with zero `unsafe`.
 pub fn hash_block_bytes(block: &[Instance]) -> [u64; 2] {
     const K0: u64 = 0x9E37_79B9_7F4A_7C15;
     const K1: u64 = 0xBF58_476D_1CE4_E5B9;
@@ -43,20 +52,32 @@ pub fn hash_block_bytes(block: &[Instance]) -> [u64; 2] {
     let len = block.len() as u64;
     let mut h0 = len.wrapping_mul(K0) ^ 0x243F_6A88_85A3_08D3;
     let mut h1 = len.wrapping_mul(K1) ^ 0x1319_8A2E_0370_7344;
+    let mut h2 = len.wrapping_mul(K2) ^ 0xA409_3822_299F_31D0;
+    let mut h3 = len.wrapping_mul(K3) ^ 0x082E_FA98_EC4E_6C89;
 
-    let words = bytemuck::cast_slice::<Instance, [u32; INSTANCE_WORDS]>(block);
-    for inst in words {
-        for &[a, b, c, d] in inst.as_chunks::<4>().0 {
-            let w0 = u64::from(a) | (u64::from(b) << 32);
-            let w1 = u64::from(c) | (u64::from(d) << 32);
-            h0 = mix64(h0 ^ w0.wrapping_mul(K2), K0).rotate_left(27).wrapping_add(h1);
-            h1 = mix64(h1 ^ w1.wrapping_mul(K3), K1).rotate_left(31).wrapping_add(h0);
-        }
+    for chunk in bytemuck::cast_slice::<Instance, [u8; 32]>(block) {
+        let &[b0, b1, b2, b3] = bytemuck::cast_ref::<[u8; 32], [[u8; 8]; 4]>(chunk);
+        h0 = (h0 ^ u64::from_ne_bytes(b0)).wrapping_mul(K0).rotate_left(27);
+        h1 = (h1 ^ u64::from_ne_bytes(b1)).wrapping_mul(K1).rotate_left(31);
+        h2 = (h2 ^ u64::from_ne_bytes(b2)).wrapping_mul(K2).rotate_left(29);
+        h3 = (h3 ^ u64::from_ne_bytes(b3)).wrapping_mul(K3).rotate_left(33);
     }
 
-    h0 = mix64(h0 ^ h1.rotate_left(29), K2);
-    h1 = mix64(h1 ^ h0.rotate_left(33), K3);
-    [h0, h1]
+    let m0 = splitmix64(h0);
+    let m1 = splitmix64(h1);
+    let m2 = splitmix64(h2);
+    let m3 = splitmix64(h3);
+    let lo = splitmix64(
+        m0 ^ m1.rotate_left(17) ^ m2.rotate_left(31) ^ m3.rotate_left(47) ^ len.wrapping_mul(K2),
+    );
+    let hi = splitmix64(
+        m0.wrapping_add(m1.rotate_left(13))
+            .wrapping_add(m2.rotate_left(29))
+            .wrapping_add(m3.rotate_left(43))
+            ^ lo
+            ^ len.wrapping_mul(K3),
+    );
+    [lo, hi]
 }
 
 /// Computes the 64-bit batch-key digest for `block` while simultaneously recording the exact
@@ -130,6 +151,7 @@ fn diff_with_hashes_dyn(
     let (mut spans, mut written) = (0u64, 0u64);
     let shared_blocks = new_blocks.min(hashes.len());
     hashes.resize(new_blocks, BlockDigest::ZERO);
+    let mut first_changed: Option<usize> = None;
     let mut open: Option<(std::ops::Range<usize>, SpanImageScan)> = None;
     for (b, (block, slot)) in instances.chunks(BLOCK).zip(hashes.iter_mut()).enumerate() {
         let start = b * BLOCK;
@@ -142,6 +164,9 @@ fn diff_with_hashes_dyn(
                 image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, write_span);
             }
             continue;
+        }
+        if first_changed.is_none() {
+            first_changed = Some(start);
         }
         let (batch_hash, block_scan) = hash_block_batch_and_images(block);
         if b >= shared_blocks || slot.batch != batch_hash { rebatch = true; }
@@ -166,7 +191,12 @@ fn diff_with_hashes_dyn(
         written += span.len() as u64;
         image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, write_span);
     }
-    DiffOutcome::full(changed, rebatch, spans, written)
+    let shared = instances.len().min(prev_gpu_len);
+    let mut outcome = DiffOutcome::full(changed, rebatch, spans, written);
+    outcome.first_changed = first_changed
+        .map(|fc| fc.min(shared))
+        .or_else(|| (instances.len() != prev_gpu_len).then_some(shared));
+    outcome
 }
 
 /// Diffs `instances` purely via per-[`BLOCK`] `hashes` (zero `Vec<Instance>` shadow), writing only
