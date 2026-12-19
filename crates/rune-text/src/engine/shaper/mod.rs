@@ -21,7 +21,7 @@ use crate::fonts::collection::{FamilyId, FontCollection};
 use crate::fonts::locale::{Language, Script};
 
 use super::analyze::Analysis;
-use super::ascii_table::{AsciiShapeTable, scan_run_ascii};
+use super::ascii_table::{AsciiShapeTable, PUNCT_VIRTUAL_MASK, PunctSeed, scan_run_ascii};
 use super::shaped::ShapedParagraphBuilder;
 use super::spans::{FlattenedSpans, SpanInput};
 use super::unicode::script_to_opentype;
@@ -76,7 +76,7 @@ pub struct AsciiFontHint {
     pub index: u32,
 }
 
-enum AsciiTableState { Cold(u8), Ready(Arc<AsciiShapeTable>), Ineligible }
+enum AsciiTableState { Cold(u8), Ready(Arc<AsciiShapeTable>, Option<Box<PunctSeed>>), Ineligible }
 
 /// First-party `rune-font` shaper with LRU caches and verified-ASCII fast path.
 pub struct Shaper {
@@ -424,12 +424,15 @@ impl Shaper {
         let face_id = builder.intern_face(selected.into_shaped_face());
 
         let mut build_ascii = false;
+        let mut ensure_punct = false;
         let mut seg_plan = None;
         if let Some(used_mask) = run_ascii_mask {
             let large = run_text.len() >= ASCII_WARMUP_BYTES;
             match self.ascii_cache.get_mut(plan_key) {
-                Some(AsciiTableState::Ready(table)) => {
-                    if table.can_shape_or_punct(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table) {
+                Some(AsciiTableState::Ready(table, punct_seed)) => {
+                    if (used_mask & PUNCT_VIRTUAL_MASK) != 0 && punct_seed.is_some() {
+                        ensure_punct = true;
+                    } else if table.can_shape_or_punct(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table) {
                         let (metrics, upem) = resolve_metrics_in(
                             &mut self.metrics_cache, &blob, face_index, style.font_size, table.normalized_coords(), grew,
                         );
@@ -445,8 +448,7 @@ impl Shaper {
                         );
                         self.ascii_hits += 1;
                         return true;
-                    }
-                    if allow_segmented_ascii && byte_range.len() == char_range.len() {
+                    } else if allow_segmented_ascii && byte_range.len() == char_range.len() {
                         seg_plan = table.plan_segments(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, whole_text);
                     }
                 }
@@ -495,17 +497,29 @@ impl Shaper {
 
         let mut buffer = self.buffer.take().unwrap_or_default();
         if build_ascii {
-            let (built, returned) = AsciiShapeTable::build(
-                blob.data(), face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, buffer,
+            let include_punct = run_ascii_mask.is_some_and(|m| (m & PUNCT_VIRTUAL_MASK) != 0);
+            let (built, returned) = AsciiShapeTable::build_deferred(
+                blob.data(), face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, include_punct, buffer,
             );
             buffer = returned;
             self.ascii_cache.insert(
                 plan_key,
-                built.map_or(AsciiTableState::Ineligible, |t| AsciiTableState::Ready(Arc::from(t))),
+                built.map_or(AsciiTableState::Ineligible, |(t, seed)| AsciiTableState::Ready(Arc::from(t), seed)),
             );
             *grew = true;
+        } else if ensure_punct
+            && let Some(AsciiTableState::Ready(table, punct_seed)) = self.ascii_cache.get_mut(plan_key)
+            && let Some(seed) = punct_seed.take()
+        {
+            table.ensure_punct(
+                &font_ref, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, &seed, &mut buffer,
+            );
+            self.ascii_cache.mark_dirty();
+            *grew = true;
+        }
+        if build_ascii || ensure_punct {
             if let Some(used_mask) = run_ascii_mask {
-                if let Some(AsciiTableState::Ready(t)) = self.ascii_cache.get_mut(plan_key) {
+                if let Some(AsciiTableState::Ready(t, _)) = self.ascii_cache.get_mut(plan_key) {
                     if t.can_shape_or_punct(run_text.as_bytes(), used_mask, analysis.is_plain_ascii, analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table) {
                         let (metrics, upem) = resolve_metrics_in(
                             &mut self.metrics_cache, &blob, face_index, style.font_size, t.normalized_coords(), grew,
@@ -532,7 +546,7 @@ impl Shaper {
         }
 
         if let Some(splan) = seg_plan
-            && let Some(AsciiTableState::Ready(table)) = self.ascii_cache.get_mut(plan_key)
+            && let Some(AsciiTableState::Ready(table, _)) = self.ascii_cache.get_mut(plan_key)
         {
             let seg_ctx = segmented::SegmentedShapeCtx {
                 text,
@@ -612,7 +626,7 @@ impl Shaper {
         let coords = harf_shaper.coords();
         let (metrics, upem) = resolve_metrics_in(&mut self.metrics_cache, &blob, face_index, style.font_size, coords, grew);
         if run_ascii_mask.is_some()
-            && let Some(AsciiTableState::Ready(table)) = self.ascii_cache.get_mut(plan_key)
+            && let Some(AsciiTableState::Ready(table, _)) = self.ascii_cache.get_mut(plan_key)
         {
             self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
         }

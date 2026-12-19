@@ -680,7 +680,7 @@ fn shaper_retained_bytes_gauge_exact_and_skips_walk_when_clean() {
         .entries
         .iter()
         .find_map(|(_, v, _)| match v {
-            super::AsciiTableState::Ready(t) => Some(Arc::clone(t)),
+            super::AsciiTableState::Ready(t, _) => Some(Arc::clone(t)),
             super::AsciiTableState::Cold(_) | super::AsciiTableState::Ineligible => None,
         })
         .expect("CLEAN_GAP under Inter-Regular must build a Ready AsciiShapeTable");
@@ -783,7 +783,7 @@ fn shaper_retained_bytes_gauge_exact_and_skips_walk_when_clean() {
     let cold_bytes = shaper.retained_bytes();
     assert_eq!(shaper.last_reported_bytes, cold_bytes);
 
-    shaper.ascii_cache.insert(pk, super::AsciiTableState::Ready(Arc::clone(&ready_table)));
+    shaper.ascii_cache.insert(pk, super::AsciiTableState::Ready(Arc::clone(&ready_table), None));
     shaper.sync_retained_bytes();
     assert_eq!(take_lru_retained_walks(), 1);
     assert_eq!(shaper.retained_bytes(), cold_bytes + ready_table.heap_bytes());

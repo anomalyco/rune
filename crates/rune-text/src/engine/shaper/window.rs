@@ -350,7 +350,7 @@ impl Shaper {
         };
         if let Some(state) = self.ascii_cache.get_mut(plan_key) {
             return match state {
-                AsciiTableState::Ready(table) => {
+                AsciiTableState::Ready(table, _) => {
                     let table_id = table.id();
                     if narrowed && old_certified.is_some() && table_id == old_certified {
                         debug_assert!(
@@ -408,18 +408,19 @@ impl Shaper {
             return AsciiCert::Rejected;
         };
         let buffer = self.buffer.take().unwrap_or_default();
-        let (built, returned) = super::super::ascii_table::AsciiShapeTable::build(
+        let (built, returned) = super::super::ascii_table::AsciiShapeTable::build_deferred(
             blob_data,
             face_index,
             &harf_shaper,
             plan,
             hb_lang.as_ref(),
             &self.features_scratch,
+            false,
             buffer,
         );
         self.buffer = Some(returned);
-        let certified = match built.as_deref() {
-            Some(t)
+        let certified = match built.as_ref() {
+            Some((t, _))
                 if t.can_shape(old_bytes, old_mask, true, true)
                     && t.can_shape(new_check, new_mask, true, true) =>
             {
@@ -429,7 +430,9 @@ impl Shaper {
         };
         self.ascii_cache.insert(
             plan_key,
-            built.map_or(AsciiTableState::Ineligible, |t| AsciiTableState::Ready(std::sync::Arc::from(t))),
+            built.map_or(AsciiTableState::Ineligible, |(t, seed)| {
+                AsciiTableState::Ready(std::sync::Arc::from(t), seed)
+            }),
         );
         self.sync_retained_bytes();
         certified
