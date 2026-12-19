@@ -15,7 +15,7 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use crate::Waker;
 use crate::machine::Attempt;
 
-pub use super::web_math::wasm_worker::{
+pub use crate::platform::wasm_worker::{
     DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_INIT_DEADLINE_MS, DEFAULT_MAX_BACKOFF_MS,
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_QUEUED,
     DEFAULT_MAX_WASM_BYTES, DEFAULT_REQUEST_DEADLINE_MS, MIN_WASM_BYTES, WASM_MAGIC,
@@ -24,7 +24,7 @@ pub use super::web_math::wasm_worker::{
     decode_request_frame, encode_reply_frame, encode_request_frame, validate_module_url,
     validate_wasm_bytes,
 };
-use super::web_math::wasm_worker::{WorkerEffect, WorkerEvent, WorkerMachine, drive_machine};
+use crate::platform::wasm_worker::{WorkerEffect, WorkerEvent, WorkerMachine, drive_machine};
 
 #[wasm_bindgen(module = "/src/platform/web/wasm_worker.js")]
 extern "C" {
@@ -211,8 +211,18 @@ impl WasmWorker {
     }
 
     /// Registers a Rune [`Waker`] called whenever a worker request completes.
+    ///
+    /// Ignored once the worker has been terminated.
     pub fn set_waker(&self, waker: Waker) {
-        self.inner.borrow_mut().waker = Some(waker);
+        let prev = {
+            let mut st = self.inner.borrow_mut();
+            if st.machine.is_disposed() {
+                Some(waker)
+            } else {
+                st.waker.replace(waker)
+            }
+        };
+        drop(prev);
     }
 
     /// Current lifecycle status of this worker host.
@@ -246,6 +256,9 @@ impl WasmWorker {
     /// in-flight fetch, cancels timers, and fails pending requests with [`WasmWorkerError::Disposed`].
     pub fn terminate(&self) {
         drive(&self.inner, WorkerEvent::Dispose);
+        // Clear after draining Dispose completions so pending callers using the worker waker still wake.
+        let prev = self.inner.borrow_mut().waker.take();
+        drop(prev);
     }
 }
 

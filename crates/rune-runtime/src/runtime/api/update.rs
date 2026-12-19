@@ -143,6 +143,7 @@ impl<S: 'static> Runtime<S> {
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn update_inner(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool, ordered: bool) -> (bool, Option<std::num::NonZeroU64>) {
         let out = self.with_scoped_driver(|core, app| {
+            let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Update);
             let (mut one, stall) = core.begin_update(app);
             if core.panic_recovery_enabled() {
                 let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());

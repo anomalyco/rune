@@ -708,6 +708,7 @@ impl RuntimeCore {
         if self.is_panicked() {
             return Some(false);
         }
+        let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Poll);
         if !self.panic_recovery_enabled() {
             let changed = crate::runtime::tooling_hooks::timed("poll", || app.poll(clock, one));
             return Some(self.frame.record_poll(changed));
@@ -730,6 +731,7 @@ impl RuntimeCore {
         out: &mut Tx,
         f: impl FnOnce(&mut Self, &mut dyn AppDriver, &mut Tx),
     ) -> bool {
+        let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         if !self.panic_recovery_enabled() {
             f(self, app, out);
             return true;

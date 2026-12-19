@@ -153,6 +153,7 @@ use virtual_list::items_stub as virtual_items;
 #[path = "runtime/virtual_list/stub.rs"]
 #[doc(hidden)] pub mod virtual_list;
 #[doc(hidden)] pub mod visible;
+#[doc(hidden)] pub mod watchdog;
 #[doc(hidden)] pub mod web;
 #[doc(hidden)] pub mod window_requests;
 #[doc(hidden)] pub mod zoom;

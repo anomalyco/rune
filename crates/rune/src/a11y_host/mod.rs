@@ -6,6 +6,9 @@ pub use rune_host::a11y_host::*;
 #[cfg(test)]
 #[path = "unix_tests.rs"]
 mod unix_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "a11y-tree"))]
+#[path = "worker_tests.rs"]
+mod worker_tests;
 #[cfg(test)]
 #[cfg(any(all(feature = "accessibility", target_os = "macos"), test))]
 #[doc(hidden)]

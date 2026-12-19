@@ -85,6 +85,67 @@ impl<T> Reply<T> {
         drop(wake);
         result
     }
+
+    /// Marks the paired job as accepted by its scheduler and fires any deferred wake if a result
+    /// already landed while submission was still in flight.
+    #[doc(hidden)]
+    pub fn mark_submitted(&self) {
+        let wake = {
+            let mut slot = lock_unpoisoned(&self.inner);
+            slot.submitted = true;
+            if matches!(slot.state, State::Ready(_)) {
+                slot.wake.take()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            catch_unwind(AssertUnwindSafe(|| wake())).ok();
+        }
+    }
+}
+
+/// Internal one-shot sender half for a [`Reply`], used by workspace crates such as `rune`'s
+/// `ComputeModule`. Dropping without calling [`Self::send`] settles the reply with
+/// [`ReplyError::Disconnected`].
+#[doc(hidden)]
+pub struct ReplySender<T> {
+    guard: JobGuard<T>,
+}
+
+impl<T> ReplySender<T> {
+    /// Delivers `value` to the paired [`Reply`] and invokes its waker if still alive.
+    pub fn send(self, value: T) {
+        self.guard.deliver(Ok(value));
+    }
+}
+
+impl<T> fmt::Debug for ReplySender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplySender")
+            .field("delivered", &self.guard.delivered)
+            .finish()
+    }
+}
+
+/// Creates a paired one-shot sender and [`Reply`] starting in the unsubmitted state.
+///
+/// Callers must call [`Reply::mark_submitted`] once scheduling succeeds so that dropping the
+/// sender on a failed submission never triggers a spurious wake.
+#[doc(hidden)]
+pub fn reply_channel<T>(wake: Option<Waker>) -> (ReplySender<T>, Reply<T>) {
+    let inner = Arc::new(Mutex::new(Slot {
+        state: State::Pending,
+        submitted: false,
+        wake,
+    }));
+    let sender = ReplySender {
+        guard: JobGuard {
+            inner: Arc::clone(&inner),
+            delivered: false,
+        },
+    };
+    (sender, Reply { inner })
 }
 
 impl<T> fmt::Debug for Reply<T> {
@@ -188,19 +249,9 @@ pub fn spawn_reply<'a, T: Send + 'static>(
         };
         guard.deliver(result);
     })?;
-    let wake = {
-        let mut slot = lock_unpoisoned(&inner);
-        slot.submitted = true;
-        if matches!(slot.state, State::Ready(_)) {
-            slot.wake.take()
-        } else {
-            None
-        }
-    };
-    if let Some(wake) = wake {
-        catch_unwind(AssertUnwindSafe(|| wake())).ok();
-    }
-    Ok(Reply { inner })
+    let reply = Reply { inner };
+    reply.mark_submitted();
+    Ok(reply)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

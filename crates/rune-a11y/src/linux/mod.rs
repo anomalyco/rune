@@ -7,6 +7,7 @@ mod adapter;
 mod bus;
 mod collection;
 mod context;
+mod handler;
 mod hypertext;
 mod interfaces;
 mod node;
@@ -28,4 +29,4 @@ mod node_tests;
 #[cfg(test)]
 mod table_tests;
 
-pub use adapter::Adapter;
+pub use adapter::{Adapter, PendingMessages};

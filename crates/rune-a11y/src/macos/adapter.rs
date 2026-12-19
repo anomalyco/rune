@@ -25,7 +25,7 @@ use crate::{
 
 use super::context::{ActionHandlerNoMut, ActionHandlerWrapper, Context};
 use super::retained_array;
-use super::event::{EventGenerator, QueuedEvents, focus_event};
+use super::event::{EventGenerator, MacEventSpec, QueuedEvents, focus_event};
 use super::node::view_point_from_ns_point;
 use super::roles::can_be_focused;
 
@@ -282,6 +282,81 @@ impl Adapter {
     pub fn raise_events(events: QueuedEvents) {
         let _guard = InternalNotificationGuard::enter();
         events.raise();
+    }
+
+    /// Returns whether the host view is currently marked as holding keyboard focus.
+    #[inline]
+    pub fn is_view_focused(&self) -> bool {
+        self.is_view_focused
+    }
+
+    /// Clones the active context's canonical `SharedA11yTree`, or `None` when inactive/placeholder.
+    #[inline]
+    pub fn active_shared_tree(&self) -> Option<SharedA11yTree> {
+        match &self.state {
+            State::Active(context) => Some(context.tree.clone()),
+            State::Inactive { .. } | State::Placeholder { .. } => None,
+        }
+    }
+
+    /// Records the latest host-view focus flag on the adapter without locking `SharedA11yTree`
+    /// when the off-thread worker owns active `SharedA11yTree` focus diffs.
+    pub fn set_view_focused(&mut self, is_focused: bool) {
+        self.is_view_focused = is_focused;
+        match &mut self.state {
+            State::Inactive { is_view_focused, .. }
+            | State::Placeholder { is_view_focused, .. } => {
+                *is_view_focused = is_focused;
+            }
+            State::Active(_) => {}
+        }
+    }
+
+    /// Promotes `Placeholder -> Active` on the main thread by adopting a `SharedA11yTree`
+    /// populated off-thread, returning the initial focus notification and retired placeholder
+    /// context to raise/drop outside adapter borrows.
+    pub fn promote_shared_tree(&mut self, shared: SharedA11yTree) -> Option<QueuedEvents> {
+        let (view, action_handler) = match &self.state {
+            State::Placeholder {
+                placeholder_context,
+                action_handler,
+                ..
+            } => (placeholder_context.view.clone(), Rc::clone(action_handler)),
+            State::Inactive { .. } | State::Active(_) => return None,
+        };
+        let context = Context::with_shared_tree(
+            view,
+            shared,
+            action_handler,
+            Arc::clone(&self.last_ax_query_ms),
+        );
+        let events = context
+            .read_tree()
+            .focus()
+            .map(|node| vec![focus_event(node.id())])
+            .unwrap_or_default();
+        let prev = std::mem::replace(&mut self.state, State::Active(Rc::clone(&context)));
+        let retired = match prev {
+            State::Placeholder {
+                placeholder_context,
+                ..
+            } => DeactivatedContext::new(placeholder_context),
+            _ => unreachable!(),
+        };
+        Some(QueuedEvents::with_retired(context, events, retired))
+    }
+
+    /// Binds off-thread `MacEventSpec` descriptors to the active main-thread context for posting
+    /// via [`Self::raise_events`]. Returns `None` when inactive, placeholder, or empty.
+    pub fn wrap_event_specs(
+        &self,
+        specs: impl IntoIterator<Item = MacEventSpec>,
+    ) -> Option<QueuedEvents> {
+        let State::Active(context) = &self.state else {
+            return None;
+        };
+        let events: Vec<_> = specs.into_iter().map(|spec| spec.0).collect();
+        (!events.is_empty()).then(|| QueuedEvents::new(Rc::clone(context), events))
     }
 
     /// Applies `update_factory()` when active (or promotes `Placeholder -> Active`).

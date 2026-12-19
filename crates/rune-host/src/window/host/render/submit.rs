@@ -138,7 +138,7 @@ use super::*;
     profile.mark_submitted();
     crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
     *encoded = crate::frame::encoded::stamp_encoded(&mut host.frame_reports, renderer);
-    let mut present_stage = StageGuard::enter(FrameStage::Present);
+    let (mut present_stage, present_wd) = (StageGuard::enter(FrameStage::Present), crate::watchdog::enter_present());
     l.window.pre_present_notify();
     #[cfg(target_os = "macos")]
     {
@@ -306,7 +306,7 @@ use super::*;
     )))]
     gpu.queue.present(frame);
     if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
-    present_stage.end();
+    present_stage.end(); drop(present_wd);
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();
     *present_returned = host.frame_reports.stamp();

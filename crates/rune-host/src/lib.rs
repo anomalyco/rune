@@ -73,6 +73,8 @@ pub mod quit;
 pub mod render;
 pub mod text;
 #[doc(hidden)]
+pub mod watchdog;
+#[doc(hidden)]
 pub mod web_image;
 pub mod window;
 

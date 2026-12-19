@@ -681,7 +681,7 @@ impl RuntimeCore {
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         if !pruned { self.prune_text_selection(); }
         self.flush_pending_panic_hook(app);
-        budget.end(self.commit.watch.cause);
+        budget.end(self.commit.watch.cause, self.window_key());
     }
 
     /// Settles `measured`'s layout reads, then re-measures (up to 4 times) while a requested

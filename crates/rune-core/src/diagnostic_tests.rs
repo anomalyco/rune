@@ -32,6 +32,7 @@ fn code_severity_and_subsystem_as_str_are_stable_and_unique() {
     assert_eq!(DiagnosticSubsystem::Shader.as_str(), "shader");
     assert_eq!(DiagnosticSubsystem::Overlay.as_str(), "overlay");
     assert_eq!(DiagnosticSubsystem::Image.as_str(), "image");
+    assert_eq!(DiagnosticSubsystem::Runtime.as_str(), "runtime");
 
     assert_eq!(DiagnosticSeverity::Degraded.to_string(), "degraded");
     assert_eq!(DiagnosticSeverity::Error.to_string(), "error");
@@ -41,6 +42,7 @@ fn code_severity_and_subsystem_as_str_are_stable_and_unique() {
     assert_eq!(DiagnosticSubsystem::Shader.to_string(), "shader");
     assert_eq!(DiagnosticSubsystem::Overlay.to_string(), "overlay");
     assert_eq!(DiagnosticSubsystem::Image.to_string(), "image");
+    assert_eq!(DiagnosticSubsystem::Runtime.to_string(), "runtime");
 
     let codes = [
         (DiagnosticCode::GpuBackendFeatureMissing, Some(DiagnosticSubsystem::Gpu)),
@@ -77,6 +79,9 @@ fn code_severity_and_subsystem_as_str_are_stable_and_unique() {
         (DiagnosticCode::ImagePixelUpdateDropped, Some(DiagnosticSubsystem::Image)),
         (DiagnosticCode::ImageCursorRejected, Some(DiagnosticSubsystem::Image)),
         (DiagnosticCode::ImageFontLoadFailed, Some(DiagnosticSubsystem::Image)),
+        (DiagnosticCode::CommitOverBudget, Some(DiagnosticSubsystem::Runtime)),
+        (DiagnosticCode::UiStalled, Some(DiagnosticSubsystem::Runtime)),
+        (DiagnosticCode::UiResumed, Some(DiagnosticSubsystem::Runtime)),
         (DiagnosticCode::DiagnosticsMuted, None),
     ];
     let mut names = crate::HashSet::default();
@@ -598,4 +603,32 @@ fn listener_epoch_advances_on_new_taps_hooks_and_resets() {
 
     drop(guard2);
     drop(guard1);
+}
+
+#[test]
+fn runtime_stall_and_resume_are_discrete_and_reset_per_episode() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
+    let (seen, _guard) = collect_current_thread();
+
+    for _ in 0..(MAX_DISTINCT_PER_CODE + 4) {
+        emit(
+            DiagnosticSubsystem::Runtime,
+            DiagnosticSeverity::Error,
+            DiagnosticCode::UiStalled,
+            Some("main"),
+            "stalled",
+        );
+        emit(
+            DiagnosticSubsystem::Runtime,
+            DiagnosticSeverity::Degraded,
+            DiagnosticCode::UiResumed,
+            Some("main"),
+            "resumed",
+        );
+        reset_code_for_window(DiagnosticCode::UiStalled, Some("main"));
+        reset_code_for_window(DiagnosticCode::UiResumed, Some("main"));
+    }
+    let list = lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 2 * (MAX_DISTINCT_PER_CODE + 4));
+    assert!(list.iter().all(|d| d.code() != DiagnosticCode::DiagnosticsMuted));
 }

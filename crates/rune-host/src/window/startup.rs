@@ -251,6 +251,7 @@ impl Windows {
     /// immediately rather than hanging.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn guard(&mut self, event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
+        let _wd_turn = crate::watchdog::enter_turn();
         if self.panic.is_panicking() {
             return;
         }
@@ -269,6 +270,7 @@ impl Windows {
     #[cfg(not(target_os = "macos"))]
     #[inline(always)]
     #[doc(hidden)] pub fn guard(&mut self, _event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
+        let _wd_turn = crate::watchdog::enter_turn();
         f(self);
     }
     /// Drains and rejects any queued window/shared-window opens while exiting or running quit
