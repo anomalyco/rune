@@ -461,9 +461,17 @@ pub fn css_clip_path_with_rounded(
     let Some(inset) = format_inset_rounded(clip_w, clip_h, rc) else {
         return css_clip_path(clip_w, clip_h, cutouts, plan);
     };
+    let has_rounded_cutout = cutouts.iter().any(|c| c.radii.iter().any(|&r| r > 0.5));
     match plan {
         MaskPlan::None => Some(inset),
-        MaskPlan::FullyOccluded => Some("inset(50%)".into()),
+        // `plan_mask` collapses overlapping cutouts using their bounding boxes; when any cutout
+        // is rounded and no single cutout covers `rc`, fall through to rounded scanline subtraction
+        // so visible corner crescents are not hidden prematurely.
+        MaskPlan::FullyOccluded
+            if !has_rounded_cutout || cutouts.iter().any(|c| rounded_rect_contains(c, rc)) =>
+        {
+            Some("inset(50%)".into())
+        }
         MaskPlan::EvenOddCutouts if cutouts.iter().any(|c| rounded_rect_contains(c, rc)) => {
             Some("inset(50%)".into())
         }
@@ -475,8 +483,8 @@ pub fn css_clip_path_with_rounded(
             }
             Some(format!("path(evenodd, '{path}')"))
         }
-        MaskPlan::EvenOddCutouts | MaskPlan::DisjointVisibleRects(_) => {
-            let clipped = if cutouts.iter().any(|c| c.radii.iter().any(|&r| r > 0.5)) {
+        MaskPlan::FullyOccluded | MaskPlan::EvenOddCutouts | MaskPlan::DisjointVisibleRects(_) => {
+            let clipped = if has_rounded_cutout {
                 subtract_rounded_from_rounded(clip_w, clip_h, rc, cutouts)
             } else {
                 None
@@ -484,6 +492,7 @@ pub fn css_clip_path_with_rounded(
             .unwrap_or_else(|| {
                 let owned;
                 let visible = match plan {
+                    MaskPlan::FullyOccluded => return Vec::new(),
                     MaskPlan::DisjointVisibleRects(v) => v.as_slice(),
                     _ => {
                         owned = subtract_rects([0.0, 0.0, clip_w, clip_h], cutouts);

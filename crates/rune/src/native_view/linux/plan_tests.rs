@@ -772,4 +772,80 @@ fn x11_rounded_clip_enforces_strict_yx_banding_and_clamps_above_i16_max() {
         .unwrap();
     assert_eq!(collapsed, vec![X11ShapeRect::new(0, 0, i16::MAX as u16, 200)]);
     assert_strict_yx_banded(&collapsed);
+
+    // Small radii (<= 0.5) and radius-1 cards whose scanlines collapse to the full rectangle still
+    // route through `YxBandBuilder` for strict YX-banding and `0..=i16::MAX` endpoint clamping.
+    let max_u16 = i16::MAX as u16;
+    for r in [0.4_f32, 1.0_f32] {
+        let small_card = NativeViewRoundedClip { rect: [0.0, 0.0, 200.0, 200.0], radii: [r; 4] };
+        let occ_draw = make_draw(
+            &slot,
+            [0.0, 0.0, 200.0, 200.0],
+            None,
+            0.0,
+            false,
+            vec![occ([50.0, 50.0, 20.0, 20.0])],
+        )
+        .with_rounded_clip(Some(small_card));
+        let X11SlotPlan::Visible(small_st) = plan_x11_slot(&occ_draw, full) else {
+            panic!("expected visible slot for radius {r}");
+        };
+        let small_rects = small_st.clip_shape.as_deref().expect("occluded small-radius shape");
+        assert_strict_yx_banded(small_rects);
+        assert_eq!(
+            small_rects,
+            &[
+                X11ShapeRect::new(0, 0, 200, 50),
+                X11ShapeRect::new(0, 50, 50, 20),
+                X11ShapeRect::new(70, 50, 130, 20),
+                X11ShapeRect::new(0, 70, 200, 130),
+            ]
+        );
+        assert_eq!(
+            apply_x11_rounded_clip(X11Rect::new(0, 0, 200, 200), Some(small_card), None),
+            None
+        );
+
+        let huge_small =
+            NativeViewRoundedClip { rect: [0.0, 0.0, 40_000.0, 40_000.0], radii: [r; 4] };
+        let huge_occ_draw = make_draw(
+            &slot,
+            [0.0, 0.0, 40_000.0, 40_000.0],
+            None,
+            0.0,
+            false,
+            vec![occ([50.0, 50.0, 20.0, 20.0])],
+        )
+        .with_rounded_clip(Some(huge_small));
+        let X11SlotPlan::Visible(huge_st) = plan_x11_slot(&huge_occ_draw, full) else {
+            panic!("expected visible huge slot for radius {r}");
+        };
+        let huge_occ_rects = huge_st.clip_shape.as_deref().expect("clamped huge shape");
+        assert_strict_yx_banded(huge_occ_rects);
+        assert_eq!(
+            huge_occ_rects,
+            &[
+                X11ShapeRect::new(0, 0, max_u16, 50),
+                X11ShapeRect::new(0, 50, 50, 20),
+                X11ShapeRect::new(70, 50, max_u16 - 70, 20),
+                X11ShapeRect::new(0, 70, max_u16, max_u16 - 70),
+            ]
+        );
+        assert_eq!(
+            apply_x11_rounded_clip(huge, Some(huge_small), None),
+            Some(vec![X11ShapeRect::new(0, 0, max_u16, max_u16)])
+        );
+
+        // Empty, negative, and `>= i16::MAX` base rects are discarded rather than emitted raw.
+        let dirty_base = vec![
+            X11ShapeRect::new(0, 0, 0, 10),
+            X11ShapeRect::new(-10, -10, 5, 5),
+            X11ShapeRect::new(i16::MAX, 0, 50, 10),
+            X11ShapeRect::new(0, i16::MAX, 10, 50),
+        ];
+        assert_eq!(
+            apply_x11_rounded_clip(huge, Some(huge_small), Some(dirty_base)).as_deref(),
+            Some(&[][..])
+        );
+    }
 }

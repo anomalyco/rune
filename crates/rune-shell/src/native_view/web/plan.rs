@@ -280,7 +280,6 @@ impl WebSlotPlan {
         let under = allow_under && draw.placement == NativeViewPlacement::Under;
         let cutouts = clip_cutouts_from_draw(unshifted_clip, &draw.occluders, scale);
         let mask_plan = plan_mask(unshifted_clip[2], unshifted_clip[3], &cutouts);
-        let fully_occluded = matches!(mask_plan, MaskPlan::FullyOccluded);
         let rounded_clip = rounded_clip_from_draw(unshifted_clip, draw.rounded_clip, scale);
         // Under-hosted views skip occluder cutouts (the canvas composites above them) but keep
         // enclosing rounded ancestor clips; the hit-shield mirrors them for pointer routing.
@@ -296,6 +295,11 @@ impl WebSlotPlan {
                 &mask_plan,
                 rounded_clip.as_ref(),
             )
+        };
+        let fully_occluded = if under {
+            matches!(mask_plan, MaskPlan::FullyOccluded)
+        } else {
+            clip_path.as_deref() == Some("inset(50%)")
         };
         let half_inner = inner_frame[2].min(inner_frame[3]) * 0.5;
         let radius = round2(raw_radius.clamp(0.0, half_inner.max(0.0)));

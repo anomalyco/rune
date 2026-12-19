@@ -82,63 +82,10 @@ impl YxBandBuilder {
     }
 }
 
-/// Applies an enclosing `rounded_clip` to `clip_win`'s `clip_shape` in `clip_rect`-local physical
-/// pixels, emitting strict non-overlapping YX-banded rectangles clipped to `0..=i16::MAX`.
-///
-/// Returns `None` when the resulting shape stays the full rectangle `[0, 0, clip_rect.w, clip_rect.h]`,
-/// `Some(empty)` when no pixels remain visible within `0..=i16::MAX` (or intersecting with
-/// `base_shape` exceeds [`MAX_SHAPE_RECTS`], signalling the caller to hide the slot rather than
-/// misclipping), and `Some(rects)` otherwise.
-#[doc(hidden)]
-pub fn apply_x11_rounded_clip(
-    clip_rect: X11Rect,
-    rounded_clip: Option<NativeViewRoundedClip>,
-    base_shape: Option<Vec<X11ShapeRect>>,
-) -> Option<Vec<X11ShapeRect>> {
-    let Some(rc) = rounded_clip else {
-        return base_shape;
-    };
-    if clip_rect.is_empty() || !rc.rect.iter().all(|v| v.is_finite()) {
-        return base_shape;
-    }
-    let r = edge_rounded_rect(rc.rect);
-    if r.is_empty() {
-        return base_shape;
-    }
-    let cw = clip_rect.w.min(i32::from(u16::MAX));
-    let ch = clip_rect.h.min(i32::from(u16::MAX));
-    let rx = r.x.saturating_sub(clip_rect.x);
-    let ry = r.y.saturating_sub(clip_rect.y);
-    let raw_r = rc.radii.map(|v| {
-        if v.is_finite() && v > 0.0 {
-            f64::from(v)
-        } else {
-            0.0
-        }
-    });
-    let radii = normalize_radii(raw_r, f64::from(r.w), f64::from(r.h));
-    if radii.iter().all(|&v| v <= 0.5) {
-        return base_shape;
-    }
-    let bands = rounded_clip_scanline_bands(cw, ch, [rx, ry, r.w, r.h], radii);
-    if bands.is_empty() {
-        return Some(Vec::new());
-    }
-    if bands.len() == 1 && bands[0] == [0, 0, cw, ch] {
-        return base_shape;
-    }
-    let mut builder = YxBandBuilder::default();
-    let Some(rects) = base_shape else {
-        for band in bands {
-            let Some([x0, y0, x1, y1]) = clip_to_shape_bounds(band) else {
-                continue;
-            };
-            if !builder.push_slice(y0, y1, &[(x0, x1)]) {
-                return Some(Vec::new());
-            }
-        }
-        return Some(builder.out);
-    };
+/// Intersects `rects` with sorted, non-overlapping `bands`, clipping every endpoint to
+/// `0..=MAX_SHAPE_COORD`, discarding empty/inverted rects, and returning strict non-overlapping
+/// YX-banded rectangles (or an empty `Vec` if [`MAX_SHAPE_RECTS`] would be exceeded).
+fn band_intersect_rects(bands: &[[i32; 4]], rects: Vec<X11ShapeRect>) -> Vec<X11ShapeRect> {
     let base: Vec<[i32; 4]> = rects
         .into_iter()
         .filter_map(|sr| {
@@ -148,14 +95,15 @@ pub fn apply_x11_rounded_clip(
         })
         .collect();
     if base.is_empty() {
-        return Some(Vec::new());
+        return Vec::new();
     }
+    let mut builder = YxBandBuilder::default();
     let mut band_rects: Vec<[i32; 4]> = Vec::new();
     let mut ys: Vec<i32> = Vec::new();
     let mut spans: Vec<(i32, i32)> = Vec::new();
     // `bands` is already sorted and non-overlapping in `y`, so banding each band independently
     // feeds strictly ascending non-overlapping slices into `builder`.
-    for band in bands {
+    for &band in bands {
         let Some([bx0, by0, bx1, by1]) = clip_to_shape_bounds(band) else {
             continue;
         };
@@ -200,8 +148,77 @@ pub fn apply_x11_rounded_clip(
             }
             spans.truncate(write + 1);
             if !builder.push_slice(y0, y1, &spans) {
-                return Some(Vec::new());
+                return Vec::new();
             }
+        }
+    }
+    builder.out
+}
+
+/// Applies an enclosing `rounded_clip` to `clip_win`'s `clip_shape` in `clip_rect`-local physical
+/// pixels, emitting strict non-overlapping YX-banded rectangles clipped to `0..=i16::MAX`.
+///
+/// Returns `None` when `base_shape` is `None` and the resulting shape stays the full rectangle
+/// `[0, 0, clip_rect.w, clip_rect.h]` within `0..=i16::MAX` (or `rounded_clip` is absent,
+/// non-finite, or empty), `Some(empty)` when no pixels remain visible within `0..=i16::MAX` (or
+/// intersecting with `base_shape` exceeds [`MAX_SHAPE_RECTS`], signalling the caller to hide the
+/// slot rather than misclipping), and `Some(rects)` otherwise.
+#[doc(hidden)]
+pub fn apply_x11_rounded_clip(
+    clip_rect: X11Rect,
+    rounded_clip: Option<NativeViewRoundedClip>,
+    base_shape: Option<Vec<X11ShapeRect>>,
+) -> Option<Vec<X11ShapeRect>> {
+    let normalize_base = |shape: Option<Vec<X11ShapeRect>>| {
+        shape.map(|rects| band_intersect_rects(&[[0, 0, MAX_SHAPE_COORD, MAX_SHAPE_COORD]], rects))
+    };
+    let Some(rc) = rounded_clip else {
+        return normalize_base(base_shape);
+    };
+    if clip_rect.is_empty() || !rc.rect.iter().all(|v| v.is_finite()) {
+        return normalize_base(base_shape);
+    }
+    let r = edge_rounded_rect(rc.rect);
+    if r.is_empty() {
+        return normalize_base(base_shape);
+    }
+    let cw = clip_rect.w.min(i32::from(u16::MAX));
+    let ch = clip_rect.h.min(i32::from(u16::MAX));
+    let rx = r.x.saturating_sub(clip_rect.x);
+    let ry = r.y.saturating_sub(clip_rect.y);
+    let raw_r = rc.radii.map(|v| {
+        if v.is_finite() && v > 0.0 {
+            f64::from(v)
+        } else {
+            0.0
+        }
+    });
+    let radii = normalize_radii(raw_r, f64::from(r.w), f64::from(r.h));
+    let bands = if radii.iter().all(|&v| v <= 0.5) {
+        vec![[0, 0, cw, ch]]
+    } else {
+        rounded_clip_scanline_bands(cw, ch, [rx, ry, r.w, r.h], radii)
+    };
+    if bands.is_empty() {
+        return Some(Vec::new());
+    }
+    if let Some(rects) = base_shape {
+        return Some(band_intersect_rects(&bands, rects));
+    }
+    if bands.len() == 1
+        && bands[0] == [0, 0, cw, ch]
+        && cw <= MAX_SHAPE_COORD
+        && ch <= MAX_SHAPE_COORD
+    {
+        return None;
+    }
+    let mut builder = YxBandBuilder::default();
+    for band in bands {
+        let Some([x0, y0, x1, y1]) = clip_to_shape_bounds(band) else {
+            continue;
+        };
+        if !builder.push_slice(y0, y1, &[(x0, x1)]) {
+            return Some(Vec::new());
         }
     }
     Some(builder.out)
