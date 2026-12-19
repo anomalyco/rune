@@ -44,6 +44,8 @@ const PA_PINNED_STREAM_FLAGS: u32 = PA_STREAM_INTERPOLATE_TIMING
 
 const PA_SEEK_RELATIVE: c_int = 0;
 const PA_OPERATION_RUNNING: c_int = 0;
+const PA_OPERATION_DONE: c_int = 1;
+const PA_OPERATION_CANCELLED: c_int = 2;
 pub(super) const PA_ERR_NODATA: c_int = 16;
 
 const PA_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -175,6 +177,7 @@ struct PinnedInner {
     context_ready: bool,
     stream_ready: bool,
     flush_seq: u64,
+    flush_ok: bool,
     lost: Option<(i32, String)>,
 }
 
@@ -306,11 +309,12 @@ unsafe extern "C" fn stream_write_cb(_s: *mut c_void, _nbytes: usize, userdata: 
     }
 }
 
-unsafe extern "C" fn flush_success_cb(_s: *mut c_void, _success: c_int, userdata: *mut c_void) {
+unsafe extern "C" fn flush_success_cb(_s: *mut c_void, success: c_int, userdata: *mut c_void) {
     // SAFETY: `userdata` is owned until `Drop` clears callbacks and stops the mainloop thread.
     unsafe {
         with_cb_state(userdata, |state| {
             let mut g = lock(&state.mu);
+            g.flush_ok = success != 0;
             g.flush_seq = g.flush_seq.wrapping_add(1);
             drop(g);
             state.cv.notify_all();
@@ -603,15 +607,78 @@ impl PinnedPulseSink {
             .unwrap_or_else(|| SinkError::Lost(pa_strerror(self.api.strerror, code)))
     }
 
-    fn cancel_and_unref_op(&self, op: *mut c_void) {
+    fn cancel_and_unref_op(&self, op: *mut c_void) -> c_int {
         let _ml = self.lock_ml();
         // SAFETY: Mainloop lock is held and `op` is owned exclusively by this call.
         unsafe {
-            if (self.api.operation_get_state)(op) == PA_OPERATION_RUNNING {
+            let state = (self.api.operation_get_state)(op);
+            if state == PA_OPERATION_RUNNING {
                 (self.api.operation_cancel)(op);
             }
             (self.api.operation_unref)(op);
+            state
         }
+    }
+
+    pub(super) fn flush_with_timeout(&mut self, timeout: Duration) -> Result<(), SinkError> {
+        self.check_lost()?;
+        self.state.wake_on_write.store(false, Ordering::Release);
+        let prev_seq = {
+            let mut g = lock(&self.state.mu);
+            g.flush_ok = false;
+            g.flush_seq
+        };
+        let op_res = {
+            let _ml = self.lock_ml();
+            // SAFETY: Mainloop lock is held and `self.state_ptr` outlives the mainloop thread.
+            let raw = unsafe {
+                (self.api.stream_flush)(self.stream, Some(flush_success_cb), self.state_ptr.cast_mut().cast())
+            };
+            if raw.is_null() { Err(self.last_errno_locked()) } else { Ok(raw) }
+        };
+        let op = op_res.map_err(|code| self.lost_or_errno(code))?;
+        let deadline = rune_core::time::now() + timeout;
+        loop {
+            if let Err(err) = self.check_lost() {
+                self.cancel_and_unref_op(op);
+                return Err(err);
+            }
+            let running = {
+                let _ml = self.lock_ml();
+                // SAFETY: Mainloop lock is held and `op` is owned by this call.
+                unsafe { (self.api.operation_get_state)(op) == PA_OPERATION_RUNNING }
+            };
+            if !running || rune_core::time::now() >= deadline {
+                break;
+            }
+            let wait_for = deadline.saturating_duration_since(rune_core::time::now()).min(PA_WAIT_STEP);
+            let g = lock(&self.state.mu);
+            if g.lost.is_none() && g.flush_seq == prev_seq {
+                let _guard = self.state.cv.wait_timeout(g, wait_for).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        let op_state = self.cancel_and_unref_op(op);
+        self.check_lost()?;
+        let (completed, flush_ok) = {
+            let g = lock(&self.state.mu);
+            (g.flush_seq != prev_seq, g.flush_ok)
+        };
+        let msg = match op_state {
+            PA_OPERATION_CANCELLED => "PulseAudio stream flush was cancelled".to_owned(),
+            PA_OPERATION_RUNNING => "PulseAudio stream flush timed out".to_owned(),
+            PA_OPERATION_DONE if completed && flush_ok => {
+                self.last_latency_usec = 0;
+                self.last_full = false;
+                return Ok(());
+            }
+            _ => match completed.then(|| { let _ml = self.lock_ml(); self.last_errno_locked() }) {
+                Some(c) if c != 0 => {
+                    format!("PulseAudio stream flush failed: {}", pa_strerror(self.api.strerror, c))
+                }
+                _ => "PulseAudio stream flush failed".to_owned(),
+            },
+        };
+        Err(SinkError::Lost(msg))
     }
 }
 
@@ -713,42 +780,7 @@ impl SinkDevice for PinnedPulseSink {
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
-        self.check_lost()?;
-        self.state.wake_on_write.store(false, Ordering::Release);
-        let prev_seq = lock(&self.state.mu).flush_seq;
-        let op_res = {
-            let _ml = self.lock_ml();
-            // SAFETY: Mainloop lock is held and `self.state_ptr` outlives the mainloop thread.
-            let raw = unsafe {
-                (self.api.stream_flush)(self.stream, Some(flush_success_cb), self.state_ptr.cast_mut().cast())
-            };
-            if raw.is_null() { Err(self.last_errno_locked()) } else { Ok(raw) }
-        };
-        let op = op_res.map_err(|code| self.lost_or_errno(code))?;
-        let deadline = rune_core::time::now() + PA_OP_TIMEOUT;
-        loop {
-            if let Err(err) = self.check_lost() {
-                self.cancel_and_unref_op(op);
-                return Err(err);
-            }
-            let running = {
-                let _ml = self.lock_ml();
-                // SAFETY: Mainloop lock is held and `op` is owned by this call.
-                unsafe { (self.api.operation_get_state)(op) == PA_OPERATION_RUNNING }
-            };
-            if !running || rune_core::time::now() >= deadline {
-                break;
-            }
-            let wait_for = deadline.saturating_duration_since(rune_core::time::now()).min(PA_WAIT_STEP);
-            let g = lock(&self.state.mu);
-            if g.lost.is_none() && g.flush_seq == prev_seq {
-                let _guard = self.state.cv.wait_timeout(g, wait_for).unwrap_or_else(PoisonError::into_inner);
-            }
-        }
-        self.cancel_and_unref_op(op);
-        self.last_latency_usec = 0;
-        self.last_full = false;
-        self.check_lost()
+        self.flush_with_timeout(PA_OP_TIMEOUT)
     }
 
     fn resume(&mut self) -> Result<(), SinkError> {

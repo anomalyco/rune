@@ -125,11 +125,15 @@ struct DefaultDeviceNotifier {
     default_changed: Arc<AtomicBool>,
     endpoint_available: Arc<AtomicBool>,
     disconnected: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     wake: Arc<OwnedEvent>,
 }
 
 impl NotificationHandler for DefaultDeviceNotifier {
     fn on_device_state_changed(&self, _device_id: Option<&[u16]>, state: DEVICE_STATE) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if state == DEVICE_STATE_ACTIVE {
             if self.disconnected.load(Ordering::Acquire) {
                 self.endpoint_available.store(true, Ordering::Release);
@@ -141,6 +145,9 @@ impl NotificationHandler for DefaultDeviceNotifier {
     }
 
     fn on_device_added(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if self.disconnected.load(Ordering::Acquire) {
             self.endpoint_available.store(true, Ordering::Release);
             signal_event(&self.wake);
@@ -148,13 +155,13 @@ impl NotificationHandler for DefaultDeviceNotifier {
     }
 
     fn on_device_removed(&self, _device_id: Option<&[u16]>) {
-        if !self.disconnected.load(Ordering::Acquire) {
+        if !self.closed.load(Ordering::Acquire) && !self.disconnected.load(Ordering::Acquire) {
             signal_event(&self.wake);
         }
     }
 
     fn on_default_device_changed(&self, flow: EDataFlow, role: ERole) {
-        if !self.follow_default {
+        if self.closed.load(Ordering::Acquire) || !self.follow_default {
             return;
         }
         if flow == eRender && (role == eConsole || role == eMultimedia) {
@@ -173,6 +180,7 @@ pub(super) struct DeviceMonitor {
     default_changed: Arc<AtomicBool>,
     endpoint_available: Arc<AtomicBool>,
     disconnected: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
 }
 
 impl DeviceMonitor {
@@ -182,11 +190,13 @@ impl DeviceMonitor {
         let default_changed = Arc::new(AtomicBool::new(false));
         let endpoint_available = Arc::new(AtomicBool::new(false));
         let disconnected = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
         let notifier_obj = notification_client(DefaultDeviceNotifier {
             follow_default,
             default_changed: default_changed.clone(),
             endpoint_available: endpoint_available.clone(),
             disconnected: disconnected.clone(),
+            closed: closed.clone(),
             wake,
         });
         // SAFETY: Registers a live COM notification client on `enumerator`; unregistered in `Drop`.
@@ -196,7 +206,7 @@ impl DeviceMonitor {
             } else {
                 None
             };
-        Ok(Self { enumerator, notifier, default_changed, endpoint_available, disconnected })
+        Ok(Self { enumerator, notifier, default_changed, endpoint_available, disconnected, closed })
     }
 
     pub(super) fn set_disconnected(&self, disconnected: bool) {
@@ -282,11 +292,16 @@ impl DeviceMonitor {
 
 impl Drop for DeviceMonitor {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         if let Some(notifier) = self.notifier.take() {
             // SAFETY: Unregisters the notification client registered in `DeviceMonitor::new`
-            // before `self.enumerator` and COM tear down.
-            unsafe {
-                self.enumerator.UnregisterEndpointNotificationCallback(&notifier).ok();
+            // before `self.enumerator` and COM tear down. `IMMDeviceEnumerator` does not `AddRef`
+            // the callback, so if unregistration fails, intentionally leak `notifier` (whose
+            // `Arc`s keep `closed` and `wake` alive) so any stray late callback returns `S_OK`
+            // without a use-after-free.
+            if unsafe { self.enumerator.UnregisterEndpointNotificationCallback(&notifier) }.is_err()
+            {
+                std::mem::forget(notifier);
             }
         }
     }

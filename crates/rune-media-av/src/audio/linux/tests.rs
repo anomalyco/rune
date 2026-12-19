@@ -564,6 +564,9 @@ fn missing_optional_strerror_and_alsa_delay_and_flush_failures_format_cleanly() 
     assert_eq!(st.closes, 1);
 }
 
+#[derive(Clone, Copy, Default)]
+enum FakeFlush { #[default] Ok, Fail, Cancelled, Running }
+
 #[derive(Default)]
 struct FakeAsyncPulse {
     ctx_state: c_int,
@@ -576,7 +579,9 @@ struct FakeAsyncPulse {
     last_dev: String,
     last_flags: u32,
     written_bytes: usize,
+    flush_mode: FakeFlush,
     flushes: usize,
+    ops_cancelled: usize,
     ops_unreffed: usize,
     locks: usize,
     unlocks: usize,
@@ -818,12 +823,16 @@ unsafe extern "C" fn fake_astream_flush(
     cb: Option<PaStreamSuccessCb>,
     ud: *mut c_void,
 ) -> *mut c_void {
-    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+    let mode = {
+        let mut g = FAKE_ASYNC.lock().unwrap();
+        let st = g.as_mut().unwrap();
         st.flushes += 1;
-    }
-    if let Some(f) = cb {
+        st.flush_mode
+    };
+    let ok = match mode { FakeFlush::Ok => Some(1), FakeFlush::Fail => Some(0), _ => None };
+    if let (Some(f), Some(ok)) = (cb, ok) {
         // SAFETY: Test invokes flush callback registered by `PinnedPulseSink`.
-        unsafe { f(s, 1, ud) };
+        unsafe { f(s, ok, ud) };
     }
     ASYNC_OP_PTR
 }
@@ -839,9 +848,17 @@ unsafe extern "C" fn fake_astream_unref(_s: *mut c_void) {
     }
 }
 unsafe extern "C" fn fake_aop_get_state(_o: *const c_void) -> c_int {
-    1
+    match FAKE_ASYNC.lock().unwrap().as_ref().map(|st| st.flush_mode).unwrap_or_default() {
+        FakeFlush::Ok | FakeFlush::Fail => 1,
+        FakeFlush::Cancelled => 2,
+        FakeFlush::Running => 0,
+    }
 }
-unsafe extern "C" fn fake_aop_cancel(_o: *mut c_void) {}
+unsafe extern "C" fn fake_aop_cancel(_o: *mut c_void) {
+    if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
+        st.ops_cancelled += 1;
+    }
+}
 unsafe extern "C" fn fake_aop_unref(_o: *mut c_void) {
     if let Some(st) = FAKE_ASYNC.lock().unwrap().as_mut() {
         st.ops_unreffed += 1;
@@ -875,6 +892,16 @@ fn pinned_pulse_stream_sets_dont_move_and_reports_state_or_move_loss() {
             assert_eq!(sink.latency_frames(), Ok(1_200));
             assert_eq!(sink.write(&[0u8; 480 * 4]), Ok(480));
             assert_eq!(sink.flush(), Ok(()));
+            FAKE_ASYNC.lock().unwrap().as_mut().unwrap().flush_mode = FakeFlush::Fail;
+            assert!(matches!(sink.flush(), Err(SinkError::Lost(msg)) if msg.contains("failed")));
+            FAKE_ASYNC.lock().unwrap().as_mut().unwrap().flush_mode = FakeFlush::Cancelled;
+            assert!(matches!(sink.flush(), Err(SinkError::Lost(msg)) if msg.contains("cancelled")));
+            FAKE_ASYNC.lock().unwrap().as_mut().unwrap().flush_mode = FakeFlush::Running;
+            assert!(matches!(
+                sink.flush_with_timeout(std::time::Duration::ZERO),
+                Err(SinkError::Lost(msg)) if msg.contains("timed out")
+            ));
+            assert_eq!(sink.poll_status(), Ok(()));
 
             let moved_cb = {
                 let mut g = FAKE_ASYNC.lock().unwrap();
@@ -896,8 +923,7 @@ fn pinned_pulse_stream_sets_dont_move_and_reports_state_or_move_loss() {
     assert_eq!(st.last_dev, "alsa_output.usb-hp");
     assert_ne!(st.last_flags & PA_STREAM_DONT_MOVE, 0);
     assert_eq!(st.written_bytes, 480 * 4);
-    assert_eq!(st.flushes, 1);
-    assert_eq!(st.ops_unreffed, 1);
+    assert_eq!((st.flushes, st.ops_cancelled, st.ops_unreffed), (4, 1, 4));
     assert_eq!(st.locks, st.unlocks);
     assert_eq!((st.stream_disconnected, st.stream_unreffed), (1, 1));
     assert_eq!((st.ctx_disconnected, st.ctx_unreffed), (1, 1));

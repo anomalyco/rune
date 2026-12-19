@@ -504,6 +504,10 @@ impl SinkDevice for CoreAudioSink {
         }
     }
 
+    fn poll_status(&mut self) -> Result<(), SinkError> {
+        self.check_rebind()
+    }
+
     fn is_interrupted(&self) -> bool {
         self.is_session_interrupted()
     }

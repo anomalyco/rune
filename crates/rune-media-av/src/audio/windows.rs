@@ -25,7 +25,6 @@ use crate::win_com::wasapi::{
     NotificationHandler, notification_client,
 };
 use crate::win_com::{DxWrapper, Guid, HResult, hr_message, wide_nul};
-use rune_win32::Win32::Foundation::HANDLE;
 use rune_win32::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, WAVEFORMATEX,
     eConsole, eRender,
@@ -89,6 +88,7 @@ struct WasapiNotifyState {
     default_changed: AtomicBool,
     pinned_lost: AtomicBool,
     verify_pinned: AtomicBool,
+    closed: AtomicBool,
     waker: OnceLock<SinkWaker>,
 }
 
@@ -111,20 +111,15 @@ impl WasapiNotifyState {
 /// and wakes both the WASAPI buffer event and the parked worker `SinkWaker`.
 struct EndpointNotifier {
     state: Arc<WasapiNotifyState>,
-    wake_event: HANDLE,
+    wake_event: Arc<OwnedEvent>,
 }
-
-// SAFETY: `wake_event` is a kernel event handle unregistered before `OwnedEvent` closes it.
-unsafe impl Send for EndpointNotifier {}
-// SAFETY: `WasapiNotifyState` is synchronized atomically and `SetEvent` on a live handle is safe.
-unsafe impl Sync for EndpointNotifier {}
 
 impl EndpointNotifier {
     fn wake(&self) {
-        // SAFETY: `self.wake_event` remains live until `UnregisterEndpointNotificationCallback`
-        // finishes in `WasapiSink::drop`.
+        // SAFETY: `self.wake_event` keeps the Win32 event handle alive via `Arc<OwnedEvent>` even
+        // if unregistration fails and this COM wrapper is leaked on drop.
         unsafe {
-            SetEvent(self.wake_event);
+            SetEvent(self.wake_event.0);
         }
         fence(Ordering::SeqCst);
         if let Some(waker) = self.state.waker.get() {
@@ -135,6 +130,9 @@ impl EndpointNotifier {
 
 impl NotificationHandler for EndpointNotifier {
     fn on_device_state_changed(&self, device_id: Option<&[u16]>, state: DEVICE_STATE) {
+        if self.state.closed.load(Ordering::Acquire) {
+            return;
+        }
         if state != DEVICE_STATE_ACTIVE
             && let Some(pinned) = self.state.pinned_units()
             && matches_wide_id(device_id, pinned)
@@ -145,6 +143,9 @@ impl NotificationHandler for EndpointNotifier {
     }
 
     fn on_device_removed(&self, device_id: Option<&[u16]>) {
+        if self.state.closed.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(pinned) = self.state.pinned_units()
             && matches_wide_id(device_id, pinned)
             && !self.state.pinned_lost.swap(true, Ordering::AcqRel)
@@ -154,7 +155,7 @@ impl NotificationHandler for EndpointNotifier {
     }
 
     fn on_default_device_changed(&self, flow: EDataFlow, role: ERole) {
-        if flow != eRender || role != eConsole {
+        if self.state.closed.load(Ordering::Acquire) || flow != eRender || role != eConsole {
             return;
         }
         if self.state.pinned_wide.is_some() {
@@ -213,8 +214,8 @@ struct WasapiSink {
     pinned_id: Option<String>,
     pinned_wide: Option<Arc<[u16]>>,
     notify: Arc<WasapiNotifyState>,
-    /// Declared last so COM clients stop referencing/signaling this handle before it closes.
-    event: OwnedEvent,
+    /// Declared last so COM clients stop referencing/signaling this handle before it drops.
+    event: Arc<OwnedEvent>,
 }
 
 // SAFETY: `WasapiSink` is created and used exclusively on the single MTA audio worker thread.
@@ -222,12 +223,18 @@ unsafe impl Send for WasapiSink {}
 
 impl Drop for WasapiSink {
     fn drop(&mut self) {
+        self.notify.closed.store(true, Ordering::Release);
         // SAFETY: Stops the active render stream and unregisters the notification client before
-        // `self.event` closes.
+        // `self.event` drops. `IMMDeviceEnumerator` does not `AddRef` the callback, so if
+        // unregistration fails, intentionally leak `notifier` (whose `Arc`s keep
+        // `WasapiNotifyState` and `OwnedEvent` alive) so any stray late callback sees `closed` and
+        // returns `S_OK` without a use-after-free.
         unsafe {
             self.client.Stop().ok();
-            if let Some(notifier) = self.notifier.take() {
-                self.enumerator.UnregisterEndpointNotificationCallback(&notifier).ok();
+            if let Some(notifier) = self.notifier.take()
+                && self.enumerator.UnregisterEndpointNotificationCallback(&notifier).is_err()
+            {
+                std::mem::forget(notifier);
             }
         }
     }
@@ -536,6 +543,7 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
         }
 
         let event = OwnedEvent::create(false, false)
+            .map(Arc::new)
             .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
         client
             .SetEventHandle(event.0)
@@ -552,6 +560,7 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
             default_changed: AtomicBool::new(false),
             pinned_lost: AtomicBool::new(false),
             verify_pinned: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             waker: OnceLock::new(),
         });
         // Keep endpoint notifications registered for both default and pinned streams: unpinned
@@ -559,12 +568,17 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
         // endpoint is removed or deactivated (even while paused/idle) without rebinding.
         let notifier_obj = notification_client(EndpointNotifier {
             state: notify.clone(),
-            wake_event: event.0,
+            wake_event: event.clone(),
         });
-        let notifier = enumerator
+        enumerator
             .RegisterEndpointNotificationCallback(&notifier_obj)
-            .ok()
-            .map(|()| notifier_obj);
+            .map_err(|err| {
+                AudioOutputError::OpenFailed(format!(
+                    "failed to register WASAPI endpoint notifications: {}",
+                    hr_message(err)
+                ))
+            })?;
+        let notifier = Some(notifier_obj);
 
         let sink = WasapiSink {
             enumerator,
