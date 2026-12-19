@@ -102,7 +102,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn prepare_text_with(&mut self, app: &dyn ViewDriver, size: (f32, f32)) -> usize {
         let _warm = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::TextWarm);
         let before = self.text.layout_keys();
-        let (mut nodes, mut spare_nodes, mut layout) = (Vec::new(), Vec::new(), LayoutEngine::new());
+        let (mut nodes, mut spare_nodes, mut layout, mut spare_layout) = (Vec::new(), Vec::new(), LayoutEngine::new(), None);
         let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
         let mut memo_reuse = memo_reuse::MemoReuseCache::default();
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
@@ -156,6 +156,7 @@ impl RuntimeCore {
             committing: false,
             spare_nodes: &mut spare_nodes,
             layout: &mut layout,
+            spare_layout: &mut spare_layout,
             node_index: &mut node_index,
             path_ids: &mut path_ids,
             tables: &mut tables,

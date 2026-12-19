@@ -182,6 +182,72 @@ impl LayoutStore {
         }
     }
 
+    /// Removes all slots, keys, and transient solver state while keeping backing allocations for
+    /// reuse across non-committing measurement passes.
+    pub fn clear(&mut self) {
+        self.meta.clear();
+        self.styles.clear();
+        self.caches.clear();
+        self.boxes.clear();
+        self.leaf_hashes.clear();
+        self.cache_overflow.clear();
+        self.born_commit.clear();
+        self.node_idx.clear();
+        self.slot_keys.clear();
+        self.parents.clear();
+        self.zero_key_slot = None;
+        self.dense_by_key.clear();
+        self.dense_live = 0;
+        self.sparse_by_key.clear();
+        self.free.clear();
+        self.committed_free_len = 0;
+        self.reclaim_floor = None;
+        self.prev_children.clear();
+        self.curr_children.clear();
+        self.child_scratch.clear();
+        self.commit_dirty_slots.clear();
+        self.dirty_child_positions.clear();
+        self.mutated_slots.clear();
+        self.curr_live_slots.clear();
+        self.prev_live_slots.clear();
+        self.box_written_slots.clear();
+        self.boxes_clean_since_apply = false;
+        self.cache_overflows.clear();
+        self.grid_infos.clear();
+        self.uniform_grids.clear();
+        self.retain_grid_info = false;
+        self.seen_styles_scratch.get_mut().clear();
+        self.scroll_cull_targets.clear();
+        self.scratch.clear_transient();
+        self.phase = CommitPhase::BetweenCommits;
+        self.commit_gen = 0;
+        self.prev_live = 0;
+        self.visited_existing = 0;
+        self.last_computed = 0;
+        self.total_computed = 0;
+    }
+
+    /// Ensures the primary slot and child arenas can hold at least `capacity` additional elements.
+    pub fn reserve(&mut self, capacity: usize) {
+        self.meta.reserve(capacity);
+        self.styles.reserve(capacity);
+        self.caches.reserve(capacity);
+        self.boxes.reserve(capacity);
+        self.leaf_hashes.reserve(capacity);
+        self.cache_overflow.reserve(capacity);
+        self.born_commit.reserve(capacity);
+        self.node_idx.reserve(capacity);
+        self.slot_keys.reserve(capacity);
+        self.parents.reserve(capacity);
+        self.prev_children.reserve(capacity);
+        self.curr_children.reserve(capacity);
+        if capacity > 0 && self.child_scratch.capacity() < 64 {
+            self.child_scratch.reserve(64usize.saturating_sub(self.child_scratch.len()));
+        }
+        self.curr_live_slots.reserve(capacity);
+        self.prev_live_slots.reserve(capacity);
+    }
+
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn debug_assert_soa_len(&self) {
         let n = self.meta.len();

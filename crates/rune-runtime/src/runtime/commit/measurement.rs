@@ -89,6 +89,7 @@ use super::*;
     #[doc(hidden)] pub committing: bool,
     #[doc(hidden)] pub spare_nodes: &'a mut Vec<Node>,
     #[doc(hidden)] pub layout: &'a mut LayoutEngine,
+    #[doc(hidden)] pub spare_layout: &'a mut Option<LayoutEngine>,
     #[doc(hidden)] pub node_index: &'a mut NodeIndex,
     #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
@@ -193,5 +194,86 @@ impl Measurement<'_> {
             memo.clear_dead_built_ids();
         }
         *self.memo = memo;
+    }
+
+    /// Moves the live layout engine out for committing passes, or reuses (clearing and reserving)
+    /// `spare_layout` for non-committing passes so repeated `content_height` / `measure_content`
+    /// probes avoid allocating a fresh `LayoutEngine` on every call.
+    #[inline]
+    pub(super) fn take_or_alloc_layout(&mut self) -> LayoutEngine {
+        if self.committing {
+            return std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+        }
+        let cap = self.nodes.len().max(32);
+        match self.spare_layout.take() {
+            Some(mut spare) => {
+                spare.clear();
+                spare.reserve(cap);
+                spare
+            }
+            None => LayoutEngine::with_capacity(cap),
+        }
+    }
+
+    /// Returns a layout engine taken by [`Self::take_or_alloc_layout`] after an aborted retry pass,
+    /// clearing it before stashing in `spare_layout` so no stale styles or slots stay retained.
+    #[inline]
+    pub(super) fn return_layout(&mut self, mut taffy: LayoutEngine) {
+        if self.committing {
+            *self.layout = taffy;
+        } else {
+            taffy.clear();
+            *self.spare_layout = Some(taffy);
+        }
+    }
+}
+
+impl CommitState {
+    /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
+    /// commit pass re-measures.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn discard_measured(
+        &mut self,
+        old_nodes: &mut [Node],
+        spare_nodes: &mut Vec<Node>,
+        scrolls: &mut HashMap<NodeId, ScrollState>,
+        touch_scroll: &mut Option<scroll_touch::TouchScroll>,
+        mut measured: Measured,
+        retained_reason: crate::memo::retained::RetainedFallbackReason,
+    ) {
+        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &mut self.apply_scratch.departing_glides);
+        measured.nodes.clear();
+        *spare_nodes = measured.nodes;
+        if let Some(mut pending) = measured.memo_flattened {
+            pending.clear();
+            self.memo_reuse.pending_scratch = pending;
+        }
+        measured.memo_reused.clear();
+        self.memo_reuse.reused_scratch = measured.memo_reused;
+        self.memo_reuse.sync_tables_gauge();
+        if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
+            checkpoint.rollback(
+                &mut self.virtuals,
+                &mut self.recent_virtuals,
+                &mut self.virtual_items,
+                scrolls,
+                touch_scroll,
+                &mut self.resize_proportions,
+                &mut self.virtual_inputs,
+                &mut self.virtual_culled,
+            );
+        }
+        self.recent_virtuals.rollback_probes(&mut self.virtuals);
+        self.virtual_items.clear_staged();
+        self.retained.clear_staged();
+        if measured.kind == relayout::CommitKind::Retained {
+            self.retained.note_fallback(retained_reason);
+        }
+        if measured.owns_layout {
+            self.layout = measured.layout;
+        } else {
+            measured.layout.clear();
+            self.spare_layout = Some(measured.layout);
+        }
     }
 }

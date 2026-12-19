@@ -353,3 +353,64 @@ fn trim_in_place_preserves_uncommitted_floor_across_mixed_free_slots() {
     assert!(!st.can_reuse(10, s_keep));
     st.finish_flatten();
 }
+
+#[test]
+fn clear_and_reserve_reuse_allocations_and_reset_all_slots() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let mut children = Vec::with_capacity(16);
+    for i in 0..16u64 {
+        let cm = st.begin_children();
+        let (child, _) = st.sync_node(100 + i, (i + 1) as u32, fixed_style(20.0, 12.0), None, false, cm, false);
+        children.push(child);
+    }
+    let pm = st.begin_children();
+    for child in children {
+        st.push_child(child);
+    }
+    let (parent, _) = st.sync_node(10, 0, fixed_style(400.0, 40.0), None, false, pm, true);
+    st.finish_flatten();
+    st.compute_layout(parent, Size::MAX_CONTENT, zero_leaf);
+
+    let meta_ptr = st.meta.as_ptr();
+    let styles_ptr = st.styles.as_ptr();
+    let cap = st.meta.capacity();
+    assert_eq!(st.live_count(), 17);
+
+    st.clear();
+    st.reserve(17);
+    assert_eq!(st.live_count(), 0);
+    assert!(st.meta.is_empty());
+    assert!(st.styles.is_empty());
+    assert!(st.dense_by_key.is_empty());
+    assert!(st.sparse_by_key.is_empty());
+    assert_eq!(st.cache_overflows.live_count(), 0);
+    assert_eq!(st.meta.as_ptr(), meta_ptr);
+    assert_eq!(st.styles.as_ptr(), styles_ptr);
+    assert_eq!(st.meta.capacity(), cap);
+    assert!(!st.can_reuse(10, parent));
+
+    let mut fresh = LayoutStore::new();
+    let mut build = |store: &mut LayoutStore| {
+        store.begin_commit();
+        let mut kids = Vec::with_capacity(8);
+        for i in 0..8u64 {
+            let cm = store.begin_children();
+            let (c, _) = store.sync_node(200 + i, (i + 1) as u32, fixed_style(15.0, 10.0), None, false, cm, false);
+            kids.push(c);
+        }
+        let pm = store.begin_children();
+        for c in kids {
+            store.push_child(c);
+        }
+        let (root, _) = store.sync_node(20, 0, fixed_style(200.0, 30.0), None, false, pm, true);
+        store.finish_flatten();
+        store.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+        root
+    };
+    let reused_root = build(&mut st);
+    let fresh_root = build(&mut fresh);
+    assert!(st.layout(reused_root).bit_eq(&fresh.layout(fresh_root)));
+    assert_eq!(st.meta.as_ptr(), meta_ptr);
+    assert_eq!(st.styles.as_ptr(), styles_ptr);
+}
