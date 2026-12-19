@@ -280,3 +280,85 @@ fn degenerate_overlapping_foldback_fails_closed_to_planar() {
     assert_valid_mesh("foldback_64", &verts, &tris);
     assert_grid_no_double_cover("foldback_64", &verts, &tris, [5.0, 0.0], 16, 0.5, true);
 }
+
+#[test]
+fn orthogonal_serpentines_charge_primary_sweep_budget_and_finish_cleanly() {
+    let (rows, cols) = (200usize, 200usize);
+    let mut pts = Vec::with_capacity((rows + cols) * 2 + 8);
+    for r in 0..rows {
+        let y = (r as f32) * 6.0;
+        if r % 2 == 0 {
+            pts.push([0.0, y]);
+            pts.push([500.0, y]);
+        } else {
+            pts.push([500.0, y]);
+            pts.push([0.0, y]);
+        }
+    }
+    // Disjoint bridge with a single sub-half-width kink so direct ribbon delegates to hybrid.
+    pts.extend_from_slice(&[
+        [0.0, 1200.0],
+        [500.0, 1200.0],
+        [500.25, 1200.5],
+        [501.0, 1200.0],
+        [990.0, 1200.0],
+        [990.0, 994.0],
+        [1000.0, 994.0],
+    ]);
+    for c in 0..cols {
+        let x = 1000.0 + (c as f32) * 6.0;
+        if c % 2 == 0 {
+            pts.push([x, 1000.0]);
+            pts.push([x, 1500.0]);
+        } else {
+            pts.push([x, 1500.0]);
+            pts.push([x, 1000.0]);
+        }
+    }
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Bevel);
+    let t0 = rune_core::time::now();
+    let (verts, tris, mode) = expand_stroke_with_stats(&pts, false, 2.0, &style);
+    let elapsed = t0.elapsed().as_secs_f64();
+    assert!(elapsed < 10.0, "orthogonal serpentines exceeded generous debug budget ({elapsed:.2}s)");
+    assert_eq!(mode, ExpandMode::Planar, "orthogonal serpentines must hit sweep budget fail-closed");
+    assert_valid_mesh("ortho_serpentines", &verts, &tris);
+    assert_eq!(hits_at_f64(&verts, &tris, [250.0, 0.0]), 1);
+    assert_eq!(hits_at_f64(&verts, &tris, [250.0, 3.0]), 0);
+    assert_eq!(hits_at_f64(&verts, &tris, [1000.0, 1250.0]), 1);
+    assert_eq!(hits_at_f64(&verts, &tris, [1003.0, 1250.0]), 0);
+    assert_grid_no_double_cover("ortho_serpentines_kink", &verts, &tris, [500.0, 1200.0], 10, 0.25, true);
+}
+
+#[test]
+fn open_endpoint_wrap_exceeding_single_patch_limit_fails_closed_to_planar() {
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+    // (64, 959) on m=1024 has (64+1) + (1024-959) = 130 > 128 inclusive wrap segments (caught in
+    // mark_overlapping_segments); (60, 963) has 122 <= 128 before margin expansion and > 128 after
+    // expansion (caught by the merge_ends combined-run guard in hybrid.rs).
+    for (src_idx, dst_idx) in [(64usize, 959usize), (60, 963)] {
+        let mut pts: Vec<[f32; 2]> = (0..=1024)
+            .map(|i| {
+                let ang = TAU * ((i % 1024) as f32) / 1024.0;
+                [326.0 + 200.0 * ang.cos(), 344.0 + 200.0 * ang.sin()]
+            })
+            .collect();
+        let target = pts[dst_idx];
+        pts[src_idx] = target;
+        let (verts, tris, mode) = expand_stroke_with_stats(&pts, false, 2.0, &style);
+        assert_eq!(
+            mode,
+            ExpandMode::Planar,
+            "open wrap ({src_idx}, {dst_idx}) must fail closed to Planar"
+        );
+        assert_valid_mesh("open_wrap_limit", &verts, &tris);
+        assert_grid_no_double_cover(
+            "open_wrap_limit_cross",
+            &verts,
+            &tris,
+            [f64::from(target[0]), f64::from(target[1])],
+            12,
+            0.5,
+            true,
+        );
+    }
+}

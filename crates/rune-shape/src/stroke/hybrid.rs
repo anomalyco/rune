@@ -132,6 +132,16 @@ pub(super) fn try_expand_hybrid_ribbon(
     let patch_segs = in_patch.iter().filter(|&&b| b).count();
     let (mut cuts, direct_runs, patch_runs) =
         partition_runs(scratch, closed, anchor, hw, &in_patch, &cut_u)?;
+    let merge_ends = !closed
+        && endpoints_overlap
+        && patch_runs.len() >= 2
+        && patch_runs[0].start_cut.is_none()
+        && patch_runs[patch_runs.len() - 1].end_cut.is_none();
+    if merge_ends
+        && patch_runs[0].bad_len + patch_runs[patch_runs.len() - 1].bad_len > MAX_SINGLE_PATCH_SEGS
+    {
+        return None;
+    }
 
     // Step 3: Emit all clean direct runs into `scratch.verts` / `scratch.tris`.
     scratch.r_start.clear();
@@ -153,12 +163,6 @@ pub(super) fn try_expand_hybrid_ribbon(
 
     // Step 4: Expand each local patch via planar arrangement, verify exact cut seams and interior
     // manifoldness, clear seam AA bits, and weld onto the direct runs' cut vertices.
-    let merge_ends = !closed
-        && endpoints_overlap
-        && patch_runs.len() >= 2
-        && patch_runs[0].start_cut.is_none()
-        && patch_runs[patch_runs.len() - 1].end_cut.is_none();
-
     let (mut patch_pts, mut patch_verts, mut patch_tris) = (Vec::new(), Vec::new(), Vec::new());
     let mut expected_cuts = Vec::with_capacity(2);
 

@@ -223,12 +223,12 @@ fn positive_tris_are_disjoint(verts: &[[f32; 2]], tris: &[([usize; 3], u32)]) ->
             if bj[0] >= bi[1] {
                 break;
             }
-            if bj[2] >= bi[3] || bi[2] >= bj[3] {
-                continue;
-            }
             checks += 1;
             if checks > max_checks {
                 return false;
+            }
+            if bj[2] >= bi[3] || bi[2] >= bj[3] {
+                continue;
             }
             let [a2, b2, c2] = tris[tj].0;
             let t2 = [to64(a2), to64(b2), to64(c2)];

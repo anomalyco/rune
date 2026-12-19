@@ -175,12 +175,12 @@ pub(super) fn mark_overlapping_segments(
             if b2[pri_lo] > b1[pri_hi] {
                 break;
             }
-            if b2[sec_lo] > b1[sec_hi] || b1[sec_lo] > b2[sec_hi] {
-                continue;
-            }
             checks += 1;
             if checks > max_checks {
                 return false;
+            }
+            if b2[sec_lo] > b1[sec_hi] || b1[sec_lo] > b2[sec_hi] {
+                continue;
             }
             let (i, j) = if idx1 < idx2 { (idx1, idx2) } else { (idx2, idx1) };
             if j == i + 1 || (closed && i == 0 && j == m - 1) {
@@ -222,18 +222,11 @@ pub(super) fn mark_overlapping_segments(
                 continue;
             }
 
-            let fwd_gap = j - i;
-            let use_wrap = if closed {
-                i + m - j < fwd_gap
-            } else {
-                endpoints_overlap && i + (m - 1 - j) < fwd_gap
-            };
-            let span_gap = if use_wrap {
-                if closed { i + m - j } else { i + (m - 1 - j) }
-            } else {
-                fwd_gap
-            };
-            if span_gap > MAX_SINGLE_PATCH_SEGS {
+            let fwd_len = j - i + 1;
+            let wrap_len = (i + 1) + (m - j);
+            let use_wrap = (closed || endpoints_overlap) && wrap_len < fwd_len;
+            let span_len = if use_wrap { wrap_len } else { fwd_len };
+            if span_len > MAX_SINGLE_PATCH_SEGS {
                 return false;
             }
             any_covered = true;
