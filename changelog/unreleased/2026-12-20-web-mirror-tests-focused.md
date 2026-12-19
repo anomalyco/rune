@@ -1,0 +1,1 @@
+- **Test fix for clamped web mirror unit tests.** Set `focused = true` when replacing `TextEdit::new(...)` inside `Runtime::update` so `sync_requested_focus` keeps focus on the input in `runtime_tests.rs` and `runtime_mirror_tests.rs`.
