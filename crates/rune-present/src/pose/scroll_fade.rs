@@ -287,7 +287,7 @@ fn evaluate_edge(
     // `sd_rounded` coverage at `1.0` inside the band while `clip` and `pack_fade` shape the ramp.
     let (clip, origin, fade_w, rect) = if is_bottom {
         let c1 = (y1 - band_w).max(y0);
-        if !(y1 > c1) {
+        if y1 <= c1 {
             return Instance::zeroed();
         }
         (
@@ -298,7 +298,7 @@ fn evaluate_edge(
         )
     } else {
         let c3 = (y0 + band_w).min(y1);
-        if !(c3 > y0) {
+        if c3 <= y0 {
             return Instance::zeroed();
         }
         (

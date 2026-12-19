@@ -531,9 +531,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
         }
         if let Some(reason) = traits.first_unsupported() {
             if cap.scroll_fade.is_some() {
-                self.abort_scroll_fade_capture_and_retry(
-                    cap, traits, reason, cap.fixed_viewport_box, true,
-                );
+                let memoize = cap.fixed_viewport_box;
+                self.abort_scroll_fade_capture_and_retry(cap, traits, reason, memoize, true);
                 return;
             }
             if cap.fixed_viewport_box && self.retained_presenter_scroll_idle(&cap.spec) {
