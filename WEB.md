@@ -472,6 +472,21 @@ one runs the element's handler. The page tints selections and focus rings with `
 `--rune-focus`, and sets the mirror's fonts with `--rune-sans` and `--rune-mono`, so match them
 to the fonts the app draws with.
 
+### Browser page translation
+
+The `[data-rune-a11y]` mirror root is created with `translate="no"` and `class="notranslate"` in
+full-window, embedded-island, and document modes. Host elements (`<html>` and `<canvas>`) are left
+untouched so surrounding content outside an embedded island remains translatable, and subsequent
+mirror patches do not overwrite `translate`. Browser page translators rewrite DOM text nodes (often
+wrapping them in `<font>` elements), which would change only the transparent mirror while the
+canvas keeps drawing the original strings—diverging screen-reader output from visible pixels and
+desynchronizing DOM selection and copy offsets until the next commit updates the node. Feeding
+mutated mirror text back into Rune's layout tree is unsupported because inline wrapper injection
+and word reordering break byte-ranged styling, inline link ranges, `El::uncopied`, and virtualized
+rows. Localize app UI with `rune-i18n` and `Cx::system_languages()` (which tracks
+`navigator.languages` and `languagechange`), and use an explicit app-level translation action for
+user-authored content so layout and canvas rendering stay deterministic.
+
 ### A static first frame
 
 `--html out.html` lays the app out without a GPU, lets entrance motion land, and writes the
