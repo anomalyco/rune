@@ -75,7 +75,7 @@ enum AfterLayout {
     let forced = pass.forced();
     let allow_eager_overscan_retry = matches!(pass, Pass::First | Pass::Retry { n: ..=6 });
     let allow_window_retry = allow_eager_overscan_retry && input.windowed_pass && !input.hold_windows;
-    let prev_geom = input.prev_geom;
+    let (prev_geom, geom) = (input.prev_geom, input.geom);
     let nodes = input.nodes;
     let list_idx = input.list_idx;
     let scroll_idx = input.scroll_idx;
@@ -87,7 +87,7 @@ enum AfterLayout {
         first: input.first,
         reduced_motion: input.reduced_motion,
         viewport: input.viewport,
-        geom: input.geom,
+        geom,
     };
     let motion = input.motion;
     let outcome = if proportions.is_empty() {
@@ -108,7 +108,7 @@ enum AfterLayout {
                 if v.horizontal { st.x.offset } else { st.offset }
             });
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
-                nodes, input.geom, list_idx, scroll_idx, motion, v, off, held, mode,
+                nodes, geom, list_idx, scroll_idx, motion, v, off, held, mode,
             );
             v.viewport_uncovered(off, pinned)
                 || (allow_eager_overscan_retry
@@ -120,7 +120,7 @@ enum AfterLayout {
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
-                nodes, input.geom, list_idx, scroll_idx, motion, v, off, false, mode,
+                nodes, geom, list_idx, scroll_idx, motion, v, off, false, mode,
             );
             v.viewport_uncovered(off, pinned)
                 || (!forced && v.needs_window(off, pinned))

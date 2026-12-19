@@ -473,7 +473,7 @@ impl RuntimeCore {
     /// Window point `(x, y)` in field-local logical points from node `i`'s top-left, matching
     /// [`crate::el::TextGeometryLine`] coordinates.
     #[doc(hidden)] pub fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
-        let n = self.tree.nodes.get(i)?;
+        let _ = self.tree.nodes.get(i)?;
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
         let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };

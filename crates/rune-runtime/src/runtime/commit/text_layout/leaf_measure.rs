@@ -249,7 +249,7 @@ fn compute_layout_inner(
     let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
     let mut min_content_width_cache: HashMap<usize, (u64, f32)> = HashMap::default();
     let prev_widths: Vec<(usize, f32)> = if let NodesRef::Mut(ref ns, Some((_, ref range, overrides)), ..) = nodes {
-        let g = types::NodeGeom { layout: taffy, overrides: Some(overrides), exiting: None, hidden: &[], prev: taffy.boxes_clean_since_apply() };
+        let g = types::NodeGeom { layout: taffy, overrides: Some(overrides), exiting: None, hidden: &[], origins: &[], prev: taffy.boxes_clean_since_apply() };
         (range.start.min(ns.len())..range.end.min(ns.len())).filter_map(|i| {
             let n = &ns[i];
             (n.text_spec().is_some_and(|s| s.wrap) && n.text_layout().is_some_and(|l| matches!(l, TextLayout::Single(_) | TextLayout::Columns(_)))).then(|| (i, content_width(n, g)))

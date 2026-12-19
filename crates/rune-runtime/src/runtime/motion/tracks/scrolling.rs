@@ -226,7 +226,6 @@ impl RuntimeCore {
         let content_h = self
             .scroll_children(i)
             .map(|c| {
-                let n = &self.tree.nodes[c];
                 let ext = self.stack_extent(c).unwrap_or_else(|| {
                     let extra = if any_corr {
                         virtual_omitted_under_in(
