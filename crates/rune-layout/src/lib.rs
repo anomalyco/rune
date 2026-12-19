@@ -60,6 +60,8 @@ pub use scratch::set_scratch_gauge_hook;
 pub use solver::MeasureFn;
 pub use solver::leaf::compute_leaf_layout;
 pub use solver::register_block_layout;
+#[doc(hidden)]
+pub use solver::css_grid_used;
 pub use solver::register_css_grid_layout;
 pub use store::BoxLayout;
 pub use store::LayoutStore;

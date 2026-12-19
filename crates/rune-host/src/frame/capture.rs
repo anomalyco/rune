@@ -77,7 +77,11 @@ impl CaptureClient {
         self.sink.send(id, result);
     }
 
+    #[inline]
     #[doc(hidden)] pub fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        if !cfg!(feature = "hot") && !crate::el::used::frame_capture_used() {
+            return false;
+        }
         let mut received = false;
         for (id, result) in self.replies.try_iter() {
             rt.answer_frame_capture(id, result);
@@ -141,6 +145,9 @@ fn decode_region_for_kind(
     requests: Vec<PendingCapture>,
     emit: &mut impl FnMut(u64, Result<CapturedData, CaptureError>),
 ) {
+    if !cfg!(feature = "hot") && !crate::el::used::frame_capture_used() {
+        return;
+    }
     for req in requests {
         let res = crop_rect(req.rect, scale, size).and_then(|region| {
             decode_region_for_kind(bgra, stride, region, rune_gpu::TextureFormat::Bgra8Unorm, false, true, scale, req.kind)
@@ -183,7 +190,7 @@ fn decode_region_for_kind(
     requests: Vec<PendingCapture>,
     emit: &mut impl FnMut(u64, Result<CapturedData, CaptureError>),
 ) -> Option<GpuCaptureBatch> {
-    if requests.is_empty() {
+    if (!cfg!(feature = "hot") && !crate::el::used::frame_capture_used()) || requests.is_empty() {
         return None;
     }
     if !can_copy {
