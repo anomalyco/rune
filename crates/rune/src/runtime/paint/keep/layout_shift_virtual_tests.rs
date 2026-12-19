@@ -9,9 +9,11 @@ use std::borrow::Cow;
 
 use super::layout_shift::offscreen::take_deferred_cull_skip_ranges;
 use super::layout_shift_tests::{assert_triple_parity, make_triple, rgb, step_triple};
-use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::KIND_RECT;
-use crate::{Color, Cx, El, GrowthSpec, ScrollSpec, Spring, TextStyle, col, el, row, text};
+use crate::{
+    Color, Cx, DotCycle, DotCycleDot, El, GrowthSpec, ScrollSpec, Spring, TextStyle, col, el, row,
+    text,
+};
 
 #[test]
 fn cross_binade_640pt_spring_glide_kind_rect_width_invariant_1_5x() {
@@ -189,15 +191,29 @@ fn first_deferred_run<S: 'static>(rt: &crate::Runtime<S>) -> (usize, usize, usiz
     panic!("expected an unpinned deferred offscreen run");
 }
 
-/// Static sibling retained layer that sets `TreeState::has_retained_layer`, keeping
+/// Static sibling `DotCycle` that populates `PaintKeep::prev_dot_cycles`, keeping
 /// `keep_copy_siblings` and `copy_shifted_or_siblings` from absorbing the deferred offscreen run
-/// before `try_skip_deferred_cull_run` executes.
-fn retained_coalesce_barrier(id: u64) -> El {
-    el().key("ret-barrier")
+/// before `try_skip_deferred_cull_run` executes (unrelated `has_retained_layer` no longer blocks
+/// sibling coalescing).
+fn dot_cycle_coalesce_barrier() -> El {
+    const BARRIER_DOTS: &[DotCycleDot] = &[DotCycleDot {
+        x: 1.0,
+        y: 1.0,
+        size: 2.0,
+        radius: 0.0,
+        still: 1.0,
+        cycle: None,
+    }];
+    el().key("dot-barrier")
         .absolute(0.0, 230.0)
-        .size(1.0, 1.0)
-        .fill(rgb(0.04, 0.05, 0.07))
-        .retained_layer(RetainedLayerSpec::new(RetainedLayerId(id)))
+        .size(4.0, 4.0)
+        .dot_cycle(DotCycle {
+            view: 4.0,
+            color: Color::WHITE,
+            fps: 1.0,
+            dots: BARRIER_DOTS,
+            essential: false,
+        })
 }
 
 fn step_triple_with_skips<S: 'static>(
@@ -324,11 +340,14 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
                     .scroll(ScrollSpec { stick_bottom: false })
                     .children(rows),
             )
-            .child(retained_coalesce_barrier(8523))
+            .child(dot_cycle_coalesce_barrier())
     }
 
     let mut rts = make_triple((), view, (656.0, 240.0), 1.0, false);
-    assert!(rts[1].tree.has_retained_layer, "barrier sibling must disable sibling coalescing");
+    assert!(
+        !rts[1].paint.keep.or_init().dot_cycles.is_empty(),
+        "barrier sibling must populate dot_cycles to disable sibling coalescing",
+    );
     rts[1].set_paint_keep_strict(true);
     let (list_idx, run_start, run_end) = first_deferred_run(&rts[1]);
     assert_eq!(rts[1].paint.drawn[list_idx][0].to_bits(), 16.0_f32.to_bits(), "vp should start at x=16");
@@ -524,11 +543,14 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
                     .scroll(ScrollSpec { stick_bottom: false })
                     .children(rows),
             )
-            .child(retained_coalesce_barrier(8524))
+            .child(dot_cycle_coalesce_barrier())
     }
 
     let mut rts = make_triple((), view, (640.0, 240.0), 1.0, false);
-    assert!(rts[1].tree.has_retained_layer, "barrier sibling must disable sibling coalescing");
+    assert!(
+        !rts[1].paint.keep.or_init().dot_cycles.is_empty(),
+        "barrier sibling must populate dot_cycles to disable sibling coalescing",
+    );
     rts[1].set_paint_keep_strict(true);
     let (list_idx, run_start, run_end) = first_deferred_run(&rts[1]);
     let r70 = node_by_key(&rts[1], "row-70");

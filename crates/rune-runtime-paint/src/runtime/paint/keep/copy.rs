@@ -83,29 +83,10 @@ impl PaintKeep {
         }
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn record_shape_splice(&mut self) {
-        self.stats.shape_spliced_frames = self.stats.shape_spliced_frames.saturating_add(1);
-        self.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn record_double_build_shape(&mut self) {
-        self.stats.double_build_frames = self.stats.double_build_frames.saturating_add(1);
-        self.frame_exec_path = crate::frame::stage::FrameExecPath::DoubleBuildShape;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn record_retained_retry(&mut self) {
-        self.stats.retained_retry_frames = self.stats.retained_retry_frames.saturating_add(1);
-        self.frame_exec_path = crate::frame::stage::FrameExecPath::RetainedRetry;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn record_idle_skip(&mut self) {
-        self.stats.idle_skipped_frames = self.stats.idle_skipped_frames.saturating_add(1);
-        self.frame_exec_path = crate::frame::stage::FrameExecPath::IdlePaintSkip;
-    }
+    #[inline] #[doc(hidden)] pub fn record_shape_splice(&mut self) { self.stats.shape_spliced_frames = self.stats.shape_spliced_frames.saturating_add(1); self.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice; }
+    #[inline] #[doc(hidden)] pub fn record_double_build_shape(&mut self) { self.stats.double_build_frames = self.stats.double_build_frames.saturating_add(1); self.frame_exec_path = crate::frame::stage::FrameExecPath::DoubleBuildShape; }
+    #[inline] #[doc(hidden)] pub fn record_retained_retry(&mut self) { self.stats.retained_retry_frames = self.stats.retained_retry_frames.saturating_add(1); self.frame_exec_path = crate::frame::stage::FrameExecPath::RetainedRetry; }
+    #[inline] #[doc(hidden)] pub fn record_idle_skip(&mut self) { self.stats.idle_skipped_frames = self.stats.idle_skipped_frames.saturating_add(1); self.frame_exec_path = crate::frame::stage::FrameExecPath::IdlePaintSkip; }
 
     #[cold]
     #[inline(never)]
@@ -492,17 +473,17 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn can_coalesce_keep_siblings(&self, i: usize, o: usize, r: PaintRec, inh: u64, layer: u32, vp_changed: bool, tree_order: bool) -> bool {
-        let k = self.paint.keep.or_init();
-        if tree_order || !k.last_same_topo || o != i || r.capture_slot() != 0 || layer != 0 || vp_changed || inh == 0
+        let (k, slot, node_i, has_sticky) = (self.paint.keep.or_init(), r.capture_slot(), &self.tree.nodes[i], self.tree.has_sticky);
+        if tree_order || !k.last_same_topo || o != i || layer != 0 || vp_changed || inh == 0
             || (r.range_mask & (RANGE_HELP | RANGE_DROP)) != 0 || (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
-            || k.has_lifted || !k.prev_dot_cycles.is_empty() || k.cycles.has_open_cycle()
+            || k.has_lifted || !k.prev_dot_cycles.is_empty() || k.cycles.has_open_cycle() || k.cycles.open.is_some()
             || !self.motion.flying.is_empty() || self.paint.paint_rank.is_some() || self.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some())
-            || self.paint.has_open_retained_capture() || self.tree.has_sticky || self.tree.has_retained_layer
-            || !self.paint.row_dy.is_empty() || !self.paint.row_dy_exact.is_empty() || !self.paint.row_phase_pt.is_empty()
-        {
-            return false;
-        }
-        let Some(p) = self.tree.nodes[i].parent().filter(|&p| self.tree.nodes[p].text().is_none()) else { return false };
+            || if slot == 0 { self.paint.has_open_retained_capture() } else { !self.paint.is_capturing_retained() }
+            || node_i.sticky.is_some() || node_i.scroll.is_some() || node_i.cold.get().is_some_and(|c| c.retained_layer.is_some())
+            || (has_sticky && (self.scroll.sticky_frame.is_ancestor(i) || k.sticky_frame.raw_idx(i) == u16::MAX))
+            || self.paint.row_dy_at(i) != 0.0 || self.paint.row_dy_exact_at(i) != 0.0 || self.paint.row_phase_pt_at(i) != 0.0
+        { return false; }
+        let Some(p) = node_i.parent().filter(|&p| self.tree.nodes[p].text().is_none()) else { return false };
         let parent_inh = self.paint.inh_scratch[p];
         parent_inh.cold == 0 || self.paint.inh_cold_of(&parent_inh).first_fade >= 1.0
     }
@@ -590,32 +571,39 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     /// contiguous clean siblings under the same parent to emit one bulk slice copy per run.
     #[inline(never)]
     fn keep_copy_siblings(&mut self, i: usize, first_end: usize, inh: u64, glyph_count: &mut usize) -> usize {
-        let n = self.tree.nodes.len();
+        let (n, has_sticky) = (self.tree.nodes.len(), self.tree.has_sticky);
         let parent = self.tree.nodes[i].parent().expect("checked by can_coalesce_keep_siblings");
-        let (inst_lo, mut inst_hi, mut total_glyphs, mut merged_ranges, mut end, mut sib_count, mut has_marker) = {
+        let (slot, first_sticky, inst_lo, mut inst_hi, mut total_glyphs, mut merged_ranges, mut end, mut sib_count, mut has_marker, mut has_unboxed) = {
             let k = self.paint.keep.or_init();
             let r0 = k.prev[i];
-            let mut ranges = [[0u32; 2]; 7];
-            let mut rem = r0.range_mask & RANGE_STD_MASK;
+            let (mut ranges, mut rem) = ([[0u32; 2]; 7], r0.range_mask & RANGE_STD_MASK);
             while rem != 0 {
                 let idx = rem.trailing_zeros() as usize;
                 ranges[idx] = r0.range(&k.prev_rec_extras, 1u8 << idx);
                 rem &= rem - 1;
             }
             let r0_inst = r0.inst(&k.prev_rec_extras);
-            (r0_inst[0], r0_inst[1], r0.glyphs(&k.prev_rec_extras) as usize, ranges, first_end, 1usize, r0.has_marker())
+            let sf = if has_sticky { k.sticky_frame.raw_idx(i) } else { 0 };
+            (r0.capture_slot(), sf, r0_inst[0], r0_inst[1], r0.glyphs(&k.prev_rec_extras) as usize, ranges, first_end, 1usize, r0.has_marker(), false)
         };
+        let cap_budget_rem = (slot != 0).then(|| self.paint.present.as_deref().and_then(|p| p.open_capture.as_ref()).and_then(|c| {
+            c.spec.scroll.map(|_| rune_present::POSE_MAX_RETAINED_INSTANCES.saturating_sub(self.instances.len().saturating_sub(c.inst_start)))
+        })).flatten();
         while end < n {
             let (next, node_next, k) = (end, &self.tree.nodes[end], self.paint.keep.or_init());
             if node_next.parent() != Some(parent) || node_next.hidden() || node_next.vis_flags.raise()
                 || node_next.above.is_some() || node_next.material.is_some() || node_next.vis.has_surface()
-                || node_next.virtual_list() || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
+                || node_next.virtual_list() || node_next.scroll.is_some() || node_next.sticky.is_some()
+                || node_next.cold.get().is_some_and(|c| c.retained_layer.is_some())
+                || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
+                || (has_sticky && (self.scroll.sticky_frame.is_ancestor(next) || k.sticky_frame.raw_idx(next) != first_sticky))
+                || self.paint.row_dy_at(next) != 0.0 || self.paint.row_dy_exact_at(next) != 0.0 || self.paint.row_phase_pt_at(next) != 0.0
             { break; }
-            let (r_next, next_end) = (k.prev[next], k.end[next] as usize);
+            let (r_next, sr_next, next_end) = (k.prev[next], k.prev_shift[next], k.end[next] as usize);
             let r_next_inst = r_next.inst(&k.prev_rec_extras);
-            if !r_next.keep() || r_next.capture_slot() != 0 || r_next.inh != inh
+            if !r_next.keep() || r_next.capture_slot() != slot || r_next.inh != inh
                 || (r_next.range_mask & (RANGE_HELP | RANGE_DROP | RANGE_IMAGES)) != 0
-                || (k.prev_shift[next].flags & shift::HAS_OUTLINE_GLYPH) != 0
+                || (sr_next.flags & shift::HAS_OUTLINE_GLYPH) != 0
                 || next_end <= next || next_end > n || r_next.end as usize != next_end
                 || r_next_inst[0] != inst_hi || self.scene.presented(node_next.id).is_none()
             { break; }
@@ -631,22 +619,21 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 rem &= rem - 1;
             }
             if !contiguous { break; }
-            merged_ranges = cand;
-            inst_hi = r_next_inst[1];
-            total_glyphs += r_next.glyphs(&k.prev_rec_extras) as usize;
+            let next_glyphs = r_next.glyphs(&k.prev_rec_extras) as usize;
+            if slot != 0 {
+                if cap_budget_rem.is_some_and(|rem| r_next_inst[1].saturating_sub(inst_lo) as usize > rem) { break; }
+                self.paint.keep.or_insert().recs[next].inh = inh;
+                if !self.retained_keep_can_copy(r_next, (next, next, next_end), ((sr_next.flags & shift::ANY_SEEN) != 0, sr_next.bounds, sr_next.cull, [0.0, 0.0])) { break; }
+                has_unboxed |= (sr_next.flags & shift::HAS_UNBOXED_SHAPE) != 0;
+            }
+            (merged_ranges, inst_hi, total_glyphs, end, sib_count) = (cand, r_next_inst[1], total_glyphs + next_glyphs, next_end, sib_count + 1);
             has_marker |= r_next.has_marker();
-            end = next_end;
-            sib_count += 1;
         }
-        if sib_count == 1 {
-            self.keep_copy(i, i, first_end, glyph_count);
-            return first_end;
-        }
-        let len = end - i;
-        let (_, bases) = self.begin_kept_copy(i);
+        if sib_count == 1 { self.keep_copy(i, i, first_end, glyph_count); return first_end; }
+        let (len, (_, bases)) = (end - i, self.begin_kept_copy(i));
         let (ilo, ihi) = (inst_lo as usize, inst_hi as usize);
         let mut found_marker = false;
-        {
+        if slot == 0 {
             let k = self.paint.keep.or_init();
             self.instances.extend_from_slice(&k.instances[ilo..ihi]);
             if self.track_marks {
@@ -668,6 +655,14 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             if whi > wlo { self.hit.wheel_hits.extend_from_slice(&k.wheel[wlo as usize..whi as usize]); }
             let [olo, ohi] = merged_ranges[2];
             if ohi > olo { self.hit.overlay_hits.extend_from_slice(&k.overlay[olo as usize..ohi as usize]); }
+        } else {
+            let mut sib = i;
+            while sib < end {
+                let (ib, hb, r_sib) = (self.instances.len(), self.hit.hits.len(), self.paint.keep.or_init().prev[sib]);
+                crate::runtime::paint::retained::keep::copy_prev_slices(self, r_sib, ib, hb, None);
+                sib = self.paint.keep.or_init().end[sib] as usize;
+            }
+            if has_unboxed { self.paint.fast.or_insert().retained_unshiftable_shape = true; }
         }
         if found_marker || has_marker { self.paint.has_compositor_markers = true; }
         let [plo, phi] = merged_ranges[5];
@@ -689,6 +684,10 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         paint.copy_kept_seen(i, i, len);
         paint.inh_scratch[i..end].copy_from_slice(&paint.keep.or_init().inh[i..end]);
         self.remap_kept_inh_range(i, i, len);
+        if has_sticky {
+            let k = self.paint.keep.or_insert();
+            self.scroll.sticky_frame.copy_range_from_cached(i, i, len, &k.sticky_frame, &mut k.sticky_remap);
+        }
         let k = self.paint.keep.or_insert();
         k.shift[i..end].copy_from_slice(&k.prev_shift[i..end]);
         k.remap_shift_origins_range(i, len);
@@ -791,27 +790,10 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
-    static SIBLING_BULK_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SIBLING_BULK_ABSORBED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
+thread_local! { static SIBLING_BULK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
 #[cfg(any(test, feature = "test-helpers"))]
-fn note_sibling_bulk_copy(siblings: usize) {
-    SIBLING_BULK_COPIES.with(|c| c.set(c.get().saturating_add(1)));
-    SIBLING_BULK_ABSORBED.with(|c| c.set(c.get().saturating_add(siblings)));
-}
-
+fn note_sibling_bulk_copy(siblings: usize) { SIBLING_BULK.with(|c| { let (n, a) = c.get(); c.set((n.saturating_add(1), a.saturating_add(siblings))); }); }
 #[cfg(any(test, feature = "test-helpers"))]
-#[doc(hidden)] pub fn reset_sibling_bulk_copy_stats() {
-    SIBLING_BULK_COPIES.with(|c| c.set(0));
-    SIBLING_BULK_ABSORBED.with(|c| c.set(0));
-}
-
+#[doc(hidden)] pub fn reset_sibling_bulk_copy_stats() { SIBLING_BULK.with(|c| c.set((0, 0))); }
 #[cfg(any(test, feature = "test-helpers"))]
-#[doc(hidden)] pub fn sibling_bulk_copy_stats() -> (usize, usize) {
-    (
-        SIBLING_BULK_COPIES.with(std::cell::Cell::get),
-        SIBLING_BULK_ABSORBED.with(std::cell::Cell::get),
-    )
-}
+#[doc(hidden)] pub fn sibling_bulk_copy_stats() -> (usize, usize) { SIBLING_BULK.with(std::cell::Cell::get) }

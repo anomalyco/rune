@@ -171,9 +171,10 @@ impl InhBaseKey {
 
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
 /// `keep_begin`'s `0..n` walk — covering collapsed caret-browse focus, settling static scales,
-/// retreating shadows, held sticky headers, and fold headers — and builds [`ScanCtx`] for the
-/// remaining per-node checks.
+/// retreating shadows, sparse loops/reveals, held sticky headers, and fold headers — and builds
+/// [`ScanCtx`] for the remaining per-node checks.
 #[doc(hidden)] pub fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
+    const SPARSE_DYNAMIC_LIMIT: usize = 64;
     let n = rt.tree.nodes.len();
     let collapsed_caret = rt
         .edit
@@ -190,33 +191,30 @@ impl InhBaseKey {
         rt.paint.keep.or_insert().scan_flags[fi] |= SCAN_DYNAMIC_EXCL;
     }
     let node_index = &rt.tree.node_index;
-    let state::PaintState {
-        static_scales,
-        keep,
-        ..
-    } = &mut rt.paint;
-    if let Some(static_scales) = static_scales.get()
-        && !static_scales.is_empty()
-    {
-        let keep = keep.or_insert();
-        for &id in static_scales.keys() {
-            if let Some(&i) = node_index.get(&id)
-                && i < n
-            {
-                keep.scan_flags[i] |= SCAN_DYNAMIC_EXCL;
-            }
-        }
+    let state::PaintState { static_scales, keep, .. } = &mut rt.paint;
+    let mark = |flags: &mut [u8], id: NodeId| {
+        if let Some(&i) = node_index.get(&id) && i < n { flags[i] |= SCAN_DYNAMIC_EXCL; true } else { false }
+    };
+    if let Some(scales) = static_scales.get() && !scales.is_empty() {
+        let flags = &mut keep.or_insert().scan_flags;
+        for &id in scales.keys() { mark(flags, id); }
     }
     if !rt.motion.retreating_shadows.is_empty() {
-        let node_index = &rt.tree.node_index;
-        let scan_flags = &mut rt.paint.keep.or_insert().scan_flags;
-        for &id in rt.motion.retreating_shadows.keys() {
-            if let Some(&i) = node_index.get(&id)
-                && i < n
-            {
-                scan_flags[i] |= SCAN_DYNAMIC_EXCL;
-            }
-        }
+        let flags = &mut keep.or_insert().scan_flags;
+        for &id in rt.motion.retreating_shadows.keys() { mark(flags, id); }
+    }
+    let (mut has_loops, mut has_reveals, mut marked) = (!rt.motion.loops.is_empty(), !rt.motion.reveals.is_empty(), 0usize);
+    let mut try_mark = |flags: &mut [u8], id: NodeId| {
+        marked += 1;
+        marked <= SPARSE_DYNAMIC_LIMIT && mark(flags, id)
+    };
+    if has_loops && rt.motion.loops.len() <= SPARSE_DYNAMIC_LIMIT {
+        let flags = &mut keep.or_insert().scan_flags;
+        has_loops = rt.motion.loops.keys().any(|&id| !try_mark(flags, id));
+    }
+    if !has_loops && has_reveals && rt.motion.reveals.len() <= SPARSE_DYNAMIC_LIMIT {
+        let flags = &mut keep.or_insert().scan_flags;
+        has_reveals = rt.motion.reveals.iter().any(|(&id, phase)| phase.fading() && !try_mark(flags, id));
     }
     let mut has_unresolved_hold = false;
     if rt.scroll.requests.has_keeps() {
@@ -252,8 +250,6 @@ impl InhBaseKey {
     let has_dissolve = rt.tree.has_dissolve;
     let has_modal = rt.active_modal().is_some();
     let has_versioned_shape = rt.tree.has_versioned_shapes();
-    let has_reveals = !rt.motion.reveals_is_empty();
-    let has_loops = !rt.motion.loops_is_empty();
     let has_active_growth = rt.motion.has_active_growth;
     let has_active_rigid = rt.paint.pixel_snap.get().is_some_and(|snap| snap.has_any_active_rigid());
     let has_exits = !rt.scene.exiting().is_empty();
