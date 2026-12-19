@@ -450,9 +450,6 @@ impl RuntimeCore {
         if mount_shared {
             app.notify_state_changed();
         }
-        if self.scroll.scoped_anchors_skipped {
-            self.scroll.clear_scoped_anchor_skips();
-        }
         if std::mem::take(&mut tx.request_poll) {
             self.schedule_wakes([std::time::Duration::ZERO]);
         }
@@ -696,6 +693,11 @@ impl RuntimeCore {
         self.fulfill_headless_subtree_captures();
         if !end_of_frame.is_empty() {
             self.deliver_end_of_frame_requests_cold(end_of_frame);
+        }
+        // `finish_paint_frame` clears deferred skips when paint completes; clear any survivor here
+        // when paint was skipped (idle frame) or stubbed so skips never leak across frames.
+        if self.scroll.scoped_anchors_skipped {
+            self.scroll.clear_scoped_anchor_skips();
         }
         self.pointer.hover_hold_frame_ends();
         self.animating

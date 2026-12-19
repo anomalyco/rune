@@ -22,6 +22,25 @@ impl requests::ScrollTables {
         self.scoped_anchors_skipped = false;
         self.scoped_anchor_skips.clear();
     }
+
+    /// Drops pending requests and any deferred scoped anchor skip for `viewport`.
+    #[inline]
+    #[doc(hidden)] pub fn cancel_viewport(
+        &mut self,
+        built_ids: &[NodeId],
+        viewport: &str,
+        id: Option<NodeId>,
+    ) {
+        self.requests.step(requests::Event::CancelViewport { viewport });
+        if self.scoped_anchors_skipped
+            && let Some(id) = id
+        {
+            self.scoped_anchor_skips.retain(|&old_s| built_ids.get(old_s) != Some(&id));
+            if self.scoped_anchor_skips.is_empty() {
+                self.scoped_anchors_skipped = false;
+            }
+        }
+    }
 }
 
 /// Bounded fallback chain per `El::scroll_anchor` viewport so removing the primary candidate
@@ -88,11 +107,12 @@ impl RuntimeCore {
     /// non-retained commit, fallback rebuild, or same-frame follow-up commit (including after a
     /// retained splice clears `tree.built`, mapping through `tree.built_ids` into `paint.drawn`).
     #[doc(hidden)] pub fn capture_anchor_keeps_scoped(&mut self, scope_retained: bool) {
+        if !self.tree.built {
+            self.restore_scoped_anchor_keeps();
+            return;
+        }
         self.scroll.clear_scoped_anchor_skips();
-        if !self.tree.built
-            || self.paint.drawn.len() != self.tree.nodes.len()
-            || self.scroll.scrolls.is_empty()
-        {
+        if self.paint.drawn.len() != self.tree.nodes.len() || self.scroll.scrolls.is_empty() {
             return;
         }
         let lists = self.node_lists();

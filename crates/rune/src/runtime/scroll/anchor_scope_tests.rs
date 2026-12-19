@@ -323,3 +323,129 @@ fn scoped_anchor_capture_restores_exterior_keeps_on_focus_followup_rebuild() {
     let ext_off = rt.core().scroll.scrolls[&ext_id].offset;
     assert!((ext_off - 120.0).abs() < 0.5, "expected exterior viewport anchored at 120, got {ext_off}");
 }
+
+#[test]
+fn scoped_anchor_capture_restores_exterior_keeps_on_mount_followup_rebuild() {
+    struct MountFollowState {
+        mount_child: bool,
+        grow_ext: bool,
+        dirty_inner: RetainedRegion,
+    }
+
+    fn view(s: &MountFollowState, _: &mut Cx<MountFollowState>) -> El {
+        let inner = s
+            .dirty_inner
+            .view("dirty-inner", |s: &MountFollowState, _| {
+                let mut wrap = col()
+                    .key("di-wrap")
+                    .size(100.0, 30.0)
+                    .child(el().key("base").size(100.0, 10.0).fill(Color::WHITE));
+                if s.mount_child {
+                    wrap = wrap
+                        .child(el().key("pad-1").size(100.0, 5.0))
+                        .child(
+                            el().key("mounted")
+                                .size(100.0, 10.0)
+                                .fill(Color::BLACK)
+                                .on_mount(|st: &mut MountFollowState, _| {
+                                    st.grow_ext = true;
+                                }),
+                        );
+                }
+                wrap
+            })
+            .size(100.0, 30.0);
+        let vp_ext = col()
+            .key("vp-ext")
+            .size(100.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .scroll_anchor()
+            .child(
+                col()
+                    .w_full()
+                    .child(el().key("ext-spacer").size(100.0, if s.grow_ext { 60.0 } else { 0.0 }))
+                    .child(rows("ext")),
+            );
+        row().key("root").size(220.0, 120.0).child(inner).child(vp_ext)
+    }
+
+    let mut rt = Runtime::new(
+        MountFollowState {
+            mount_child: false,
+            grow_ext: false,
+            dirty_inner: RetainedRegion::new(),
+        },
+        view,
+        (220.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("vp-ext", 0.0, 60.0);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.core_mut().scroll.requests.step(Event::Cancel);
+    let ext_id = rt.core().tree.id_of_path("root/vp-ext").unwrap();
+    let ext_idx0 = rt.core().tree.index_of_path("root/vp-ext").unwrap();
+    assert!((rt.core().scroll.scrolls[&ext_id].offset - 60.0).abs() < 0.5);
+
+    // Splicing `dirty-inner` shifts `vp-ext` by +2 indices and fires `on_mount`, whose follow-up
+    // commit calls `capture_keeps` while `tree.built` is `false`.
+    let rebuilds0 = rt.core().stats.rebuilds;
+    rt.update_retained(|s, tx| {
+        s.mount_child = true;
+        tx.instant();
+        s.dirty_inner.invalidate();
+    });
+    rt.core_mut().capture_keeps_scoped(&mut Tx::default(), true);
+    assert_eq!(rt.core().scroll.requests.keeps().count(), 0);
+    assert!(rt.core().scroll.scoped_anchors_skipped);
+
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(rt.retained_stats().fallbacks, 0);
+    assert_eq!(rt.core().stats.rebuilds, rebuilds0 + 1);
+    assert!(rt.state.grow_ext);
+    assert_eq!(rt.core().tree.index_of_path("root/vp-ext"), Some(ext_idx0 + 2));
+    assert!(!rt.core().scroll.scoped_anchors_skipped);
+    assert!(rt.core().scroll.scoped_anchor_skips.is_empty());
+    let ext_off = rt.core().scroll.scrolls[&ext_id].offset;
+    assert!((ext_off - 120.0).abs() < 0.5, "expected exterior viewport anchored at 120, got {ext_off}");
+}
+
+#[test]
+fn scoped_anchor_capture_cancel_viewport_and_unbuilt_capture_restore() {
+    let mut rt = scoped_runtime(true);
+    let pref_id = rt.core().tree.id_of_path("root/dirty-outer-2").unwrap();
+    rt.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        s.dirty_inner.invalidate();
+    });
+    rt.core_mut().capture_keeps_scoped(&mut Tx::default(), true);
+    assert_eq!(kept_viewports(&rt), vec!["root/vp-enclosing"]);
+    assert_eq!(rt.core().scroll.scoped_anchor_skips.len(), 3);
+
+    {
+        let core = rt.core_mut();
+        core.scroll.cancel_viewport(&core.tree.built_ids, "root/dirty-outer-2", Some(pref_id));
+    }
+    assert!(rt.core().scroll.scoped_anchors_skipped);
+    assert_eq!(rt.core().scroll.scoped_anchor_skips.len(), 2);
+
+    rt.core_mut().commit.set_state_unchanged(true);
+    rt.commit(&Tx::default());
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert!(!rt.core().tree.built);
+    assert!(rt.core().scroll.scoped_anchors_skipped);
+
+    rt.core_mut().capture_keeps(&mut Tx::default());
+    assert_eq!(
+        kept_viewports(&rt),
+        vec!["root/dirty-outer/vp-descendant", "root/vp-enclosing", "root/vp-ext"]
+    );
+    assert!(!rt.core().scroll.scoped_anchors_skipped);
+    assert!(rt.core().scroll.scoped_anchor_skips.is_empty());
+}

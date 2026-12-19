@@ -190,9 +190,15 @@ impl RuntimeCore {
     /// Like [`Self::capture_keeps`], optionally skipping exterior `El::scroll_anchor` viewports
     /// when the upcoming commit is an eligible `CommitKind::Retained` splice.
     #[doc(hidden)] pub fn capture_keeps_scoped(&mut self, tx: &mut Tx, scope_retained: bool) {
-        // The last frame's rects describe these nodes only until a commit replaces them.
+        // The last frame's rects describe these nodes only until a commit replaces them; when a
+        // retained splice cleared `built`, restore deferred exterior anchor skips from `built_ids`
+        // instead of dropping them before the follow-up commit measures.
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
-            self.scroll.clear_scoped_anchor_skips();
+            if !self.tree.built {
+                self.restore_scoped_anchor_keeps();
+            } else {
+                self.scroll.clear_scoped_anchor_skips();
+            }
             if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
             return;
         }
