@@ -101,7 +101,7 @@ struct MockRenderer {
     srgb_blend: bool,
     target_format: Option<rune_gpu::TextureFormat>,
     edr_headroom: f32,
-    prepared: Arc<std::sync::Mutex<Vec<(Option<rune_gpu::TextureFormat>, f32)>>>,
+    prepared: Arc<std::sync::Mutex<Vec<(Option<rune_gpu::TextureFormat>, bool, f32)>>>,
 }
 
 impl SurfaceRendererBackend for MockRenderer {
@@ -138,7 +138,7 @@ impl SurfaceRendererBackend for MockRenderer {
         _draws: &dyn SurfaceDrawList,
         _viewport: (u32, u32),
     ) {
-        self.prepared.lock().unwrap().push((self.target_format, self.edr_headroom));
+        self.prepared.lock().unwrap().push((self.target_format, self.srgb_blend, self.edr_headroom));
     }
 
     fn target(&self, _queue: &rune_gpu::Queue, _index: usize, _bounds: [f32; 4]) {}
@@ -525,12 +525,7 @@ fn edr_headroom_for_target_clamps_sdr_and_srgb_blend_destinations() {
     }
 }
 
-#[test]
-fn prepare_scaled_forwards_sdr_format_and_headroom_on_hdr_window() {
-    use rune_gpu::TextureFormat as Tf;
-    use rune_image::pixels::ImageAtlas;
-    use rune_text::Atlas;
-
+fn scaled_test_device() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
     let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(target_os = "windows")]
     {
@@ -542,13 +537,13 @@ fn prepare_scaled_forwards_sdr_format_and_headroom_on_hdr_window() {
         Ok(pick) => pick,
         Err(err) => {
             rune_gpu::skip_test_without_gpu(&err);
-            return;
+            return None;
         }
     };
     let limits = rune_gpu::Limits::downlevel_defaults()
         .using_resolution(pick.adapter.limits())
         .using_alignment(pick.adapter.limits());
-    let (device, queue) =
+    Some(
         rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("rune-render-surfaces-scaled-test"),
             required_features: rune_gpu::backend::free_features(&pick.adapter),
@@ -556,8 +551,38 @@ fn prepare_scaled_forwards_sdr_format_and_headroom_on_hdr_window() {
             memory_hints: rune_gpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
-        .expect("request_device failed for selected adapter");
+        .expect("request_device failed for selected adapter"),
+    )
+}
 
+fn make_scaled_paint(mock: &MockSurface, srgb_blend: bool) -> crate::ScaledPaint {
+    crate::ScaledPaint::from_parts(crate::ScaledPaintParts {
+        instances: Vec::new(),
+        marks: Vec::new(),
+        surfaces: vec![SurfaceDraw::new(HostedSurface::new(mock.clone(), 1), [0.0, 0.0, 8.0, 8.0])],
+        size: (8, 8),
+        scale: 1.0,
+        srgb_blend,
+        fade_stops: [0.0; 2],
+        grayscale_text: true,
+        element_shaders: Vec::new(),
+        layer_masks: Vec::new(),
+        layer_motion_blurs: Vec::new(),
+        layer_scroll_fade_blurs: Vec::new(),
+        layer_drop_shadows: Vec::new(),
+        backdrop_filters: Vec::new(),
+        effect_backdrops: Vec::new(),
+        backdrop_pad: [0; 4],
+    })
+}
+
+#[test]
+fn prepare_scaled_forwards_sdr_format_and_headroom_on_hdr_window() {
+    use rune_gpu::TextureFormat as Tf;
+    use rune_image::pixels::ImageAtlas;
+    use rune_text::Atlas;
+
+    let Some((device, queue)) = scaled_test_device() else { return };
     let mut renderer = crate::Renderer::new(&device, Tf::Rgba16Float);
     renderer.set_srgb_blend(false);
     renderer.set_edr_headroom(16.0);
@@ -569,47 +594,72 @@ fn prepare_scaled_forwards_sdr_format_and_headroom_on_hdr_window() {
 
     let mock = MockSurface::default();
     mock.has_frame.store(true, Ordering::Relaxed);
-    let make_scaled = |srgb_blend: bool| -> crate::ScaledPaint {
-        crate::ScaledPaint::from_parts(crate::ScaledPaintParts {
-            instances: Vec::new(),
-            marks: Vec::new(),
-            surfaces: vec![SurfaceDraw::new(HostedSurface::new(mock.clone(), 1), [0.0, 0.0, 8.0, 8.0])],
-            size: (8, 8),
-            scale: 1.0,
-            srgb_blend,
-            fade_stops: [0.0; 2],
-            grayscale_text: true,
-            element_shaders: Vec::new(),
-            layer_masks: Vec::new(),
-            layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(),
-            layer_drop_shadows: Vec::new(),
-            backdrop_filters: Vec::new(),
-            effect_backdrops: Vec::new(),
-            backdrop_pad: [0; 4],
-        })
-    };
-
     let mut images = ImageAtlas::default();
     let mut atlas = Atlas::new();
-    let linear_scaled = make_scaled(false);
-    let srgb_scaled = make_scaled(true);
+    let linear_scaled = make_scaled_paint(&mock, false);
+    let srgb_scaled = make_scaled_paint(&mock, true);
 
-    renderer.prepare_scaled(&device, &queue, &mut images, &mut atlas, &linear_scaled, Tf::Rgba8UnormSrgb);
-    renderer.prepare_scaled(&device, &queue, &mut images, &mut atlas, &srgb_scaled, Tf::Bgra8Unorm);
-    renderer.prepare_scaled(&device, &queue, &mut images, &mut atlas, &linear_scaled, Tf::Rgba16Float);
-    renderer.prepare_scaled(&device, &queue, &mut images, &mut atlas, &srgb_scaled, Tf::Rgba16Float);
+    renderer.prepare_scaled_for_format(&device, &queue, &mut images, &mut atlas, &linear_scaled, Tf::Rgba8UnormSrgb);
+    renderer.prepare_scaled_for_format(&device, &queue, &mut images, &mut atlas, &srgb_scaled, Tf::Bgra8Unorm);
+    renderer.prepare_scaled(&device, &queue, &mut images, &mut atlas, &linear_scaled);
+    renderer.prepare_scaled_for_format(&device, &queue, &mut images, &mut atlas, &srgb_scaled, Tf::Rgba16Float);
     renderer.prepare_surfaces_generic::<HostedSurface>(&device, &queue, &[], (8, 8));
 
+    assert_eq!(renderer.edr_headroom(), 16.0);
+    assert!(!renderer.srgb_blend());
+    assert_eq!(
+        *prepared.lock().unwrap(),
+        vec![
+            (Some(Tf::Rgba8UnormSrgb), false, 1.0),
+            (Some(Tf::Bgra8Unorm), true, 1.0),
+            (Some(Tf::Rgba16Float), false, 16.0),
+            (Some(Tf::Rgba16Float), true, 1.0),
+            (Some(Tf::Rgba16Float), false, 16.0),
+        ]
+    );
+}
+
+#[test]
+fn prepare_scaled_preserves_linear_hdr_headroom_from_srgb_window() {
+    use rune_gpu::TextureFormat as Tf;
+    use rune_image::pixels::ImageAtlas;
+    use rune_text::Atlas;
+
+    let Some((device, queue)) = scaled_test_device() else { return };
+    let mut renderer = crate::Renderer::new(&device, Tf::Bgra8Unorm);
+    renderer.set_srgb_blend(true);
+    renderer.set_edr_headroom(16.0);
+    let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    renderer.surfaces = Some(Box::new(MockRenderer {
+        prepared: prepared.clone(),
+        ..MockRenderer::default()
+    }));
+
+    let mock = MockSurface::default();
+    mock.has_frame.store(true, Ordering::Relaxed);
+    let mut images = ImageAtlas::default();
+    let mut atlas = Atlas::new();
+    let linear_scaled = make_scaled_paint(&mock, false);
+    let srgb_scaled = make_scaled_paint(&mock, true);
+
+    renderer.prepare_scaled_for_format(&device, &queue, &mut images, &mut atlas, &linear_scaled, Tf::Rgba16Float);
+    renderer.prepare_scaled_for_format(&device, &queue, &mut images, &mut atlas, &srgb_scaled, Tf::Rgba16Float);
+    renderer.prepare_scaled_for_format(&device, &queue, &mut images, &mut atlas, &linear_scaled, Tf::Bgra8UnormSrgb);
+    renderer.prepare_scaled_for_format(&device, &queue, &mut images, &mut atlas, &linear_scaled, Tf::Rgba8UnormSrgb);
+    renderer.prepare_scaled(&device, &queue, &mut images, &mut atlas, &linear_scaled);
+    renderer.prepare_surfaces_generic::<HostedSurface>(&device, &queue, &[], (8, 8));
+
+    assert!(renderer.srgb_blend());
     assert_eq!(renderer.edr_headroom(), 16.0);
     assert_eq!(
         *prepared.lock().unwrap(),
         vec![
-            (Some(Tf::Rgba8UnormSrgb), 1.0),
-            (Some(Tf::Bgra8Unorm), 1.0),
-            (Some(Tf::Rgba16Float), 16.0),
-            (Some(Tf::Rgba16Float), 1.0),
-            (Some(Tf::Rgba16Float), 16.0),
+            (Some(Tf::Rgba16Float), false, 16.0),
+            (Some(Tf::Rgba16Float), true, 1.0),
+            (Some(Tf::Bgra8UnormSrgb), false, 1.0),
+            (Some(Tf::Rgba8UnormSrgb), false, 1.0),
+            (Some(Tf::Bgra8Unorm), false, 1.0),
+            (Some(Tf::Bgra8Unorm), true, 1.0),
         ]
     );
 }

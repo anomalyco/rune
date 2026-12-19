@@ -265,36 +265,36 @@ pub use rune_paint::SubtreeCapture;
 
 impl Renderer {
     /// Uploads a [`ScaledPaint`]'s images, surfaces, element shaders, fade stops, glyph atlas
+    /// changes, and instances at `scaled.size` for [`Self::format`].
+    ///
+    /// Use [`Self::prepare_scaled_for_format`] when targeting a different destination format (for
+    /// example an SDR offscreen texture on an HDR renderer or a linear float texture on an sRGB
+    /// renderer).
+    #[inline]
+    pub fn prepare_scaled<S: ScaledSurface>(
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+        images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas, scaled: &ScaledPaint<S>,
+    ) {
+        self.prepare_scaled_for_format(device, queue, images, atlas, scaled, self.format);
+    }
+
+    /// Uploads a [`ScaledPaint`]'s images, surfaces, element shaders, fade stops, glyph atlas
     /// changes, and instances at `scaled.size` for destination `format`.
     ///
     /// When `scaled.grayscale_text` is true (all offscreen scaled repaints), disables dual-source
     /// LCD blending (`lcd_frame = false`) so tilted 3D-plane and off-window textures render crisp
     /// grayscale text without RGB subpixel fringes. Call [`Self::add_format`] first when drawing
     /// into a texture format different from [`Self::format`].
-    pub fn prepare_scaled<S: ScaledSurface>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        images: &mut ImageAtlas,
-        atlas: &mut dyn GlyphAtlas,
-        scaled: &ScaledPaint<S>,
+    pub fn prepare_scaled_for_format<S: ScaledSurface>(
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+        images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas, scaled: &ScaledPaint<S>,
         format: rune_gpu::TextureFormat,
     ) {
         self.upload_images(device, queue, images);
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
-            let headroom = crate::upload::surfaces::edr_headroom_for_target(
-                format,
-                scaled.srgb_blend,
-                self.uploads.edr_headroom,
-            );
             self.prepare_surfaces_for_format_generic(
-                device,
-                queue,
-                &scaled.surfaces,
-                scaled.size,
-                format,
-                headroom,
+                device, queue, &scaled.surfaces, scaled.size, format, scaled.srgb_blend, self.uploads.edr_headroom,
             );
         }
         #[cfg(not(feature = "media"))]
@@ -492,12 +492,9 @@ impl Renderer {
         self.upload_images(device, queue, images);
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
-            let headroom = crate::upload::surfaces::edr_headroom_for_target(
-                format,
-                scaled.srgb_blend,
-                self.uploads.edr_headroom,
+            self.prepare_surfaces_for_format_generic(
+                device, queue, &scaled.surfaces, scaled.size, format, scaled.srgb_blend, self.uploads.edr_headroom,
             );
-            self.prepare_surfaces_for_format_generic(device, queue, &scaled.surfaces, scaled.size, format, headroom);
         }
         let byte_source = scaled.srgb_blend
             && matches!(

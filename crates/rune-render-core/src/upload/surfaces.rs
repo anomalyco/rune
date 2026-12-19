@@ -394,17 +394,17 @@ impl Renderer {
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         draws: &[rune_image::place::SurfaceDraw<S>], viewport: (u32, u32),
     ) {
-        self.prepare_surfaces_for_format_generic(device, queue, draws, viewport, self.format, self.uploads.edr_headroom);
+        self.prepare_surfaces_for_format_generic(device, queue, draws, viewport, self.format, self.srgb_blend, self.uploads.edr_headroom);
     }
 
-    /// Prepares native-surface draws targeting an explicit `target_format` and `headroom`.
+    /// Prepares native-surface draws targeting `target_format`, `target_srgb_blend`, and `headroom`.
     #[cfg(feature = "media")]
     pub(crate) fn prepare_surfaces_for_format_generic<S: rune_image::place::SurfaceRevision>(
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         draws: &[rune_image::place::SurfaceDraw<S>], viewport: (u32, u32),
-        target_format: rune_gpu::TextureFormat, headroom: f32,
+        target_format: rune_gpu::TextureFormat, target_srgb_blend: bool, headroom: f32,
     ) {
-        let headroom = edr_headroom_for_target(target_format, self.srgb_blend, headroom);
+        let headroom = edr_headroom_for_target(target_format, target_srgb_blend, headroom);
         let built = match &self.surfaces_building {
             Some(building) => building.try_finish(device),
             None => None,
@@ -430,7 +430,7 @@ impl Renderer {
                 if let Some(importer) = self.surface_importer.take() {
                     surfaces.adopt_importer(importer.into_any());
                 }
-                surfaces.set_srgb_blend(self.srgb_blend);
+                surfaces.set_srgb_blend(target_srgb_blend);
                 surfaces.set_target_format(target_format);
                 surfaces.set_edr_headroom(headroom);
                 surfaces.set_staging(self.uploads.staging(device, queue));
@@ -455,7 +455,7 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         if let Some(s) = &mut self.surfaces {
-            s.set_srgb_blend(self.srgb_blend);
+            s.set_srgb_blend(target_srgb_blend);
             s.set_target_format(target_format);
             s.set_edr_headroom(headroom);
             #[cfg(any(test, feature = "test-hooks"))]
