@@ -1,5 +1,7 @@
 # 05 — Text, IME, Accessibility, and Layout
 
+> **Status: Historical / partially landed (2026-10-21).** Native IME bridges and first-party `crates/rune-text` (`#7854`), `crates/rune-a11y` (`#7857`), and `crates/rune-layout` (`#8272`) shipped; rope/`SumTree` backing for `TextEdit` (`crates/rune-edit/src/document.rs`) remains **Target** in [`PLAN.md`](../PLAN.md). See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 *Research date: 2026-10-21*
 
 ## Executive Summary

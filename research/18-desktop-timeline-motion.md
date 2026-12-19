@@ -1,5 +1,7 @@
 # 18. Desktop timeline motion: what the DOM branch learned
 
+> **Status: Reference / shipped (2026-10-22).** Reference constants behind `crates/rune-core/src/growth.rs` and `crates/rune-text/src/layout/line_metrics.rs`. See [`research/README.md`](README.md).
+
 Scope: the OpenCode Desktop session timeline on branch `timeline-motion` (PR #57224, head `39eb86d`), for the Rune
 rebuild of the session page. Written 2026-10-22. Constants come from source unless marked *measured* (the
 branch's `.jank` harness) or *not in code*. Bare file names are under `packages/app/src/session/timeline/`.

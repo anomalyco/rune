@@ -1,5 +1,7 @@
 # 03 — Flutter (reach), SwiftUI/Core Animation (feel), Rive, Figma, Lottie, Compose
 
+> **Status: Historical pre-build survey (2026-10-21).** See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 Research date: 2026-10-21. Sources are linked inline. Source code read from shallow clones of
 `flutter/flutter` (HEAD `77f043bc`, committed 2026-10-21) and `rive-runtime` (HEAD as of 2026-10-21)
 in a scratch directory. Apple claims come from WWDC transcripts and DocC JSON. Anything marked

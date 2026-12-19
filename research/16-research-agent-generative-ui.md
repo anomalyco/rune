@@ -1,5 +1,7 @@
 # 16. Agent-native and generative UI: what Rune should steal
 
+> **Status: Historical pre-build survey (2026-10-21).** See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 Scope: LLMs generating UI at runtime, how agents perceive and operate UIs, token-efficient UI representations, LLM
 codegen failure modes for UI frameworks, self-verifying loops, design-system-constrained generation. Today is 2026-10-21.
 Evidence quality is marked per item: **[read]** = I read the primary source this session; **[recall]** = from memory of the

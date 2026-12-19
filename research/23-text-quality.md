@@ -1,13 +1,13 @@
 # 23. Text raster quality and motion
 
-Spike S5 from [`PLAN.md`](../PLAN.md), documenting the CoreText bitmap oracle and the calibration
-sheets in [`demo/text/`](../demo/text/README.md).
-
-*Current implementation note:* Rune has since replaced the initial swash embolden approximation
-measured below with a direct port of CoreGraphics' glyph pipeline (`FontSmoothing::On` /
-`ApplePipeline::SMOOTHED` by default on macOS and Mac browsers) and GPU-filled outline box coverage
-(`FontSmoothing::WindfoilChromium` by default elsewhere); see
-[`crates/rune-text/src/raster/coretext_match.rs`](../crates/rune-text/src/raster/coretext_match.rs).
+> **Status: Shipped / updated on `dev`.** Spike S5 from [`PLAN.md`](../PLAN.md), documenting the
+> CoreText bitmap oracle and the calibration sheets in [`demo/text/`](../demo/text/README.md). Rune
+> has since replaced the initial swash embolden approximation measured below with a direct port of
+> CoreGraphics' glyph pipeline (`FontSmoothing::On` / `ApplePipeline::SMOOTHED` by default on macOS
+> and Mac browsers) and GPU-filled outline box coverage (`FontSmoothing::WindfoilChromium` by
+> default elsewhere) in [`crates/rune-text-raster/src/raster/coretext_match.rs`](../crates/rune-text-raster/src/raster/coretext_match.rs),
+> `raster/macos/`, and `outline/`, and retired vendored Parley (`#7854`) in favor of first-party
+> `crates/rune-text`. See [`research/README.md`](README.md).
 
 ## Oracle and metrics
 
