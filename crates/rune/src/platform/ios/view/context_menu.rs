@@ -185,6 +185,7 @@ unsafe fn build_menu_node(
         ContextMenuNode::Action {
             command_id,
             title,
+            badge,
             symbol,
             attributes,
         } => {
@@ -216,7 +217,7 @@ unsafe fn build_menu_node(
                 Retained::retain_raw(raw)
             };
             let action = action?;
-            // SAFETY: freshly created `UIAction`; attribute/state setters are guarded.
+            // SAFETY: freshly created `UIAction`; attribute/state/subtitle/title setters are guarded.
             unsafe {
                 let attrs = attributes.uikit_attributes();
                 if attrs != 0 && responds_to(action.as_ptr(), sel!(setAttributes:)) {
@@ -225,6 +226,17 @@ unsafe fn build_menu_node(
                 let state = attributes.uikit_state();
                 if state != 0 && responds_to(action.as_ptr(), sel!(setState:)) {
                     let () = msg_send![&*action, setState: state];
+                }
+                if let Some(badge) = badge.as_deref() {
+                    if responds_to(action.as_ptr(), sel!(setSubtitle:)) {
+                        let ns_badge = NSString::from_str(badge);
+                        let () = msg_send![&*action, setSubtitle: ns_badge.as_objc_ptr()];
+                    } else if responds_to(action.as_ptr(), sel!(setTitle:)) {
+                        let fallback =
+                            crate::popup_menu::format_title_with_badge(title, Some(badge));
+                        let ns_fallback = NSString::from_str(&fallback);
+                        let () = msg_send![&*action, setTitle: ns_fallback.as_objc_ptr()];
+                    }
                 }
             }
             Some(action)

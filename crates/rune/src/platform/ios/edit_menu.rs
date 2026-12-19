@@ -155,9 +155,12 @@ fn plan_edit_sections(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let title =
+                    crate::popup_menu::format_title_with_badge(item.title(), item.badge_text())
+                        .into_owned();
                 current.push(EditMenuNode::Action {
                     id: id.to_owned(),
-                    title: item.title().to_owned(),
+                    title,
                     symbol,
                     attributes: ItemAttributes {
                         enabled: effective_enabled,

@@ -3691,10 +3691,14 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     const spec = JSON.parse(json);
     const box = h.canvas.getBoundingClientRect();
     const style = spec.style || {};
+    const overrides = Object.fromEntries(['bg', 'fg', 'muted', 'line', 'hover'].filter(k => /^#[0-9a-f]{8}$/i.test(style[k])).map(k => [k, style[k]]));
     const colors = Object.assign(dark
         ? { bg: '#2b2b2b', fg: '#f2f2f2', muted: '#8f8f8f', line: '#454545', hover: '#3d3d3d' }
         : { bg: '#ffffff', fg: '#1a1a1a', muted: '#8c8c8c', line: '#e0e0e0', hover: '#ebebeb' },
-        Object.fromEntries(['bg', 'fg', 'muted', 'line', 'hover'].filter(k => /^#[0-9a-f]{8}$/i.test(style[k])).map(k => [k, style[k]])));
+        overrides);
+    // Default badge foregrounds meet WCAG AA (>= 4.5:1) against both the chip fill (`hover`)
+    // and menu background (`bg`): #616161 (5.20:1 / 6.19:1) light, #b3b3b3 (5.18:1 / 6.75:1) dark.
+    const badgeFg = overrides.muted ?? (dark ? '#b3b3b3' : '#616161');
     const len = (k, fallback) => Number.isFinite(style[k]) && style[k] >= 0 ? style[k] : fallback;
     const pad = len('padding', 4), radius = len('radius', 8), itemRadius = len('itemRadius', 4);
     const menus = [];
@@ -3763,6 +3767,15 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 hint.textContent = sub ? '›' : entry.keyEquivalent.replace(/^mod\+/i, navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+');
                 hint.style.color = colors.muted;
                 row.append(hint);
+            }
+            if (!sub && typeof entry.badge === 'string' && entry.badge.length > 0) {
+                const badge = document.createElement('span');
+                badge.setAttribute('data-rune-menu-badge', '');
+                badge.setAttribute('aria-hidden', 'true');
+                badge.textContent = entry.badge;
+                badge.style.cssText = `font-size:11px;line-height:14px;padding:1px 5px;border-radius:3px;color:${badgeFg};background:${colors.hover};border:1px solid ${colors.line}`;
+                row.setAttribute('aria-description', entry.badge);
+                row.append(badge);
             }
             const item = { row, enabled, sub, id: entry.id };
             rows.push(item);

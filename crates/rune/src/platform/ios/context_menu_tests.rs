@@ -81,9 +81,10 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
         .item(
             PopupItem::new("pin", "Pin")
                 .symbol("  pin.fill  ")
+                .badge("offline")
                 .checked(true),
         )
-        .item(PopupItem::new("blank-sym", "Plain").symbol("   "))
+        .item(PopupItem::new("blank-sym", "Plain").symbol("   ").badge(""))
         .separator()
         .separator()
         .submenu(
@@ -125,6 +126,7 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
         ContextMenuNode::Action {
             command_id: 0,
             title: "Pin".into(),
+            badge: Some("offline".into()),
             symbol: Some("pin.fill".into()),
             attributes: ItemAttributes {
                 enabled: true,
@@ -138,6 +140,7 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
         ContextMenuNode::Action {
             command_id: 1,
             title: "Plain".into(),
+            badge: None,
             symbol: None,
             attributes: ItemAttributes {
                 enabled: true,
@@ -194,6 +197,7 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
         ContextMenuNode::Action {
             command_id: 5,
             title: "Delete".into(),
+            badge: None,
             symbol: Some("trash".into()),
             attributes: ItemAttributes {
                 enabled: true,
