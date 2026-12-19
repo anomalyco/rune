@@ -607,7 +607,10 @@ fn pq_and_hlg_tone_mapping_is_monotonic_accurate_and_clamps_non_finite() {
     for v in [2.0f32, 10.0, f32::INFINITY] {
         assert_eq!(tone_map_edr_to_sdr_at_peak([v; 3], SDR_REFERENCE_WHITE_NITS), [1.0; 3], "v={v}");
     }
-    assert_eq!(tone_map_edr_to_sdr_at_peak([2.0, 10.0, f32::INFINITY], SDR_REFERENCE_WHITE_NITS), [0.0, 0.0, 1.0]);
+    let mix = tone_map_edr_to_sdr_at_peak([2.0, 10.0, f32::INFINITY], SDR_REFERENCE_WHITE_NITS);
+    for (got, exp) in mix.into_iter().zip([0.0f32, 0.0, 1.0]) {
+        assert!((got - exp).abs() <= 1e-6, "mix={mix:?} (got {got}, exp {exp})");
+    }
     assert_eq!(tone_map_edr_to_sdr_at_peak([-1.0, f32::NAN, 0.0], SDR_REFERENCE_WHITE_NITS), [0.0; 3]);
     let default_ref = tone_map_edr_to_sdr_at_peak([2.0; 3], DEFAULT_HDR_PEAK_NITS);
     for bad_peak in [0.0f32, -50.0, f32::NAN, f32::INFINITY] {

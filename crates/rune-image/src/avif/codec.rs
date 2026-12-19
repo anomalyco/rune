@@ -131,6 +131,10 @@ pub(super) fn decode_avif(
     let seq_cicp = parse_av1_seq_hdr_color(&avif.primary_item)
         .or_else(|| avif.av1c.as_ref().and_then(|c| parse_av1_seq_hdr_color(&c.config_obus)));
     let cicp = resolve_cicp(container_nclx, seq_cicp);
+    // Reject BT.2020 constant-luminance (H.273 matrix 10) before dispatching to any backend.
+    if cicp.matrix_coefficients == 10 {
+        return Err(invalid("unsupported BT.2020 constant-luminance matrix"));
+    }
 
     #[cfg(target_vendor = "apple")]
     {
