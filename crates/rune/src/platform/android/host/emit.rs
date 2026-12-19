@@ -719,7 +719,7 @@ pub(super) fn dispatch_with_target(
     for (bridge, req) in pending_shares {
         let id = req.id;
         if let Err(err) = share::jni::start_share(env, &bridge, &req) {
-            deliver_share_result_from_jni(env, id, Err(err));
+            deliver_share_result_from_jni(env, ptr::null_mut(), id, Err(err));
         }
     }
     consumed_back

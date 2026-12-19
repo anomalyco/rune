@@ -86,8 +86,7 @@ pub(crate) struct PageStack {
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
     pending_presence_owner: Option<(u64, usize)>,
-    in_flight_shares: Vec<(u64, usize, crate::share::Reply)>,
-    next_share_id: u64,
+    active_share: Option<(u64, usize, crate::share::Reply)>,
     pub(crate) render_fallback: render_error::RenderFallbackState,
 }
 
@@ -108,8 +107,7 @@ impl PageStack {
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
             pending_presence_owner: None,
-            in_flight_shares: Vec::new(),
-            next_share_id: 0,
+            active_share: None,
             render_fallback: render_error::RenderFallbackState::default(),
         }
     }
@@ -576,40 +574,52 @@ impl PageStack {
         }
     }
 
-    pub(super) fn register_in_flight_share(&mut self, slot: usize, reply: crate::share::Reply) -> u64 {
-        self.next_share_id = self.next_share_id.wrapping_add(1).max(1);
-        let id = self.next_share_id;
-        self.in_flight_shares.push((id, slot, reply));
-        id
+    fn accept_share_step(
+        &mut self,
+        slot: usize,
+        step: ShareStep,
+        needs_redraw: &mut bool,
+    ) -> Option<ShareRequest> {
+        match step {
+            ShareStep::None => None,
+            ShareStep::Refused => {
+                *needs_redraw = true;
+                None
+            }
+            ShareStep::Launch(plan, reply) => {
+                if self.active_share.is_some() {
+                    reply.send(Err(crate::ShareError::Busy));
+                    *needs_redraw = true;
+                    return None;
+                }
+                let id = super::share::next_share_id();
+                self.active_share = Some((id, slot, reply));
+                Some(ShareRequest { id, plan })
+            }
+        }
     }
 
-    pub(super) fn take_in_flight_share(&mut self, id: u64) -> Option<crate::share::Reply> {
-        let pos = self.in_flight_shares.iter().position(|(req_id, _, _)| *req_id == id)?;
-        Some(self.in_flight_shares.swap_remove(pos).2)
+    pub(super) fn take_active_share(&mut self, id: u64) -> Option<crate::share::Reply> {
+        self.active_share.take_if(|(req_id, _, _)| *req_id == id).map(|(_, _, reply)| reply)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn deliver_share_result(&mut self, id: u64, result: crate::ShareResult) -> bool {
-        let Some(reply) = self.take_in_flight_share(id) else {
+        let Some(reply) = self.take_active_share(id) else {
             return false;
         };
         reply.send(result);
         true
     }
 
-    pub(super) fn cancel_in_flight_shares_for_slot(&mut self, slot: usize) {
-        let mut i = 0;
-        while i < self.in_flight_shares.len() {
-            if self.in_flight_shares[i].1 == slot {
-                self.in_flight_shares.swap_remove(i).2.send(Ok(None));
-            } else {
-                i += 1;
-            }
+    pub(super) fn cancel_active_share_for_slot(&mut self, slot: usize) {
+        if let Some((_, _, reply)) = self.active_share.take_if(|(_, owner, _)| *owner == slot) {
+            reply.send(Ok(None));
         }
     }
 
-    pub(super) fn cancel_all_in_flight_shares(&mut self) {
-        for (_, _, reply) in std::mem::take(&mut self.in_flight_shares) {
+    pub(super) fn cancel_active_share(&mut self) {
+        if let Some((_, _, reply)) = self.active_share.take() {
             reply.send(Ok(None));
         }
     }
@@ -646,19 +656,12 @@ impl PageStack {
         if let PresenceStep::Start(ref req) = presence_step {
             self.pending_presence_owner = Some((req.id, top_slot));
         }
-        let mut share_req = match share_step {
-            ShareStep::None => None,
-            ShareStep::Refused => { frame.animating = true; None }
-            ShareStep::Launch(plan, reply) => {
-                let id = self.register_in_flight_share(top_slot, reply);
-                Some(ShareRequest { id, plan })
-            }
-        };
+        let mut share_req = self.accept_share_step(top_slot, share_step, &mut frame.animating);
         if self.pump() {
             frame.animating = true;
         }
         if let Some(ref req) = share_req
-            && !self.in_flight_shares.iter().any(|(id, _, _)| *id == req.id)
+            && !self.active_share.as_ref().is_some_and(|(id, _, _)| *id == req.id)
         {
             share_req = None;
         }
@@ -887,17 +890,13 @@ impl PageStack {
     pub(crate) fn take_top_share_request(&mut self) -> Option<ShareRequest> {
         let &top_slot = self.visible_stack.last()?;
         let wake = self.waker.clone();
-        match self.slots.get_mut(top_slot)?.as_mut()?.take_share(&wake) {
-            ShareStep::Launch(plan, reply) => {
-                let id = self.register_in_flight_share(top_slot, reply);
-                Some(ShareRequest { id, plan })
-            }
-            ShareStep::None | ShareStep::Refused => None,
-        }
+        let step = self.slots.get_mut(top_slot)?.as_mut()?.take_share(&wake);
+        let mut redraw = false;
+        self.accept_share_step(top_slot, step, &mut redraw)
     }
 
     #[cfg(test)]
     pub(crate) fn in_flight_share_count(&self) -> usize {
-        self.in_flight_shares.len()
+        usize::from(self.active_share.is_some())
     }
 }

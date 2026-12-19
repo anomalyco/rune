@@ -134,8 +134,20 @@ pub(crate) fn deliver_user_presence_from_jni(
     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }
 
-pub(crate) fn deliver_share_result_from_jni(env: *mut JNIEnv, id: u64, result: crate::ShareResult) {
-    let reply = HOST.with(|slot| slot.borrow_mut().as_mut()?.stack.take_in_flight_share(id));
+pub(crate) fn deliver_share_result_from_jni(
+    env: *mut JNIEnv,
+    view_obj: jobject,
+    id: u64,
+    result: crate::ShareResult,
+) {
+    let reply = HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let host = borrow.as_mut()?;
+        if host.state.is_inactive() || !host.matches_view(env, view_obj) {
+            return None;
+        }
+        host.stack.take_active_share(id)
+    });
     if let Some(reply) = reply {
         reply.send(result);
         dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());

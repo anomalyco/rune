@@ -156,7 +156,7 @@ impl PageStack {
         page.cancel_user_presence();
         page.cancel_shares();
         page.mark_closed();
-        self.cancel_in_flight_shares_for_slot(slot);
+        self.cancel_active_share_for_slot(slot);
         #[cfg(target_os = "android")]
         if self.pending_pick_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_pick_owner = None; }
         #[cfg(target_os = "android")]

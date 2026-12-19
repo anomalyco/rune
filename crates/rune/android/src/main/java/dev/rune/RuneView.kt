@@ -253,6 +253,14 @@ open class RuneView @JvmOverloads constructor(
     var onShare: ((requestId: Long, intent: Intent) -> Unit)? = null
 
     /**
+     * Optional observer notified on the UI thread when a share request reaches terminal delivery
+     * (chosen target, settled dismissal, failure, or busy). [RuneActivity] uses this to retain
+     * `pendingShareRequestId` across configuration changes during the 120 ms settle window and
+     * clear it only once delivery finishes.
+     */
+    var onShareFinished: ((requestId: Long) -> Unit)? = null
+
+    /**
      * Optional launcher for OS user-presence / biometric verification (`Tx::request_user_presence`).
      *
      * [RuneActivity] wires this automatically. An embedding host with its own [Activity] sets
@@ -2623,14 +2631,20 @@ open class RuneView @JvmOverloads constructor(
         )
     }
 
-    /** Notifies a pending share session that [Activity.onActivityResult] returned for [requestId]. */
-    fun onShareActivityResult(requestId: Long) {
-        RuneShare.onActivityResult(requestId)
+    /**
+     * Notifies a pending share session that [Activity.onActivityResult] returned for [requestId].
+     * Returns `true` if [requestId] matched an active session (still settling or just finished).
+     */
+    fun onShareActivityResult(requestId: Long): Boolean {
+        return RuneShare.onActivityResult(requestId)
     }
 
-    /** Rebinds a surviving share session to this recreated view after a configuration change. */
-    fun rebindPendingShare(requestId: Long) {
-        RuneShare.rebind(requestId, this)
+    /**
+     * Rebinds a surviving share session to this recreated view after a configuration change.
+     * Returns `true` if a session existed for [requestId] (flushing any buffered outcome).
+     */
+    fun rebindPendingShare(requestId: Long): Boolean {
+        return RuneShare.rebind(requestId, this)
     }
 
     /** Delivers a chosen share target component string for [requestId] back to Rust. */
@@ -2648,8 +2662,14 @@ open class RuneView @JvmOverloads constructor(
         RuneShare.complete(this, requestId, RuneShare.STATUS_FAILED, message)
     }
 
+    /** Delivers `ShareError::Busy` for [requestId] when another share sheet is already open. */
+    fun deliverShareBusy(requestId: Long) {
+        RuneShare.complete(this, requestId, RuneShare.STATUS_BUSY, null)
+    }
+
     internal fun dispatchShareResult(requestId: Long, status: Int, value: String?) {
         if (detached) return
+        onShareFinished?.invoke(requestId)
         nativeShareResult(requestId, status, value)
     }
 
@@ -3043,6 +3063,7 @@ open class RuneView @JvmOverloads constructor(
         autofillFieldBounds.setEmpty()
         onDocumentPick = null
         onShare = null
+        onShareFinished = null
         onUserPresence = null
         onBackGestureInterceptChanged = null
         onRenderError = null

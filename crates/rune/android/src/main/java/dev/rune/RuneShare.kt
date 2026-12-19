@@ -20,18 +20,20 @@ import java.util.HashMap
  * AndroidX-free coordinator for `Tx::share` backed by `Intent.createChooser`, a one-shot
  * `EXTRA_CHOSEN_COMPONENT` broadcast receiver, and [RuneShareProvider] for local files.
  *
- * Sessions are anchored to `applicationContext` so an active share chooser survives
+ * Sessions are anchored to `applicationContext` and keyed by process-wide monotonic `requestId`s
+ * so an active share chooser (including its 120 ms `onActivityResult` settle window) survives
  * `Activity`/`RuneView` recreation across configuration changes: [detachForView] clears the dying
- * view reference and buffers any outcome that arrives in the brief gap until [rebind] connects the
+ * view reference and buffers any outcome that arrives in the gap until [rebind] connects the
  * replacement view. A single synchronized lock guarantees each `requestId` is claimed and
- * delivered at most once across broadcast receipt, the `onActivityResult` settle timer, launch
- * errors, and destroy cancellation.
+ * delivered at most once across broadcast receipt, the settle timer, launch errors, and destroy
+ * cancellation, and rejects overlapping launches on the same [RuneView] with [STATUS_BUSY].
  */
 internal object RuneShare {
 
     internal const val STATUS_CHOSEN: Int = 0
     internal const val STATUS_DISMISSED: Int = 1
     internal const val STATUS_FAILED: Int = 2
+    internal const val STATUS_BUSY: Int = 3
 
     private const val SETTLE_DELAY_MS: Long = 120L
     private const val ACTION_PREFIX: String = ".rune.SHARE_CHOSEN."
@@ -84,6 +86,15 @@ internal object RuneShare {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sessions = HashMap<Long, Session>()
 
+    private fun hasOtherActiveSessionLocked(view: RuneView, requestId: Long): Boolean {
+        for (session in sessions.values) {
+            if (!session.finished && session.requestId != requestId && session.view === view) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun start(
         view: RuneView,
         context: Context,
@@ -96,6 +107,12 @@ internal object RuneShare {
         launcher: ((requestId: Long, intent: Intent) -> Unit)?,
         hostActivity: Activity?,
     ) {
+        val alreadyBusy = synchronized(lock) { hasOtherActiveSessionLocked(view, requestId) }
+        if (alreadyBusy) {
+            deliverOnMain(view, requestId, STATUS_BUSY, null)
+            return
+        }
+
         val appContext = context.applicationContext
         val registered = ArrayList<RuneShareProvider.RegisteredFile>(filePaths.size)
         if (filePaths.isNotEmpty()) {
@@ -239,8 +256,19 @@ internal object RuneShare {
         }
         session.receiver = registeredReceiver
         session.pendingIntent = pendingIntent
-        synchronized(lock) {
-            sessions[requestId] = session
+        val rejectedBusy = synchronized(lock) {
+            if (hasOtherActiveSessionLocked(view, requestId)) {
+                true
+            } else {
+                sessions[requestId] = session
+                false
+            }
+        }
+        if (rejectedBusy) {
+            registeredReceiver?.let { r -> runCatching { appContext.unregisterReceiver(r) } }
+            pendingIntent?.let { pi -> runCatching { pi.cancel() } }
+            deliverOnMain(view, requestId, STATUS_BUSY, null)
+            return
         }
         try {
             launcher(requestId, chooser)
@@ -253,14 +281,18 @@ internal object RuneShare {
      * Called when `Activity.onActivityResult` returns for a share chooser. Waits briefly
      * ([SETTLE_DELAY_MS]) when a chosen-component broadcast receiver is active so split-screen
      * `PendingIntent` broadcasts win before falling back to [STATUS_DISMISSED].
+     *
+     * Returns `true` when [requestId] matched an active session (still settling or just finished
+     * inline) so callers retain the pending ID until terminal delivery via
+     * [RuneView.onShareFinished], or `false` when no matching active session exists.
      */
-    fun onActivityResult(requestId: Long) {
+    fun onActivityResult(requestId: Long): Boolean {
         var settle: Runnable? = null
         var immediateDismiss = false
         synchronized(lock) {
-            val session = sessions[requestId] ?: return
+            val session = sessions[requestId] ?: return false
             if (session.finished || session.settleRunnable != null) {
-                return
+                return !session.finished
             }
             if (session.receiver == null) {
                 immediateDismiss = true
@@ -277,6 +309,7 @@ internal object RuneShare {
         } else {
             settle?.let { mainHandler.postDelayed(it, SETTLE_DELAY_MS) }
         }
+        return true
     }
 
     /** Completes [requestId] from a host launcher or direct embedder delivery helper. */
@@ -300,10 +333,13 @@ internal object RuneShare {
         }
     }
 
-    /** Rebinds a surviving session after configuration-change recreation and flushes any buffered result. */
-    fun rebind(requestId: Long, view: RuneView) {
+    /**
+     * Rebinds a surviving session after configuration-change recreation and flushes any buffered
+     * outcome immediately. Returns `true` if a session existed for [requestId], `false` otherwise.
+     */
+    fun rebind(requestId: Long, view: RuneView): Boolean {
         val buffered: BufferedOutcome? = synchronized(lock) {
-            val session = sessions[requestId] ?: return
+            val session = sessions[requestId] ?: return false
             session.view = view
             val pending = session.buffered
             if (pending != null) {
@@ -315,6 +351,7 @@ internal object RuneShare {
         if (buffered != null) {
             deliverOnMain(view, requestId, buffered.status, buffered.value)
         }
+        return true
     }
 
     /** Cancels and delivers [STATUS_DISMISSED] for every session still bound to [view] on destroy. */

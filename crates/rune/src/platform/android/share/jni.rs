@@ -158,12 +158,15 @@ unsafe fn to_jstring_array(
 
 unsafe extern "system" fn native_share_result(
     env: *mut JNIEnv,
-    _this: jobject,
+    this: jobject,
     request_id: jlong,
     status: jint,
     value: jstring,
 ) {
     jni_guard((), || {
+        if this.is_null() {
+            return;
+        }
         let Ok(id) = u64::try_from(request_id) else {
             return;
         };
@@ -177,7 +180,7 @@ unsafe extern "system" fn native_share_result(
             unsafe { from_jstring(env, value) }
         };
         let result = super::decode_share_result(status, text);
-        host::deliver_share_result_from_jni(env, id, result);
+        host::deliver_share_result_from_jni(env, this, id, result);
     });
 }
 

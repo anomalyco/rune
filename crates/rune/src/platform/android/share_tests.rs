@@ -14,10 +14,10 @@ use crate::{
 };
 
 use super::share::{
-    MAX_SHARED_FILES, MAX_TOKEN_STORE_ENTRIES, QueryValue, REQUEST_CODE_SHARE, STATUS_CHOSEN,
-    STATUS_DISMISSED, STATUS_FAILED, ShareIntentAction, ShareStep, TokenOpenError, TokenStore,
-    ValidatedFile, decode_share_result, plan_share_with, resolve_intent_mime,
-    sanitize_display_name, take_share,
+    MAX_SHARED_FILES, MAX_TOKEN_STORE_ENTRIES, QueryValue, REQUEST_CODE_SHARE,
+    REQUEST_CODE_SHARE_COUNT, STATUS_BUSY, STATUS_CHOSEN, STATUS_DISMISSED, STATUS_FAILED,
+    ShareIntentAction, ShareStep, TokenOpenError, TokenStore, ValidatedFile, decode_share_result,
+    plan_share_with, resolve_intent_mime, sanitize_display_name, take_share,
 };
 use super::stack::{BackOutcome, PageStack};
 
@@ -209,7 +209,7 @@ fn plan_share_validates_real_files_and_rejects_dirs_and_missing() {
     let unique = format!(
         "rune-android-share-test-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
+        crate::time::system_now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
@@ -262,7 +262,7 @@ fn plan_share_validates_real_files_and_rejects_dirs_and_missing() {
         [Err(ShareError::Failed(_))]
     ));
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -397,6 +397,10 @@ fn decode_share_result_covers_chosen_dismissed_failed_and_unknown() {
     assert_eq!(decode_share_result(STATUS_CHOSEN, None), Ok(None));
     assert_eq!(decode_share_result(STATUS_DISMISSED, None), Ok(None));
     assert_eq!(
+        decode_share_result(STATUS_BUSY, None),
+        Err(ShareError::Busy)
+    );
+    assert_eq!(
         decode_share_result(STATUS_DISMISSED, Some("ignored".into())),
         Ok(None)
     );
@@ -466,9 +470,12 @@ fn embed_frame_keeps_share_pending_when_android_host_opts_in() {
     );
 }
 
-#[test]
-fn page_stack_delivers_ignores_duplicates_and_cancels_on_close_and_shutdown() {
-    let _ = crate::windows::take_opened();
+fn make_share_stack() -> (
+    PageStack,
+    Arc<Mutex<Vec<ShareResult>>>,
+    Arc<Mutex<Vec<ShareResult>>>,
+) {
+    drop(crate::windows::take_opened());
     let root_heard: Arc<Mutex<Vec<ShareResult>>> = Arc::new(Mutex::new(Vec::new()));
     let child_heard: Arc<Mutex<Vec<ShareResult>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -530,7 +537,7 @@ fn page_stack_delivers_ignores_duplicates_and_cancels_on_close_and_shutdown() {
                                 ),
                             )
                             .state(ChildState { heard: child_buf });
-                            let _ = open_window(spec);
+                            drop(open_window(spec));
                         }),
                 )
         },
@@ -543,6 +550,12 @@ fn page_stack_delivers_ignores_duplicates_and_cancels_on_close_and_shutdown() {
     let (mut stack, _) = make_stack();
     stack.set_initial(vec![WindowSpec::from_app("root", root_app).into()]);
     stack.step_top_frame(0.0);
+    (stack, root_heard, child_heard)
+}
+
+#[test]
+fn page_stack_delivers_ignores_duplicates_and_cancels_on_close_and_shutdown() {
+    let (mut stack, root_heard, child_heard) = make_share_stack();
 
     // 1. Happy path + duplicate/unknown reply ignored.
     assert!(stack.tap_top("share_root"));
@@ -588,7 +601,218 @@ fn page_stack_delivers_ignores_duplicates_and_cancels_on_close_and_shutdown() {
 }
 
 #[test]
+fn page_stack_rejects_overlapping_share_across_pages_with_busy() {
+    let (mut stack, root_heard, child_heard) = make_share_stack();
+
+    // Root opens a share and keeps it in flight.
+    assert!(stack.tap_top("share_root"));
+    let req_root = stack.take_top_share_request().expect("root share");
+    assert_eq!(stack.in_flight_share_count(), 1);
+
+    // Stacked child requests a share while root's share is still active -> Busy.
+    assert!(stack.tap_top("open_child"));
+    stack.step_top_frame(1.0 / 60.0);
+    assert!(stack.tap_top("share_child"));
+    assert!(stack.take_top_share_request().is_none());
+    assert_eq!(stack.in_flight_share_count(), 1);
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(*child_heard.lock().unwrap(), [Err(ShareError::Busy)]);
+
+    // Root's pending reply remained intact and resolves cleanly.
+    assert!(stack.deliver_share_result(req_root.id, Ok(Some("com.example/.Root".into()))));
+    assert_eq!(stack.in_flight_share_count(), 0);
+    assert_eq!(stack.handle_back(), BackOutcome::Consumed);
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(
+        *root_heard.lock().unwrap(),
+        [Ok(Some("com.example/.Root".into()))]
+    );
+}
+
+#[test]
+fn page_stack_ids_are_monotonic_across_replacement_hosts_and_ignore_stale_id() {
+    let (mut host1, _r1, _c1) = make_share_stack();
+    assert!(host1.tap_top("share_root"));
+    let req1 = host1.take_top_share_request().expect("host1 share");
+
+    let (mut host2, root_heard2, _c2) = make_share_stack();
+    assert!(host2.tap_top("share_root"));
+    let req2 = host2.take_top_share_request().expect("host2 share");
+
+    assert!(req2.id > req1.id, "expected {} > {}", req2.id, req1.id);
+    assert!(!host2.deliver_share_result(req1.id, Ok(Some("stale/.Target".into()))));
+    assert_eq!(host2.in_flight_share_count(), 1);
+    assert!(host2.deliver_share_result(req2.id, Ok(Some("fresh/.Target".into()))));
+    assert_eq!(host2.in_flight_share_count(), 0);
+    host2.step_top_frame(1.0 / 60.0);
+    assert_eq!(
+        *root_heard2.lock().unwrap(),
+        [Ok(Some("fresh/.Target".into()))]
+    );
+    host1.shutdown();
+    host2.shutdown();
+}
+
+#[test]
+fn settle_window_rotation_retains_id_buffers_outcome_and_isolates_request_codes() {
+    use std::collections::HashMap;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Outcome {
+        Chosen(&'static str),
+        Dismissed,
+    }
+    struct Session {
+        view: Option<u32>,
+        settling: bool,
+        finished: bool,
+        buffered: Option<Outcome>,
+    }
+    struct Coordinator {
+        sessions: HashMap<u64, Session>,
+        pending_id: Option<u64>,
+        codes: HashMap<i32, u64>,
+        next_offset: i32,
+        delivered: Vec<(u32, u64, Outcome)>,
+    }
+    impl Coordinator {
+        fn new() -> Self {
+            Self {
+                sessions: HashMap::new(),
+                pending_id: None,
+                codes: HashMap::new(),
+                next_offset: 0,
+                delivered: Vec::new(),
+            }
+        }
+        fn launch(&mut self, view: u32, id: u64) -> Option<i32> {
+            if self
+                .sessions
+                .values()
+                .any(|s| !s.finished && s.view == Some(view))
+            {
+                return None;
+            }
+            if self.pending_id.is_some_and(|p| p != id) {
+                return None;
+            }
+            let code = REQUEST_CODE_SHARE + (self.next_offset % REQUEST_CODE_SHARE_COUNT);
+            self.next_offset = (self.next_offset + 1) % REQUEST_CODE_SHARE_COUNT;
+            self.sessions.insert(
+                id,
+                Session {
+                    view: Some(view),
+                    settling: false,
+                    finished: false,
+                    buffered: None,
+                },
+            );
+            self.pending_id = Some(id);
+            self.codes.insert(code, id);
+            Some(code)
+        }
+        fn on_activity_result(&mut self, code: i32) {
+            let Some(id) = self.codes.remove(&code) else {
+                return;
+            };
+            if let Some(s) = self.sessions.get_mut(&id) {
+                if !s.finished {
+                    s.settling = true;
+                }
+            }
+        }
+        fn finish(&mut self, id: u64, outcome: Outcome) {
+            let Some(s) = self.sessions.get_mut(&id) else {
+                return;
+            };
+            if s.finished {
+                return;
+            }
+            s.finished = true;
+            s.settling = false;
+            if let Some(v) = s.view {
+                self.sessions.remove(&id);
+                if self.pending_id == Some(id) {
+                    self.pending_id = None;
+                }
+                self.codes.retain(|_, v_id| *v_id != id);
+                self.delivered.push((v, id, outcome));
+            } else {
+                s.buffered = Some(outcome);
+            }
+        }
+        fn detach(&mut self, view: u32) -> Option<u64> {
+            for s in self.sessions.values_mut() {
+                if s.view == Some(view) {
+                    s.view = None;
+                }
+            }
+            self.pending_id.take()
+        }
+        fn rebind(&mut self, new_view: u32, retained: Option<u64>) {
+            self.pending_id = retained;
+            let Some(id) = retained else { return };
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.view = Some(new_view);
+                if let Some(outcome) = s.buffered.take() {
+                    self.sessions.remove(&id);
+                    if self.pending_id == Some(id) {
+                        self.pending_id = None;
+                    }
+                    self.delivered.push((new_view, id, outcome));
+                }
+            } else {
+                self.pending_id = None;
+            }
+        }
+    }
+
+    let mut coord = Coordinator::new();
+    // Case A: rotation during 120 ms settle window; chosen broadcast arrives while detached.
+    let c1 = coord.launch(1, 10).unwrap();
+    assert!(coord.launch(1, 11).is_none(), "overlapping launch rejected");
+    coord.on_activity_result(c1);
+    assert_eq!(
+        coord.pending_id,
+        Some(10),
+        "ID retained during settle window"
+    );
+    let retained = coord.detach(1);
+    assert_eq!(retained, Some(10));
+    coord.finish(10, Outcome::Chosen("com.gm/.Compose"));
+    coord.finish(10, Outcome::Dismissed); // settle timeout after chosen is ignored
+    assert!(coord.delivered.is_empty());
+    coord.rebind(2, retained);
+    assert_eq!(coord.pending_id, None);
+    assert_eq!(
+        coord.delivered,
+        [(2, 10, Outcome::Chosen("com.gm/.Compose"))]
+    );
+
+    // Case B: settle timer expires while detached -> buffered Dismissed flushes on rebind.
+    let c2 = coord.launch(2, 12).unwrap();
+    assert_ne!(c2, c1);
+    coord.on_activity_result(c2);
+    let retained2 = coord.detach(2);
+    coord.finish(12, Outcome::Dismissed);
+    coord.rebind(3, retained2);
+    assert_eq!(coord.pending_id, None);
+    assert_eq!(coord.delivered.last(), Some(&(3, 12, Outcome::Dismissed)));
+
+    // Case C: late onActivityResult for old code never arms settle on newer request.
+    let c3 = coord.launch(3, 13).unwrap();
+    coord.finish(13, Outcome::Chosen("com.ex/.A"));
+    let c4 = coord.launch(3, 14).unwrap();
+    assert_ne!(c4, c3);
+    coord.on_activity_result(c3);
+    assert!(!coord.sessions[&14].settling);
+    assert_eq!(coord.pending_id, Some(14));
+}
+
+#[test]
 fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
+    let plan_src = include_str!("share/plan.rs");
+    let host_jni_src = include_str!("host/jni.rs");
     let activity_src = include_str!("../../../android/src/main/java/dev/rune/RuneActivity.kt");
     let view_src = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
     let share_src = include_str!("../../../android/src/main/java/dev/rune/RuneShare.kt");
@@ -597,14 +821,27 @@ fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
     let gallery_manifest =
         include_str!("../../../../../examples/android-gallery/AndroidManifest.xml");
 
+    assert!(plan_src.contains("#![forbid(unsafe_code)]"));
+    assert!(host_jni_src.contains("host.matches_view(env, view_obj)"));
+
     assert_eq!(REQUEST_CODE_SHARE, 0x5258);
+    assert_eq!(REQUEST_CODE_SHARE_COUNT, 8);
     assert!(activity_src.contains("private const val REQUEST_CODE_SHARE: Int = 0x5258"));
+    assert!(activity_src.contains("private const val REQUEST_CODE_SHARE_COUNT: Int = 8"));
     assert!(activity_src.contains("pendingShareRequestId"));
+    assert!(activity_src.contains("pendingShareRequestCodes"));
     assert!(activity_src.contains("runeView.onShare ="));
+    assert!(activity_src.contains("runeView.onShareFinished ="));
     assert!(activity_src.contains("runeView.onShareActivityResult(requestId)"));
     assert!(activity_src.contains("runeView.rebindPendingShare("));
+    let ar_start = activity_src.find("override fun onActivityResult(").unwrap();
+    let ar_end = activity_src[ar_start..]
+        .find("override fun onRequestPermissionsResult(")
+        .unwrap();
+    assert!(!activity_src[ar_start..ar_start + ar_end].contains("pendingShareRequestId = null"));
 
     assert!(view_src.contains("var onShare: ((requestId: Long, intent: Intent) -> Unit)? = null"));
+    assert!(view_src.contains("var onShareFinished: ((requestId: Long) -> Unit)? = null"));
     assert!(view_src.contains("fun startShare("));
     assert!(view_src.contains(
         "private external fun nativeShareResult(requestId: Long, status: Int, value: String?)"
@@ -612,6 +849,7 @@ fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
     assert!(view_src.contains("fun deliverShareChosen("));
     assert!(view_src.contains("fun deliverShareDismissed("));
     assert!(view_src.contains("fun deliverShareFailed("));
+    assert!(view_src.contains("fun deliverShareBusy("));
     assert!(view_src.contains("RuneShare.detachForView(this)"));
     assert!(view_src.contains("RuneShare.cancelForView(this)"));
     assert!(view_src.contains("RuneShare.cancelAllDetached()"));
@@ -624,6 +862,7 @@ fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
     assert!(!view_src[td_start..td_start + td_end].contains("RuneShare.cancelForView"));
 
     for needle in [
+        "STATUS_BUSY: Int = 3",
         "private object Api31",
         "private object Api33",
         "RECEIVER_NOT_EXPORTED",
@@ -634,6 +873,7 @@ fn kotlin_and_manifest_share_wiring_matches_rust_contract() {
         "ACTION_SEND_MULTIPLE",
         "ClipData.Item(",
         "SETTLE_DELAY_MS",
+        "hasOtherActiveSessionLocked",
     ] {
         assert!(share_src.contains(needle), "RuneShare.kt missing {needle}");
     }
