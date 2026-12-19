@@ -162,6 +162,19 @@ impl Inh {
 /// `PaintKeep::inh_cold`) behind `Inh::cold`.
 #[derive(Clone, Copy, PartialEq)]
 #[doc(hidden)] pub struct InhCold {
+    /// The nearest hover group's rect in points (x0, y0, x1, y1): where a pointer hovers it.
+    /// Placed first alongside `snap_parent` / `group_hidden` / `in_scroll` so derived `PartialEq`
+    /// short-circuits before scanning rarer default fields (e.g. `color_matrix`).
+    #[doc(hidden)] pub group_rect: [f32; 4],
+    /// The parent's edges, for centring.
+    #[doc(hidden)] pub snap_parent: Option<state::pixel_snap::Parent>,
+    /// True when an ancestor's `El::group_opacity` is below its hovered level, so hits while
+    /// `effective_opacity <= 0.001` stay clipped to `group_rect`.
+    #[doc(hidden)] pub group_hidden: bool,
+    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
+    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
+    /// grid as reflowed subtrees.
+    #[doc(hidden)] pub in_scroll: bool,
     /// `El::stuck_fade`: how much of a stuck header's first child (its title) shows.
     #[doc(hidden)] pub first_fade: f32,
     #[doc(hidden)] pub fade: [f32; 4],
@@ -185,11 +198,6 @@ impl Inh {
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
     #[doc(hidden)] pub pressed: f32,
     #[doc(hidden)] pub press_to: Option<Color>,
-    /// The nearest hover group's rect in points (x0, y0, x1, y1): where a pointer hovers it.
-    #[doc(hidden)] pub group_rect: [f32; 4],
-    /// True when an ancestor's `El::group_opacity` is below its hovered level, so hits while
-    /// `effective_opacity <= 0.001` stay clipped to `group_rect`.
-    #[doc(hidden)] pub group_hidden: bool,
     /// `(scale, anchor, anchor_to)` of ancestors whose scales hold still from the root down.
     #[doc(hidden)] pub still: (f32, [f32; 2], [f32; 2]),
     /// `(scale, anchor, anchor_to)` of ancestors whose scales the app holds or drives.
@@ -229,10 +237,6 @@ impl Inh {
     #[doc(hidden)] pub exact_anchor_to_y: f64,
     /// True when `exact_anchor_y` / `exact_anchor_to_y` hold a scaled ancestor's pivot in scroll.
     #[doc(hidden)] pub has_exact_anchor: bool,
-    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
-    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
-    /// grid as reflowed subtrees.
-    #[doc(hidden)] pub in_scroll: bool,
     /// Active continuous rigid-translation correction (device px) inherited from an enclosing
     /// moving/settling scroll viewport or growth stack (`shift = rigid + rigid_corr`).
     #[doc(hidden)] pub rigid_corr: [f32; 2],
@@ -240,8 +244,6 @@ impl Inh {
     #[doc(hidden)] pub rigid_gliding: [bool; 2],
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     #[doc(hidden)] pub snap_layer: u32,
-    /// The parent's edges, for centring.
-    #[doc(hidden)] pub snap_parent: Option<state::pixel_snap::Parent>,
     /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
     /// marked with `El::growth_card` keep their rounded bottom border intact while growing.
     #[doc(hidden)] pub growth_bottom: Option<f32>,

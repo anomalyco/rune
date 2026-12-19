@@ -18,7 +18,7 @@ use std::mem::swap;
 use rune_motion::{NodeId, Phase, Presented, Scene};
 use rune_paint::Instance;
 
-use crate::runtime::motion::props::{P_HOVER, P_PRESS, P_PRESS_OX, P_PRESS_OY};
+use crate::runtime::motion::props::{P_GROUP_LIT, P_GROUP_REST, P_GROUP_SCALE, P_HOVER, P_HOVER_SCALE, P_PRESS, P_PRESS_OX, P_PRESS_OY, P_PRESS_SCALE, P_PRESS_SCALE_Y};
 use crate::runtime::paint::inh::{Inh, InhCold, InhMod};
 use crate::runtime::paint::state::{BitVec, StickyFrameTable};
 use crate::runtime::types::{Node, NodeGeom};
@@ -135,6 +135,25 @@ impl BankStamp {
             let ox = scene.get(n.id, P_PRESS_OX).unwrap_or(0.0);
             let oy = scene.get(n.id, P_PRESS_OY).unwrap_or(0.0);
             bits(&mut ph, &[pr, ox, oy]);
+            if n.has_press_scale() {
+                let sx = scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0);
+                let sy = scene.get(n.id, P_PRESS_SCALE_Y).unwrap_or(1.0);
+                bits(&mut ph, &[sx, sy]);
+            }
+        }
+        if n.group_fade() {
+            ph.write_u32(scene.get(n.id, P_GROUP_REST).map_or(u32::MAX, f32::to_bits));
+        }
+        if let Some(vc) = n.vis.cold.get() {
+            if vc.group_motion.is_some() {
+                ph.write_u32(scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).to_bits());
+            }
+            if vc.hover_scale.is_some() {
+                ph.write_u32(scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits());
+            }
+            if vc.group_scale.is_some() {
+                ph.write_u32(scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits());
+            }
         }
 
         let mut lh = rune_motion::Fx::default();
@@ -244,33 +263,73 @@ pub(super) fn capture_all(
 
 /// Marks any matched node whose current resting [`BankStamp`] differs from the swapped-in banked
 /// frame's `prev_bank_stamps` entry as `SCAN_MOVED`, in a single `O(N)` top-down pass.
+/// When `capture` is `true`, also populates `k.cur_bank_stamps` (pending [`mask_snap_off`] once
+/// `inh_scratch` is built) so `keep_end` does not compute every resting stamp a second time.
 pub(super) fn mark_mismatched_stamps(
     k: &mut PaintKeep,
     scene: &Scene,
     nodes: &[Node],
     geom: NodeGeom<'_>,
     text: &TextSystem,
+    capture: bool,
 ) {
+    k.cur_bank_stamps.clear();
+    if capture {
+        reserve_twin_headroom(&mut k.cur_bank_stamps, nodes.len(), 64);
+    }
     k.bank.origin_stack.clear();
     for i in 0..nodes.len() {
         // Always advance `origin_stack` even when `old[i] == NONE` or `SCAN_MOVED` so unchanged
         // parked descendants inside a newly mounted/moved resting container retain their origin.
         let resolved = resolve_resting_top_down(scene, nodes, None, &mut k.bank.origin_stack, i);
         let o = k.old[i];
-        if o == NONE || (k.scan_flags[i] & SCAN_MOVED) != 0 {
+        let already_moved = (k.scan_flags[i] & SCAN_MOVED) != 0;
+        let cur = if capture || (o != NONE && !already_moved) {
+            match resolved {
+                Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, &nodes[i], geom, text, &p, origin, exact_size),
+                None => BankStamp::NONE,
+            }
+        } else {
+            BankStamp::NONE
+        };
+        if capture {
+            k.cur_bank_stamps.push(cur);
+        }
+        if o == NONE || already_moved {
             continue;
         }
         let prev = k.prev_bank_stamps.get(o as usize).copied().unwrap_or(BankStamp::NONE);
-        if prev.rect[0] == NAN_BITS {
-            k.scan_flags[i] |= SCAN_MOVED;
-            continue;
-        }
-        let cur = match resolved {
-            Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, &nodes[i], geom, text, &p, origin, exact_size),
-            None => BankStamp::NONE,
-        };
         if !cur.matches(prev) {
             k.scan_flags[i] |= SCAN_MOVED;
+        }
+    }
+}
+
+/// Clears pre-captured [`BankStamp`] entries inside any `inh[i].snap_off()` subtree (matching
+/// `resolve_resting_top_down` with `Some(inh)` without recomputing every stamp). Zero heap
+/// allocations when no node has `snap_off()`.
+pub(super) fn mask_snap_off(stamps: &mut [BankStamp], nodes: &[Node], inh: &[Inh]) {
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..stamps.len() {
+        let anc_suppressed = if stack.is_empty() {
+            false
+        } else if let Some(pr) = nodes[i].parent() {
+            while let Some(&top) = stack.last() {
+                if top <= pr {
+                    break;
+                }
+                stack.pop();
+            }
+            stack.last().copied() == Some(pr)
+        } else {
+            stack.clear();
+            false
+        };
+        if anc_suppressed || inh.get(i).is_some_and(|h| h.snap_off()) {
+            stamps[i] = BankStamp::NONE;
+            if nodes.get(i + 1).is_some_and(|next| next.parent() == Some(i)) {
+                stack.push(i);
+            }
         }
     }
 }

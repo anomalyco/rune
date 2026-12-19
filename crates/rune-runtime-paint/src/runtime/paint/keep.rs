@@ -609,15 +609,21 @@ impl PaintKeepCoreExt for RuntimeCore {
             }
         }
         for f in &mut k.scan_flags { if (*f & SCAN_MOVED) != 0 { *f |= SCAN_LAYOUT_CAND; } }
-        for id in &k.moved {
-            if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
-        }
+        k.cur_bank_stamps.clear();
         if k.swapped_from_bank {
+            // `k.moved` tracks deltas against the outgoing frame (including parked subtrees
+            // re-inserted into `Scene`), not against the swapped-in banked frame; `mark_mismatched_stamps`
+            // verifies every matched node's full `BankStamp` directly against `prev_bank_stamps`
+            // (while structural/style edits already bump `n.epoch` and focus/link/sticky bits remain set).
+            let capture = bank::ENABLED && n >= bank::MIN_BANK_NODES && !self.paint.spatial.is_active_entries();
             let geom = self.tree.geom(&self.commit.layout);
             let (scene, nodes, text) = (&self.scene, &self.tree.nodes, &self.text);
             let k = self.paint.keep.or_insert();
-            bank::mark_mismatched_stamps(k, scene, nodes, geom, text);
+            bank::mark_mismatched_stamps(k, scene, nodes, geom, text, capture);
         } else {
+            for id in &k.moved {
+                if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
+            }
             self.reconcile_virtual_origin_steps(n, same_topo);
         }
         let k = self.paint.keep.or_insert();

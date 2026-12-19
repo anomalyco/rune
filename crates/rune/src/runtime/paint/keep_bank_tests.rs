@@ -183,3 +183,104 @@ fn paint_bank_clears_on_invalidate_and_rejects_oversized_frame() {
     assert_eq!(rt.core().paint.keep.or_init().bank_len(), 0);
     assert_eq!(rt.core().paint.keep.or_init().bank_frame_bytes(), 0);
 }
+
+#[test]
+fn paint_bank_ignores_outgoing_frame_moved_when_stamp_matches() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    let env = Env::new(true, 1.0);
+    let mut banked = Runtime::new(TabState { active: 0, pad: 4.0 }, tab_view, (320.0, 480.0), env.clone());
+    banked.set_paint_keep_strict(true);
+    banked.set_paint_keep_copies(true);
+    let mut fresh = Runtime::new(TabState { active: 0, pad: 4.0 }, tab_view, (320.0, 480.0), env);
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
+
+    banked.frame(0.0);
+    fresh.frame(0.0);
+    let row0_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("row-0")).expect("row-0").id;
+
+    for (step, next_tab) in [(1, 1usize), (2, 0usize)] {
+        for rt in [&mut banked, &mut fresh] {
+            rt.update(|s, tx| { s.active = next_tab; tx.instant(); });
+        }
+        if step == 2 {
+            // Simulate outgoing-frame `scene.paint_changed()` marking the returning tab's node moved.
+            banked.core_mut().paint.record_moved([row0_id]);
+        }
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
+        banked.frame(f64::from(step) / 60.0);
+        fresh.frame(f64::from(step) / 60.0);
+        assert_eq!(inst_bytes(&banked), inst_bytes(&fresh), "step {step} parity");
+    }
+
+    let row0_idx = banked.core().tree.nodes.iter().position(|n| n.id == row0_id).expect("row-0 back");
+    let k = banked.core().paint.keep.or_init();
+    assert!(k.last_swapped_from_bank());
+    assert_eq!(k.scan_flags[row0_idx] & SCAN_MOVED, 0, "matching BankStamp must not be kept SCAN_MOVED from outgoing k.moved");
+}
+
+#[test]
+fn paint_bank_invalidates_changed_settled_hover_scale_and_group_lit() {
+    use crate::runtime::motion::props::{P_GROUP_LIT, P_HOVER_SCALE};
+    use crate::Anim;
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    fn view(s: &TabState, _: &mut Cx<TabState>) -> El {
+        let style = TextStyle::new(12.0, 400.0);
+        let active = s.active;
+        let header = col()
+            .key("hdr")
+            .w(120.0)
+            .h(20.0)
+            .fill(Color::WHITE)
+            .hover_group()
+            .hover_scale(1.25)
+            .child(
+                col()
+                    .key("hdr-lbl")
+                    .w(40.0)
+                    .h(12.0)
+                    .fill(Color::BLACK)
+                    .group_opacity(0.0, 1.0)
+                    .group_motion(Anim::INSTANT, Anim::INSTANT),
+            );
+        let panel = memo(format!("bank-htab-{active}"), active, || {
+            col().w_full().children((0..70).map(|i| {
+                text(format!("t{active}-r{i}")).key(format!("r{i}")).w(100.0).h(12.0).font(style)
+            }))
+        });
+        col().key("root").w_full().h_full().child(header).child(panel)
+    }
+    let env = Env::new(true, 1.0);
+    let mut banked = Runtime::new(TabState { active: 0, pad: 0.0 }, view, (320.0, 480.0), env.clone());
+    banked.set_paint_keep_strict(true);
+    banked.set_paint_keep_copies(true);
+    let mut fresh = Runtime::new(TabState { active: 0, pad: 0.0 }, view, (320.0, 480.0), env);
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
+
+    banked.frame(0.0);
+    fresh.frame(0.0);
+    let hdr_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr")).expect("hdr").id;
+    let lbl_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr-lbl")).expect("hdr-lbl").id;
+    let f_hdr_id = fresh.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr")).expect("hdr").id;
+    let f_lbl_id = fresh.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr-lbl")).expect("hdr-lbl").id;
+
+    for rt in [&mut banked, &mut fresh] {
+        rt.update(|s, tx| { s.active = 1; tx.instant(); });
+    }
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
+    banked.frame(1.0 / 60.0);
+    fresh.frame(1.0 / 60.0);
+
+    // Set settled interaction props directly (no `n.epoch` bump, not animating) before swapping back to tab 0.
+    banked.core_mut().scene.set(hdr_id, P_HOVER_SCALE, 1.25);
+    banked.core_mut().scene.set(lbl_id, P_GROUP_LIT, 1.0);
+    fresh.core_mut().scene.set(f_hdr_id, P_HOVER_SCALE, 1.25);
+    fresh.core_mut().scene.set(f_lbl_id, P_GROUP_LIT, 1.0);
+    for rt in [&mut banked, &mut fresh] {
+        rt.update(|s, tx| { s.active = 0; tx.instant(); });
+    }
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
+    banked.frame(2.0 / 60.0);
+    fresh.frame(2.0 / 60.0);
+    assert!(banked.core().paint.keep.or_init().last_swapped_from_bank());
+    assert_eq!(inst_bytes(&banked), inst_bytes(&fresh), "changed settled hover_scale/group_lit must repaint on bank swap");
+}
