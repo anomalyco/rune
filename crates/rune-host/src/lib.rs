@@ -232,7 +232,8 @@ pub(crate) use frame::stage::{
     FrameAcquireTiming, FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage,
     FrameStageEvent, GpuMeta, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
     PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
-    PointerHandled, UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent,
+    TouchEncodeSample, TouchEncodedTiming, TouchPresentStatus, TouchPresentTiming, PointerHandled,
+    UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent,
     WindowPointerEvent, WindowPointerKind, damage_area_pct,
 };
 #[doc(hidden)]

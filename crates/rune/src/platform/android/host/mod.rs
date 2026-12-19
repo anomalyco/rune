@@ -41,6 +41,7 @@ mod jni;
 mod render_error;
 mod saved_state;
 mod selection;
+mod touch;
 
 pub use self::jni::jni_on_load;
 #[cfg(test)]
@@ -467,20 +468,15 @@ impl Host {
 
     pub(super) fn dispatch_touch_with_perf(
         &mut self,
-        id: u64,
-        phase: crate::TouchPhase,
-        x: f32,
-        y: f32,
-        time_secs: f64,
-        telemetry: crate::el::PointerTelemetry,
+        touch: super::touch::DecodedAndroidTouch,
     ) {
         let now = crate::time::now();
         let present_tid = self.present_worker_tid();
         let was_gesture = self.stack.top_touch_gesture_active();
-        if phase == crate::TouchPhase::Started {
+        if touch.phase == crate::TouchPhase::Started {
             self.perf_hint.on_gesture_wake(now, present_tid);
         }
-        self.stack.touch_with_telemetry(id, phase, x, y, time_secs, telemetry);
+        self.stack.touch_decoded(touch);
         if !was_gesture && self.stack.top_touch_gesture_active() {
             self.perf_hint.on_gesture_start(now, present_tid);
         }

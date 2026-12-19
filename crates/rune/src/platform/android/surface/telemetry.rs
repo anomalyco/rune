@@ -10,8 +10,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod touch;
+
+#[cfg(target_os = "android")]
+pub(crate) use self::touch::begin_observed_draw;
+#[cfg_attr(not(any(feature = "cpu-boot", test)), allow(unused_imports))]
+pub(crate) use self::touch::deliver_touch_drawn_unavailable;
+#[allow(unused_imports)]
+pub(crate) use self::touch::{
+    clear_touch_latency, deliver_sync_touch_present, deliver_touch_skipped,
+    deliver_touch_unchanged, latch_touch_latency, monotonic_now_ns, stage_touch_drawn,
+};
+
 use crate::frame::present_time::DisplayTimingTracker;
-use crate::frame::stage::CompletedPresentTime;
+use crate::frame::present_time::display_timing::MAX_PENDING_PRESENTS;
+use crate::frame::stage::{CompletedPresentTime, PendingTouchPresent, ResolvedTouchPresent};
 use crate::time::Instant;
 
 static NEXT_ANDROID_DAMAGE_PRODUCER_ID: AtomicU64 = AtomicU64::new(1);
@@ -367,6 +380,8 @@ pub(crate) struct AndroidGpuTelemetry {
     display_timing: DisplayTimingTracker,
     pending_present_times: [Option<CompletedPresentTime>; PENDING_PRESENT_TIMES_CAP],
     pending_present_times_len: usize,
+    pending_touch_presents: [Option<ResolvedTouchPresent>; PENDING_PRESENT_TIMES_CAP],
+    pending_touch_presents_len: usize,
     #[cfg(target_os = "android")]
     timing_scratch: Vec<rune_gpu::PastPresentationTiming>,
 }
@@ -388,6 +403,8 @@ impl AndroidGpuTelemetry {
             display_timing: DisplayTimingTracker::new(),
             pending_present_times: [None; PENDING_PRESENT_TIMES_CAP],
             pending_present_times_len: 0,
+            pending_touch_presents: [None; PENDING_PRESENT_TIMES_CAP],
+            pending_touch_presents_len: 0,
             #[cfg(target_os = "android")]
             timing_scratch: Vec::new(),
         }
@@ -404,7 +421,7 @@ impl AndroidGpuTelemetry {
     pub(crate) fn invalidate_gpu_meta(&mut self) {
         self.last_gpu_meta_key = None;
         self.pending_gpu_meta = None;
-        self.clear_display_timing();
+        self.discard_display_timing();
     }
 
     /// Drops staged per-frame telemetry and in-flight timer correlations when observation turns
@@ -424,12 +441,36 @@ impl AndroidGpuTelemetry {
         self.display_timing.clear();
         self.pending_present_times = [None; PENDING_PRESENT_TIMES_CAP];
         self.pending_present_times_len = 0;
+        self.pending_touch_presents = [None; PENDING_PRESENT_TIMES_CAP];
+        self.pending_touch_presents_len = 0;
+    }
+
+    fn discard_display_timing(&mut self) {
+        self.last_swap_gen = None;
+        let mut buf: [Option<ResolvedTouchPresent>; MAX_PENDING_PRESENTS] = [None; MAX_PENDING_PRESENTS];
+        let mut len = 0usize;
+        self.display_timing.drain_discarded_and_clear(|item| {
+            if len < MAX_PENDING_PRESENTS { buf[len] = Some(item); len += 1; }
+        });
+        self.pending_present_times = [None; PENDING_PRESENT_TIMES_CAP];
+        self.pending_present_times_len = 0;
+        for item in buf[..len].iter().copied().flatten() { self.push_touch_present(item); }
     }
 
     fn sync_swapchain_gen(&mut self, swap_gen: u64) {
         if self.last_swap_gen != Some(swap_gen) {
-            self.clear_display_timing();
+            self.discard_display_timing();
             self.last_swap_gen = Some(swap_gen);
+        }
+    }
+
+    fn push_touch_present(&mut self, sample: ResolvedTouchPresent) {
+        if self.pending_touch_presents_len < PENDING_PRESENT_TIMES_CAP {
+            self.pending_touch_presents[self.pending_touch_presents_len] = Some(sample);
+            self.pending_touch_presents_len += 1;
+        } else {
+            self.pending_touch_presents.rotate_left(1);
+            self.pending_touch_presents[PENDING_PRESENT_TIMES_CAP - 1] = Some(sample);
         }
     }
 
@@ -469,13 +510,14 @@ impl AndroidGpuTelemetry {
         swap_gen: u64,
         frame_seq: u64,
         target: Option<Instant>,
-    ) {
+    ) -> Option<u32> {
         if !surface.supports_display_timing() {
-            return;
+            return None;
         }
         self.harvest_display_timings(surface, swap_gen);
         let id = self.record_present_submitted(swap_gen, frame_seq, target, crate::time::now(), crate::frame::host_clock::now_ns());
         surface.set_next_present_id(id);
+        Some(id)
     }
 
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -488,40 +530,71 @@ impl AndroidGpuTelemetry {
         now_ns: u64,
     ) -> u32 {
         self.sync_swapchain_gen(swap_gen);
-        self.display_timing.alloc_and_record(frame_seq, target, now, now_ns)
+        let (id, evicted) = self.display_timing.alloc_and_record(frame_seq, target, now, now_ns);
+        if let Some(evicted) = evicted {
+            self.push_touch_present(evicted);
+        }
+        id
+    }
+
+    pub(crate) fn attach_touch(&mut self, present_id: u32, touch: PendingTouchPresent) -> bool {
+        self.display_timing.attach_touch(present_id, touch)
     }
 
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn ingest_display_timings(
-        &mut self,
-        samples: &[rune_gpu::PastPresentationTiming],
-        now_ns: u64,
-    ) {
+    pub(crate) fn ingest_display_timings(&mut self, samples: &[rune_gpu::PastPresentationTiming], now_ns: u64) {
         let mut buf = [CompletedPresentTime::default(); PENDING_PRESENT_TIMES_CAP];
         let mut len = 0usize;
+        let mut touch_buf: [Option<ResolvedTouchPresent>; MAX_PENDING_PRESENTS] = [None; MAX_PENDING_PRESENTS];
+        let mut touch_len = 0usize;
         self.display_timing.ingest(samples, now_ns, |sample| {
-            if len < PENDING_PRESENT_TIMES_CAP {
-                buf[len] = sample;
-                len += 1;
-            } else {
-                buf.rotate_left(1);
-                buf[PENDING_PRESENT_TIMES_CAP - 1] = sample;
-            }
+            if len < PENDING_PRESENT_TIMES_CAP { buf[len] = sample; len += 1; } else { buf.rotate_left(1); buf[PENDING_PRESENT_TIMES_CAP - 1] = sample; }
+        }, |touch| {
+            if touch_len < MAX_PENDING_PRESENTS { touch_buf[touch_len] = Some(touch); touch_len += 1; }
         });
-        for sample in buf[..len].iter().copied() {
-            self.push_present_time(sample);
+        for sample in buf[..len].iter().copied() { self.push_present_time(sample); }
+        for touch in touch_buf[..touch_len].iter().copied().flatten() { self.push_touch_present(touch); }
+    }
+
+    fn take_pending_touch_presents(&mut self) -> ([Option<ResolvedTouchPresent>; PENDING_PRESENT_TIMES_CAP], usize) {
+        let items = self.pending_touch_presents;
+        let len = self.pending_touch_presents_len;
+        self.pending_touch_presents = [None; PENDING_PRESENT_TIMES_CAP];
+        self.pending_touch_presents_len = 0;
+        (items, len)
+    }
+
+    /// Marks all unresolved pending touch-tracked frames as `Discarded` and delivers buffered
+    /// touch-present records whose `FrameGate` epoch is still active.
+    pub(crate) fn flush_discarded_touch_presents(&mut self, reports: &crate::frame::encoded::FrameReports) {
+        self.discard_display_timing();
+        let (items, len) = self.take_pending_touch_presents();
+        for item in items[..len].iter().copied().flatten() {
+            reports.deliver_touch_presented_for_epoch(item.gate_epoch, &item.timing);
         }
     }
 
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) fn deliver_pending_present_times(&mut self, reports: &crate::frame::encoded::FrameReports) {
+        let _ = self.deliver_pending_present_times_inner(reports, None);
+    }
+
+    fn deliver_pending_present_times_inner(&mut self, reports: &crate::frame::encoded::FrameReports, defer_seq: Option<u64>) -> Option<crate::TouchPresentTiming> {
         let items = self.pending_present_times;
         let len = self.pending_present_times_len;
         self.pending_present_times = [None; PENDING_PRESENT_TIMES_CAP];
         self.pending_present_times_len = 0;
-        for sample in items[..len].iter().copied().flatten() {
-            reports.deliver_presented_time(sample);
+        for sample in items[..len].iter().copied().flatten() { reports.deliver_presented_time(sample); }
+        let (touch_items, touch_len) = self.take_pending_touch_presents();
+        let mut deferred = None;
+        for item in touch_items[..touch_len].iter().copied().flatten() {
+            if defer_seq == Some(item.timing.seq) && reports.obs_fast_path_target().is_some_and(|(e, _)| e == item.gate_epoch) {
+                deferred = Some(item.timing);
+            } else {
+                reports.deliver_touch_presented_for_epoch(item.gate_epoch, &item.timing);
+            }
         }
+        deferred
     }
 
     /// Records that surface GPU timer slot `timer_seq` belongs to this page's `obs_frame_seq`.
@@ -630,10 +703,8 @@ impl AndroidGpuTelemetry {
         current_seq: u64,
         rt: &crate::runtime::RuntimeCore,
         renderer: &crate::render::Renderer,
-    ) {
-        if let Some(telemetry) = slot.as_deref_mut() {
-            telemetry.deliver_post_frame(reports, current_seq, true);
-        }
+    ) -> Option<crate::TouchPresentTiming> {
+        let deferred = slot.as_deref_mut().and_then(|t| t.deliver_post_frame(reports, current_seq, true));
         let fast_paths = crate::FrameFastPaths::new(
             gate_epoch,
             current_seq,
@@ -642,16 +713,18 @@ impl AndroidGpuTelemetry {
         )
         .with_damage(slot.as_deref().map(Self::damage_snapshot));
         reports.deliver_fast_paths(&fast_paths);
+        deferred
     }
 
     /// Delivers staged `GpuMeta`, `CompletedGpuTime` backfills, and `FrameGpuStats` right after
-    /// `FrameStageScope::end()` and before `FrameReports::drawn_with_present`.
+    /// `FrameStageScope::end()` and before `FrameReports::drawn_with_present`, returning any
+    /// inline `TouchPresentTiming` resolved for `current_seq` so it emits after `Encoded`.
     pub(crate) fn deliver_post_frame(
         &mut self,
         reports: &mut crate::frame::encoded::FrameReports,
         current_seq: u64,
         drew: bool,
-    ) {
+    ) -> Option<crate::TouchPresentTiming> {
         let pending_meta = self.pending_gpu_meta.take();
         let mut frame_stats = if drew {
             self.pending_frame_stats.take()
@@ -676,9 +749,10 @@ impl AndroidGpuTelemetry {
                 reports.deliver_gpu_time(sample);
             }
         }
-        self.deliver_pending_present_times(reports);
+        let deferred = self.deliver_pending_present_times_inner(reports, drew.then_some(current_seq));
         if let Some(stats) = frame_stats {
             reports.set_gpu_stats(stats);
         }
+        deferred
     }
 }

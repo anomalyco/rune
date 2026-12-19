@@ -440,6 +440,14 @@ pub use frame::stage::RemountFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::StageBoundary;
 #[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchEncodeSample;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchEncodedTiming;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchPresentStatus;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchPresentTiming;
+#[cfg(feature = "full-runtime")]
 pub use frame::stage::UploadFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::UploadRejectCounts;

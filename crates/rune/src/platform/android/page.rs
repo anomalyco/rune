@@ -16,7 +16,7 @@ use crate::window::WindowHandle;
 use crate::Haptic;
 #[cfg(test)]
 use crate::KeyEvent;
-use crate::{ColorScheme, TouchPhase};
+use crate::ColorScheme;
 
 #[cfg(target_os = "android")]
 use super::document::Document;
@@ -95,18 +95,7 @@ pub(super) trait AndroidPage {
     fn notify_network_path_change(&mut self);
     #[cfg(target_os = "android")]
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind);
-    #[allow(clippy::too_many_arguments)]
-    fn touch(
-        &mut self,
-        id: u64,
-        phase: TouchPhase,
-        x: f32,
-        y: f32,
-        time_secs: f64,
-        telemetry: crate::el::PointerTelemetry,
-        env: StackEnv,
-        wake: &Waker,
-    );
+    fn touch(&mut self, touch: super::touch::DecodedAndroidTouch, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -403,21 +392,13 @@ impl AndroidPage for TypedPage {
         self.notify_clock_change_inner(kind);
     }
 
-    fn touch(
-        &mut self,
-        id: u64,
-        phase: TouchPhase,
-        x: f32,
-        y: f32,
-        time_secs: f64,
-        telemetry: crate::el::PointerTelemetry,
-        env: StackEnv,
-        wake: &Waker,
-    ) {
-        self.note_input_dispatch_now();
+    fn touch(&mut self, touch: super::touch::DecodedAndroidTouch, env: StackEnv, wake: &Waker) {
+        self.note_touch_dispatch(touch.time_ns);
         self.ensure_runtime(env, wake);
         self.state.with_driver(&mut |core, app| {
-            let _ = core.dispatch_window_platform_pointer(app, id, phase, x, y, time_secs, telemetry);
+            let _ = core.dispatch_window_platform_pointer(
+                app, touch.id, touch.phase, touch.x, touch.y, touch.time_secs, touch.telemetry,
+            );
         });
     }
 

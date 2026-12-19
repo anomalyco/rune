@@ -223,13 +223,13 @@ fn android_stylus_telemetry_hover_and_eraser_mapping() {
     );
     let hover_fx: Vec<_> = super::machine::step(
         &mut s,
-        super::machine::Event::Touch {
+        super::machine::Event::Touch(super::touch::RawAndroidTouch {
             action: ACTION_HOVER_MOVE,
             flags: 0,
             pointer_id: 5,
             x_px: 200.0,
             y_px: 100.0,
-            time_ms: 500,
+            time_ms: 500, time_ns: -1,
             telemetry: RawAndroidTouchTelemetry {
                 tool_type: TOOL_TYPE_STYLUS,
                 pressure: 0.0,
@@ -237,7 +237,7 @@ fn android_stylus_telemetry_hover_and_eraser_mapping() {
                 orientation_rad: 0.0,
                 ..Default::default()
             },
-        },
+        }),
     )
     .into_iter()
     .collect();
@@ -248,15 +248,15 @@ fn android_stylus_telemetry_hover_and_eraser_mapping() {
     )));
     let exit_fx: Vec<_> = super::machine::step(
         &mut s,
-        super::machine::Event::Touch {
+        super::machine::Event::Touch(super::touch::RawAndroidTouch {
             action: ACTION_HOVER_EXIT,
             flags: 0,
             pointer_id: 5,
             x_px: 200.0,
             y_px: 100.0,
-            time_ms: 510,
+            time_ms: 510, time_ns: -1,
             telemetry: RawAndroidTouchTelemetry { tool_type: TOOL_TYPE_STYLUS, ..Default::default() },
-        },
+        }),
     )
     .into_iter()
     .collect();
@@ -431,9 +431,7 @@ fn drive_android_stack(
         match effect {
             Effect::AttachSurface { viewport, scale } => st.set_viewport(*viewport, *scale),
             Effect::SetActive(active) => st.set_host_focused(*active),
-            Effect::Touch { id, phase, x, y, time_secs, telemetry } => {
-                st.touch_with_telemetry(*id, *phase, *x, *y, *time_secs, *telemetry);
-            }
+            Effect::Touch(touch) => st.touch_decoded(*touch),
             Effect::PointerHover { x, y, telemetry } => st.pointer_hover(*x, *y, *telemetry),
             Effect::PointerMove { x, y, telemetry } => st.pointer_move(*x, *y, *telemetry),
             Effect::PointerButton { x, y, button, pressed, telemetry } => {
@@ -449,14 +447,14 @@ fn drive_android_stack(
 }
 
 fn mouse_touch_ev(scale: f32, action: i32, btn: i32, x_dp: f32, y_dp: f32, t: i64) -> super::machine::Event {
-    super::machine::Event::Touch {
-        action, flags: 0, pointer_id: 0, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t,
+    super::machine::Event::Touch(super::touch::RawAndroidTouch {
+        action, flags: 0, pointer_id: 0, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t, time_ns: -1,
         telemetry: super::touch::RawAndroidTouchTelemetry {
             tool_type: super::touch::TOOL_TYPE_MOUSE,
             button_state: btn,
             ..Default::default()
         },
-    }
+    })
 }
 
 #[test]
@@ -588,10 +586,10 @@ fn android_scroll_mouse_button_and_hover_reject_detached_destroyed_and_unattache
     let btn_down = Event::MouseButton(RawAndroidMouseButton {
         pressed: true, pointer_id: 0, button_bit: BUTTON_SECONDARY, x_px: 100.0, y_px: 100.0,
     });
-    let hover = Event::Touch {
-        action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 0, x_px: 100.0, y_px: 100.0, time_ms: 1,
+    let hover = Event::Touch(super::touch::RawAndroidTouch {
+        action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 0, x_px: 100.0, y_px: 100.0, time_ms: 1, time_ns: -1,
         telemetry: RawAndroidTouchTelemetry { tool_type: TOOL_TYPE_MOUSE, ..Default::default() },
-    };
+    });
 
     // Unattached surface drops scroll, mouse button, and hover.
     let mut s = State::default();
@@ -835,9 +833,9 @@ fn android_finger_and_stylus_touch_share_logical_coordinates_and_scaled_contact_
     stack.step_top_frame(0.0);
     assert_eq!(stack.top_runtime_core().unwrap().zoom(), 2.0);
 
-    let touch_ev = |action, id, x_dp, y_dp, t, telemetry| Event::Touch {
-        action, flags: 0, pointer_id: id, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t, telemetry,
-    };
+    let touch_ev = |action, id, x_dp, y_dp, t, telemetry| Event::Touch(super::touch::RawAndroidTouch {
+        action, flags: 0, pointer_id: id, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t, time_ns: -1, telemetry,
+    });
 
     // Finger tap at window dp (120, 220) -> logical (60, 110), local (60, 30); contact 48x32 px -> 24x16 dp -> 8x12 view pt.
     let finger_tel = RawAndroidTouchTelemetry {
@@ -918,10 +916,10 @@ fn android_touch_stylus_mouse_and_wheel_honor_custom_pointer_map_and_off_plane_r
 
     let (mut machine, scale) = (State::default(), 2.0f32);
     let mouse_ev = |a, b, x, y, t| mouse_touch_ev(scale, a, b, x, y, t);
-    let contact_ev = |action, id, tool_type, x_dp, y_dp, t| Event::Touch {
-        action, flags: 0, pointer_id: id, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t,
+    let contact_ev = |action, id, tool_type, x_dp, y_dp, t| Event::Touch(super::touch::RawAndroidTouch {
+        action, flags: 0, pointer_id: id, x_px: x_dp * scale, y_px: y_dp * scale, time_ms: t, time_ns: -1,
         telemetry: RawAndroidTouchTelemetry { tool_type, ..Default::default() },
-    };
+    });
     drive_android_stack(&mut machine, &mut stack, Event::Started);
     drive_android_stack(&mut machine, &mut stack, Event::Resumed);
     drive_android_stack(&mut machine, &mut stack, Event::SurfaceCreated { width_px: 720, height_px: 1280, scale, dark: true });

@@ -24,10 +24,12 @@ use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
 use super::telemetry::{
-    AcquireSample, AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord,
-    can_record_android_presented, can_time_android_gpu, capture_worker_origin,
+    AcquireSample, AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord, begin_observed_draw,
+    can_record_android_presented, can_time_android_gpu, capture_worker_origin, clear_touch_latency,
     compositor_state_blocks_unchanged_skip, compute_report_started, deliver_acquire_timing,
-    record_offloaded_present_timing, store_submit_nanos, use_encoder_gpu_timer,
+    deliver_sync_touch_present, deliver_touch_skipped, deliver_touch_unchanged,
+    latch_touch_latency, record_offloaded_present_timing, stage_touch_drawn, store_submit_nanos,
+    use_encoder_gpu_timer,
 };
 use super::{
     AcquireOutcome, AndroidSurface, acquire_guarded, android_frame_is_unchanged,
@@ -42,6 +44,7 @@ struct PreparedPageFrame {
     format: rune_gpu::TextureFormat,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
     armed_timer_seq: Option<u64>,
+    armed_present_id: Option<u32>,
     obs_seq: Option<u64>,
     #[cfg(feature = "native-surface")]
     pre_surface_revs: Vec<u64>,
@@ -64,6 +67,7 @@ impl AndroidSurface {
         frame_reports: &mut FrameReports,
         observability: &HostObservability,
         gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
+        touch_latency: &mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
     ) -> EmbedFrame {
         self.last_wait_present_nanos = 0;
         self.last_frame_skipped_unchanged = false;
@@ -86,10 +90,12 @@ impl AndroidSurface {
                 capture_sink,
                 frame_reports,
                 gpu_telemetry,
+                touch_latency,
                 frame_scope,
                 target,
                 t0: None,
                 acquire_dur: Duration::ZERO,
+                armed_present_id: None,
                 encoded: None,
                 present_returned: None,
                 offloaded_present: false,
@@ -245,13 +251,8 @@ impl AndroidSurface {
             );
             (target_format, target, size, dmg_target)
         };
-        if let Some(frame_seq) = obs_seq {
-            renderer.reset_frame_draw_stats();
-            if self.is_vulkan && !self.gpu.is_lost() && let Some(attached) = &self.surface && attached.surface.supports_display_timing() {
-                let swap_gen = crate::window::surface_generation(&attached.surface);
-                gpu_telemetry.get_or_insert_with(|| Box::new(AndroidGpuTelemetry::new())).arm_display_timing(&attached.surface, swap_gen, frame_seq, obs_target);
-            }
-        }
+        let surf_ref = self.surface.as_ref().map(|a| &a.surface);
+        let armed_present_id = begin_observed_draw(renderer, self.is_vulkan, self.gpu.is_lost(), surf_ref, obs_seq, obs_target, gpu_telemetry);
         #[cfg(feature = "native-surface")]
         let mut pre_surface_revs = Vec::new();
         #[cfg(feature = "native-surface")]
@@ -283,7 +284,7 @@ impl AndroidSurface {
             renderer.release_gpu_timer();
         }
         PreparedPageFrame {
-            frame, target, encoder, size, format: target_format, capture: None, armed_timer_seq, obs_seq,
+            frame, target, encoder, size, format: target_format, capture: None, armed_timer_seq, armed_present_id, obs_seq,
             #[cfg(feature = "native-surface")] pre_surface_revs,
         }
     }
@@ -373,10 +374,12 @@ struct PageDraw<'a> {
     capture_sink: crate::frame::capture::ReplySink,
     frame_reports: &'a mut FrameReports,
     gpu_telemetry: &'a mut Option<Box<AndroidGpuTelemetry>>,
+    touch_latency: &'a mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
     frame_scope: FrameStageScope,
     target: Option<Instant>,
     t0: Option<Instant>,
     acquire_dur: Duration,
+    armed_present_id: Option<u32>,
     encoded: Option<Instant>,
     present_returned: Option<Instant>,
     offloaded_present: bool,
@@ -403,11 +406,14 @@ impl PageDraw<'_> {
     #[inline]
     fn renderer_srgb_blend(&self) -> bool {
         let want = self.page.core().srgb_blend();
-        if self.renderer.srgb_blend() == want && self.surface.surface_srgb_blend == want {
-            want
-        } else {
-            !want
-        }
+        if self.renderer.srgb_blend() == want && self.surface.surface_srgb_blend == want { want } else { !want }
+    }
+
+    #[inline]
+    fn keep_ticking(&self, animating: bool, comp: bool) -> bool {
+        let rt = self.page.core();
+        animating || comp || rt.tooltip_fading() || rt.stale() || rt.has_pending_input()
+            || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready()
     }
 }
 
@@ -424,6 +430,7 @@ impl FrameHost for PageDraw<'_> {
             } else {
                 crate::FrameSkip::Covered
             };
+            deliver_touch_skipped(self.touch_latency, self.frame_reports, reason);
             self.frame_reports.skipped(reason);
             return Gate::Skip;
         }
@@ -471,23 +478,19 @@ impl FrameHost for PageDraw<'_> {
     #[inline]
     fn on_unchanged(&mut self, info: &StepInfo) {
         let t0 = self.t0.unwrap_or_else(crate::time::now);
-        let comp_animating = self.compositor_animating();
+        let keep_ticking = self.keep_ticking(info.animating, self.compositor_animating());
         let rt = self.page.core();
-        let keep_ticking = info.animating
-            || comp_animating
-            || rt.tooltip_fading()
-            || rt.stale()
-            || rt.has_pending_input()
-            || rt.has_pending_frame_captures()
-            || rt.live_pending()
-            || rt.text.async_fallbacks_ready();
         self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
         self.frame_scope.end();
-        if self.frame_reports.obs_fast_path_target().is_some() && self.surface.is_vulkan && !self.surface.gpu.is_lost()
-            && let Some(attached) = &self.surface.surface && let Some(telemetry) = self.gpu_telemetry.as_deref_mut()
-        {
-            telemetry.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
-            telemetry.deliver_pending_present_times(self.frame_reports);
+        if self.frame_reports.obs_fast_path_target().is_some() {
+            if self.surface.is_vulkan && !self.surface.gpu.is_lost() && let Some(attached) = &self.surface.surface && let Some(t) = self.gpu_telemetry.as_deref_mut() {
+                t.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
+                t.deliver_pending_present_times(self.frame_reports);
+            }
+            deliver_touch_unchanged(self.touch_latency, self.frame_reports);
+        } else {
+            clear_touch_latency(self.touch_latency);
+            if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.clear_pending(); }
         }
         self.frame_reports.unchanged(self.target);
     }
@@ -531,6 +534,7 @@ impl FrameHost for PageDraw<'_> {
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = StageGuard::enter(FrameStage::Runtime);
         self.frame_reports.latch_input();
+        latch_touch_latency(self.touch_latency, self.frame_reports);
         let started = crate::time::now();
         self.t0 = Some(started);
         let frame_time = self.target.unwrap_or(started);
@@ -598,7 +602,9 @@ impl FrameHost for PageDraw<'_> {
         };
         self.renderer.abort_gpu_timer();
         self.frame_scope.end();
-        self.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
+        let reason = crate::frame::encoded::skip_from_missed(missed);
+        deliver_touch_skipped(self.touch_latency, self.frame_reports, reason);
+        self.frame_reports.skipped(reason);
     }
 
     #[inline]
@@ -690,6 +696,7 @@ impl FrameHost for PageDraw<'_> {
     }
 
     fn submit_and_present(&mut self, prepared: PreparedPageFrame, _info: &StepInfo) -> Instant {
+        self.armed_present_id = prepared.armed_present_id;
         #[cfg(feature = "native-surface")]
         let (prepared, pre_surface_revs) = {
             let mut prepared = prepared;
@@ -745,56 +752,34 @@ impl FrameHost for PageDraw<'_> {
         // `FrameFastPaths`, `FrameEncoded`, or `on_frame_drawn` (matching desktop `settle.rs`).
         self.frame_scope.end();
 
+        let (mut touch_encoded, mut sync_touch) = (None, None);
         if let Some((gate_epoch, current_seq)) = self.frame_reports.obs_fast_path_target() {
+            (touch_encoded, sync_touch) = stage_touch_drawn(self.touch_latency, self.gpu_telemetry, gate_epoch, current_seq, self.encoded, self.armed_present_id);
             if !self.offloaded_present && !self.surface.gpu.is_lost() {
-                let mode = if self.renderer.gpu_timer_has_idle_slot() {
-                    rune_render_core::gpu_timer::TimerPollMode::HarvestSignalsOnly
-                } else {
-                    rune_render_core::gpu_timer::TimerPollMode::PollDevice
-                };
-                self.surface
-                    .harvest_completed_gpu_times(self.renderer, self.gpu_telemetry, mode);
-                if self.surface.is_vulkan && let Some(attached) = &self.surface.surface && let Some(telemetry) = self.gpu_telemetry.as_deref_mut() {
-                    telemetry.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
+                let mode = if self.renderer.gpu_timer_has_idle_slot() { rune_render_core::gpu_timer::TimerPollMode::HarvestSignalsOnly } else { rune_render_core::gpu_timer::TimerPollMode::PollDevice };
+                self.surface.harvest_completed_gpu_times(self.renderer, self.gpu_telemetry, mode);
+                if self.surface.is_vulkan && let Some(attached) = &self.surface.surface && let Some(t) = self.gpu_telemetry.as_deref_mut() {
+                    t.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
                 }
             }
-            AndroidGpuTelemetry::deliver_observed_frame(
-                self.gpu_telemetry,
-                self.frame_reports,
-                gate_epoch,
-                current_seq,
-                self.page.core(),
-                self.renderer,
-            );
-        } else if let Some(telemetry) = self.gpu_telemetry.as_deref_mut() {
-            telemetry.clear_pending();
+            let inline = AndroidGpuTelemetry::deliver_observed_frame(self.gpu_telemetry, self.frame_reports, gate_epoch, current_seq, self.page.core(), self.renderer);
+            sync_touch = sync_touch.or(inline);
+        } else {
+            clear_touch_latency(self.touch_latency);
+            if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.clear_pending(); }
         }
 
         self.frame_reports.set_cache_counts(self.page.core().cache_counts());
         if self.encoded.is_some() { crate::frame::encoded::collect_sampled_surfaces(self.frame_reports, self.renderer); }
+        if let Some(ev) = touch_encoded.as_ref() { self.frame_reports.deliver_touch_encoded(ev); }
         let report_started = compute_report_started(t0, self.acquire_dur, self.encoded);
-        let _frame_seq = self.frame_reports.drawn_with_present(
-            self.encoded,
-            self.present_returned,
-            info.presents_at,
-            report_started,
-            info.update_ms,
-            false,
-        );
+        let _frame_seq = self.frame_reports.drawn_with_present(self.encoded, self.present_returned, info.presents_at, report_started, info.update_ms, false);
+        deliver_sync_touch_present(self.frame_reports, sync_touch);
         self.page.run_on_frame_drawn();
 
+        let keep_ticking = self.keep_ticking(info.animating, false);
         let rt = self.page.core();
-        let cpu_us = submitted
-            .saturating_duration_since(t0)
-            .as_micros()
-            .saturating_sub(self.acquire_dur.as_micros()) as u64;
-        let keep_ticking = info.animating
-            || rt.tooltip_fading()
-            || rt.stale()
-            || rt.has_pending_input()
-            || rt.has_pending_frame_captures()
-            || rt.live_pending()
-            || rt.text.async_fallbacks_ready();
+        let cpu_us = submitted.saturating_duration_since(t0).as_micros().saturating_sub(self.acquire_dur.as_micros()) as u64;
         self.summary = FrameSummary { drew: true, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us };
     }
 }

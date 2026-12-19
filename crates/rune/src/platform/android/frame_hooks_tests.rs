@@ -549,10 +549,10 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
     tracker.set_refresh_duration_ns(Some(8_333_333));
     assert_eq!(tracker.refresh_duration_ns(), Some(8_333_333));
 
-    let id1 = tracker.alloc_and_record(10, Some(now + Duration::from_millis(8)), now, now_ns);
-    let id2 = tracker.alloc_and_record(11, Some(now + Duration::from_millis(16)), now, now_ns);
-    let id3 = tracker.alloc_and_record(12, Some(now + Duration::from_millis(24)), now, now_ns);
-    let id4 = tracker.alloc_and_record(13, Some(now + Duration::from_millis(32)), now, now_ns);
+    let (id1, _) = tracker.alloc_and_record(10, Some(now + Duration::from_millis(8)), now, now_ns);
+    let (id2, _) = tracker.alloc_and_record(11, Some(now + Duration::from_millis(16)), now, now_ns);
+    let (id3, _) = tracker.alloc_and_record(12, Some(now + Duration::from_millis(24)), now, now_ns);
+    let (id4, _) = tracker.alloc_and_record(13, Some(now + Duration::from_millis(32)), now, now_ns);
     assert_ne!(id1, 0);
     assert_eq!(id2, id1 + 1);
 
@@ -568,6 +568,7 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
         ],
         now_ns + 34_000_000,
         |pt| out.push(pt),
+        |_| {},
     );
     assert_eq!(
         out,
@@ -578,11 +579,11 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
         ]
     );
 
-    // Skewed timestamp (> 60 s from now_ns) is discarded before updating cadence history so it
-    // neither emits a bogus sample nor poisons subsequent valid frame cadence.
-    let id5 = tracker.alloc_and_record(14, Some(now), now, now_ns);
-    let id5a = tracker.alloc_and_record(140, Some(now + Duration::from_millis(41)), now, now_ns);
-    let id5b = tracker.alloc_and_record(141, Some(now + Duration::from_millis(49)), now, now_ns);
+    // Skewed timestamp (> 60 s from submitted_ns) is discarded before updating cadence history so
+    // it neither emits a bogus sample nor poisons subsequent valid frame cadence.
+    let (id5, _) = tracker.alloc_and_record(14, Some(now), now, now_ns);
+    let (id5a, _) = tracker.alloc_and_record(140, Some(now + Duration::from_millis(41)), now, now_ns);
+    let (id5b, _) = tracker.alloc_and_record(141, Some(now + Duration::from_millis(49)), now, now_ns);
     out.clear();
     tracker.ingest(
         &[
@@ -592,6 +593,7 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
         ],
         now_ns + 50_000_000,
         |pt| out.push(pt),
+        |_| {},
     );
     assert_eq!(
         out,
@@ -602,14 +604,14 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
     );
 
     // Clear drops pending entries and cadence while advancing next_id so old tags cannot alias.
-    let id6 = tracker.alloc_and_record(15, None, now, now_ns);
+    let (id6, _) = tracker.alloc_and_record(15, None, now, now_ns);
     tracker.clear();
     assert_eq!(tracker.refresh_duration_ns(), None);
-    let id7 = tracker.alloc_and_record(16, None, now, now_ns);
+    let (id7, _) = tracker.alloc_and_record(16, None, now, now_ns);
     assert_ne!(id6, id7);
     assert_ne!(id7, 0);
     out.clear();
-    tracker.ingest(&[sample(id6, now_ns + 1_000_000)], now_ns + 1_000_000, |pt| out.push(pt));
+    tracker.ingest(&[sample(id6, now_ns + 1_000_000)], now_ns + 1_000_000, |pt| out.push(pt), |_| {});
     assert!(out.is_empty());
 
     // AndroidGpuTelemetry clears stale correlations on swapchain generation change and delivers
