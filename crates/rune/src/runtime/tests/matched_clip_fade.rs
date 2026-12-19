@@ -98,11 +98,27 @@ fn approx_color(inst: &Instance, c: Color) -> bool {
         && (inst.fill[2] / a - want[2]).abs() < 0.05
 }
 
+fn resolve_spatial<S: 'static>(rt: &Runtime<S>, mut inst: Instance) -> Instance {
+    let sid = inst.spatial_id();
+    if let Some(sn) = (sid != 0).then(|| rt.spatial_nodes().get(usize::from(sid))).flatten() {
+        inst.translate(sn.offset[0], sn.offset[1]);
+        inst.clip = [
+            inst.clip[0].max(sn.clip[0]),
+            inst.clip[1].max(sn.clip[1]),
+            inst.clip[2].min(sn.clip[2]),
+            inst.clip[3].min(sn.clip[3]),
+        ];
+        if inst.fade == [0; 4] { inst.fade = sn.fade; }
+    }
+    inst
+}
+
 fn pic_instance(rt: &Runtime<SoftGalleryApp>) -> Instance {
-    *rt.instances
+    let inst = *rt.instances
         .iter()
         .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, PIC_COLOR))
-        .expect("picture quad emitted")
+        .expect("picture quad emitted");
+    resolve_spatial(rt, inst)
 }
 
 fn fade_widths_and_origins_pt(inst: &Instance, scale: f32) -> ([f32; 4], [f32; 4]) {
@@ -549,10 +565,11 @@ fn stop_flight_view(s: &StopFlightApp, _: &mut Cx<StopFlightApp>) -> El {
 }
 
 fn stop_rect_by_color(rt: &Runtime<StopFlightApp>, color: Color) -> Instance {
-    *rt.instances
+    let inst = *rt.instances
         .iter()
         .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(q, color))
-        .expect("stop-faded rect emitted")
+        .expect("stop-faded rect emitted");
+    resolve_spatial(rt, inst)
 }
 
 fn render_stop_frame(rt: &Runtime<StopFlightApp>, stops: [f32; 2]) -> Vec<u8> {
@@ -564,7 +581,7 @@ fn render_stop_frame(rt: &Runtime<StopFlightApp>, stops: [f32; 2]) -> Vec<u8> {
         (400, 300),
         [0.0, 0.0, 0.0, 1.0],
     )
-    .fade_stops(stops);
+    .fade_stops(stops).spatial_nodes(rt.spatial_nodes());
     let mut target = cpu_boot::Target::new(&mut pixels, 400, 300);
     cpu_boot::paint(&scene, &mut target, 1).expect("CPU painter renders flight scene");
     pixels

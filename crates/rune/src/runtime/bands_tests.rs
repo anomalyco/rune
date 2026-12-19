@@ -270,7 +270,7 @@ fn own_clip_rounded_on_opaque_caster_keeps_crisp_offset_shadow_unbanded() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let mut bgra = vec![0u8; 240 * 200 * 4];
-    let scene = CpuScene::new(&rt.instances, &atlas, &images, (240, 200), rt.clear_color());
+    let scene = CpuScene::new(&rt.instances, &atlas, &images, (240, 200), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None);
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, 240, 200), 1).expect("cpu_boot paints");
     let px = (11 * 240 + 11) * 4;

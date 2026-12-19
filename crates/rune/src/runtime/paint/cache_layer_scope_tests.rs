@@ -103,7 +103,7 @@ fn assert_repainted<S: 'static>(rt: &Runtime<S>, id: NodeId, label: &str) {
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     CpuPainter::new(1).paint(&scene, &mut Target::new(&mut px, w, h)).expect("cpu_boot paints");
     px
 }
@@ -909,7 +909,7 @@ fn tall_cached_text_root_elides_on_ancestor_scroll_without_blank_newly_exposed_l
     let mut painter = CpuPainter::new(1);
     let mut buf_c = vec![0u8; 160 * 100 * 4];
     let scene0 = CpuScene::new(&rt_c.instances, &rt_c.text.atlas, &rt_c.images, (160, 100), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_c.spatial_nodes());
     painter.paint(&scene0, &mut Target::new(&mut buf_c, 160, 100)).expect("frame 0 paint");
     painter.sync_resident_caches(&mut rt_c.text.atlas.resident_caches);
     assert_eq!(painter.layer_cache_stats().misses, 1);
@@ -927,7 +927,7 @@ fn tall_cached_text_root_elides_on_ancestor_scroll_without_blank_newly_exposed_l
 
     buf_c.fill(0);
     let scene1 = CpuScene::new(&rt_c.instances, &rt_c.text.atlas, &rt_c.images, (160, 100), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt_c.spatial_nodes());
     painter.paint(&scene1, &mut Target::new(&mut buf_c, 160, 100)).expect("scrolled paint");
     let stats = painter.layer_cache_stats();
     assert_eq!((stats.misses, stats.hits), (1, 1), "elided scroll must reuse frame-0 raster");
