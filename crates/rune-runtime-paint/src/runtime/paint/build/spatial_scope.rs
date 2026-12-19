@@ -3,9 +3,10 @@
 //!
 //! Isolated `Kind::Layer` scopes (`El::cache`, blur, backdrop blur, effect, shader, affine,
 //! perspective, turn, `scroll_fade_blur`), active `.growth(...)` stacks, `below_sticky` / sticky
-//! fade-exemption, `stuck_fade`, fractional-edge sticky nodes, `El::above` / `El::raise`, and
-//! overflow past 255 non-identity nodes fail closed to `sid = 0` (or the enclosing scope) so
-//! rendered pixels match the `RUNE_SPATIAL_NODES=0` baseline.
+//! fade-exemption, `stuck_fade`, fractional-edge sticky nodes, scrollports containing an
+//! `El::above` / `El::raise` descendant or an `El::above` anchor/boundary target, and overflow
+//! past 255 non-identity nodes fail closed to `sid = 0` (or the enclosing scope) so unrelated
+//! sibling scrollports stay on `SpatialNode` while rendered pixels match `RUNE_SPATIAL_NODES=0`.
 
 #![forbid(unsafe_code)]
 
@@ -67,8 +68,6 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             && !self.tree.has_retained_layer
             && !self.paint.has_active_retained_layers()
             && !self.paint.has_busy_retained_layers()
-            && !self.tree.has_above
-            && !self.tree.has_raise
             && !self.paint.has_lifted_anchors()
             && (!retry || self.paint.spatial.retry_count < MAX_SPATIAL_RETRIES);
         let nodes_gen = self.tree.nodes_gen();
@@ -248,6 +247,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 || n.scroll_edges.fade_style.below_sticky
                 || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(a.i))))
             || n.vis.cold.get().is_some_and(|c| c.paint_contain.is_some())
+            || (self.tree.has_above && scrollport_blocked_by_above(self, a.i))
         {
             return false;
         }
@@ -358,7 +358,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
         if crate::app_drag::peek_global().is_some() { return false; }
         if len <= 1 || len > MAX_SPATIAL_NODES || !self.paint.spatial.is_active()
-            || self.commit.dirty || self.paint.is_snapshot() || self.paint.has_active_retained_layers()
+            || self.commit.dirty || self.commit.relayout || self.paint.is_snapshot() || self.paint.has_active_retained_layers()
             || self.paint.has_lifted_anchors() || self.hit.has_spatial_overlay_hit || !self.frame.queue.is_empty()
             || stamp.scale.to_bits() != s.to_bits() || stamp.vp.map(f32::to_bits) != vp.map(f32::to_bits)
             || stamp.scroll_count != self.scroll.scrolls.len() || stamp.virtual_count != self.commit.virtuals.len()
@@ -644,6 +644,35 @@ fn try_commit_spatial_rigid_scroll(
         ps.restore_rigid_frame(frame_snap);
     }
     ok
+}
+
+/// Whether scrollport `vp_idx` contains an `El::above` overlay, its live anchor target, or its
+/// live `El::anchored_in` boundary. Those scrollports stay at `sid = 0` (hashed in
+/// `non_spatial_scroll_mix`) so scrolling them never bypasses rebuilding dependent overlays via
+/// `try_spatial_pure_scroll`, while unrelated sibling scrollports remain on `SpatialNode`.
+#[cold]
+#[inline(never)]
+fn scrollport_blocked_by_above(rt: &RuntimeCore, vp_idx: usize) -> bool {
+    let nodes = &rt.tree.nodes;
+    let key_index = rt.tree.key_index_for(nodes, rt.commit.commit_gen());
+    let exiting = |idx: usize| rt.subtree_exiting(idx);
+    let hits = |dep: usize| dep != vp_idx && rt.tree.contains_descendant(vp_idx, dep);
+    let blocks = |ov: usize| {
+        let Some(a) = nodes[ov].above.as_ref() else { return false; };
+        if hits(ov) { return true; }
+        if !a.backdrop && crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting).is_some_and(hits) {
+            return true;
+        }
+        nodes[ov].above_boundary.is_some()
+            && crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting).is_some_and(hits)
+    };
+    if let Some(ix) = rt.tree.fresh_input_indices() {
+        if ix.above_overlays.iter().any(|&ov| blocks(ov)) { return true; }
+        if !ix.has_backdrop_boundary { return false; }
+        (0..nodes.len()).any(|ov| nodes[ov].above.as_ref().is_some_and(|a| a.backdrop) && blocks(ov))
+    } else {
+        (0..nodes.len()).any(blocks)
+    }
 }
 
 fn non_spatial_scroll_mix(scrolls: &HashMap<NodeId, ScrollState>, entries: &[SpatialEntry]) -> u64 {
