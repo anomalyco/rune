@@ -16698,9 +16698,11 @@ test('IME preedit tracks caret and selection moves inside uncommitted text and c
         assert.equal(h.compRange, null);
         assert.equal(h.preeditDomValue, null);
         assert.equal(h.preeditSel, null);
-        assert.deepEqual(events.find(e => e.kind === 'edit'), {
-            kind: 'edit', key: 'field', base: 0, expected: '开头中间末尾', start: 2, end: 2, text: '中文', anchor: 4, focus: 4,
+        const commit = events.find(e => e.kind === 'edit');
+        assert.deepEqual(commit, {
+            kind: 'edit', key: 'field', base: 0, expected: '开头中间末尾', start: 3, end: 3, text: '文中', anchor: 4, focus: 4,
         });
+        assert.equal(commit.expected.slice(0, commit.start) + commit.text + commit.expected.slice(commit.end), '开头中文中间末尾');
 
         // (b) compositionupdate microtask alone across pos = 3, 8, 1, 0.
         bridge.sync(h, 'field', '开头中间末尾', 0, 2, 2, false);
@@ -16877,7 +16879,44 @@ test('IME preedit tracks caret and selection moves inside uncommitted text and c
         assert.equal(h.preeditDomValue, null);
         assert.equal(h.preeditSel, null);
 
-        // (h) document selectionchange listener is registered and removed cleanly on destroy.
+        // (h) Input-only composing updates refresh h.composition and clear it on empty data / deleteCompositionText.
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        bridge.sync(h, 'field', 'ab', 0, 1, 1, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'aab';
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'a', isComposing: true });
+        assert.equal(h.composition, 'a');
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: 'a', anchor: 2, focus: 2 },
+        ]);
+        events.length = 0;
+        h.textarea.value = 'ab';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        assert.equal(h.composition, '');
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: '', anchor: 1, focus: 1 },
+        ]);
+        h.textarea.value = 'aab';
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'a', isComposing: true });
+        assert.equal(h.composition, 'a');
+        events.length = 0;
+        h.textarea.value = 'ab';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'deleteCompositionText', data: null, isComposing: true });
+        assert.equal(h.composition, '');
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: '', anchor: 1, focus: 1 },
+        ]);
+
+        // (i) document selectionchange listener is registered and removed cleanly on destroy.
         assert.equal(doc.listeners.get('selectionchange')?.length ?? 0, 1);
         events.length = 0;
         bridge.destroy(h);

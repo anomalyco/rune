@@ -1574,11 +1574,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (!event.isComposing) h.imeSoftReset = false;
             else if (h.imeSoftReset && textField.value !== h.domValue) { h.composing = true; h.imeSoftReset = false; }
             const isPreedit = h.composing || event.isComposing;
-            if (isPreedit && typeof event.data === 'string' && (!h.composition || wasSoftReset)) {
-                h.composition = normalizeTextarea(event.data).dom;
-            }
-            if (!isPreedit && h.compositionJustEnded && event.inputType === 'insertFromComposition' && textField.value === h.domValue) return;
             const inputType = event.inputType ?? '';
+            if (isPreedit) {
+                if (typeof event.data === 'string'
+                    && (inputType === 'insertCompositionText' || !h.composition || wasSoftReset || event.data === '')) {
+                    h.composition = normalizeTextarea(event.data).dom;
+                } else if (inputType === 'deleteCompositionText') {
+                    h.composition = '';
+                }
+            }
+            if (!isPreedit && h.compositionJustEnded && inputType === 'insertFromComposition' && textField.value === h.domValue) return;
             const hasData = typeof event.data === 'string' && event.data.length > 0;
             const isInsert = inputType === 'insertText' || inputType === 'insertFromPaste'
                 || inputType === 'insertFromPasteAsQuotation' || inputType === 'insertReplacementText'
