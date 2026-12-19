@@ -3,7 +3,8 @@ name: macOS tests
 # Scheduled (2-hourly, SHA-gated) and manual sharded nextest runs on macOS.
 # Four parallel feature-consistent shards with CARGO_BUILD_JOBS=6 (safe once rune and rune-kit*
 # compile at opt-level=0 in [profile.test]) run every foundation, rune/macos_harness, kit/web-app,
-# tool, and doc test without cancelling in-flight runs.
+# tool, and doc test without cancelling in-flight runs, alongside a parallel audit job that checks
+# default-feature macOS production artifacts for private Apple APIs.
 on:
   schedule:
     - cron: "0 */2 * * *"
@@ -181,3 +182,32 @@ jobs:
             exit 1
           fi
           cargo test --doc --no-fail-fast "${args[@]}"
+
+  macos-apple-api-audit:
+    name: macOS — Apple private API audit
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup component add llvm-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-apple-api-audit
+          cache-on-failure: true
+      - name: Check audit script syntax
+        run: bash -n scripts/check-apple-private-apis.sh
+      - name: Build default macOS release binary and Apple-gated crates
+        run: |
+          cargo build --locked --release -p hello --bin hello
+          cargo build --locked -p rune-window -p rune-text --lib --features rune-window/macos
+      - name: Audit default macOS artifacts for private Apple APIs
+        run: >-
+          bash scripts/check-apple-private-apis.sh
+          target/release/hello
+          target/debug/librune_window.rlib
+          target/debug/librune_text.rlib

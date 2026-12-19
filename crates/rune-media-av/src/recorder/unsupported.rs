@@ -1,7 +1,7 @@
 //! Platforms without a recorder yet: starting fails with a clear message. Fake microphones
 //! still work everywhere.
 use super::control::StopOutcome;
-use super::{MicPermission, Options, Shared};
+use super::{MicPermission, Options, RecorderError, Shared};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,12 +17,17 @@ pub(super) fn request_permission(callback: Box<dyn FnOnce(MicPermission) + Send>
     callback(MicPermission::Restricted)
 }
 
-pub(super) fn preflight() -> Result<(), String> {
-    Err("recording isn't supported on this platform".into())
+pub(super) fn preflight() -> Result<(), RecorderError> {
+    Err(RecorderError::Unsupported("recording isn't supported on this platform".into()))
 }
 
-pub(super) fn start(_: &Arc<Shared>, _: rune_core::machine::Attempt, _: &Path, _: &Options) -> Result<Session, String> {
-    Err("recording isn't supported on this platform".into())
+pub(super) fn start(
+    _: &Arc<Shared>,
+    _: rune_core::machine::Attempt,
+    _: Option<&Path>,
+    _: &Options,
+) -> Result<Session, RecorderError> {
+    Err(RecorderError::Unsupported("recording isn't supported on this platform".into()))
 }
 
 pub(super) fn pause(session: &Session) {

@@ -91,11 +91,14 @@ const COMPACT_AT: usize = 2048;
     /// Known elements past which the next frame's end forgets those nothing kept refers to.
     compact_at: usize,
     /// Evicted frames with `byte_len > 0` (evicting unchanged frames cannot free element IDs).
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     evicted_nonempty_frames: u64,
     /// `(names.len(), evicted_nonempty_frames)` from the last no-op active `trim_unused()` scan.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     last_trim_scan: (usize, u64),
+    /// `(names.len(), evicted_nonempty_frames, min_dead)` from the last no-op budget scan.
+    last_budget_scan: (usize, u64, usize),
+    #[cfg(any(test, feature = "test-helpers"))]
+    ring_live_scans: u64,
     /// Unique monotonic ID per `Tape` instance so swapping attached `Rewind` tapes invalidates caches.
     tape_id: u64,
     /// Monotonic epoch bumped whenever dead-ID compaction remaps interned slot indices.
@@ -135,10 +138,12 @@ impl Tape {
             base: Vec::new(),
             live_base_count: 0,
             compact_at: COMPACT_AT,
-            #[cfg(any(test, not(target_arch = "wasm32")))]
             evicted_nonempty_frames: 0,
             #[cfg(any(test, not(target_arch = "wasm32")))]
             last_trim_scan: (0, 0),
+            last_budget_scan: (0, 0, 0),
+            #[cfg(any(test, feature = "test-helpers"))]
+            ring_live_scans: 0,
             tape_id: NEXT_TAPE_ID.fetch_add(1, Ordering::Relaxed),
             compaction_epoch: 0,
             tracked_names_len: 0,
@@ -668,6 +673,12 @@ impl Tape {
     #[inline]
     #[doc(hidden)] pub fn compaction_epoch(&self) -> u64 {
         self.compaction_epoch
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn ring_live_scans(&self) -> u64 {
+        self.ring_live_scans
     }
 
     /// Decodes a frozen [`Clip`](super::Clip) frame's expanded absolute words into

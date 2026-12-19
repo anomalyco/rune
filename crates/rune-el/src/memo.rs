@@ -157,6 +157,9 @@ pub use verify::{
     #[doc(hidden)] pub pure_counts: HashMap<(u64, u64, u64, u64), u32>,
     #[doc(hidden)] pub nested_scratch: Vec<(EntryKey, u64)>,
     #[doc(hidden)] pub dead_built_ids: rune_core::HashSet<u64>,
+    retained_index: HashMap<u64, rune_core::HashSet<EntryKey>>,
+    retained_dirty: Vec<u64>,
+    retained_keep_pass: u64,
     #[doc(hidden)] pub dropped_virtual_rows: retention::DroppedVirtualRows,
     #[doc(hidden)] pub cold_evict_scratch: Vec<ColdEvictItem>,
     #[doc(hidden)] pub ghost: retention::GhostRing,
@@ -188,6 +191,9 @@ impl MemoCache {
         self.id_scratch = String::new();
         self.nested_scratch = Vec::new();
         self.dead_built_ids = rune_core::HashSet::default();
+        self.retained_index = HashMap::default();
+        self.retained_dirty = Vec::new();
+        self.retained_keep_pass = 0;
         self.dropped_virtual_rows = retention::DroppedVirtualRows::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
@@ -299,13 +305,31 @@ impl MemoCache {
                 || owner.match_indices('/').any(|(i, _)| matches_tail(&owner[i + 1..]))
         }
         let before = self.entries.len() + self.digest_entries.len();
-        self.entries.retain(|id, _| !id_matches_prefix(id, prefix));
+        let retained_index = &mut self.retained_index;
+        self.entries.retain(|id, e| {
+            let keep = !id_matches_prefix(id, prefix);
+            if !keep && e.cold.retained_region != 0 {
+                retention::remove_retained_key(retained_index, e.cold.retained_region, &e.id);
+            }
+            keep
+        });
         if !self.digest_entries.is_empty() {
             if prefix.is_empty() {
+                if !retained_index.is_empty() {
+                    for e in self.digest_entries.values() {
+                        if e.cold.retained_region != 0 {
+                            retention::remove_retained_key(retained_index, e.cold.retained_region, &e.id);
+                        }
+                    }
+                }
                 self.digest_entries.clear();
             } else {
                 self.digest_entries.retain(|_, e| {
-                    !e.cold.owner_path.as_deref().is_some_and(|id| owner_matches_prefix(id, prefix))
+                    let keep = !e.cold.owner_path.as_deref().is_some_and(|id| owner_matches_prefix(id, prefix));
+                    if !keep && e.cold.retained_region != 0 {
+                        retention::remove_retained_key(retained_index, e.cold.retained_region, &e.id);
+                    }
+                    keep
                 });
             }
         }
@@ -362,6 +386,8 @@ thread_local! {
 ) -> Guard {
     cache.pass += 1;
     cache.pure_counts.clear();
+    cache.retained_keep_pass = 0;
+    cache.retained_dirty.clear();
     let scale = env.scale;
     let env = env_hash(
         env,
@@ -544,11 +570,24 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
-    let next = cache.pass + 1;
-    revive_matching(&mut cache, next, |e| {
-        e.cold.retained_region == 0 || !dirty_regions.contains(&e.cold.retained_region)
+    if (cache.last_since == 0 && !cache.is_empty()) || cache.retained_keep_pass != 0 {
+        let next = cache.pass + 1;
+        revive_matching(&mut cache, next, |e| {
+            e.cold.retained_region == 0 || !dirty_regions.contains(&e.cold.retained_region)
+        });
+        return enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, a11y_active, caret, layout);
+    }
+    let mut dirty = std::mem::take(&mut cache.retained_dirty);
+    dirty.clear();
+    dirty.extend(dirty_regions.iter().copied());
+    let guard = enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, a11y_active, caret, layout);
+    SCOPES.with_borrow_mut(|s| {
+        if let Some(scope) = s.last_mut() {
+            scope.cache.retained_keep_pass = scope.cache.pass;
+            scope.cache.retained_dirty = dirty;
+        }
     });
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, a11y_active, caret, layout)
+    guard
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),

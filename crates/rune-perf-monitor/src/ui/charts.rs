@@ -376,12 +376,26 @@ pub(crate) fn build_shape_with_budget(
             )
         }
         PerfChartKind::StageRing => build_stage_ring(&snap.window, theme, w, h, opts),
-        PerfChartKind::MemorySpark => {
-            build_memory_spark(snap, theme, w, h, sc, false, cfg!(target_os = "windows"))
-        }
-        PerfChartKind::MemorySparkMini => {
-            build_memory_spark(snap, theme, w, h, sc, true, cfg!(target_os = "windows"))
-        }
+        PerfChartKind::MemorySpark => build_memory_spark(
+            Shape::new(),
+            snap,
+            theme,
+            w,
+            h,
+            sc,
+            false,
+            cfg!(target_os = "windows"),
+        ),
+        PerfChartKind::MemorySparkMini => build_memory_spark(
+            Shape::new(),
+            snap,
+            theme,
+            w,
+            h,
+            sc,
+            true,
+            cfg!(target_os = "windows"),
+        ),
     }
 }
 

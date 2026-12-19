@@ -3012,6 +3012,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-react-island"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "web-showcase"
 version = "0.0.1"
 dependencies = [

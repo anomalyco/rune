@@ -169,6 +169,7 @@ pub struct SplitView {
     inspector: Option<Pane>,
     toolbar: Option<Toolbar>,
     titlebar: bool,
+    window_drag: bool,
     inset: f32,
     show_toggle: bool,
     toggle_configured: bool,
@@ -207,6 +208,7 @@ impl SplitView {
             inspector: None,
             toolbar: None,
             titlebar: true,
+            window_drag: true,
             inset: 0.0,
             show_toggle: true,
             toggle_configured: false,
@@ -270,6 +272,13 @@ impl SplitView {
     /// floating `sidebar-toggle` unless configured explicitly with [`Self::sidebar_toggle`].
     pub fn titlebar(mut self, on: bool) -> Self {
         self.titlebar = on;
+        self
+    }
+    /// Controls whether the shell's built-in titlebar bands (`sidebar-titlebar`,
+    /// `titlebar-strip`, and a default or unset [`Toolbar`]) drag the window (default `true`).
+    /// A supplied [`Self::toolbar`] that calls [`Toolbar::window_drag`] keeps its own setting.
+    pub fn window_drag(mut self, enabled: bool) -> Self {
+        self.window_drag = enabled;
         self
     }
     /// Overrides the shell's outer background fill (default `Some(kit.c.bg_deep)`). Pass `None`
@@ -634,12 +643,11 @@ impl SplitView {
                     .h(top + toolbar_height(k))
                     .pt(top)
                     .center_y()
-                    .window_drag()
                     .child(el().key("sidebar-titlebar-clear").w((clear - self.padding[0]).max(0.0)).motion(spring).a11y_hidden());
                 if toggle && t.in_header {
                     band = band.child(el().key("sidebar-spacer").grow(1.0).a11y_hidden()).child(el().key("sidebar-toggle-slot").w(side).ml(8.0).a11y_hidden());
                 }
-                band
+                if self.window_drag { band.window_drag() } else { band }
             });
             let content = Contents {
                 pad: self.padding,
@@ -665,6 +673,7 @@ impl SplitView {
             let tb = self
                 .toolbar
                 .unwrap_or_default()
+                .default_window_drag(self.window_drag)
                 .padding(if sidebar_open { 12.0 } else if self.in_panel { (past_toggle - frame).max(12.0) } else { past_toggle })
                 .build(k)
                 .motion(spring);
@@ -719,8 +728,10 @@ impl SplitView {
             };
             below = below.child(dock(&d, inspector_pane_key, p, false, content));
         }
-        let strip = (self.in_panel && (self.titlebar || has_toolbar))
-            .then(|| el().key("titlebar-strip").w_full().h(frame).window_drag());
+        let strip = (self.in_panel && (self.titlebar || has_toolbar)).then(|| {
+            let s = el().key("titlebar-strip").w_full().h(frame);
+            if self.window_drag { s.window_drag() } else { s }
+        });
         let main = col().key("main-column").grow(1.0).min_w(0.0).h_full().motion(spring).children(above).children(strip).child(below);
         let mut split = row().key("split").w_full().h_full().motion(spring);
         if let Some(s) = sidebar {
@@ -785,5 +796,163 @@ mod tests {
         assert_eq!(grip_direction(false, Direction::Ltr), DragDirection::Reversed);
         assert_eq!(grip_direction(false, Direction::Auto), DragDirection::Reversed);
         assert_eq!(grip_direction(false, Direction::Rtl), DragDirection::Forward);
+    }
+
+    fn probe_drag<S: 'static>(rt: &mut rune::Runtime<S>, x: f32, y: f32) -> Option<rune::TitlebarAction> {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        let mut action = rt.take_titlebar_action();
+        if action.is_none() {
+            rt.pointer_move(x + 10.0, y);
+            action = rt.take_titlebar_action();
+        }
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        action
+    }
+
+    #[test]
+    fn split_view_page_and_toolbar_window_drag_opt_out_and_propagation() {
+        use rune::{Cx, Env, Runtime, TitlebarAction, col, el};
+        use super::{Page, PaneState, SplitView, Toolbar};
+        use crate::Kit;
+
+        struct S {
+            sidebar: PaneState,
+            split_drag: Option<bool>,
+            toolbar_drag: Option<bool>,
+            with_toolbar: bool,
+            with_titlebar: bool,
+            drag_first: bool,
+        }
+        fn view(s: &S, _: &mut Cx<S>) -> rune::El {
+            let k = Kit::neutral(true);
+            let mut split = SplitView::new(col().key("body").w_full().h_full())
+                .sidebar(&s.sidebar, |s: &mut S| &mut s.sidebar, col().key("side"))
+                .titlebar(s.with_titlebar)
+                .toolbar_in_panel()
+                .frame_inset(10.0)
+                .reduced_motion(true);
+            let build_tb = || {
+                let tb = Toolbar::new().title("Docs");
+                match s.toolbar_drag {
+                    Some(on) => tb.window_drag(on),
+                    None => tb,
+                }
+            };
+            if s.drag_first {
+                if let Some(on) = s.split_drag { split = split.window_drag(on); }
+                if s.with_toolbar { split = split.toolbar(build_tb()); }
+            } else {
+                if s.with_toolbar { split = split.toolbar(build_tb()); }
+                if let Some(on) = s.split_drag { split = split.window_drag(on); }
+            }
+            split.build(&k)
+        }
+
+        let mut rt = Runtime::new(
+            S {
+                sidebar: PaneState::new(240.0),
+                split_drag: None,
+                toolbar_drag: None,
+                with_toolbar: true,
+                with_titlebar: true,
+                drag_first: false,
+            },
+            view,
+            (800.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+
+        let drag = Some(TitlebarAction::Drag);
+        // Default: sidebar-titlebar, titlebar-strip, and toolbar all drag the window.
+        assert_eq!(probe_drag(&mut rt, 180.0, 24.0), drag, "default sidebar-titlebar drags");
+        assert_eq!(probe_drag(&mut rt, 400.0, 5.0), drag, "default titlebar-strip drags");
+        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), drag, "default toolbar drags");
+
+        // SplitView::window_drag(false) disables all three regardless of builder order.
+        for drag_first in [false, true] {
+            rt.update(|s, tx| {
+                s.split_drag = Some(false);
+                s.toolbar_drag = None;
+                s.with_toolbar = true;
+                s.drag_first = drag_first;
+                tx.instant();
+            });
+            rt.frame(0.0);
+            assert_eq!(probe_drag(&mut rt, 180.0, 24.0), None);
+            assert_eq!(probe_drag(&mut rt, 400.0, 5.0), None);
+            assert_eq!(probe_drag(&mut rt, 320.0, 34.0), None);
+        }
+
+        // Default (omitted) empty toolbar also inherits SplitView::window_drag(false).
+        rt.update(|s, tx| { s.with_toolbar = false; tx.instant(); });
+        rt.frame(0.0);
+        assert_eq!(probe_drag(&mut rt, 180.0, 24.0), None);
+        assert_eq!(probe_drag(&mut rt, 400.0, 5.0), None);
+        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), None);
+
+        // Explicit Toolbar::window_drag(true) overrides SplitView::window_drag(false).
+        rt.update(|s, tx| { s.with_toolbar = true; s.toolbar_drag = Some(true); tx.instant(); });
+        rt.frame(0.0);
+        assert_eq!(probe_drag(&mut rt, 180.0, 24.0), None);
+        assert_eq!(probe_drag(&mut rt, 400.0, 5.0), None);
+        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), drag);
+
+        // Explicit Toolbar::window_drag(false) overrides default draggable SplitView.
+        rt.update(|s, tx| { s.split_drag = None; s.toolbar_drag = Some(false); tx.instant(); });
+        rt.frame(0.0);
+        assert_eq!(probe_drag(&mut rt, 180.0, 24.0), drag);
+        assert_eq!(probe_drag(&mut rt, 400.0, 5.0), drag);
+        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), None);
+
+        // SplitView::titlebar(false).window_drag(false) disables drag on a supplied toolbar too.
+        rt.update(|s, tx| { s.with_titlebar = false; s.split_drag = Some(false); s.toolbar_drag = None; tx.instant(); });
+        rt.frame(0.0);
+        assert_eq!(probe_drag(&mut rt, 320.0, 34.0), None);
+
+        // Page forwards window_drag(false) and preserves explicit Toolbar::window_drag(true).
+        let run_page = |page_drag: Option<bool>, tb_drag: Option<bool>| {
+            let mut prt = Runtime::new(
+                (page_drag, tb_drag),
+                |&(page_drag, tb_drag): &(Option<bool>, Option<bool>), _: &mut Cx<(Option<bool>, Option<bool>)>| {
+                    let k = Kit::neutral(true);
+                    let mut p = Page::new(el().w_full().h_full()).toolbar_in_panel().frame_inset(10.0);
+                    if let Some(on) = page_drag { p = p.window_drag(on); }
+                    if let Some(on) = tb_drag { p = p.toolbar(Toolbar::new().title("Settings").window_drag(on)); }
+                    else { p = p.title("Settings"); }
+                    p.build(&k)
+                },
+                (600.0, 300.0),
+                Env::new(true, 1.0),
+            );
+            prt.frame(0.0);
+            (probe_drag(&mut prt, 120.0, 5.0), probe_drag(&mut prt, 120.0, 34.0))
+        };
+        assert_eq!(run_page(None, None), (drag, drag));
+        assert_eq!(run_page(Some(false), None), (None, None));
+        assert_eq!(run_page(Some(false), Some(true)), (None, drag));
+        assert_eq!(run_page(None, Some(false)), (drag, None));
+
+        // Standalone Toolbar defaults to draggable and honors window_drag(false).
+        let run_tb = |tb_drag: Option<bool>| {
+            let mut trt = Runtime::new(
+                tb_drag,
+                |&tb_drag: &Option<bool>, _: &mut Cx<Option<bool>>| {
+                    let k = Kit::neutral(true);
+                    let tb = Toolbar::new().title("Solo");
+                    col().w_full().child(match tb_drag { Some(on) => tb.window_drag(on), None => tb }.build(&k))
+                },
+                (400.0, 120.0),
+                Env::new(true, 1.0),
+            );
+            trt.frame(0.0);
+            probe_drag(&mut trt, 40.0, 24.0)
+        };
+        assert_eq!(run_tb(None), drag);
+        assert_eq!(run_tb(Some(false)), None);
+        assert_eq!(run_tb(Some(true)), drag);
     }
 }

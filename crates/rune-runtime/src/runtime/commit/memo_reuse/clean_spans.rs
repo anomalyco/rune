@@ -107,6 +107,64 @@ fn any_outside_sorted_spans(
     });
 }
 
+#[derive(Default)]
+struct CleanDirtyScratch {
+    dirty: Vec<usize>,
+    entering: Vec<usize>,
+    flying: Vec<usize>,
+}
+
+impl CleanDirtyScratch {
+    fn reset(&mut self) {
+        self.dirty.clear();
+        self.entering.clear();
+        self.flying.clear();
+        if self.dirty.capacity() > 256 {
+            self.dirty.shrink_to(256);
+        }
+        if self.entering.capacity() > 256 {
+            self.entering.shrink_to(256);
+        }
+        if self.flying.capacity() > 256 {
+            self.flying.shrink_to(256);
+        }
+    }
+}
+
+thread_local! {
+    static CLEAN_DIRTY_SCRATCH: std::cell::RefCell<CleanDirtyScratch> =
+        std::cell::RefCell::new(CleanDirtyScratch::default());
+}
+
+#[inline(always)]
+fn cursor_hits(sorted: &[usize], cur: &mut usize, ni: usize) -> bool {
+    while *cur < sorted.len() && sorted[*cur] < ni {
+        *cur += 1;
+    }
+    *cur < sorted.len() && sorted[*cur] == ni
+}
+
+fn finalize_sorted_indices(v: &mut Vec<usize>) {
+    if v.len() > 1 {
+        rune_core::sort::small_sort_unstable_by(v, |a, b| a < b);
+        v.dedup();
+    }
+}
+
+fn push_node_index(
+    node_index: &crate::runtime::node_index::NodeIndex,
+    nodes: &[Node],
+    out: &mut Vec<usize>,
+    id: NodeId,
+) {
+    if let Some(&idx) = node_index.get(&id)
+        && idx < nodes.len()
+        && nodes[idx].id == id
+    {
+        out.push(idx);
+    }
+}
+
 fn push_clean_span(out: &mut Vec<CleanApplySpan>, new_start: usize, old_start: usize, len: usize) {
     if let Some(last) = out.last_mut()
         && last.new_start + last.len == new_start
@@ -171,6 +229,7 @@ impl CommitState {
         assume_present: bool,
         has_entering: bool,
         has_live_rows: bool,
+        has_retreating: bool,
         flying: &super::super::apply::flying::FlyingIndex,
         has_aspect_snap: bool,
         span_has_matched_or_loop: bool,
@@ -217,7 +276,7 @@ impl CommitState {
                     .is_none_or(|c| c.matched.is_none() && c.looping.is_none()))
             && (!has_live_rows || !live_rows.contains_key(&new_n.id))
             && !flying.contains(new_n.id)
-            && !motion.has_retreating_shadows(new_n.id)
+            && (!has_retreating || !motion.has_retreating_shadows(new_n.id))
             && (!has_aspect_snap || !tree.aspect_snap.contains(&new_n.id))
             && (!span_has_reveal_text
                 || new_n.text().is_none_or(|t| {
@@ -316,8 +375,147 @@ impl CommitState {
         let any_animating = scene.store().active_len() > 0;
         let has_entering = !entering_ids.is_empty();
         let has_live_rows = !live_rows.is_empty();
+        let has_retreating = !motion.retreating_shadows.is_empty();
         let has_flights = !flying.is_empty();
         let has_aspect_snap = !tree.aspect_snap.is_empty();
+        // When the dynamic/animating sets are small relative to the tree and `tree.node_index`
+        // describes `nodes` (`summary.is_some()`), hoist their sorted `new_idx` values once so
+        // `for k in 1..span.len` skips per-node `is_node_animating` and map probes.
+        let sparse_limit = nodes.len() / 8;
+        let dirty_count = scene.store().active_len()
+            + live_rows.len()
+            + motion.retreating_shadows.len()
+            + tree.aspect_snap.len();
+        let use_sparse_dirty = summary.is_some() && dirty_count > 0 && dirty_count < sparse_limit;
+        let use_sparse_entering = summary.is_some()
+            && assume_old_present
+            && has_entering
+            && entering_ids.len() < sparse_limit;
+        let use_sparse_flying =
+            summary.is_some() && has_flights && motion.flying.len() < sparse_limit;
+        if use_sparse_dirty || use_sparse_entering || use_sparse_flying {
+            CLEAN_DIRTY_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                sc.dirty.clear();
+                sc.entering.clear();
+                sc.flying.clear();
+                if use_sparse_dirty {
+                    if any_animating {
+                        for (id, _) in scene.store().active() {
+                            push_node_index(&tree.node_index, nodes, &mut sc.dirty, id);
+                        }
+                    }
+                    for &id in live_rows.keys() {
+                        push_node_index(&tree.node_index, nodes, &mut sc.dirty, id);
+                    }
+                    for &id in motion.retreating_shadows.keys() {
+                        push_node_index(&tree.node_index, nodes, &mut sc.dirty, id);
+                    }
+                    for &id in &tree.aspect_snap {
+                        push_node_index(&tree.node_index, nodes, &mut sc.dirty, id);
+                    }
+                    finalize_sorted_indices(&mut sc.dirty);
+                }
+                if use_sparse_entering {
+                    for &id in entering_ids {
+                        push_node_index(&tree.node_index, nodes, &mut sc.entering, id);
+                    }
+                    finalize_sorted_indices(&mut sc.entering);
+                }
+                if use_sparse_flying {
+                    for &(id, _) in &motion.flying {
+                        push_node_index(&tree.node_index, nodes, &mut sc.flying, id);
+                    }
+                    finalize_sorted_indices(&mut sc.flying);
+                }
+                self.clean_apply_spans_loop(
+                    tree,
+                    scene,
+                    motion,
+                    flying,
+                    live_rows,
+                    summary,
+                    entering_ids,
+                    assume_old_present,
+                    prev_present_len,
+                    eager_culls,
+                    nodes,
+                    reused,
+                    &reorder_jump,
+                    any_animating,
+                    has_entering,
+                    has_live_rows,
+                    has_retreating,
+                    has_flights,
+                    has_aspect_snap,
+                    use_sparse_dirty.then_some(sc.dirty.as_slice()),
+                    use_sparse_entering.then_some(sc.entering.as_slice()),
+                    use_sparse_flying.then_some(sc.flying.as_slice()),
+                    out,
+                );
+                sc.reset();
+            });
+        } else {
+            self.clean_apply_spans_loop(
+                tree,
+                scene,
+                motion,
+                flying,
+                live_rows,
+                summary,
+                entering_ids,
+                assume_old_present,
+                prev_present_len,
+                eager_culls,
+                nodes,
+                reused,
+                &reorder_jump,
+                any_animating,
+                has_entering,
+                has_live_rows,
+                has_retreating,
+                has_flights,
+                has_aspect_snap,
+                None,
+                None,
+                None,
+                out,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clean_apply_spans_loop(
+        &self,
+        tree: &types::TreeState,
+        scene: &Scene,
+        motion: &tracks::MotionState,
+        flying: &super::super::apply::flying::FlyingIndex,
+        live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
+        summary: Option<&super::super::apply::scan::TreeScanSummary>,
+        entering_ids: &HashSet<NodeId>,
+        assume_old_present: bool,
+        prev_present_len: usize,
+        eager_culls: &[super::super::eager_scroll_cull::EagerCullViewport],
+        nodes: &[Node],
+        reused: &[ReusedSpan],
+        reorder_jump: &impl Fn(usize) -> f32,
+        any_animating: bool,
+        has_entering: bool,
+        has_live_rows: bool,
+        has_retreating: bool,
+        has_flights: bool,
+        has_aspect_snap: bool,
+        sparse_dirty: Option<&[usize]>,
+        sparse_entering: Option<&[usize]>,
+        sparse_flying: Option<&[usize]>,
+        out: &mut Vec<CleanApplySpan>,
+    ) {
+        let probe_dirty = sparse_dirty.is_none();
+        let span_any_animating = probe_dirty && any_animating;
+        let span_has_live_rows = probe_dirty && has_live_rows;
+        let span_has_retreating = probe_dirty && has_retreating;
+        let span_has_aspect_snap = probe_dirty && has_aspect_snap;
         let has_culls = !eager_culls.is_empty();
         let mut offscreen_run: Option<(usize, usize)> = None;
         for span in reused {
@@ -342,6 +540,28 @@ impl CommitState {
                 continue;
             }
             let span_end = span.new_start + span.len;
+            let (mut dirty_cur, span_dirty_slice) = match sparse_dirty {
+                Some(d) => {
+                    let lo = d.partition_point(|&i| i < span.new_start);
+                    if lo < d.len() && d[lo] < span_end {
+                        (lo, d)
+                    } else {
+                        (0, &[][..])
+                    }
+                }
+                None => (0, &[][..]),
+            };
+            let (mut entering_cur, span_entering_slice, span_probe_entering) = match sparse_entering {
+                Some(e) if span_assume_present => {
+                    let lo = e.partition_point(|&i| i < span.new_start);
+                    if lo < e.len() && e[lo] < span_end {
+                        (lo, e, false)
+                    } else {
+                        (0, &[][..], false)
+                    }
+                }
+                _ => (0, &[][..], has_entering),
+            };
             let span_has_matched_or_loop =
                 summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));
             let span_has_reveal_text =
@@ -395,7 +615,28 @@ impl CommitState {
             } else {
                 scene.is_resting_at(r_new.id, scene_rect)
             };
-            let root_clean = !parent_replaced_view
+            #[cfg(debug_assertions)]
+            {
+                let id = r_new.id;
+                if let Some(d) = sparse_dirty {
+                    let expected = (any_animating && scene.store().is_node_animating(id))
+                        || (has_live_rows && live_rows.contains_key(&id))
+                        || (has_retreating && motion.has_retreating_shadows(id))
+                        || (has_aspect_snap && tree.aspect_snap.contains(&id));
+                    debug_assert_eq!(d.binary_search(&span.new_start).is_ok(), expected);
+                }
+                if let Some(e) = sparse_entering
+                    && span_assume_present
+                {
+                    debug_assert_eq!(e.binary_search(&span.new_start).is_ok(), entering_ids.contains(&id));
+                }
+            }
+            let root_sparse_dirty = (!span_dirty_slice.is_empty()
+                && cursor_hits(span_dirty_slice, &mut dirty_cur, span.new_start))
+                || (!span_entering_slice.is_empty()
+                    && cursor_hits(span_entering_slice, &mut entering_cur, span.new_start));
+            let root_clean = !root_sparse_dirty
+                && !parent_replaced_view
                 && parent_top_clean
                 && root_parent_same
                 && Self::node_clean_for_apply(
@@ -408,12 +649,13 @@ impl CommitState {
                     span.new_start,
                     span.old_start,
                     root_deferred_width_only,
-                    any_animating,
+                    span_any_animating,
                     span_assume_present,
-                    has_entering,
-                    has_live_rows,
+                    span_probe_entering,
+                    span_has_live_rows,
+                    span_has_retreating,
                     flying,
-                    has_aspect_snap,
+                    span_has_aspect_snap,
                     span_has_matched_or_loop,
                     span_has_reveal_text,
                 )
@@ -428,7 +670,18 @@ impl CommitState {
                 if !root_clean {
                     continue;
                 }
-                let span_has_flying = (1..span.len).any(|k| flying.contains(nodes[span.new_start + k].id));
+                let span_has_flying = match sparse_flying {
+                    Some(f) => {
+                        let lo = f.partition_point(|&i| i <= span.new_start);
+                        let hit = lo < f.len() && f[lo] < span_end;
+                        debug_assert_eq!(
+                            hit,
+                            (1..span.len).any(|k| flying.contains(nodes[span.new_start + k].id))
+                        );
+                        hit
+                    }
+                    None => (1..span.len).any(|k| flying.contains(nodes[span.new_start + k].id)),
+                };
                 if span_has_flying {
                     continue;
                 }
@@ -440,6 +693,26 @@ impl CommitState {
             for k in 1..span.len {
                 let ni = span.new_start + k;
                 let oi = span.old_start + k;
+                #[cfg(debug_assertions)]
+                {
+                    let id = nodes[ni].id;
+                    if let Some(d) = sparse_dirty {
+                        let expected = (any_animating && scene.store().is_node_animating(id))
+                            || (has_live_rows && live_rows.contains_key(&id))
+                            || (has_retreating && motion.has_retreating_shadows(id))
+                            || (has_aspect_snap && tree.aspect_snap.contains(&id));
+                        debug_assert_eq!(d.binary_search(&ni).is_ok(), expected);
+                    }
+                    if let Some(e) = sparse_entering
+                        && span_assume_present
+                    {
+                        debug_assert_eq!(e.binary_search(&ni).is_ok(), entering_ids.contains(&id));
+                    }
+                }
+                let node_sparse_dirty = (!span_dirty_slice.is_empty()
+                    && cursor_hits(span_dirty_slice, &mut dirty_cur, ni))
+                    || (!span_entering_slice.is_empty()
+                        && cursor_hits(span_entering_slice, &mut entering_cur, ni));
                 let is_sib_root = nodes[ni].parent() == span_parent;
                 if has_culls
                     && is_sib_root
@@ -493,7 +766,8 @@ impl CommitState {
                 } else {
                     true
                 };
-                if sib_root_ok
+                if !node_sparse_dirty
+                    && sib_root_ok
                     && Self::node_clean_for_apply(
                         tree,
                         scene,
@@ -504,12 +778,13 @@ impl CommitState {
                         ni,
                         oi,
                         sib_deferred_width_only,
-                        any_animating,
+                        span_any_animating,
                         span_assume_present,
-                        has_entering,
-                        has_live_rows,
+                        span_probe_entering,
+                        span_has_live_rows,
+                        span_has_retreating,
                         flying,
-                        has_aspect_snap,
+                        span_has_aspect_snap,
                         span_has_matched_or_loop,
                         span_has_reveal_text,
                     )

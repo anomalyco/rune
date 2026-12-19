@@ -103,6 +103,8 @@ impl NodeCold {
     #[doc(hidden)] pub enter_in_instant: bool,
     /// `El::mount_whole`: mount this subtree whole on its mounting commit only.
     #[doc(hidden)] pub mount_whole: bool,
+    /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
+    #[doc(hidden)] pub modal_exempt: bool,
     /// `El::matched` id, with the element's own (not inherited) layout spring.
     #[doc(hidden)] pub matched: Option<(Rc<str>, Option<Spring>)>,
     #[doc(hidden)] pub matched_motion: Option<Box<rune_motion::Anim>>,
@@ -359,6 +361,7 @@ impl crate::cold::Empty for NodeRare {
         transition_opacity_motion: None,
         enter_in_instant: false,
         mount_whole: false,
+        modal_exempt: false,
         matched: None,
         matched_motion: None,
         above: None,

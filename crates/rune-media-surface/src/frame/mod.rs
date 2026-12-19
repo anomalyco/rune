@@ -18,6 +18,7 @@ pub use display::SampleAspect;
 pub use handle::FrameMemory;
 pub(crate) use handle::FrameMeta;
 pub use handle::FrameStorageKind;
+pub use handle::StridedByteFrameView;
 pub use handle::VideoFrame;
 pub use handle::VideoFrameBuilder;
 pub use handle::WeakVideoFrame;

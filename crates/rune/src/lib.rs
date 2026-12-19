@@ -853,8 +853,8 @@ pub use rune_media_av as media;
 #[cfg(feature = "native-surface")]
 pub use rune_media_surface::{
     DisplayGeometry, FrameError, FrameIndex, FrameMemory, FrameRate, FrameStorageKind,
-    NativeSurface, RationalTime, SampleAspect, VideoFrame, VideoFrameBuilder, WeakVideoFrame,
-    native_surface,
+    NativeSurface, RationalTime, SampleAspect, StridedByteFrameView, VideoFrame, VideoFrameBuilder,
+    WeakVideoFrame, native_surface,
 };
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "media")]
@@ -872,7 +872,7 @@ pub use rune_media_av::{
     MediaStream, MicPermission, MixerConfig, MixerError, MixerEvent, MixerEventKind,
     MultiTrackMixer, NeighborWindow, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,
     PlayerState, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
-    RecorderConfig, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
+    RecorderConfig, RecorderError, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
     SeekReceipt, ShuttleConfig, ShuttleEffect, ShuttleEffects, ShuttleEvent, ShuttleRate,
     ShuttleState, ShuttleTransport, SoloMode, StreamingPcmRing, StripBatchStats, StripCancelToken,
     StripSampleCallback, StripSampleEvent, StripScopeId, Thumbnail, ThumbnailAssetId,

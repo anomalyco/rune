@@ -155,6 +155,7 @@ pub fn emit_shape_banded(
 
     for op in &shape.ops {
         let Op::FillGradient { points, gradient } = op else { continue };
+        let gradient = shape.gradient(*gradient);
         if points.len() < 3 || gradient.is_empty() {
             continue;
         }

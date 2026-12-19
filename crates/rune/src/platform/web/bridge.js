@@ -659,6 +659,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     a11y.setAttribute('data-rune-a11y', '');
     if (canvas.id) a11y.setAttribute('data-rune-canvas-id', canvas.id);
     a11y.setAttribute('role', 'document');
+    // Prevent browser page translators from rewriting only the transparent DOM mirror (for example
+    // wrapping text in `<font>` elements) while canvas pixels stay in the original language, which
+    // breaks screen-reader parity and hit-mapped selection/copy offsets.
+    a11y.setAttribute('translate', 'no');
+    a11y.setAttribute('class', 'notranslate');
     let band = null;
     if (page) {
         // The canvas is a band of the page, not a window fixed to the screen: clipped to the

@@ -679,3 +679,107 @@ fn lazy_bundled_inter_matches_fully_warmed_css_weight_selection_across_all_weigh
         }
     }
 }
+
+#[test]
+fn loaded_files_cached_family_ids_sorted_deduped_and_shared() {
+    use crate::fonts::aliases::FamilyAliases;
+    use crate::fonts::collection::FontCollection;
+    use crate::fonts::system_fonts::LoadedFiles;
+
+    for shared_mode in [false, true] {
+        let mut collection = FontCollection::new();
+        let mut aliases = FamilyAliases::default();
+        let bytes_a = make_test_font("CacheOrderA", &['a'], false);
+        let bytes_b = make_test_font("CacheOrderB", &['b'], false);
+        let bytes_c = make_test_font("CacheOrderC", &['c'], false);
+
+        // Pre-register in A < B < C order so inserting B before A exercises sorting.
+        let fam_a = collection.register_fonts(Blob::from_vec(bytes_a.clone()), None)[0].0;
+        let fam_b = collection.register_fonts(Blob::from_vec(bytes_b.clone()), None)[0].0;
+        let fam_c = collection.register_fonts(Blob::from_vec(bytes_c.clone()), None)[0].0;
+        assert!(fam_a < fam_b && fam_b < fam_c);
+
+        let mut loaded = if shared_mode {
+            LoadedFiles::new_shared()
+        } else {
+            LoadedFiles::new()
+        };
+        let mut cache = (0u64, 0usize, None);
+        assert!(loaded.is_empty());
+        assert!(loaded.family_ids().is_empty());
+        assert!(loaded.family_ids_arc().is_empty());
+        assert!(loaded.family_ids_cached(&mut cache).is_empty());
+
+        let _ = loaded.load_preloaded(
+            &mut collection,
+            &mut aliases,
+            [(PathBuf::from("b.ttf"), Blob::from_vec(bytes_b.clone()))],
+        );
+        assert_eq!(loaded.family_ids(), vec![fam_b]);
+        assert_eq!(loaded.family_ids_cached(&mut cache), &[fam_b]);
+
+        let _ = loaded.load_preloaded(
+            &mut collection,
+            &mut aliases,
+            [(PathBuf::from("a.ttf"), Blob::from_vec(bytes_a.clone()))],
+        );
+        assert_eq!(loaded.family_ids(), vec![fam_a, fam_b]);
+        assert_eq!(loaded.family_ids_cached(&mut cache), &[fam_a, fam_b]);
+
+        let arc1 = loaded.family_ids_arc();
+        let arc2 = loaded.family_ids_arc();
+        assert!(Arc::ptr_eq(&arc1, &arc2));
+
+        // Duplicate path and a second path mapping to the same family keep IDs deduplicated and
+        // reuse the existing cached `Arc<[FamilyId]>`.
+        let _ = loaded.load_preloaded(
+            &mut collection,
+            &mut aliases,
+            [
+                (PathBuf::from("b.ttf"), Blob::from_vec(bytes_b)),
+                (PathBuf::from("a-dup.ttf"), Blob::from_vec(bytes_a)),
+            ],
+        );
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.family_ids(), vec![fam_a, fam_b]);
+        assert!(Arc::ptr_eq(&loaded.family_ids_arc(), &arc1));
+        assert_eq!(loaded.family_ids_cached(&mut cache), &[fam_a, fam_b]);
+
+        if shared_mode {
+            let mut peer = loaded.clone();
+            let _ = peer.load_preloaded(
+                &mut collection,
+                &mut aliases,
+                [(PathBuf::from("c.ttf"), Blob::from_vec(bytes_c))],
+            );
+            assert_eq!(loaded.len(), 4);
+            assert_eq!(loaded.family_ids(), vec![fam_a, fam_b, fam_c]);
+            assert_eq!(loaded.family_ids_cached(&mut cache), &[fam_a, fam_b, fam_c]);
+            assert!(loaded.shared_heap_bytes() > 0);
+            assert_eq!(loaded.private_heap_bytes(), 0);
+        } else {
+            assert!(loaded.private_heap_bytes() > 0);
+            assert_eq!(loaded.shared_heap_bytes(), 0);
+        }
+    }
+
+    // Switching a caller snapshot cache to a distinct shared table of the same length refreshes.
+    let mut collection = FontCollection::new();
+    let mut aliases = FamilyAliases::default();
+    let mut first = LoadedFiles::new_shared();
+    let mut second = LoadedFiles::new_shared();
+    let f1 = first.load_preloaded(
+        &mut collection,
+        &mut aliases,
+        [(PathBuf::from("s1.ttf"), Blob::from_vec(make_test_font("SharedDistinct1", &['x'], false)))],
+    )[0];
+    let f2 = second.load_preloaded(
+        &mut collection,
+        &mut aliases,
+        [(PathBuf::from("s2.ttf"), Blob::from_vec(make_test_font("SharedDistinct2", &['y'], false)))],
+    )[0];
+    assert_ne!(f1, f2);
+    let mut cache = (0u64, 0usize, None);
+    assert_eq!(first.family_ids_cached(&mut cache), &[f1]);
+    assert_eq!(second.family_ids_cached(&mut cache), &[f2]);
+}

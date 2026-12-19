@@ -15,7 +15,7 @@ use crate::shape::{Op, Shape};
         Op::Rect { .. } | Op::RectCorners(..) => shape.view_box.is_none(),
         Op::RectGradient { gradient, .. } => {
             shape.view_box.is_none()
-                || !match gradient.kind() {
+                || !match shape.gradient(*gradient).kind() {
                     crate::shape::GradientKind::LinearAngle { .. } => true,
                     crate::shape::GradientKind::Radial { rotation, .. } => rotation.abs() <= 1e-6,
                     _ => false,
@@ -556,6 +556,26 @@ impl ShapeBuilder {
         };
         // Borrow is dropped before invoking user closures or locking `LiveShape` (re-entrancy and
         // unwind safe). Recycle both the `Rc` box and `Vec<Op>` allocation when uniquely owned.
+        let (actual_rev, rc) = self.build_into(size, scale, rev, prev.map(|(_, rc)| rc));
+        if record_resolved {
+            self.resolved_rev.set(Some(actual_rev));
+        }
+        let out = (!rc.is_empty()).then(|| Rc::clone(&rc));
+        if !preserve_cached {
+            *self.cached.borrow_mut() = Some(((geom_key, actual_rev), rc));
+        }
+        out
+    }
+
+    /// Builds a shape from `self.source`, reusing `spare`'s `Rc` box and `Vec<Op>` capacity in
+    /// place via `Rc::get_mut` whenever `spare` is uniquely owned.
+    fn build_into(
+        &self,
+        size: [f32; 2],
+        scale: f32,
+        rev: u64,
+        spare: Option<Rc<Shape>>,
+    ) -> (u64, Rc<Shape>) {
         let fill = |mut recycled: Shape| -> (u64, Shape) {
             match &self.source {
                 ShapeSource::LinkSpec(_) => unreachable!("linked shapes mount during flatten"),
@@ -569,8 +589,8 @@ impl ShapeBuilder {
                 }
             }
         };
-        let (actual_rev, rc) = match prev {
-            Some((_, mut prev_rc)) => match Rc::get_mut(&mut prev_rc) {
+        match spare {
+            Some(mut prev_rc) => match Rc::get_mut(&mut prev_rc) {
                 Some(sh_mut) => {
                     sh_mut.clear();
                     let recycled = std::mem::take(sh_mut);
@@ -588,15 +608,7 @@ impl ShapeBuilder {
                 let (r, built) = fill(Shape::new());
                 (r, Rc::new(built))
             }
-        };
-        if record_resolved {
-            self.resolved_rev.set(Some(actual_rev));
         }
-        let out = (!rc.is_empty()).then(|| Rc::clone(&rc));
-        if !preserve_cached {
-            *self.cached.borrow_mut() = Some(((geom_key, actual_rev), rc));
-        }
-        out
     }
 
     /// Resolves `(size, scale, mode)` into a staged candidate without mutating `cached`,
@@ -608,6 +620,18 @@ impl ShapeBuilder {
         scale: f32,
         mode: PassiveShapeMode,
     ) -> (u64, Option<Rc<Shape>>) {
+        self.resolve_staged_into(size, scale, mode, None)
+    }
+
+    /// Like [`Self::resolve_staged`], reusing `spare`'s `Rc` box and `Vec<Op>` capacity in place
+    /// when uniquely owned without mutating `cached`.
+    #[doc(hidden)] pub fn resolve_staged_into(
+        &self,
+        size: [f32; 2],
+        scale: f32,
+        mode: PassiveShapeMode,
+        spare: Option<Rc<Shape>>,
+    ) -> (u64, Option<Rc<Shape>>) {
         let is_live_shape = matches!(self.source, ShapeSource::LiveShape(_));
         let geom_key = if is_live_shape { [0; 3] } else { [size[0].to_bits(), size[1].to_bits(), scale.to_bits()] };
         let rev = self.effective_rev(mode);
@@ -617,19 +641,8 @@ impl ShapeBuilder {
         {
             return (rev, (!sh.is_empty()).then(|| Rc::clone(sh)));
         }
-        let (actual_rev, built) = match &self.source {
-            ShapeSource::LinkSpec(_) => unreachable!("linked shapes mount during flatten"),
-            ShapeSource::Linked(link) => (rev, link.build(Shape::new())),
-            ShapeSource::Static(build)
-            | ShapeSource::PassiveRev { build, .. }
-            | ShapeSource::LiveRev { build, .. } => (rev, build(size, scale, Shape::new())),
-            ShapeSource::LiveShape(live) => {
-                let mut s = Shape::new();
-                let r = live.read_into(&mut s);
-                (r, s)
-            }
-        };
-        let out = (!built.is_empty()).then(|| Rc::new(built));
+        let (actual_rev, rc) = self.build_into(size, scale, rev, spare);
+        let out = (!rc.is_empty()).then_some(rc);
         (actual_rev, out)
     }
 
@@ -642,10 +655,24 @@ impl ShapeBuilder {
         rev: u64,
         shape: Option<Rc<Shape>>,
     ) {
+        let _ = self.commit_staged_returning(size, scale, rev, shape);
+    }
+
+    /// Like [`Self::commit_staged`], returning the evicted previous `Rc<Shape>` when it is
+    /// uniquely owned (`Rc::strong_count == 1` and `Rc::weak_count == 0`) so callers can recycle
+    /// its allocation on the next staged resolve.
+    #[doc(hidden)] pub fn commit_staged_returning(
+        &self,
+        size: [f32; 2],
+        scale: f32,
+        rev: u64,
+        shape: Option<Rc<Shape>>,
+    ) -> Option<Rc<Shape>> {
         let is_live_shape = matches!(self.source, ShapeSource::LiveShape(_));
         let geom_key = if is_live_shape { [0; 3] } else { [size[0].to_bits(), size[1].to_bits(), scale.to_bits()] };
         let rc = shape.unwrap_or_else(|| Rc::new(Shape::new()));
-        *self.cached.borrow_mut() = Some(((geom_key, rev), rc));
+        let prev = self.cached.borrow_mut().replace(((geom_key, rev), rc));
         self.mark_live_painted_at(rev);
+        prev.and_then(|(_, old)| (Rc::strong_count(&old) == 1 && Rc::weak_count(&old) == 0).then_some(old))
     }
 }

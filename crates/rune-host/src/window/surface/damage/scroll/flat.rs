@@ -8,8 +8,8 @@
 
 use crate::render::{Instance, Kind, corner_extent, word};
 
-use super::super::diff::{area_u64, intersect_rect};
-use super::geom::{AA_MARGIN, all_finite, shift_rect_clamped, words};
+use super::super::diff::{area_u64, hash_words_masked, intersect_rect};
+use super::geom::{AA_MARGIN, all_finite, shift_rect_clamped};
 
 /// Maximum finite coordinate magnitude accepted for scroll opaque-rect matching.
 const MAX_SCROLL_FLAT_COORD: f32 = 1.0e6;
@@ -52,8 +52,8 @@ const MAX_SCROLL_FLAT_COORD: f32 = 1.0e6;
     }
 }
 
-/// FNV-1a hash of an opaque `Kind::Rect`'s style ignoring `rect` and `clip` so resizing panels
-/// whose clip moves alongside a sliding pane still pair as `FlatResized`.
+/// 4-way unrolled Fx hash of an opaque `Kind::Rect`'s style ignoring `rect` and `clip` so resizing
+/// panels whose clip moves alongside a sliding pane still pair as `FlatResized`.
 #[inline]
 #[doc(hidden)] pub fn hash_scroll_flat_style(i: &Instance) -> u64 {
     let skip = (0b1111u32 << word::RECT)
@@ -61,14 +61,7 @@ const MAX_SCROLL_FLAT_COORD: f32 = 1.0e6;
         | (1u32 << word::CLIP_Y0)
         | (1u32 << word::CLIP_X1)
         | (1u32 << word::CLIP_Y1);
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for (k, &w) in words(i).iter().enumerate() {
-        if (skip >> k) & 1 != 0 {
-            continue;
-        }
-        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    hash_words_masked(i, skip)
 }
 
 /// Whether `old` and `new` are solid opaque `Kind::Rect`s sharing identical appearance (`fill`,

@@ -9,10 +9,16 @@ use rune_runtime_paint::paint_ext::*;
 use super::copy::{reset_sibling_bulk_copy_stats, sibling_bulk_copy_stats};
 use super::layout_shift::offscreen::take_offscreen_subtree_skip_ranges;
 use super::layout_shift_tests::{assert_triple_parity, make_triple, rgb, step_triple};
-use super::{SCAN_CLEAN, SCAN_DYNAMIC_EXCL, SCAN_KEEP};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use super::{SCAN_CLEAN, SCAN_DYNAMIC_EXCL, SCAN_KEEP, SCAN_LIFTED_EXCL};
 use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use crate::render::Instance;
-use crate::{Color, Cx, El, Env, GrowthSpec, LoopSpec, Runtime, ScrollSpec, col, el, row};
+use crate::{
+    Color, Cx, Cycle, DotCycle, DotCycleDot, El, Env, GrowthSpec, LoopSpec, Runtime, ScrollSpec,
+    col, el, row,
+};
 
 fn key_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
@@ -630,4 +636,290 @@ fn fast_clean_own_runs_with_sparse_spinner_and_excludes_spinner() {
         bytemuck::cast_slice::<Instance, u8>(&rt_fresh.instances),
         "fast_clean_own with spinner must match fresh paint bit-for-bit",
     );
+}
+
+const TEST_DOT_STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.2), (1.0, 1.0)];
+const TEST_DOTS: &[DotCycleDot] = &[DotCycleDot {
+    x: 4.0,
+    y: 4.0,
+    size: 2.0,
+    radius: 0.5,
+    still: 0.5,
+    cycle: Some(Cycle {
+        period: 1.0,
+        phase: 0.0,
+        stops: TEST_DOT_STOPS,
+        still: 0.5,
+        fps: 30.0,
+    }),
+}];
+
+fn test_dot_spinner(key: &'static str) -> El {
+    el().key(key)
+        .size(12.0, 12.0)
+        .pixel_snap(false)
+        .dot_cycle(DotCycle {
+            view: 12.0,
+            color: Color::WHITE,
+            fps: 30.0,
+            dots: TEST_DOTS,
+            essential: false,
+        })
+}
+
+fn build_triple_non_commit<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) {
+    for r in rts.iter_mut() {
+        r.clock += dt;
+        r.paint.keep.or_insert().frame += 1;
+    }
+    let _ = rts[0].build();
+    let _ = rts[1].build();
+    rts[2].paint.keep.or_insert().off_once = true;
+    let _ = rts[2].build();
+}
+
+#[test]
+fn global_gates_scoped_with_versioned_shape_raised_node_and_dot_cycle() {
+    #[derive(Clone)]
+    struct State {
+        active: u32,
+        show_raise: bool,
+        rev: Rc<Cell<u64>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let badge = el()
+            .key("raised-badge")
+            .size(16.0, 16.0)
+            .fill(rgb(0.90, 0.25, 0.20));
+        let badge = if s.show_raise { badge.raise() } else { badge };
+        let rev = Rc::clone(&s.rev);
+        let spark = crate::memo("spark", 0u8, move || {
+            let rev_c = Rc::clone(&rev);
+            el().key("spark")
+                .size(80.0, 12.0)
+                .fill(rgb(0.10, 0.12, 0.16))
+                .shape_with_rev(rev, move |[_w, h], _, sh| {
+                    let bars = (rev_c.get() % 3) + 1;
+                    let mut out = sh;
+                    for b in 0..bars {
+                        out = out.rect(
+                            [b as f32 * 10.0, 2.0, 6.0, (h - 4.0).max(2.0)],
+                            rgb(0.20, 0.72, 0.44),
+                        );
+                    }
+                    out
+                })
+        });
+        let ticker_fill = if s.active % 2 == 0 {
+            rgb(0.25, 0.45, 0.85)
+        } else {
+            rgb(0.85, 0.55, 0.20)
+        };
+        let mut rows = col().key("rows").w_full();
+        for i in 0..6 {
+            rows = rows.child(el().key(format!("row-{i}")).w_full().h(8.0).fill(rgb(0.16, 0.18, 0.22)));
+        }
+        rows = rows.child(
+            row()
+                .key("spin-row")
+                .w_full()
+                .h(14.0)
+                .child(test_dot_spinner("dot-spinner")),
+        );
+        for i in 6..12 {
+            rows = rows.child(el().key(format!("row-{i}")).w_full().h(8.0).fill(rgb(0.16, 0.18, 0.22)));
+        }
+        rows = rows.child(el().key("ticker").w_full().h(10.0).fill(ticker_fill));
+        col()
+            .w_full()
+            .h_full()
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(badge)
+            .child(spark)
+            .child(rows)
+    }
+
+    let rev = Rc::new(Cell::new(0u64));
+    let mut rts = make_triple(
+        State {
+            active: 0,
+            show_raise: true,
+            rev: Rc::clone(&rev),
+        },
+        view,
+        (320.0, 400.0),
+        1.0,
+        false,
+    );
+
+    // Frame 1: warm `k.end`, `same_topo`, and `prev_dot_cycles`.
+    for r in &mut rts {
+        r.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+    }
+    step_triple(&mut rts, 1.0 / 60.0);
+    assert_triple_parity(&rts, "scoped-gates-warm");
+
+    // Frame 2: same-topology commit with `shape_with_rev`, `.raise()`, `tree_order`, and `DotCycle`.
+    for r in &mut rts {
+        r.update(|s, tx| {
+            tx.instant();
+            s.active = 2;
+        });
+    }
+    reset_sibling_bulk_copy_stats();
+    step_triple(&mut rts, 1.0 / 30.0);
+    let (bulk_copies, absorbed) = sibling_bulk_copy_stats();
+    let badge_idx = key_idx(&rts[1], "raised-badge");
+    let spark_idx = key_idx(&rts[1], "spark");
+    let row0_idx = key_idx(&rts[1], "row-0");
+    {
+        let k = rts[1].paint.keep.or_init();
+        assert!(rts[1].tree.has_raise, "expected active .raise() node");
+        assert!(rts[1].paint.needs_tree_order(), "expected tree_order == true");
+        assert!(rts[1].tree.has_versioned_shapes(), "expected versioned shape");
+        assert!(!k.prev_dot_cycles.is_empty(), "expected recorded prev_dot_cycles");
+        assert!(k.last_same_topo_fast, "expected same_topo_known");
+        assert!(
+            k.last_clean_span_fast,
+            "fast_clean_own must stay active with shape_with_rev, .raise(), and DotCycle",
+        );
+        assert_ne!(k.scan_flags[badge_idx] & SCAN_LIFTED_EXCL, 0);
+        assert_eq!(k.scan_flags[row0_idx] & SCAN_LIFTED_EXCL, 0);
+        assert_ne!(k.scan_flags[row0_idx] & SCAN_CLEAN, 0);
+        assert_ne!(k.scan_flags[spark_idx] & SCAN_CLEAN, 0);
+    }
+    assert_eq!(bulk_copies, 2, "expected 2 bulk runs around spin-row");
+    assert_eq!(absorbed, 12, "expected all 12 clean sibling rows absorbed");
+    assert_triple_parity(&rts, "scoped-gates-commit");
+
+    // Non-commit frames: the first syncs `prev_paint_epoch` past `rts[2]`'s Frame 2 commit; the
+    // second hits `fast_clean_own` without any commit while ticking the `DotCycle` clock.
+    build_triple_non_commit(&mut rts, 1.0 / 30.0);
+    assert_triple_parity(&rts, "scoped-gates-non-commit-sync");
+    let gen_before = rts[1].tree.nodes_gen();
+    build_triple_non_commit(&mut rts, 1.0 / 30.0);
+    assert_eq!(rts[1].tree.nodes_gen(), gen_before);
+    {
+        let k = rts[1].paint.keep.or_init();
+        assert!(k.last_same_topo_fast, "non-commit frame must hit same_topo_known");
+        assert!(k.last_clean_span_fast, "non-commit frame must hit fast_clean_own");
+        assert!(k.last_kept >= 12, "non-commit frame must keep clean subtrees");
+    }
+    assert_triple_parity(&rts, "scoped-gates-non-commit-hit");
+
+    // Non-commit revision bump on `shape_with_rev`: `fast_clean_own` stays active for the tree
+    // while the versioned shape leaf is excluded, misses `SCAN_CLEAN`, and repaints cleanly.
+    rev.set(1);
+    build_triple_non_commit(&mut rts, 1.0 / 30.0);
+    {
+        let k = rts[1].paint.keep.or_init();
+        assert!(k.last_clean_span_fast, "versioned shape rev bump must keep fast_clean_own active");
+        assert_eq!(k.scan_flags[spark_idx] & SCAN_CLEAN, 0, "bumped shape_with_rev must repaint");
+        assert_ne!(k.scan_flags[row0_idx] & SCAN_CLEAN, 0, "unrelated row must stay clean");
+    }
+    assert_triple_parity(&rts, "scoped-gates-rev-bump");
+
+    // Dropping `.raise()` must transition cleanly back to non-lifted `fast_clean_own`.
+    for r in &mut rts {
+        r.update(|s, tx| {
+            tx.instant();
+            s.show_raise = false;
+        });
+    }
+    step_triple(&mut rts, 1.0 / 60.0);
+    assert_triple_parity(&rts, "scoped-gates-drop-raise");
+    build_triple_non_commit(&mut rts, 1.0 / 60.0);
+    build_triple_non_commit(&mut rts, 1.0 / 60.0);
+    assert!(
+        rts[1].paint.keep.or_init().last_clean_span_fast,
+        "fast_clean_own must resume after dropping .raise()",
+    );
+    assert_triple_parity(&rts, "scoped-gates-post-drop-raise");
+}
+
+#[test]
+fn sibling_bulk_copy_respects_tree_order_paint_order_and_unsorted_dot_cycles() {
+    #[derive(Clone)]
+    struct State {
+        active: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let ticker_fill = if s.active % 2 == 0 {
+            rgb(0.25, 0.45, 0.85)
+        } else {
+            rgb(0.85, 0.55, 0.20)
+        };
+        let mut rows = col().key("rows").w_full();
+        for i in 0..4 {
+            rows = rows.child(el().key(format!("r-{i}")).w_full().h(8.0).fill(rgb(0.16, 0.18, 0.22)));
+        }
+        rows = rows.child(
+            row()
+                .key("r-reordered")
+                .w_full()
+                .h(14.0)
+                .paint_order(-1)
+                .child(test_dot_spinner("spin-reordered")),
+        );
+        for i in 4..6 {
+            rows = rows.child(el().key(format!("r-{i}")).w_full().h(8.0).fill(rgb(0.16, 0.18, 0.22)));
+        }
+        rows = rows.child(
+            row()
+                .key("r-spin")
+                .w_full()
+                .h(14.0)
+                .child(test_dot_spinner("spin-mid")),
+        );
+        for i in 6..8 {
+            rows = rows.child(el().key(format!("r-{i}")).w_full().h(8.0).fill(rgb(0.16, 0.18, 0.22)));
+        }
+        rows = rows.child(
+            row()
+                .key("r-early")
+                .w_full()
+                .h(14.0)
+                .paint_order(-2)
+                .child(test_dot_spinner("spin-early")),
+        );
+        for i in 8..11 {
+            rows = rows.child(el().key(format!("r-{i}")).w_full().h(8.0).fill(rgb(0.16, 0.18, 0.22)));
+        }
+        rows = rows.child(el().key("ticker").w_full().h(10.0).fill(ticker_fill));
+        col().w_full().h_full().fill(rgb(0.05, 0.06, 0.08)).child(rows)
+    }
+
+    let mut rts = make_triple(State { active: 0 }, view, (320.0, 400.0), 1.0, false);
+    for r in &mut rts {
+        r.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+    }
+    step_triple(&mut rts, 1.0 / 60.0);
+
+    for r in &mut rts {
+        r.update(|s, tx| {
+            tx.instant();
+            s.active = 2;
+        });
+    }
+    reset_sibling_bulk_copy_stats();
+    step_triple(&mut rts, 1.0 / 30.0);
+    let (bulk_copies, absorbed) = sibling_bulk_copy_stats();
+    let k = rts[1].paint.keep.or_init();
+    assert!(rts[1].paint.needs_tree_order());
+    assert_eq!(k.prev_dot_cycles.len(), 3);
+    assert!(
+        k.prev_dot_cycles.windows(2).any(|w| w[0].node > w[1].node),
+        "expected unsorted prev_dot_cycles under paint_order reordering",
+    );
+    assert_eq!(bulk_copies, 4, "expected 4 bulk runs split by paint_order and DotCycle barriers");
+    assert_eq!(absorbed, 11, "expected all 11 normal sibling rows absorbed");
+    assert_triple_parity(&rts, "tree-order-unsorted-dot-cycles");
 }

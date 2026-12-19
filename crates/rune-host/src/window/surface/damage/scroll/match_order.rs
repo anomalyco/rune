@@ -87,6 +87,9 @@ fn keep_monotonic_pairs(s: &mut ScrollScratch) {
 const RESYNC_INITIAL: usize = 512;
 const RESYNC_MID: usize = 64;
 const RESYNC_DIAG: usize = 64;
+/// Cumulative lookahead probe cap across `match_middle_instances` (mirroring `hint::MAX_HINT_RESYNC_PROBES`)
+/// so degenerate interleaved mismatches stop probing instead of scanning `192` pairs per mismatch.
+const MAX_MATCH_RESYNC_PROBES: usize = 1024;
 
 #[inline]
 fn try_monotonic_pair(
@@ -235,6 +238,7 @@ fn match_gap_sorted(
         }
     };
     let mut full_fallback = false;
+    let mut remaining_probes = MAX_MATCH_RESYNC_PROBES;
     while oi < old_end && nj < new_end {
         if old[oi].kind() == Some(Kind::LayerEnd) {
             oi += 1;
@@ -253,25 +257,36 @@ fn match_gap_sorted(
         let win = if s.pairs.is_empty() { RESYNC_INITIAL } else { RESYNC_MID };
         let mut resync = None;
         for d in 1..=win {
-            if d <= RESYNC_DIAG
-                && oi + d < old_end
-                && nj + d < new_end
-                && try_monotonic_pair(&old[oi + d], &new[nj + d], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi + d, nj + d));
+            if remaining_probes == 0 {
                 break;
             }
-            if oi + d < old_end
-                && try_monotonic_pair(&old[oi + d], &new[nj], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi + d, nj));
-                break;
+            if d <= RESYNC_DIAG && oi + d < old_end && nj + d < new_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi + d], &new[nj + d], dx, dy, init_dst, size).is_some()
+                {
+                    resync = Some((oi + d, nj + d));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
             }
-            if nj + d < new_end
-                && try_monotonic_pair(&old[oi], &new[nj + d], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi, nj + d));
-                break;
+            if oi + d < old_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi + d], &new[nj], dx, dy, init_dst, size).is_some() {
+                    resync = Some((oi + d, nj));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
+            }
+            if nj + d < new_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi], &new[nj + d], dx, dy, init_dst, size).is_some() {
+                    resync = Some((oi, nj + d));
+                    break;
+                }
             }
         }
         if let Some((next_oi, next_nj)) = resync {

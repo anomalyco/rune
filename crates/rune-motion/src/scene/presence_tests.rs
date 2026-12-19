@@ -382,6 +382,7 @@ fn scaled_child_under_fading_ancestor_compacts_presence_slab_after_landing() {
 fn insert_resting_child_matches_insert_delayed_bit_for_bit() {
     fn assert_scene_parity(fast: &Scene, slow: &Scene, live_ids: &[NodeId], label: &str) {
         assert_eq!(fast.mutation_gen(), slow.mutation_gen(), "{label}: mutation_gen");
+        assert_eq!(fast.presence_gen(), slow.presence_gen(), "{label}: presence_gen");
         assert_eq!(fast.len(), slow.len(), "{label}: len");
         assert_eq!(fast.root_head, slow.root_head, "{label}: root_head");
         assert_eq!(fast.root_tail, slow.root_tail, "{label}: root_tail");
@@ -584,4 +585,87 @@ fn insert_resting_child_matches_insert_delayed_bit_for_bit() {
     for &id in &live {
         assert_eq!(fast.presented(id), slow.presented(id), "presented parity for {id:?}");
     }
+}
+
+#[test]
+fn presence_gen_tracks_presence_and_stays_constant_on_steady_steps() {
+    let mut scene = Scene::new();
+    let g0 = scene.presence_gen();
+
+    let a = NodeId(10);
+    let b = NodeId(11);
+    scene.insert(a, spec(0.0, 0.0, 100.0, 40.0).transition(Transition::opacity()), Mount::Initial);
+    let g1 = scene.presence_gen();
+    assert!(g1 > g0, "initial insert must bump presence_gen");
+
+    // Re-inserting an already-present node bumps mutation_gen but leaves presence_gen unchanged.
+    let mut_before = scene.mutation_gen();
+    scene.insert(a, spec(0.0, 0.0, 120.0, 40.0).transition(Transition::opacity()), Mount::Initial);
+    assert_ne!(scene.mutation_gen(), mut_before);
+    assert_eq!(scene.presence_gen(), g1, "re-inserting a present node must not bump presence_gen");
+
+    // Routine track animations, stepping frames, and compaction leave presence_gen unchanged.
+    scene.animate(a, prop::OPACITY, 0.4, crate::Curve::tween(0.4, crate::Easing::LINEAR));
+    scene.frame_at(0.0);
+    scene.frame_at(0.1);
+    scene.frame_at(0.2);
+    scene.frame_at(1.0);
+    scene.shrink_to_live();
+    assert_eq!(
+        scene.presence_gen(),
+        g1,
+        "steady-state track ticks and compaction must not bump presence_gen",
+    );
+
+    // Animated mount enters -> bump; mid-entrance tick stays constant; landing -> bump.
+    let tween = crate::Curve::tween(0.5, crate::Easing::LINEAR);
+    scene.set_transition_motion(b, tween, tween);
+    scene.insert(b, spec(0.0, 0.0, 40.0, 40.0).transition(Transition::opacity()), Mount::Animated);
+    scene.frame_at(1.0);
+    assert_eq!(scene.phase(b), Some(Phase::Entering));
+    let g2 = scene.presence_gen();
+    assert!(g2 > g1, "animated insert must bump presence_gen");
+
+    scene.frame_at(1.1);
+    assert_eq!(scene.phase(b), Some(Phase::Entering));
+    assert_eq!(scene.presence_gen(), g2, "mid-entrance tick must not bump presence_gen");
+
+    scene.frame_at(2.0);
+    assert_eq!(scene.phase(b), Some(Phase::Present));
+    let g3 = scene.presence_gen();
+    assert!(g3 > g2, "Entering -> Present transition must bump presence_gen");
+
+    // Starting an exit bumps presence_gen; reviving mid-exit bumps presence_gen.
+    scene.remove(b);
+    assert!(matches!(scene.phase(b), Some(Phase::Exiting { .. })));
+    let g4 = scene.presence_gen();
+    assert!(g4 > g3, "Present -> Exiting transition must bump presence_gen");
+
+    scene.frame_at(2.05);
+    assert!(matches!(scene.phase(b), Some(Phase::Exiting { .. })));
+    assert_eq!(scene.presence_gen(), g4, "mid-exit tick must not bump presence_gen");
+
+    scene.insert(b, spec(0.0, 0.0, 40.0, 40.0).transition(Transition::opacity()), Mount::Animated);
+    assert_eq!(scene.phase(b), Some(Phase::Entering));
+    let g5 = scene.presence_gen();
+    assert!(g5 > g4, "reviving an exiting node must bump presence_gen");
+
+    // Finish entrance, remove, and let the exit retire and unmount.
+    scene.frame_at(3.0);
+    assert_eq!(scene.phase(b), Some(Phase::Present));
+    scene.remove(b);
+    let g6 = scene.presence_gen();
+    scene.frame_at(4.0);
+    assert!(!scene.contains(b));
+    let g7 = scene.presence_gen();
+    assert!(g7 > g6, "retiring an exiting node must bump presence_gen");
+
+    // Re-entering and unmounting an active node both bump presence_gen.
+    scene.reenter(a);
+    let g8 = scene.presence_gen();
+    assert!(g8 > g7, "reenter must bump presence_gen");
+
+    scene.unmount(a);
+    let g9 = scene.presence_gen();
+    assert!(g9 > g8, "unmount must bump presence_gen");
 }

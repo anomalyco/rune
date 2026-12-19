@@ -203,6 +203,9 @@ impl Dx12CommandEncoder {
     }
 
     #[inline]
+    pub(crate) fn device_key(&self) -> crate::types::DeviceKey { self.device.key() }
+
+    #[inline]
     pub(super) fn scratch(&self) -> &Dx12EncoderScratch {
         self.scratch.as_deref().expect("scratch live before finish")
     }

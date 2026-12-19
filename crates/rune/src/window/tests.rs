@@ -145,8 +145,8 @@ fn a_frame_that_draws_the_same_pixels_is_the_same() {
             view: 16.0,
             body: r#"<rect x="1" y="1" width="14" height="14" fill="currentColor"/>"#,
         };
-        for px in [1500, 1501, 1502] {
-            assert!(rt.text.icon_quad(&ICON, px, [0.0, 0.0]).is_some());
+        for i in 0..=rt.text.atlas.steady_pages() as u32 {
+            assert!(rt.text.icon_quad(&ICON, 1500 + i, [0.0, 0.0]).is_some());
         }
         // End the burst frame (zeroing `live_texels` while keeping the overflow page), then record.
         rt.text.begin_frame();

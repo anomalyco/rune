@@ -13,6 +13,8 @@ pub mod shelf;
 pub mod sparse;
 #[cfg(test)]
 mod evict_gen_tests;
+#[cfg(test)]
+mod steady_pages_tests;
 #[doc(hidden)]
 pub mod trim;
 
@@ -112,12 +114,18 @@ impl AtlasGlyph {
     }
 }
 
-/// Steady-state shelf pages for grayscale atlases (page 0 + one secondary page).
-#[doc(hidden)] pub const MAX_STEADY_PAGES: usize = 2;
-/// Steady-state shelf pages for desktop LCD atlases (3× subpixel mask width: keeps active UI
-/// chrome warm on two surviving pages while recycling the coldest third page).
+/// Steady-state shelf pages for non-`wasm32` grayscale atlases (page 0 + three secondary pages),
+/// keeping hot UI chrome and recent scrolling/code views warm across frames without thrashing.
 #[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)] pub const MAX_STEADY_PAGES_LCD: usize = 3;
+#[doc(hidden)] pub const MAX_STEADY_PAGES: usize = 4;
+/// Steady-state shelf pages for `wasm32` grayscale atlases (page 0 + one secondary page,
+/// keeping browser VRAM bounded).
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)] pub const MAX_STEADY_PAGES: usize = 2;
+/// Steady-state shelf pages for non-`wasm32` LCD atlases (3× subpixel mask width: keeps active UI
+/// chrome and recent views warm on four surviving pages while recycling the coldest fifth page).
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub const MAX_STEADY_PAGES_LCD: usize = 5;
 /// Steady-state shelf pages for `wasm32` LCD atlases (keeps browser VRAM bounded).
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)] pub const MAX_STEADY_PAGES_LCD: usize = MAX_STEADY_PAGES;

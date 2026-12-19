@@ -156,12 +156,41 @@ impl RuntimeCore {
         layer.host_surface_nodes.iter().copied().any(check)
     }
 
+    /// Whether `(x, y)` lies on a live hit target or authored-opaque interactive/drag surface
+    /// inside any modal-exempt chrome subtree (built-in frame chrome or `El::modal_exempt`).
+    fn point_in_modal_exempt(
+        &self,
+        scope: &crate::runtime::focus::ModalScope,
+        fresh_scope: bool,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let Some(exempt) = scope.exempt.as_deref() else { return false };
+        let in_exempt = |j: usize| exempt.get(j).copied().unwrap_or(false) && self.allowed(j);
+        if self.top_hit_where(x, y, in_exempt).is_some() {
+            return true;
+        }
+        let check = |j: usize| {
+            in_exempt(j) && !self.subtree_exiting(j) && self.authored_opaque(j) && self.node_contains(j, x, y)
+        };
+        if fresh_scope {
+            scope.exempt_surface_nodes.iter().copied().any(check)
+        } else {
+            (0..self.tree.nodes.len()).any(|j| {
+                check(j) && crate::runtime::input::focus::is_modal_exempt_surface(&self.tree.nodes[j])
+            })
+        }
+    }
+
     /// The innermost active modal whose isolation blocks `(x, y)`, if any: outside a whole-window
     /// modal, or inside a host-scoped modal's host container outside that modal's own surface.
     #[doc(hidden)] pub fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
         let len = self.tree.nodes.len();
         let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
+        if self.point_in_modal_exempt(scope, fresh, x, y) {
+            return None;
+        }
         let mut top_allowed: Option<Option<usize>> = None;
         for layer in scope.layers.iter().rev() {
             if layer.index >= len { continue; }

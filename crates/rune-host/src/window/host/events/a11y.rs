@@ -180,16 +180,29 @@ impl Host {
                 && !turn.a11y_wake
                 && !a11y_owed
                 && (deferred_motion_settled || self.app.rt().a11y_urgent());
-            if !turn.should_run(sync_deadline, crate::time::now(), a11y_owed, a11y_urgent) {
+            let now = crate::time::now();
+            if !turn.should_run(sync_deadline, now, a11y_owed, a11y_urgent) {
                 return;
             }
-            let _stages = self
-                .observability
-                .scope_stages(turn.stage_seq(self.frame_reports.last_seq()));
-            let _a11y = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y);
+            let sync_deadline_due = sync_deadline.is_some_and(|due| due <= now);
+            let a11y_active = self.app.rt().a11y_active();
+            // Skip opening a stage scope on no-op drawn turns while accessibility is inactive.
+            let trace_a11y = a11y_active
+                || a11y_owed
+                || turn.a11y_wake
+                || a11y_urgent
+                || sync_deadline_due;
+            // Keep separate bindings so `_a11y` drops before `_stages` (reverse declaration order).
+            let _stages = trace_a11y.then(|| {
+                self.observability
+                    .scope_stages(turn.stage_seq(self.frame_reports.last_seq()))
+            });
+            let _a11y = trace_a11y.then(|| {
+                crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y)
+            });
             #[cfg(target_os = "linux")]
             self.a11y_after_frame();
-            if self.app.rt().a11y_active() || a11y_owed || turn.a11y_wake {
+            if a11y_active || a11y_owed || turn.a11y_wake {
                 let was_screen_reader = self.app.rt().host.system_screen_reader;
                 let screen_reader = crate::a11y_host::system_screen_reader_active();
                 self.app.rt_mut().set_system_screen_reader(screen_reader);

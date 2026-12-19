@@ -382,7 +382,7 @@ impl TextSystem {
         let (eager_s, eager_e) = if spec.by_line && !input { (0, 1) } else { (EAGER_START, EAGER_END) };
         let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
-        let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
+        let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere).filter(|c| input || !c.proportional)).flatten();
         let pair_cache = lazy::AsciiPairCache::default();
         let mut wrap_stage = lazy::WrapStage::for_existing(
             source.prev()
@@ -393,7 +393,7 @@ impl TextSystem {
         );
         let runs = if let Some(m) = ascii.as_ref().and_then(|a| a.as_deref()) {
             let fw = fw_cfg(m);
-            Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
+            Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: (fw.is_some() && (input || !spec.by_line)).then_some(&mut wrap_stage), wrap_lookup: None })
         } else { None };
         let mut mid: Vec<Found> = Vec::new();
         let tail_len: usize = match tail_first_start {
@@ -411,7 +411,7 @@ impl TextSystem {
                     } else { None };
                     let tail_runs = if let Some(m) = tail_ascii {
                         let fw = fw_cfg(m);
-                        Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
+                        Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: (fw.is_some() && (input || !spec.by_line)).then_some(&mut wrap_stage), wrap_lookup: None })
                     } else { None };
                     key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, t, content.len(), mid_flow, forced, tail_runs, &mut self.line_scan, &mut mid);
                     0

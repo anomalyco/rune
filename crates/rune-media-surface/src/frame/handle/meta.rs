@@ -115,7 +115,7 @@ impl FrameMeta {
 pub(crate) const fn estimate_frame_bytes(format: Format, [width, height]: [u32; 2]) -> u64 {
     let pixels = (width as u64).saturating_mul(height as u64);
     match format {
-        Format::Bgra => pixels.saturating_mul(4),
+        Format::Bgra | Format::Rgbx | Format::Bgrx => pixels.saturating_mul(4),
         Format::Rgba16Float => pixels.saturating_mul(8),
         Format::Nv12Video | Format::Nv12Full => pixels.saturating_add(pixels / 2),
         Format::P010Video | Format::P010Full => pixels.saturating_mul(3),

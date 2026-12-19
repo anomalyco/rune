@@ -120,6 +120,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn virtual_items(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_ITEMS) }
     #[inline(always)] #[doc(hidden)] pub const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
     #[inline(always)] #[doc(hidden)] pub fn window_drag(&self) -> crate::el::WindowDrag { self.cold.window_drag }
+    #[inline(always)] #[doc(hidden)] pub fn modal_exempt(&self) -> bool { self.cold.modal_exempt }
     #[inline(always)] #[doc(hidden)] pub const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] #[doc(hidden)] pub const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }

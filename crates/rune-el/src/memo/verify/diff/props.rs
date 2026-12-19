@@ -75,6 +75,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         width_leads,
         instant_entrances,
         mount_whole,
+        modal_exempt,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -156,6 +157,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_eq!(a.width_leads, width_leads, "width_leads");
     cmp_eq!(a.instant_entrances, instant_entrances, "instant_entrances");
     cmp_eq!(a.mount_whole, mount_whole, "mount_whole");
+    cmp_eq!(a.modal_exempt, modal_exempt, "modal_exempt");
     cmp_eq!(a.option_as_alt, option_as_alt, "option_as_alt");
     cmp_eq!(a.ime_purpose, ime_purpose, "ime_purpose");
     cmp_eq!(a.window_drag_cold, window_drag_cold, "window_drag_cold");

@@ -77,7 +77,11 @@ impl CaptureClient {
         self.sink.send(id, result);
     }
 
+    #[inline]
     #[doc(hidden)] pub fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        if !cfg!(feature = "hot") && !crate::el::used::frame_capture_used() {
+            return false;
+        }
         let mut received = false;
         for (id, result) in self.replies.try_iter() {
             rt.answer_frame_capture(id, result);

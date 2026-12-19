@@ -7,13 +7,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::render::{INSTANCE_WORDS, Instance, Kind};
+use crate::render::{Instance, Kind};
 
 use super::flat_rect::{
     MAX_SYM_HOLES, is_flat_opaque_rect, middle_layers_safe, same_flat_rect_style,
     shared_opaque_interior,
 };
-use super::{area_u64, bounds};
+use super::{area_u64, bounds, hash_words_masked};
 
 /// Minimum shared opaque interior area (`px²`) to extract a resizing `Kind::Rect` on `> MANY` paths.
 const MIN_MANY_SYM_AREA: u64 = 4_096;
@@ -32,12 +32,7 @@ const MAX_MANY_STYLE_CANDS: usize = 32;
 
 #[inline]
 fn hash_flat_style_words(inst: &Instance) -> u64 {
-    let words: &[u32; INSTANCE_WORDS] = bytemuck::cast_ref(inst);
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &w in &words[4..] {
-        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    hash_words_masked(inst, 0b1111)
 }
 
 /// Checks [`middle_layers_safe`] without a `HashMap` by verifying the `Kind::Layer | Kind::LayerEnd`

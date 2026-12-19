@@ -66,6 +66,7 @@ impl Scene {
             None
         } else {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                self.presence_gen = self.presence_gen.wrapping_add(1);
                 let (transition_id, presence, custom_anchor, custom_reveal) = match transition {
                     None => (
                         self.transitions.intern_default_fresh(id),
@@ -233,6 +234,7 @@ impl Scene {
             }
             return;
         }
+        self.bump_presence_gen();
         // A parent removed since the app asked to insert: the node roots, as it would have on
         // its own, rather than aborting the app for a stale id.
         let parent = match spec.parent.and_then(|p| self.active_or_promote(p)) {

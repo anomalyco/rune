@@ -341,6 +341,34 @@ fn color_only_sorted_disjoint_spans_skip_layout_scan_with_identical_layout_and_i
         scale,
     );
 
+    // Drain both deferred wrapped `by_line` layouts and re-check full shaped glyph-ink parity
+    // before recolouring, keeping the initial deferred certified-vs-uncertified check above.
+    let drain = |ts: &mut TextSystem, tl: TextLayout| match tl {
+        TextLayout::Paragraphs(mut pl) if pl.waiting() => {
+            let moved = ts.fill_paragraphs_in_place(
+                &mut pl,
+                std::time::Duration::MAX,
+                (0.0, f32::INFINITY),
+                f32::INFINITY,
+            );
+            assert_eq!(moved, Some(false), "filling wrapped certified layout must not shift height");
+            assert!(!pl.waiting());
+            TextLayout::Paragraphs(pl)
+        }
+        other => other,
+    };
+    let tl_cert = drain(&mut ts_cert, tl_cert);
+    let tl_ref = drain(&mut ts_ref, tl_ref);
+    assert_flows_identical(
+        &mut ts_cert,
+        &tl_cert,
+        &mut ts_ref,
+        &tl_ref,
+        &certified,
+        code.len(),
+        scale,
+    );
+
     // Recolouring tokens with another certified colour-only span set reuses shaped paragraph
     // geometry in place while updating emitted glyph colours.
     let recolored: CertifiedSpans = certified

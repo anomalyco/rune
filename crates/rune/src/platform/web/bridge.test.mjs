@@ -14792,6 +14792,36 @@ test('syncA11yPatch marks masked roots inert and aria-hidden without recreating 
     }
 });
 
+test('syncA11yPatch leaves unmasked modal-exempt siblings interactive while masking background roots', () => {
+    const { h, events } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'button', p: '#0/bg', r: [0, 0, 100, 24], t: 'Background' },
+                { k: 'button', p: '#0/chrome-close', r: [200, 0, 32, 24], t: 'Close' },
+            ],
+            o: { '': ['button:#0/bg', 'button:#0/chrome-close'] },
+        }));
+        const bg = h.a11yNodes.get('button:#0/bg');
+        const close = h.a11yNodes.get('button:#0/chrome-close');
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'div', p: '#0/dlg', r: [10, 40, 200, 100], o: 'dialog', t: 'Confirm', mo: true }],
+            o: { '': ['button:#0/bg', 'button:#0/chrome-close', 'div:#0/dlg'] },
+            m: ['button:#0/bg'],
+        }));
+        assert.equal(bg.inert, true);
+        assert.equal(h.a11yNodes.get('button:#0/chrome-close'), close);
+        assert.equal(close.inert, false);
+        assert.equal(close.getAttribute('aria-hidden'), null);
+        close.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press' && e.path === '#0/chrome-close').length, 1);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('syncA11yPatch nested modals mask outer modal on open and keep page background masked until outer closes', () => {
     const { h, events } = setup();
     try {
@@ -16210,5 +16240,41 @@ test('syncA11y wraps role=separator inside ul/ol in presentational li, unwraps o
         assert.equal(h.a11yNodes.get('div:#0/ord/sep'), undefined);
     } finally {
         bridge.destroy(h);
+    }
+});
+
+test('mount marks [data-rune-a11y] with translate="no" and class="notranslate" without altering host elements (#9860)', () => {
+    for (const [label, embedded, page] of [
+        ['full-window', false, false],
+        ['embedded', true, false],
+        ['document', false, true],
+    ]) {
+        const { doc, body } = installDom();
+        const host = embedded ? doc.createElement('div') : body;
+        if (embedded) body.append(host);
+        const canvas = doc.createElement('canvas');
+        canvas.id = `canvas-${label}`;
+        host.append(canvas);
+        const h = bridge.mount(canvas, () => {}, embedded, false, page);
+        try {
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: [data-rune-a11y] sets translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: [data-rune-a11y] sets class="notranslate"`);
+            assert.equal(doc.documentElement.getAttribute('translate'), null, `${label}: host <html> translate stays untouched`);
+            assert.equal(canvas.getAttribute('translate'), null, `${label}: host <canvas> translate stays untouched`);
+            assert.equal(host.getAttribute('translate'), null, `${label}: host container translate stays untouched`);
+
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: 'rtl', lang: 'ar-EG' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: syncA11y preserves translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: syncA11y preserves class="notranslate"`);
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: '', lang: '' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: clearing dir/lang preserves translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: clearing dir/lang preserves class="notranslate"`);
+
+            h.a11y.setAttribute('translate', 'yes');
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: 'ltr', lang: 'en' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'yes', `${label}: syncA11y does not overwrite explicit translate override`);
+        } finally {
+            bridge.destroy(h);
+        }
     }
 });

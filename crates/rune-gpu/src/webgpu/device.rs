@@ -14,6 +14,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 
+use crate::error_hub::{ErrorHub, ErrorScopeGuard as HubErrorScopeGuard};
 use crate::types::{
     AdapterInfo, AllocatorReport, Backend, Backends, CreateSurfaceError, DeviceDescriptor,
     DeviceKey, DeviceLostReason, DeviceType, Error, ErrorFilter, Features,
@@ -313,6 +314,7 @@ pub(crate) struct DeviceInner {
     pub(crate) info: AdapterInfo,
     pub(crate) lost: Cell<bool>,
     pub(crate) error_gen: Cell<u64>,
+    pub(crate) error_hub: Arc<ErrorHub>,
     uncaptured_handler: RefCell<Option<Arc<dyn UncapturedErrorHandler>>>,
     lost_callback: RefCell<Option<LostCallback>>,
     lost_detail: RefCell<Option<(DeviceLostReason, String)>>,
@@ -375,6 +377,7 @@ impl WebGpuDevice {
             info,
             lost: Cell::new(false),
             error_gen: Cell::new(0),
+            error_hub: ErrorHub::new(),
             uncaptured_handler: RefCell::new(None),
             lost_callback: RefCell::new(None),
             lost_detail: RefCell::new(None),
@@ -433,7 +436,7 @@ impl WebGpuDevice {
     #[inline] #[must_use] pub fn identity(&self) -> NonZeroU64 { self.inner.identity }
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { DeviceKey(self.inner.identity) }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.inner.lost.get() }
-    #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.error_gen.get() }
+    #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.error_gen.get().wrapping_add(self.inner.error_hub.error_gen()) }
     #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }
     #[inline] pub(crate) fn raw(&self) -> &GpuDevice { &self.inner.raw }
     #[inline] #[must_use] pub fn as_webgpu(&self) -> Option<&GpuDevice> { Some(&self.inner.raw) }
@@ -442,6 +445,8 @@ impl WebGpuDevice {
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.inner.info.clone() }
 
     pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) {
+        let forward = Arc::clone(&handler);
+        self.inner.error_hub.on_uncaptured_error(Arc::new(move |err| forward(err)));
         *self.inner.uncaptured_handler.borrow_mut() = Some(handler);
     }
 
@@ -459,8 +464,9 @@ impl WebGpuDevice {
     }
 
     pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard {
+        let hub_guard = self.inner.error_hub.push_error_scope(filter);
         with_atom(error_filter_atom(filter), |f| self.inner.raw.push_error_scope(f));
-        ErrorScopeGuard { device: self.inner.raw.clone(), popped: false }
+        ErrorScopeGuard { device: self.inner.raw.clone(), hub_guard: Some(hub_guard), popped: false }
     }
 
     pub fn poll(&self, _poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -492,15 +498,17 @@ pub fn raw_js_device(device: &WebGpuDevice) -> &JsValue {
 #[must_use = "ErrorScopeGuard should be explicitly popped via `.pop()` to observe captured errors"]
 pub struct ErrorScopeGuard {
     device: GpuDevice,
+    hub_guard: Option<HubErrorScopeGuard>,
     popped: bool,
 }
 
 impl ErrorScopeGuard {
     pub fn pop(mut self) -> impl Future<Output = Option<Error>> + 'static {
         self.popped = true;
+        let local = self.hub_guard.take().and_then(|g| g.pop().into_inner());
         let promise = self.device.pop_error_scope();
         async move {
-            match JsFuture::from(promise).await {
+            let browser = match JsFuture::from(promise).await {
                 Ok(val) if val.is_null() || val.is_undefined() => None,
                 Ok(val) => Some(classify_gpu_error(&val)),
                 Err(err) => {
@@ -511,7 +519,8 @@ impl ErrorScopeGuard {
                         Some(classify_gpu_error(&err))
                     }
                 }
-            }
+            };
+            local.or(browser)
         }
     }
 }

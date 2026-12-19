@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune::time::Instant;
-use rune::{Cx, El, Env, FrameOutcome, FrameStage, RendererKind, Runtime, StageBoundary, col};
+use rune::{
+    Cx, El, Env, FrameOutcome, FrameStage, RendererKind, Runtime, Shape, StageBoundary, col,
+};
 
 use super::pace::{
     PaceTier, compute_display_pace, format_pace_primary, format_pace_tooltip,
@@ -122,9 +124,11 @@ fn waterfall_culprit_mask_covers_all_five_cases() {
         "label clamped to 8%"
     );
     let c = PerfTheme::dark().vermilion;
-    assert!(build_waterfall_segment_shape([100.0, 6.5], f32::NAN, 0.5, c).is_empty());
-    assert!(build_waterfall_hatch_shape([100.0, 6.5], 0.1, f32::NAN, c, c).is_empty());
-    assert!(build_budget_hairline_shape([100.0, 80.0], 1.0, f32::NAN, c).is_empty());
+    assert!(build_waterfall_segment_shape(Shape::new(), [100.0, 6.5], f32::NAN, 0.5, c).is_empty());
+    assert!(
+        build_waterfall_hatch_shape(Shape::new(), [100.0, 6.5], 0.1, f32::NAN, c, c).is_empty()
+    );
+    assert!(build_budget_hairline_shape(Shape::new(), [100.0, 80.0], 1.0, f32::NAN, c).is_empty());
 }
 
 #[test]

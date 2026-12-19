@@ -4,8 +4,10 @@
 
 use std::sync::Arc;
 
-use crate::indirect::{IndirectDrawKind, validate_draw};
-use crate::types::{BufferAddress, BufferUsages, ErrorFilter};
+use crate::indirect::{
+    IndirectDrawKind, validate_draw, validate_index_buffer, validate_indirect_index_slice,
+};
+use crate::types::{BufferAddress, BufferUsages, ErrorFilter, IndexFormat};
 use super::super::Shared;
 use super::super::store::Store;
 use super::MetalPass;
@@ -48,6 +50,61 @@ pub(in crate::metal) fn check_draw_state(
         }
     }
     DrawCheck::Ready
+}
+
+/// Validates that every vertex buffer slot in `required` is present in `bound`.
+pub(in crate::metal) fn check_vertex_slots(
+    call_name: &str,
+    required: u32,
+    bound: u32,
+) -> Result<(), String> {
+    let missing = required & !bound;
+    if missing == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{call_name}: vertex buffer slot {} must be bound before draw",
+            missing.trailing_zeros()
+        ))
+    }
+}
+
+/// Validates that a vertex buffer includes [`BufferUsages::VERTEX`].
+pub(in crate::metal) fn check_vertex_usage(usage: BufferUsages) -> Result<(), String> {
+    if usage.contains(BufferUsages::VERTEX) {
+        Ok(())
+    } else {
+        Err("RenderPass::set_vertex_buffer buffer is missing BufferUsages::VERTEX".into())
+    }
+}
+
+/// Validates index-buffer device ownership, `INDEX` usage, alignment, and slice range.
+pub(in crate::metal) fn check_index_buffer(
+    shared: &Shared,
+    usage: BufferUsages,
+    device_id: usize,
+    format: IndexFormat,
+    offset: BufferAddress,
+    size: BufferAddress,
+    buffer_size: Option<BufferAddress>,
+) -> Result<Option<BufferAddress>, String> {
+    if device_id != shared.device_id() {
+        return Err("RenderPass::set_index_buffer: index buffer belongs to a different device".into());
+    }
+    let Some(buf_size) = buffer_size else {
+        if !usage.contains(BufferUsages::INDEX) {
+            return Err("RenderPass::set_index_buffer buffer is missing BufferUsages::INDEX".into());
+        }
+        let stride = u64::from(format.byte_size());
+        if !offset.is_multiple_of(stride) {
+            return Err(format!(
+                "RenderPass::set_index_buffer offset {offset} must be a multiple of {stride} bytes for {format:?}"
+            ));
+        }
+        return Ok(None);
+    };
+    validate_index_buffer("RenderPass::set_index_buffer", usage, format, offset, size, buf_size)
+        .map(|(_, stride)| Some(stride))
 }
 
 /// Validates indirect-draw device support, buffer ownership, and argument range.
@@ -122,7 +179,11 @@ impl MetalPass {
             DrawCheck::Skip => return,
             DrawCheck::Error(err) => return shared.report(ErrorFilter::Validation, *err),
         }
-        if count == 0 || self.vertex_invalid != 0 || !self.flush() {
+        if count == 0
+            || self.vertex_invalid != 0
+            || !self.check_vertex_buffers(call_name)
+            || !self.flush()
+        {
             return;
         }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else {
@@ -143,14 +204,20 @@ impl MetalPass {
                 }
             }
             IndirectDrawKind::DrawIndexed => {
-                let Some((_, ibuf, ioff, ikind, _)) = &self.index else {
+                let Some((_, ibuf, ioff, ilen, ikind, istride)) = &self.index else {
                     return;
                 };
-                let Ok(ioff) = usize::try_from(*ioff) else {
-                    return;
+                let ioff = match validate_indirect_index_slice(
+                    call_name, *ioff, *ilen, *istride, ibuf.size,
+                ) {
+                    Ok(ioff) => ioff,
+                    Err(err) => return shared.report(ErrorFilter::Validation, err),
                 };
                 for i in 0..count as usize {
-                    // SAFETY: `validate_draw` verified INDIRECT usage, alignment, and bounds; `ibuf` and `raw` stay in `self.keep`.
+                    // SAFETY: `validate_draw` verified INDIRECT usage, 4-byte alignment, and bounds;
+                    // `set_index_buffer_raw` verified INDEX usage and same-device ownership; and
+                    // `validate_indirect_index_slice` verified `ioff` is `*istride`-aligned with at
+                    // least one in-bounds index inside `ibuf`. Both `ibuf` and `raw` stay in `self.keep`.
                     unsafe {
                         enc.draw_indexed_primitives_indirect(
                             pipeline.primitive,
@@ -165,5 +232,26 @@ impl MetalPass {
             }
         }
         self.keep.push(raw);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::types::BufferUsages;
+
+    use super::{check_vertex_slots, check_vertex_usage};
+
+    #[test]
+    fn rejects_unrebound_required_vertex_slot() {
+        let required = (1u32 << 0) | (1u32 << 2);
+        assert!(check_vertex_slots("RenderPass::draw", required, required).is_ok());
+        assert!(check_vertex_slots("RenderPass::draw", 0, 0).is_ok());
+        assert!(check_vertex_slots("RenderPass::draw", required, 0).is_err());
+        let err = check_vertex_slots("RenderPass::draw", required, 1u32 << 0).unwrap_err();
+        assert!(err.contains("slot 2"), "{err}");
+        assert!(check_vertex_slots("RenderPass::draw", 1u32 << 8, u32::from(u8::MAX)).is_err());
+        assert!(check_vertex_usage(BufferUsages::VERTEX).is_ok());
+        assert!(check_vertex_usage(BufferUsages::VERTEX | BufferUsages::COPY_DST).is_ok());
+        assert!(check_vertex_usage(BufferUsages::STORAGE).is_err());
     }
 }
