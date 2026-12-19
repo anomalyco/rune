@@ -471,7 +471,7 @@ impl RuntimeCore {
             }
         } else if dy != 0.0 {
             if ev.notch {
-                self.wheel_notch(x, y, dy, ev.mods, phased, start)
+                self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture))
             } else {
                 self.wheel_from(x, y, dy, ev.mods, phased, ev.momentum, start)
             }
@@ -636,7 +636,7 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(Some((id, true)));
         let (glides, curve_cfg, scale, now, track_hand) = (
             notch && self.wheel_glides(),
-            self.scroll.wheel_curve(),
+            self.wheel_curve_for(gesture),
             f64::from(self.env.scale),
             self.now_clock(),
             self.tracks_hand_scroll_hover(),

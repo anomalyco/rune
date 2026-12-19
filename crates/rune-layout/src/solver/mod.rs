@@ -80,6 +80,18 @@ pub(crate) fn mark_css_grid() {
     USED_CSS_GRID.store(true, Ordering::Relaxed);
 }
 
+/// Returns whether any CSS Grid style builder has latched the Grid solver in this process.
+///
+/// Always returns `false` when the `css-grid` feature is disabled.
+#[inline(always)]
+#[doc(hidden)]
+pub fn css_grid_used() -> bool {
+    #[cfg(any(feature = "css-grid", test))]
+    { USED_CSS_GRID.load(Ordering::Relaxed) }
+    #[cfg(not(any(feature = "css-grid", test)))]
+    { false }
+}
+
 /// Marks the CSS Block / FlowRoot solver used so [`LayoutSolver`] lazily installs the Block hook.
 ///
 /// No-op when the `block-layout` feature is disabled.

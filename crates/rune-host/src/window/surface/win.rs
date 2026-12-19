@@ -228,6 +228,7 @@ impl Drop for Win {
         // accessibility adapter, swap-chain waits/tracking, video layers, and GPU surfaces before
         // `native` (which owns the DirectComposition `Handover`) and `window` (`HWND`) drop.
         self.shutdown_cpu_presenter();
+        self.native.tooltip.destroy();
         self.native.native_views.detach_all();
         self.a11y.take();
         self.native.compositor_pace.stop();

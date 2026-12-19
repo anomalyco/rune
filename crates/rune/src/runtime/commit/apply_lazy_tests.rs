@@ -215,3 +215,72 @@ fn resting_parent_supports_presence_exit_matched_geometry_scroll_and_animated_ch
     assert!(rt.core().scene.exiting().is_empty(), "presence exit settled and retired");
     assert!(!rt.core().scroll.scrolls.is_empty(), "scroll viewport preserved across prune");
 }
+
+#[test]
+fn tab_switch_under_resized_resting_parent_skips_new_paint_changed_and_paints_identically() {
+    #[derive(Clone)]
+    struct State {
+        tab: u8,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut panel = col().key("panel").w_full();
+        if s.tab == 0 {
+            panel = panel.child(el().key("t0").size(200.0, 40.0).fill(Color::WHITE));
+        } else {
+            panel = panel.children(
+                (0..24).map(|i| el().key(format!("t1-{i}")).size(200.0, 20.0).fill(Color::WHITE)),
+            );
+        }
+        col().key("root").size(240.0, 600.0).child(panel)
+    }
+
+    let mut lazy = Runtime::new(State { tab: 0 }, view, (240.0, 600.0), Env::new(true, 1.0));
+    #[cfg(debug_assertions)]
+    lazy.set_paint_keep_strict(true);
+    let mut eager = Runtime::new(State { tab: 0 }, view, (240.0, 600.0), Env::new(true, 1.0));
+    let (trace, _buf) = rune_motion::MotionTrace::in_memory(&rune_motion::TraceHeader {
+        launch: "tab-switch".to_owned(),
+        width: 240.0,
+        height: 600.0,
+        hz: 60.0,
+        scale: 1.0,
+    });
+    eager.core_mut().scene.set_trace(Some(trace));
+
+    lazy.frame(0.0);
+    eager.frame(0.0);
+    assert_eq!(lazy.core().scene.materialized_len(), 0);
+
+    for rt in [&mut lazy, &mut eager] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = 1;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert_eq!(lazy.core().scene.materialized_len(), 0);
+    let panel_id = lazy
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("panel"))
+        .expect("panel node")
+        .id;
+    let changed = lazy.core().scene.paint_changed();
+    assert!(changed.contains(&panel_id), "resized resting panel must emit in paint_changed");
+    assert!(
+        !changed.iter().any(|&id| {
+            lazy.core().tree.nodes.iter().any(|n| {
+                n.id == id && n.key.as_deref().is_some_and(|k| k.starts_with("t1-"))
+            })
+        }),
+        "newly mounted resting rows must not enter paint_changed"
+    );
+    assert!(lazy.presented("t1-0").is_some());
+    assert!(lazy.presented("t1-23").is_some());
+    assert_eq!(lazy.core().paint.keep_check_mismatches(), 0);
+    assert_instances_bit_eq(lazy.instances(), eager.instances(), "tab-switch-paint");
+}

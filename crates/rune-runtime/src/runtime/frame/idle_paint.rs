@@ -156,6 +156,7 @@ impl RuntimeCore {
                     && (allow_tracks || !self.scene.store().running())
                     && self.frame.queue.is_empty(),
             )
+            && !self.paint.repaint_pending
             && !self.paint.videos_active()
             && !self.paint.shader_clocks_active()
             && !self.has_dynamic_element_shader()

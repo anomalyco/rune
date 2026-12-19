@@ -142,11 +142,12 @@ impl StableKey {
 }
 
 /// Budget-pressure `VecDeque` shrink with `2x` hysteresis: only shrinks when capacity strictly
-/// exceeds `2 * max(len, floor)`, preserving at least `floor` slots.
+/// exceeds `2 * max(len, floor)`, leaving `1.25x` growth headroom and preserving at least `floor`
+/// slots.
 #[doc(hidden)] pub fn shrink_deque_hysteresis<T>(deque: &mut VecDeque<T>, floor: usize) {
     let base = deque.len().max(floor);
     if deque.capacity() > base.saturating_mul(2) {
-        deque.shrink_to(base);
+        deque.shrink_to(base.saturating_add(base / 4).max(floor));
     }
 }
 

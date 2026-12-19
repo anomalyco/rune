@@ -266,7 +266,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         // element opens (a fade still blurs the window) and of its shadows, which skip it.
         // Under Reduce Transparency, skip the blur record so the element draws only its fill.
         let pmod = *self.paint.inh_mod_of(pinh);
-        let mut blur_hole = (n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency
+        let mut blur_hole = (n.vis.backdrop_blur > 0.0 && self.host.backdrop_blur_allowed()
             && !skip_paint && visible && clip[2] > clip[0] && clip[3] > clip[1]
             && effective_opacity > 0.001 && paint_own * pmod.paint_opacity * n.vis.paint_alpha > 0.001)
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),

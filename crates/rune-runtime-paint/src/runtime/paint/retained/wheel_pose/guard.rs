@@ -130,7 +130,8 @@ pub(in crate::runtime::paint::retained) fn check_pose_dirty_gate(
         return Some((PoseDirtySubreason::ViewDirty, 0));
     }
     let retained_range = rt.armed_retained_node_range();
-    if rt.has_dirty_active_or_retained_shape(retained_range)
+    if rt.paint.repaint_pending
+        || rt.has_dirty_active_or_retained_shape(retained_range)
         || rt.has_pending_frame_captures()
         || rt.has_pending_subtree_captures()
     {

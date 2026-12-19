@@ -368,8 +368,8 @@ pub use el::{
     SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine,
     TextHelp, TextPath, TextShadow, TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler,
     VirtualFill, VirtualItems, VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey,
-    WheelHandler, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector,
-    canvas_vector_fit, canvas_with, canvas_with_live, col, col_reverse, edit_access,
+    WheelForward, WheelHandler, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live,
+    canvas_vector, canvas_vector_fit, canvas_with, canvas_with_live, col, col_reverse, edit_access,
     edit_access_opt, effect, el, grid, hairline, icon, lottie, lottie_fit, lottie_static,
     positioned_text, rich, rich_shared, row, row_reverse, rule, secret_edit_access,
     secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
@@ -636,6 +636,7 @@ pub use native_view::{
     NativeViewDraw,
     NativeViewId,
     NativeViewPlacement,
+    NativeViewRoundedClip,
 };
 #[cfg(feature = "full-runtime")]
 pub use open_path::{
@@ -794,7 +795,7 @@ pub use raw_window_handle;
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 #[cfg(feature = "full-runtime")]
 pub use render::{
-    ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
+    BlurPolicy, ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
     GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RenderTier,
     RendererKind, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
     prewarm_gpu_with, set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
@@ -852,8 +853,8 @@ pub use rune_media_av as media;
 #[cfg(feature = "native-surface")]
 pub use rune_media_surface::{
     DisplayGeometry, FrameError, FrameIndex, FrameMemory, FrameRate, FrameStorageKind,
-    NativeSurface, RationalTime, SampleAspect, VideoFrame, VideoFrameBuilder, WeakVideoFrame,
-    native_surface,
+    NativeSurface, RationalTime, SampleAspect, StridedByteFrameView, VideoFrame, VideoFrameBuilder,
+    WeakVideoFrame, native_surface,
 };
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "media")]
@@ -871,7 +872,7 @@ pub use rune_media_av::{
     MediaStream, MicPermission, MixerConfig, MixerError, MixerEvent, MixerEventKind,
     MultiTrackMixer, NeighborWindow, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,
     PlayerState, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
-    RecorderConfig, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
+    RecorderConfig, RecorderError, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
     SeekReceipt, ShuttleConfig, ShuttleEffect, ShuttleEffects, ShuttleEvent, ShuttleRate,
     ShuttleState, ShuttleTransport, SoloMode, StreamingPcmRing, StripBatchStats, StripCancelToken,
     StripSampleCallback, StripSampleEvent, StripScopeId, Thumbnail, ThumbnailAssetId,

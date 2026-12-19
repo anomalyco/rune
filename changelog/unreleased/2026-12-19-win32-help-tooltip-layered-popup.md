@@ -1,0 +1,1 @@
+- Windows: render `El::help` tooltips in a lazy owned layered popup `HWND` (`UpdateLayeredWindowIndirect`, click-through, non-activating) when a window hosts native child `HWND`s so tooltips stay above embedded views such as WebView2 while keeping inline swapchain rendering unchanged on windows without child `HWND`s.

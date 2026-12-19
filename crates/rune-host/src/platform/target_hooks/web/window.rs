@@ -51,6 +51,7 @@ impl PendingInCanvasWindow {
             .or(app.spec.min_size)
             .unwrap_or(DEFAULT_MIN_CONTENT);
         let max_content = options.max_size;
+        app.window_options.set_blur_policy_override(options.blur_policy_override());
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
         let metrics = FrameMetrics {
             titled: !options.borderless,

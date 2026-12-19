@@ -1,6 +1,7 @@
 //! Recording formats, container extensions, MIME types, and validated [`RecorderConfig`].
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Minimum supported recording sample rate in Hz.
 pub const MIN_RECORD_SAMPLE_RATE: u32 = 8_000;
@@ -87,7 +88,11 @@ impl RecordFormat {
 }
 
 /// Configuration for a [`Recorder`](super::Recorder): output format, sample rate, channel count,
-/// and optional input device ID.
+/// optional input device ID, and production controls.
+///
+/// Prefer constructing via [`RecorderConfig::new`] or [`RecorderConfig::default`] with builder
+/// methods (or `..RecorderConfig::default()`), as this struct is exhaustive and future fields will
+/// break complete struct literals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecorderConfig {
     /// Output container/codec format.
@@ -98,6 +103,29 @@ pub struct RecorderConfig {
     pub channels: u16,
     /// Optional input device identifier from [`AudioInputDevice::id`](crate::AudioInputDevice::id).
     pub device_id: Option<String>,
+    /// When `true`, forbids the implicit headless [`FakeMicrophone`](super::FakeMicrophone)
+    /// fallback when no window loop is running and opens a real input device (failing with a
+    /// typed [`RecorderError`](super::RecorderError) if unavailable). An explicit per-recorder
+    /// [`Recorder::fake`](super::Recorder::fake) still overrides this.
+    pub require_device: bool,
+    /// When `true`, stages output files in a freshly created, uniquely named sibling file
+    /// (`OpenOptions::create_new(true)`, mode `0o600` on Unix) and atomically renames them into
+    /// place on finalize (removing only the temporary sibling on failure or cancel). Existing
+    /// files are never truncated in place, symlinks are never followed (the symlink entry itself
+    /// is atomically replaced), and open reader descriptors to a prior file never see new private
+    /// audio. Returns [`RecorderError::Unsupported`](super::RecorderError::Unsupported) for macOS
+    /// [`RecordFormat::Aac`] (`AVAudioRecorder` opens the destination path directly; use
+    /// [`RecordFormat::Wav`]). On platforms without POSIX modes (such as Windows), owner-only ACLs
+    /// are not enforced and file-URL codecs such as Media Foundation AAC write directly to `path`.
+    pub private_file: bool,
+    /// Optional duration cap (pauses excluded). Once reached, the recorder cleanly stops and
+    /// finalizes into [`RecorderState::Stopped`](super::RecorderState::Stopped) at the exact
+    /// sample boundary `floor(duration * sample_rate)`. Supported on PCM-backed capture (WAV,
+    /// Opus/WebM, Windows AAC) and [`FakeMicrophone`](super::FakeMicrophone); returns
+    /// [`RecorderError::Unsupported`](super::RecorderError::Unsupported) for macOS
+    /// [`RecordFormat::Aac`] and web (`wasm32`) `MediaRecorder`, neither of which exposes
+    /// sample-exact truncation.
+    pub max_duration: Option<Duration>,
 }
 
 impl Default for RecorderConfig {
@@ -114,6 +142,9 @@ impl RecorderConfig {
             sample_rate: DEFAULT_RECORD_SAMPLE_RATE,
             channels: DEFAULT_RECORD_CHANNELS,
             device_id: None,
+            require_device: false,
+            private_file: false,
+            max_duration: None,
         }
     }
 
@@ -142,7 +173,32 @@ impl RecorderConfig {
         self
     }
 
-    /// Validates `sample_rate`, `channels`, and `device_id`.
+    /// Sets whether to require a real input device instead of implicitly falling back to
+    /// [`FakeMicrophone`](super::FakeMicrophone) in headless mode (default `false`).
+    pub const fn require_device(mut self, require: bool) -> Self {
+        self.require_device = require;
+        self
+    }
+
+    /// Sets whether to stage output files in a unique `create_new` sibling file (`0o600` on Unix)
+    /// and atomically rename them into place on finalize (default `false`). See
+    /// [`Self::private_file`](Self#structfield.private_file) for guarantees and platform limits.
+    pub const fn private_file(mut self, private: bool) -> Self {
+        self.private_file = private;
+        self
+    }
+
+    /// Caps recording length (pauses excluded) to `duration`, auto-stopping cleanly into
+    /// [`RecorderState::Stopped`](super::RecorderState::Stopped) at the exact sample boundary on
+    /// PCM-backed and [`FakeMicrophone`](super::FakeMicrophone) paths. Fails with
+    /// [`RecorderError::Unsupported`](super::RecorderError::Unsupported) on macOS
+    /// [`RecordFormat::Aac`] and web (`wasm32`) `MediaRecorder`.
+    pub const fn max_duration(mut self, duration: Duration) -> Self {
+        self.max_duration = Some(duration);
+        self
+    }
+
+    /// Validates `sample_rate`, `channels`, `device_id`, and `max_duration`.
     pub fn validate(&self) -> Result<(), String> {
         if !(MIN_RECORD_SAMPLE_RATE..=MAX_RECORD_SAMPLE_RATE).contains(&self.sample_rate) {
             return Err(format!(
@@ -164,8 +220,23 @@ impl RecorderConfig {
                 return Err("device_id must not be empty or whitespace".into());
             }
         }
+        if self.max_duration == Some(Duration::ZERO) {
+            return Err("max_duration must be greater than zero".into());
+        }
         Ok(())
     }
+}
+
+/// Exact whole-frame cap for `duration` at `sample_rate` Hz (`floor(duration * sample_rate)`),
+/// computed in `u128` integer arithmetic so exact boundaries never drift in floating point.
+pub(super) fn max_frames_for(duration: Duration, sample_rate: u32) -> u64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let rate = u128::from(sample_rate);
+    let whole = u128::from(duration.as_secs()).saturating_mul(rate);
+    let frac = u128::from(duration.subsec_nanos()) * rate / 1_000_000_000;
+    u64::try_from(whole.saturating_add(frac)).unwrap_or(u64::MAX)
 }
 
 /// Strips NUL bytes and trims surrounding whitespace from an input device ID, returning `None`

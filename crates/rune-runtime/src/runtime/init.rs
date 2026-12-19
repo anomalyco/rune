@@ -100,6 +100,7 @@ impl RuntimeCore {
             family_features,
             lazy_pua_fonts,
             max_native_materials,
+            blur_policy,
             virtual_row_cold_budget,
             wheel_glide,
             wheel_curve,
@@ -137,6 +138,7 @@ impl RuntimeCore {
             crate::text::register_lazy_pua_fonts(batch);
         }
         self.set_max_native_materials(max_native_materials);
+        self.set_blur_policy(blur_policy);
         self.set_virtual_row_cold_budget(virtual_row_cold_budget.0, virtual_row_cold_budget.1);
         self.set_wheel_glide(wheel_glide);
         self.set_wheel_curve(wheel_curve);

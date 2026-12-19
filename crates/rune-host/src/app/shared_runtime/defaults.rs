@@ -21,6 +21,7 @@
     #[doc(hidden)] pub in_window_popup_menus: bool,
     #[doc(hidden)] pub tab_visits_controls: bool,
     #[doc(hidden)] pub max_native_materials: usize,
+    #[doc(hidden)] pub blur_policy: crate::BlurPolicy,
     #[doc(hidden)] pub virtual_row_cold_budget: (u64, usize),
     #[doc(hidden)] pub reveal_fps: f32,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -61,6 +62,7 @@ impl Default for SharedWindowDefaults {
             in_window_popup_menus: false,
             tab_visits_controls: false,
             max_native_materials: rune_el::system_material::MAX_NATIVE_MATERIALS,
+            blur_policy: crate::BlurPolicy::default(),
             virtual_row_cold_budget: (
                 rune_el::memo::VIRTUAL_ROW_COLD_MAX_BYTES,
                 rune_el::memo::VIRTUAL_ROW_COLD_MAX_ENTRIES,
@@ -99,6 +101,7 @@ impl SharedWindowDefaults {
             in_window_popup_menus: app.runtime.in_window_popup_menus,
             tab_visits_controls: app.runtime.tab_visits_controls,
             max_native_materials: app.runtime.max_native_materials,
+            blur_policy: app.runtime.blur_policy,
             virtual_row_cold_budget: app.runtime.virtual_row_cold_budget,
             reveal_fps: app.runtime.reveal_fps,
             ambient_period: app.ambient_period,

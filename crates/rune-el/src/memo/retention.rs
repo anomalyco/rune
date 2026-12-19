@@ -50,13 +50,21 @@ impl Default for MemoGauges {
 impl MemoGauges {
     #[inline]
     #[doc(hidden)] pub fn set(&mut self, live: u64, cold: u64) {
-        self.live.set(live.min(usize::MAX as u64) as usize);
-        self.cold.set(cold.min(usize::MAX as u64) as usize);
+        let live = live.min(usize::MAX as u64) as usize;
+        let cold = cold.min(usize::MAX as u64) as usize;
+        if self.live.bytes() != live {
+            self.live.set(live);
+        }
+        if self.cold.bytes() != cold {
+            self.cold.set(cold);
+        }
     }
 
     #[inline]
     #[doc(hidden)] pub fn set_tables(&mut self, tables: usize) {
-        self.tables.set(tables);
+        if self.tables.bytes() != tables {
+            self.tables.set(tables);
+        }
     }
 
     #[inline]
@@ -280,21 +288,41 @@ fn built_has_secure(built: &Built) -> bool {
     own_has_secure(&built.root) || built.children.children.iter().any(el_has_secure)
 }
 
+#[inline]
+pub(super) fn remove_retained_key(
+    index: &mut rune_core::HashMap<u64, rune_core::HashSet<super::EntryKey>>,
+    region: u64,
+    id: &super::EntryKey,
+) {
+    if let Some(keys) = index.get_mut(&region) {
+        keys.remove(id);
+        if keys.is_empty() {
+            index.remove(&region);
+        }
+    }
+}
+
 impl MemoCache {
-    /// O(1) capacity total for `MemoCache` map tables (`pure_counts` and entry-map slack/key
-    /// overhead) plus scratch containers, leased on `MEMO_LIVE_GAUGE` when
+    /// Capacity total for `MemoCache` map tables (`pure_counts`, `retained_index`, and entry-map
+    /// slack/key overhead) plus scratch containers, leased on `MEMO_LIVE_GAUGE` when
     /// `procwatch::gauges_enabled()`. Runtime reuse maps/scratch hold a companion lease on
     /// `MEMO_LIVE_GAUGE`.
     fn table_and_scratch_bytes(&self) -> usize {
-        map_overhead_bytes(&self.entries)
+        let mut bytes = map_overhead_bytes(&self.entries)
             .saturating_add(map_overhead_bytes(&self.digest_entries))
             .saturating_add(map_cap_bytes(&self.pure_counts))
             .saturating_add(self.id_scratch.capacity())
             .saturating_add(vec_cap_bytes(&self.nested_scratch))
             .saturating_add(set_cap_bytes(&self.dead_built_ids))
+            .saturating_add(vec_cap_bytes(&self.retained_dirty))
             .saturating_add(self.dropped_virtual_rows.heap_bytes())
             .saturating_add(vec_cap_bytes(&self.cold_evict_scratch))
             .saturating_add(self.ghost.heap_bytes())
+            .saturating_add(map_cap_bytes(&self.retained_index));
+        for keys in self.retained_index.values() {
+            bytes = bytes.saturating_add(set_cap_bytes(keys));
+        }
+        bytes
     }
 
     #[inline]
@@ -327,16 +355,20 @@ impl MemoCache {
             return;
         }
         let (mut live, mut cold) = (0u64, 0u64);
+        let (mut live_c, mut cold_c) = (0usize, 0usize);
         for e in self.entries.values().chain(self.digest_entries.values()) {
             let b = entry_cold_bytes(e);
+            let extra = e.built.closure_extra_bytes;
             if e.cold.cold_since != 0 {
                 cold = cold.saturating_add(b);
+                cold_c = cold_c.saturating_add(extra);
             } else {
                 live = live.saturating_add(b);
+                live_c = live_c.saturating_add(extra);
             }
         }
         self.gauges.set(live, cold);
-        self.sync_closure_gauges();
+        self.gauges.set_closures(live_c, cold_c);
         self.gauges.set_tables(self.table_and_scratch_bytes());
     }
 
@@ -353,10 +385,23 @@ impl MemoCache {
             (0, 0)
         };
         let new_built_id = entry.built.id;
+        let region = entry.cold.retained_region;
+        let key_for_index = (region != 0).then(|| key.clone());
         let prev = match key {
             super::EntryKey::Named(id) => self.entries.insert(id, entry),
             super::EntryKey::Digest(dk) => self.digest_entries.insert(dk, entry),
         };
+        if let Some(old) = prev.as_ref()
+            && old.cold.retained_region != region
+            && old.cold.retained_region != 0
+        {
+            remove_retained_key(&mut self.retained_index, old.cold.retained_region, &old.id);
+        }
+        if let Some(idx_key) = key_for_index
+            && prev.as_ref().is_none_or(|old| old.cold.retained_region != region)
+        {
+            self.retained_index.entry(region).or_default().insert(idx_key);
+        }
         if let Some(old) = prev.as_ref()
             && old.built.id != new_built_id
         {
@@ -387,10 +432,16 @@ impl MemoCache {
     }
 
     #[doc(hidden)] pub fn remove_entry(&mut self, id: &super::EntryKey) -> Option<super::Entry> {
-        match id {
+        let removed = match id {
             super::EntryKey::Named(name) => self.entries.remove(name),
             super::EntryKey::Digest(dk) => self.digest_entries.remove(dk),
+        };
+        if let Some(ref e) = removed
+            && e.cold.retained_region != 0
+        {
+            remove_retained_key(&mut self.retained_index, e.cold.retained_region, &e.id);
         }
+        removed
     }
 
     /// Immediately drops every entry not used by the last applied commit (`e.pass < last_since`).
@@ -402,8 +453,16 @@ impl MemoCache {
             return false;
         }
         let before = self.entries.len() + self.digest_entries.len();
-        self.entries.retain(|_, e| e.pass >= since);
-        self.digest_entries.retain(|_, e| e.pass >= since);
+        let retained_index = &mut self.retained_index;
+        let mut keep_entry = |e: &mut super::Entry| -> bool {
+            let keep = e.pass >= since;
+            if !keep && e.cold.retained_region != 0 {
+                remove_retained_key(retained_index, e.cold.retained_region, &e.id);
+            }
+            keep
+        };
+        self.entries.retain(|_, e| keep_entry(e));
+        self.digest_entries.retain(|_, e| keep_entry(e));
         let dropped_any = self.entries.len() + self.digest_entries.len() < before;
         self.sync_gauges();
         dropped_any
@@ -457,28 +516,70 @@ impl MemoCache {
             self.dropped_virtual_rows.clear();
             return false;
         }
-        self.last_since = since;
+        let mut effective_since = since;
+        if self.last_since > 0 && self.retained_keep_pass == since {
+            let live_since = self.last_since;
+            let mut any_unmounted = false;
+            for &region_id in &self.retained_dirty {
+                if let Some(keys) = self.retained_index.get(&region_id) {
+                    for key in keys {
+                        let entry = match key {
+                            super::EntryKey::Named(name) => self.entries.get_mut(name),
+                            super::EntryKey::Digest(dk) => self.digest_entries.get_mut(dk),
+                        };
+                        if let Some(e) = entry
+                            && e.pass >= live_since
+                            && e.pass < since
+                        {
+                            e.pass = 0;
+                            any_unmounted = true;
+                        }
+                    }
+                }
+            }
+            self.retained_dirty.clear();
+            self.retained_keep_pass = 0;
+            if !any_unmounted
+                && matches!(&self.dropped_virtual_rows, DroppedVirtualRows::Tags(tags) if tags.is_empty())
+                && grace == COLD_GRACE_COMMITS
+                && max_cold == COLD_MAX_ENTRIES
+                && max_cold_bytes == COLD_MAX_BYTES
+            {
+                self.dead_built_ids.clear();
+                self.sync_tables_gauge();
+                return false;
+            }
+            effective_since = live_since;
+        } else if self.retained_keep_pass != 0 {
+            self.retained_dirty.clear();
+            self.retained_keep_pass = 0;
+        }
+        self.last_since = effective_since;
         self.keep_epoch = self.keep_epoch.wrapping_add(1).max(1);
         let epoch = self.keep_epoch;
+        let gauges_on = procwatch::gauges_enabled();
         let before = self.entries.len() + self.digest_entries.len();
         let vrow_max_entries = self.virtual_row_cold_budget.max_entries.min(max_cold);
         let vrow_max_bytes = self.virtual_row_cold_budget.max_bytes.min(max_cold_bytes);
         let mut dropped_tags = std::mem::take(&mut self.dropped_virtual_rows);
         let mut live_bytes = 0u64;
+        let mut live_closures = 0usize;
+        let mut cold_closures = 0usize;
         let mut view_cold_count = 0usize;
         let mut view_cold_bytes = 0u64;
         let mut vrow_cold_count = 0usize;
         let mut vrow_cold_bytes = 0u64;
         let mut oversized_ids: Option<rune_core::HashSet<super::EntryKey>> = None;
         let mut retain_entry = |e: &mut super::Entry| -> bool {
-            if e.pass >= since {
+            if e.pass >= effective_since {
                 if e.cold.cold_since != 0 {
                     e.clear_cold_state();
                 } else {
                     super::cold_age::clear(e);
                 }
-                if procwatch::gauges_enabled() {
+                if gauges_on {
                     live_bytes = live_bytes.saturating_add(entry_cold_bytes(e));
+                    live_closures = live_closures.saturating_add(e.built.closure_extra_bytes);
                 }
                 return true;
             }
@@ -526,10 +627,21 @@ impl MemoCache {
                 view_cold_count += 1;
                 view_cold_bytes = view_cold_bytes.saturating_add(bytes);
             }
+            if gauges_on {
+                cold_closures = cold_closures.saturating_add(e.built.closure_extra_bytes);
+            }
             true
         };
-        self.entries.retain(|_, e| retain_entry(e));
-        self.digest_entries.retain(|_, e| retain_entry(e));
+        let retained_index = &mut self.retained_index;
+        let mut retain_and_unindex = |e: &mut super::Entry| -> bool {
+            let keep = retain_entry(e);
+            if !keep && e.cold.retained_region != 0 {
+                remove_retained_key(retained_index, e.cold.retained_region, &e.id);
+            }
+            keep
+        };
+        self.entries.retain(|_, e| retain_and_unindex(e));
+        self.digest_entries.retain(|_, e| retain_and_unindex(e));
         dropped_tags.clear_and_shrink();
         self.dropped_virtual_rows = dropped_tags;
 
@@ -566,6 +678,10 @@ impl MemoCache {
                             view_cold_count -= 1;
                             view_cold_bytes = view_cold_bytes.saturating_sub(rb);
                         }
+                        if gauges_on {
+                            cold_closures =
+                                cold_closures.saturating_sub(removed.built.closure_extra_bytes);
+                        }
                         dropped.insert(item.id);
                     }
                 }
@@ -573,7 +689,9 @@ impl MemoCache {
             }
             self.cold_evict_scratch.clear();
         }
+        let mut evicted_cold = false;
         if vrow_cold_count > vrow_max_entries || vrow_cold_bytes > vrow_max_bytes {
+            evicted_cold = true;
             self.evict_cold_virtual_rows(
                 &mut vrow_cold_count,
                 &mut vrow_cold_bytes,
@@ -582,6 +700,7 @@ impl MemoCache {
             );
         }
         if view_cold_count > max_cold || view_cold_bytes > max_cold_bytes {
+            evicted_cold = true;
             self.evict_cold_slru(
                 &mut view_cold_count,
                 &mut view_cold_bytes,
@@ -591,10 +710,14 @@ impl MemoCache {
         }
         let dropped_any = self.entries.len() + self.digest_entries.len() < before;
         self.dead_built_ids.clear();
-        if procwatch::gauges_enabled() {
+        if gauges_on {
             let total_cold_bytes = view_cold_bytes.saturating_add(vrow_cold_bytes);
             self.gauges.set(live_bytes, total_cold_bytes);
-            self.sync_closure_gauges();
+            if evicted_cold {
+                self.sync_closure_gauges();
+            } else {
+                self.gauges.set_closures(live_closures, cold_closures);
+            }
             self.gauges.set_tables(self.table_and_scratch_bytes());
         }
         dropped_any
@@ -674,6 +797,17 @@ impl MemoCache {
         shrink_map(&mut self.pure_counts, 32);
         self.dead_built_ids.clear();
         if self.dead_built_ids.capacity() > 64 { self.dead_built_ids.shrink_to(64); }
+        self.retained_index.retain(|_, keys| !keys.is_empty());
+        for keys in self.retained_index.values_mut() {
+            let cap = keys.len().saturating_add(keys.len() / 4);
+            if keys.capacity() > rune_core::hash_usable_cap(cap) {
+                keys.shrink_to(cap);
+            }
+        }
+        shrink_map(&mut self.retained_index, 0);
+        if self.retained_keep_pass == 0 {
+            clear_vec(&mut self.retained_dirty, 0);
+        }
         self.dropped_virtual_rows.clear_and_shrink();
         for e in self.entries.values_mut().chain(self.digest_entries.values_mut()) {
             if let Some(r) = e.reads.get_mut_if_some() {

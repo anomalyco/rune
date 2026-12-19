@@ -309,7 +309,7 @@ use super::*;
                     unshiftable = true;
                     let tris = crate::shape::triangulate(points);
                     gradient::push_gradient_triangles(
-                        out, points, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
+                        out, points, &tris, &at, &at_upright, direct_turn, shape.gradient(*gradient), opacity, srgb, clip, fade,
                     );
                     op_unquantized = true;
                 }
@@ -317,7 +317,7 @@ use super::*;
                     unshiftable = true;
                     let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
                     gradient::push_gradient_triangles(
-                        out, &verts, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
+                        out, &verts, &tris, &at, &at_upright, direct_turn, shape.gradient(*gradient), opacity, srgb, clip, fade,
                     );
                     op_unquantized = true;
                 }
@@ -325,11 +325,12 @@ use super::*;
                     unshiftable = true;
                     let (verts, tris) = area.triangles();
                     gradient::push_gradient_triangles(
-                        out, verts, tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
+                        out, verts, tris, &at, &at_upright, direct_turn, shape.gradient(*gradient), opacity, srgb, clip, fade,
                     );
                     op_unquantized = true;
                 }
                 Op::RectGradient { rect, radii, gradient } => {
+                    let gradient = shape.gradient(*gradient);
                     let [_, _, rw, rh] = *rect;
                     if rw <= 0.0 || rh <= 0.0 || gradient.is_empty() {
                         break 'op;

@@ -665,13 +665,13 @@ impl RuntimeCore {
     /// a notch that comes while it moves sending it on from where it is. A run of notches keeps
     /// to the viewport it began on, as `Self::wheel`'s deltas do. With reduced motion, it jumps.
     #[doc(hidden)] pub fn wheel_notch(
-        &mut self,
-        x: f32,
-        y: f32,
-        dy: f32,
-        mods: crate::Mods,
-        phased: bool,
-        start: crate::runtime::gesture_dispatch::WheelStart,
+        &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
+        phased: bool, start: crate::runtime::gesture_dispatch::WheelStart,
+    ) { self.wheel_notch_with(x, y, dy, mods, phased, start, self.scroll.wheel_curve()); }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wheel_notch_with(
+        &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
+        phased: bool, start: crate::runtime::gesture_dispatch::WheelStart, curve_cfg: crate::WheelCurve,
     ) {
         if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
         if !self.wheel_glides() { self.wheel_from_inner(x, y, dy, mods, phased, false, start, true); return; }
@@ -696,7 +696,6 @@ impl RuntimeCore {
         // The ease's time follows the distance in device pixels (`env.scale = window_scale * zoom`),
         // as Chromium measures it.
         let scale = f64::from(self.env.scale);
-        let curve_cfg = self.scroll.wheel_curve();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
         let offset_bad = !st.offset.is_finite();
         let max = fold_slack_sanitized(st);

@@ -34,6 +34,10 @@ impl Host {
         } else {
             host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
         }
+        #[cfg(target_os = "windows")]
+        if l.native.tooltip.is_initialized() && !app.rt().has_visible_help() {
+            l.native.tooltip.hide();
+        }
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut l.native.pacing {
             use crate::platform::display_link_machine::{UnphasedScrollAction, classify_unphased_scroll};
@@ -147,6 +151,12 @@ impl Host {
             }
             if self.dispatch_dm_steps(steps, scale) {
                 self.reset_frame_hold();
+            }
+            if let Some(l) = self.win.as_mut()
+                && l.native.tooltip.is_initialized()
+                && !self.app.rt().has_visible_help()
+            {
+                l.native.tooltip.hide();
             }
         }
         keep_polling

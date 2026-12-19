@@ -19,10 +19,11 @@ impl El {
     /// that builds more than 200 rows and four times what it mounts.
     ///
     /// The same element must also be a growth stack: call `.growth(GrowthSpec)` on it as well
-    /// as `.virtualize(..)`, and put it inside a `.scroll(..)` viewport: as its content, or
-    /// under or among other content in it, at any depth (a page whose figures sit above a long
-    /// list in one scroll). It windows against the nearest viewport around it. Layout panics
-    /// with the element's path otherwise.
+    /// as `.virtualize(..)`; layout panics with the element's path if `.growth(GrowthSpec)` is
+    /// missing. Put it inside a `.scroll(..)` viewport: as its content, or under or among other
+    /// content in it, at any depth (a page whose figures sit above a long list in one scroll). It
+    /// windows against the nearest enclosing scroll viewport; without one, layout warns once and
+    /// falls back to the window's viewport bounds.
     ///
     /// ```
     /// # use rune::{El, GrowthSpec, ScrollSpec, col};

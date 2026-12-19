@@ -11,7 +11,7 @@ use rune_objc::{AnyObject, CGFloat, CGPoint, CGRect, CGSize, Retained, lookup_cl
 #[cfg(target_os = "macos")]
 use rune_objc::{BOOL, YES, from_objc_bool};
 
-use super::cutout::{ClipMask, MaskPlan};
+use super::cutout::{ClipMask, MaskPlan, cutouts_touch_rounded_corners};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -152,6 +152,66 @@ fn add_rounded_rect(path: &OwnedCgPath, rect: [f64; 4], radii: [f64; 4]) {
     }
 }
 
+unsafe fn clear_layer_mask(layer: &AnyObject) {
+    let nil: *const AnyObject = ptr::null();
+    // SAFETY: caller guarantees main thread and live `CALayer`; `nil` clears the mask.
+    unsafe {
+        let (): () = msg_send![layer, setMask: nil];
+    }
+}
+
+unsafe fn clear_layer_mask_if_set(layer: &AnyObject) {
+    // SAFETY: caller guarantees main thread and live `CALayer`; `mask` returns a nullable
+    // non-owning pointer, and `nil` clears it only when currently installed.
+    unsafe {
+        let cur: *mut AnyObject = msg_send![layer, mask];
+        if !cur.is_null() {
+            let nil: *const AnyObject = ptr::null();
+            let (): () = msg_send![layer, setMask: nil];
+        }
+    }
+}
+
+unsafe fn install_shape_layer(
+    layer: &AnyObject,
+    w: f64,
+    h: f64,
+    path: &OwnedCgPath,
+    even_odd: bool,
+) {
+    let Some(shape_cls) = lookup_class(c"CAShapeLayer") else {
+        return;
+    };
+    // SAFETY: main-thread `CAShapeLayer` creation and property updates; `setPath:` copies/retains
+    // the `CGPath` before `path` drops and releases our reference.
+    unsafe {
+        let shape_raw: *mut AnyObject = msg_send![shape_cls, new];
+        let Some(shape) = Retained::from_retained(shape_raw) else {
+            return;
+        };
+        // On macOS, a flipped `NSView`'s backing `CALayer` already has `contentsAreFlipped == YES`
+        // (top-down); flip `shape` only when `layer` is unflipped. On iOS, `CALayer` is natively
+        // top-down so `geometryFlipped` stays `NO`.
+        #[cfg(target_os = "macos")]
+        {
+            let parent_flipped: BOOL = msg_send![layer, contentsAreFlipped];
+            if !from_objc_bool(parent_flipped) {
+                let (): () = msg_send![&shape, setGeometryFlipped: YES];
+            }
+        }
+        let scale: CGFloat = msg_send![layer, contentsScale];
+        if scale > 0.0 {
+            let (): () = msg_send![&shape, setContentsScale: scale];
+        }
+        let (): () = msg_send![&shape, setFrame: cg_rect([0.0, 0.0, w, h])];
+        let fill_rule: *const AnyObject =
+            if even_odd { kCAFillRuleEvenOdd } else { kCAFillRuleNonZero };
+        let (): () = msg_send![&shape, setFillRule: fill_rule];
+        let (): () = msg_send![&shape, setPath: path.as_const_ptr()];
+        let (): () = msg_send![layer, setMask: shape.as_ptr()];
+    }
+}
+
 /// Applies or clears `clip_layer.mask` using a `CAShapeLayer` matching `mask` in
 /// `clip_layer`-local window points `(0..clip_w, 0..clip_h)`.
 ///
@@ -163,38 +223,71 @@ fn add_rounded_rect(path: &OwnedCgPath, rect: [f64; 4], radii: [f64; 4]) {
     clip_h: f64,
     mask: &ClipMask,
 ) {
-    let plan = &mask.plan;
-    if matches!(plan, MaskPlan::None) {
-        let nil: *const AnyObject = ptr::null();
-        // SAFETY: caller guarantees main thread and live `CALayer`; `nil` clears the mask.
+    // SAFETY: caller guarantees main thread and live `clip_layer`.
+    unsafe {
+        apply_clip_mask_layers(clip_layer, clip_w, clip_h, None, mask);
+    }
+}
+
+/// Like [`apply_clip_mask`], also receiving the inner container's `(layer, inner_frame)` so an
+/// enclosing rounded clip can be applied cleanly on the inner layer whenever cutouts overlap a
+/// rounded corner or require [`MaskPlan::DisjointVisibleRects`] (avoiding even-odd parity
+/// inversion).
+///
+/// # Safety
+/// Must be called on the UI main thread with live `CALayer`s.
+#[doc(hidden)] pub unsafe fn apply_clip_mask_layers(
+    clip_layer: &AnyObject,
+    clip_w: f64,
+    clip_h: f64,
+    container: Option<(&AnyObject, [f64; 4])>,
+    mask: &ClipMask,
+) {
+    if mask.is_empty() {
+        // SAFETY: caller guarantees main thread and live `CALayer`s.
         unsafe {
-            let (): () = msg_send![clip_layer, setMask: nil];
+            clear_layer_mask(clip_layer);
+            if let Some((cont_layer, _)) = container {
+                clear_layer_mask_if_set(cont_layer);
+            }
         }
         return;
     }
     let Some(path) = OwnedCgPath::new() else {
         return;
     };
-    let Some(shape_cls) = lookup_class(c"CAShapeLayer") else {
-        return;
-    };
-    match plan {
-        MaskPlan::None => return,
+    let mut split_rounded = false;
+    let mut even_odd = false;
+    match &mask.plan {
+        MaskPlan::None => {
+            if let Some(rc) = &mask.rounded_clip {
+                add_rounded_rect(&path, rc.rect, rc.radii);
+            }
+        }
         MaskPlan::FullyOccluded => {}
         MaskPlan::EvenOddCutouts => {
-            // SAFETY: `path` is a live `CGMutablePathRef`; adds the clip rect then each cutout.
-            unsafe {
-                CGPathAddRect(
-                    path.as_mut_ptr(),
-                    ptr::null(),
-                    cg_rect([0.0, 0.0, clip_w, clip_h]),
-                );
+            even_odd = true;
+            if let Some(rc) = &mask.rounded_clip
+                && !cutouts_touch_rounded_corners(&mask.cutouts, rc)
+            {
+                add_rounded_rect(&path, rc.rect, rc.radii);
+            } else {
+                split_rounded = mask.rounded_clip.is_some();
+                // SAFETY: `path` is a live `CGMutablePathRef`; adds the clip rect then cutouts.
+                unsafe {
+                    CGPathAddRect(
+                        path.as_mut_ptr(),
+                        ptr::null(),
+                        cg_rect([0.0, 0.0, clip_w, clip_h]),
+                    );
+                }
             }
             for c in &mask.cutouts {
                 add_rounded_rect(&path, c.rect, c.radii);
             }
         }
         MaskPlan::DisjointVisibleRects(rects) => {
+            split_rounded = mask.rounded_clip.is_some();
             for &r in rects {
                 // SAFETY: `path` is a live `CGMutablePathRef`; adds each disjoint visible piece.
                 unsafe {
@@ -203,34 +296,25 @@ fn add_rounded_rect(path: &OwnedCgPath, rect: [f64; 4], radii: [f64; 4]) {
             }
         }
     }
-    // SAFETY: main-thread `CAShapeLayer` creation and property updates; `setPath:` copies/retains
-    // the `CGPath` before `path` drops and releases our reference.
+    // SAFETY: caller guarantees main thread and live `CALayer`s; `path` is live and non-null.
     unsafe {
-        let shape_raw: *mut AnyObject = msg_send![shape_cls, new];
-        let Some(shape) = Retained::from_retained(shape_raw) else {
-            return;
-        };
-        // On macOS, a flipped `NSView`'s backing `CALayer` already has `contentsAreFlipped == YES`
-        // (top-down); flip `shape` only when `clip_layer` is unflipped. On iOS, `CALayer` is
-        // natively top-down so `geometryFlipped` stays `NO`.
-        #[cfg(target_os = "macos")]
-        {
-            let parent_flipped: BOOL = msg_send![clip_layer, contentsAreFlipped];
-            if !from_objc_bool(parent_flipped) {
-                let (): () = msg_send![&shape, setGeometryFlipped: YES];
+        install_shape_layer(clip_layer, clip_w, clip_h, &path, even_odd);
+        if let Some((cont_layer, inner)) = container {
+            if split_rounded
+                && let Some(rc) = &mask.rounded_clip
+                && let Some(rc_path) = OwnedCgPath::new()
+            {
+                let shifted = [
+                    rc.rect[0] - inner[0],
+                    rc.rect[1] - inner[1],
+                    rc.rect[2],
+                    rc.rect[3],
+                ];
+                add_rounded_rect(&rc_path, shifted, rc.radii);
+                install_shape_layer(cont_layer, inner[2], inner[3], &rc_path, false);
+            } else {
+                clear_layer_mask_if_set(cont_layer);
             }
         }
-        let scale: CGFloat = msg_send![clip_layer, contentsScale];
-        if scale > 0.0 {
-            let (): () = msg_send![&shape, setContentsScale: scale];
-        }
-        let (): () = msg_send![&shape, setFrame: cg_rect([0.0, 0.0, clip_w, clip_h])];
-        let fill_rule: *const AnyObject = match plan {
-            MaskPlan::EvenOddCutouts => kCAFillRuleEvenOdd,
-            _ => kCAFillRuleNonZero,
-        };
-        let (): () = msg_send![&shape, setFillRule: fill_rule];
-        let (): () = msg_send![&shape, setPath: path.as_const_ptr()];
-        let (): () = msg_send![clip_layer, setMask: shape.as_ptr()];
     }
 }

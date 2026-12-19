@@ -285,3 +285,43 @@ fn windows_child_hwnd_forces_native_view_under_to_degrade_to_above() {
         DestroyWindow(child);
     }
 }
+
+#[test]
+fn dcomp_under_visual_applies_and_clears_rounded_ancestor_clip() {
+    use crate::{NativeViewDraw, NativeViewRoundedClip};
+
+    let parent = TestParent::new();
+    let Ok(handover) = Handover::new(parent.hwnd() as isize) else {
+        return;
+    };
+    let slot = NativeView::new();
+    let card = NativeViewRoundedClip { rect: [10.0, 10.0, 200.0, 120.0], radii: [8.0, 12.0, 16.0, 6.0] };
+    let base = NativeViewDraw::from_parts(
+        rune_motion::NodeId(9),
+        slot.id(),
+        [10.0, 10.0, 200.0, 120.0],
+        None,
+        4.0,
+        false,
+        1.0,
+        NativeViewPlacement::Under,
+        false,
+        true,
+        Vec::new(),
+        slot.downgrade(),
+        None,
+    );
+    let mut host = NativeViews::default();
+    assert!(!host.sync_with_handover(parent.hwnd(), &[base.clone().with_rounded_clip(Some(card))], Some(&handover), false));
+    let vis = slot.dcomp_visual().expect("under visual bound");
+    let gen1 = slot.dcomp_generation();
+    // Updating radii and clearing rounded_clip mark dirty without recreating container_visual.
+    let updated = NativeViewRoundedClip { rect: card.rect, radii: [20.0; 4] };
+    assert!(host.sync_with_handover(parent.hwnd(), &[base.clone().with_rounded_clip(Some(updated))], Some(&handover), true));
+    handover.commit().ok();
+    assert!(host.sync_with_handover(parent.hwnd(), &[base], Some(&handover), true));
+    handover.commit().ok();
+    assert_eq!(slot.dcomp_visual(), Some(vis));
+    assert_eq!(slot.dcomp_generation(), gen1);
+    host.detach_all();
+}

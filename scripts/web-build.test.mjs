@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -3461,6 +3461,244 @@ test('scans pre-bindgen target_features custom section (+simd128, +wide-arithmet
         assert.equal(wideMissing.supported, false);
         assert.equal(wideMissing.reason, 'missing-features');
         assert.deepEqual([...wideMissing.unsupported], ['wide-arithmetic']);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--size runs per-file esbuild minification on entry and snippets before content-addressing and skips with a note when absent', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then
+    echo "wasm-bindgen 0.2.129"
+    exit 0
+fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir/snippets/rune-web-1234567890abcdef"
+printf '// snippet comment\\nexport function helper(  ) { return 7; }\\n' > "$out_dir/snippets/rune-web-1234567890abcdef/bridge.js"
+printf "// entry comment\\nimport { helper } from './snippets/rune-web-1234567890abcdef/bridge.js';\\nexport default async function init() { return helper(); }\\n" > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        // 1. Default build (without --size) does not invoke esbuild even if installed.
+        const esbuildLog = join(ws.dir, 'esbuild-calls.log');
+        const esbuildPath = join(ws.dir, 'bin', 'esbuild');
+        writeFileSync(
+            esbuildPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${toPosix(esbuildLog)}"
+in_file=
+out_file=
+loader_no_ext=false
+while (($#)); do
+    case "$1" in
+        --outfile=*) out_file="\${1#--outfile=}"; shift ;;
+        --bundle) echo "unexpected --bundle flag" >&2; exit 9 ;;
+        --loader=*) loader_no_ext=true; shift ;;
+        -*) shift ;;
+        *) in_file=$1; shift ;;
+    esac
+done
+if $loader_no_ext && [[ -n $in_file ]]; then
+    echo 'X [ERROR] "loader" without extension only applies when reading from stdin' >&2
+    exit 1
+fi
+sed -e '/^\\/\\//d' -e 's/  */ /g' "$in_file" > "$out_file"
+`,
+        );
+        chmodSync(esbuildPath, 0o755);
+
+        const defaultOut = join(ws.dir, 'out-default');
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', defaultOut], {
+            cwd: ws.dir,
+            env: ws.env,
+            stdio: 'pipe',
+        });
+        assert.equal(existsSync(esbuildLog), false, 'default build must not invoke esbuild');
+
+        // 2. --size with esbuild on PATH minifies entry and snippet per file before content-addressing.
+        const minOut = join(ws.dir, 'out-min');
+        execFileSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', minOut], {
+            cwd: ws.dir,
+            env: ws.env,
+            stdio: 'pipe',
+        });
+        const calls = readFileSync(esbuildLog, 'utf8').trim().split(/\r?\n/);
+        assert.equal(calls.length, 2, `expected 2 per-file esbuild calls, got: ${calls.join(' | ')}`);
+        for (const call of calls) {
+            assert.match(call, /--minify\b/);
+            assert.ok(!call.includes('--bundle'), `esbuild must run per-file without --bundle: ${call}`);
+            assert.ok(!/(?:^|\s)--loader=/.test(call), `esbuild must not pass --loader=<name> for file inputs: ${call}`);
+            assert.match(call, /(?:^|\s)--outfile=.*[/\\]\.rune-min-[A-Za-z0-9_-]{6}$/, `esbuild must write to a unique temp file: ${call}`);
+        }
+        const defaultSnipDirs = readdirSync(join(defaultOut, 'snippets'));
+        const minSnipDirs = readdirSync(join(minOut, 'snippets'));
+        assert.equal(minSnipDirs.length, 1);
+        assert.notEqual(
+            minSnipDirs[0],
+            defaultSnipDirs[0],
+            'snippet content-address hash must reflect minified snippet bytes',
+        );
+        const minApp = readFileSync(join(minOut, 'app.js'), 'utf8');
+        assert.ok(!minApp.includes('// entry comment'), minApp);
+        assert.ok(minApp.includes(`./snippets/${minSnipDirs[0]}/bridge.js`), minApp);
+        const minSnip = readFileSync(join(minOut, 'snippets', minSnipDirs[0], 'bridge.js'), 'utf8');
+        assert.ok(!minSnip.includes('// snippet comment'), minSnip);
+        assert.deepEqual(
+            readdirSync(join(minOut, 'snippets', minSnipDirs[0])),
+            ['bridge.js'],
+            'temporary minification files must not remain in snippet output',
+        );
+        assert.ok(
+            !readdirSync(minOut).some((name) => name.startsWith('.rune-min-') || name.endsWith('.min.js')),
+            'temporary minification files must not remain in output root',
+        );
+
+        // 3. --size without esbuild on PATH skips JS minification with a clear note and succeeds.
+        rmSync(esbuildPath);
+        const pathEntries = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+        const filteredEntries = pathEntries.filter(
+            (dir) => !existsSync(join(dir, 'esbuild')) || existsSync(join(dir, 'python3')),
+        );
+        const hasSharedSystemEsbuild = filteredEntries.some((dir) => existsSync(join(dir, 'esbuild')));
+        if (!hasSharedSystemEsbuild) {
+            const noEsbuildOut = join(ws.dir, 'out-no-esbuild');
+            const res = spawnSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', noEsbuildOut], {
+                cwd: ws.dir,
+                env: { ...ws.env, PATH: [join(ws.dir, 'bin'), ...filteredEntries].join(delimiter) },
+                encoding: 'utf8',
+            });
+            assert.equal(res.status, 0, res.stderr);
+            assert.match(res.stderr, /note: esbuild not found; skipping JS minification/);
+        }
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--build-std is documented, validates release/nightly/rust-src, and scopes nightly flags to wasm32 cargo build', () => {
+    const help = execFileSync('bash', [SCRIPT, '--help'], { encoding: 'utf8' });
+    assert.match(help, /--build-std\b/);
+
+    const ws = makeStubWorkspace();
+    try {
+        // 1. Rejects --build-std combined with --dev.
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--build-std', '--dev', '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+                stdio: 'pipe',
+            }),
+            /--build-std is release-only and cannot be combined with --dev/,
+        );
+
+        // 2. Rejects non-nightly rustc.
+        const rustcPath = join(ws.dir, 'bin', 'rustc');
+        const fakeSysroot = join(ws.dir, 'sysroot');
+        writeFileSync(
+            rustcPath,
+            `#!/usr/bin/env bash
+if [[ "\${1:-}" == "-vV" ]]; then
+    echo "rustc 1.90.0"
+    echo "release: 1.90.0"
+    exit 0
+fi
+if [[ "\${1:-}" == "--print" && "\${2:-}" == "sysroot" ]]; then
+    echo "${toPosix(fakeSysroot)}"
+    exit 0
+fi
+exit 1
+`,
+        );
+        chmodSync(rustcPath, 0o755);
+        const envWithRustc = { ...ws.env, RUSTC: rustcPath };
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--build-std', '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env: envWithRustc,
+                stdio: 'pipe',
+            }),
+            /--build-std requires a nightly rustc \(active: 1\.90\.0\)/,
+        );
+
+        // 3. Rejects nightly rustc without rust-src.
+        writeFileSync(
+            rustcPath,
+            `#!/usr/bin/env bash
+if [[ "\${1:-}" == "-vV" ]]; then
+    echo "rustc 1.92.0-nightly (000000000 2026-12-01)"
+    echo "release: 1.92.0-nightly"
+    exit 0
+fi
+if [[ "\${1:-}" == "--print" && "\${2:-}" == "sysroot" ]]; then
+    echo "${toPosix(fakeSysroot)}"
+    exit 0
+fi
+exit 1
+`,
+        );
+        chmodSync(rustcPath, 0o755);
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--build-std', '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env: envWithRustc,
+                stdio: 'pipe',
+            }),
+            /--build-std requires the rust-src component/,
+        );
+
+        // 4. Succeeds with nightly + rust-src and passes flags only to wasm32 cargo build (not metadata).
+        mkdirSync(join(fakeSysroot, 'lib', 'rustlib', 'src', 'rust', 'library', 'std'), { recursive: true });
+        writeFileSync(join(fakeSysroot, 'lib', 'rustlib', 'src', 'rust', 'library', 'std', 'Cargo.toml'), '[package]\nname = "std"\n');
+        const metaEnvLog = join(ws.dir, 'meta-rustflags');
+        const buildEnvLog = join(ws.dir, 'build-rustflags');
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const patchedCargo = origCargo
+            .replace(
+                'if [[ "${1:-}" == "metadata" ]]; then',
+                `if [[ "\${1:-}" == "metadata" ]]; then\n    printf '%s\\n' "\${RUSTFLAGS:-}" > "${toPosix(metaEnvLog)}"`,
+            )
+            .replace(
+                'if [[ "${1:-}" == "build" ]]; then',
+                `if [[ "\${1:-}" == "build" ]]; then\n    printf '%s\\n' "\${RUSTFLAGS:-}" > "${toPosix(buildEnvLog)}"`,
+            );
+        assert.notEqual(patchedCargo, origCargo, 'expected stub cargo to contain metadata/build hooks');
+        writeFileSync(cargoPath, patchedCargo);
+        chmodSync(cargoPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--build-std', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: { ...envWithRustc, RUSTFLAGS: '' },
+            stdio: 'pipe',
+        });
+        const cargoArgs = readFileSync(join(ws.dir, 'cargo-args'), 'utf8').split(/\r?\n/);
+        assert.ok(cargoArgs.includes('-Z'), cargoArgs.join(' '));
+        assert.ok(cargoArgs.includes('build-std=std,panic_abort'), cargoArgs.join(' '));
+        assert.ok(cargoArgs.includes('build-std-features=optimize_for_size'), cargoArgs.join(' '));
+        const buildRf = readFileSync(buildEnvLog, 'utf8');
+        assert.match(buildRf, /-Z unstable-options/);
+        assert.match(buildRf, /-C panic=immediate-abort/);
+        assert.match(buildRf, /-Z location-detail=none/);
+        const metaRf = readFileSync(metaEnvLog, 'utf8');
+        assert.ok(!metaRf.includes('immediate-abort'), `cargo metadata must not inherit immediate-abort: ${metaRf}`);
+        assert.ok(!metaRf.includes('location-detail=none'), `cargo metadata must not inherit location-detail: ${metaRf}`);
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

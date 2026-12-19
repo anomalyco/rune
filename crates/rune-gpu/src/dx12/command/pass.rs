@@ -74,6 +74,14 @@ fn validate_buffer_slice(
     Ok((addr, size_u32))
 }
 
+/// Validates that a vertex buffer includes [`types::BufferUsages::VERTEX`].
+pub(crate) fn validate_vertex_usage(usage: types::BufferUsages) -> Result<(), Dx12Error> {
+    if !usage.contains(types::BufferUsages::VERTEX) {
+        return Err(Dx12Error::InvalidArgument("vertex buffer lacks VERTEX usage".into()));
+    }
+    Ok(())
+}
+
 /// Validates a vertex buffer slice bounds, GPU VA addition, and `u32` view byte size.
 pub(crate) fn validate_vertex_slice(
     gpu_va: u64,
@@ -414,6 +422,15 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder.graphics_state.clear_pipeline();
     }
 
+    #[cfg(not(feature = "test-gpu-noop"))]
+    pub(crate) fn reset_bundle_state(&mut self) {
+        self.encoder.graphics_state.reset();
+        if let Some(list) = self.encoder.list.as_deref() {
+            // SAFETY: `list` is an open graphics command list; `None` unbinds the IA index buffer.
+            unsafe { list.IASetIndexBuffer(None) };
+        }
+    }
+
     /// Stages `bind_group` at group `index`, consuming `dynamic_offsets` strictly in binding
     /// declaration order when flushed before the next draw.
     pub fn set_bind_group(
@@ -444,14 +461,16 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Dx12Buffer, offset: u64, size: u64) {
-        let (gpu_va, size_u32) =
-            match validate_vertex_slice(buffer.gpu_va, buffer.size(), offset, size) {
-                Ok(v) => v,
-                Err(err) => {
-                    report_pass_error(&self.encoder.device.error_hub, &err);
-                    return;
-                }
-            };
+        let (gpu_va, size_u32) = match validate_vertex_usage(buffer.usage())
+            .and_then(|()| validate_vertex_slice(buffer.gpu_va, buffer.size(), offset, size))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.encoder.graphics_state.clear_vertex_buffer(slot);
+                report_pass_error(&self.encoder.device.error_hub, &err);
+                return;
+            }
+        };
         if let Err(err) = self.encoder.graphics_state.set_vertex_buffer(slot, gpu_va, size_u32) {
             self.encoder.device.error_hub.report_validation(err.to_string());
             return;
@@ -468,6 +487,7 @@ impl<'a> Dx12RenderPass<'a> {
         offset: u64,
         size: u64,
     ) {
+        self.encoder.graphics_state.clear_index_buffer();
         let (gpu_va, size_u32) =
             match validate_index_slice(buffer.gpu_va, buffer.size(), format, offset, size) {
                 Ok(v) => v,
@@ -490,6 +510,7 @@ impl<'a> Dx12RenderPass<'a> {
         };
         // SAFETY: valid index buffer view on open command list.
         unsafe { self.list().IASetIndexBuffer(Some(&view)) };
+        self.encoder.graphics_state.set_index_buffer();
         self.encoder.stats.commands += 1;
     }
 
@@ -541,6 +562,10 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        if let Err(err) = self.encoder.graphics_state.validate_index_buffer() {
+            report_pass_error(&self.encoder.device.error_hub, &err);
+            return;
+        }
         if let Err(err) = self.flush_before_draw([base_vertex as u32, instances.start, 0]) {
             report_pass_error(&self.encoder.device.error_hub, &err);
             return;
@@ -578,6 +603,7 @@ impl<'a> Dx12RenderPass<'a> {
         offset: u64,
     ) -> Result<(), Dx12Error> {
         validate_indirect_range(buffer, offset, CommandSignatures::DRAW_INDEXED_STRIDE)?;
+        self.encoder.graphics_state.validate_index_buffer()?;
         self.flush_before_draw([0, 0, 0])?;
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);

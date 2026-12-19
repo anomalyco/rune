@@ -238,9 +238,14 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         self.update_help();
         if self.paint.is_snapshot() {
             self.snapshot_drag_preview();
-        } else if crate::app_drag::peek_global().is_some() {
-            self.paint_app_drag_preview();
         } else {
+            #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
+            if crate::app_drag::peek_global().is_some() {
+                self.paint_app_drag_preview();
+            } else {
+                self.pointer.app_drag.preview.clear_drawn();
+            }
+            #[cfg(not(any(feature = "app-drag", test, feature = "test-helpers")))]
             self.pointer.app_drag.preview.clear_drawn();
         }
         self.resolve_native_view_occluders();

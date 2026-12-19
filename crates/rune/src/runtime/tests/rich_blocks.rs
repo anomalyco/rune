@@ -199,3 +199,205 @@ fn rich_wrapped_heading_groups_all_visual_runs_under_one_heading_node() {
         headings[0].1.children()
     );
 }
+
+#[test]
+fn rich_indent_with_tab_false_moves_focus_across_code_list_and_paragraph() {
+    use crate::{Key, KeyEvent, Mods};
+
+    struct App {
+        prev: TextEdit,
+        ed: TextEdit,
+        next: TextEdit,
+        indent_tab: Option<bool>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        let mut mid = text_input(&s.ed, st)
+            .key("ed")
+            .size(280.0, 100.0)
+            .on_edit(|s: &mut App| &mut s.ed);
+        if let Some(on) = s.indent_tab {
+            mid = mid.indent_with_tab(on);
+        }
+        col()
+            .size(300.0, 200.0)
+            .child(
+                text_input(&s.prev, st)
+                    .key("prev")
+                    .size(280.0, 40.0)
+                    .on_edit(|s: &mut App| &mut s.prev),
+            )
+            .child(mid)
+            .child(
+                text_input(&s.next, st)
+                    .key("next")
+                    .size(280.0, 40.0)
+                    .on_edit(|s: &mut App| &mut s.next),
+            )
+    }
+
+    let tab = || KeyEvent { key: Key::Tab, mods: Mods::default() };
+    let shift_tab = || KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } };
+    let cases: &[(&str, &str, &[Block], bool, (usize, usize))] = &[
+        ("code start", "let x = 1;", &[Block::Code], true, (0, 0)),
+        ("code mid", "let x = 1;", &[Block::Code], true, (4, 4)),
+        ("bullet depth 0", "item", &[Block::Bullet(0)], true, (2, 2)),
+        ("numbered depth 0", "item", &[Block::Numbered(0)], true, (2, 2)),
+        ("bullet depth 1", "nested", &[Block::Bullet(1)], true, (3, 3)),
+        ("numbered depth 2", "deep", &[Block::Numbered(2)], true, (1, 1)),
+        ("mixed list selection", "a\nb", &[Block::Bullet(0), Block::Bullet(1)], true, (0, 3)),
+        ("rich paragraph", "para\nitem", &[Block::Paragraph, Block::Bullet(1)], true, (2, 2)),
+        ("plain paragraph", "plain", &[], false, (2, 2)),
+    ];
+
+    let mut rt = Runtime::new(
+        App {
+            prev: TextEdit::new("p"),
+            ed: TextEdit::new(""),
+            next: TextEdit::new("n"),
+            indent_tab: Some(false),
+        },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    for &(label, text, blocks, rich, (anchor, focus)) in cases {
+        for (shift, expect_prev, expect_next) in [(false, false, true), (true, true, false)] {
+            rt.update(|s, tx| {
+                let mut ed = if rich {
+                    TextEdit::from_parts(text, vec![], blocks.to_vec()).rich()
+                } else {
+                    TextEdit::new(text)
+                };
+                ed.set_selection(anchor, focus);
+                s.ed = ed;
+                tx.blur();
+            });
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.focus("ed", true));
+            rt.frame(0.0);
+            assert!(rt.state.ed.focused, "{label} shift={shift}: editor should start focused");
+            let before_text = rt.state.ed.text.clone();
+            let before_blocks = rt.state.ed.blocks().to_vec();
+            let before_rev = rt.state.ed.content_revision();
+
+            rt.key(if shift { shift_tab() } else { tab() });
+            rt.frame(0.0);
+
+            assert!(!rt.state.ed.focused, "{label} shift={shift}: editor must release focus");
+            assert_eq!(rt.state.prev.focused, expect_prev, "{label} shift={shift}: prev focus");
+            assert_eq!(rt.state.next.focused, expect_next, "{label} shift={shift}: next focus");
+            assert_eq!(rt.state.ed.text, before_text, "{label} shift={shift}: text unchanged");
+            assert_eq!(
+                rt.state.ed.blocks(),
+                before_blocks.as_slice(),
+                "{label} shift={shift}: blocks unchanged"
+            );
+            assert_eq!(
+                rt.state.ed.content_revision(),
+                before_rev,
+                "{label} shift={shift}: revision unchanged"
+            );
+        }
+    }
+
+    // Default (None -> true) preserves Tab indentation and Shift+Tab exit at depth 0, and
+    // toggling back to Some(false) on the same mounted field restores Tab traversal.
+    rt.update(|s, tx| {
+        s.indent_tab = None;
+        let mut ed = TextEdit::from_parts("let x = 1;", vec![], vec![Block::Code]).rich();
+        ed.set_caret(0);
+        s.ed = ed;
+        tx.focus("ed", true);
+    });
+    rt.frame(0.0);
+    rt.key(tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.text, "\tlet x = 1;");
+    assert!(rt.state.ed.focused && !rt.state.next.focused);
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.text, "\tlet x = 1;");
+    assert!(rt.state.prev.focused && !rt.state.ed.focused);
+
+    rt.update(|s, tx| {
+        let mut ed = TextEdit::from_parts("item", vec![], vec![Block::Bullet(0)]).rich();
+        ed.set_caret(0);
+        s.ed = ed;
+        tx.focus("ed", true);
+    });
+    rt.frame(0.0);
+    rt.key(tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Bullet(1)]);
+    assert!(rt.state.ed.focused);
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Bullet(0)]);
+    assert!(rt.state.ed.focused);
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Bullet(0)]);
+    assert!(rt.state.prev.focused && !rt.state.ed.focused);
+
+    rt.update(|s, tx| {
+        s.indent_tab = Some(false);
+        let mut ed = TextEdit::from_parts("item", vec![], vec![Block::Bullet(1)]).rich();
+        ed.set_caret(0);
+        s.ed = ed;
+        tx.focus("ed", true);
+    });
+    rt.frame(0.0);
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Bullet(1)]);
+    assert!(rt.state.prev.focused && !rt.state.ed.focused);
+}
+
+#[test]
+fn rich_default_tab_can_blur_with_escape_or_be_intercepted_by_on_key_preview() {
+    use crate::{Key, KeyEvent, Mods};
+
+    struct App {
+        ed: TextEdit,
+        intercept: bool,
+        previews: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        text_input(&s.ed, TextStyle::new(14.0, 400.0))
+            .key("ed")
+            .size(280.0, 100.0)
+            .on_edit(|s: &mut App| &mut s.ed)
+            .on_key_preview(|s: &mut App, ev, _| {
+                if s.intercept && ev.key == Key::Tab {
+                    s.previews += 1;
+                    return true;
+                }
+                false
+            })
+    }
+
+    let mut ed = TextEdit::from_parts("let x = 1;", vec![], vec![Block::Code]).rich();
+    ed.focused = true;
+    let mut rt = Runtime::new(
+        App { ed, intercept: true, previews: 0 },
+        view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.previews, 1);
+    assert_eq!(rt.state.ed.text, "let x = 1;");
+
+    rt.update(|s, _| s.intercept = false);
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(!rt.state.ed.focused);
+}

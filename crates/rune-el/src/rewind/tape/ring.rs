@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 
+use super::name::shrink_deque_hysteresis;
 use super::{FIELDS, MASK_BITS, Q};
 
 /// Backing size of each segmented delta chunk (`16 KiB`).
@@ -22,6 +23,7 @@ const MASK_BITS_MASK: u64 = (1u64 << MASK_BITS) - 1;
 /// up to 6 bytes for the 37-bit `(u64::from(id) << 5) | mask` header plus up to 5 bytes per
 /// zigzag-LEB128 `i32` field delta across all [`FIELDS`] fields.
 const MAX_ENTRY_BYTES: usize = 6 + FIELDS * 5;
+const _: () = assert!(CHUNK_SIZE > MAX_ENTRY_BYTES);
 
 /// Packed `8 B` frame metadata anchored by [`FrameClock`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,12 +221,9 @@ impl FrameClock {
         }
     }
 
-    /// Budget-pressure shrink with `2x` hysteresis (floor `4`).
+    /// Budget-pressure shrink with `2x` hysteresis (floor `4`), leaving `1.25x` growth headroom.
     #[doc(hidden)] pub fn shrink_hysteresis(&mut self) {
-        let base = self.anchors.len().max(4);
-        if self.anchors.capacity() > base.saturating_mul(2) {
-            self.anchors.shrink_to(base);
-        }
+        shrink_deque_hysteresis(&mut self.anchors, 4);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -334,6 +333,8 @@ impl Chunk {
 #[doc(hidden)] pub struct DeltaRing {
     chunks: VecDeque<Chunk>,
     len: usize,
+    #[cfg(any(test, feature = "test-helpers"))]
+    chunk_allocs: u64,
 }
 
 impl DeltaRing {
@@ -360,6 +361,14 @@ impl DeltaRing {
         self.chunks.len()
     }
 
+    /// Number of fresh `16 KiB` chunks allocated by this ring (reset on [`Self::remap_ids`]).
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn chunk_allocs(&self) -> u64 {
+        self.chunk_allocs
+    }
+
     /// Exact Rust-heap bytes owned by the ring: all live `16 KiB` chunk buffers plus the chunk
     /// descriptor `VecDeque` backing allocation.
     #[doc(hidden)] pub fn heap_bytes(&self) -> usize {
@@ -380,12 +389,10 @@ impl DeltaRing {
         }
     }
 
-    /// Budget-pressure shrink of the chunk descriptor `VecDeque` with `2x` hysteresis (floor `4`).
+    /// Budget-pressure shrink of the chunk descriptor `VecDeque` with `2x` hysteresis (floor `4`),
+    /// leaving `1.25x` growth headroom.
     #[doc(hidden)] pub fn shrink_chunk_table_hysteresis(&mut self) {
-        let base = self.chunks.len().max(4);
-        if self.chunks.capacity() > base.saturating_mul(2) {
-            self.chunks.shrink_to(base);
-        }
+        shrink_deque_hysteresis(&mut self.chunks, 4);
     }
 
     /// Shrinks the chunk descriptor `VecDeque` to fit when the window is at rest.
@@ -442,30 +449,48 @@ impl DeltaRing {
     #[inline]
     #[doc(hidden)] pub fn push_entry(&mut self, id: u32, mask: u32, deltas: &Q) {
         let mut buf = [0u8; MAX_ENTRY_BYTES];
+        let n = Self::encode_entry(id, mask, deltas, &mut buf);
+        self.push_bytes(&buf[..n], None);
+    }
+
+    #[inline]
+    fn encode_entry(id: u32, mask: u32, deltas: &Q, buf: &mut [u8; MAX_ENTRY_BYTES]) -> usize {
         let head = (u64::from(id) << MASK_BITS) | u64::from(mask & MASK_BITS_MASK as u32);
-        let mut n = encode_varint_into(head, &mut buf, 0);
+        let mut n = encode_varint_into(head, buf, 0);
         if mask != 0 {
             for (f, &delta) in deltas.iter().enumerate() {
                 if mask & (1 << f) != 0 {
-                    n = encode_varint_into(u64::from(zigzag_encode(delta)), &mut buf, n);
+                    n = encode_varint_into(u64::from(zigzag_encode(delta)), buf, n);
                 }
             }
         }
-        self.push_bytes(&buf[..n]);
+        n
     }
 
-    fn push_bytes(&mut self, mut src: &[u8]) {
+    fn push_bytes(&mut self, mut src: &[u8], mut spare: Option<&mut [Option<Chunk>; 2]>) {
         while !src.is_empty() {
             let need_chunk = self
                 .chunks
                 .back()
                 .is_none_or(|c| usize::from(c.write) == CHUNK_SIZE);
             if need_chunk {
-                self.chunks.push_back(Chunk::new());
+                let chunk = spare
+                    .as_deref_mut()
+                    .and_then(|slots| slots.iter_mut().rev().find_map(Option::take))
+                    .unwrap_or_else(|| {
+                        #[cfg(any(test, feature = "test-helpers"))]
+                        {
+                            self.chunk_allocs += 1;
+                        }
+                        Chunk::new()
+                    });
+                self.chunks.push_back(chunk);
             }
             let chunk = self.chunks.back_mut().expect("chunk just pushed");
             let w = usize::from(chunk.write);
             let take = src.len().min(CHUNK_SIZE - w);
+            // Overwrite `w..w + take` before advancing `write` so recycled chunks never expose
+            // stale bytes.
             chunk.buf[w..w + take].copy_from_slice(&src[..take]);
             chunk.write = (w + take) as u16;
             self.len += take;
@@ -474,14 +499,21 @@ impl DeltaRing {
     }
 
     #[inline]
-    fn pop_byte(&mut self) -> Option<u8> {
+    fn pop_byte_inner(&mut self, spare: Option<&mut [Option<Chunk>; 2]>) -> Option<u8> {
         let front = self.chunks.front_mut()?;
         let r = usize::from(front.read);
         let b = front.buf[r];
         front.read = (r + 1) as u16;
         self.len -= 1;
         if front.read == front.write {
-            self.chunks.pop_front();
+            if let Some(mut chunk) = self.chunks.pop_front()
+                && let Some(slots) = spare
+                && let Some(empty) = slots.iter_mut().find(|s| s.is_none())
+            {
+                chunk.read = 0;
+                chunk.write = 0;
+                *empty = Some(chunk);
+            }
         }
         Some(b)
     }
@@ -493,9 +525,22 @@ impl DeltaRing {
         byte_len: usize,
         mut on_entry: impl FnMut(u32, u32, &Q),
     ) {
+        self.drain_decode_prefix_inner(byte_len, None, |id, mask, deltas, _| {
+            on_entry(id, mask, deltas);
+        });
+    }
+
+    fn drain_decode_prefix_inner(
+        &mut self,
+        byte_len: usize,
+        mut spare: Option<&mut [Option<Chunk>; 2]>,
+        mut on_entry: impl FnMut(u32, u32, &Q, Option<&mut [Option<Chunk>; 2]>),
+    ) {
         let mut remaining = byte_len.min(self.len);
         while remaining > 0 {
-            let Some(head) = decode_varint_u64(&mut remaining, || self.pop_byte()) else {
+            let Some(head) =
+                decode_varint_u64(&mut remaining, || self.pop_byte_inner(spare.as_deref_mut()))
+            else {
                 break;
             };
             let id = (head >> MASK_BITS) as u32;
@@ -504,14 +549,16 @@ impl DeltaRing {
             if mask != 0 {
                 for (f, slot) in deltas.iter_mut().enumerate() {
                     if mask & (1 << f) != 0 {
-                        let Some(z) = decode_varint_u32(&mut remaining, || self.pop_byte()) else {
+                        let Some(z) = decode_varint_u32(&mut remaining, || {
+                            self.pop_byte_inner(spare.as_deref_mut())
+                        }) else {
                             return;
                         };
                         *slot = zigzag_decode(z);
                     }
                 }
             }
-            on_entry(id, mask, &deltas);
+            on_entry(id, mask, &deltas, spare.as_deref_mut());
         }
     }
 
@@ -560,18 +607,39 @@ impl DeltaRing {
     }
 
     /// Stream-rewrites the ring frame-by-frame with compacted IDs (`map[id] <= id`), updating each
-    /// [`Mark::byte_len`] and freeing drained `16 KiB` source chunks as it goes (peak overhead
-    /// `<= 1` chunk).
+    /// [`Mark::byte_len`] and recycling drained `16 KiB` source chunks through a two-slot stack
+    /// cache (at most 1 fresh `Chunk::new()` allocation; peak overhead `<= 1` chunk since
+    /// `map[id] <= id` and `CHUNK_SIZE > MAX_ENTRY_BYTES`).
     #[doc(hidden)] pub fn remap_ids(&mut self, frames: &mut VecDeque<Mark>, map: &[u32]) {
+        if self.is_empty() {
+            debug_assert!(frames.iter().all(|m| m.byte_len == 0));
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                self.chunk_allocs = 0;
+            }
+            return;
+        }
         let mut old = std::mem::take(self);
-        let mut rebuilt = DeltaRing::new();
+        let mut rebuilt = DeltaRing {
+            chunks: VecDeque::with_capacity(old.chunks.len()),
+            len: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            chunk_allocs: 0,
+        };
+        let mut spare: [Option<Chunk>; 2] = [None, None];
+        let mut buf = [0u8; MAX_ENTRY_BYTES];
         for mark in frames.iter_mut() {
             let start = rebuilt.len();
-            old.drain_decode_prefix(mark.byte_len as usize, |id, mask, deltas| {
-                let new_id = map[id as usize];
-                debug_assert_ne!(new_id, u32::MAX);
-                rebuilt.push_entry(new_id, mask, deltas);
-            });
+            old.drain_decode_prefix_inner(
+                mark.byte_len as usize,
+                Some(&mut spare),
+                |id, mask, deltas, spare| {
+                    let new_id = map[id as usize];
+                    debug_assert_ne!(new_id, u32::MAX);
+                    let n = Self::encode_entry(new_id, mask, deltas, &mut buf);
+                    rebuilt.push_bytes(&buf[..n], spare);
+                },
+            );
             mark.byte_len = u32::try_from(rebuilt.len() - start)
                 .expect("compacted frame byte length cannot exceed original u32 limit");
         }

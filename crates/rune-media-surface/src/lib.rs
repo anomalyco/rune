@@ -8,14 +8,12 @@ mod dxbc_archive;
 mod dxbc_archive_tests;
 pub mod frame;
 pub mod native_surface;
-#[cfg(feature = "wgsl-compiler")]
-mod wgsl_bridge;
 
 #[doc(hidden)]
 #[inline]
 pub fn register_wgsl_compiler() {
     #[cfg(feature = "wgsl-compiler")]
-    wgsl_bridge::install();
+    rune_wgsl_gpu::install();
 }
 
 pub use clock::AudioPosition;
@@ -31,6 +29,7 @@ pub use frame::FrameStorageKind;
 pub use frame::MAX_FRAME_DIMENSION;
 pub use frame::Rotation;
 pub use frame::SampleAspect;
+pub use frame::StridedByteFrameView;
 pub use frame::VideoFrame;
 pub use frame::VideoFrameBuilder;
 pub use frame::WeakVideoFrame;

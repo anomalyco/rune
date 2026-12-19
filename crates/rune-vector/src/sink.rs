@@ -263,10 +263,11 @@ impl<'a> ShapeSink<'a> {
             ResolvedPaint::Gradient(gradient) => {
                 let transformed = gradient.transformed(world_transform.0);
                 if !transformed.is_empty() {
+                    let gradient = self.out.push_gradient(transformed);
                     self.out.ops.push(Op::FillCompoundGradient {
                         contours,
                         rule,
-                        gradient: Box::new(transformed),
+                        gradient,
                     });
                 }
             }

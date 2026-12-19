@@ -36,6 +36,7 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
     #[doc(hidden)] pub announced: u32,
     #[doc(hidden)] pub spell_rev: u64,
     #[doc(hidden)] pub spell_pause: u64,
+    #[doc(hidden)] pub expand_static_text_runs: bool,
 }
 
 impl Stamp {
@@ -414,20 +415,12 @@ fn fold_urgent_a11y_prop(
 #[inline]
 #[doc(hidden)] pub fn caret_sel_hash(view: SemanticView<'_>) -> u64 {
     let nodes = view.nodes();
-    view.caret_browse_endpoints()
-        .map_or(0, |(h, ai, a, fi, f)| {
-            let row = text::caret_active_descendant(view, h).map_or(0, |r| nodes[r].id.0);
-            mix(
-                mix(
-                    mix(
-                        mix(mix(nodes[h].id.0, nodes[ai].id.0), a as u64),
-                        nodes[fi].id.0,
-                    ),
-                    f as u64,
-                ),
-                row,
-            )
-        })
+    let sel = view.caret_browse_endpoints().map_or(0, |(h, ai, a, fi, f)| {
+        let row = text::caret_active_descendant(view, h).map_or(0, |r| nodes[r].id.0);
+        mix(mix(mix(mix(mix(nodes[h].id.0, nodes[ai].id.0), a as u64), nodes[fi].id.0), f as u64), row)
+    });
+    // Fold static-run expansion mode so `tree::urgent_non_commit` flushes toggles immediately.
+    if view.a11y_expand_static_text_runs() { sel } else { sel ^ 0x9E37_79B9_7F4A_7C15 }
 }
 
 /// Drawn boxes and ancestor scroll shifts inside cached top-level `El::a11y_clip` subtree ranges,
@@ -749,6 +742,7 @@ fn fold_urgent_a11y_prop(
         announced: view.announcement().said(),
         spell_rev: crate::runtime::hooks::spell_revision(),
         spell_pause: view.spell_pause_sig(),
+        expand_static_text_runs: view.a11y_expand_static_text_runs(),
     }
 }
 

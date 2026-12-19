@@ -1,11 +1,11 @@
 use super::*;
 
 fn control() -> Control {
-    Control::new(PathBuf::from("note.m4a"))
+    Control::new(Some(PathBuf::from("note.m4a")))
 }
 
 fn start(c: &mut Control) -> Attempt {
-    let effects: Vec<_> = c.step(Event::Start { path: PathBuf::from("note.m4a"), virtual_clock: false }, Some(0.0)).into_iter().collect();
+    let effects: Vec<_> = c.step(Event::Start { path: Some(PathBuf::from("note.m4a")), virtual_clock: false }, Some(0.0)).into_iter().collect();
     match effects.as_slice() {
         [Effect::Silence, Effect::Ask { attempt }] => *attempt,
         _ => panic!("a start asks for permission"),
@@ -40,9 +40,17 @@ fn stale_reports_change_nothing() {
     let attempt = start(&mut c);
     let generation = c.generation;
     for event in [
-        Event::Failed { attempt: stale, error: "late".into() },
-        Event::Permission { attempt: stale, granted: Err("late".into()) },
-        Event::Interrupted { attempt: stale, reason: "late".into(), duration: 1.0 },
+        Event::Failed { attempt: stale, error: Box::new(RecorderError::Backend("late".into())) },
+        Event::Permission { attempt: stale, granted: Err(Box::new(RecorderError::PermissionDenied("late".into()))) },
+        Event::Interrupted {
+            attempt: stale,
+            info: Box::new(InterruptedDevice {
+                error: RecorderError::DeviceLost("late".into()),
+                duration: 1.0,
+                path: None,
+                bytes: None,
+            }),
+        },
         Event::Stopped { attempt: stale, result: Ok(Box::new(StoppedDevice::from_duration(1.0))) },
         // Nothing has opened for this attempt yet, so it can't have begun.
         Event::Began { attempt },
@@ -57,9 +65,9 @@ fn stale_reports_change_nothing() {
 fn a_start_while_starting_changes_nothing() {
     let mut c = control();
     let attempt = start(&mut c);
-    assert!(is_empty(c.step(Event::Start { path: PathBuf::from("other.m4a"), virtual_clock: true }, None)));
+    assert!(is_empty(c.step(Event::Start { path: Some(PathBuf::from("other.m4a")), virtual_clock: true }, None)));
     assert!(matches!(c.phase, Phase::Asking { attempt: a } if a == attempt));
-    assert_eq!((c.path.as_path(), c.virtual_clock), (std::path::Path::new("note.m4a"), false));
+    assert_eq!((c.path.as_deref(), c.virtual_clock), (Some(std::path::Path::new("note.m4a")), false));
 }
 
 #[test]
@@ -68,9 +76,26 @@ fn an_interruption_while_the_device_finishes_returns_what_it_saved() {
     let attempt = c.seq.next();
     c.phase = Phase::Stopping { attempt, paused: false };
     assert_eq!(c.status(), RecorderState::Recording);
-    c.step(Event::Interrupted { attempt, reason: "the input device changed".into(), duration: 2.0 }, None);
+    c.step(
+        Event::Interrupted {
+            attempt,
+            info: Box::new(InterruptedDevice {
+                error: RecorderError::DeviceLost("the input device changed".into()),
+                duration: 2.0,
+                path: None,
+                bytes: None,
+            }),
+        },
+        None,
+    );
     assert_eq!(c.status(), RecorderState::Interrupted("the input device changed".into()));
-    let reply: Vec<_> = c.step(Event::Stopped { attempt, result: Err("the recording already ended".into()) }, None).into_iter().collect();
+    let reply: Vec<_> = c
+        .step(
+            Event::Stopped { attempt, result: Err(Box::new(RecorderError::Backend("the recording already ended".into()))) },
+            None,
+        )
+        .into_iter()
+        .collect();
     assert!(matches!(reply.as_slice(), [Effect::Silence, Effect::Reply(Ok(r))] if r.duration == 2.0));
     assert_eq!(c.status(), RecorderState::Stopped);
 }
@@ -83,7 +108,7 @@ fn stopping_reads_as_the_phase_it_left() {
     assert_eq!(c.status(), RecorderState::Paused);
     assert!(matches!(c.step(Event::Stop, None).into_iter().next(), Some(Effect::Reply(Err(_)))));
     assert!(is_empty(c.step(Event::Cancel, None)));
-    assert!(is_empty(c.step(Event::Start { path: PathBuf::from("note.m4a"), virtual_clock: false }, None)));
+    assert!(is_empty(c.step(Event::Start { path: Some(PathBuf::from("note.m4a")), virtual_clock: false }, None)));
     assert_eq!(c.status(), RecorderState::Paused);
 }
 
@@ -135,7 +160,7 @@ fn stopped_device_path_override_replaces_initial_path() {
         .step(
             Event::Stopped {
                 attempt,
-                result: Ok(Box::new(StoppedDevice { duration: 1.25, path: Some(blob_path.clone()) })),
+                result: Ok(Box::new(StoppedDevice { duration: 1.25, path: Some(blob_path.clone()), bytes: None })),
             },
             None,
         )
@@ -146,8 +171,8 @@ fn stopped_device_path_override_replaces_initial_path() {
         [Effect::Silence, Effect::Reply(Ok(rec))] if rec.path == blob_path && rec.duration == 1.25
     ));
     assert_eq!(c.status(), RecorderState::Stopped);
-    assert_eq!(c.last_recording, Some(Recording { path: blob_path, duration: 1.25 }));
-    c.step(Event::Start { path: PathBuf::from("next.webm"), virtual_clock: false }, None);
+    assert_eq!(c.last_recording, Some(Recording { path: blob_path, duration: 1.25, bytes: None }));
+    c.step(Event::Start { path: Some(PathBuf::from("next.webm")), virtual_clock: false }, None);
     assert_eq!(c.last_recording, None);
 }
 
@@ -161,7 +186,7 @@ fn frames_at_meter_to_advance_and_transition_guard_non_finite_and_extreme_values
     assert_eq!(frames_at(4e14, 48_000), u64::MAX);
 
     let input = fake::FakeMicrophone::samples(48_000, vec![0.5]).open().unwrap();
-    let mut session = FakeSession::new(input, PathBuf::from("unused.wav"), None);
+    let mut session = FakeSession::new(input, FakeOutput::Direct(PathBuf::from("unused.wav")), None, None);
     let level = session.meter_to(4e14);
     assert!(level.peak_db().is_finite() && level.rms_db().is_finite());
     assert!(u64::MAX - session.0.metered < 480);
@@ -195,7 +220,8 @@ fn frames_at_meter_to_advance_and_transition_guard_non_finite_and_extreme_values
     c.step(Event::Permission { attempt, granted: Ok(()) }, Some(f64::NAN));
     let fake = FakeSession::new(
         fake::FakeMicrophone::silence().open().unwrap(),
-        PathBuf::from("unused.wav"),
+        FakeOutput::Direct(PathBuf::from("unused.wav")),
+        None,
         None,
     );
     c.step(Event::FakeOpened { attempt, opened: Ok(fake) }, Some(f64::NAN));

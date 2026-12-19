@@ -644,6 +644,10 @@ fn probe_parked_list(
         || list_el.cold.focus.reveal_selected
         || m.scroll_requests.owns(&meta.scroll_path)
         || m.scroll_requests.owns_anchor(&meta.scroll_path)
+        || tx.cold().is_some_and(|c| {
+            c.scroll_affects_path(&meta.scroll_path)
+                || (meta.scroll_path.as_ref() != list_path && c.scroll_affects_path(list_path))
+        })
         || meta.group_path.as_deref() != list_group
         || !meta.row_reads.hold()
     {
@@ -718,7 +722,7 @@ fn finalize_parked_probes(
 }
 
 fn parked_keep_eligible(m: &super::Measurement<'_>, path: &str, tx: &super::Tx, in_secure: bool) -> bool {
-    m.committing && !tx.relayout && !in_secure && !tx.cold().is_some_and(|c| c.scrolls())
+    m.committing && !tx.relayout && !in_secure
         && (m.virtual_items.is_empty()
             || !m.virtual_items.keys().any(|k| k == path || is_descendant_path(k, path)))
 }

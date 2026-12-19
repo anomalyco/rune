@@ -292,19 +292,28 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             }
             Ok((uw_u32, uh_u32, out))
         }
-        Format::Bgra => {
+        Format::Bgra | Format::Bgrx | Format::Rgbx => {
             let Some(src) = frame.planes[0].get(..bw.saturating_mul(bh).saturating_mul(4)) else {
-                return Err("decoded BGRA buffer is truncated".into());
+                return Err(match frame.format {
+                    Format::Rgbx => "decoded RGBX buffer is truncated",
+                    Format::Bgrx => "decoded BGRX buffer is truncated",
+                    _ => "decoded BGRA buffer is truncated",
+                }
+                .into());
             };
+            let is_bgr = !matches!(frame.format, Format::Rgbx);
+            let unpack = |[c0, c1, c2, _]: [u8; 4]| if is_bgr { [c2, c1, c0] } else { [c0, c1, c2] };
             let src_px = src.as_chunks::<4>().0;
             let is_srgb = transfer == Transfer::Srgb && gamut == ColorGamut::Srgb;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP && is_srgb {
-                for (dst_px, &[b, g, r, _]) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                for (dst_px, &px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                    let [r, g, b] = unpack(px);
                     *dst_px = [r, g, b, 255];
                 }
             } else if orient == Orient::UP {
-                for (dst_px, &[b, g, r, _]) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                for (dst_px, &px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                    let [r, g, b] = unpack(px);
                     let [er, eg, eb] = encode_rgb(
                         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0],
                         transfer,
@@ -317,7 +326,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                 for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
                     for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [b, g, r, _] = src_px[sy * bw + sx];
+                        let [r, g, b] = unpack(src_px[sy * bw + sx]);
                         *dst_px = [r, g, b, 255];
                     }
                 }
@@ -325,7 +334,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                 for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
                     for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [b, g, r, _] = src_px[sy * bw + sx];
+                        let [r, g, b] = unpack(src_px[sy * bw + sx]);
                         let [er, eg, eb] = encode_rgb(
                             [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0],
                             transfer,
@@ -639,5 +648,32 @@ mod tests {
             let (_, _, rgba) = byte_frame_to_rgba(&frame, Orient::UP).unwrap();
             assert_eq!(rgba, [255, 255, 255, 255], "gamut={gamut:?}");
         }
+    }
+
+    #[test]
+    fn rgbx_and_bgrx_convert_to_opaque_rgba_ignoring_x_byte() {
+        let rgbx = ByteFrame {
+            width: 2,
+            height: 1,
+            format: Format::Rgbx,
+            color: ColorInfo::default(),
+            planes: [vec![255, 10, 20, 0x00, 30, 40, 250, 0x42], Vec::new()],
+        };
+        assert_eq!(
+            byte_frame_to_rgba(&rgbx, Orient::UP).unwrap(),
+            (2, 1, vec![255, 10, 20, 255, 30, 40, 250, 255])
+        );
+
+        let bgrx = ByteFrame {
+            width: 2,
+            height: 1,
+            format: Format::Bgrx,
+            color: ColorInfo::default(),
+            planes: [vec![20, 10, 255, 0x00, 250, 40, 30, 0x42], Vec::new()],
+        };
+        assert_eq!(
+            byte_frame_to_rgba(&bgrx, Orient::UP).unwrap(),
+            (2, 1, vec![255, 10, 20, 255, 30, 40, 250, 255])
+        );
     }
 }

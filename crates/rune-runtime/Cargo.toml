@@ -91,6 +91,7 @@ rune-json = { workspace = true }
 rune-a11y = { workspace = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-json = { workspace = true }
+rune-layout = { workspace = true, features = ["css-grid"] }
 rune-render-core = { workspace = true, features = ["test-hooks"] }
 rune-text = { workspace = true, features = ["embedded-fonts", "text-full"] }
 

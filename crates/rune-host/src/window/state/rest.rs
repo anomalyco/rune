@@ -57,6 +57,12 @@ const MAX_FALLBACK_REST_AFTER: Duration = Duration::from_secs(365 * 24 * 60 * 60
 #[doc(hidden)] pub enum RestEvent {
     /// A frame reached the screen at `now`; `low` is the system saying memory is low.
     Drew { now: Instant, low: bool },
+    /// An ambient-only frame (such as a paced loop or animated icon with no commit, input, scroll,
+    /// or non-ambient animation) reached the screen at `now`; `low` is the system saying memory
+    /// is low. Unlike [`Self::Drew`], it neither pushes an armed [`Rest::Drawing`] idle deadline
+    /// forward nor exits [`Rest::Idle`], so [`Self::Woke`] still emits
+    /// [`RestEffect::GiveBackUnused`] once at `due`.
+    AmbientDrew { now: Instant, low: bool },
     /// Checks only `soft_due` for sustained drawing ([`RestEffect::TrimUnused`]) right after a
     /// draw without transitioning to [`Rest::Idle`], even when `rest_after` is [`Duration::ZERO`].
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
@@ -165,7 +171,10 @@ fn compute_rest_deadline(now: Instant, delay: Duration) -> Instant {
 
 /// The one transition with a per-surface `rest_after` idle delay. A drawn frame sets the idle
 /// deadline afresh while keeping the sustained animation trim deadline (clamping to
-/// `PRESSED_AFTER.min(rest_after)` under low-memory pressure); the idle deadline passing gives
+/// `PRESSED_AFTER.min(rest_after)` under low-memory pressure); an ambient-only draw arms the
+/// deadline from `Rested`, leaves an active `Drawing` deadline unextended (only tightening it to
+/// `PRESSED_AFTER.min(rest_after)` under low-memory pressure), and leaves `Idle` unchanged; the
+/// idle deadline passing gives
 /// back what the screen doesn't use and rests; the sustained deadline passing on an active loop
 /// wake trims unused caches once and re-arms for another [`SUSTAINED_TRIM_AFTER`]; going out of
 /// sight gives back everything, once.
@@ -186,6 +195,30 @@ fn compute_rest_deadline(now: Instant, delay: Duration) -> Instant {
             *state = Rest::Drawing { due, soft_due };
             Effects::none()
         }
+        (Rest::Rested, E::AmbientDrew { now, low }) => {
+            let delay = if low {
+                PRESSED_AFTER.min(rest_after)
+            } else {
+                rest_after
+            };
+            let due = compute_rest_deadline(now, delay);
+            *state = Rest::Drawing {
+                due,
+                soft_due: now + SUSTAINED_TRIM_AFTER,
+            };
+            Effects::none()
+        }
+        (Rest::Drawing { due, soft_due }, E::AmbientDrew { now, low }) => {
+            if low {
+                let pressed_due = compute_rest_deadline(now, PRESSED_AFTER.min(rest_after));
+                *state = Rest::Drawing {
+                    due: due.min(pressed_due),
+                    soft_due,
+                };
+            }
+            Effects::none()
+        }
+        (Rest::Idle, E::AmbientDrew { .. }) => Effects::none(),
         (Rest::Drawing { due, .. }, E::Woke { now }) if now >= due => {
             *state = Rest::Idle;
             Effects::one(RestEffect::GiveBackUnused)

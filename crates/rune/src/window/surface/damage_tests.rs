@@ -271,8 +271,8 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         view: 16.0,
         body: r#"<rect x="1" y="1" width="14" height="14" fill="currentColor"/>"#,
     };
-    for px in [1500, 1501, 1502] {
-        assert!(text.icon_quad(&ICON, px, [0.0, 0.0]).is_some());
+    for i in 0..=text.atlas.steady_pages() as u32 {
+        assert!(text.icon_quad(&ICON, 1500 + i, [0.0, 0.0]).is_some());
     }
     text.begin_frame();
     text.atlas.dirty = None;

@@ -72,6 +72,10 @@ use crate::time::Instant;
         /// cannot defer it again.
         forced: bool,
     },
+    /// An authored live region's spoken text changed; waiting for the `0 ms` post-frame macrotask
+    /// (`ScheduleSettle { delay: Duration::ZERO }`) to flush immediately off `rAF`, even during
+    /// active motion or cooldown.
+    UrgentPending { attempt: Attempt },
 }
 
 impl ScheduleState {
@@ -92,23 +96,25 @@ impl ScheduleState {
         document: bool,
         /// Mirror differs from what was last built (commits, viewport, zoom, scroll, spatial motion, or first build).
         dirty: bool,
-        /// Scroll motion is active now or scroll / `CommitWhy::VIRTUAL` movement occurred on this frame.
-        scrolling: bool,
+        /// Scroll or spatial motion is active now, or scroll / `CommitWhy::VIRTUAL` movement occurred on this frame.
+        motion: bool,
         /// A non-virtual commit occurred since the last mirror build.
         non_virtual_commit: bool,
+        /// An authored `El::live_region`, `role("alert")`, or `role("status")` node's spoken text changed.
+        urgent_live: bool,
     },
-    /// The post-scroll or commit-coalesce settle timer fired for `attempt`.
+    /// The post-motion, commit-coalesce, or `0 ms` urgent-live macrotask timer fired for `attempt`.
     SettleDue {
         attempt: Attempt,
         now: Instant,
-        /// Whether any scroll viewport has active scroll motion when the timer fired.
+        /// Whether scroll or spatial motion is active when the timer fired.
         scrolling: bool,
     },
     /// The post-frame idle callback fired for `attempt`.
     IdleDue {
         attempt: Attempt,
         now: Instant,
-        /// Whether any scroll viewport has active scroll motion when the idle callback ran.
+        /// Whether scroll or spatial motion is active when the idle callback ran.
         scrolling: bool,
     },
     /// An assistive-tech or browser consumer needs the mirror immediately.
@@ -173,13 +179,23 @@ fn schedule_scroll_defer(
                 (true, true) => Effects::two(ScheduleEffect::CancelTimers, ScheduleEffect::FlushNow),
             }
         }
-        ScheduleEvent::Frame { document: false, now, dirty, scrolling, non_virtual_commit } => {
-            if scrolling {
+        ScheduleEvent::Frame { document: false, now, dirty, motion, non_virtual_commit, urgent_live } => {
+            if urgent_live && dirty {
+                if matches!(*state, ScheduleState::UrgentPending { .. }) {
+                    return Effects::none();
+                }
+                let attempt = seq.next();
+                *state = ScheduleState::UrgentPending { attempt };
+                return Effects::one(ScheduleEffect::ScheduleSettle { attempt, delay: Duration::ZERO });
+            }
+            if motion {
                 if !dirty && state.is_clean() {
                     return Effects::none();
                 }
                 match *state {
-                    ScheduleState::IdlePending { forced: true, .. } => return Effects::none(),
+                    ScheduleState::UrgentPending { .. } | ScheduleState::IdlePending { forced: true, .. } => {
+                        return Effects::none();
+                    }
                     ScheduleState::IdlePending { attempt, dirty_since, forced: false } => {
                         if now >= dirty_since + SCROLL_MAX_DEFER {
                             // Refuse further deferral once max-defer elapsed; keep the already-armed
@@ -224,7 +240,8 @@ fn schedule_scroll_defer(
                         }
                         Effects::none()
                     }
-                    ScheduleState::CommitDefer { .. }
+                    ScheduleState::UrgentPending { .. }
+                    | ScheduleState::CommitDefer { .. }
                     | ScheduleState::ScrollDefer { .. }
                     | ScheduleState::IdlePending { .. } => {
                         *state = ScheduleState::Clean;
@@ -233,6 +250,7 @@ fn schedule_scroll_defer(
                 };
             }
             match *state {
+                ScheduleState::UrgentPending { .. } => Effects::none(),
                 ScheduleState::Clean => {
                     let attempt = seq.next();
                     *state = ScheduleState::IdlePending { attempt, dirty_since: now, forced: false };
@@ -288,6 +306,10 @@ fn schedule_scroll_defer(
             }
         }
         ScheduleEvent::SettleDue { attempt, now, scrolling } => match *state {
+            ScheduleState::UrgentPending { attempt: expected } if attempt == expected => {
+                *state = ScheduleState::Cooldown { flushed_at: now };
+                Effects::one(ScheduleEffect::FlushNow)
+            }
             ScheduleState::CommitDefer { attempt: expected, dirty_since, due } if attempt == expected => {
                 let cap = dirty_since + SCROLL_MAX_DEFER;
                 if now >= cap {

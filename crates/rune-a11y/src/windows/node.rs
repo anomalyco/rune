@@ -335,8 +335,7 @@ impl PlatformNode {
             let tree = context.read_tree();
             let (node, target_node, target_tree) = self.node_with_location(&tree)?;
             if let Some(request) = f(node, target_node, target_tree)? {
-                drop(tree);
-                context.do_action(request);
+                context.submit_action(tree, request);
             }
             Ok(())
         }))
@@ -491,8 +490,13 @@ unsafe extern "system" fn simple_provider_options(
     this: *mut c_void,
     ret_val: *mut ProviderOptions,
 ) -> HResult {
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, 0, || Ok(ProviderOptions_ServerSideProvider)) }
+    // SAFETY: `com_out_ptr` validates `this` (live slot 0) and `ret_val` before calling the closure.
+    unsafe {
+        com_out_ptr(this, ret_val, 0, || {
+            (*base_from_slot::<PlatformNodeCom, 0>(this)).inner.upgrade_context().ok();
+            Ok(ProviderOptions_ServerSideProvider)
+        })
+    }
 }
 
 unsafe extern "system" fn simple_get_pattern_provider(
@@ -689,8 +693,13 @@ unsafe extern "system" fn fragment_get_embedded_fragment_roots(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
+    // SAFETY: `com_out_ptr` validates `this` (live slot 1) and `ret_val` before calling the closure.
+    unsafe {
+        com_out_ptr(this, ret_val, ptr::null_mut(), || {
+            (*base_from_slot::<PlatformNodeCom, 1>(this)).inner.upgrade_context().ok();
+            Ok(ptr::null_mut())
+        })
+    }
 }
 
 unsafe extern "system" fn fragment_set_focus(this: *mut c_void) -> HResult {

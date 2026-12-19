@@ -304,6 +304,10 @@ impl Host {
             _ => false,
         };
         if stops {
+            #[cfg(target_os = "windows")]
+            if let Some(l) = self.win.as_mut() {
+                l.native.tooltip.hide();
+            }
             self.land_frame();
             if matches!(event, WindowEvent::Occluded(true)) {
                 self.land_opacity_if_occluded();

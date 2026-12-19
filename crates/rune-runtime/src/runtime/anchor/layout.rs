@@ -512,11 +512,15 @@ impl Measurement<'_> {
                     let is_sibling = sibling_parent_ok && n.parent() == span_parent && old.parent() == r_old_parent;
                     let parent_ok = n.parent().is_some_and(|p| p >= span_root && p < ni) || is_sibling;
                     let deferred_now = n.deferred_offscreen();
+                    let extra = n.cold.extra();
                     let can_copy = n.id != NodeId(0) && deferred_now == old.deferred_offscreen()
                         && n.id == old.id && n.taffy == old.taffy && n.flow() != Flow::Rtl && parent_ok
-                        && !n.text_spec().is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
-                        && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.above.is_none() && r.span_y_of.is_none());
+                        && extra.is_none_or(|e| {
+                            e.text.as_ref().is_none_or(|tn| !crate::runtime::commit::text_layout::needs_inline_placement(&tn.spec))
+                                && e.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.above.is_none() && r.span_y_of.is_none())
+                        });
                     if !can_copy { break; }
+                    let has_text = extra.is_some_and(|e| e.text.is_some());
                     if !deferred_now && is_box_written(taffy, n.taffy) {
                         if !is_sibling { break; }
                         let l = taffy.box_layout(n.taffy);
@@ -530,19 +534,28 @@ impl Measurement<'_> {
                             break;
                         }
                     }
-                    if interior_text_clean && let Some((te, sb)) = track_text && !node_text_clean_for_skip(n, te, sb) {
+                    if !deferred_now && has_text && interior_text_clean && let Some((te, sb)) = track_text && !node_text_clean_for_skip(n, te, sb) {
                         interior_text_clean = false;
                     }
                     let id = n.id;
                     debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
                     if deferred_now {
-                        let (px, py) = nodes[ni]
+                        let (px, py) = n
                             .parent()
                             .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                        nodes[ni].local = MRect::new(0.0, 0.0, 0.0, 0.0);
-                        nodes[ni].target = [px, py, px, py];
-                        nodes[ni].clear_inset();
-                    } else {
+                        let target = [px, py, px, py];
+                        if !rect_bits_eq(n.local, MRect::ZERO)
+                            || n.target.map(f32::to_bits) != target.map(f32::to_bits)
+                            || !n.has_zero_inset()
+                        {
+                            nodes[ni].local = MRect::ZERO;
+                            nodes[ni].target = target;
+                            nodes[ni].clear_inset();
+                        }
+                    } else if !rect_bits_eq(n.local, old.local)
+                        || n.target.map(f32::to_bits) != old.target.map(f32::to_bits)
+                        || !n.same_inset_bits(old)
+                    {
                         nodes[ni].local = old.local;
                         nodes[ni].target = old.target;
                         nodes[ni].copy_inset_from(old);

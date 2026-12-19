@@ -136,7 +136,7 @@ pub use types::Frame;
 pub(crate) use types::WebVideoFrame;
 pub use types::{
     ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, PlaneRecycler,
-    Transfer,
+    StridedByteFrame, Transfer,
 };
 pub(crate) use types::Source;
 #[doc(hidden)]
@@ -156,19 +156,6 @@ static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn next_revision() -> u64 {
     NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
-}
-
-fn validate_byte_frame(frame: &ByteFrame) -> Result<(), String> {
-    let size = [frame.width, frame.height];
-    gpu_frame::validate_gpu_size(size)?;
-    gpu_frame::validate_biplanar_size(frame.format, size)?;
-    let sizes = frame
-        .format
-        .plane_byte_sizes(size[0] as usize, size[1] as usize);
-    if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
-        return Err("video plane length does not match dimensions".into());
-    }
-    Ok(())
 }
 
 /// Submit is a CPU monotonic timestamp. Completion is callback-observed CPU time;
@@ -342,7 +329,7 @@ impl NativeSurface {
     }
 
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(frame, None, frame_id, Orient::UP, None)
+        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, None, None)
     }
 
     /// Like [`Self::push_bytes`], returning `frame.planes` to `recycler` once the last internal
@@ -355,25 +342,7 @@ impl NativeSurface {
         frame_id: u64,
         recycler: Arc<dyn PlaneRecycler>,
     ) -> Result<(), String> {
-        if let Err(err) = validate_byte_frame(&frame) {
-            types::recycle_planes_guarded(recycler, frame.planes);
-            return Err(err);
-        }
-        let size = [frame.width, frame.height];
-        let (format, color) = (frame.format, frame.color);
-        let mut published = Frame::from_source(
-            frame_id,
-            Source::Bytes(frame),
-            size,
-            format,
-            color,
-            None,
-            Orient::UP,
-            crate::frame::FrameStorageKind::Cpu,
-        );
-        published.recycler = Some(recycler);
-        self.replace_with_delta(published, None);
-        Ok(())
+        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, None, Some(recycler))
     }
 
     /// Pushes a [`DirtyByteFrame`] carrying owned incremental sub-rectangle upload metadata.
@@ -401,7 +370,7 @@ impl NativeSurface {
         orient: Orient,
     ) -> Result<(), String> {
         let opt = (!delta.is_none()).then_some(delta);
-        self.push_bytes_oriented_with_peak(frame, opt, frame_id, orient, None)
+        self.push_bytes_inner(frame, None, opt, frame_id, orient, None, None)
     }
 
     /// Like [`Self::push_bytes`], attaching an explicit HDR content peak luminance in `cd/m²`
@@ -412,12 +381,14 @@ impl NativeSurface {
         frame_id: u64,
         peak_nits: f32,
     ) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(
+        self.push_bytes_inner(
             frame,
+            None,
             None,
             frame_id,
             Orient::UP,
             Some(hdr::sanitize_peak_nits(peak_nits)),
+            None,
         )
     }
 
@@ -429,34 +400,48 @@ impl NativeSurface {
         frame_id: u64,
         orient: Orient,
     ) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(frame, None, frame_id, orient, None)
+        self.push_bytes_inner(frame, None, None, frame_id, orient, None, None)
     }
 
-    fn push_bytes_oriented_with_peak(
+    pub(super) fn push_bytes_inner(
         &self,
         frame: ByteFrame,
+        stride_bytes: Option<usize>,
         delta: Option<ByteFrameDelta>,
         frame_id: u64,
         orient: Orient,
         hdr_peak_nits: Option<f32>,
+        recycler: Option<Arc<dyn PlaneRecycler>>,
     ) -> Result<(), String> {
-        validate_orient(orient)?;
-        validate_byte_frame(&frame)?;
+        let validation = validate_orient(orient).and_then(|()| match stride_bytes {
+            Some(stride) => types::validate_strided_byte_frame(&frame, stride).map(|_| ()),
+            None => types::validate_byte_frame(&frame),
+        });
+        if let Err(err) = validation {
+            if let Some(recycler) = recycler {
+                types::recycle_planes_guarded(recycler, frame.planes);
+            }
+            return Err(err);
+        }
         let size = [frame.width, frame.height];
         let (format, color) = (frame.format, frame.color);
-        self.replace_with_delta(
-            Frame::from_source(
-                frame_id,
-                Source::Bytes(frame),
-                size,
-                format,
-                color,
-                hdr_peak_nits,
-                orient,
-                crate::frame::FrameStorageKind::Cpu,
-            ),
-            delta,
+        let cpu_bytes = (frame.planes[0].len() as u64).saturating_add(frame.planes[1].len() as u64);
+        let mut published = Frame::from_source(
+            frame_id,
+            Source::Bytes(frame),
+            size,
+            format,
+            color,
+            hdr_peak_nits,
+            orient,
+            crate::frame::FrameStorageKind::Cpu,
         );
+        if stride_bytes.is_some() {
+            published.meta.memory = crate::frame::FrameMemory::cpu(cpu_bytes);
+            published.plane0_stride = stride_bytes.and_then(std::num::NonZeroUsize::new);
+        }
+        published.recycler = recycler;
+        self.replace_with_delta(published, delta);
         Ok(())
     }
 

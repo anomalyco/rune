@@ -137,3 +137,53 @@ fn measurement_shares_layout_seen_without_cloning_map_and_light_reuses_empty() {
         "MeasureMode::Light must reuse a shared empty LayoutRects with zero per-call heap allocations",
     );
 }
+
+#[test]
+fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_and_rest() {
+    fn list_view(_: &(), _: &mut crate::Cx<()>) -> crate::El {
+        crate::col()
+            .key("root")
+            .w_full()
+            .children((0..64).map(|i| crate::el().key(format!("r-{i}")).size(200.0, 12.0)))
+    }
+
+    let mut rt = crate::Runtime::new((), list_view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().commit.spare_layout.is_none());
+
+    let h1 = rt.content_height();
+    let stats1 = rt
+        .core()
+        .commit
+        .spare_layout
+        .as_ref()
+        .expect("spare_layout retained after non-committing probe")
+        .storage_stats();
+    assert_eq!(stats1.live_nodes, 0, "stashed spare_layout must retain zero live nodes");
+    assert!(stats1.slot_capacity >= rt.core().tree.nodes.len());
+    assert!(stats1.total_retained_bytes > 0);
+    let bytes_with_spare = rt.core().commit.layout_and_virtuals_bytes();
+
+    let h2 = rt.content_height();
+    assert_eq!(h1.to_bits(), h2.to_bits());
+    let stats2 = rt.core().commit.spare_layout.as_ref().unwrap().storage_stats();
+    assert_eq!(stats2.live_nodes, 0);
+    assert_eq!(stats2.slot_capacity, stats1.slot_capacity);
+
+    rt.core_mut().commit.trim_unused(100.0);
+    assert!(rt.core().commit.spare_layout.is_none(), "trim_unused drops spare_layout");
+    assert!(rt.core().commit.layout_and_virtuals_bytes() < bytes_with_spare);
+
+    let _ = rt.content_height();
+    assert!(rt.core().commit.spare_layout.is_some());
+    rt.core_mut().commit.rest();
+    assert!(rt.core().commit.spare_layout.is_none(), "rest drops spare_layout");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = rt.content_height();
+        assert!(rt.core().commit.spare_layout.is_some());
+        rt.core_mut().on_memory_pressure(true, false);
+        assert!(rt.core().commit.spare_layout.is_none(), "critical memory pressure drops spare_layout");
+    }
+}

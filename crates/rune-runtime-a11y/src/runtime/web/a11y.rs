@@ -75,6 +75,8 @@ struct FrameStamp {
     loop_nodes: Vec<usize>,
     live_spatial_nodes: Vec<usize>,
     live_spatial_digest: u64,
+    live_region_nodes: Vec<usize>,
+    live_region_digest: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub last_refresh_scanned: usize,
     /// Monotonic counter bumped when a direct spatial scene property (e.g. zero-spring

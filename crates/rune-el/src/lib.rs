@@ -87,7 +87,7 @@ pub mod platform {
 pub mod render {
     pub use rune_core::Blend;
     pub use rune_core::gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
-    pub use rune_core::renderer_kind::{RenderTier, RendererKind};
+    pub use rune_core::renderer_kind::{BlurPolicy, RenderTier, RendererKind};
     pub use rune_paint::{Instance, Kind, invert_affine_2x3, pack_fade};
     pub mod layer_blur {
         pub const MAX_SIGMA: f32 = rune_paint::MAX_LAYER_BLUR_SIGMA;
@@ -147,7 +147,7 @@ pub mod live {
     pub use rune_shape::LiveShape;
 }
 pub use rune_core::{
-    BackGestureEvent, BackSwipeEdge, BlendMode, Color, ColorMatrix, DateFieldFormat, DateOrder,
+    BackGestureEvent, BackSwipeEdge, BlendMode, BlurPolicy, Color, ColorMatrix, DateFieldFormat, DateOrder,
     DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
     DiagnosticSubsystem, GpuResourceUsage, Gradient, HourCycle, NetworkKind, NetworkStatus,
     RenderTier, RendererKind, Selector, SelectorInvalidator, Waker, Weekday, back_gesture,
@@ -248,8 +248,8 @@ pub use el::{
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
     TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
-    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
-    anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
+    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelForward, WheelHandler,
+    anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
     icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
     rule, secret_edit_access, secret_edit_access_opt, secret_input, spacer, text, text_input,

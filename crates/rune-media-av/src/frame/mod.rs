@@ -42,7 +42,8 @@ pub use ring::DecodeTicket;
 pub use ring::FrameRingCache;
 pub use rune_media_surface::frame::{
     CropRect, DisplayGeometry, Flip, FrameError, FrameMemory, FrameStorageKind,
-    MAX_FRAME_DIMENSION, Rotation, SampleAspect, VideoFrame, VideoFrameBuilder, WeakVideoFrame,
+    MAX_FRAME_DIMENSION, Rotation, SampleAspect, StridedByteFrameView, VideoFrame,
+    VideoFrameBuilder, WeakVideoFrame,
 };
 pub use warmup::FrameRequest;
 pub use warmup::NeighborWindow;

@@ -20,6 +20,39 @@ use super::*;
     !hidden && !async_pending && !trace_frames && surface_swap != 0 && no_pose_plan
 }
 
+/// Animation sources representing pure ambient motion that must not starve visible idle rest.
+const AMBIENT_REST_SOURCES: u16 =
+    crate::runtime::AnimSource::LOOP | crate::runtime::AnimSource::ICON_ANIM;
+
+/// Whether a visible settled frame is strictly ambient-only (a paced loop or animated icon with no
+/// commit, input, scroll, or active non-ambient animation) so it emits [`RestEvent::AmbientDrew`]
+/// instead of resetting the [`crate::window::Rest`] idle deadline.
+///
+/// While [`crate::window::Rest::Idle`], also accepts the single `PaintKeep` / `IdlePaintSkip`
+/// repaint when `loop_step` declined after `give_back(false)` invalidated `PaintKeep` or evicted
+/// an animated-icon atlas slot, preventing a `REST_AFTER` thrash loop.
+#[inline]
+#[doc(hidden)]
+pub const fn ambient_draw_keeps_rest(
+    frame_decision: crate::window::surface::FrameDecision,
+    exec_path: crate::frame::stage::FrameExecPath,
+    rest: crate::window::Rest,
+    anim_sources: u16,
+    has_paced_ambient: bool,
+) -> bool {
+    use crate::frame::stage::FrameExecPath as P;
+    use crate::window::surface::FrameDecision as D;
+    if !matches!(frame_decision, D::LoopOnly) {
+        return false;
+    }
+    let path_ok = matches!(exec_path, P::LoopOnly)
+        || (matches!(rest, crate::window::Rest::Idle)
+            && matches!(exec_path, P::PaintKeep | P::IdlePaintSkip));
+    path_ok
+        && (anim_sources & !AMBIENT_REST_SOURCES) == 0
+        && ((anim_sources & AMBIENT_REST_SOURCES) != 0 || has_paced_ambient)
+}
+
 /// Evaluates `(idle, keep_active)` for post-present (`settle_window_frame`) and unchanged
 /// quiet-frame (`handle_unchanged`) settlement so both paths share identical live, dirty,
 /// pending-input, async-fallback, host-window, paint-clock, timer, wheel-gesture, and
@@ -430,12 +463,32 @@ impl WindowFrame<'_> {
             &mut l.presented, self.host.app.rt(), &l.config, surface, moving, next_tick,
             rests && !surfaces_advanced, self.host.app.compositor_draws_own(), record_moving,
         );
-        if !self.state.hidden {
-            #[cfg(target_os = "macos")]
-            rest::note_active_frame_at(now);
-            let _ = rest::step_with_delay(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() }, self.host.rest_after);
-        }
         let gesture_active = self.gesture_keeps_pacing_active(submitted);
+        if !self.state.hidden {
+            let ambient = self.is_ambient_only_draw(
+                info,
+                exec_path,
+                window_moving,
+                surfaces_advanced,
+                trace_frames,
+                gesture_active,
+            );
+            #[cfg(target_os = "macos")]
+            if !ambient {
+                rest::note_active_frame_at(now);
+            }
+            let low = rest::low_memory();
+            let event = if ambient {
+                RestEvent::AmbientDrew { now, low }
+            } else {
+                RestEvent::Drew { now, low }
+            };
+            let effects = rest::step_with_delay(&mut self.host.rest, event, self.host.rest_after);
+            debug_assert!(
+                effects.is_empty(),
+                "post-draw rest event must not emit effects"
+            );
+        }
         #[cfg(target_os = "macos")]
         {
             let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active() || gesture_active);
@@ -475,6 +528,63 @@ impl WindowFrame<'_> {
         self.host.apply_post_frame_cold_trim();
         #[cfg(target_os = "macos")]
         self.host.maybe_grant_metal_pose_lease(self.state.corners, self.state.transactional, self.state.live_resize);
+    }
+
+    fn is_ambient_only_draw(
+        &self,
+        info: &StepInfo,
+        exec_path: crate::frame::stage::FrameExecPath,
+        window_moving: bool,
+        surfaces_advanced: bool,
+        trace_frames: bool,
+        gesture_active: bool,
+    ) -> bool {
+        if self.state.pose_plan.is_some()
+            || self.resizing
+            || self.state.live_resize
+            || self.state.urgent_admitted
+            || window_moving
+            || self.host.window_motion_pending()
+            || surfaces_advanced
+            || trace_frames
+            || gesture_active
+            || (info.animating && !info.runtime_animating)
+            || self.host.app.compositor_animating()
+            || self.host.app_woken.is_pending()
+            || self
+                .host
+                .win
+                .as_ref()
+                .is_none_or(|w| !w.loop_frame.is_untouched())
+        {
+            return false;
+        }
+        let rt = self.host.app.rt();
+        let has_paced_ambient = rt.ambient.is_some() || rt.paint.icon_anim_wake().is_some();
+        ambient_draw_keeps_rest(
+            self.state.frame_decision,
+            exec_path,
+            self.host.rest,
+            rt.anim_sources(),
+            has_paced_ambient,
+        ) && !rt.scene.store().running()
+            && !rt.retained_present_animating()
+            && !rt.scrolling()
+            && !rt.has_active_scroll_coast()
+            && !rt.wheel_gesture_active()
+            && !rt.input_gesture_active()
+            && !rt.any_button_down()
+            && !rt.has_active_pointer_interaction()
+            && !rt.touching()
+            && !rt.has_pending_input()
+            && !rt.keys_queued()
+            && !rt.drag_ends_pending()
+            && !rt.live_pending()
+            && !rt.needs_commit()
+            && !rt.stale()
+            && !rt.paint.videos_active()
+            && !rt.paint.shader_clocks_active()
+            && !rt.text.async_fallbacks_ready()
     }
 
     #[cfg(target_os = "macos")]

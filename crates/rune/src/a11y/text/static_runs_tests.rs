@@ -1,0 +1,216 @@
+//! Tests for gating eager `Role::TextRun` expansion on non-editable static selectable text via
+//! `Runtime::{a11y_expand_static_text_runs, set_a11y_expand_static_text_runs}` (`#9737`).
+
+use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Role, TreeUpdate};
+
+use crate::{Cx, El, Env, Key, KeyEvent, Link, Mods, Runtime, TextEdit, col, el, rich, text, text_input};
+
+fn find_by_key<'a>(tree: &'a TreeUpdate, key: &str) -> (AkId, &'a AkNode) {
+    tree.nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some(key))
+        .map(|(id, n)| (*id, n))
+        .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
+}
+
+fn count_descendant_role(tree: &TreeUpdate, id: AkId, role: Role) -> usize {
+    let Some((_, node)) = tree.nodes.iter().find(|(nid, _)| *nid == id) else {
+        return 0;
+    };
+    let mut count = 0;
+    for &cid in node.children() {
+        if let Some((_, child)) = tree.nodes.iter().find(|(nid, _)| *nid == cid) {
+            if child.role() == role {
+                count += 1;
+            }
+            count += count_descendant_role(tree, cid, role);
+        }
+    }
+    count
+}
+
+fn effective_bounds(node: &AkNode) -> [f64; 4] {
+    let r = node.bounds().expect("node bounds");
+    let c = node.transform().copied().unwrap_or(Affine::IDENTITY).as_coeffs();
+    [r.x0 + c[4], r.y0 + c[5], r.x1 + c[4], r.y1 + c[5]]
+}
+
+struct App {
+    edit: TextEdit,
+}
+
+fn view_app(s: &App, _: &mut Cx<App>) -> El {
+    col()
+        .key("root")
+        .size(600.0, 300.0)
+        .child(
+            text("Hello selectable world")
+                .key("static")
+                .selectable(true)
+                .size(300.0, 30.0),
+        )
+        .child(
+            rich("Read docs now", vec![])
+                .key("linked")
+                .selectable(true)
+                .link(Link::new(5..9, "https://example.com"))
+                .on_link(|_: &mut App, _, _| {})
+                .w(300.0),
+        )
+        .child(
+            text_input(&s.edit, crate::tok::type_::BODY)
+                .key("input")
+                .label("Prompt")
+                .w(300.0)
+                .on_edit(|s: &mut App| &mut s.edit),
+        )
+}
+
+fn make_app_runtime() -> Runtime<App> {
+    let mut edit = TextEdit::new("Draft reply");
+    edit.focused = true;
+    edit.set_caret(5);
+    let mut rt = Runtime::new(App { edit }, view_app, (600.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("input", true));
+    rt
+}
+
+#[test]
+fn default_expands_static_text_runs_even_when_system_screen_reader_is_false() {
+    let mut rt = make_app_runtime();
+    assert!(!rt.system_screen_reader());
+    assert!(rt.a11y_expand_static_text_runs());
+
+    // Headless `set_system_screen_reader` must not suppress static `TextRun` expansion directly.
+    rt.set_system_screen_reader(true);
+    rt.set_system_screen_reader(false);
+    assert!(rt.a11y_expand_static_text_runs());
+
+    rt.a11y_activate("Default");
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_some());
+
+    let tree = rt.accessibility_tree();
+    let (static_id, static_node) = find_by_key(&tree, "static");
+    let (linked_id, _) = find_by_key(&tree, "linked");
+    let (input_id, input_node) = find_by_key(&tree, "input");
+
+    assert_eq!(static_node.value(), Some("Hello selectable world"));
+    assert!(count_descendant_role(&tree, static_id, Role::TextRun) > 0);
+    assert!(count_descendant_role(&tree, linked_id, Role::TextRun) > 0);
+    assert_eq!(count_descendant_role(&tree, linked_id, Role::Link), 1);
+    assert_eq!(input_node.value(), Some("Draft reply"));
+    assert!(count_descendant_role(&tree, input_id, Role::TextRun) > 0);
+}
+
+#[test]
+fn collapsed_skips_static_text_runs_keeps_focused_input_and_toggles_cleanly() {
+    let mut rt = make_app_runtime();
+    rt.set_a11y_expand_static_text_runs(false);
+    assert!(!rt.a11y_expand_static_text_runs());
+
+    rt.a11y_activate("Collapsed");
+    rt.frame(0.0);
+    let initial = rt.a11y_update().expect("initial update");
+    assert!(rt.a11y_update().is_none(), "steady turn must emit no update");
+
+    let (static_id, static_node) = find_by_key(&initial, "static");
+    let (linked_id, linked_node) = find_by_key(&initial, "linked");
+    let (input_id, input_node) = find_by_key(&initial, "input");
+    let collapsed_bounds = effective_bounds(static_node);
+    let collapsed_linked_bounds = effective_bounds(linked_node);
+
+    assert_eq!(static_node.value(), Some("Hello selectable world"));
+    assert!(collapsed_bounds[2] > collapsed_bounds[0]);
+    assert_eq!(count_descendant_role(&initial, static_id, Role::TextRun), 0);
+
+    assert_eq!(linked_node.value(), Some("Read docs now"));
+    assert!(collapsed_linked_bounds[1] >= collapsed_bounds[3]);
+    assert_eq!(count_descendant_role(&initial, linked_id, Role::TextRun), 0);
+    assert_eq!(count_descendant_role(&initial, linked_id, Role::Link), 1);
+
+    assert_eq!(input_node.value(), Some("Draft reply"));
+    assert_eq!(input_node.label(), Some("Prompt"));
+    assert!(count_descendant_role(&initial, input_id, Role::TextRun) > 0);
+    assert!(input_node.text_selection().is_some());
+
+    // Flip `false -> true` without a new commit: urgent invalidation immediately emits all runs.
+    rt.set_a11y_expand_static_text_runs(true);
+    assert!(rt.core().a11y_urgent(), "enabling static text runs must mark tree urgent");
+    let expanded_upd = rt.a11y_update().expect("expansion must emit incremental update");
+    assert!(expanded_upd.nodes.iter().any(|(_, n)| n.role() == Role::TextRun));
+    assert!(rt.a11y_update().is_none(), "post-expansion steady turn must be empty");
+
+    let expanded = rt.accessibility_tree();
+    let (exp_static_id, exp_static_node) = find_by_key(&expanded, "static");
+    let (exp_linked_id, exp_linked_node) = find_by_key(&expanded, "linked");
+    let (exp_input_id, _) = find_by_key(&expanded, "input");
+    assert_eq!(effective_bounds(exp_static_node), collapsed_bounds);
+    assert_eq!(effective_bounds(exp_linked_node), collapsed_linked_bounds);
+    assert!(count_descendant_role(&expanded, exp_static_id, Role::TextRun) > 0);
+    assert!(count_descendant_role(&expanded, exp_linked_id, Role::TextRun) > 0);
+    assert_eq!(count_descendant_role(&expanded, exp_linked_id, Role::Link), 1);
+    assert!(count_descendant_role(&expanded, exp_input_id, Role::TextRun) > 0);
+
+    // Flip `true -> false`: static `TextRun`s prune cleanly while links and input runs remain.
+    rt.set_a11y_expand_static_text_runs(false);
+    assert!(rt.core().a11y_urgent(), "disabling static text runs must mark tree urgent");
+    assert!(rt.a11y_update().is_some());
+    assert!(rt.a11y_update().is_none());
+
+    let recollapsed = rt.accessibility_tree();
+    let (rc_static_id, rc_static_node) = find_by_key(&recollapsed, "static");
+    let (rc_linked_id, _) = find_by_key(&recollapsed, "linked");
+    let (rc_input_id, _) = find_by_key(&recollapsed, "input");
+    assert_eq!(rc_static_node.value(), Some("Hello selectable world"));
+    assert_eq!(effective_bounds(rc_static_node), collapsed_bounds);
+    assert_eq!(count_descendant_role(&recollapsed, rc_static_id, Role::TextRun), 0);
+    assert_eq!(count_descendant_role(&recollapsed, rc_linked_id, Role::TextRun), 0);
+    assert_eq!(count_descendant_role(&recollapsed, rc_linked_id, Role::Link), 1);
+    assert!(count_descendant_role(&recollapsed, rc_input_id, Role::TextRun) > 0);
+}
+
+#[test]
+fn caret_browsing_omits_selection_while_static_text_runs_are_collapsed() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(400.0, 200.0)
+            .child(
+                text("Hello caret browsing world")
+                    .key("cb")
+                    .selectable(true)
+                    .caret_browsing(true)
+                    .size(300.0, 40.0),
+            )
+            .child(el().key("other").role("button").label("Other").focusable(true).size(80.0, 30.0))
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.a11y_activate("CaretCollapse");
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_some());
+
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_some());
+    let focused_tree = rt.accessibility_tree();
+    let (cb_id, cb_node) = find_by_key(&focused_tree, "cb");
+    assert!(cb_node.text_selection().is_some());
+    assert!(count_descendant_role(&focused_tree, cb_id, Role::TextRun) > 0);
+
+    rt.set_a11y_expand_static_text_runs(false);
+    assert!(rt.a11y_update().is_some());
+    let collapsed = rt.accessibility_tree();
+    let (cb_id, cb_node) = find_by_key(&collapsed, "cb");
+    assert_eq!(count_descendant_role(&collapsed, cb_id, Role::TextRun), 0);
+    assert!(cb_node.text_selection().is_none(), "collapsed static text must not emit dangling text_selection");
+
+    rt.set_a11y_expand_static_text_runs(true);
+    assert!(rt.a11y_update().is_some());
+    let restored = rt.accessibility_tree();
+    let (cb_id, cb_node) = find_by_key(&restored, "cb");
+    assert!(count_descendant_role(&restored, cb_id, Role::TextRun) > 0);
+    assert!(cb_node.text_selection().is_some());
+}

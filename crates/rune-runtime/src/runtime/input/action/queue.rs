@@ -386,6 +386,10 @@ impl ActionQueue {
     #[doc(hidden)] pub fn into_deque(self) -> std::collections::VecDeque<Queued> {
         std::collections::VecDeque::from(self.items)
     }
+    #[inline] #[doc(hidden)] pub fn capacity(&self) -> usize { self.items.capacity() }
+    #[inline] #[doc(hidden)] pub fn from_empty_vec(mut items: Vec<Queued>) -> Self { items.clear(); Self { items, paste_resolved_len: 0 } }
+    #[inline] #[doc(hidden)] pub fn into_vec(self) -> Vec<Queued> { self.items }
+    #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fn items_ptr(&self) -> *const Queued { self.items.as_ptr() }
     #[doc(hidden)] pub fn iter(
         &self,
     ) -> impl DoubleEndedIterator<Item = &Action> + ExactSizeIterator {
@@ -755,6 +759,10 @@ impl IntoIterator for ActionQueue {
     ended: Vec<(String, crate::DragOutcome)>,
     open: &mut usize,
 ) -> ActionQueue {
+    if ended.is_empty() {
+        for a in queue.iter() { match a { Action::DragStart(_) => *open += 1, Action::DragEnd(..) => *open = open.saturating_sub(1), _ => {} } }
+        return ActionQueue { items: queue.items, paste_resolved_len: 0 };
+    }
     let mut ended = ended.into_iter().map(|(path, outcome)| Queued {
         action: Action::DragEnd(path.into(), outcome),
         at: None,

@@ -454,6 +454,13 @@ fn external_scene_mutation_disables_assume_old_present_and_reconciles_safely() {
     // Externally unmount a settled memoized child AND insert an unrelated node so
     // `scene.len() >= old_present_len` and `exiting().is_empty()` both still hold.
     let gen_before = rt.scene.mutation_gen();
+    let pres_before = rt.scene.presence_gen();
+    rt.scene.insert(
+        victim,
+        rune_motion::NodeSpec::new(MRect::new(0.0, 0.0, 20.0, 20.0)),
+        rune_motion::Mount::Initial,
+    );
+    assert_eq!(rt.scene.presence_gen(), pres_before, "re-inserting a present node must keep presence_gen");
     rt.scene.unmount(victim);
     rt.scene.insert(
         NodeId(999_999),
@@ -461,6 +468,7 @@ fn external_scene_mutation_disables_assume_old_present_and_reconciles_safely() {
         rune_motion::Mount::Initial,
     );
     assert_ne!(rt.scene.mutation_gen(), gen_before);
+    assert_ne!(rt.scene.presence_gen(), pres_before);
     assert!(!rt.scene.contains(victim));
 
     // Next streaming commit detects `mutation_gen` mismatch, skips `assume_old_present`,
@@ -580,6 +588,8 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
         swap_siblings: bool,
         extra_child: bool,
         show_above: bool,
+        above_target_extra: bool,
+        show_backdrop: bool,
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -611,11 +621,15 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
             root = root.child(el().key("extra").size(20.0, 20.0));
         }
         if s.show_above {
+            let target = if s.above_target_extra { "extra" } else { "badge" };
             root = root.child(
                 el().key("tip")
                     .size(40.0, 20.0)
-                    .anchored("badge", Side::Bottom, Align::Start, 4.0),
+                    .anchored(target, Side::Bottom, Align::Start, 4.0),
             );
+        }
+        if s.show_backdrop {
+            root = root.child(el().key("tip-bg").anchored_backdrop("badge"));
         }
         root
     }
@@ -638,6 +652,8 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
         swap_siblings: false,
         extra_child: false,
         show_above: false,
+        above_target_extra: false,
+        show_backdrop: false,
     };
     let mut cur = init.clone();
     let mut rt = Runtime::new(init.clone(), view, (300.0, 300.0), Env::new(true, 1.0));
@@ -686,7 +702,9 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
     assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "shift memo span before body", true, |s| s.prefix_before_memo = true);
     assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "reorder siblings", true, |s| s.swap_siblings = true);
     assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "append child", true, |s| s.extra_child = true);
-    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "add anchored overlay", false, |s| s.show_above = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "add anchored overlay", true, |s| s.show_above = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "retarget anchored overlay", true, |s| s.above_target_extra = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "add anchored backdrop", true, |s| s.show_backdrop = true);
 
     // Disabling all ordering features clears `layer_paint_order`.
     t += 1.0 / 60.0;
@@ -695,6 +713,7 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
         s.raised = false;
         s.order = 0;
         s.show_above = false;
+        s.show_backdrop = false;
     });
     rt.frame(t);
     assert!(rt.core().paint.layer_paint_order().is_empty());
@@ -943,4 +962,146 @@ fn preserve_unchanged_epochs_handles_same_index_shifted_index_and_ptr_eq_single_
     rt.frame(3.0 / 60.0);
     let steady3 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
     assert_ne!(steady3.epoch, e0, "changed text must get a fresh epoch");
+}
+
+#[test]
+fn sparse_mount_unmount_growth_scroll_and_live_binding_parity() {
+    use crate::runtime::AnimSource;
+    use crate::{GrowthSpec, Live, Spring};
+
+    struct State {
+        tick: u32,
+        insert_prefix: bool,
+        show_panel: bool,
+        instant_growth: bool,
+        bound: bool,
+        live_op: Live<f32>,
+        mounts: usize,
+        unmounts: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full();
+        if s.insert_prefix {
+            root = root.child(el().key("prefix").size(10.0, 10.0));
+        }
+        if s.show_panel {
+            root = root.child(memo("panel-memo", 0u32, || {
+                el().key("panel")
+                    .size(40.0, 20.0)
+                    .on_mount(|st: &mut State, _| st.mounts += 1)
+                    .on_unmount(|st: &mut State, _| st.unmounts += 1)
+            }));
+        }
+        let plain_scroll = col()
+            .key("sc-plain")
+            .size(100.0, 60.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(el().key("plain-child").size(80.0, 120.0));
+        let mut growth_col = col()
+            .key("g-stack")
+            .w(80.0)
+            .growth(GrowthSpec::default())
+            .child(el().key("g-row").size(80.0, 20.0));
+        if s.instant_growth {
+            growth_col = growth_col.instant_changes();
+        }
+        let growth_scroll = col()
+            .key("sc-growth")
+            .size(100.0, 60.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(growth_col);
+        let mut live_card = el().key("live-card").size(40.0, 20.0).opacity(0.9);
+        if s.bound {
+            live_card = live_card.live_opacity(s.live_op.smooth(Spring::new(0.3, 0.0)));
+        }
+        root.children([
+            plain_scroll,
+            growth_scroll,
+            live_card,
+            text(format!("t-{}", s.tick)).key("ticker"),
+        ])
+    }
+
+    let live_op = Live::new(0.2);
+    let mut rt = Runtime::new(
+        State {
+            tick: 0,
+            insert_prefix: false,
+            show_panel: true,
+            instant_growth: false,
+            bound: true,
+            live_op: live_op.clone(),
+            mounts: 0,
+            unmounts: 0,
+        },
+        view,
+        (300.0, 240.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!((rt.state.mounts, rt.state.unmounts), (1, 0));
+    let panel_idx0 = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).unwrap();
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.mount_nodes, vec![panel_idx0]);
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.unmount_nodes, vec![panel_idx0]);
+
+    // Shift the memoized panel and start a live opacity spring.
+    live_op.set(0.5);
+    rt.update(|s, tx| {
+        s.tick = 1;
+        s.insert_prefix = true;
+        tx.follow_edge = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.mounts, rt.state.unmounts), (1, 0));
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.mount_nodes, vec![panel_idx0 + 1]);
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.unmount_nodes, vec![panel_idx0 + 1]);
+
+    let check_scroll_follow = |rt: &Runtime<State>, expect_growth_follow: bool| {
+        let c = rt.core();
+        let mut nodes_copy = c.tree.nodes.clone();
+        let mut sum = scan::TreeScanSummary::default();
+        scan::scan_new_tree(&mut nodes_copy, &c.scene, &[], None, false, &mut sum);
+        let tx = Tx { follow_edge: true, ..Tx::default() };
+        let (mut fast, mut legacy) = (HashMap::default(), HashMap::default());
+        scan::sync_scroll_viewports(&mut fast, &c.tree.nodes, &sum.scroll, &sum.growth, false, &[], (300.0, 240.0), &tx);
+        scan::sync_scroll_viewports(&mut legacy, &c.tree.nodes, &sum.scroll, &sum.growth, true, &[], (300.0, 240.0), &tx);
+        for (key, expect) in [("sc-plain", true), ("sc-growth", expect_growth_follow)] {
+            let id = c.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+            assert_eq!(fast[&id].slack.follow, expect, "{key}: unexpected slack.follow");
+            assert_eq!(fast[&id].slack.follow, legacy[&id].slack.follow, "{key}: parity vs subtree scan");
+        }
+    };
+    check_scroll_follow(&rt, true);
+
+    // Flip the direct `.growth()` child to `instant_changes()`: only `sc-growth` stops following.
+    rt.update(|s, _| {
+        s.tick = 2;
+        s.instant_growth = true;
+    });
+    rt.frame(1.0 / 60.0);
+    check_scroll_follow(&rt, false);
+
+    // Stale `prev_summary` falls back cleanly during unmount sync and unmount fires once.
+    rt.core_mut().commit.apply_scratch.prev_summary.invalidate();
+    rt.core_mut().sync_unmount_lifecycle_on_commit();
+    assert!(!rt.core().mounts_pending());
+    assert_eq!(rt.state.unmounts, 0);
+
+    // Landing commit clears `seen` via `next_live`; unbinding snaps `live-card` opacity back to 0.9.
+    let live_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("live-card")).unwrap().id;
+    assert!(rt.scene.store().is_animating(live_id, rune_motion::prop::OPACITY));
+    rt.update(|s, tx| {
+        s.tick = 3;
+        tx.commit = Commit::Settle;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        s.bound = false;
+        s.show_panel = false;
+        tx.commit = Commit::Instant;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.unmounts, 1);
+    assert_eq!(rt.scene.get(live_id, rune_motion::prop::OPACITY), Some(0.9));
 }

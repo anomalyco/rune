@@ -52,6 +52,120 @@ use super::*;
     by_host
 }
 
+/// Resolves anchored node `overlay`'s live modal-scope target using anchor resolution
+/// (`scope_index_live_in`, falling back to `boundary_index_live` for explicit-rect anchors without
+/// a scope key), excluding exiting and unmounted matches.
+fn anchor_scope_node(
+    nodes: &[Node],
+    key_index: Option<&crate::runtime::key_index::KeyIndex>,
+    overlay: usize,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let a = nodes.get(overlay)?.above.as_ref()?;
+    let inactive = |j: usize| is_exiting(j) || is_unmounted(j);
+    let found = if a.scope_key().is_some() {
+        crate::runtime::anchor::scope_index_live_in(nodes, key_index, overlay, a, inactive)
+    } else if a.rect.is_some() {
+        crate::runtime::anchor::boundary_index_live(nodes, key_index, overlay, inactive)
+    } else {
+        None
+    };
+    found.filter(|&j| !is_exiting(j) && !is_unmounted(j))
+}
+
+/// Closes `mask` over live, non-hidden descendants and transitive anchored or portaled overlays.
+fn close_modal_mask(
+    nodes: &[Node],
+    mask: &mut [bool],
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+    skip: impl Fn(usize, &Node) -> bool,
+) {
+    loop {
+        let mut changed = false;
+        for (i, n) in nodes.iter().enumerate() {
+            if mask[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || skip(i, n) { continue; }
+            let parent_inside = n.parent().is_some_and(|p| mask[p]);
+            let anchor_inside = anchor_scope_node(nodes, None, i, is_exiting, is_unmounted)
+                .is_some_and(|j| mask[j]);
+            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
+                .any(|(j, cand)| mask[j] && cand.path == owner));
+            if parent_inside || anchor_inside || portal_owner_inside { mask[i] = true; changed = true; }
+        }
+        if !changed { break; }
+    }
+}
+
+/// Builds the exempt-chrome mask for built-in window captions and `El::modal_exempt(true)` nodes,
+/// their descendants, and transitive non-modal anchored/portaled overlays.
+pub(super) fn build_exempt_mask(
+    nodes: &[Node],
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Option<Vec<bool>> {
+    let is_root = |i: usize, n: &Node| {
+        !n.hidden() && !is_exiting(i) && !is_unmounted(i) && (n.modal_exempt() || is_window_caption(nodes, n))
+    };
+    if !nodes.iter().enumerate().any(|(i, n)| is_root(i, n)) { return None; }
+    let mut exempt: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| is_root(i, n)).collect();
+    close_modal_mask(nodes, &mut exempt, is_exiting, is_unmounted, |_, n| {
+        n.handlers.get().is_some_and(|h| h.modal.is_some())
+    });
+    Some(exempt)
+}
+
+/// Builds the live-surface mask for modal `index`: itself, its descendants, and transitive anchored
+/// or portaled overlays (excluding `El::modal_exempt` chrome and built-in window captions so Tab
+/// trapping and initial modal focus stay inside the modal, while keeping nested modals reachable).
+pub(super) fn build_own_mask(
+    nodes: &[Node],
+    index: usize,
+    exempt: Option<&[bool]>,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let mut own = vec![false; nodes.len()];
+    own[index] = true;
+    close_modal_mask(nodes, &mut own, is_exiting, is_unmounted, |_, _| false);
+    if let Some(ex) = exempt {
+        for (i, slot) in own.iter_mut().enumerate() {
+            if i != index && ex[i] { *slot = false; }
+        }
+    }
+    own
+}
+
+/// Builds the isolated host mask for `host` excluding `own` and `exempt`: `host`, its descendants
+/// not in `own`/`exempt`, and transitive overlays anchored or portaled inside `host` outside them.
+pub(super) fn build_host_mask(
+    nodes: &[Node],
+    host: usize,
+    own: &[bool],
+    exempt: Option<&[bool]>,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let is_exempt = |i: usize| exempt.is_some_and(|e| e[i]);
+    let mut mask = vec![false; nodes.len()];
+    if !own[host] && !is_exempt(host) {
+        mask[host] = true;
+    }
+    close_modal_mask(nodes, &mut mask, is_exiting, is_unmounted, |i, _| own[i] || is_exempt(i));
+    mask
+}
+
+/// Whether an exempt node qualifies as an interactive/hit/drag surface for frame-0 occlusion tests
+/// (omitting bare full-window wrappers such as `rune-frame-edges`).
+pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
+    n.above.is_some()
+        || n.is_portal_surface()
+        || n.vis_flags.hit()
+        || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+        || n.focus.get().is_some_and(|f| f.enabled)
+        || n.window_drag() != crate::el::WindowDrag::None
+}
+
 /// Nodes blocked by the topmost active non-menu modal scope beneath an open menu modal
 /// (e.g. the frontmost dialog under an open menu), or `None` when no menu modal sits over a
 /// non-menu modal.
@@ -59,6 +173,7 @@ use super::*;
     nodes: &[Node],
     all: &[(usize, Option<usize>)],
     layers: &[ActiveModal],
+    exempt: Option<&[bool]>,
     paint_pos: &impl Fn(usize) -> usize,
     is_exiting: &impl Fn(usize) -> bool,
     is_unmounted: &impl Fn(usize) -> bool,
@@ -78,14 +193,20 @@ use super::*;
         is_exiting,
         is_unmounted,
     ) {
-        build_own_mask(nodes, w, is_exiting, is_unmounted)
+        let mut m = build_own_mask(nodes, w, exempt, is_exiting, is_unmounted);
+        if let Some(ex) = exempt {
+            for (slot, &keep) in m.iter_mut().zip(ex.iter()) {
+                if keep { *slot = true; }
+            }
+        }
+        m
     } else {
         vec![true; nodes.len()]
     };
     for (h, m) in resolve_modals_by_host(nodes, &non_menu, paint_pos, is_exiting, is_unmounted) {
         if !nm_members[h] || !nm_members[m] { continue; }
-        let own = build_own_mask(nodes, m, is_exiting, is_unmounted);
-        let host_nodes = build_host_mask(nodes, h, &own, is_exiting, is_unmounted);
+        let own = build_own_mask(nodes, m, exempt, is_exiting, is_unmounted);
+        let host_nodes = build_host_mask(nodes, h, &own, exempt, is_exiting, is_unmounted);
         for (slot, &blocked) in nm_members.iter_mut().zip(host_nodes.iter()) {
             if blocked { *slot = false; }
         }
@@ -108,6 +229,19 @@ impl focus_machine::KeyboardState {
         self.modal_scope
             .as_ref()
             .is_some_and(|m| m.has_window_modal)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_modal_exempt(&self) -> bool {
+        self.modal_scope.as_ref().is_some_and(|m| m.exempt.is_some())
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_modal_exempt(&self, i: usize) -> bool {
+        self.modal_scope
+            .as_ref()
+            .and_then(|m| m.exempt.as_deref())
+            .is_some_and(|e| e.get(i).copied().unwrap_or(false))
     }
 
     #[inline]
@@ -198,6 +332,16 @@ impl RuntimeCore {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn has_modal_exempt(&self) -> bool {
+        self.kbd.has_modal_exempt()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_modal_exempt(&self, i: usize) -> bool {
+        self.kbd.is_modal_exempt(i)
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn window_modal(&self) -> Option<usize> {
         self.kbd
             .window_modal()
@@ -241,11 +385,49 @@ impl RuntimeCore {
         self.focused_index().and_then(|f| self.modal_containing(f))
     }
 
+    /// Innermost active scoped modal whose host (or own subtree, when portaled) encloses
+    /// modal-exempt node `f`, following exempt portal/anchor chains.
+    fn exempt_scoped_modal(&self, f: usize) -> Option<usize> {
+        let scope = self.kbd.modal_scope.as_ref()?;
+        let exempt = scope.exempt.as_deref().filter(|e| e.get(f).copied().unwrap_or(false))?;
+        let is_exempt = |j: usize| exempt.get(j).copied().unwrap_or(false);
+        let (nodes, len) = (&self.tree.nodes, self.tree.nodes.len());
+        let key_index = self.key_index_for(nodes);
+        let (exiting, unmounted) = (|i: usize| self.subtree_exiting(i), |i: usize| self.subtree_unmounted(i));
+        let (mut cur, mut hops) = (f, 0usize);
+        for _ in 0..len.saturating_add(crate::runtime::anchor::MAX_ANCHOR_CHAIN) {
+            if let Some(m) = scope.layers.iter().rev().find_map(|l| {
+                (l.index < len && l.host.is_some() && (l.index == cur || l.host == Some(cur))).then_some(l.index)
+            }) {
+                return Some(m);
+            }
+            let n = nodes.get(cur)?;
+            if hops < crate::runtime::anchor::MAX_ANCHOR_CHAIN
+                && let Some(next) = n.portal_owner_path()
+                    .and_then(|o| self.tree.index_of_path(o))
+                    .filter(|&j| j != cur && !exiting(j) && !unmounted(j) && is_exempt(j))
+                    .or_else(|| {
+                        anchor_scope_node(nodes, key_index, cur, &exiting, &unmounted)
+                            .filter(|&j| is_exempt(j))
+                    })
+            {
+                hops += 1;
+                cur = next;
+                continue;
+            }
+            cur = n.parent().filter(|&p| p < len)?;
+        }
+        None
+    }
+
     /// Modal layer currently trapping Tab (and owning app-level paste): the innermost active modal
-    /// containing focus, else the active whole-window modal.
+    /// containing focus, else the innermost active scoped modal enclosing a focused modal-exempt
+    /// node, else the active whole-window modal.
     #[inline]
     #[doc(hidden)] pub fn modal_tab_scope(&self) -> Option<usize> {
-        self.focused_modal_layer().or_else(|| self.window_modal())
+        self.focused_modal_layer()
+            .or_else(|| self.focused_index().and_then(|f| self.exempt_scoped_modal(f)))
+            .or_else(|| self.window_modal())
     }
 
     /// Modal layer that Escape should dismiss: the innermost active modal containing focus, else
@@ -331,16 +513,7 @@ impl RuntimeCore {
 
     /// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
     #[doc(hidden)] pub fn takes_focus(&self, n: &Node) -> bool {
-        if n.focus.disabled || n.focus.opt_out {
-            return false;
-        }
-        n.focus.enabled
-            || n.native_view
-                .as_ref()
-                .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
-            || (self.commit.defaults.web_focus
-                && n.handlers.on_press.is_some()
-                && PRESSABLE_ROLES.binary_search(&n.role()).is_ok())
+        node_takes_focus(n, self.commit.defaults.web_focus)
     }
 
     /// Whether a pointer press may focus non-textbox node `n`: false when marked
@@ -469,21 +642,7 @@ impl RuntimeCore {
     /// In `nodes`, the focus group `j` is an item of, as [`Self::focus_group`] finds it in the
     /// committed tree.
     #[doc(hidden)] pub fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        let node = nodes.get(j)?;
-        if node.focus.group_opt_out {
-            return None;
-        }
-        for i in ancestor_indices(nodes, node.parent()) {
-            #[cfg(any(test, feature = "test-helpers"))]
-            FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
-            if nodes[i].focus.group {
-                return Some(i);
-            }
-            if self.takes_focus(&nodes[i]) {
-                return None;
-            }
-        }
-        None
+        node_focus_group(nodes, j, self.commit.defaults.web_focus)
     }
 
     /// In `nodes`, the nearest roving focus group around `j`: the one it is an item of, or the one
@@ -581,6 +740,26 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn input_shows_selection(&self, i: usize) -> bool {
         self.menu_held_input() == Some(i)
     }
+}
+
+/// In `nodes`, the focus group `j` is an item of (`None` when opted out or nested inside another
+/// focusable control such as a tab's close button).
+pub(crate) fn node_focus_group(nodes: &[Node], j: usize, web_focus: bool) -> Option<usize> {
+    let node = nodes.get(j)?;
+    if node.focus.group_opt_out {
+        return None;
+    }
+    for i in ancestor_indices(nodes, node.parent()) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
+        if nodes[i].focus.group {
+            return Some(i);
+        }
+        if node_takes_focus(&nodes[i], web_focus) {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

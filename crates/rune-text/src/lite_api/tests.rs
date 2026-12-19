@@ -141,6 +141,15 @@ fn lite_atlas_defers_overflow_reset_until_unpinned_frame() {
 }
 
 #[test]
+fn lite_inline_box_baseline_clamps_negative_and_non_finite() {
+    for raw in [-4.0_f32, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let got = InlineBox::new(20.0, 12.0).baseline(raw).baseline_offset().unwrap();
+        assert_eq!(got.to_bits(), 0.0_f32.to_bits(), "baseline({raw:?}) should clamp to +0.0");
+    }
+    assert_eq!(InlineBox::new(20.0, 12.0).baseline(6.0).baseline_offset(), Some(6.0));
+}
+
+#[test]
 fn lite_text_flow_extent_reports_horizontal_span() {
     use super::engine::{BreakReason, BrokenParagraph, LineExtra, LineRecord};
     use super::flow::TextFlow;

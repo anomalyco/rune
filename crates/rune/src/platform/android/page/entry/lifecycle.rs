@@ -663,6 +663,45 @@ impl TypedPage {
         Ok(outcome)
     }
 
+    #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+    pub(in super::super) fn draw_cpu_inner(
+        &mut self,
+        surface: &mut crate::platform::android::surface::cpu::CpuSurface,
+        env: StackEnv,
+        wake: &Waker,
+        target: Option<crate::time::Instant>,
+        refresh_hz: Option<f64>,
+    ) -> Result<EmbedFrame, String> {
+        self.ensure_runtime_inner(env, wake);
+        if !self.state.is_started() {
+            return Ok(EmbedFrame::default());
+        }
+        if let Some(core) = self.state.core_mut() {
+            _ = self.clipboard.receive_core(core);
+            _ = self.frame_capture.receive_core(core);
+        }
+        let clock = self.clock.get_or_insert_with(|| FrameClock::new(crate::time::now()));
+        let transparent = self.transparent;
+        let mut capture_sink = Some(self.frame_capture.sink());
+        let frame_reports = &mut self.frame_reports;
+        let observability = &self.observability;
+        let mut outcome = Ok(EmbedFrame::default());
+        self.state.with_draw_target(&mut |page| {
+            if let Some(sink) = capture_sink.take() {
+                outcome = surface.draw_page(clock, page, transparent, target, refresh_hz, sink, frame_reports, observability);
+            }
+        });
+        if let Some(core) = self.state.core_mut() {
+            self.clipboard.flush_core(core);
+        }
+        if let Ok(ref frame) = outcome && frame.drew {
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+            self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.notify_ready_after_draw();
+        }
+        outcome
+    }
+
     #[cfg(target_os = "android")]
     pub(in super::super) fn receive_frame_captures_inner(&mut self) -> bool {
         self.state
