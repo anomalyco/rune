@@ -662,3 +662,33 @@ fn touch_log_preserves_settled_and_set_touches_across_ticks_and_overflows_cleanl
     assert_eq!(store.touch_seq(), cur);
     assert!(store.touches_since(cur - 6).is_some());
 }
+
+#[test]
+fn node_tracks_fingerprint_is_order_independent_and_distinguishes_absent_zero_and_nan() {
+    const P_A: Prop<f32> = Prop::custom(110, PropClass::Opacity);
+    const P_B: Prop<f32> = Prop::custom(111, PropClass::Spatial);
+    let mut s = AnimationStore::new();
+    let n1 = NodeId(1);
+    let n2 = NodeId(2);
+    assert_eq!(s.node_tracks_fingerprint(n1), (0, 0));
+
+    s.set(n1, P_A, 0.0);
+    let fp_zero = s.node_tracks_fingerprint(n1);
+    assert_eq!(fp_zero.0, 1);
+    assert_ne!(fp_zero, (0, 0));
+
+    s.set(n1, P_A, f32::from_bits(u32::MAX));
+    let fp_nan = s.node_tracks_fingerprint(n1);
+    assert_eq!(fp_nan.0, 1);
+    assert_ne!(fp_nan, fp_zero);
+
+    s.set(n1, P_A, 1.5);
+    s.set(n1, P_B, -2.25);
+    s.set(n2, P_B, -2.25);
+    s.set(n2, P_A, 1.5);
+    assert_eq!(s.node_tracks_fingerprint(n1), s.node_tracks_fingerprint(n2));
+    assert_eq!(s.node_tracks_fingerprint(n1).0, 2);
+
+    s.remove_node(n1);
+    assert_eq!(s.node_tracks_fingerprint(n1), (0, 0));
+}

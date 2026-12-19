@@ -176,6 +176,44 @@ impl AnimationStore {
         false
     }
 
+    /// Order-independent `(count, hash)` fingerprint of every live track currently owned by
+    /// `node` (property ID, lane count, and raw `l_value` bit patterns), returning `(0, 0)` when
+    /// `node` owns no live tracks. Distinguishes absent tracks from any present value (including
+    /// `0.0` and `NaN` bit patterns) and is invariant to track insertion order.
+    #[inline]
+    pub fn node_tracks_fingerprint(&self, node: NodeId) -> (u32, u64) {
+        if self.node_head.is_empty() {
+            return (0, 0);
+        }
+        let Some(&head) = self.node_head.get(&node.0) else {
+            return (0, 0);
+        };
+        let (mut count, mut acc) = (0_u32, 0_u64);
+        let mut t = head;
+        while t != super::NONE {
+            let idx = t as usize;
+            let meta = self.t_meta[idx];
+            if meta.is_alive() {
+                let l0 = self.t_lane0[idx] as usize;
+                let n = self.t_n[idx] as usize;
+                let mut h = (u64::from(meta.prop.0) << 8) | n as u64;
+                for &v in &self.l_value[l0..l0 + n] {
+                    h ^= u64::from(v.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    h = h.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                }
+                h ^= h >> 30;
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                h ^= h >> 27;
+                h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+                h ^= h >> 31;
+                acc = acc.wrapping_add(h);
+                count = count.wrapping_add(1);
+            }
+            t = meta.node_next;
+        }
+        (count, acc)
+    }
+
     /// Visits every live `(prop, track_id)` currently linked to `node`.
     pub(crate) fn for_each_node_track(&self, node: NodeId, mut f: impl FnMut(PropId, TrackId)) {
         if self.node_head.is_empty() {

@@ -218,37 +218,26 @@ fn paint_bank_ignores_outgoing_frame_moved_when_stamp_matches() {
     assert_eq!(k.scan_flags[row0_idx] & SCAN_MOVED, 0, "matching BankStamp must not be kept SCAN_MOVED from outgoing k.moved");
 }
 
-#[test]
-fn paint_bank_invalidates_changed_settled_hover_scale_and_group_lit() {
-    use crate::runtime::motion::props::{P_GROUP_LIT, P_HOVER_SCALE};
-    use crate::Anim;
+fn header_tab_view(s: &TabState, header: El) -> El {
+    let style = TextStyle::new(12.0, 400.0);
+    let active = s.active;
+    let panel = memo(format!("bank-ptab-{active}"), active, || {
+        col().w_full().children((0..70).map(|i| {
+            text(format!("t{active}-r{i}")).key(format!("r{i}")).w(100.0).h(12.0).font(style)
+        }))
+    });
+    col().key("root").w_full().h_full().child(header).child(panel)
+}
+
+fn run_settled_prop_bank_invalidation(
+    view: fn(&TabState, &mut Cx<TabState>) -> El,
+    target_key: &str,
+    hover_pt: Option<(f32, f32)>,
+    mutate: impl Fn(&mut rune_motion::Scene, NodeId),
+    check_value: impl Fn(&rune_motion::Scene, NodeId),
+    check_pixels: bool,
+) {
     let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
-    fn view(s: &TabState, _: &mut Cx<TabState>) -> El {
-        let style = TextStyle::new(12.0, 400.0);
-        let active = s.active;
-        let header = col()
-            .key("hdr")
-            .w(120.0)
-            .h(20.0)
-            .fill(Color::WHITE)
-            .hover_group()
-            .hover_scale(1.25)
-            .child(
-                col()
-                    .key("hdr-lbl")
-                    .w(40.0)
-                    .h(12.0)
-                    .fill(Color::BLACK)
-                    .group_opacity(0.0, 1.0)
-                    .group_motion(Anim::INSTANT, Anim::INSTANT),
-            );
-        let panel = memo(format!("bank-htab-{active}"), active, || {
-            col().w_full().children((0..70).map(|i| {
-                text(format!("t{active}-r{i}")).key(format!("r{i}")).w(100.0).h(12.0).font(style)
-            }))
-        });
-        col().key("root").w_full().h_full().child(header).child(panel)
-    }
     let env = Env::new(true, 1.0);
     let mut banked = Runtime::new(TabState { active: 0, pad: 0.0 }, view, (320.0, 480.0), env.clone());
     banked.set_paint_keep_strict(true);
@@ -258,10 +247,9 @@ fn paint_bank_invalidates_changed_settled_hover_scale_and_group_lit() {
 
     banked.frame(0.0);
     fresh.frame(0.0);
-    let hdr_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr")).expect("hdr").id;
-    let lbl_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr-lbl")).expect("hdr-lbl").id;
-    let f_hdr_id = fresh.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr")).expect("hdr").id;
-    let f_lbl_id = fresh.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr-lbl")).expect("hdr-lbl").id;
+    let b_node = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("banked target");
+    let (b_id, epoch0) = (b_node.id, b_node.epoch);
+    let f_id = fresh.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("fresh target").id;
 
     for rt in [&mut banked, &mut fresh] {
         rt.update(|s, tx| { s.active = 1; tx.instant(); });
@@ -270,17 +258,112 @@ fn paint_bank_invalidates_changed_settled_hover_scale_and_group_lit() {
     banked.frame(1.0 / 60.0);
     fresh.frame(1.0 / 60.0);
 
-    // Set settled interaction props directly (no `n.epoch` bump, not animating) before swapping back to tab 0.
-    banked.core_mut().scene.set(hdr_id, P_HOVER_SCALE, 1.25);
-    banked.core_mut().scene.set(lbl_id, P_GROUP_LIT, 1.0);
-    fresh.core_mut().scene.set(f_hdr_id, P_HOVER_SCALE, 1.25);
-    fresh.core_mut().scene.set(f_lbl_id, P_GROUP_LIT, 1.0);
+    if let Some((x, y)) = hover_pt {
+        banked.pointer_move(x, y);
+        fresh.pointer_move(x, y);
+    }
+    mutate(&mut banked.core_mut().scene, b_id);
+    mutate(&mut fresh.core_mut().scene, f_id);
     for rt in [&mut banked, &mut fresh] {
         rt.update(|s, tx| { s.active = 0; tx.instant(); });
     }
     fresh.core_mut().paint.keep.or_insert().off_once = true;
     banked.frame(2.0 / 60.0);
     fresh.frame(2.0 / 60.0);
-    assert!(banked.core().paint.keep.or_init().last_swapped_from_bank());
-    assert_eq!(inst_bytes(&banked), inst_bytes(&fresh), "changed settled hover_scale/group_lit must repaint on bank swap");
+
+    let b_idx = banked.core().tree.nodes.iter().position(|n| n.id == b_id).expect("target back");
+    assert_eq!(banked.core().tree.nodes[b_idx].epoch, epoch0, "{target_key}: epoch must stay stable");
+    assert!(!banked.core().scene.store().is_node_animating(b_id), "{target_key}: must remain settled");
+    check_value(&banked.core().scene, b_id);
+    let k = banked.core().paint.keep.or_init();
+    assert!(k.last_swapped_from_bank(), "{target_key}: expected bank swap");
+    assert_eq!(k.scan_flags[b_idx] & SCAN_MOVED, SCAN_MOVED, "{target_key}: must be marked SCAN_MOVED");
+    if check_pixels {
+        assert_eq!(inst_bytes(&banked), inst_bytes(&fresh), "{target_key}: must match fresh");
+    }
+}
+
+#[test]
+fn paint_bank_invalidates_changed_settled_hover_scale() {
+    use crate::runtime::motion::props::{P_HOVER, P_HOVER_SCALE};
+    use crate::Anim;
+    fn view(s: &TabState, _: &mut Cx<TabState>) -> El {
+        header_tab_view(
+            s,
+            col().key("hdr").w(120.0).h(20.0).fill(Color::WHITE).hover_scale(1.25).hover_motion(Anim::INSTANT, Anim::INSTANT).on_press(|_: &mut TabState| {}),
+        )
+    }
+    run_settled_prop_bank_invalidation(
+        view,
+        "hdr",
+        Some((10.0, 10.0)),
+        |s, id| { s.set(id, P_HOVER_SCALE, 1.25); },
+        |s, id| {
+            assert!(!s.store().has(id, P_HOVER), "P_HOVER must remain absent so only P_HOVER_SCALE is tested");
+            assert_eq!(s.get(id, P_HOVER_SCALE), Some(1.25));
+        },
+        true,
+    );
+}
+
+#[test]
+fn paint_bank_invalidates_changed_settled_group_lit() {
+    use crate::runtime::motion::props::P_GROUP_LIT;
+    use crate::Anim;
+    fn view(s: &TabState, _: &mut Cx<TabState>) -> El {
+        header_tab_view(s, col().key("grp").w(120.0).h(20.0).hover_group().hover_motion(Anim::INSTANT, Anim::INSTANT).child(
+            col().key("lbl").w(40.0).h(12.0).fill(Color::BLACK).group_opacity(0.0, 1.0).group_motion(Anim::INSTANT, Anim::INSTANT),
+        ))
+    }
+    run_settled_prop_bank_invalidation(
+        view,
+        "lbl",
+        Some((10.0, 6.0)),
+        |s, id| { s.set(id, P_GROUP_LIT, 1.0); },
+        |s, id| assert_eq!(s.get(id, P_GROUP_LIT), Some(1.0)),
+        true,
+    );
+}
+
+#[test]
+fn paint_bank_invalidates_changed_settled_group_rest_without_group_fade() {
+    use crate::runtime::motion::props::P_GROUP_REST;
+    fn view(s: &TabState, _: &mut Cx<TabState>) -> El {
+        header_tab_view(s, col().key("grp").w(120.0).h(20.0).hover_group().child(
+            col().key("lbl").w(40.0).h(12.0).fill(Color::BLACK).group_opacity(0.0, 1.0),
+        ))
+    }
+    run_settled_prop_bank_invalidation(
+        view,
+        "lbl",
+        None,
+        |s, id| { s.set(id, P_GROUP_REST, 0.5); },
+        |s, id| assert_eq!(s.get(id, P_GROUP_REST), Some(0.5)),
+        true,
+    );
+    // NaN bit pattern `u32::MAX` must also invalidate rather than colliding with an absent track.
+    run_settled_prop_bank_invalidation(
+        view,
+        "lbl",
+        None,
+        |s, id| { s.set(id, P_GROUP_REST, f32::from_bits(u32::MAX)); },
+        |s, id| assert_eq!(s.get(id, P_GROUP_REST).map(f32::to_bits), Some(u32::MAX)),
+        false,
+    );
+}
+
+#[test]
+fn paint_bank_invalidates_changed_settled_dash_phase() {
+    use crate::runtime::motion::props::P_DASH_PHASE;
+    fn view(s: &TabState, _: &mut Cx<TabState>) -> El {
+        header_tab_view(s, col().key("dash").w(120.0).h(20.0).border(2.0, Color::WHITE).border_dash(4.0, 2.0))
+    }
+    run_settled_prop_bank_invalidation(
+        view,
+        "dash",
+        None,
+        |s, id| { s.set(id, P_DASH_PHASE, 3.0); },
+        |s, id| assert_eq!(s.get(id, P_DASH_PHASE), Some(3.0)),
+        true,
+    );
 }

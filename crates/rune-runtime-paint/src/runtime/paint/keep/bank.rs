@@ -18,7 +18,6 @@ use std::mem::swap;
 use rune_motion::{NodeId, Phase, Presented, Scene};
 use rune_paint::Instance;
 
-use crate::runtime::motion::props::{P_GROUP_LIT, P_GROUP_REST, P_GROUP_SCALE, P_HOVER, P_HOVER_SCALE, P_PRESS, P_PRESS_OX, P_PRESS_OY, P_PRESS_SCALE, P_PRESS_SCALE_Y};
 use crate::runtime::paint::inh::{Inh, InhCold, InhMod};
 use crate::runtime::paint::state::{BitVec, StickyFrameTable};
 use crate::runtime::types::{Node, NodeGeom};
@@ -123,38 +122,12 @@ impl BankStamp {
         bits(&mut ph, &p.mask.feather.0);
         ph.write_u8(u8::from(p.in_flow));
         ph.write_u32(p.flags);
-        if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-            let hv = scene.get(n.id, P_HOVER).unwrap_or(0.0);
-            ph.write_u32(hv.to_bits());
-        }
-        if n.vis.tracks_press()
-            || n.has_press_scale()
-            || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some())
-        {
-            let pr = scene.get(n.id, P_PRESS).unwrap_or(0.0);
-            let ox = scene.get(n.id, P_PRESS_OX).unwrap_or(0.0);
-            let oy = scene.get(n.id, P_PRESS_OY).unwrap_or(0.0);
-            bits(&mut ph, &[pr, ox, oy]);
-            if n.has_press_scale() {
-                let sx = scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0);
-                let sy = scene.get(n.id, P_PRESS_SCALE_Y).unwrap_or(1.0);
-                bits(&mut ph, &[sx, sy]);
-            }
-        }
-        if n.group_fade() {
-            ph.write_u32(scene.get(n.id, P_GROUP_REST).map_or(u32::MAX, f32::to_bits));
-        }
-        if let Some(vc) = n.vis.cold.get() {
-            if vc.group_motion.is_some() {
-                ph.write_u32(scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).to_bits());
-            }
-            if vc.hover_scale.is_some() {
-                ph.write_u32(scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits());
-            }
-            if vc.group_scale.is_some() {
-                ph.write_u32(scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits());
-            }
-        }
+        // Hash every live settled track on `n.id` (order-independent, covering all interaction
+        // and custom props such as `P_GROUP_REST`, `P_DASH_PHASE`, and `P_CONIC_ANGLE` without a
+        // per-property whitelist, and returning `(0, 0)` immediately when `n.id` has no tracks).
+        let (track_count, track_hash) = scene.store().node_tracks_fingerprint(n.id);
+        ph.write_u32(track_count);
+        ph.write_u64(track_hash);
 
         let mut lh = rune_motion::Fx::default();
         let (gw, gh) = geom.size(n);
