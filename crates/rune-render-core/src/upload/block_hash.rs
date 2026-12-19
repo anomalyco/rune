@@ -300,6 +300,32 @@ impl Baseline {
 /// Instances compared or hashed as one upload block (`64 * 128 B = 8 KiB`).
 pub const BLOCK: usize = 64;
 
+/// Maximum unchanged gap (in instances) bridged between two adjacent dirty shadow spans
+/// (`8 * 128 B = 1 KiB`).
+///
+/// `Staging::write_batch` already amortizes staging-ring locking to once per frame, whereas
+/// [`BLOCK`] (`64` instances, `8 KiB`) re-copied up to `8 KiB` of unchanged instances between
+/// nearby dirty spans and bridged across unchanged `wide_skipped` compact-glyph runs.
+pub const MAX_COALESCE_GAP: u32 = 8;
+
+/// Returns `true` when `open` and `span` should coalesce into one dirty upload span.
+///
+/// Adjacent or overlapping spans (`span.start <= open.end`) always coalesce because there is no
+/// clean gap between them. Strictly separated spans coalesce only when the gap length is at most
+/// [`MAX_COALESCE_GAP`] and does not overlap any sorted, disjoint range in `wide_skipped`.
+#[inline]
+pub(in crate::upload) fn should_coalesce_shadow_span(
+    open: &std::ops::Range<usize>,
+    span: &std::ops::Range<usize>,
+    wide_skipped: &[std::ops::Range<u32>],
+) -> bool {
+    if span.start <= open.end {
+        return true;
+    }
+    span.start - open.end <= MAX_COALESCE_GAP as usize
+        && !crate::draw::compact_glyph::span_overlaps_ranges(wide_skipped, &(open.end..span.start))
+}
+
 /// Whether two equally long instance lists hold the same bytes. Folds over words into one
 /// accumulator per word of an instance, which vectorizes, at about half the cost of a `memcmp`.
 /// Words are `u32`, `Instance`'s own alignment, so any list casts.
@@ -334,7 +360,7 @@ pub fn diff_with_shadow_from_with(
     occ_valid: bool, layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
     mut write_span: impl FnMut(u64, &[u8]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, None, &mut |span, scan| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, &[], None, &mut |span, scan| {
         image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, &mut write_span);
     })
 }
@@ -346,7 +372,7 @@ pub fn diff_shadow_with(
     layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
     mut emit_span: impl FnMut(usize, &[Instance]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, None, &mut |span, _| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, &[], None, &mut |span, _| {
         emit_span(span.start, &instances[span]);
     })
 }
@@ -359,7 +385,7 @@ pub fn diff_shadow_with_edges(
     layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize, skip_suffix: usize,
     mut emit_span: impl FnMut(usize, &[Instance]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, skip_suffix, None, &mut |span, _| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, skip_suffix, &[], None, &mut |span, _| {
         emit_span(span.start, &instances[span]);
     })
 }
@@ -380,10 +406,11 @@ pub fn diff_with_shadow_from(
 pub(super) fn diff_with_shadow_from_occ_spans(
     held: &mut Vec<Instance>, instances: &[Instance], occ_valid: bool, occ_empty_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize, skip_suffix: usize,
+    wide_skipped: &[std::ops::Range<u32>],
     tracked: &mut ConsumerFirstDirty,
     mut flush_span: impl FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, skip_suffix, Some(tracked), &mut flush_span)
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, skip_suffix, wide_skipped, Some(tracked), &mut flush_span)
 }
 
 /// Diffs `instances` against a live `Baseline::Shadow` with zero block hashing, writing exact
@@ -418,6 +445,7 @@ fn diff_shadow_spans_from(
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
     skip_suffix: usize,
+    wide_skipped: &[std::ops::Range<u32>],
     mut tracked: Option<&mut ConsumerFirstDirty>,
     flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
@@ -467,7 +495,7 @@ fn diff_shadow_spans_from(
             .rfind(|&i| { *compared += 1; !same(&instances[i..=i], &held[i..=i]) })
             .map_or(first + 1, |i| i + 1);
         note_first_changed(first, prev_len, held, instances, &mut outcome, &mut keep_empty_occ);
-        join_shadow_span(held, instances, &mut open, first..last, scopes, &mut outcome, compared, tracked.as_deref_mut(), flush_span);
+        join_shadow_span(held, instances, &mut open, first..last, wide_skipped, scopes, &mut outcome, compared, tracked.as_deref_mut(), flush_span);
     };
 
     if prefix < scan_end {
@@ -488,7 +516,7 @@ fn diff_shadow_spans_from(
     }
     held.resize(instances.len(), Instance::zeroed());
     if instances.len() > shared {
-        join_shadow_span(held, instances, &mut open, shared..instances.len(), scopes, &mut outcome, &mut compared, tracked.as_deref_mut(), flush_span);
+        join_shadow_span(held, instances, &mut open, shared..instances.len(), wide_skipped, scopes, &mut outcome, &mut compared, tracked.as_deref_mut(), flush_span);
     }
     if let Some(span) = open {
         write_shadow_span(held, instances, span, scopes, &mut outcome, &mut compared, tracked, flush_span);
@@ -593,6 +621,7 @@ fn join_shadow_span(
     instances: &[Instance],
     open: &mut Option<std::ops::Range<usize>>,
     span: std::ops::Range<usize>,
+    wide_skipped: &[std::ops::Range<u32>],
     scopes: &[(u32, u32)],
     outcome: &mut DiffOutcome,
     compared: &mut u64,
@@ -600,7 +629,9 @@ fn join_shadow_span(
     flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) {
     match open {
-        Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
+        Some(o) if should_coalesce_shadow_span(o, &span, wide_skipped) => {
+            o.end = o.end.max(span.end);
+        }
         _ => {
             if let Some(o) = open.replace(span) {
                 write_shadow_span(held, instances, o, scopes, outcome, compared, tracked, flush_span);
@@ -636,5 +667,5 @@ pub(super) fn diff_shadow_with_occ(
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, 0, None, &mut |_, _| {})
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, 0, &[], None, &mut |_, _| {})
 }

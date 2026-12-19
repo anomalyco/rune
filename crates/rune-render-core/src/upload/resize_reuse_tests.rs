@@ -338,6 +338,7 @@ fn root_quad_resize_preserves_batch_from_and_bounded_occlusion() {
         Some(&scopes),
         0,
         0,
+        &[],
         &mut tracked,
         |_, _| {},
     );
@@ -364,6 +365,7 @@ fn root_quad_resize_preserves_batch_from_and_bounded_occlusion() {
         Some(&scopes),
         0,
         0,
+        &[],
         &mut tracked_occ,
         |_, _| {},
     );
