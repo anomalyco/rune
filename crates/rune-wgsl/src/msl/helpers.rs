@@ -292,6 +292,9 @@ pub(super) fn builtin_attr_name(attrs: &[Attribute]) -> Option<&str> {
     })
 }
 
+/// Maps a validated WGSL `@builtin(...)` name to its trailing MSL attribute.
+///
+/// Keep this list in sync with `check::io::validate_builtin_name`.
 pub(super) fn msl_builtin_attr(b: &str) -> &'static str {
     match b {
         "position" => " [[position]]",
@@ -306,6 +309,7 @@ pub(super) fn msl_builtin_attr(b: &str) -> &'static str {
         "workgroup_id" => " [[threadgroup_position_in_grid]]",
         "local_invocation_index" => " [[thread_index_in_threadgroup]]",
         "num_workgroups" => " [[threadgroups_per_grid]]",
+        // Unreachable for modules returned by `check::validate_module`.
         _ => "",
     }
 }

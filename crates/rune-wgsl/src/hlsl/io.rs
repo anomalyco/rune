@@ -297,6 +297,8 @@ pub(super) fn hlsl_field_semantic(binding: &FieldBinding, io_kind: Option<IoKind
             "local_invocation_id" => " : SV_GroupThreadID".to_owned(),
             "workgroup_id" => " : SV_GroupID".to_owned(),
             "local_invocation_index" => " : SV_GroupIndex".to_owned(),
+            // `num_workgroups` has no HLSL SM 5.1 semantic; all other unsupported `@builtin`
+            // names are rejected during `check::validate_module`.
             _ => String::new(),
         },
         FieldBinding::Location { location, blend_src } => match (io_kind, blend_src) {

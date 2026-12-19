@@ -12,6 +12,8 @@ mod enable;
 mod enable_tests;
 mod eval;
 mod io;
+#[cfg(test)]
+mod io_tests;
 mod matrix;
 mod ops;
 mod order;
@@ -446,6 +448,7 @@ pub fn validate_module(
             validate_frag_depth(&ctx, f, Some(&ep))?;
             entry_points.push(ep);
         } else {
+            io::validate_helper_builtins(f)?;
             validate_frag_depth(&ctx, f, None)?;
         }
     }

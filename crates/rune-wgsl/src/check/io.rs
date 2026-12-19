@@ -1,4 +1,4 @@
-//! Validation and reflection helpers for WGSL `@interpolate`, `@invariant`, and entry-point I/O.
+//! Validation and reflection helpers for WGSL `@builtin`, `@interpolate`, `@invariant`, and entry-point I/O.
 //!
 //! [`FieldBinding`] keeps its existing variant shapes (`Location { location, blend_src }` and
 //! `Builtin(String)`) so downstream backends and callers stay source-compatible; interpolation,
@@ -207,6 +207,62 @@ pub(super) fn parse_io_attrs(
     Ok(out)
 }
 
+fn validate_builtin_name(name: &str, span: Span) -> Result<(), WgslError> {
+    match name {
+        "vertex_index"
+        | "instance_index"
+        | "position"
+        | "front_facing"
+        | "frag_depth"
+        | "sample_index"
+        | "sample_mask"
+        | "local_invocation_id"
+        | "local_invocation_index"
+        | "global_invocation_id"
+        | "workgroup_id"
+        | "num_workgroups" => Ok(()),
+        "subgroup_size" | "subgroup_invocation_id" | "subgroup_id" | "num_subgroups" => {
+            Err(WgslError::at(
+                span,
+                format!(
+                    "unsupported @builtin value '{name}': subgroup built-ins are not yet \
+                     implemented in `rune-wgsl`"
+                ),
+            ))
+        }
+        other => Err(WgslError::at(span, format!("unknown @builtin value '{other}'"))),
+    }
+}
+
+fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<String>, WgslError> {
+    let mut found: Option<String> = None;
+    for attr in attrs {
+        if attr.name != "builtin" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(WgslError::at(attr.span, "duplicate @builtin attribute"));
+        }
+        let [arg] = attr.args.as_slice() else {
+            return Err(WgslError::at(attr.span, "@builtin requires exactly 1 argument"));
+        };
+        let name = attr_arg_ident(arg)
+            .ok_or_else(|| WgslError::at(attr.span, "@builtin argument must be an identifier"))?;
+        validate_builtin_name(name, attr.span)?;
+        found = Some(name.to_owned());
+    }
+    Ok(found)
+}
+
+/// Validates any `@builtin(...)` attributes on non-entry-point function parameters or return types.
+pub(super) fn validate_helper_builtins(f: &FnDecl) -> Result<(), WgslError> {
+    for p in &f.params {
+        drop(parse_builtin_attr(&p.attrs)?);
+    }
+    drop(parse_builtin_attr(&f.return_attrs)?);
+    Ok(())
+}
+
 /// Resolves `@location` / `@blend_src` / `@builtin` plus `@interpolate` / `@invariant` on an I/O item.
 pub(super) fn resolve_io_item(
     ctx: &CheckCtx,
@@ -218,10 +274,15 @@ pub(super) fn resolve_io_item(
     if blend_src.is_some() && !ctx.dual_enabled {
         return Err(WgslError::at(span, "@blend_src requires `enable dual_source_blending;`"));
     }
-    let binding = if let Some(location) = ctx.attr_u32(attrs, "location")? {
-        Some(FieldBinding::Location { location, blend_src })
-    } else {
-        ctx.attr_ident(attrs, "builtin").map(FieldBinding::Builtin)
+    let location = ctx.attr_u32(attrs, "location")?;
+    let builtin = parse_builtin_attr(attrs)?;
+    let binding = match (location, builtin) {
+        (Some(_), Some(_)) => {
+            return Err(WgslError::at(span, "cannot combine @location and @builtin attributes"));
+        }
+        (Some(location), None) => Some(FieldBinding::Location { location, blend_src }),
+        (None, Some(name)) => Some(FieldBinding::Builtin(name)),
+        (None, None) => None,
     };
     let io = parse_io_attrs(attrs, binding.as_ref(), ty)?;
     Ok((binding, io))
