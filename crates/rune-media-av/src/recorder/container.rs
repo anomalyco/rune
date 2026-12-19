@@ -3,9 +3,189 @@
 
 #![cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use super::RecorderError;
+use std::collections::hash_map::RandomState;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::hash::BuildHasher as _;
+use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Unlinks a uniquely created staged sibling file on drop unless disarmed after commit.
+struct TempGuard(Option<PathBuf>);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.0.take() {
+            std::fs::remove_file(tmp).ok();
+        }
+    }
+}
+
+/// Writable output file, either opened directly at its destination (`private == false`) or staged
+/// in a freshly created sibling file and atomically renamed into place on [`finish`](Self::finish)
+/// (`private == true`).
+///
+/// For `private == true`, the staged file is opened with `OpenOptions::create_new(true)` (and mode
+/// `0o600` on Unix via `OpenOptionsExt::mode`) under a unique per-process, per-sequence,
+/// randomized sibling name in the destination's parent directory. Because the destination is never
+/// opened with `create(true).truncate(true)`, existing files are never truncated in place,
+/// pre-existing symlinks are never followed (atomic rename replaces the symlink entry itself), and
+/// readers already holding an open file descriptor to a prior file continue seeing only the old
+/// inode rather than new private audio. Dropping an unfinished private `OutputFile` removes only
+/// the temporary sibling file it created, leaving the destination untouched.
+pub(crate) struct OutputFile {
+    // Declared before `staged` so the OS handle closes before `TempGuard` unlinks `tmp` (required
+    // on Windows).
+    file: File,
+    staged: Option<(TempGuard, PathBuf)>,
+}
+
+impl OutputFile {
+    /// Opens `path` for writing directly, or allocates a unique staged sibling file when `private`
+    /// is `true` (see [`OutputFile`] for the exact privacy and atomicity guarantees).
+    pub(crate) fn create(path: &Path, private: bool) -> io::Result<Self> {
+        if !private {
+            let file = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+            return Ok(Self { file, staged: None });
+        }
+        let (tmp, file) = create_unique_private_temp(path)?;
+        Ok(Self { file, staged: Some((TempGuard(Some(tmp)), path.to_path_buf())) })
+    }
+
+    /// Returns `true` when this output writes to a staged sibling file that is unlinked on drop and
+    /// only replaces the destination path in [`finish`](Self::finish).
+    pub(crate) const fn is_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    /// Closes the file handle and, for staged private outputs, atomically renames the sibling file
+    /// over the destination path (removing the sibling file if the rename fails). Callers wrapping
+    /// `OutputFile` in a [`BufWriter`] must flush and unwrap it via [`BufWriter::into_inner`] first.
+    pub(crate) fn finish(self) -> io::Result<()> {
+        let Self { file, staged } = self;
+        drop(file);
+        if let Some((mut guard, dest)) = staged
+            && let Some(tmp) = guard.0.take()
+            && let Err(err) = rune_core::fs::rename_replace(&tmp, &dest)
+        {
+            std::fs::remove_file(&tmp).ok();
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Write for OutputFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.file.write_all(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for OutputFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+fn create_unique_private_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    let Some(name) = path.file_name() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "output path must name a file"));
+    };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+
+    #[cfg(not(target_os = "wasi"))]
+    let pid = std::process::id();
+    #[cfg(target_os = "wasi")]
+    let pid = 0u32;
+
+    let mut opts = OpenOptions::new();
+    // `create_new(true)` passes `O_CREAT | O_EXCL` on Unix (never follows symlinks, even dangling)
+    // and `CREATE_NEW` on Windows, failing with `AlreadyExists` on any collision.
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let nonce = RandomState::new().hash_one(seq);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        drop(write!(tmp_name, ".{pid}.{seq}.{nonce:016x}.tmp"));
+        let tmp = match parent {
+            Some(dir) => dir.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "couldn't allocate unique private temp file"))
+}
+
+/// Backing writer for seekable container sinks: either a buffered file or an in-memory buffer.
+enum SinkWriter {
+    File(BufWriter<OutputFile>),
+    Memory(Cursor<Vec<u8>>),
+}
+
+impl SinkWriter {
+    fn is_staged(&self) -> bool {
+        match self {
+            Self::File(w) => w.get_ref().is_staged(),
+            Self::Memory(_) => false,
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::File(w) => w.write_all(buf),
+            Self::Memory(c) => c.write_all(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::File(w) => w.flush(),
+            Self::Memory(c) => c.flush(),
+        }
+    }
+
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(w) => w.seek(pos),
+            Self::Memory(c) => c.seek(pos),
+        }
+    }
+
+    fn finish(self) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            Self::File(w) => {
+                w.into_inner().map_err(io::IntoInnerError::into_error)?.finish()?;
+                Ok(None)
+            }
+            Self::Memory(c) => Ok(Some(c.into_inner())),
+        }
+    }
+}
 
 /// Standard Opus native clock rate (48 kHz) used for WebM/Opus streams.
 #[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
@@ -27,10 +207,16 @@ const EBML_UNKNOWN_SIZE_8: [u8; 8] = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 
 /// Streaming audio encoder/muxer sink driven by the cross-platform PCM recorder loop.
 #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 pub(crate) trait AudioSink {
+    /// Returns `true` when the sink writes to a staged sibling file that is unlinked on drop and
+    /// only replaces the destination path in [`finish`](Self::finish).
+    fn is_staged(&self) -> bool {
+        false
+    }
     /// Accepts a chunk of interleaved `f32` samples in `-1.0..=1.0`.
-    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), String>;
-    /// Flushes remaining buffered audio and finalizes container headers/indices.
-    fn finish(self: Box<Self>) -> Result<(), String>;
+    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), RecorderError>;
+    /// Flushes remaining buffered audio and finalizes container headers/indices, returning
+    /// `Some(bytes)` for in-memory sinks and `None` for file-backed sinks.
+    fn finish(self: Box<Self>) -> Result<Option<Vec<u8>>, RecorderError>;
 }
 
 /// Builds a 44-byte canonical RIFF/WAVE header for 16-bit signed little-endian PCM.
@@ -62,11 +248,11 @@ pub(crate) fn f32_to_i16(sample: f32) -> i16 {
     (clamped * 32_767.0).round() as i16
 }
 
-/// Streaming 16-bit signed little-endian PCM WAV file writer that patches its RIFF/data sizes on
-/// [`AudioSink::finish`].
+/// Streaming 16-bit signed little-endian PCM WAV writer (file or in-memory buffer) that patches
+/// its RIFF/data sizes on [`AudioSink::finish`].
 #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 pub(crate) struct WavFileWriter {
-    writer: BufWriter<File>,
+    writer: SinkWriter,
     sample_rate: u32,
     channels: u16,
     data_bytes: u64,
@@ -75,11 +261,24 @@ pub(crate) struct WavFileWriter {
 
 #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 impl WavFileWriter {
-    /// Creates `path` and writes an initial 44-byte WAV header.
-    pub(crate) fn create(path: &Path, sample_rate: u32, channels: u16) -> Result<Self, String> {
-        let fail = |e: std::io::Error| format!("couldn't write {}: {e}", path.display());
-        let file = File::create(path).map_err(fail)?;
-        let mut writer = BufWriter::new(file);
+    /// Creates `path` with the process default permissions and writes an initial 44-byte WAV header.
+    #[cfg(test)]
+    pub(crate) fn create(path: &Path, sample_rate: u32, channels: u16) -> Result<Self, RecorderError> {
+        Self::create_with_privacy(path, sample_rate, channels, false)
+    }
+
+    /// Opens `path` (staging in a unique `create_new` sibling file with mode `0o600` on Unix and
+    /// atomically renaming on [`finalize`](Self::finalize) when `private_file` is `true`) and writes
+    /// an initial 44-byte WAV header.
+    pub(crate) fn create_with_privacy(
+        path: &Path,
+        sample_rate: u32,
+        channels: u16,
+        private_file: bool,
+    ) -> Result<Self, RecorderError> {
+        let fail = |e: io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
+        let file = OutputFile::create(path, private_file).map_err(fail)?;
+        let mut writer = SinkWriter::File(BufWriter::new(file));
         writer.write_all(&wav_header(sample_rate, channels, 0)).map_err(fail)?;
         writer.flush().map_err(fail)?;
         Ok(Self {
@@ -91,27 +290,44 @@ impl WavFileWriter {
         })
     }
 
+    /// Creates an in-memory WAV writer seeded with a 44-byte header (zero filesystem access).
+    pub(crate) fn create_memory(sample_rate: u32, channels: u16) -> Self {
+        let mut buf = Vec::with_capacity(44);
+        buf.extend_from_slice(&wav_header(sample_rate, channels, 0));
+        let mut cursor = Cursor::new(buf);
+        cursor.set_position(44);
+        Self {
+            writer: SinkWriter::Memory(cursor),
+            sample_rate,
+            channels: channels.max(1),
+            data_bytes: 0,
+            scratch: Vec::new(),
+        }
+    }
+
     /// Finalizes the RIFF and `data` chunk sizes in place.
-    pub(crate) fn finalize(mut self) -> Result<(), String> {
-        let fail = |e: std::io::Error| format!("couldn't finalize WAV recording: {e}");
-        self.writer.flush().map_err(fail)?;
-        let mut file = self.writer.into_inner().map_err(|e| format!("couldn't flush WAV recording: {}", e.error()))?;
+    pub(crate) fn finalize(mut self) -> Result<Option<Vec<u8>>, RecorderError> {
+        let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't finalize WAV recording: {e}"));
         let data_u32 = u32::try_from(self.data_bytes).unwrap_or(u32::MAX - 36);
-        file.seek(SeekFrom::Start(0)).map_err(fail)?;
-        file.write_all(&wav_header(self.sample_rate, self.channels, data_u32)).map_err(fail)?;
-        file.flush().map_err(fail)
+        self.writer.seek(SeekFrom::Start(0)).map_err(fail)?;
+        self.writer.write_all(&wav_header(self.sample_rate, self.channels, data_u32)).map_err(fail)?;
+        self.writer.finish().map_err(fail)
     }
 }
 
 #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 impl AudioSink for WavFileWriter {
-    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), String> {
+    fn is_staged(&self) -> bool {
+        self.writer.is_staged()
+    }
+
+    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), RecorderError> {
         if samples.is_empty() {
             return Ok(());
         }
         let added = (samples.len() as u64).saturating_mul(2);
         if self.data_bytes.saturating_add(added) > u64::from(u32::MAX - 36) {
-            return Err("the recording is too long for a WAV file".into());
+            return Err(RecorderError::Io("the recording is too long for a WAV file".into()));
         }
         self.scratch.clear();
         self.scratch.reserve(samples.len() * 2);
@@ -120,12 +336,12 @@ impl AudioSink for WavFileWriter {
         }
         self.writer
             .write_all(&self.scratch)
-            .map_err(|e| format!("couldn't write WAV audio data: {e}"))?;
+            .map_err(|e| RecorderError::Io(format!("couldn't write WAV audio data: {e}")))?;
         self.data_bytes += added;
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> Result<(), String> {
+    fn finish(self: Box<Self>) -> Result<Option<Vec<u8>>, RecorderError> {
         (*self).finalize()
     }
 }
@@ -229,13 +445,13 @@ fn build_tracks_element(channels: u16, sample_rate: u32, pre_skip: u16) -> Vec<u
     tracks
 }
 
-/// Pure-Rust WebM/EBML audio container writer for Opus packets (`A_OPUS`).
+/// Pure-Rust WebM/EBML audio container writer (file or in-memory buffer) for Opus packets (`A_OPUS`).
 ///
 /// Writes a valid EBML header, `Segment`, `Info` (with patchable `Duration`), `Tracks`
 /// (`A_OPUS` + 19-byte `OpusHead`), and 5-second `Cluster`s of keyframe `SimpleBlock`s.
 #[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 pub(crate) struct WebmFileWriter {
-    writer: BufWriter<File>,
+    writer: SinkWriter,
     segment_size_pos: u64,
     segment_data_start: u64,
     duration_value_pos: u64,
@@ -248,16 +464,50 @@ pub(crate) struct WebmFileWriter {
 
 #[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 impl WebmFileWriter {
-    /// Creates `path` and writes the WebM EBML header, `Segment`, `Info`, and `Tracks`.
+    /// Creates `path` with default permissions and writes the WebM EBML header, `Segment`,
+    /// `Info`, and `Tracks`.
+    #[cfg(test)]
     pub(crate) fn create(
         path: &Path,
         input_sample_rate: u32,
         channels: u16,
         pre_skip: u16,
-    ) -> Result<Self, String> {
-        let fail = |e: std::io::Error| format!("couldn't write {}: {e}", path.display());
-        let file = File::create(path).map_err(fail)?;
-        let mut writer = BufWriter::new(file);
+    ) -> Result<Self, RecorderError> {
+        Self::create_with_privacy(path, input_sample_rate, channels, pre_skip, false)
+    }
+
+    /// Opens `path` (staging in a unique `create_new` sibling file with mode `0o600` on Unix and
+    /// atomically renaming on [`finalize`](Self::finalize) when `private_file` is `true`) and writes
+    /// the WebM EBML header, `Segment`, `Info`, and `Tracks`.
+    pub(crate) fn create_with_privacy(
+        path: &Path,
+        input_sample_rate: u32,
+        channels: u16,
+        pre_skip: u16,
+        private_file: bool,
+    ) -> Result<Self, RecorderError> {
+        let fail = |e: io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
+        let file = OutputFile::create(path, private_file).map_err(fail)?;
+        Self::init(SinkWriter::File(BufWriter::new(file)), input_sample_rate, channels, pre_skip, fail)
+    }
+
+    /// Creates an in-memory WebM container writer (zero filesystem access).
+    pub(crate) fn create_memory(
+        input_sample_rate: u32,
+        channels: u16,
+        pre_skip: u16,
+    ) -> Result<Self, RecorderError> {
+        let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't write WebM buffer: {e}"));
+        Self::init(SinkWriter::Memory(Cursor::new(Vec::new())), input_sample_rate, channels, pre_skip, fail)
+    }
+
+    fn init(
+        mut writer: SinkWriter,
+        input_sample_rate: u32,
+        channels: u16,
+        pre_skip: u16,
+        fail: impl Fn(std::io::Error) -> RecorderError + Copy,
+    ) -> Result<Self, RecorderError> {
 
         let ebml = build_ebml_header();
         writer.write_all(&ebml).map_err(fail)?;
@@ -306,7 +556,7 @@ impl WebmFileWriter {
     }
 
     /// Appends one encoded Opus packet at presentation timestamp `timestamp_ms` (in milliseconds).
-    pub(crate) fn write_packet(&mut self, timestamp_ms: u64, packet: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_packet(&mut self, timestamp_ms: u64, packet: &[u8]) -> Result<(), RecorderError> {
         if packet.is_empty() {
             return Ok(());
         }
@@ -332,13 +582,13 @@ impl WebmFileWriter {
 
         self.writer
             .write_all(&self.packet_buf)
-            .map_err(|e| format!("couldn't write WebM packet: {e}"))?;
+            .map_err(|e| RecorderError::Io(format!("couldn't write WebM packet: {e}")))?;
         self.bytes_written += self.packet_buf.len() as u64;
         Ok(())
     }
 
-    fn open_cluster(&mut self, base_ms: u64) -> Result<(), String> {
-        let fail = |e: std::io::Error| format!("couldn't write WebM cluster: {e}");
+    fn open_cluster(&mut self, base_ms: u64) -> Result<(), RecorderError> {
+        let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't write WebM cluster: {e}"));
         self.writer.write_all(&[0x1F, 0x43, 0xB6, 0x75]).map_err(fail)?;
         self.bytes_written += 4;
         let size_pos = self.bytes_written;
@@ -357,35 +607,40 @@ impl WebmFileWriter {
         Ok(())
     }
 
-    fn close_cluster(&mut self) -> Result<(), String> {
+    fn close_cluster(&mut self) -> Result<(), RecorderError> {
         let Some(size_pos) = self.cluster_size_pos.take() else {
             return Ok(());
         };
-        let fail = |e: std::io::Error| format!("couldn't patch WebM cluster size: {e}");
+        let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't patch WebM cluster size: {e}"));
         let cluster_bytes = self.bytes_written.saturating_sub(self.cluster_data_start);
         self.writer.flush().map_err(fail)?;
-        let file = self.writer.get_mut();
-        file.seek(SeekFrom::Start(size_pos)).map_err(fail)?;
-        file.write_all(&encode_vint_fixed_8(cluster_bytes)).map_err(fail)?;
-        file.seek(SeekFrom::Start(self.bytes_written)).map_err(fail)?;
+        self.writer.seek(SeekFrom::Start(size_pos)).map_err(fail)?;
+        self.writer.write_all(&encode_vint_fixed_8(cluster_bytes)).map_err(fail)?;
+        self.writer.seek(SeekFrom::Start(self.bytes_written)).map_err(fail)?;
         Ok(())
     }
 
+    /// Returns `true` when this writer stages into a private sibling file until
+    /// [`finalize`](Self::finalize).
+    #[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"))), allow(dead_code))]
+    pub(crate) fn is_staged(&self) -> bool {
+        self.writer.is_staged()
+    }
+
     /// Closes the active cluster and patches the WebM `Duration` and `Segment` byte length.
-    pub(crate) fn finalize(mut self, duration_ms: f64) -> Result<(), String> {
+    pub(crate) fn finalize(mut self, duration_ms: f64) -> Result<Option<Vec<u8>>, RecorderError> {
         self.close_cluster()?;
-        let fail = |e: std::io::Error| format!("couldn't finalize WebM recording: {e}");
+        let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't finalize WebM recording: {e}"));
         self.writer.flush().map_err(fail)?;
-        let mut file = self.writer.into_inner().map_err(|e| format!("couldn't flush WebM recording: {}", e.error()))?;
 
         let duration_ms = if duration_ms.is_finite() && duration_ms >= 0.0 { duration_ms } else { 0.0 };
-        file.seek(SeekFrom::Start(self.duration_value_pos)).map_err(fail)?;
-        file.write_all(&duration_ms.to_be_bytes()).map_err(fail)?;
+        self.writer.seek(SeekFrom::Start(self.duration_value_pos)).map_err(fail)?;
+        self.writer.write_all(&duration_ms.to_be_bytes()).map_err(fail)?;
 
         let segment_bytes = self.bytes_written.saturating_sub(self.segment_data_start);
-        file.seek(SeekFrom::Start(self.segment_size_pos)).map_err(fail)?;
-        file.write_all(&encode_vint_fixed_8(segment_bytes)).map_err(fail)?;
-        file.flush().map_err(fail)
+        self.writer.seek(SeekFrom::Start(self.segment_size_pos)).map_err(fail)?;
+        self.writer.write_all(&encode_vint_fixed_8(segment_bytes)).map_err(fail)?;
+        self.writer.finish().map_err(fail)
     }
 }
 

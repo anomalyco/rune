@@ -136,7 +136,7 @@ fn parse_wav_confines_extensible_header_to_fmt_chunk_and_sanitizes_nonfinite_sam
     assert_eq!((0..4).map(|i| nonfinite.sample(i)).collect::<Vec<_>>(), vec![0.0, 0.0, 0.0, 0.5]);
 
     let path = std::env::temp_dir().join(format!("rune-fake-wav-nonfinite-{}.wav", std::process::id()));
-    write_wav(&path, &nonfinite, 4).unwrap();
+    write_wav(&path, &nonfinite, 4, false).unwrap();
     let (rate, written) = read_wav(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert_eq!(rate, 8_000);

@@ -872,7 +872,7 @@ pub use rune_media_av::{
     MediaStream, MicPermission, MixerConfig, MixerError, MixerEvent, MixerEventKind,
     MultiTrackMixer, NeighborWindow, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,
     PlayerState, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
-    RecorderConfig, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
+    RecorderConfig, RecorderError, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
     SeekReceipt, ShuttleConfig, ShuttleEffect, ShuttleEffects, ShuttleEvent, ShuttleRate,
     ShuttleState, ShuttleTransport, SoloMode, StreamingPcmRing, StripBatchStats, StripCancelToken,
     StripSampleCallback, StripSampleEvent, StripScopeId, Thumbnail, ThumbnailAssetId,

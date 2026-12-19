@@ -3,7 +3,7 @@
 //! `AnalyserNode` metering and clean track/listener teardown through `js_sys::Reflect` so zero
 //! unstable `web-sys` features are required.
 
-use super::{MicPermission, RecordFormat};
+use super::{MicPermission, RecordFormat, RecorderError};
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 mod session;
@@ -46,6 +46,20 @@ pub(super) fn classify_get_user_media_error(name: &str, message: &str) -> String
     }
 }
 
+/// Maps a rejected `getUserMedia` DOMException `name` and `message` to a typed [`RecorderError`].
+pub(super) fn classify_get_user_media_recorder_error(name: &str, message: &str) -> RecorderError {
+    let msg = classify_get_user_media_error(name, message);
+    match name.trim() {
+        "NotAllowedError" | "PermissionDeniedError" | "SecurityError" => {
+            RecorderError::PermissionDenied(msg)
+        }
+        "NotFoundError" | "DevicesNotFoundError" | "OverconstrainedError" => {
+            RecorderError::DeviceNotFound(msg)
+        }
+        _ => RecorderError::Backend(msg),
+    }
+}
+
 /// Computes `(peak_amplitude, mean_square)` from a time-domain float slice (such as
 /// `AnalyserNode.getFloatTimeDomainData`).
 pub(super) fn compute_time_domain_rms_peak(samples: &[f32]) -> (f64, f64) {
@@ -71,9 +85,9 @@ mod dom {
         get_media_devices, get_media_recorder_ctor, is_mime_supported, js_error_name_and_message,
         recorder_state_str, retire_later, start_analyser_meter, stop_tracks,
     };
-    use super::{classify_get_user_media_error, map_permission_state, select_web_mime_type};
+    use super::{classify_get_user_media_recorder_error, map_permission_state, select_web_mime_type};
     use crate::recorder::control::{StopOutcome, StoppedDevice};
-    use crate::recorder::{MicPermission, Options, Shared};
+    use crate::recorder::{MicPermission, Options, RecorderError, Shared};
     use rune_core::machine::Attempt;
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
@@ -149,13 +163,20 @@ mod dom {
         match disposition {
             Some(StopDisposition::Stop { shared, attempt }) => {
                 if let Some(shared) = shared.upgrade() {
-                    let result = blob_result.map(|url| StoppedDevice { duration, path: Some(url) });
+                    let result = blob_result
+                        .map(|url| StoppedDevice { duration, path: Some(url), bytes: None })
+                        .map_err(RecorderError::Backend);
                     shared.stopped(attempt, result);
                 }
             }
             Some(StopDisposition::Interrupted { shared, attempt, reason }) => {
                 if let Some(shared) = shared.upgrade() {
-                    shared.interrupted_with_path(attempt, reason, duration, blob_result.ok());
+                    shared.interrupted_with_path(
+                        attempt,
+                        RecorderError::DeviceLost(reason),
+                        duration,
+                        blob_result.ok(),
+                    );
                 }
             }
             None => {}
@@ -272,9 +293,9 @@ mod dom {
     // SAFETY: Browser `wasm32` without `atomics` runs single-threaded on the main thread.
     unsafe impl Send for Session {}
 
-    pub(crate) fn preflight() -> Result<(), String> {
-        let (window, _, _) = get_media_devices()?;
-        get_media_recorder_ctor(&window)?;
+    pub(crate) fn preflight() -> Result<(), RecorderError> {
+        let (window, _, _) = get_media_devices().map_err(RecorderError::Unsupported)?;
+        get_media_recorder_ctor(&window).map_err(RecorderError::Unsupported)?;
         Ok(())
     }
 
@@ -349,11 +370,21 @@ mod dom {
     pub(crate) fn start(
         shared: &Arc<Shared>,
         attempt: Attempt,
-        _path: &Path,
+        path: Option<&Path>,
         opts: &Options,
-    ) -> Result<Session, String> {
-        let (window, media_devices, get_user_media) = get_media_devices()?;
-        let media_recorder_ctor = get_media_recorder_ctor(&window)?;
+    ) -> Result<Session, RecorderError> {
+        if path.is_none() {
+            return Err(RecorderError::Unsupported(
+                "in-memory recording isn't supported on web; use Recorder::to_file".into(),
+            ));
+        }
+        if opts.max_duration.is_some() {
+            return Err(RecorderError::Unsupported(
+                "max_duration isn't supported on web; browser MediaRecorder does not expose sample-exact duration caps".into(),
+            ));
+        }
+        let (window, media_devices, get_user_media) = get_media_devices().map_err(RecorderError::Unsupported)?;
+        let media_recorder_ctor = get_media_recorder_ctor(&window).map_err(RecorderError::Unsupported)?;
 
         let chosen_mime = select_web_mime_type(opts.format, |mime| {
             is_mime_supported(&media_recorder_ctor, mime)
@@ -377,10 +408,10 @@ mod dom {
             .call1(&media_devices, &constraints)
             .map_err(|e| {
                 let (name, msg) = js_error_name_and_message(&e);
-                classify_get_user_media_error(&name, &msg)
+                classify_get_user_media_recorder_error(&name, &msg)
             })?
             .dyn_into::<js_sys::Promise>()
-            .map_err(|_| "getUserMedia did not return a Promise".to_owned())?;
+            .map_err(|_| RecorderError::Backend("getUserMedia did not return a Promise".to_owned()))?;
 
         let inner = Rc::new(RefCell::new(WebSessionInner::new(fallback_mime)));
         let inner_weak = Rc::downgrade(&inner);
@@ -396,7 +427,7 @@ mod dom {
                         store_permission(MicPermission::Denied);
                     }
                     if let Some(shared) = weak.upgrade() {
-                        shared.failed(attempt, classify_get_user_media_error(&name, &msg));
+                        shared.failed(attempt, classify_get_user_media_recorder_error(&name, &msg));
                     }
                     return;
                 }
@@ -415,7 +446,7 @@ mod dom {
             let Some(window) = web_sys::window() else {
                 stop_tracks(&stream);
                 if let Some(shared) = weak.upgrade() {
-                    shared.failed(attempt, "browser window is unavailable".into());
+                    shared.failed(attempt, RecorderError::Unsupported("browser window is unavailable".into()));
                 }
                 return;
             };
@@ -424,7 +455,7 @@ mod dom {
                 Err(e) => {
                     stop_tracks(&stream);
                     if let Some(shared) = weak.upgrade() {
-                        shared.failed(attempt, e);
+                        shared.failed(attempt, RecorderError::Unsupported(e));
                     }
                     return;
                 }
@@ -448,7 +479,7 @@ mod dom {
                         } else {
                             format!("couldn't create MediaRecorder: {msg}")
                         };
-                        shared.failed(attempt, detail);
+                        shared.failed(attempt, RecorderError::Backend(detail));
                     }
                     return;
                 }
@@ -522,17 +553,27 @@ mod dom {
                     match disposition {
                         Some(StopDisposition::Stop { shared, attempt }) => {
                             if let Some(shared) = shared.upgrade() {
-                                shared.stopped(attempt, Err(reason));
+                                shared.stopped(attempt, Err(RecorderError::Backend(reason)));
                             }
                         }
                         Some(StopDisposition::Interrupted { shared, attempt, reason: orig_reason }) => {
                             if let Some(shared) = shared.upgrade() {
-                                shared.interrupted_with_path(attempt, orig_reason, duration, partial_url);
+                                shared.interrupted_with_path(
+                                    attempt,
+                                    RecorderError::DeviceLost(orig_reason),
+                                    duration,
+                                    partial_url,
+                                );
                             }
                         }
                         None if !was_cancelled => {
                             if let Some(shared) = weak_err.upgrade() {
-                                shared.interrupted_with_path(attempt, reason, duration, partial_url);
+                                shared.interrupted_with_path(
+                                    attempt,
+                                    RecorderError::Backend(reason),
+                                    duration,
+                                    partial_url,
+                                );
                             }
                         }
                         None => {}
@@ -570,7 +611,7 @@ mod dom {
                         if let Some(shared) = weak_end.upgrade() {
                             shared.interrupted_with_path(
                                 attempt,
-                                "the microphone went away".into(),
+                                RecorderError::DeviceLost("the microphone went away".into()),
                                 duration,
                                 url,
                             );
@@ -607,7 +648,7 @@ mod dom {
                 }
                 stop_tracks(&stream);
                 if let Some(shared) = weak.upgrade() {
-                    shared.failed(attempt, "couldn't start MediaRecorder".into());
+                    shared.failed(attempt, RecorderError::Backend("couldn't start MediaRecorder".into()));
                 }
                 return;
             }
@@ -680,7 +721,7 @@ mod dom {
 
     pub(crate) fn stop(shared: &Arc<Shared>, attempt: Attempt, mut session: Session) -> StopOutcome {
         let Some(inner) = session.0.clone() else {
-            return StopOutcome::Ready(Err("the recording already ended".into()));
+            return StopOutcome::Ready(Err(RecorderError::Backend("the recording already ended".into())));
         };
         let disposition = StopDisposition::Stop {
             shared: Arc::downgrade(shared),
@@ -699,7 +740,8 @@ mod dom {
         let guard = &mut *guard;
         let duration = guard.current_elapsed();
         let result = assemble_blob_url(&mut guard.chunks, &guard.mime)
-            .map(|url| StoppedDevice { duration, path: Some(url) });
+            .map(|url| StoppedDevice { duration, path: Some(url), bytes: None })
+            .map_err(RecorderError::Backend);
         StopOutcome::Ready(result)
     }
 

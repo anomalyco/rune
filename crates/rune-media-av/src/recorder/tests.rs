@@ -334,9 +334,9 @@ fn a_stale_failure_leaves_the_current_session() {
         c.phase = Phase::Opening { attempt, session };
         (stale, attempt)
     };
-    rec.shared.failed(stale, "late".into());
+    rec.shared.failed(stale, RecorderError::Backend("late".into()));
     assert!(matches!(rec.shared.ctl.lock().unwrap().phase, Phase::Opening { .. }));
-    rec.shared.failed(attempt, "now".into());
+    rec.shared.failed(attempt, RecorderError::Backend("now".into()));
     assert!(matches!(rec.shared.ctl.lock().unwrap().phase, Phase::Failed(_)));
 }
 
@@ -576,11 +576,11 @@ fn wav_files_parse_formats_and_reject_others() {
 fn the_macos_recorder_builds_without_capturing() {
     let dir = Scratch::new("macos");
     for (name, format) in [("a.m4a", RecordFormat::Aac), ("b.wav", RecordFormat::Wav)] {
-        let opts = Options { format, sample_rate: 44_100, channels: 1, device_id: None, fake: None };
+        let opts = Options::from_config(RecorderConfig::new(format));
         let recorder = macos::make_recorder(&dir.join(name), &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(!recorder.is_recording());
     }
-    let opus_opts = Options { format: RecordFormat::OpusWebM, sample_rate: 44_100, channels: 1, device_id: None, fake: None };
+    let opus_opts = Options::from_config(RecorderConfig::new(RecordFormat::OpusWebM));
     assert!(macos::make_recorder(&dir.join("c.webm"), &opus_opts).is_err());
     assert!(macos::preflight().is_ok(), "an unbundled test binary is attributed to its terminal");
     // Reading the status never prompts.
@@ -632,10 +632,10 @@ fn async_stopped_completion_populates_recording_and_invokes_pending_callback() {
     let blob = PathBuf::from("blob:https://example.test/finalized-onstop");
     rec.shared.stopped(
         attempt,
-        Ok(super::control::StoppedDevice { duration: 0.42, path: Some(blob.clone()) }),
+        Ok(super::control::StoppedDevice { duration: 0.42, path: Some(blob.clone()), bytes: None }),
     );
     assert_eq!(rec.state(), RecorderState::Stopped);
-    let expected = Recording { path: blob, duration: 0.42 };
+    let expected = Recording { path: blob, duration: 0.42, bytes: None };
     assert_eq!(rec.recording(), Some(expected.clone()));
     assert_eq!(got.lock().unwrap().take(), Some(Ok(expected)));
 }
@@ -652,13 +652,13 @@ fn interrupted_with_path_preserves_finalized_blob_url() {
     let blob = PathBuf::from("blob:https://example.test/interrupted-onstop");
     rec.shared.interrupted_with_path(
         attempt,
-        "the microphone went away".into(),
+        RecorderError::DeviceLost("the microphone went away".into()),
         0.75,
         Some(blob.clone()),
     );
     assert_eq!(rec.state(), RecorderState::Interrupted("the microphone went away".into()));
     let saved = rec.stop().unwrap();
-    assert_eq!(saved, Recording { path: blob, duration: 0.75 });
+    assert_eq!(saved, Recording { path: blob, duration: 0.75, bytes: None });
     assert_eq!(rec.recording(), Some(saved));
 }
 
