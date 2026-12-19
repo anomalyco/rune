@@ -772,3 +772,29 @@ fn trimmed_vote_axis_suppresses_stationary_prefix_edge_twins() {
         .expect("8 legitimate movers must win once 9 stationary prefix twins are suppressed");
     assert_eq!(plan.blit.delta(), (0, 40));
 }
+
+#[test]
+fn trimmed_vote_axis_accepts_old_mid_below_min_with_matching_prefix_voter() {
+    let size = (1280u32, 720u32);
+    let bg = mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP);
+    let edge_voter = mk_glyph(20.0, 80.0, 80_000.0, NO_CLIP);
+
+    // Prefix length 2 (`bg`, `edge_voter`), leaving `old_mid.len() == 7 < MIN_SCROLL_VOTES` while
+    // `old.len() == 9 >= MIN_SCROLL_VOTES`. The 8th `new_mid` item matches `edge_voter` at `dy = 40`.
+    let mut old = vec![bg, edge_voter];
+    let mut new = vec![bg, edge_voter, mk_glyph(20.0, 120.0, 80_000.0, NO_CLIP)];
+    for k in 1..8usize {
+        let x = 200.0 + ((k - 1) % 4) as f32 * 300.0;
+        let y = 200.0 + ((k - 1) / 4) as f32 * 400.0;
+        old.push(mk_glyph(x, y, 80_000.0 + k as f32, NO_CLIP));
+        new.push(mk_glyph(x, y + 40.0, 80_000.0 + k as f32, NO_CLIP));
+    }
+
+    let mut s = scroll::ScrollScratch::default();
+    let plan = scroll::plan_scroll(&old, &new, size, &[], 0, None, &mut s)
+        .expect("7 old_mid movers + 1 matching old-prefix voter must reach 8 votes");
+    let ref_plan = scroll::plan_scroll_full_scan_reference(&old, &new, size, &[])
+        .expect("full-scan reference must also accept 7 + 1 votes");
+    assert_eq!(plan.blit.delta(), (0, 40));
+    assert_eq!((plan.blit, plan.draw, plan.present), (ref_plan.blit, ref_plan.draw, ref_plan.present));
+}

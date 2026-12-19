@@ -163,7 +163,7 @@ fn vote_axis(
     #[cfg(any(test, feature = "test-hooks"))]
     { s.vote_axis_calls += 1; }
     let (old_mid, new_mid) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
-    if old_mid.len() < MIN_SCROLL_VOTES as usize || new_mid.len() < MIN_SCROLL_VOTES as usize {
+    if old.len() < MIN_SCROLL_VOTES as usize || new_mid.len() < MIN_SCROLL_VOTES as usize {
         return None;
     }
     s.by_exact.clear();
@@ -180,6 +180,9 @@ fn vote_axis(
     if prefix > 0 || suffix > 0 {
         append_matching_edge_voters(old, prefix, suffix, axis, &mut s.by_exact, &mut s.by_key);
     }
+    // Check `is_empty` (not `< MIN_SCROLL_VOTES`): multiple `new_mid` duplicates can vote against
+    // the same single `old` entry without claiming it, while unrelated edge items were excluded.
+    if s.by_key.is_empty() { return None; }
     rune_core::sort::sort_u64_u32_pairs(&mut s.by_key);
     // Pre-filter oversized buckets in one O(N) compaction pass so every key left in `by_key` has
     // at most `MAX_VOTE_BUCKET` entries, preventing O(N^2) scans.
@@ -320,7 +323,7 @@ pub(super) fn plan_scroll_with_context_and_edges(
     let (prefix, suffix) = edges;
     let shared = old.len().min(new.len());
     if size.0 < 64 || size.1 < 64 || prefix > shared || suffix > shared - prefix
-        || old.len() - prefix - suffix < MIN_SCROLL_VOTES as usize
+        || old.len() < MIN_SCROLL_VOTES as usize
         || new.len() - prefix - suffix < MIN_SCROLL_VOTES as usize
         || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     { return None; }
