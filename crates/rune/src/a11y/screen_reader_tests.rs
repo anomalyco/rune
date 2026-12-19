@@ -133,7 +133,7 @@ fn cx_system_screen_reader_invalidates_only_reading_memos_and_tx_tracks_value() 
     rt.frame(0.0);
     assert_eq!(counts(), (1, 1, 1, 1));
     assert!(!last_seen.load(Ordering::Relaxed));
-    assert!(rt.core().host.system_screen_reader_read);
+    assert!(rt.core().system_screen_reader_read());
 
     // Activating the accessibility tree alone does not imply an OS screen reader.
     rt.a11y_activate("Window");
@@ -151,7 +151,7 @@ fn cx_system_screen_reader_invalidates_only_reading_memos_and_tx_tracks_value() 
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
     assert_eq!(counts(), (1, 1, 1, 1));
-    assert!(rt.core().host.system_screen_reader_read);
+    assert!(rt.core().system_screen_reader_read());
 
     // Flipping `false -> true` dirties the view, updates `Tx` immediately, and rebuilds only
     // memos that read `Cx::system_screen_reader` (leaving the unrelated sibling memo cached).
@@ -169,7 +169,9 @@ fn cx_system_screen_reader_invalidates_only_reading_memos_and_tx_tracks_value() 
     assert!(!rt.stale());
 
     // Isolated retained splice reusing `sr-reg-memo` keeps `system_screen_reader_read` latched.
-    rt.update_retained(|s, _| s.region.invalidate());
+    rt.update_retained(|s, _| {
+        s.region.invalidate();
+    });
     rt.frame(1.0 / 60.0);
     let stats = rt.retained_stats();
     assert_eq!(
@@ -178,7 +180,7 @@ fn cx_system_screen_reader_invalidates_only_reading_memos_and_tx_tracks_value() 
         "unexpected retained fallback: {:?}",
         stats.last_fallback,
     );
-    assert!(rt.core().host.system_screen_reader_read);
+    assert!(rt.core().system_screen_reader_read());
 
     // Pointer press handler observes `Tx::system_screen_reader() == true`.
     rt.pointer_down(30.0, 20.0);
@@ -202,4 +204,108 @@ fn cx_system_screen_reader_invalidates_only_reading_memos_and_tx_tracks_value() 
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.tx_press);
     assert_eq!(counts(), (3, 3, 1, 3));
+}
+
+#[test]
+fn retained_region_splice_latches_and_releases_system_screen_reader() {
+    struct State {
+        region: RetainedRegion,
+        read_sr: bool,
+        views: Arc<AtomicUsize>,
+        panel_builds: Arc<AtomicUsize>,
+        seen: Arc<AtomicBool>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.fetch_add(1, Ordering::Relaxed);
+        let panel = el().key("sr-only-panel").size(160.0, 40.0).retained(
+            &s.region,
+            |s: &State, rcx| {
+                memo("sr-latched", s.read_sr, || {
+                    s.panel_builds.fetch_add(1, Ordering::Relaxed);
+                    let label = if s.read_sr {
+                        let active = rcx.system_screen_reader();
+                        s.seen.store(active, Ordering::Relaxed);
+                        if active { "on" } else { "off" }
+                    } else {
+                        "idle"
+                    };
+                    el().key("sr-body").w_full().h_full().child(text(label).key("sr-lbl"))
+                })
+            },
+        );
+        col().key("root").w_full().h_full().child(panel)
+    }
+
+    let views = Arc::new(AtomicUsize::new(0));
+    let panel_builds = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(AtomicBool::new(false));
+    let mut rt = Runtime::new(
+        State {
+            region: RetainedRegion::new(),
+            read_sr: false,
+            views: Arc::clone(&views),
+            panel_builds: Arc::clone(&panel_builds),
+            seen: Arc::clone(&seen),
+        },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!((views.load(Ordering::Relaxed), panel_builds.load(Ordering::Relaxed)), (1, 1));
+    assert!(!rt.core().system_screen_reader_read());
+
+    // Non-reading retained region stays clean on flip.
+    rt.set_system_screen_reader(true);
+    assert!(!rt.stale());
+    rt.frame(1.0 / 60.0);
+    assert_eq!((views.load(Ordering::Relaxed), panel_builds.load(Ordering::Relaxed)), (1, 1));
+
+    // Retained-only splice starts reading -> latches per-region without tainting base view flag.
+    rt.update_retained(|s, tx| {
+        s.read_sr = true;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(2.0 / 60.0);
+    assert_eq!((views.load(Ordering::Relaxed), panel_builds.load(Ordering::Relaxed)), (1, 2));
+    assert_eq!((rt.retained_stats().splices, rt.retained_stats().fallbacks), (1, 0));
+    assert!(seen.load(Ordering::Relaxed));
+    assert!(rt.core().system_screen_reader_read());
+    assert!(!rt.core().host.system_screen_reader_read);
+
+    // Reusing the memo inside an isolated splice keeps the per-region read latched via replay.
+    rt.update_retained(|s, tx| {
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(3.0 / 60.0);
+    assert_eq!((views.load(Ordering::Relaxed), panel_builds.load(Ordering::Relaxed)), (1, 2));
+    assert_eq!((rt.retained_stats().splices, rt.retained_stats().fallbacks), (2, 0));
+    assert!(rt.core().system_screen_reader_read());
+
+    // Flip now dirties and rebuilds so the region observes `false`.
+    rt.set_system_screen_reader(false);
+    assert!(rt.stale());
+    rt.frame(4.0 / 60.0);
+    assert_eq!((views.load(Ordering::Relaxed), panel_builds.load(Ordering::Relaxed)), (2, 3));
+    assert!(!seen.load(Ordering::Relaxed));
+
+    // Retained-only splice stops reading -> releases subscription immediately.
+    rt.update_retained(|s, tx| {
+        s.read_sr = false;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(5.0 / 60.0);
+    assert_eq!((views.load(Ordering::Relaxed), panel_builds.load(Ordering::Relaxed)), (2, 4));
+    assert_eq!((rt.retained_stats().splices, rt.retained_stats().fallbacks), (3, 0));
+    assert!(!rt.core().system_screen_reader_read());
+
+    // Subsequent flip leaves the non-reading view clean.
+    rt.set_system_screen_reader(true);
+    assert!(!rt.stale());
+    rt.frame(6.0 / 60.0);
+    assert_eq!((views.load(Ordering::Relaxed), panel_builds.load(Ordering::Relaxed)), (2, 4));
 }

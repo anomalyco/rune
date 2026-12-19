@@ -149,7 +149,6 @@ impl Measurement<'_> {
         let mut extra_shader_reads = Vec::new();
         let mut extra_network_read = false;
         let mut extra_shortcuts_inhibit_read = false;
-        let mut extra_system_screen_reader_read = false;
         let mut extra_layout_reads = layout_read::LayoutReads::new();
         #[cfg(any(test, feature = "test-helpers"))]
         let mut built_order = Vec::with_capacity(plans.len());
@@ -207,6 +206,7 @@ impl Measurement<'_> {
                     plan.region_reads = crate::memo::RetainedRegionReads {
                         window_size: child_cx.window_size_read.get(),
                         window_focused: child_cx.window_focused_read.get(),
+                        system_screen_reader: child_cx.system_screen_reader_read.get(),
                         clock_generation: child_cx.clock_generation_read.get(),
                         wall_wake: child_cx.wall_wake.get(),
                     }
@@ -217,7 +217,6 @@ impl Measurement<'_> {
                     }
                     extra_network_read |= child_cx.network_status_read.get();
                     extra_shortcuts_inhibit_read |= child_cx.shortcuts_inhibit_status_read.get();
-                    extra_system_screen_reader_read |= child_cx.system_screen_reader_read.get();
                     for read in child_cx.layout_reads.into_inner() {
                         layout_read::note_read_at(
                             &mut extra_layout_reads,
@@ -329,7 +328,6 @@ impl Measurement<'_> {
         }
         self.network_status_read |= extra_network_read || replayed.network_status;
         self.shortcuts_inhibit_status_read |= extra_shortcuts_inhibit_read || replayed.shortcuts_inhibit_status;
-        self.system_screen_reader_read |= extra_system_screen_reader_read || replayed.system_screen_reader;
         for read in extra_layout_reads.into_iter().chain(replayed.layout) {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -739,7 +737,7 @@ impl Measurement<'_> {
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
             shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
-            system_screen_reader_read: Some(self.system_screen_reader_read),
+            system_screen_reader_read: None,
             clock_generation_read: None,
             view_wall_wake: None,
             app_drag_read: None,

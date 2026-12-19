@@ -657,7 +657,7 @@ fn end_recording(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub struct RetainedRegionReads {
     pub window_size: crate::runtime::WindowSizeRead,
-    #[doc(hidden)] pub window_focused: bool,
+    #[doc(hidden)] pub window_focused: bool, #[doc(hidden)] pub system_screen_reader: bool,
     pub clock_generation: bool,
     #[doc(hidden)] pub wall_wake: Option<i128>,
 }
@@ -665,7 +665,7 @@ fn end_recording(
 impl RetainedRegionReads {
     #[doc(hidden)] pub const NONE: Self = Self {
         window_size: crate::runtime::WindowSizeRead::NONE,
-        window_focused: false,
+        window_focused: false, system_screen_reader: false,
         clock_generation: false,
         wall_wake: None,
     };
@@ -674,7 +674,7 @@ impl RetainedRegionReads {
     #[doc(hidden)] pub fn merge(self, other: Self) -> Self {
         Self {
             window_size: self.window_size.merge(other.window_size),
-            window_focused: self.window_focused || other.window_focused,
+            window_focused: self.window_focused || other.window_focused, system_screen_reader: self.system_screen_reader || other.system_screen_reader,
             clock_generation: self.clock_generation || other.clock_generation,
             wall_wake: match (self.wall_wake, other.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -686,7 +686,7 @@ impl RetainedRegionReads {
     #[inline]
     #[doc(hidden)] pub fn is_empty(self) -> bool {
         self.window_size == crate::runtime::WindowSizeRead::NONE
-            && !self.window_focused
+            && !self.window_focused && !self.system_screen_reader
             && !self.clock_generation
             && self.wall_wake.is_none()
     }
@@ -706,7 +706,7 @@ impl RetainedRegionReads {
                 SCOPES.with_borrow_mut(|scopes| {
                     if let Some(s) = scopes.last_mut() {
                         s.replayed.window_size = prev.window_size;
-                        s.replayed.window_focused = prev.window_focused;
+                        s.replayed.window_focused = prev.window_focused; s.replayed.system_screen_reader = prev.system_screen_reader;
                         s.replayed.clock_generation = prev.clock_generation;
                         s.replayed.wall_wake = prev.wall_wake;
                     }
@@ -720,7 +720,7 @@ impl RetainedRegionReads {
                 &mut s.replayed.window_size,
                 crate::runtime::WindowSizeRead::NONE,
             ),
-            window_focused: std::mem::replace(&mut s.replayed.window_focused, false),
+            window_focused: std::mem::replace(&mut s.replayed.window_focused, false), system_screen_reader: std::mem::replace(&mut s.replayed.system_screen_reader, false),
             clock_generation: std::mem::replace(&mut s.replayed.clock_generation, false),
             wall_wake: s.replayed.wall_wake.take(),
         })
@@ -732,7 +732,7 @@ impl RetainedRegionReads {
             let prev = restore.0.take().unwrap_or(RetainedRegionReads::NONE);
             RetainedRegionReads {
                 window_size: std::mem::replace(&mut s.replayed.window_size, prev.window_size),
-                window_focused: std::mem::replace(&mut s.replayed.window_focused, prev.window_focused),
+                window_focused: std::mem::replace(&mut s.replayed.window_focused, prev.window_focused), system_screen_reader: std::mem::replace(&mut s.replayed.system_screen_reader, prev.system_screen_reader),
                 clock_generation: std::mem::replace(
                     &mut s.replayed.clock_generation,
                     prev.clock_generation,

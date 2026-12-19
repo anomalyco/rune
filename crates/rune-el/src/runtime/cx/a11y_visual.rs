@@ -60,22 +60,8 @@ impl<S> Cx<S> {
     ///   [`El::live_region`](crate::El::live_region) (mapped to UIA, AT-SPI, `NSAccessibility`,
     ///   and Web `aria-live`; WCAG 2.2 SC 4.1.3).
     ///
-    /// ```
-    /// # use rune::{Cx, El, Env, Runtime, col, el, text};
-    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
-    ///     let reader = cx.system_screen_reader();
-    ///     cx.reduced_motion(reader || cx.system_reduced_motion());
-    ///     col()
-    ///         .role("log")
-    ///         .child(text("Session").role("heading").level(1))
-    ///         .child(el().role("article").child(text(if reader { "Plain" } else { "Rich" })))
-    /// }
-    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
-    /// rt.frame(0.0);
-    /// assert!(!rt.system_screen_reader());
-    /// rt.set_system_screen_reader(true);
-    /// assert!(rt.system_screen_reader());
-    /// ```
+    /// See the executable reader-mode example in `rune::a11y` (hosted on the `rune` facade
+    /// crate because `rune-el` disables doctests and cannot depend on `rune`).
     #[inline(always)]
     pub fn system_screen_reader(&self) -> bool { self.core.system_screen_reader() }
 

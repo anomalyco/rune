@@ -119,7 +119,7 @@ impl Host {
             let sr_view_dirty = was_screen_reader != screen_reader
                 && self.life.shown()
                 && !covered
-                && self.app.rt().host.system_screen_reader_read;
+                && self.app.rt().system_screen_reader_read();
             if !queued && !sr_covered_dirty && !sr_view_dirty { return; }
             if covered {
                 self.covered_frame();
@@ -192,7 +192,7 @@ impl Host {
                 let screen_reader = crate::a11y_host::system_screen_reader_active();
                 self.app.rt_mut().set_system_screen_reader(screen_reader);
                 if was_screen_reader != screen_reader
-                    && self.app.rt().host.system_screen_reader_read
+                    && self.app.rt().system_screen_reader_read()
                     && self.life.shown()
                     && !self.life.covered()
                     && let Some(w) = self.win.as_mut()

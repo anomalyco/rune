@@ -203,6 +203,11 @@ impl RetainedRegistry {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn system_screen_reader_read(&self) -> bool {
+        retained_region_used() && self.region_reads.system_screen_reader
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn clock_generation_read(&self) -> bool {
         retained_region_used() && self.region_reads.clock_generation
     }

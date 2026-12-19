@@ -21,7 +21,9 @@ impl OverlayCore {
         #[cfg(not(target_os = "windows"))]
         let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut());
         let Some(adapter) = adapter else { return false };
-        let queued = adapter.service_core(rt, self.name);
+        let (was_sr, sr) = (rt.host.system_screen_reader, crate::a11y_host::system_screen_reader_active());
+        rt.set_system_screen_reader(sr);
+        let queued = adapter.service_core(rt, self.name) || (was_sr != sr && self.presence.shown() && rt.system_screen_reader_read());
         if queued {
             self.dirty = true;
             self.idle = false;
