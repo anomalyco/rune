@@ -12,10 +12,16 @@ use super::fast::KeyMap;
 use super::{Cache, CacheLease, Entry, ShapeIndex};
 use crate::{BrokenParagraph, ParagraphLayout};
 
-/// Number of generation slots in [`ProbRing`] (`PROB_MAX_AGE_COMMITS + 2 = 4`, power of two).
-pub(super) const PROB_RING_BUCKETS: usize = (PROB_MAX_AGE_COMMITS as usize) + 2;
+/// Number of generation slots in [`ProbRing`] (power of two, strictly exceeding
+/// `PROB_MAX_AGE_COMMITS + 1` so age-0, age-1, and incoming generations never collide).
+pub(super) const PROB_RING_BUCKETS: usize =
+    ((PROB_MAX_AGE_COMMITS as usize) + 2).next_power_of_two();
 const PROB_RING_MASK: usize = PROB_RING_BUCKETS - 1;
-const _: () = assert!(PROB_RING_BUCKETS == 4 && PROB_RING_BUCKETS.is_power_of_two());
+const _: () = assert!(
+    PROB_RING_BUCKETS == 4
+        && PROB_RING_BUCKETS.is_power_of_two()
+        && PROB_RING_BUCKETS >= (PROB_MAX_AGE_COMMITS as usize) + 2
+);
 
 /// Per-commit bucket cap; inserting a 4,097th probationary key into one bucket trips
 /// [`ProbRingState::Overflow`] so memory stays bounded and eviction falls back to a full scan.
