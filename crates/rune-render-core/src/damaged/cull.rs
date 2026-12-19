@@ -1,6 +1,7 @@
 //! Instance and layer culling and bounds helpers for retained partial-damage frames.
 
 use super::{Instance, Kind, MAX_RECTS};
+use crate::upload::prefix::{UploadCleanSpan, UploadCleanSpans};
 
 mod bounds;
 mod hash;
@@ -45,14 +46,15 @@ pub struct UnitsCacheKey {
     stream_gen: Option<u64>,
 }
 
-/// One-shot verified unchanged-prefix hint passed from `Renderer::damage_skip_prefix` to the
-/// upcoming `CullScratch::cull_instances` call on the same frame.
+/// One-shot verified unchanged-range hint passed from `Renderer::damage_skip_ranges` (or
+/// `Renderer::damage_skip_prefix`) to the upcoming `CullScratch::cull_instances` call on the same
+/// frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingCullPrefix {
     base_stream_gen: u64,
     next_stream_gen: u64,
     instances_id: (usize, usize),
-    verified_prefix: usize,
+    clean_spans: UploadCleanSpans,
 }
 
 /// Reusable per-renderer culling scratch shared across `arm_damage_culled` and `arm_loop`.
@@ -99,11 +101,32 @@ impl CullScratch {
         instances_id: (usize, usize),
         verified_prefix: usize,
     ) {
+        let clean_spans = UploadCleanSpans::from_edges_and_spans(
+            verified_prefix,
+            &[],
+            0,
+            verified_prefix,
+            false,
+        );
+        self.set_pending_verified_ranges(base_stream_gen, next_stream_gen, instances_id, clean_spans);
+    }
+
+    /// Records a one-shot verified set of normalized unchanged instance spans (`clean_spans`)
+    /// validated against `Baseline::Shadow` generation `base_stream_gen` for the upcoming
+    /// `instances_id` (`(ptr, len)`) assigned generation `next_stream_gen`.
+    #[inline]
+    pub(crate) fn set_pending_verified_ranges(
+        &mut self,
+        base_stream_gen: u64,
+        next_stream_gen: u64,
+        instances_id: (usize, usize),
+        clean_spans: UploadCleanSpans,
+    ) {
         self.pending_prefix = (next_stream_gen != 0).then_some(PendingCullPrefix {
             base_stream_gen,
             next_stream_gen,
             instances_id,
-            verified_prefix,
+            clean_spans,
         });
     }
 
@@ -143,7 +166,7 @@ impl CullScratch {
         instances: &[Instance],
         size: (u32, u32),
         has_layers: bool,
-        skip_blocks: usize,
+        clean_spans: &[UploadCleanSpan],
     ) -> bool {
         let Some((dirty, skipped)) = runs::patch_cached_unit_blocks(
             &mut self.units,
@@ -151,7 +174,7 @@ impl CullScratch {
             instances,
             size,
             has_layers,
-            skip_blocks,
+            clean_spans,
         ) else {
             return false;
         };
@@ -172,25 +195,33 @@ impl CullScratch {
         if let Some(key) = self.units_key
             && key.size == size
         {
-            let skip_blocks = match (key.stream_gen, pending) {
+            let matched = match (key.stream_gen, pending) {
                 (Some(cached_gen), Some(p))
                     if cached_gen != 0 && p.base_stream_gen == cached_gen =>
                 {
-                    (p.verified_prefix / UNIT_BLOCK)
+                    Some(p.clean_spans)
+                }
+                _ => None,
+            };
+            if key.len == instances.len() {
+                let clean = matched.as_ref().map_or(&[][..], UploadCleanSpans::as_slice);
+                if self.patch_cached_units(instances, size, key.has_layers, clean) {
+                    self.units_key = Some(UnitsCacheKey {
+                        stream_gen: next_stream_gen,
+                        ..key
+                    });
+                    return Ok(());
+                }
+            }
+            let skip_blocks = matched
+                .as_ref()
+                .and_then(|s| s.as_slice().first())
+                .filter(|s| s.start == 0)
+                .map_or(0, |s| {
+                    (s.end as usize / UNIT_BLOCK)
                         .min(key.len / UNIT_BLOCK)
                         .min(instances.len() / UNIT_BLOCK)
-                }
-                _ => 0,
-            };
-            if key.len == instances.len()
-                && self.patch_cached_units(instances, size, key.has_layers, skip_blocks)
-            {
-                self.units_key = Some(UnitsCacheKey {
-                    stream_gen: next_stream_gen,
-                    ..key
                 });
-                return Ok(());
-            }
             if skip_blocks > 0 {
                 match runs::rebuild_units_from_prefix(
                     &mut self.units,

@@ -4,9 +4,12 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::render::upload::prefix::{UploadCleanSpan, UploadCleanSpans};
 use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 use super::trim::trim_common_edges;
+#[cfg(any(test, feature = "test-hooks"))]
+use super::trim::{edge_skips, trim_common_edges_with_suffix};
 use super::{
     Area, InlineArea, MANY, MOST_PCT, RECTS, RectList, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES,
     exceeds_most_pct, max_area_px,
@@ -91,6 +94,7 @@ impl Hasher for Hashed {
     #[doc(hidden)] pub small_frames: u8,
     #[doc(hidden)] pub diff_escalated: bool,
     #[doc(hidden)] pub small_peak: usize,
+    pub(super) clean_spans: UploadCleanSpans,
 }
 
 impl Scratch {
@@ -177,6 +181,7 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     most_pct: u32,
 ) -> (InlineArea, bool) {
     let edges = trim_common_edges(old_full, new_full, skip_prefix);
+    s.clean_spans = UploadCleanSpans::EMPTY;
     changed_with_edges_inline(old_full, new_full, size, s, allow_suffix_occlude, edges, most_pct)
 }
 
@@ -191,8 +196,18 @@ pub(super) fn changed_with_edges_inline(
     edges: (usize, usize),
     most_pct: u32,
 ) -> (InlineArea, bool) {
-    let (area, raw_unchanged, used) =
-        changed_inner_inline(old_full, new_full, size, s, true, allow_suffix_occlude, edges, most_pct);
+    let clean_spans = std::mem::take(&mut s.clean_spans);
+    let (area, raw_unchanged, used) = changed_inner_inline(
+        old_full,
+        new_full,
+        size,
+        s,
+        true,
+        allow_suffix_occlude,
+        edges,
+        clean_spans.as_slice(),
+        most_pct,
+    );
     s.record_usage(used);
     (area, raw_unchanged)
 }
@@ -215,6 +230,26 @@ pub(super) fn changed_with_edges_inline(
     changed_with_occlude_inline(old_full, new_full, size, s, true, skip_prefix, MOST_PCT).0.into_area()
 }
 
+/// Test-only entry point exercising edge trimming and the same-length fast path with normalized
+/// certified `clean_spans` (unequal-length slices drop suffix and interior spans).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn changed_with_clean_spans(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    size: (u32, u32),
+    s: &mut Scratch,
+    clean_spans: UploadCleanSpans,
+) -> Area {
+    let (skip_prefix, skip_suffix) = edge_skips(&clean_spans, old_full.len(), new_full.len());
+    let edges = trim_common_edges_with_suffix(old_full, new_full, skip_prefix, skip_suffix);
+    s.clean_spans = if old_full.len() == new_full.len() {
+        clean_spans
+    } else {
+        UploadCleanSpans::EMPTY
+    };
+    changed_with_edges_inline(old_full, new_full, size, s, true, edges, MOST_PCT).0.into_area()
+}
+
 /// Test-only entry point exercising the general streaming multiset diff directly so unit tests
 /// can verify exact parity against the same-length fast path.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -232,7 +267,9 @@ pub(super) fn changed_with_edges_inline(
     most_pct: u32,
 ) -> (InlineArea, bool) {
     let edges = trim_common_edges(old_full, new_full, 0);
-    let (area, raw_unchanged, used) = changed_inner_inline(old_full, new_full, size, s, false, true, edges, most_pct);
+    s.clean_spans = UploadCleanSpans::EMPTY;
+    let (area, raw_unchanged, used) =
+        changed_inner_inline(old_full, new_full, size, s, false, true, edges, &[], most_pct);
     s.record_usage(used);
     (area, raw_unchanged)
 }
@@ -293,6 +330,7 @@ fn changed_inner_inline(
     allow_fast: bool,
     allow_suffix_occlude: bool,
     edges: (usize, usize),
+    clean_spans: &[UploadCleanSpan],
     most_pct: u32,
 ) -> (InlineArea, bool, usize) {
     s.diff_escalated = false;
@@ -303,7 +341,7 @@ fn changed_inner_inline(
         return (InlineArea::Rects(RectList::new()), true, 0);
     }
     if allow_fast && old.len() == new.len() {
-        match try_same_len_fast_diff(&old_full[..start], old, new, size, s, most_pct) {
+        match try_same_len_fast_diff(&old_full[..start], old, new, size, s, most_pct, clean_spans) {
             FastDiffOutcome::Done(area, used) => {
                 return match area {
                     InlineArea::Rects(r) if r.is_empty() => (InlineArea::Rects(r), true, used),

@@ -7,6 +7,7 @@ use super::{
     hash_block_layers, layer_scope_bounds, rect_empty, rect_to_u32, unit_bounds,
 };
 use crate::NO_CLIP;
+use crate::upload::prefix::UploadCleanSpan;
 
 const GAP_BRIDGE_MAX: u32 = 16;
 
@@ -289,40 +290,47 @@ pub fn cull_runs(instances: &[Instance], units: &Units, rects: &[[i32; 4]], alwa
     (rects.iter().map(rect_to_u32).collect(), std::sync::Arc::new(runs), layers)
 }
 
-/// Patches cached per-unit bounds across `unit_blocks[skip_blocks..]`, skipping `hash_block_geom`
-/// on certified leading `[0..skip_blocks)` blocks that are proven bit-identical to the cached
-/// baseline. Returns `Some((dirty_blocks, skipped_blocks))` when every changed block preserved its
-/// layer-marker digest and patched in place, or `None` only when a layer marker changed.
+/// Patches cached per-unit bounds across `unit_blocks`, skipping `hash_block_geom` on any
+/// `UNIT_BLOCK` (or tail block) completely contained within a sorted, verified `clean_spans`
+/// entry proven bit-identical to the cached baseline. Returns `Some((dirty_blocks,
+/// skipped_blocks))` when every changed block preserved its layer-marker digest and patched in
+/// place, or `None` only when a layer marker changed.
 pub(super) fn patch_cached_unit_blocks(
     units: &mut Units,
     unit_blocks: &mut [UnitBlock],
     instances: &[Instance],
     size: (u32, u32),
     has_layers: bool,
-    skip_blocks: usize,
+    clean_spans: &[UploadCleanSpan],
 ) -> Option<(usize, usize)> {
-    let (total, w, h) = (unit_blocks.len(), size.0 as i32, size.1 as i32);
-    let skip = skip_blocks.min(total);
-    let start_inst = skip.saturating_mul(UNIT_BLOCK).min(instances.len());
-    debug_assert!(
-        instances[..start_inst]
-            .chunks(UNIT_BLOCK)
-            .zip(&unit_blocks[..skip])
-            .all(|(block, slot)| {
-                hash_block_layers(block) == slot.layer_digest
-                    && hash_block_geom(block, slot.layer_digest != 0) == slot.digest
-            }),
-        "CullScratch skipped a leading block whose geometry or layer digest differed from cached units"
-    );
+    let (w, h) = (size.0 as i32, size.1 as i32);
     let one_to_one = !has_layers || units.len() == instances.len();
-    let (mut dirty, mut last_layer_unit) = (0usize, None);
-    for (rel, (block, slot)) in instances[start_inst..]
+    let (mut dirty, mut skipped, mut last_layer_unit, mut span_idx) = (0usize, 0usize, None, 0usize);
+    for (b, (block, slot)) in instances
         .chunks(UNIT_BLOCK)
-        .zip(unit_blocks[skip..].iter_mut())
+        .zip(unit_blocks.iter_mut())
         .enumerate()
     {
-        let b = skip + rel;
-        let (start, meta) = (b * UNIT_BLOCK, *slot);
+        let start = b * UNIT_BLOCK;
+        let end = start + block.len();
+        while span_idx < clean_spans.len()
+            && (clean_spans[span_idx].is_empty() || (clean_spans[span_idx].end as usize) <= start)
+        {
+            span_idx += 1;
+        }
+        if let Some(&sp) = clean_spans.get(span_idx)
+            && (sp.start as usize) <= start
+            && end <= (sp.end as usize)
+        {
+            debug_assert!(
+                hash_block_layers(block) == slot.layer_digest
+                    && hash_block_geom(block, slot.layer_digest != 0) == slot.digest,
+                "CullScratch skipped a clean-span block [{start}..{end}) whose geometry or layer digest differed from cached units"
+            );
+            skipped += 1;
+            continue;
+        }
+        let meta = *slot;
         let digest = hash_block_geom(block, meta.layer_digest != 0);
         if digest == meta.digest {
             continue;
@@ -370,7 +378,7 @@ pub(super) fn patch_cached_unit_blocks(
         }
         slot.digest = digest;
     }
-    Some((dirty, skip))
+    Some((dirty, skipped))
 }
 
 /// Retains certified leading `[0..keep_blocks)` units and block digests (stepping back before any

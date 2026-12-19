@@ -364,11 +364,31 @@ pub use self::unfocused::{
                     l.damage.synthetic_present = synthetic_present;
                     (Some(present), None)
                 } else {
-                    let skip_prefix = renderer.damage_skip_prefix(
-                        rt.upload_prefix_proof(looped.is_some()),
-                        &rt.instances,
-                    );
                     let most_pct = l.damage.most_pct_for_gpu(gpu);
+                    #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+                    let planned = {
+                        let clean_spans = renderer.damage_skip_ranges(
+                            rt.upload_prefix_proof(looped.is_some()),
+                            &rt.instances,
+                        );
+                        l.damage.plan_with_images_surfaces_scroll_hint_most_and_spans_inline(
+                            renderer.last_instances(),
+                            &rt.instances,
+                            size,
+                            clear,
+                            swap,
+                            atlas,
+                            fade_stops,
+                            whole.is_none(),
+                            dirty_images.as_rects(),
+                            surface_rects,
+                            clean_spans,
+                            allow_scroll,
+                            scrolling,
+                            most_pct,
+                        )
+                    };
+                    #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
                     let planned = l.damage.plan_with_images_surfaces_scroll_hint_and_most_inline(
                         renderer.last_instances(),
                         &rt.instances,
@@ -380,7 +400,7 @@ pub use self::unfocused::{
                         whole.is_none(),
                         dirty_images.as_rects(),
                         surface_rects,
-                        skip_prefix,
+                        0,
                         allow_scroll,
                         scrolling,
                         most_pct,

@@ -1,3 +1,4 @@
+use crate::render::upload::prefix::UploadCleanSpan;
 use crate::render::{Instance, Kind};
 
 use super::super::RectList;
@@ -379,12 +380,38 @@ fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instanc
     size: (u32, u32),
     s: &mut Scratch,
     most_pct: u32,
+    clean_spans: &[UploadCleanSpan],
 ) -> FastDiffOutcome {
     debug_assert_eq!(old.len(), new.len());
     s.diffs.clear();
+    let base = old_prefix.len();
+    let mut span_idx = 0usize;
     let mut offset = 0usize;
     while offset < old.len() {
-        let chunk_end = (offset + FAST_BLOCK).min(old.len());
+        let abs = base + offset;
+        while span_idx < clean_spans.len()
+            && (clean_spans[span_idx].is_empty() || (clean_spans[span_idx].end as usize) <= abs)
+        {
+            span_idx += 1;
+        }
+        let mut limit = old.len();
+        if let Some(&sp) = clean_spans.get(span_idx) {
+            let (sp_start, sp_end) = (sp.start as usize, sp.end as usize);
+            if sp_start <= abs && abs < sp_end {
+                let skip_end = (sp_end - base).min(old.len());
+                debug_assert!(
+                    same_block(&old[offset..skip_end], &new[offset..skip_end]),
+                    "Damage clean_span [{abs}..{}) differed from previous instances",
+                    base + skip_end,
+                );
+                offset = skip_end;
+                continue;
+            }
+            if sp_start > abs {
+                limit = limit.min(sp_start - base);
+            }
+        }
+        let chunk_end = (offset + FAST_BLOCK).min(limit);
         if same_block(&old[offset..chunk_end], &new[offset..chunk_end]) {
             offset = chunk_end;
             continue;
