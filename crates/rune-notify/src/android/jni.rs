@@ -183,6 +183,24 @@ impl<'a> Env<'a> {
         true
     }
 
+    /// Captures and clears the pending Java exception as an owned [`LocalRef`], returning `None`
+    /// when no exception is pending or `ExceptionOccurred` is unavailable.
+    fn take_exception(self) -> Option<LocalRef<'a>> {
+        let exc = if let Some(occurred) = self.table.ExceptionOccurred {
+            // SAFETY: `self` is an attached `JNIEnv*` on this thread; `ExceptionOccurred` is safe
+            // to call with a pending exception and returns null or a fresh local `jthrowable`.
+            unsafe { occurred(self.as_ptr()) }
+        } else {
+            ptr::null_mut()
+        };
+        if let Some(clear) = self.table.ExceptionClear {
+            // SAFETY: `self` is an attached `JNIEnv*` on this thread; `ExceptionClear` is safe to
+            // call with or without a pending exception.
+            unsafe { clear(self.as_ptr()) };
+        }
+        NonNull::new(exc).map(|obj| LocalRef { env: self, obj })
+    }
+
     #[inline]
     fn ok<T>(self, val: T) -> Option<T> {
         (!self.clear_exception()).then_some(val)

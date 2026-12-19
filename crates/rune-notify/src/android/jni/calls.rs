@@ -228,6 +228,35 @@ impl<'a> Env<'a> {
         !self.clear_exception()
     }
 
+    /// Calls a `void` instance method on `obj`, returning `Ok(())` when no Java exception was
+    /// thrown, or `Err(exc)` with the cleared `jthrowable` (or `None` when `method` or
+    /// `CallVoidMethodA` is null, or the throwable could not be captured).
+    ///
+    /// # Safety
+    /// `method` must be a valid `V`-returning instance `jmethodID` for `obj`'s class whose
+    /// parameter count and types match `args`, with every object `jvalue.l` live or null.
+    pub(in super::super) unsafe fn call_void_method_result(
+        self,
+        obj: &LocalRef<'a>,
+        method: jmethodID,
+        args: &[jvalue],
+    ) -> Result<(), Option<LocalRef<'a>>> {
+        if method.is_null() {
+            return Err(None);
+        }
+        let Some(call) = self.table.CallVoidMethodA else {
+            return Err(None);
+        };
+        // SAFETY: `self` is attached with no pending exception, `obj` is live, and `method`/`args`
+        // match per caller contract.
+        unsafe { call(self.as_ptr(), obj.obj(), method, args_ptr(args)) };
+        if self.has_pending_exception() {
+            Err(self.take_exception())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Calls a `void` static method on `cls`, returning `true` when no Java exception was thrown.
     ///
     /// # Safety

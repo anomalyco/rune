@@ -1,10 +1,12 @@
 use std::sync::{Mutex, OnceLock};
 
 use crate::settings::{
-    MACOS_SETTINGS_URL, WINDOWS_SETTINGS_URI, dispatch_macos_open_settings,
-    macos_settings_candidates, macos_settings_url, percent_encode_query_value,
-    select_ios_settings_url, swap_headless_for_thread, unsupported_for_platform,
-    windows_shell_execute_result,
+    ANDROID_ACTION_APP_NOTIFICATION_SETTINGS, ANDROID_ACTION_APPLICATION_DETAILS_SETTINGS,
+    ANDROID_EXTRA_APP_PACKAGE, AndroidLaunchOutcome, AndroidSettingsIntent, MACOS_SETTINGS_URL,
+    WINDOWS_SETTINGS_URI, android_settings_intent_flags, android_settings_intents,
+    dispatch_android_open_settings, dispatch_macos_open_settings, macos_settings_candidates,
+    macos_settings_url, percent_encode_query_value, select_ios_settings_url,
+    swap_headless_for_thread, unsupported_for_platform, windows_shell_execute_result,
 };
 use crate::{
     MEMORY_ENV, OpenSettingsError, is_headless, open_settings, open_settings_supported,
@@ -175,12 +177,134 @@ fn headless_open_settings_records_and_drains_requests() {
 }
 
 #[test]
+fn android_settings_intents_flags_and_fallback_dispatch() {
+    assert_eq!(
+        ANDROID_ACTION_APP_NOTIFICATION_SETTINGS,
+        "android.settings.APP_NOTIFICATION_SETTINGS"
+    );
+    assert_eq!(
+        ANDROID_EXTRA_APP_PACKAGE,
+        "android.provider.extra.APP_PACKAGE"
+    );
+    assert_eq!(
+        ANDROID_ACTION_APPLICATION_DETAILS_SETTINGS,
+        "android.settings.APPLICATION_DETAILS_SETTINGS"
+    );
+    assert_eq!(
+        AndroidSettingsIntent::AppNotificationSettings.action(),
+        ANDROID_ACTION_APP_NOTIFICATION_SETTINGS
+    );
+    assert_eq!(
+        AndroidSettingsIntent::ApplicationDetailsSettings.action(),
+        ANDROID_ACTION_APPLICATION_DETAILS_SETTINGS
+    );
+
+    assert_eq!(android_settings_intent_flags(true), 0);
+    assert_eq!(
+        android_settings_intent_flags(false),
+        crate::android_format::INTENT_FLAG_ACTIVITY_NEW_TASK
+    );
+
+    for api in [0, 21, 25] {
+        assert_eq!(
+            android_settings_intents(api),
+            &[AndroidSettingsIntent::ApplicationDetailsSettings]
+        );
+    }
+    for api in [26, 33, 35] {
+        assert_eq!(
+            android_settings_intents(api),
+            &[
+                AndroidSettingsIntent::AppNotificationSettings,
+                AndroidSettingsIntent::ApplicationDetailsSettings,
+            ]
+        );
+    }
+
+    // API 33+: stops immediately when APP_NOTIFICATION_SETTINGS starts.
+    let mut tried = Vec::new();
+    let res = dispatch_android_open_settings(33, |intent| {
+        tried.push(intent);
+        AndroidLaunchOutcome::Started
+    });
+    assert_eq!(res, Ok(()));
+    assert_eq!(tried, vec![AndroidSettingsIntent::AppNotificationSettings]);
+
+    // API 26+: falls back to APPLICATION_DETAILS_SETTINGS on ActivityNotFoundException.
+    let mut tried = Vec::new();
+    let res = dispatch_android_open_settings(26, |intent| {
+        tried.push(intent);
+        match intent {
+            AndroidSettingsIntent::AppNotificationSettings => {
+                AndroidLaunchOutcome::ActivityNotFound("missing notification screen".into())
+            }
+            AndroidSettingsIntent::ApplicationDetailsSettings => AndroidLaunchOutcome::Started,
+        }
+    });
+    assert_eq!(res, Ok(()));
+    assert_eq!(
+        tried,
+        vec![
+            AndroidSettingsIntent::AppNotificationSettings,
+            AndroidSettingsIntent::ApplicationDetailsSettings,
+        ]
+    );
+
+    // Does not fall back on non-ActivityNotFound errors (for example SecurityException).
+    let mut tried = Vec::new();
+    let res = dispatch_android_open_settings(33, |intent| {
+        tried.push(intent);
+        AndroidLaunchOutcome::Failed("java.lang.SecurityException: denied".into())
+    });
+    assert_eq!(
+        res,
+        Err(OpenSettingsError::Failed(
+            "java.lang.SecurityException: denied".into()
+        ))
+    );
+    assert_eq!(tried, vec![AndroidSettingsIntent::AppNotificationSettings]);
+
+    // Propagates failure if every candidate reports ActivityNotFound.
+    let mut tried = Vec::new();
+    let res = dispatch_android_open_settings(33, |intent| {
+        tried.push(intent);
+        AndroidLaunchOutcome::ActivityNotFound(format!("missing {}", intent.action()))
+    });
+    assert!(
+        matches!(res, Err(OpenSettingsError::Failed(msg)) if msg.contains(ANDROID_ACTION_APPLICATION_DETAILS_SETTINGS))
+    );
+    assert_eq!(tried.len(), 2);
+
+    // API < 26: skips APP_NOTIFICATION_SETTINGS and tries APPLICATION_DETAILS_SETTINGS only.
+    let mut tried = Vec::new();
+    let res = dispatch_android_open_settings(25, |intent| {
+        tried.push(intent);
+        AndroidLaunchOutcome::Started
+    });
+    assert_eq!(res, Ok(()));
+    assert_eq!(
+        tried,
+        vec![AndroidSettingsIntent::ApplicationDetailsSettings]
+    );
+}
+
+#[test]
 fn open_settings_supported_matches_target_platform() {
-    let expected = cfg!(any(target_os = "macos", target_os = "windows", target_os = "ios"));
+    let expected = cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android"
+    ));
     assert_eq!(open_settings_supported(), expected);
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "ios",
+    target_os = "android"
+)))]
 #[test]
 fn unsupported_platform_live_open_settings_returns_unsupported() {
     let _guard = headless_lock();
@@ -190,7 +314,22 @@ fn unsupported_platform_live_open_settings_returns_unsupported() {
     assert!(matches!(res, Err(OpenSettingsError::Unsupported(_))));
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
+#[cfg(target_os = "android")]
+#[test]
+fn android_uninitialized_live_open_settings_returns_failed() {
+    let _guard = headless_lock();
+    let prev = swap_headless_for_thread(Some(false));
+    let res = open_settings();
+    swap_headless_for_thread(prev);
+    assert!(matches!(res, Err(OpenSettingsError::Failed(_))));
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "ios",
+    target_os = "android"
+))]
 #[test]
 fn thread_local_headless_override_toggles_cleanly() {
     let _guard = headless_lock();
