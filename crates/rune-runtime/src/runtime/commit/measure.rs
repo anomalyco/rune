@@ -669,6 +669,7 @@ impl Measurement<'_> {
                 let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
                 path_buf.clear();
                 self.memo_reuse.parked.begin_flatten();
+                let _defer_patch = flatten::plain_reuse::DeferTextPatchGuard::for_measurement(self);
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
                     old_present_len: self.memo.present_len,
