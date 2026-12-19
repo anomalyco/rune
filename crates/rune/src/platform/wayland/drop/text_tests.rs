@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use super::machine::{
     self, DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, Effect, Event,
     MAX_TEXT_DROP_BYTES, MAX_URI_LIST_BYTES, OfferSet, ReadOutcome, ReadPhase, SelectedAction,
-    State, URI_LIST_MIME,
+    DropInterest, State, URI_LIST_MIME, WindowMap, route_enter,
 };
 use crate::platform::wayland::drop::text::{TextEncoding, decode_drop_text, text_mime_priority};
 use crate::Mods;
@@ -358,4 +358,65 @@ fn text_ask_drop_waits_for_finish_ask() {
         Effect::Flush,
     ]);
     assert_eq!(state, State::Idle);
+}
+
+#[test]
+fn route_enter_leaves_unmatching_offers_as_foreign_without_rejecting() {
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let mut offers = OfferSet::default();
+    let make_offer = |offers: &mut OfferSet, id: u32, mimes: &[&str]| {
+        offers.insert(id, 3);
+        for mime in mimes {
+            offers.add_mime(id, mime);
+        }
+        offers.set_action(id, SelectedAction::Copy);
+        offers.take(id)
+    };
+
+    let mut windows = WindowMap::default();
+    let tok = windows.register(10);
+    assert_eq!(windows.entry_info(10), Some((tok, DropInterest::ALL)));
+
+    // Text-only window (e.g. mounted text_input without on_drop_files): pure text/uri-list file
+    // drag stays Foreign so a sibling wl_data_device keeps it unmolested across Drop and Leave.
+    windows.set_interest(10, DropInterest { files: false, text: true });
+    let ev = route_enter(1, 10, (4.0, 4.0), windows.entry_info(10), false, make_offer(&mut offers, 50, &[URI_LIST_MIME]));
+    assert_eq!(ev, Event::EnterForeign { offer: Some(50) });
+    assert!(step_vec(&mut seq, &mut state, ev).is_empty());
+    assert_eq!(state, State::Foreign { offer: 50, dropped: false });
+    assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
+    assert_eq!(state, State::Foreign { offer: 50, dropped: true });
+    assert!(step_vec(&mut seq, &mut state, Event::Leave).is_empty());
+    assert_eq!(state, State::Foreign { offer: 50, dropped: true });
+
+    // Pure text and dual (text/uri-list + text/plain, e.g. browser URL) offers still enter.
+    let ev_text = route_enter(2, 10, (4.0, 4.0), windows.entry_info(10), false, make_offer(&mut offers, 51, &["text/plain"]));
+    assert!(matches!(ev_text, Event::Enter { target: Some(t), .. } if t == tok));
+    let ev_dual = route_enter(3, 10, (4.0, 4.0), windows.entry_info(10), false, make_offer(&mut offers, 52, &[URI_LIST_MIME, "text/plain"]));
+    assert!(matches!(ev_dual, Event::Enter { target: Some(t), .. } if t == tok));
+
+    // Drag-out-only or TEARDOWN_GRACE window (DropInterest::NONE): every unmuted offer is Foreign.
+    windows.set_interest(10, DropInterest::NONE);
+    let ev_none_uri = route_enter(4, 10, (1.0, 1.0), windows.entry_info(10), false, make_offer(&mut offers, 53, &[URI_LIST_MIME]));
+    let ev_none_txt = route_enter(5, 10, (1.0, 1.0), windows.entry_info(10), false, make_offer(&mut offers, 54, &["text/plain"]));
+    let ev_none_dual = route_enter(6, 10, (1.0, 1.0), windows.entry_info(10), false, make_offer(&mut offers, 55, &[URI_LIST_MIME, "text/plain"]));
+    assert_eq!(ev_none_uri, Event::EnterForeign { offer: Some(53) });
+    assert_eq!(ev_none_txt, Event::EnterForeign { offer: Some(54) });
+    assert_eq!(ev_none_dual, Event::EnterForeign { offer: Some(55) });
+
+    // Muted self-drag still explicitly rejects on the registered surface.
+    let ev_muted = route_enter(7, 10, (1.0, 1.0), windows.entry_info(10), true, make_offer(&mut offers, 56, &[URI_LIST_MIME]));
+    assert!(matches!(ev_muted, Event::Enter { target: None, .. }));
+
+    // File-only window ignores pure text and accepts text/uri-list.
+    windows.set_interest(10, DropInterest { files: true, text: false });
+    let ev_f_txt = route_enter(8, 10, (1.0, 1.0), windows.entry_info(10), false, make_offer(&mut offers, 57, &["text/plain"]));
+    let ev_f_uri = route_enter(9, 10, (1.0, 1.0), windows.entry_info(10), false, make_offer(&mut offers, 58, &[URI_LIST_MIME]));
+    assert_eq!(ev_f_txt, Event::EnterForeign { offer: Some(57) });
+    assert!(matches!(ev_f_uri, Event::Enter { target: Some(t), .. } if t == tok));
+
+    // Unregistered surface (e.g. text_drag_and_drop(false)) routes as Foreign.
+    let ev_unreg = route_enter(10, 99, (1.0, 1.0), windows.entry_info(99), false, make_offer(&mut offers, 59, &[URI_LIST_MIME]));
+    assert_eq!(ev_unreg, Event::EnterForeign { offer: Some(59) });
 }

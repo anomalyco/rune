@@ -25,7 +25,7 @@
     finish_drop, has_active_drag, has_clipboard, has_pending_wayland_events, has_viewporter,
     hold_clipboard,
     install, needs_wayland_wake, owns_clipboard, pump_clipboard,
-    send_clipboard, set_feedback, sync_app_drag, take, take_app_drag, try_write_focused,
+    send_clipboard, set_feedback, set_interest, sync_app_drag, take, take_app_drag, try_write_focused,
 };
 #[cfg(all(any(test, feature = "test-hooks"), unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub use wire::{ensure_clipboard_for_display, has_controller, mark_display_dead, shutdown};

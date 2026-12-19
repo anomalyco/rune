@@ -62,6 +62,14 @@ impl<S: 'static> App<S> {
         /// navigation off it visits only text fields and lists (and Option-Tab every control, with
         /// [`Cx::option_tab`](crate::Cx::option_tab)).
         tab_visits_controls(on: bool) => runtime.tab_visits_controls;
+        /// Built-in text drag-and-drop for `text_input` fields across windows: dragging a selection
+        /// out and dropping plain text in. On by default (`true`); override per window with
+        /// [`WindowOptions::text_drag_and_drop`](crate::WindowOptions::text_drag_and_drop). When
+        /// `false`, text fields neither start selection drags nor accept built-in plain-text drops
+        /// and no longer count as drop targets or drag sources, so Rune binds no Wayland
+        /// `wl_data_device` for them (explicit `on_drop_files`, `on_drop_text`, `on_file_drag`,
+        /// and `drag_out` handlers still apply).
+        text_drag_and_drop(on: bool) => runtime.text_drag_and_drop;
         /// Controls CPU-first startup and GPU handover for this app's window ([`crate::CpuFirst`]).
         ///
         /// Defaults to [`crate::CpuFirst::Auto`], which opens opaque Windows/Linux windows and

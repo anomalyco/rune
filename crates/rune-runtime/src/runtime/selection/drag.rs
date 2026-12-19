@@ -173,6 +173,7 @@ impl RuntimeCore {
 
     /// Whether node `i` is a live, allowed, editable `text_input` capable of receiving a text drop.
     #[doc(hidden)] pub fn can_drop_text_into_input(&self, i: usize) -> bool {
+        if !self.pointer.text_drag_and_drop { return false; }
         let Some(n) = self.tree.nodes.get(i) else { return false };
         let Some(inp) = n.input.as_deref() else { return false };
         inp.accepts_text_drop
@@ -186,6 +187,7 @@ impl RuntimeCore {
     /// Whether node `i` is a live, allowed, non-secure `text_input` with selection drag enabled.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn can_drag_selection_out(&self, i: usize) -> bool {
+        if !self.pointer.text_drag_and_drop { return false; }
         let Some(n) = self.tree.nodes.get(i) else { return false };
         let Some(inp) = n.input.as_deref() else { return false };
         inp.drag_selection
@@ -199,6 +201,7 @@ impl RuntimeCore {
     /// Returns the non-empty primary selection `(a, b)` of focused non-secure `text_input` node `ji`
     /// when window point `(x, y)` lies strictly inside one of its rendered selection boxes.
     #[doc(hidden)] pub fn point_in_input_selection(&self, ji: usize, x: f32, y: f32) -> Option<(usize, usize)> {
+        if !self.pointer.text_drag_and_drop { return None; }
         let n = self.tree.nodes.get(ji)?;
         let inp = n.input.as_deref()?;
         if !inp.drag_selection
@@ -388,7 +391,7 @@ impl RuntimeCore {
     /// `DragItem::text(selected_text)` (plus `text/html` for rich fields, and `allow_move` when
     /// not read-only). Never starts on secure fields or when the host does not support OS drags.
     #[doc(hidden)] pub fn handoff_text_drag_to_drag_out_impl(&mut self, at: (f32, f32)) -> bool {
-        if !self.pointer.os_drag {
+        if !self.pointer.os_drag || !self.pointer.text_drag_and_drop {
             return false;
         }
         let (source_path, read_only, selection) = match &self.edit.text_drag.phase {

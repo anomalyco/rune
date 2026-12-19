@@ -321,6 +321,8 @@ pub struct FindBar {
     max_len: Option<usize>,
     input_budget: Option<InputBudget>,
     dir: Option<Direction>,
+    drag_selection: Option<bool>,
+    accepts_text_drop: Option<bool>,
     input_trailing: Option<El>,
     options: Vec<El>,
     labels: Labels,
@@ -348,6 +350,8 @@ impl FindBar {
             max_len: None,
             input_budget: None,
             dir: None,
+            drag_selection: None,
+            accepts_text_drop: None,
             input_trailing: None,
             options: Vec::new(),
             labels: Labels::default(),
@@ -500,6 +504,10 @@ impl FindBar {
         [some] input_budget(budget: InputBudget) => input_budget;
         /// Text direction for the query input ([`TextInput::dir`]).
         [some] dir(dir: Direction) => dir;
+        /// Whether dragging inside a non-empty selection starts a built-in text drag ([`TextInput::drag_selection`]).
+        [some] drag_selection(on: bool) => drag_selection;
+        /// Whether dropping plain text inserts it into the query input ([`TextInput::accepts_text_drop`]).
+        [some] accepts_text_drop(on: bool) => accepts_text_drop;
 
         /// Mutable lens to the caller's query [`TextEdit`].
         [hook S] on_edit(impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) => lens = EditLens::new;
@@ -603,6 +611,8 @@ impl FindBar {
         field = apply_opt(field, self.max_len, TextInput::max_len);
         field = apply_opt(field, self.input_budget, TextInput::input_budget);
         field = apply_opt(field, self.dir, TextInput::dir);
+        field = apply_opt(field, self.drag_selection, TextInput::drag_selection);
+        field = apply_opt(field, self.accepts_text_drop, TextInput::accepts_text_drop);
         let mut sibling_status = None;
         if let Some(status_el) = status_el {
             match self.status_placement {

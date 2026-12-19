@@ -328,3 +328,51 @@ fn drag_out_only_tree_triggers_lazy_binding_and_respects_exiting_modal_and_activ
     h.advance(TEARDOWN_GRACE);
     assert_eq!(h.unbinds, 1);
 }
+
+#[test]
+fn text_drag_and_drop_false_prevents_lazy_wayland_binding_for_text_input() {
+    use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, text_input};
+
+    struct S {
+        edit: TextEdit,
+        tick: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 60.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .single_line()
+                .size(160.0 + s.tick as f32, 24.0)
+                .on_edit(|a: &mut S| &mut a.edit),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        S { edit: TextEdit::new("hi"), tick: 0 },
+        view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_os_drag(true);
+    rt.set_text_drag_and_drop(false);
+    rt.frame(0.0);
+
+    let mut h = Harness::new();
+    let sync = |rt: &Runtime<S>, h: &mut Harness| {
+        let k = SyncKey {
+            commit: rt.core().commit.commits,
+            modal: rt.core().active_modal(),
+            active_drag: rt.core().has_active_drag_out(),
+        };
+        let has = rt.core().has_drop_targets() || rt.core().has_drag_out() || k.active_drag;
+        h.sync_frame(k, has);
+    };
+    sync(&rt, &mut h);
+    h.apply(Event::WindowReady);
+    assert_eq!(h.binds, 0, "mounted text_input must not bind when text_drag_and_drop is false");
+
+    rt.set_text_drag_and_drop(true);
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    sync(&rt, &mut h);
+    assert_eq!(h.binds, 1, "re-enabling text_drag_and_drop binds for the mounted text_input");
+}
