@@ -329,7 +329,7 @@ impl Renderer {
             return;
         }
         let (mut draw, mut armed_count) = ([[0u32; 4]; MAX_RECTS], 0usize);
-        let culled = is_current
+        let culled = (is_current && !self.uploads.has_active_spatial_nodes())
             .then(|| {
                 let rect_count = rects.len().min(MAX_RECTS);
                 let mut i32_rects = [[0i32; 4]; MAX_RECTS];

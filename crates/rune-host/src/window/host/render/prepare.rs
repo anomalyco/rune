@@ -25,6 +25,55 @@ pub use self::unfocused::{
         && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
 }
 
+#[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+struct PendingSpatialArm {
+    plan: damage::InlinePlan,
+    copy_target: crate::render::CopyRingTarget,
+    clear: [f32; 4],
+    copy_dst: bool,
+    suppressed_unfocused: bool,
+    allow_unfocused_quiet_blit: bool,
+    allow_unfocused_partial: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_window_part_damage(
+    l: &crate::window::surface::Win, gpu: &crate::render::Gpu, renderer: &mut crate::render::Renderer,
+    instances: &[crate::render::Instance], draw: &[[u32; 4]], present: damage::RectList<[i32; 4]>,
+    first_dirty_image: Option<usize>, clear: [f32; 4], size: (u32, u32), copy_dst: bool,
+    suppressed_unfocused: bool, allow_unfocused_quiet_blit: bool, allow_unfocused_partial: bool,
+) -> (Option<damage::RectList<[i32; 4]>>, Option<&'static str>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let unfocused_arm = if l.damage.synthetic_present && allow_unfocused_quiet_blit {
+        prepare_unfocused_synthetic_quiet_blit(renderer, &gpu.device, draw, clear, size, l.config.format, copy_dst, crate::time::now())
+    } else if suppressed_unfocused && allow_unfocused_partial && !l.damage.synthetic_present {
+        prepare_unfocused_partial_cadence(renderer, &gpu.device, draw, clear, size, l.config.format, copy_dst, crate::time::now())
+    } else {
+        UnfocusedQuietArm::NotApplicable
+    };
+    #[cfg(target_arch = "wasm32")]
+    let unfocused_arm = {
+        let _ = (suppressed_unfocused, allow_unfocused_quiet_blit, allow_unfocused_partial);
+        UnfocusedQuietArm::NotApplicable
+    };
+    match unfocused_arm {
+        UnfocusedQuietArm::ArmedDirectly => (Some(present), None),
+        UnfocusedQuietArm::Rejected(why) => (None, Some(why)),
+        UnfocusedQuietArm::NotApplicable => {
+            renderer.arm_damage_culled_with_synthetic(
+                &gpu.device, &gpu.queue, instances, draw, clear, size, l.config.format, copy_dst, l.damage.synthetic_present,
+            );
+            let first_dirty = match (first_dirty_image, renderer.core.first_changed_surface_before()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            renderer.note_armed_dirty_image(instances, first_dirty);
+            (Some(present), None)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn prepare_window_render(
     host: &mut Host,
@@ -170,7 +219,10 @@ pub use self::unfocused::{
         looped.is_some(),
     );
     let compositor_active = is_compositor_active(host.app.as_ref());
-    let (part, whole_why) = {
+    #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+    let mut pending_spatial_arm: Option<PendingSpatialArm> = None;
+    #[cfg_attr(not(any(feature = "partial-damage", test, feature = "test-hooks")), allow(unused_mut))]
+    let (mut part, mut whole_why) = {
         let _damage = StageGuard::enter(FrameStage::Damage);
         let damage_disabled = host
             .gpu
@@ -231,11 +283,27 @@ pub use self::unfocused::{
             };
             let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
             let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
+            let spatial_active = !rt.spatial_nodes().is_empty();
+            let spatial_hints = rt.damage_hints();
+            #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+            let spatial_hints_usable = had_spatial_nodes
+                && spatial_active
+                && renderer.has_active_spatial_nodes()
+                && looped.is_none()
+                && !compositor_active
+                && rt.surfaces.is_empty()
+                && dirty_images.is_none()
+                && surface_rects.is_empty()
+                && spatial_hints.is_some_and(|h| h.size == size && h.full_reason.is_none());
+            #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
+            let spatial_hints_usable = false;
             let whole = if l.alpha.is_some() {
                 Some("alpha")
             } else if l.has_offscreen_pass() {
                 Some("hdr10")
-            } else if had_spatial_nodes || !rt.spatial_nodes().is_empty() || renderer.has_active_spatial_nodes() {
+            } else if (had_spatial_nodes || spatial_active || renderer.has_active_spatial_nodes())
+                && !spatial_hints_usable
+            {
                 Some("spatial")
             } else if dirty_images.is_whole() {
                 Some("image")
@@ -411,11 +479,15 @@ pub use self::unfocused::{
                     let most_pct = l.damage.most_pct_for_gpu(gpu);
                     #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
                     let planned = {
-                        let clean_spans = renderer.damage_skip_ranges(
-                            rt.upload_prefix_proof(looped.is_some()),
-                            &rt.instances,
-                        );
-                        l.damage.plan_with_images_surfaces_scroll_hint_most_and_spans_inline(
+                        let clean_spans = if spatial_hints_usable {
+                            crate::render::upload::prefix::UploadCleanSpans::EMPTY
+                        } else {
+                            renderer.damage_skip_ranges(
+                                rt.upload_prefix_proof(looped.is_some()),
+                                &rt.instances,
+                            )
+                        };
+                        l.damage.plan_with_images_surfaces_scroll_hint_most_spans_and_hints_inline(
                             renderer.last_instances(),
                             &rt.instances,
                             size,
@@ -430,10 +502,13 @@ pub use self::unfocused::{
                             allow_scroll,
                             scrolling,
                             most_pct,
+                            spatial_hints.filter(|_| spatial_active && looped.is_none()),
                         )
                     };
                     #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
-                    let planned = l.damage.plan_with_images_surfaces_scroll_hint_and_most_inline(
+                    let planned = {
+                        let _ = (spatial_active, spatial_hints);
+                        l.damage.plan_with_images_surfaces_scroll_hint_and_most_inline(
                         renderer.last_instances(),
                         &rt.instances,
                         size,
@@ -448,7 +523,8 @@ pub use self::unfocused::{
                         allow_scroll,
                         scrolling,
                         most_pct,
-                    );
+                    )
+                    };
                     match planned.plan {
                         damage::InlinePlan::All(why) => {
                             let r = whole.unwrap_or(why);
@@ -463,88 +539,31 @@ pub use self::unfocused::{
                             profile.set_whole_why("unfocused");
                             (None, Some("unfocused"))
                         }
-                        damage::InlinePlan::Part { draw, present } => {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            let unfocused_arm =
-                                if l.damage.synthetic_present && allow_unfocused_quiet_blit {
-                                    prepare_unfocused_synthetic_quiet_blit(
-                                        renderer,
-                                        &gpu.device,
-                                        &draw,
-                                        clear,
-                                        size,
-                                        l.config.format,
-                                        copy_dst,
-                                        crate::time::now(),
-                                    )
-                                } else if suppressed_unfocused
-                                    && allow_unfocused_partial
-                                    && !l.damage.synthetic_present
-                                {
-                                    prepare_unfocused_partial_cadence(
-                                        renderer,
-                                        &gpu.device,
-                                        &draw,
-                                        clear,
-                                        size,
-                                        l.config.format,
-                                        copy_dst,
-                                        crate::time::now(),
-                                    )
-                                } else {
-                                    UnfocusedQuietArm::NotApplicable
-                                };
-                            #[cfg(target_arch = "wasm32")]
-                            let unfocused_arm = UnfocusedQuietArm::NotApplicable;
-                            match unfocused_arm {
-                                UnfocusedQuietArm::ArmedDirectly => (Some(present), None),
-                                UnfocusedQuietArm::Rejected(why) => {
-                                    profile.set_whole_why(why);
-                                    (None, Some(why))
-                                }
-                                UnfocusedQuietArm::NotApplicable => {
-                                    renderer.arm_damage_culled_with_synthetic(
-                                        &gpu.device,
-                                        &gpu.queue,
-                                        &rt.instances,
-                                        &draw,
-                                        clear,
-                                        size,
-                                        l.config.format,
-                                        copy_dst,
-                                        l.damage.synthetic_present,
-                                    );
-                                    let first_dirty = match (
-                                        planned.first_dirty_image,
-                                        renderer.core.first_changed_surface_before(),
-                                    ) {
-                                        (Some(a), Some(b)) => Some(a.min(b)),
-                                        (Some(a), None) | (None, Some(a)) => Some(a),
-                                        (None, None) => None,
-                                    };
-                                    renderer.note_armed_dirty_image(&rt.instances, first_dirty);
-                                    (Some(present), None)
-                                }
-                            }
+                        #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+                        plan @ (damage::InlinePlan::Part { .. } | damage::InlinePlan::ScrollBlit { .. })
+                            if spatial_hints_usable =>
+                        {
+                            // Defer arming until after `prepare_chunks` / `set_spatial_nodes` finish.
+                            pending_spatial_arm = Some(PendingSpatialArm {
+                                plan, copy_target, clear, copy_dst, suppressed_unfocused,
+                                allow_unfocused_quiet_blit, allow_unfocused_partial,
+                            });
+                            (None, None)
                         }
-                        damage::InlinePlan::ScrollBlit {
-                            blit,
-                            draw,
-                            present,
-                        } => {
-                            if !compositor_active
-                                && renderer.arm_damage_scroll_culled(
-                                    &gpu.device,
-                                    &gpu.queue,
-                                    &rt.instances,
-                                    blit,
-                                    &draw,
-                                    clear,
-                                    size,
-                                    l.config.format,
-                                    copy_dst,
-                                )
-                            {
+                        damage::InlinePlan::Part { draw, present } => {
+                            let (p, w) = arm_window_part_damage(
+                                l, gpu, renderer, &rt.instances, &draw, present,
+                                planned.first_dirty_image, clear, size, copy_dst,
+                                suppressed_unfocused, allow_unfocused_quiet_blit, allow_unfocused_partial,
+                            );
+                            if let Some(why) = w { profile.set_whole_why(why); }
+                            (p, w)
+                        }
+                        damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                            if !compositor_active && renderer.arm_damage_scroll_culled(
+                                &gpu.device, &gpu.queue, &rt.instances, blit, &draw,
+                                clear, size, l.config.format, copy_dst,
+                            ) {
                                 (Some(present), None)
                             } else {
                                 let r = whole.unwrap_or("scroll");
@@ -577,6 +596,41 @@ pub use self::unfocused::{
     } else {
         (false, false)
     };
+    #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+    if let Some(arm) = pending_spatial_arm {
+        let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+            unreachable!("window and gpu live across frame");
+        };
+        let rt = host.app.rt();
+        if !ui_prepared || need_recovery_redraw || !renderer.has_active_spatial_nodes() {
+            if need_recovery_redraw { l.damage.reset(); }
+            let r = if need_recovery_redraw { "glyph atlas" } else { "spatial" };
+            profile.set_whole_why(r);
+            (part, whole_why) = (None, Some(r));
+        } else {
+            renderer.set_damage_copy_target(arm.copy_target);
+            let (p, w) = match arm.plan {
+                damage::InlinePlan::Part { draw, present } => arm_window_part_damage(
+                    l, gpu, renderer, &rt.instances, &draw, present, None, arm.clear, size,
+                    arm.copy_dst, arm.suppressed_unfocused, arm.allow_unfocused_quiet_blit,
+                    arm.allow_unfocused_partial,
+                ),
+                damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                    if renderer.arm_damage_scroll_culled(
+                        &gpu.device, &gpu.queue, &rt.instances, blit, &draw,
+                        arm.clear, size, l.config.format, arm.copy_dst,
+                    ) {
+                        (Some(present), None)
+                    } else {
+                        (None, Some("scroll"))
+                    }
+                }
+                damage::InlinePlan::All(why) => (None, Some(why)),
+            };
+            if let Some(why) = w { profile.set_whole_why(why); }
+            (part, whole_why) = (p, w);
+        }
+    }
     if need_recovery_redraw && let Some(l) = host.win.as_ref() {
         l.request_redraw();
     }

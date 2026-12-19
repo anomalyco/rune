@@ -224,7 +224,9 @@ impl Renderer {
         let atlas_resets_now = self.uploads.atlas_resets;
         let outstanding = self.uploads.outstanding_encoders.load(Ordering::Acquire);
         let was_chunk_mode = self.uploads.is_chunk_mode_active();
-        self.disarm_damage();
+        if self.armed() {
+            self.disarm_damage();
+        }
         self.uploads.patched = false;
         if !was_chunk_mode {
             self.clear_damage_verified_prefix();

@@ -14,6 +14,7 @@ use rune_el::runtime::rect::intersect;
 use rune_motion::NodeId;
 use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SpatialNode, pack_clip_radii, pack_fade};
 
+use super::damage_emit::FrameDamageHints;
 use super::inh::quantize_px_f64;
 use super::state::pixel_snap::round;
 use super::state::scratch::shrink_live_vec;
@@ -143,6 +144,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub revision: u64,
     #[doc(hidden)] pub spatial_id: u16,
     #[doc(hidden)] pub range: std::ops::Range<usize>,
+    #[doc(hidden)] pub local_bounds: [i32; 4],
 }
 
 /// Prior-frame content digest matching unchanged [`DrawChunk`] revisions across full builds.
@@ -153,6 +155,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub spatial_id: u16,
     #[doc(hidden)] pub len: usize,
     #[doc(hidden)] pub digest: [u8; 32],
+    #[doc(hidden)] pub local_bounds: [i32; 4],
 }
 
 /// Prior-frame scope window and outline-glide mode cached for sticky cull hysteresis and `PaintKeep`.
@@ -188,6 +191,9 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub has_layer_effects_in_chunks: bool,
     #[doc(hidden)] pub frame_vp: [f32; 4], #[doc(hidden)] pub frame_enabled: bool,
     #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8,
+    #[doc(hidden)] pub prev_nodes: Vec<SpatialNode>, #[doc(hidden)] pub scroll_bg_safe_mask: [u64; 4],
+    #[doc(hidden)] pub prev_vp_size: Option<(u32, u32)>, #[doc(hidden)] pub last_damage_gen: u64,
+    #[doc(hidden)] pub damage_hints: Option<FrameDamageHints>,
     #[doc(hidden)] pub pure_scroll_stamp: Option<SpatialPureScrollStamp>,
     scratch: Vec<FlattenSlot>, content_hash: u64,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fast_scroll_hits: u64,
@@ -201,7 +207,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.offsets_pt.is_empty() && self.entries.is_empty() && self.active_stack.is_empty() && self.cur_node_sid.is_empty() && self.draw_chunks.is_empty() }
     #[inline(always)] #[doc(hidden)] pub fn draw_chunks(&self) -> &[DrawChunk] { if self.nodes.len() > 1 { &self.draw_chunks } else { &[] } }
     #[inline(always)] #[doc(hidden)] pub fn is_chunks_valid_for(&self, stamp: (u64, u64, u64, usize)) -> bool { self.nodes.len() > 1 && !self.draw_chunks.is_empty() && self.draw_chunks_stamp == stamp }
-    #[inline(always)] #[doc(hidden)] pub fn clear_draw_chunks(&mut self, clear_prev: bool) { self.draw_chunks.clear(); self.draw_chunks_stamp = (0, 0, 0, 0); self.has_layer_effects_in_chunks = false; if clear_prev { self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); } }
+    #[inline(always)] #[doc(hidden)] pub fn clear_draw_chunks(&mut self, clear_prev: bool) { self.draw_chunks.clear(); self.draw_chunks_stamp = (0, 0, 0, 0); self.has_layer_effects_in_chunks = false; self.scroll_bg_safe_mask = [0; 4]; self.damage_hints = None; if clear_prev { self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); } }
     #[inline(always)] #[doc(hidden)] pub fn is_active(&self) -> bool { self.nodes.len() > 1 }
     #[inline(always)] #[doc(hidden)] pub fn is_active_entries(&self) -> bool { self.entries.len() > 1 }
     #[inline(always)] #[doc(hidden)] pub fn has_open(&self) -> bool { !self.active_stack.is_empty() }
@@ -303,7 +309,9 @@ impl SpatialTree {
         self.prev_scopes.clear();
         if !retry {
             (self.retry_count, self.prev_had_spatial) = (0, self.entries.len() > 1);
+            self.prev_nodes.clear();
             if self.prev_had_spatial {
+                self.prev_nodes.extend_from_slice(&self.nodes);
                 let (nodes, offsets_pt) = (&self.nodes, &self.offsets_pt);
                 self.prev_scopes.extend(self.entries.iter().enumerate().map(|(sid, e)| {
                     let (offset, clip) = nodes.get(sid).map_or(([0.0; 2], NO_CLIP), |n| (n.offset, n.clip));
@@ -314,7 +322,7 @@ impl SpatialTree {
                     }
                 }));
                 swap(&mut self.prev_node_sid, &mut self.cur_node_sid);
-            } else { self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); }
+            } else { self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_vp_size = None; self.last_damage_gen = 0; }
             if self.spilled_gen != nodes_gen {
                 self.spilled_gen = nodes_gen;
                 self.spilled_nodes.retain_mut(|s| {
@@ -358,7 +366,8 @@ impl SpatialTree {
 
     #[doc(hidden)] pub fn clear(&mut self) {
         self.begin_pass(true, [0.0; 4], self.spilled_gen, false);
-        self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_had_spatial = false; self.retry_count = 0;
+        self.prev_nodes.clear(); self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear();
+        self.prev_had_spatial = false; self.retry_count = 0; self.prev_vp_size = None; self.last_damage_gen = 0; self.damage_hints = None;
     }
 
     /// Appends `entry` (lazily seeding slot `0`), flattens it against its parent, and records its
@@ -442,9 +451,9 @@ impl SpatialTree {
         let len = self.entries.len().min(MAX_SPATIAL_NODES);
         if len <= 1 { return false; }
         self.prepare_flatten(len, vp);
-        let mut saved = [([0.0f32; 2], [0.0f32; 4], [0.0f32; 2]); MAX_SPATIAL_NODES];
+        let mut saved = [(SpatialNode::IDENTITY, [0.0f32; 2]); MAX_SPATIAL_NODES];
         for sid in 1..len {
-            saved[sid] = (self.nodes[sid].offset, self.nodes[sid].clip, self.offsets_pt[sid]);
+            saved[sid] = (self.nodes[sid], self.offsets_pt[sid]);
             self.flatten_one(sid, scale);
             let vw = self.scratch[sid].vis_win;
             if vw[2] > vw[0] && vw[3] > vw[1] {
@@ -453,7 +462,7 @@ impl SpatialTree {
                     || vw[2] - off[0] > pop[2] || vw[3] - off[1] > pop[3]
                 {
                     for k in 1..=sid {
-                        (self.nodes[k].offset, self.nodes[k].clip, self.offsets_pt[k]) = saved[k];
+                        (self.nodes[k], self.offsets_pt[k]) = saved[k];
                     }
                     self.pure_scroll_stamp = None;
                     return false;
@@ -517,7 +526,7 @@ impl SpatialTree {
         #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
         vb(&self.nodes) + vb(&self.offsets_pt) + vb(&self.entries) + vb(&self.active_stack) + vb(&self.prev_scopes)
             + vb(&self.prev_node_sid) + vb(&self.cur_node_sid) + vb(&self.spilled_nodes) + vb(&self.scratch)
-            + vb(&self.draw_chunks) + vb(&self.prev_draw_chunks) + vb(&self.prev_draw_chunks_scratch)
+            + vb(&self.draw_chunks) + vb(&self.prev_draw_chunks) + vb(&self.prev_draw_chunks_scratch) + vb(&self.prev_nodes)
     }
 
     /// Trims transient scratch buffers on rest while keeping live `nodes` / `entries` intact.
@@ -528,7 +537,8 @@ impl SpatialTree {
         }
         (self.active_stack, self.scratch) = (Vec::new(), Vec::new());
         if idle_rest {
-            (self.prev_scopes, self.prev_node_sid) = (Vec::new(), Vec::new());
+            (self.prev_scopes, self.prev_node_sid, self.prev_nodes) = (Vec::new(), Vec::new(), Vec::new());
+            (self.prev_vp_size, self.last_damage_gen, self.damage_hints) = (None, 0, None);
             if self.spilled_nodes.is_empty() { self.spilled_nodes = Vec::new(); } else { self.spilled_nodes.shrink_to_fit(); }
             (self.prev_draw_chunks, self.prev_draw_chunks_scratch) = (Vec::new(), Vec::new()); self.draw_chunks.shrink_to_fit();
             self.nodes.shrink_to_fit(); self.offsets_pt.shrink_to_fit(); self.entries.shrink_to_fit(); self.cur_node_sid.shrink_to_fit();
@@ -536,7 +546,7 @@ impl SpatialTree {
             shrink_live_vec(&mut self.nodes, 8, false); shrink_live_vec(&mut self.offsets_pt, 8, false); shrink_live_vec(&mut self.entries, 8, false);
             shrink_live_vec(&mut self.prev_scopes, 8, false); shrink_live_vec(&mut self.prev_node_sid, 64, false);
             shrink_live_vec(&mut self.cur_node_sid, 64, false);
-            shrink_live_vec(&mut self.draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks_scratch, 8, false);
+            shrink_live_vec(&mut self.draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks_scratch, 8, false); shrink_live_vec(&mut self.prev_nodes, 8, false);
         }
     }
 

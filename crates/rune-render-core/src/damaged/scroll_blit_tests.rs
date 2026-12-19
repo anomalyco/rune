@@ -576,3 +576,54 @@ fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path(
         ),
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unarmed_spatial_update_and_prepare_chunks_preserve_scroll_back() {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
+    let Some((device, queue)) = adapter.and_then(|a| {
+        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
+    }) else { return };
+    let (size, format, clear) = ((64u32, 64u32), rune_gpu::TextureFormat::Rgba8Unorm, [0.1, 0.1, 0.12, 1.0]);
+    let mut renderer = crate::Renderer::new(&device, format);
+    let mut atlas = rune_text::Atlas::new();
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("scroll-back-unarmed-spatial"),
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2, format,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let blit = ScrollBlit { src_x: 0, src_y: 8, dst_x: 0, dst_y: 0, width: 64, height: 56 };
+    let strip = [[0u32, 56, 64, 8]];
+    let insts = [crate::Instance {
+        rect: [0.0, 0.0, 64.0, 64.0], fill: clear, params: [0.0, crate::KIND_RECT, 0.0, 1.0],
+        clip: crate::NO_CLIP, ..bytemuck::Zeroable::zeroed()
+    }];
+    let two_tex = u64::from(size.0) * u64::from(size.1) * 4 * 2;
+    for step in 0..3 {
+        assert!(renderer.arm_damage_scroll_culled(&device, &queue, &insts, blit, &strip, clear, size, format, true));
+        renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target_view, clear);
+        assert_eq!(renderer.damage_drawn(), Ok(if step < 2 { crate::KeptDraw::Whole } else { crate::KeptDraw::Partial }));
+        renderer.submit(&queue, enc);
+    }
+    assert!(!renderer.armed());
+    assert_eq!(renderer.retained_damage_residency(), Some((two_tex, true)));
+    let nodes = |dy| [rune_paint::SpatialNode::IDENTITY, rune_paint::SpatialNode { offset: [0.0, dy], ..rune_paint::SpatialNode::IDENTITY }];
+    let chunk_inst = [insts[0].with_spatial_id(1)];
+    let chunks = [crate::DrawChunkRef { chunk_id: 1, revision: 1, spatial_id: 1, instances: &chunk_inst }];
+    renderer.set_spatial_nodes(&nodes(-4.0));
+    assert_eq!(renderer.retained_damage_residency(), Some((two_tex, true)), "unarmed set_spatial_nodes must keep ScrollBack");
+    renderer.prepare_chunks(&device, &queue, &mut atlas, &nodes(-4.0), &chunks, size);
+    assert_eq!(renderer.retained_damage_residency(), Some((two_tex, true)), "unarmed prepare_chunks must keep ScrollBack");
+    assert!(renderer.arm_damage_scroll_culled(&device, &queue, &chunk_inst, blit, &strip, clear, size, format, true));
+    renderer.set_spatial_nodes(&nodes(-8.0));
+    assert!(!renderer.armed(), "armed set_spatial_nodes must still disarm");
+    assert!(renderer.arm_damage_scroll_culled(&device, &queue, &chunk_inst, blit, &strip, clear, size, format, true));
+    renderer.prepare_chunks(&device, &queue, &mut atlas, &nodes(-12.0), &chunks, size);
+    assert!(!renderer.armed(), "armed prepare_chunks must still disarm");
+}
