@@ -294,6 +294,9 @@ pub(crate) enum Pending {
 pub(crate) struct Control {
     pub(super) kind: Kind,
     pub(super) video_only: bool,
+    /// Live browser `MediaStream` source (`Player::web_media_stream`): no finite duration,
+    /// non-seekable, non-looping, and non-restartable once ended.
+    pub(super) live_stream: bool,
     // Intent, from the handle.
     pub rate: f32,
     pub looping: bool,
@@ -342,6 +345,7 @@ impl Default for Control {
         Self {
             kind: Kind::Video,
             video_only: false,
+            live_stream: false,
             rate: 1.0,
             looping: false,
             muted: true,
