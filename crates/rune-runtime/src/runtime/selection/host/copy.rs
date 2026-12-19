@@ -68,14 +68,15 @@ impl RuntimeCore {
         if v.selection.scope.inert || v.selection.scope.selection_off {
             return None;
         }
-        let ra = v.index_of(anchor.row_key())?;
-        let rb = v.index_of(focus.row_key())?;
+        let state = app.states_ref();
+        let ra = v.index_of_with_source(anchor.row_key(), state)?;
+        let rb = v.index_of_with_source(focus.row_key(), state)?;
         let same_el = anchor.same_element(focus);
         if !same_el && v.selection.scope.group_path.is_none() {
             return None;
         }
         // Try `virtual_document_copy` without building rows when order is known.
-        if let Some(text) = self.try_host_doc_copy_pair(list_node, anchor, focus, ra, rb) {
+        if let Some(text) = self.try_host_doc_copy_pair(list_node, anchor, focus, ra, rb, Some(state)) {
             return Some(text);
         }
         let sel = self.collect_host_pair_selection(app, anchor, focus, None)?;
@@ -89,9 +90,10 @@ impl RuntimeCore {
         focus: &VirtualSelectionEndpoint,
         ra: usize,
         rb: usize,
+        state: Option<crate::states::StatesRef<'_>>,
     ) -> Option<String> {
         let (p, provider) = self.tree.virtual_document_copy_provider(list_node)?;
-        let ord = self.compare_virtual_endpoints(anchor, focus).ready()?;
+        let ord = self.compare_virtual_endpoints_with_state(anchor, focus, state).ready()?;
         if ord == Ordering::Equal {
             return None;
         }
@@ -171,8 +173,9 @@ impl RuntimeCore {
         let list_path = anchor.list_path();
         let list_node = self.selection_live(list_path)?;
         let v = self.commit.virtuals.get(list_path)?;
-        let ra = v.index_of(anchor.row_key())?;
-        let rb = v.index_of(focus.row_key())?;
+        let state = app.states_ref();
+        let ra = v.index_of_with_source(anchor.row_key(), state)?;
+        let rb = v.index_of_with_source(focus.row_key(), state)?;
         let same_el = anchor.same_element(focus);
         let group_path = v.selection.scope.group_path.clone();
         if !same_el && group_path.is_none() {
@@ -259,13 +262,13 @@ impl RuntimeCore {
         let Some(v) = self.commit.virtuals.get(list_path) else {
             return Ok(RowStepOutcome::MissingChild);
         };
-        let row_key = &v.keys[r];
         let same_row = r0 == r1;
         let is_start_row = r == r0;
         let is_end_row = r == r1;
         let (start_ep, end_ep) = if *backward { (focus, anchor) } else { (anchor, focus) };
 
         if v.is_mounted(r) {
+            let row_key = &v.keys[r];
             let list_end = self.tree.subtree_end(list_node);
             let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
             let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)

@@ -218,7 +218,7 @@ impl RuntimeCore {
             if let Some(ra) = v.index_of(st.anchor.row_key())
                 && let Some(rb) = v.index_of(st.focus.row_key())
                 && let Some(text) =
-                    self.try_host_doc_copy_pair(list_node, &st.anchor, &st.focus, ra, rb)
+                    self.try_host_doc_copy_pair(list_node, &st.anchor, &st.focus, ra, rb, None)
             {
                 let sel = TextSelection {
                     texts: Vec::new(),

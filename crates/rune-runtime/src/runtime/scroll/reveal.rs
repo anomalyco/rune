@@ -167,16 +167,20 @@ impl RuntimeCore {
     /// measured geometry once the glide enters the destination overscan window (`GlideRevealState`).
     #[doc(hidden)] pub fn reveal_row(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId]) {
         self.hydrate_virtual_prefixes_for_reveal(app, r);
+        self.reveal_row_resolved(app, r, instant, released, None);
+    }
+
+    #[doc(hidden)] pub fn reveal_row_resolved(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId], exact_virtual: Option<(&str, &str)>) {
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         self.resolve_stale_virtuals_for_reveal(app, scope, key);
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
         if glide && self.try_begin_glide_reveal(app, r, released) {
             return;
         }
-        let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, !glide, released);
+        let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, !glide, released, exact_virtual);
         for _ in 0..8 {
             if !window { break; }
-            window = self.reveal_row_once(app, r, false, instant || glide, !glide, released).0;
+            window = self.reveal_row_once(app, r, false, instant || glide, !glide, released, exact_virtual).0;
         }
         if glide {
             if let Some(Was { id, offset: start, glide: v, viewport }) = was
@@ -226,7 +230,7 @@ impl RuntimeCore {
                 }
             }
         }
-        self.reveal_row_x(app, scope, key, highlight, instant || glide);
+        self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual);
     }
 
     /// Cancels any active long-jump glide reveal and companion `sticky::Reveal` targeting `id`.
@@ -296,7 +300,7 @@ impl RuntimeCore {
 
     fn try_begin_glide_reveal(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, released: &[NodeId]) -> bool {
         self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
-        let Some(g) = self.resolve_reveal_geometry(r) else { return false };
+        let Some(g) = self.resolve_reveal_geometry(r, None) else { return false };
         if !g.estimated || !g.viewport.is_finite() || g.viewport <= 0.0 {
             return false;
         }
@@ -395,7 +399,7 @@ impl RuntimeCore {
                 &reveal.key,
                 reveal.highlight.as_deref(),
             );
-            let Some(g) = self.resolve_reveal_geometry(&reveal) else {
+            let Some(g) = self.resolve_reveal_geometry(&reveal, None) else {
                 self.cancel_glide_reveal_for(id);
                 return armed;
             };
@@ -472,7 +476,7 @@ impl RuntimeCore {
             }
             if self.scroll.requests.glide_reveal_is_idle() {
                 if !g.estimated {
-                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true);
+                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true, None);
                 }
                 if g.stick && !self.viewport_growing(g.s_idx) {
                     let mut pinned_now = false;
@@ -500,9 +504,9 @@ impl RuntimeCore {
         armed
     }
 
-    fn resolve_reveal_geometry(&self, r: &ScrollReveal) -> Option<RevealGeometry> {
+    fn resolve_reveal_geometry(&self, r: &ScrollReveal, exact_virtual: Option<(&str, &str)>) -> Option<RevealGeometry> {
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
-        let target_node = self.resolve_reveal_target(scope, key, highlight)
+        let target_node = exact_virtual.map_or_else(|| self.resolve_reveal_target(scope, key, highlight), |_| self.live(key).map(|i| (i, self.tree.nodes[i].target, true)))
             .map(|(i, [_, y0, _, y1], is_whole_node)| (i, y0, (y1 - y0).max(0.0), is_whole_node));
         let mut estimated = false;
         let geometry = target_node.and_then(|(i, target_top, target_h, is_whole_node)| {
@@ -535,7 +539,7 @@ impl RuntimeCore {
                 .unwrap_or(0.0);
             Some((parent.path.to_string(), top + origin, height, f64::from(self.node_h(parent)), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
-            let (v, index) = self.resolve_virtual_row(scope, key)?;
+            let (v, index) = exact_virtual.map_or_else(|| self.resolve_virtual_row(scope, key), |(lp, rk)| self.commit.virtuals.get(lp).and_then(|v| v.index_of(rk).map(|i| (v, i))))?;
             if v.horizontal { return None; }
             estimated = true;
             let top = v.top + f64::from(v.pad_top) + v.item_offset(index);
@@ -543,7 +547,7 @@ impl RuntimeCore {
             let vp_end = self.tree.path_ids.get(v.scroll_path.as_str())
                 .and_then(|id| self.tree.node_index.get(id))
                 .map_or(0.0, |&s_idx| f64::from(self.scroll_end_inset_y(s_idx)));
-            let end = v.top + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom) + vp_end;
+            let end = v.top + v.extent() + vp_end;
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let (path, top, height, viewport, laid_top, laid_h, laid_end) = geometry?;
@@ -583,10 +587,10 @@ impl RuntimeCore {
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
     /// viewport stood before. After the first, it moves only when the row would land somewhere
     /// else.
-    fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, instant: bool, full_window: bool, released: &[NodeId]) -> (bool, Option<Was>) {
+    #[allow(clippy::too_many_arguments)] fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, instant: bool, full_window: bool, released: &[NodeId], exact_virtual: Option<(&str, &str)>) -> (bool, Option<Was>) {
         self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
         let (scope, key, highlight, center) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref(), r.center);
-        let Some(g) = self.resolve_reveal_geometry(r) else { return (false, None) };
+        let Some(g) = self.resolve_reveal_geometry(r, exact_virtual) else { return (false, None) };
         let detach = g.stick && released.contains(&g.id);
         {
             let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) else { return (false, None) };
@@ -682,6 +686,50 @@ impl RuntimeCore {
 }
 
 impl RuntimeCore {
+    /// Whether `key` (within optional ancestor `scope`) has a direct Pass-1 row match (plain key
+    /// or `scope/row`, never a Pass-2/3 descendant fallback) in the loaded prefix with no earlier
+    /// in-scope unhydrated virtual list in tree order that could shadow it.
+    #[doc(hidden)] pub fn has_direct_virtual_row_unshadowed(
+        &self,
+        scope: Option<&str>,
+        key: &str,
+        allow_horizontal: bool,
+    ) -> bool {
+        if key.is_empty() || self.commit.virtuals.is_empty() {
+            return false;
+        }
+        let mut best_match: Option<usize> = None;
+        let mut earliest_unhydrated: Option<usize> = None;
+        for (path, list) in &self.commit.virtuals {
+            if !in_scope(path, scope) || !in_scope(&list.scroll_path, scope) {
+                continue;
+            }
+            let Some(idx) = self.tree.find_path(path.as_str(), |_| true) else {
+                continue;
+            };
+            if list.has_unhydrated_prefix() {
+                earliest_unhydrated = Some(earliest_unhydrated.map_or(idx, |e| e.min(idx)));
+            }
+            if list.horizontal && !allow_horizontal {
+                continue;
+            }
+            let exact = list.index_of(key).is_some();
+            let scoped = !exact
+                && !list.has_unhydrated_prefix()
+                && key.rmatch_indices('/').any(|(at, _)| {
+                    let (prefix, row_key) = (&key[..at], &key[at + 1..]);
+                    list_matches_scope(path, prefix) && row_index(list, row_key).is_some()
+                });
+            if exact || scoped {
+                best_match = Some(best_match.map_or(idx, |b| b.min(idx)));
+            }
+        }
+        let Some(matched) = best_match else {
+            return false;
+        };
+        earliest_unhydrated.is_none_or(|e| matched <= e)
+    }
+
     /// Resolves a scroll selector `key` (within optional ancestor `scope`) to an unmounted
     /// virtual list and row index in tree order.
     #[doc(hidden)] pub fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {

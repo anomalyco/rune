@@ -28,7 +28,7 @@ impl RuntimeCore {
         if let Some((ln, lp)) = lists.first()
             && *ln == host
         {
-            if let Some(len) = self.commit.virtuals.get(lp).map(|v| v.keys.len()).filter(|&n| n > 0) {
+            if let Some(len) = self.commit.virtuals.get(lp).map(|v| v.logical_item_count()).filter(|&n| n > 0) {
                 out.push(Segment::Virtual { list_node: *ln, list_path: lp.clone(), len });
             }
             return out;
@@ -37,7 +37,7 @@ impl RuntimeCore {
         while j <= host_end {
             if li < lists.len() && j == lists[li].0 {
                 let (ln, ref lp) = lists[li];
-                if let Some(len) = self.commit.virtuals.get(lp).map(|v| v.keys.len()).filter(|&n| n > 0) {
+                if let Some(len) = self.commit.virtuals.get(lp).map(|v| v.logical_item_count()).filter(|&n| n > 0) {
                     out.push(Segment::Virtual { list_node: ln, list_path: lp.clone(), len });
                     last_mounted = None;
                 }
@@ -273,6 +273,14 @@ impl RuntimeCore {
                     }
                 }
                 Some(Segment::Virtual { list_path, .. }) => {
+                    if self
+                        .commit
+                        .virtuals
+                        .get(&list_path)
+                        .is_some_and(|v| v.has_unhydrated_prefix() && vrow >= v.keys.len())
+                    {
+                        self.hydrate_virtual_prefix_to(app, &list_path, vrow.saturating_add(1));
+                    }
                     let row_key = self
                         .commit
                         .virtuals
@@ -327,7 +335,7 @@ impl RuntimeCore {
                     if self.enter_mounted_row(app, host, row_node, back, &order, ctx, tx) {
                         return true;
                     }
-                    let cur_len = self.commit.virtuals.get(&list_path).map_or(0, |v| v.keys.len());
+                    let cur_len = self.commit.virtuals.get(&list_path).map_or(0, |v| v.logical_item_count());
                     if back {
                         if let Some(prev) = vrow.checked_sub(1) {
                             vrow = prev.min(cur_len.saturating_sub(1));

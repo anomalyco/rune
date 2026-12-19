@@ -23,7 +23,7 @@ use crate::runtime::types;
 use crate::runtime::types::NodePath;
 use crate::runtime::{
     AppDriver, HashMap, HashSet, Measurement, Node, NodeId, NodeIndex, RuntimeCore, ScrollRequest,
-    ScrollReveal, ScrollState, Stack,
+    ScrollReveal, ScrollState, Stack, ViewDriver,
 };
 
 type Grows = HashMap<NodeId, GrowTrack>;
@@ -347,6 +347,10 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn has_unhydrated_virtual_prefix(&self) -> bool {
         false
     }
+    #[inline]
+    #[doc(hidden)] pub fn hydrate_virtual_prefix_to(&mut self, _: &dyn ViewDriver, _: &str, _: usize) {}
+    #[inline]
+    #[doc(hidden)] pub fn hydrate_all_virtual_prefixes(&mut self, _: &dyn ViewDriver) {}
     #[inline]
     #[doc(hidden)] pub fn hydrate_virtual_prefixes_for_offsets(
         &mut self,

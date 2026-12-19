@@ -210,6 +210,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn virtual_selection_range_geometry(
         &self,
+        _app: &dyn ViewDriver,
         _anchor: &VirtualSelectionEndpoint,
         _focus: &VirtualSelectionEndpoint,
     ) -> VirtualRangeGeometry {
@@ -246,6 +247,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn caret_row_tab(&mut self, _a: &mut dyn AppDriver, _b: bool, _c: &TabFilterCtx, _tx: &mut Tx) -> FocusKeyOutcome = FocusKeyOutcome::Ignored;
         #[doc(hidden)] pub fn clear_virtual_selection(&mut self) -> bool = false;
         #[doc(hidden)] pub fn compare_virtual_endpoints(&self, _a: &VirtualSelectionEndpoint, _b: &VirtualSelectionEndpoint) -> VirtualSelectionQuery<Ordering> = VirtualSelectionQuery::Missing;
+        #[doc(hidden)] pub fn compare_virtual_endpoints_with_app(&self, _app: &dyn ViewDriver, _a: &VirtualSelectionEndpoint, _b: &VirtualSelectionEndpoint) -> VirtualSelectionQuery<Ordering> = VirtualSelectionQuery::Missing;
         #[doc(hidden)] pub fn copy_content(&self, _app: &dyn ViewDriver) -> Option<(String, Option<String>)> = None;
         #[cfg(target_arch = "wasm32")]
         #[doc(hidden)] pub fn copy_text(&self, _app: &dyn ViewDriver) -> Option<String> = None;
@@ -323,7 +325,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn selection_read_moved(&self) -> bool = false;
         #[doc(hidden)] pub fn selection_spans_unmounted(&self) -> bool = false;
         #[doc(hidden)] pub fn selection_state_snapshot(&self, _app: &dyn ViewDriver) -> (Option<Rc<TextSelection>>, Option<Rc<LazyVirtualSelection>>) = (None, None);
-        #[doc(hidden)] pub fn set_virtual_selection(&mut self, _a: VirtualSelectionEndpoint, _f: VirtualSelectionEndpoint) -> bool = false;
+        #[doc(hidden)] pub fn set_virtual_selection(&mut self, _app: &dyn ViewDriver, _a: VirtualSelectionEndpoint, _f: VirtualSelectionEndpoint) -> bool = false;
         #[doc(hidden)] pub fn set_virtual_selection_ui_hidden(&mut self, _g: &str, _h: bool) -> bool = false;
         #[doc(hidden)] pub fn step_selection_copy(&self, _a: &dyn ViewDriver, _j: &mut SelectionCopyJob, _b: SelectionCopyBudget) -> SelectionCopyStep = SelectionCopyStep::Invalidated(SelectionCopyInvalidated::Finished);
         #[doc(hidden)] pub fn take_unfroze_dirty(&mut self) -> bool = false;
@@ -341,7 +343,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn virtual_selection(&self) -> Option<VirtualSelectionRange> = None;
         #[doc(hidden)] pub fn virtual_selection_edge_scroll_status(&self) -> VirtualEdgeScrollStatus = VirtualEdgeScrollStatus::default();
         #[doc(hidden)] pub fn virtual_selection_edge_scroll_update(&mut self, _g: &str, _x: f32, _y: f32) -> VirtualEdgeScrollStatus = VirtualEdgeScrollStatus::default();
-        #[doc(hidden)] pub fn virtual_selection_endpoint_geometry(&self, _e: &VirtualSelectionEndpoint, _a: VirtualSelectionAffinity) -> VirtualSelectionQuery<VirtualEndpointGeometry> = VirtualSelectionQuery::Missing;
+        #[doc(hidden)] pub fn virtual_selection_endpoint_geometry(&self, _app: &dyn ViewDriver, _e: &VirtualSelectionEndpoint, _a: VirtualSelectionAffinity) -> VirtualSelectionQuery<VirtualEndpointGeometry> = VirtualSelectionQuery::Missing;
         #[doc(hidden)] pub fn virtual_selection_hit_test(&self, _g: &str, _x: f32, _y: f32) -> Option<VirtualSelectionHit> = None;
         #[doc(hidden)] pub fn virtual_selection_revision(&self) -> u64 = 0;
         #[doc(hidden)] pub fn virtual_selection_text(&self, _a: &dyn ViewDriver, _an: &VirtualSelectionEndpoint, _f: &VirtualSelectionEndpoint) -> Option<String> = None;

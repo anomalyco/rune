@@ -22,21 +22,39 @@ impl RuntimeCore {
         let Some(v) = self.commit.virtuals.get(st.list_path.as_ref()) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
+        let unhydrated = st.has(VirtualSpanState::FLAG_UNHYDRATED);
         if self.commit.commits == st.last_validated_commit {
-            return (st.cached_r0 + st.total_rows <= v.keys.len())
-                .then_some(())
-                .ok_or(SelectionCopyInvalidated::VirtualKeysChanged);
+            let ok = if unhydrated {
+                v.keys_gen() == st.keys_hash && st.cached_r0 + st.total_rows <= v.logical_item_count()
+            } else {
+                st.cached_r0 + st.total_rows <= v.keys.len()
+            };
+            return ok.then_some(()).ok_or(SelectionCopyInvalidated::VirtualKeysChanged);
         }
-        let (Some(r0), Some(r1)) = (v.index_of(&st.first_row_key), v.index_of(&st.last_row_key)) else {
-            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        let (r0, r1) = if unhydrated {
+            let Some(end) = st.cached_r0.checked_add(st.total_rows) else {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            };
+            let Some(last) = end.checked_sub(1) else {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            };
+            if v.keys_gen() != st.keys_hash || end > v.logical_item_count() {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            }
+            (st.cached_r0, last)
+        } else {
+            let (Some(r0), Some(r1)) = (v.index_of(&st.first_row_key), v.index_of(&st.last_row_key)) else {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            };
+            (r0, r1)
         };
         let first_in_list = st.has(VirtualSpanState::FLAG_FIRST_IN_LIST);
         let last_in_list = st.has(VirtualSpanState::FLAG_LAST_IN_LIST);
         if r0 > r1
             || r1 - r0 + 1 != st.total_rows
             || (!first_in_list && r0 != 0)
-            || (!last_in_list && r1 + 1 != v.keys.len())
-            || v.hash_keys_range(r0..=r1) != st.keys_hash
+            || (!last_in_list && r1 + 1 != v.logical_item_count())
+            || (!unhydrated && v.hash_keys_range(r0..=r1) != st.keys_hash)
         {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
@@ -70,7 +88,12 @@ impl RuntimeCore {
                 let Some(v) = self.commit.virtuals.get(seg.list_path.as_ref()) else {
                     return Err(SelectionCopyInvalidated::VirtualKeysChanged);
                 };
-                if seg.cached_r0 + seg.total_rows > v.keys.len() {
+                let ok = if seg.unhydrated {
+                    v.keys_gen() == seg.keys_hash && seg.cached_r0 + seg.total_rows <= v.logical_item_count()
+                } else {
+                    seg.cached_r0 + seg.total_rows <= v.keys.len()
+                };
+                if !ok {
                     return Err(SelectionCopyInvalidated::VirtualKeysChanged);
                 }
             }
@@ -81,14 +104,28 @@ impl RuntimeCore {
             let Some(v) = self.commit.virtuals.get(seg.list_path.as_ref()) else {
                 return Err(SelectionCopyInvalidated::VirtualKeysChanged);
             };
-            let (Some(r0), Some(r1)) = (v.index_of(&seg.first_row_key), v.index_of(&seg.last_row_key)) else {
-                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            let (r0, r1) = if seg.unhydrated {
+                let Some(end) = seg.cached_r0.checked_add(seg.total_rows) else {
+                    return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+                };
+                let Some(last) = end.checked_sub(1) else {
+                    return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+                };
+                if v.keys_gen() != seg.keys_hash || end > v.logical_item_count() {
+                    return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+                }
+                (seg.cached_r0, last)
+            } else {
+                let (Some(r0), Some(r1)) = (v.index_of(&seg.first_row_key), v.index_of(&seg.last_row_key)) else {
+                    return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+                };
+                (r0, r1)
             };
             if r0 > r1
                 || r1 - r0 + 1 != seg.total_rows
                 || (!seg.first_in_list && r0 != 0)
-                || (!seg.last_in_list && r1 + 1 != v.keys.len())
-                || v.hash_keys_range(r0..=r1) != seg.keys_hash
+                || (!seg.last_in_list && r1 + 1 != v.logical_item_count())
+                || (!seg.unhydrated && v.hash_keys_range(r0..=r1) != seg.keys_hash)
             {
                 return Err(SelectionCopyInvalidated::VirtualKeysChanged);
             }

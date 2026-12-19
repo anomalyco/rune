@@ -577,6 +577,7 @@ impl ArmedSpace {
     #[doc(hidden)] pub focus_lost_sent: bool,
     /// `physical_focus_lost` ran a handler that dirtied app state (not `live_only`).
     #[doc(hidden)] pub focus_lost_dirty: bool,
+    #[doc(hidden)] pub focus_cb_dirty: bool,
     /// Tab visits every control; off, only text fields and lists (macOS Full Keyboard
     /// Access off). Native hosts sample the system setting; headless runtimes default on.
     #[doc(hidden)] pub full_keyboard_access: bool,
@@ -631,6 +632,7 @@ impl KeyboardState {
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,
+            focus_cb_dirty: false,
             full_keyboard_access: true,
             tab_visits_controls: false,
             media_keys: false,

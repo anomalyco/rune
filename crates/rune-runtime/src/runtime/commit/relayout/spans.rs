@@ -156,6 +156,35 @@ fn cull_viewports_unchanged(
 /// width-clamped `content_sizing` root), no `span_y_of` nodes exist, and eager scroll culls did
 /// not change during the refit pass; otherwise falls back to full `place`.
 #[allow(clippy::too_many_arguments)]
+pub(super) fn remount_boundary_env(
+    this: &mut RuntimeCore,
+    selection: &[layout_read::SelectedRange],
+    inject_bump: bool,
+) -> commit::remount::RemountBoundaryEnv {
+    let _ = inject_bump;
+    commit::remount::RemountBoundaryEnv {
+        selection_paths: this.remount_selection_paths(selection),
+        has_focus_or_ime_pending: this.kbd.focus_request.is_some()
+            || this.kbd.pending_virtual_focus.is_some()
+            || this.edit.caret_follow
+            || this.edit.caret_follow_check.is_some()
+            || this.edit.app_ime_owner.is_some(),
+        has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
+        above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
+        has_active_live_sizes: this.frame.live_size_springs
+            || !this.frame.live_size_patches.is_empty(),
+        spine_motion_scrolls: this.remount_spine_motion_scrolls(),
+        #[cfg(any(test, feature = "test-helpers"))]
+        force_full_solve: this.commit.reuse.force_full_remount_solve,
+        #[cfg(any(test, feature = "test-helpers"))]
+        inject_mid_pass_epoch_bump: if inject_bump {
+            std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump)
+        } else {
+            false
+        },
+    }
+}
+
 pub(super) fn replace_after_fit(
     m: &mut Measurement<'_>,
     taffy: &LayoutEngine,

@@ -65,13 +65,33 @@ impl VirtualList {
             Vec::new(),
             Vec::new(),
         );
-        let (mut all_existed, mut same_order, mut any_stayed) = (n == self.keys.len(), n == self.keys.len(), false);
+        let old_len = self.keys.len();
+        let (mut all_existed, mut same_order, mut any_stayed) = (n == old_len, n == old_len, false);
+        let (mut matched_old, mut old_in_order) = (0usize, true);
         let mut dups: rune_core::SmallVec<usize, 8> = rune_core::SmallVec::new();
         for (idx, key) in keys.iter().enumerate() {
             let hash = Places::hash(key);
             if !places.insert_or_dup(&keys, key, hash, idx) { dups.push(idx); continue; }
             if !dups.is_empty() { continue; }
-            self.carry_row(idx, n, self.places.get_hashed(&self.keys, key, hash), commit, &mut born, &mut extents_builder, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
+            if matched_old == old_len && old_in_order && grid_cols == 0 {
+                all_existed = false;
+                same_order = false;
+                continue;
+            }
+            let old = self.places.get_hashed(&self.keys, key, hash);
+            if let Some(i) = old {
+                matched_old += 1;
+                old_in_order &= i == idx;
+            } else {
+                old_in_order = false;
+            }
+            self.carry_row(idx, n, old, commit, &mut born, &mut extents_builder, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
+        }
+        if dups.is_empty() && born.len() < n {
+            let tail = n - born.len();
+            born.resize(n, commit);
+            measured.resize(n, OptExtent::NONE);
+            extents_builder.push_default_run(tail);
         }
         let renamed = if dups.is_empty() {
             Vec::new()
@@ -109,7 +129,7 @@ impl VirtualList {
         } else {
             extents_builder.finish(f64::from(self.estimate), f64::from(self.gap))
         };
-        if !(all_existed && renamed.is_empty() && n == self.keys.len()) {
+        if !((all_existed && renamed.is_empty() && n == old_len) || (dups.is_empty() && matched_old == old_len)) {
             let mut dropped = 0usize;
             for old_key in &self.keys {
                 if places.get(&keys, old_key.as_str()).is_none() {

@@ -111,7 +111,7 @@ fn has_nested_any(
     if retained.has_at(path) {
         return Some(RemountBlocker::ContainsRetained);
     }
-    if !v.indexed || !v.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|s| s.count == v.keys.len()) {
+    if !v.indexed || !v.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|s| s.count == v.logical_item_count()) {
         return Some(RemountBlocker::EagerVirtualize);
     }
     let Some(&list_id) = path_ids.get(path) else { return Some(RemountBlocker::ListNode) };

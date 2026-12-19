@@ -18,6 +18,7 @@ mod extent_index;
 mod mounted;
 mod opt_extent;
 mod places;
+mod prefix;
 #[doc(hidden)] pub mod reconcile;
 mod rekey;
 #[doc(hidden)] pub mod row_key;
@@ -34,6 +35,7 @@ pub use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits, norm_f64_bits}
 #[doc(hidden)] pub use mounted::{OverscanFill, SelectBudget};
 #[doc(hidden)] pub use opt_extent::OptExtent;
 #[doc(hidden)] pub use places::Places;
+#[doc(hidden)] pub use prefix::PrefixBootstrap;
 #[doc(hidden)] pub use reconcile::{ExactNeed, SyncContext};
 pub use row_key::{RowKey, RowKeySet};
 pub use sticky::PinnedHeaders;
@@ -70,18 +72,6 @@ pub enum VirtualFill {
 /// `paint::shift::plan`'s `8,192` pt non-power-of-two magnitude limit even with default
 /// overscan above the viewport.
 #[doc(hidden)] pub const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
-
-/// Unhydrated tail metadata kept while a Frame-0 prefix-bootstrapped uniform virtual list or
-/// grid holds `0..keys.len()` out of `total_items` pending full hydration.
-#[derive(Clone, Debug, Default, PartialEq)]
-#[doc(hidden)] pub struct PrefixBootstrap {
-    pub total_items: usize,
-    #[doc(hidden)] pub tail_extent: f64,
-    /// Snapshot of `(total_items / 2, total_items - 1)` keys taken when Frame-0 prefix bootstrap
-    /// activates on an `append_only` list, so broken-promise mutations past `keys.len()` are
-    /// detected with their original key even before full hydration runs.
-    #[doc(hidden)] pub append_probes: Option<Box<[(usize, RowKey); 2]>>,
-}
 
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct VirtualList {
@@ -455,24 +445,6 @@ impl VirtualList {
     /// Whether the rows are exactly `keys`, in order.
     pub fn same_keys<'a>(&self, keys: impl ExactSizeIterator<Item = Option<&'a str>>) -> bool {
         keys.len() == self.keys.len() && keys.zip(&self.keys).all(|(a, b)| a == Some(b.as_str()))
-    }
-
-    /// Whether this list still holds a Frame-0 prefix subset of keys awaiting full hydration.
-    #[inline]
-    #[doc(hidden)] pub fn has_unhydrated_prefix(&self) -> bool {
-        self.prefix_bootstrap.is_some()
-    }
-
-    /// Full logical item count, preserving the true `rows.count` during Frame-0 prefix bootstrap.
-    #[inline]
-    #[doc(hidden)] pub fn logical_item_count(&self) -> usize {
-        self.prefix_bootstrap.as_ref().map_or(self.keys.len(), |p| p.total_items)
-    }
-
-    /// The rows' extent, their padding (and any unhydrated Frame-0 uniform tail) included.
-    #[doc(hidden)] pub fn extent(&self) -> f64 {
-        let tail = self.prefix_bootstrap.as_ref().map_or(0.0, |p| p.tail_extent);
-        f64::from(self.pad_start()) + self.prefix(self.row_count()) + tail + f64::from(self.pad_end())
     }
 
     pub fn set_estimate(&mut self, estimate: f32) {

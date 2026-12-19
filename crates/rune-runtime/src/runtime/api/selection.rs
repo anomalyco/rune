@@ -93,7 +93,8 @@ impl<S: 'static> Runtime<S> {
         a: &VirtualSelectionEndpoint,
         b: &VirtualSelectionEndpoint,
     ) -> VirtualSelectionQuery<std::cmp::Ordering> {
-        self.core().compare_virtual_endpoints(a, b)
+        let (core, app) = self.split();
+        core.compare_virtual_endpoints_with_app(&app, a, b)
     }
 
     /// Clipped caret and visual line geometry for `endpoint` in window points (after zoom), with
@@ -106,7 +107,8 @@ impl<S: 'static> Runtime<S> {
         endpoint: &VirtualSelectionEndpoint,
         affinity: VirtualSelectionAffinity,
     ) -> VirtualSelectionQuery<VirtualEndpointGeometry> {
-        self.core().virtual_selection_endpoint_geometry(endpoint, affinity)
+        let (core, app) = self.split();
+        core.virtual_selection_endpoint_geometry(&app, endpoint, affinity)
     }
 
     /// Clipped selection highlight rectangles for `anchor..focus` in window points (after zoom),
@@ -118,7 +120,8 @@ impl<S: 'static> Runtime<S> {
         anchor: &VirtualSelectionEndpoint,
         focus: &VirtualSelectionEndpoint,
     ) -> VirtualRangeGeometry {
-        self.core().virtual_selection_range_geometry(anchor, focus)
+        let (core, app) = self.split();
+        core.virtual_selection_range_geometry(&app, anchor, focus)
     }
 
     /// Sets the active host-driven selection from `anchor` to `focus` (preserving backward
@@ -134,7 +137,8 @@ impl<S: 'static> Runtime<S> {
         anchor: VirtualSelectionEndpoint,
         focus: VirtualSelectionEndpoint,
     ) -> bool {
-        self.core_mut().set_virtual_selection(anchor, focus)
+        let (core, app) = self.split_mut();
+        core.set_virtual_selection(&app, anchor, focus)
     }
 
     /// Reads back the active virtual-list selection (host-driven or user-made) without building

@@ -138,6 +138,7 @@ impl crate::runtime::RuntimeCore {
         if self.edit.sel_heard.from.as_ref().is_some_and(|f| self.edit.same_selection_basis(self.commit.commits, f)) {
             return Vec::new();
         }
+        self.hydrate_selection_crossed_prefixes(app);
         // A release is heard by whoever holds the selection, though it didn't change.
         let released = self.edit.sel_heard.from.as_ref().is_some_and(|f| f.5 && !self.edit.selectable.phase.dragging());
         self.edit.sel_heard.from = Some(self.edit.selection_basis(self.commit.commits));

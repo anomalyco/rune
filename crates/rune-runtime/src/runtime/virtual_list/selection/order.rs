@@ -279,12 +279,13 @@ impl RuntimeCore {
         first_ord: &TreeOrder,
         last_ord: &TreeOrder,
     ) -> Option<(usize, usize)> {
-        if v.keys.is_empty() {
+        let len = v.logical_item_count();
+        if len == 0 {
             return None;
         }
         let anc = self.list_ancestor_steps(list_node);
         let min_ord = TreeOrder::row_min(&anc, list_node, 0);
-        let max_ord = TreeOrder::row_max(&anc, list_node, v.keys.len() - 1);
+        let max_ord = TreeOrder::row_max(&anc, list_node, len - 1);
         if last_ord < &min_ord || first_ord > &max_ord {
             return None;
         }
@@ -294,7 +295,7 @@ impl RuntimeCore {
             let s = ord.as_slice();
             s.len() > d && s[..d] == anc[..] && s[d].0 == slot
         };
-        let last_idx = v.keys.len() - 1;
+        let last_idx = len - 1;
         let r0 = if in_list(first_ord) { first_ord.as_slice()[d].1.min(last_idx) } else { 0 };
         let r1 = if in_list(last_ord) { last_ord.as_slice()[d].1.min(last_idx) } else { last_idx };
         (r0 <= r1).then_some((r0, r1))
@@ -311,7 +312,7 @@ impl RuntimeCore {
     ) -> Vec<(String, usize, usize, usize)> {
         let mut all = Vec::new();
         for (lp, v) in &self.commit.virtuals {
-            if v.keys.is_empty() {
+            if v.logical_item_count() == 0 {
                 continue;
             }
             let Some(ln) = self.selection_live(lp) else { continue };

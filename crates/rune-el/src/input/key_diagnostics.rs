@@ -212,6 +212,31 @@ impl KeyDiagnostics {
         }
     }
 
+    #[inline]
+    #[track_caller]
+    #[doc(hidden)] pub fn record_virtual_duplicates(
+        &mut self,
+        parent_path: &str,
+        sibling_count: usize,
+        renamed: &[(usize, String)],
+    ) {
+        if renamed.is_empty() {
+            return;
+        }
+        let duplicates = renamed
+            .iter()
+            .map(|(_, key)| DuplicateKey {
+                key: key.clone(),
+                parent_path: parent_path.to_owned(),
+                sibling_count,
+                message: format!(
+                    "duplicate virtual row key {key:?} under {parent_path:?}; give rows unique keys"
+                ),
+            })
+            .collect();
+        self.record_duplicates_cold(duplicates);
+    }
+
     #[cold]
     #[inline(never)]
     #[track_caller]

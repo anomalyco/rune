@@ -109,7 +109,7 @@ impl VirtualList {
 
     #[doc(hidden)] pub fn place(&mut self, row_range: Range<usize>) {
         let rows = self.row_count();
-        let total = self.prefix(rows);
+        let total = self.prefix(rows) + self.tail_extent();
         let (start, end) = (row_range.start.min(rows), row_range.end.max(row_range.start).min(rows));
         let next_range = self.item_range_of_rows(start..end);
         let next_before = self.prefix(start);
@@ -184,14 +184,15 @@ impl VirtualList {
         if self.overscan_override.is_some()
             || !self.indexed
             || pinned
-            || self.has_unhydrated_prefix()
             || !self.viewport.is_finite()
             || self.viewport <= 0.0
         {
             return false;
         }
-        if self.row_count() == 0 {
-            return true;
+        let rows = self.row_count();
+        let logical_rows = self.logical_row_count();
+        if rows == 0 {
+            return logical_rows == 0;
         }
         if self.viewport_uncovered(offset, false) {
             return false;
@@ -202,6 +203,9 @@ impl VirtualList {
         let (before_vp, after_vp) = self.overscan_sides_vp();
         let lo = offset - vp * f64::from(before_vp.min(IDLE_OVERSCAN));
         let hi = offset + vp * (1.0 + f64::from(after_vp.min(IDLE_OVERSCAN)));
+        if rows < logical_rows && hi > pad + self.prefix(rows) {
+            return false;
+        }
         let want_start = self.extents.first_ending_after_with_pad(pad, lo);
         let want_end = self.extents.first_starting_at_or_after_with_pad(pad, hi);
         let cur = self.mounted_row_range();
@@ -253,16 +257,17 @@ impl VirtualList {
     /// scrolling while the viewport stays inside currently mounted rows.
     pub fn needs_mounted_window(&self, offset: f64, pinned: bool) -> bool {
         let rows = self.row_count();
-        if rows == 0 { return false; }
+        let logical_rows = self.logical_row_count();
+        if rows == 0 { return logical_rows > 0; }
         let cur = self.mounted_row_range();
         if self.keep_mounted_up_to != 0
             && self.keeps_all_mounted()
-            && (cur.start > 0 || cur.end < rows)
+            && (cur.start > 0 || cur.end < logical_rows)
         {
             return true;
         }
         if pinned {
-            return cur.end != rows || self.passed || self.viewport_uncovered(0.0, true);
+            return cur.end != logical_rows || self.passed || self.viewport_uncovered(0.0, true);
         }
         // A shared-viewport list scrolled past its trailing overscan still holding mounted rows
         // (or a pinned header) must request a window pass so those offscreen rows evict cleanly.
@@ -283,7 +288,7 @@ impl VirtualList {
         let bot_edge = vp * f64::from(after_edge_vp);
         let top = pad + self.row_end(cur.start.min(rows));
         (cur.start > 0 && offset < top + top_edge)
-            || (cur.end < rows && offset + vp > pad + self.prefix(cur.end) - bot_edge)
+            || (cur.end < logical_rows && offset + vp > pad + self.prefix(cur.end) - bot_edge)
     }
 
     /// Whether the viewport at `offset` (or the end when `pinned`) reaches an unmounted row,
@@ -291,14 +296,15 @@ impl VirtualList {
     /// or after `range.end - 1` belongs to no row and is covered.
     pub fn viewport_uncovered(&self, offset: f64, pinned: bool) -> bool {
         let rows = self.row_count();
-        if rows == 0 { return false; }
+        let logical_rows = self.logical_row_count();
+        if rows == 0 { return logical_rows > 0; }
         let cur = self.mounted_row_range();
         let passed = self.passed || self.passes_at(offset, pinned);
         let offset = if pinned { self.camera_max_offset() } else if self.nested && passed { offset } else { offset.min(self.camera_max_offset()) };
         let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
         let prev_end = pad + self.row_end(cur.start.min(rows));
         (cur.start > 0 && offset < prev_end)
-            || (cur.end < rows && offset + vp > pad + self.prefix(cur.end))
+            || (cur.end < logical_rows && offset + vp > pad + self.prefix(cur.end))
     }
 
     /// How many rows of the overscan around `offset` are still unmounted: zero when the window
@@ -309,18 +315,58 @@ impl VirtualList {
     /// extended by [`Self::pinned_window_start`] up to [`Self::pinned_rows`] rows within its
     /// pixel ceiling, as [`select_with`](Self::select_with) mounts them.
     #[doc(hidden)] pub fn unfilled(&self, offset: f64, pinned: bool) -> usize {
-        if self.keys.is_empty() { return 0; }
+        let rows = self.row_count();
+        let logical_rows = self.logical_row_count();
+        if logical_rows == 0 { return 0; }
+        if rows == 0 { return logical_rows; }
         let cur = self.mounted_row_range();
-        let (start, end) = if pinned {
-            let (start, end) = self.overscan(self.camera_max_offset());
-            (self.pinned_window_start(start, end), end)
+        let (clamped, start, end) = if pinned {
+            let clamped = self.camera_max_offset();
+            let (start, end) = self.overscan(clamped);
+            (clamped, self.pinned_window_start(start, end), end)
         } else {
             let passed = self.passed || self.passes_at(offset, false);
             let clamped = if self.nested && passed { offset } else { offset.min(self.camera_max_offset()) };
-            self.overscan(clamped)
+            let (start, end) = self.overscan(clamped);
+            (clamped, start, end)
+        };
+        let tail_rows = if rows < logical_rows {
+            if self.keep_mounted_up_to != 0 && self.keeps_all_mounted() {
+                logical_rows - rows
+            } else {
+                let tail_lo = self.pad_start_f64() + self.prefix(rows);
+                let tail_hi = tail_lo + self.tail_extent().max(0.0);
+                let (lo, hi) = self.overscan_bounds(clamped);
+                let span_lo = lo.max(tail_lo);
+                let span_hi = hi.min(tail_hi);
+                if span_hi > span_lo {
+                    let gap = f64::from(self.gap.max(0.0));
+                    let est = f64::from(self.estimate.max(0.0));
+                    let stride = (est + gap).max(1.0);
+                    let first_start = tail_lo + gap;
+                    let rem = logical_rows - rows;
+                    let first = if span_lo < first_start + est {
+                        0
+                    } else {
+                        let f = ((span_lo - first_start - est) / stride).floor() + 1.0;
+                        if !f.is_finite() || f >= rem as f64 { rem } else { f as usize }
+                    };
+                    let last = if span_hi <= first_start {
+                        0
+                    } else {
+                        let l = ((span_hi - first_start) / stride).ceil();
+                        if !l.is_finite() || l >= rem as f64 { rem } else { l as usize }
+                    };
+                    last.saturating_sub(first)
+                } else {
+                    0
+                }
+            }
+        } else {
+            0
         };
         let mounted = cur.end.min(end).saturating_sub(cur.start.max(start));
-        end.saturating_sub(start) - mounted
+        end.saturating_sub(start) - mounted + tail_rows
     }
 
     /// Zero-allocation, `Clone` iterator over mounted item indices in ascending document order,

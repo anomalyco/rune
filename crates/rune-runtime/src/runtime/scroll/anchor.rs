@@ -371,6 +371,23 @@ impl RuntimeCore {
     /// (by leading edge or device-pixel-snapped vertical midpoint), before clamping.
     /// A virtual item not mounted yet stands where its list's estimates put it: the jump there
     /// mounts it, and is placed again from its laid-out geometry once it has (`scroll_to_offsets`).
+    /// Whether `key` matches a live mounted element or `TextHighlight` (which takes precedence
+    /// over unmounted virtual rows in [`Self::anchor_offset`]).
+    #[doc(hidden)] pub fn has_mounted_anchor_target(&self, key: &str, mode: offset::ScrollKeyAnchor) -> bool {
+        let center = mode == offset::ScrollKeyAnchor::CenterSnapped;
+        let found = |scope: Option<&str>, k: &str| {
+            self.live_named(scope, k).is_some()
+                || if center {
+                    self.highlight_inline_target_in(&self.tree.nodes, scope, k)
+                } else {
+                    self.highlight_target_in(&self.tree.nodes, scope, k)
+                }
+                .is_some_and(|(i, _)| !self.subtree_exiting(i))
+        };
+        found(None, key)
+            || key.rmatch_indices('/').any(|(at, _)| found(Some(&key[..at]), &key[at + 1..]))
+    }
+
     #[doc(hidden)] pub fn anchor_offset(&self, key: &str, at: f64, mode: offset::ScrollKeyAnchor) -> Option<(usize, bool, f64)> {
         if !at.is_finite() { return None; }
         let center = mode == offset::ScrollKeyAnchor::CenterSnapped;

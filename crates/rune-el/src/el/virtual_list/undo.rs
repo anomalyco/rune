@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, RowKey, RowKeySet, StickyIndex, VirtualFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, PrefixBootstrap, RowKey, RowKeySet, StickyIndex, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use rune_core::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
@@ -156,6 +156,7 @@ impl VirtualListUndo {
     reported_visible_detail: Option<crate::el::VisibleRows>,
     mounted: Option<Mounted>,
     overscan_fill: OverscanFill,
+    prefix_bootstrap: Option<PrefixBootstrap>,
     keys_gen: u64,
     layout_gen: u64,
     last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
@@ -244,6 +245,7 @@ impl VirtualListDelta {
             reported_visible_detail: v.reported_visible_detail.clone(),
             mounted: v.mounted.clone(),
             overscan_fill: v.overscan_fill,
+            prefix_bootstrap: v.prefix_bootstrap.clone(),
             keys_gen: v.keys_gen,
             layout_gen: v.layout_gen,
             last_committed_geom: v.last_committed_geom,
@@ -400,6 +402,7 @@ impl VirtualListDelta {
         v.reported_visible_detail = self.reported_visible_detail;
         v.mounted = self.mounted;
         v.overscan_fill = self.overscan_fill;
+        v.prefix_bootstrap = self.prefix_bootstrap;
         v.keys_gen = self.keys_gen;
         v.layout_gen = self.layout_gen;
         v.last_committed_geom = self.last_committed_geom;

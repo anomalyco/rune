@@ -185,6 +185,11 @@ impl Measurement<'_> {
             if !held && !owned {
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, overscroll);
             }
+            if v.has_unhydrated_prefix() {
+                let target = if pinned { usize::MAX } else { v.prefix_hydration_target(offset) };
+                let renamed = v.ensure_prefix_hydrated_to(target, self.app.states_ref());
+                self.key_diagnostics.record_virtual_duplicates(&path, v.keys.len(), &renamed);
+            }
             let shown = std::mem::take(&mut v.shown);
             let instant_pose = v.take_instant_pose_fill();
             let budget = if full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager {

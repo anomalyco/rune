@@ -120,12 +120,14 @@ fn frame0_prefix_bootstrap_preserves_total_extent_and_hydrates_on_virtual_fill()
         extent_f0.to_bits(),
         "settled VirtualList::extent() must match Frame 0 extent bit-for-bit",
     );
-    assert_eq!(
-        rt.core().commit.virtuals[path].keys.len(),
-        COUNT,
-        "virtual_fill must hydrate all keys"
+    let v_settled = &rt.core().commit.virtuals[path];
+    assert!(
+        v_settled.has_unhydrated_prefix() && v_settled.keys.len() < 64,
+        "virtual_fill must keep unrequested tail keys unhydrated, got {}",
+        v_settled.keys.len(),
     );
-    assert!(!rt.core().commit.virtuals[path].has_deferred_overscan_fill());
+    assert_eq!(v_settled.logical_item_count(), COUNT);
+    assert!(!v_settled.has_deferred_overscan_fill());
     assert!(
         (max_settled - max_f0).abs() < 1.0,
         "scrollbar proportion must stay stable across hydration: Frame 0={max_f0} settled={max_settled}",
@@ -189,8 +191,8 @@ fn frame0_prefix_bootstrap_preserves_total_extent_and_hydrates_on_virtual_fill()
         grid_calls.get(),
     );
     assert!(
-        anim_g0 && rt_grid.core().commit.virtuals[g_path].has_deferred_overscan_fill(),
-        "Frame 0 grid must arm OverscanFill::Deferred and wake virtual_fill",
+        !anim_g0 && !rt_grid.core().commit.virtuals[g_path].has_deferred_overscan_fill(),
+        "Frame 0 grid already covers its overscan and must settle without a full-table wake",
     );
     assert!(
         (g_max_f0 - EXPECTED_GRID_MAX).abs() < 1.0,
@@ -202,10 +204,9 @@ fn frame0_prefix_bootstrap_preserves_total_extent_and_hydrates_on_virtual_fill()
         g_frames += 1;
         assert!(g_frames <= 30, "grid virtual_fill must settle promptly");
     }
-    assert_eq!(
-        rt_grid.core().commit.virtuals[g_path].keys.len(),
-        GRID_COUNT
-    );
+    let vg_settled = &rt_grid.core().commit.virtuals[g_path];
+    assert!(vg_settled.has_unhydrated_prefix() && vg_settled.keys.len() < 64);
+    assert_eq!(vg_settled.logical_item_count(), GRID_COUNT);
     assert!((rt_grid.core().scroll.scrolls[&g_scroll_id].max - g_max_f0).abs() < 1.0);
 }
 
@@ -267,10 +268,11 @@ fn frame0_prefix_bootstrap_hydrates_immediately_on_programmatic_scroll_to() {
         false
     });
     rt.frame(1.0 / 120.0);
-    assert_eq!(
-        rt.core().commit.virtuals[path].keys.len(),
-        COUNT,
-        "post-Frame-0 programmatic scroll_to must hydrate all keys immediately",
+    let v_jump = &rt.core().commit.virtuals[path];
+    assert!(
+        v_jump.has_unhydrated_prefix() && v_jump.keys.len() > 500 && v_jump.keys.len() < COUNT,
+        "post-Frame-0 programmatic scroll_to must hydrate only through the target window, got {}",
+        v_jump.keys.len(),
     );
     assert!(
         rt.core().commit.virtuals[path].range.contains(&500),
@@ -485,20 +487,17 @@ fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_a
         "a11y tree must report full item count on Frame 0 before hydration",
     );
     assert!(
-        anim_f0,
-        "VirtualFill::Lazy must still wake Frame 1 to hydrate Frame-0 prefix keys"
+        !anim_f0,
+        "VirtualFill::Lazy must not wake an idle fill frame just to hydrate prefix keys"
     );
 
     let anim_f1 = rt_lazy.frame(1.0 / 120.0);
-    assert!(!rt_lazy.core().commit.virtuals["vp/rows"].has_unhydrated_prefix());
-    assert_eq!(
-        rt_lazy.core().commit.virtuals["vp/rows"].keys.len(),
-        COUNT,
-        "Frame 1 must hydrate all keys even for VirtualFill::Lazy",
-    );
+    let v_lazy = &rt_lazy.core().commit.virtuals["vp/rows"];
+    assert!(v_lazy.has_unhydrated_prefix() && v_lazy.keys.len() < 64);
+    assert_eq!(v_lazy.logical_item_count(), COUNT);
     assert!(
         !anim_f1,
-        "once hydrated, VirtualFill::Lazy must stop idle overscan fills"
+        "VirtualFill::Lazy must stay idle while its viewport is covered"
     );
 }
 
@@ -888,7 +887,10 @@ fn frame0_prefix_bootstrap_above_keep_mounted_cap_mounts_only_visible_rows() {
 
     let mut rt = Runtime::new((), view, (320.0, VIEW_H), Env::new(true, 1.0));
     let anim_f0 = rt.frame(0.0);
-    assert!(anim_f0, "Frame 0 prefix bootstrap must wake virtual_fill");
+    assert!(
+        !anim_f0,
+        "Frame 0 zero-overscan prefix bootstrap already covers its viewport and must stay idle"
+    );
     let v0 = &rt.core().commit.virtuals["vp/rows"];
     assert!(v0.has_unhydrated_prefix());
     assert_eq!(v0.keys.len(), 12);
@@ -907,7 +909,8 @@ fn frame0_prefix_bootstrap_above_keep_mounted_cap_mounts_only_visible_rows() {
         assert!(fill_frames <= 30, "virtual_fill must settle promptly");
     }
     let v = &rt.core().commit.virtuals["vp/rows"];
-    assert!(!v.has_unhydrated_prefix());
-    assert_eq!(v.keys.len(), COUNT);
+    assert!(v.has_unhydrated_prefix());
+    assert_eq!(v.keys.len(), 12);
+    assert_eq!(v.logical_item_count(), COUNT);
     assert_eq!(v.range, 0..10);
 }

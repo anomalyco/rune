@@ -157,7 +157,9 @@ impl RuntimeCore {
         providers: &mut Vec<(String, SelectionCopy)>,
     ) -> (usize, bool) {
         let Some(v) = self.commit.virtuals.get(list_path) else { return (0, false) };
-        let Some(key) = v.keys.get(r) else { return (0, false) };
+        let state = app.states_ref();
+        let Some(key_owned) = v.key_at_with_source(r, state) else { return (0, false) };
+        let key = &key_owned;
         let (group_path, inert, off, freeze, in_secure) = (
             v.selection.scope.group_path.as_deref(),
             v.selection.scope.inert,
@@ -168,7 +170,6 @@ impl RuntimeCore {
         if in_secure {
             return (0, false);
         }
-        let state = app.states_ref();
         let before = texts.len();
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
@@ -367,7 +368,7 @@ impl RuntimeCore {
                 && !v.selection.scope.inert
             {
                 let list_end = self.tree.subtree_end(j);
-                if !v.keys.is_empty()
+                if v.logical_item_count() > 0
                     && let Some((row_start, row_end)) =
                         self.list_row_span_in_range(j, v, &ctx.first_ord, &ctx.last_ord)
                 {
@@ -409,9 +410,8 @@ impl RuntimeCore {
                 self.walk_mounted_range_collect(row_node, row_end_node, ctx);
             } else {
                 ctx.prev_mounted = None;
-                let row_key = &v.keys[r];
                 let mut first_in_row = true;
-                if v.selection.pins.has_text_row(row_key) {
+                if let Some(row_key) = v.keys.get(r).filter(|rk| v.selection.pins.has_text_row(rk)) {
                     for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
                         if append_offscreen_piece(
                             &anc, list_node, r, t, &mut first_in_row,

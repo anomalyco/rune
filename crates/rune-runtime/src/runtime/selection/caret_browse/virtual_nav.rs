@@ -294,7 +294,7 @@ impl RuntimeCore {
         let target_in_list = f64::from(target_y - list_top) + v.layout_origin;
 
         // If paging past the list's ends into a mounted header/footer, let mounted paging handle it.
-        let total_h = f64::from(v.pad_top) + v.prefix(v.keys.len());
+        let total_h = v.extent() - f64::from(v.pad_bottom);
         if !down && target_in_list < f64::from(v.pad_top) && texts.first().is_some_and(|&t| t < list_node) {
             return None;
         }
@@ -440,6 +440,10 @@ impl RuntimeCore {
             let Some(target) = self.edit.selectable.pending_move.target().cloned() else {
                 return;
             };
+            if target.scan_dir > 0 && let Some(next) = self.commit.virtuals.get(&target.list_path)
+                .filter(|v| v.has_unhydrated_prefix() && v.index_of(&target.row_key).is_some_and(|i| i + 1 >= v.keys.len()))
+                .map(|v| v.keys.len().saturating_add(4))
+            { self.hydrate_virtual_prefix_to(app, &target.list_path, next); }
             let event = self.inspect_pending_target(&target);
             let effects = pending::step(&mut self.edit.selectable.pending_move, event);
             if effects.is_empty() {

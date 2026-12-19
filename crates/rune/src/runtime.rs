@@ -717,6 +717,8 @@ pub mod commit {
                 use super::*;
                 #[allow(unused_imports)]
                 pub use rune_runtime::runtime::commit::measure::virtuals::window::*;
+                #[path = "commit/measure/virtuals/prefix_hydration_tests.rs"]
+                mod prefix_hydration_tests;
                 #[path = "commit/measure/virtuals/window_tests.rs"]
                 mod tests;
             }
