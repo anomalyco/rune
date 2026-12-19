@@ -305,6 +305,7 @@ impl PanicRecovery {
             entry.touch_seq = next_touch;
             store.touch_counter = next_touch;
             store.last_clock = store.last_clock.max(now);
+            store.overflow_notified = false;
         }
         rebuild
     }
@@ -444,6 +445,7 @@ fn before_build(
             if committing && !verifying {
                 if let Some(removed) = store.entries.remove(key) {
                     removed.bump_epoch();
+                    store.overflow_notified = false;
                 }
                 if store.entries.is_empty() {
                     scope.store = None;
@@ -506,6 +508,7 @@ fn note_boundary_healthy(key: &str) {
         };
         if remove {
             store.entries.remove(key);
+            store.overflow_notified = false;
             if store.entries.is_empty() {
                 scope.store = None;
             }
@@ -564,6 +567,22 @@ fn record_boundary_panic(
         let is_new = !store.entries.contains_key(key);
         if is_new {
             store.evict_to(MAX_TRACKED_BOUNDARIES.saturating_sub(1), now, commit_seq);
+            if store.entries.len() >= MAX_TRACKED_BOUNDARIES {
+                let report = PanicReport::with_meta(
+                    PanicPhase::View,
+                    message,
+                    1,
+                    false,
+                    now,
+                    location,
+                    context,
+                );
+                if !store.overflow_notified {
+                    store.overflow_notified = true;
+                    scope.pending_notifies.push(report.clone());
+                }
+                return (report, None);
+            }
             let touch = store.next_touch();
             store
                 .entries

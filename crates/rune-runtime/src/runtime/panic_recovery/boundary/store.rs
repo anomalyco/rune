@@ -48,6 +48,9 @@ pub(super) struct BoundaryStore {
     pub(super) full_commit_seq: u64,
     pub(super) touch_counter: u64,
     pub(super) last_clock: f64,
+    /// Latched once a committing panic overflows [`MAX_TRACKED_BOUNDARIES`] without an evictable
+    /// slot so repeat renders do not keep queuing `on_panic` and dirtying every frame.
+    pub(super) overflow_notified: bool,
 }
 
 impl BoundaryStore {
@@ -57,6 +60,7 @@ impl BoundaryStore {
             full_commit_seq,
             touch_counter: 0,
             last_clock: clock,
+            overflow_notified: false,
         }
     }
 
@@ -83,14 +87,19 @@ impl BoundaryStore {
                     || Rc::strong_count(&entry.epoch) > 1
             }
         });
+        if self.entries.len() < MAX_TRACKED_BOUNDARIES {
+            self.overflow_notified = false;
+        }
         if shrink && !self.entries.is_empty() && self.entries.len() < before {
             crate::runtime::rest::shrink_map(&mut self.entries, 0);
         }
     }
 
-    /// Enforces `self.entries.len() <= limit`, evicting expired entries first and then the
-    /// lowest-priority, oldest-touched entry. Bumps `epoch` on eviction so any enclosing memo
-    /// cannot remain stranded on an unrecoverable cached fallback.
+    /// Enforces `self.entries.len() <= limit` where possible, evicting expired entries first and
+    /// then the lowest-priority, oldest-touched evictable entry. Active `Panicked` entries (touched
+    /// in `current_commit` or still pinned by a cached enclosing memo) are never evicted so
+    /// overflow cannot cause cyclic eviction, spurious `epoch` bumps, or endless `on_panic`
+    /// retries; callers must check `self.entries.len()` before inserting.
     pub(super) fn evict_to(&mut self, limit: usize, now: f64, current_commit: u64) {
         if self.entries.len() <= limit {
             return;
@@ -106,7 +115,7 @@ impl BoundaryStore {
             let Some(victim_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, entry)| {
+                .filter_map(|(k, entry)| {
                     let unseen = entry.last_seen_commit < current_commit;
                     let unpinned = Rc::strong_count(&entry.epoch) <= 1;
                     let tier: u8 = match &entry.state {
@@ -114,16 +123,18 @@ impl BoundaryStore {
                         RecoveryState::Panicked { .. } if unseen && unpinned => 1,
                         RecoveryState::Recovering { .. } if unseen => 2,
                         RecoveryState::Recovering { .. } => 3,
-                        RecoveryState::Panicked { .. } if unseen => 4,
-                        RecoveryState::Panicked { .. } => 5,
+                        RecoveryState::Panicked { .. } => return None,
                     };
-                    (tier, entry.touch_seq)
+                    Some(((tier, entry.touch_seq), k))
                 })
-                .map(|(k, _)| Rc::clone(k))
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, k)| Rc::clone(k))
             else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&victim_key) {
+            if let Some(removed) = self.entries.remove(&victim_key)
+                && !matches!(&removed.state, RecoveryState::Panicked { .. })
+            {
                 removed.bump_epoch();
             }
         }

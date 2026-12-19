@@ -171,7 +171,7 @@ impl Measurement<'_> {
                     sub_cx.titlebar = base_titlebar;
                     sub_cx.provided = plan.provided.clone();
 
-                    let ((mut child, child_cx), region_replayed) =
+                    let ((mut child, mut child_cx), region_replayed) =
                         crate::memo::in_retained_region_reads(plan.id, || {
                             crate::runtime::with_provided(plan.provided.as_ref(), || {
                                 input::focus::access_keys::with_keyboard_cues(cues, || {
@@ -181,6 +181,8 @@ impl Measurement<'_> {
                                 })
                             })
                         });
+                    child_cx.defaults.keyboard_shift =
+                        region_replayed.keyboard_shift.unwrap_or(base_defaults.keyboard_shift);
                     #[cfg(any(test, feature = "test-helpers"))]
                     built_order.push(plan.id);
                     repair_child_keys(&mut child, &plan.path, key_diagnostics);

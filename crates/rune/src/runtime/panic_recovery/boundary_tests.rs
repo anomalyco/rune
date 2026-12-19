@@ -736,12 +736,125 @@ mod unwind {
     }
 
     #[test]
+    fn overflowing_boundaries_do_not_evict_active_entries_or_spin_on_panic() {
+        const TOTAL: usize = 257;
+        struct State {
+            row_count: usize,
+            view_runs: Cell<u32>,
+            tracked_builds: Cell<u32>,
+            overflow_builds: Cell<u32>,
+            notified: usize,
+        }
+        let spec = AppSpec::new(
+            "boundary-overflow",
+            (320.0, 200.0),
+            || State {
+                row_count: TOTAL,
+                view_runs: Cell::new(0),
+                tracked_builds: Cell::new(0),
+                overflow_builds: Cell::new(0),
+                notified: 0,
+            },
+            |s: &State, _| {
+                s.view_runs.set(s.view_runs.get() + 1);
+                let mut root = col().key("root");
+                for i in 0..s.row_count {
+                    root = root.child(panic_boundary(
+                        format!("row-{i}"),
+                        0u32,
+                        || -> El {
+                            if i < 256 {
+                                s.tracked_builds.set(s.tracked_builds.get() + 1);
+                            } else {
+                                s.overflow_builds.set(s.overflow_builds.get() + 1);
+                            }
+                            panic!("row {i} boom");
+                        },
+                        |_| el().key(format!("fb-{i}")),
+                    ));
+                }
+                root
+            },
+        );
+        let mut rt = App::new(spec)
+            .on_panic(|s, _, _| s.notified += 1)
+            .headless_runtime((320.0, 200.0), Env::default());
+
+        // Frame 1 latches the first 256 boundaries; the 257th overflows without evicting any
+        // active entry and emits one rate-limited overflow `on_panic` notification.
+        rt.frame(0.0);
+        assert_eq!(rt.state.view_runs.get(), 1);
+        assert_eq!(rt.state.tracked_builds.get(), 256);
+        assert_eq!(rt.state.overflow_builds.get(), 1);
+        assert_eq!(rt.state.notified, TOTAL);
+        assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 256);
+        assert!(rt.core().commit.panic.has_tracked_boundary("row-0"));
+        assert!(rt.core().commit.panic.has_tracked_boundary("row-255"));
+        assert!(!rt.core().commit.panic.has_tracked_boundary("row-256"));
+        assert!(has_key(&rt, "fb-0"));
+        assert!(has_key(&rt, "fb-256"));
+
+        // Frame 2 drains the dirty flag set by Frame 1's `on_panic`: latched entries stay intact
+        // and the overflow boundary does not re-queue `on_panic` or re-dirty the window.
+        rt.frame(0.016);
+        assert_eq!(rt.state.view_runs.get(), 2);
+        assert_eq!(rt.state.tracked_builds.get(), 256);
+        assert_eq!(rt.state.overflow_builds.get(), 2);
+        assert_eq!(rt.state.notified, TOTAL);
+        assert!(!rt.core().commit.dirty);
+        assert!(rt.core().commit.panic.has_tracked_boundary("row-0"));
+        assert!(has_key(&rt, "fb-256"));
+
+        for _ in 0..8 {
+            assert!(!rt.frame(0.016));
+            assert!(!rt.core().commit.dirty);
+        }
+        assert_eq!(rt.state.view_runs.get(), 2);
+        assert_eq!(rt.state.tracked_builds.get(), 256);
+        assert_eq!(rt.state.notified, TOTAL);
+
+        // An explicit rebuild while still overflowing keeps `on_panic` suppressed.
+        rt.invalidate();
+        rt.frame(0.016);
+        assert_eq!(rt.state.view_runs.get(), 3);
+        assert_eq!(rt.state.tracked_builds.get(), 256);
+        assert_eq!(rt.state.overflow_builds.get(), 3);
+        assert_eq!(rt.state.notified, TOTAL);
+        assert!(!rt.core().commit.dirty);
+        assert!(!rt.frame(0.016));
+
+        // Dropping below capacity and recovering a boundary each reset the overflow gate.
+        rt.update(|s, _| s.row_count = 255);
+        rt.frame(0.016);
+        assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 255);
+        assert!(!rt.core().commit.dirty);
+
+        rt.update(|s, _| s.row_count = TOTAL);
+        rt.frame(0.016);
+        assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 256);
+        assert_eq!(rt.state.notified, TOTAL + 2);
+        rt.frame(0.016);
+        assert_eq!(rt.state.notified, TOTAL + 2);
+        assert!(!rt.core().commit.dirty);
+        assert!(!rt.frame(0.016));
+
+        rt.recover_panic_at("row-0");
+        rt.frame(0.016);
+        assert_eq!(rt.state.notified, TOTAL + 4);
+        rt.frame(0.016);
+        assert_eq!(rt.state.notified, TOTAL + 4);
+        assert!(!rt.core().commit.dirty);
+        assert!(!rt.frame(0.016));
+    }
+
+    #[test]
     fn unwind_restores_enclosing_reads_and_replayed_state() {
         use crate::KeyboardShift;
         use crate::memo::reads::Read;
 
         struct State {
             base_policy: Option<KeyboardShift>,
+            in_memo: bool,
             outer_ver: u32,
         }
         let spec = AppSpec::new(
@@ -749,20 +862,36 @@ mod unwind {
             (320.0, 200.0),
             || State {
                 base_policy: Some(KeyboardShift::Enabled),
+                in_memo: true,
                 outer_ver: 0,
             },
-            |s: &State, _| {
+            |s: &State, cx: &mut Cx<State>| {
                 let base_policy = s.base_policy;
                 let ver = s.outer_ver;
-                col().key("root").child(memo("outer", ver, move || {
+                if !s.in_memo {
                     if let Some(policy) = base_policy {
-                        crate::memo::record_keyboard_shift(policy);
+                        cx.keyboard_shift(policy);
+                    }
+                    let child = panic_boundary(
+                        "bad-direct",
+                        ver,
+                        || -> El {
+                            cx.keyboard_shift(KeyboardShift::Disabled);
+                            panic!("direct keyboard_shift leak boom");
+                        },
+                        |_| text("fb").key("fb"),
+                    );
+                    return col().key("root").child(child);
+                }
+                col().key("root").child(memo("outer", ver, || {
+                    if let Some(policy) = base_policy {
+                        cx.keyboard_shift(policy);
                     }
                     let child = panic_boundary(
                         "bad",
                         ver,
                         || -> El {
-                            crate::memo::record_keyboard_shift(KeyboardShift::Disabled);
+                            cx.keyboard_shift(KeyboardShift::Disabled);
                             let _ = crate::memo::window_size();
                             panic!("reads leak boom");
                         },
@@ -806,7 +935,8 @@ mod unwind {
         assert!(!rt.core().commit.window_size_read().width);
         assert!(!rt.core().commit.window_size_read().height);
 
-        // Without a prior policy, a panicked subtree's `Disabled` call must not leak either.
+        // Without a prior policy, a panicked subtree's `Cx::keyboard_shift(Disabled)` must not leak
+        // through `cx.defaults.keyboard_shift` on either the initial build or cached replay.
         rt.update(|s, _| {
             s.base_policy = None;
             s.outer_ver = 1;
@@ -818,5 +948,21 @@ mod unwind {
         rt.frame(0.016);
         assert_eq!(rt.core().commit.defaults.keyboard_shift, KeyboardShift::Auto);
         assert!(!rt.core().app_handles_keyboard());
+
+        // Same invariant directly in `view` (outside any `memo`).
+        for (base_policy, expected, ver) in [
+            (None, KeyboardShift::Auto, 2u32),
+            (Some(KeyboardShift::Enabled), KeyboardShift::Enabled, 3u32),
+        ] {
+            rt.update(|s, _| {
+                s.in_memo = false;
+                s.base_policy = base_policy;
+                s.outer_ver = ver;
+            });
+            rt.frame(0.016);
+            assert!(has_key(&rt, "fb"));
+            assert_eq!(rt.core().commit.defaults.keyboard_shift, expected);
+            assert!(!rt.core().app_handles_keyboard());
+        }
     }
 }

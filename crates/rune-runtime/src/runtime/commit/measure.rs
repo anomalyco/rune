@@ -626,7 +626,9 @@ impl Measurement<'_> {
             self.time_scale = cx.time_scale;
             self.zoom = cx.zoom;
             self.defaults = cx.defaults;
-            if let Some(policy) = replayed.keyboard_shift { self.defaults.keyboard_shift = policy; }
+            // Derive from `replayed.keyboard_shift` (rolled back by `panic_boundary` on unwind) so
+            // a panicked subtree cannot leak a stale `cx.defaults.keyboard_shift` over `Auto`.
+            self.defaults.keyboard_shift = replayed.keyboard_shift.unwrap_or(crate::KeyboardShift::Auto);
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;

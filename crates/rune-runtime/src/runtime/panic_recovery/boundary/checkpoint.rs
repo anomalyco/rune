@@ -223,6 +223,9 @@ impl MemoCheckpoint {
                 s.verifying = inner.verifying;
                 s.env = inner.env;
                 s.provided = inner.provided;
+                // `measure_view` and retained-region commit/expand reconcile
+                // `cx.defaults.keyboard_shift` from `replayed.keyboard_shift`, so rewinding it here
+                // also discards any `Cx::keyboard_shift` write made before the panic.
                 inner.replayed.rewind(&mut s.replayed);
             })
             .ok();
