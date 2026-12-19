@@ -282,10 +282,12 @@ impl WebSlotPlan {
         let mask_plan = plan_mask(unshifted_clip[2], unshifted_clip[3], &cutouts);
         let fully_occluded = matches!(mask_plan, MaskPlan::FullyOccluded);
         let rounded_clip = rounded_clip_from_draw(unshifted_clip, draw.rounded_clip, scale);
-        // Under-hosted views rely on Rune's canvas compositing above them and the hit-shield
-        // for pointer routing, so leave the slot wrapper unmasked by occluders.
+        // Under-hosted views skip occluder cutouts (the canvas composites above them) but keep
+        // enclosing rounded ancestor clips; the hit-shield mirrors them for pointer routing.
         let clip_path = if under {
-            None
+            rounded_clip.as_ref().and_then(|rc| {
+                super::rounded_clip::format_inset_rounded(unshifted_clip[2], unshifted_clip[3], rc)
+            })
         } else {
             super::rounded_clip::css_clip_path_with_rounded(
                 unshifted_clip[2],
@@ -361,6 +363,7 @@ struct UnderRegion {
     radii: [f64; 4],
     cutouts: Vec<ClipCutout>,
     mask: MaskPlan,
+    partial_rounded: Option<ClipCutout>,
 }
 
 fn clip_cutout_to_bounds(
@@ -461,35 +464,6 @@ fn resolve_evenodd_radii(
     Some(out)
 }
 
-/// Appends conservative axis-aligned L-bar pairs covering the full circular corner spandrel
-/// `bbox(rect) \ rounded(rect, radii)` so `nonzero` shield fallbacks never leak clicks through
-/// visually opaque rounded corners.
-fn push_corner_spandrel_shields(out: &mut Vec<ClipCutout>, rect: [f64; 4], radii: [f64; 4]) {
-    let [x0, y0, w, h] = rect;
-    let (x1, y1) = (x0 + w, y0 + h);
-    let factor = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
-    let mut push = |r: [f64; 4]| {
-        if r[2] > 0.0 && r[3] > 0.0 {
-            out.push(ClipCutout { rect: r, radii: [0.0; 4] });
-        }
-    };
-    for (idx, &rad) in radii.iter().enumerate() {
-        let r = rad.min(w).min(h);
-        if r <= 0.0 {
-            continue;
-        }
-        // Any (dx, dy) in [0, r]^2 with (r - dx)^2 + (r - dy)^2 >= r^2 satisfies
-        // min(dx, dy) <= r * (1 - 1/sqrt(2)); ceil to 0.01 px to stay conservative.
-        let k = (((r * factor) * 100.0).ceil() / 100.0).min(r);
-        match idx {
-            0 => { push([x0, y0, r, k]); push([x0, y0, k, r]); }
-            1 => { push([x1 - r, y0, r, k]); push([x1 - k, y0, k, r]); }
-            2 => { push([x1 - r, y1 - k, r, k]); push([x1 - k, y1 - r, k, r]); }
-            _ => { push([x0, y1 - k, r, k]); push([x0, y1 - r, k, r]); }
-        }
-    }
-}
-
 /// Builds the CSS `clip-path` for `[data-rune-native-views-shield]` above Rune's canvas, covering
 /// `[0, 0, layer_size[0], layer_size[1]]` while punching holes over the uncovered regions of every
 /// interactive `Under` slot (`!inert && !fully_occluded`).
@@ -529,15 +503,21 @@ fn push_corner_spandrel_shields(out: &mut Vec<ClipCutout>, rect: [f64; 4], radii
         let (unshifted_clip, inner_frame) = clip_and_inner_frames(rect, clip);
         let sx = unshifted_clip[0];
         let sy = unshifted_clip[1] + dy;
-        let x0 = sx.max(0.0);
-        let y0 = sy.max(0.0);
-        let x1 = (sx + unshifted_clip[2]).min(lw);
-        let y1 = (sy + unshifted_clip[3]).min(lh);
-        let rw = x1 - x0;
-        let rh = y1 - y0;
-        if rw <= 0.0 || rh <= 0.0 {
+        let rounded_clip = rounded_clip_from_draw(unshifted_clip, draw.rounded_clip, scale);
+        let raw_bounds = [
+            sx.max(0.0),
+            sy.max(0.0),
+            (sx + unshifted_clip[2]).min(lw),
+            (sy + unshifted_clip[3]).min(lh),
+        ];
+        let Some(([x0, y0, x1, y1], layer_rc)) = super::rounded_clip::clamp_shield_bounds_to_rounded(
+            raw_bounds,
+            [sx, sy],
+            rounded_clip.as_ref(),
+        ) else {
             continue;
-        }
+        };
+        let (rw, rh) = (x1 - x0, y1 - y0);
         let raw_cutouts = clip_cutouts_from_draw(unshifted_clip, &draw.occluders, scale);
         let cutouts: Vec<ClipCutout> = raw_cutouts
             .iter()
@@ -565,7 +545,12 @@ fn push_corner_spandrel_shields(out: &mut Vec<ClipCutout>, rect: [f64; 4], radii
         } else {
             [0.0; 4]
         };
-        regions.push(UnderRegion { rect: [x0, y0, rw, rh], radii, cutouts, mask });
+        let (radii, partial_rounded) = super::rounded_clip::merge_shield_rounded_radii(
+            [x0, y0, rw, rh],
+            radii,
+            layer_rc.as_ref(),
+        );
+        regions.push(UnderRegion { rect: [x0, y0, rw, rh], radii, cutouts, mask, partial_rounded });
     }
     if regions.is_empty() {
         return None;
@@ -575,9 +560,10 @@ fn push_corner_spandrel_shields(out: &mut Vec<ClipCutout>, rect: [f64; 4], radii
         .map(|r| ClipCutout { rect: r.rect, radii: r.radii })
         .collect();
     let evenodd_radii: Option<Vec<[f64; 4]>> = if !any_cutouts_overlap(&outers)
-        && regions
-            .iter()
-            .all(|r| matches!(r.mask, MaskPlan::None | MaskPlan::EvenOddCutouts))
+        && regions.iter().all(|r| {
+            r.partial_rounded.is_none()
+                && matches!(r.mask, MaskPlan::None | MaskPlan::EvenOddCutouts)
+        })
     {
         regions.iter().map(|r| resolve_evenodd_radii(r.rect, r.radii, &r.cutouts)).collect()
     } else {
@@ -610,7 +596,10 @@ fn push_corner_spandrel_shields(out: &mut Vec<ClipCutout>, rect: [f64; 4], radii
     let mut holes = Vec::new();
     for r in &regions {
         let mut blocked = r.cutouts.clone();
-        push_corner_spandrel_shields(&mut blocked, r.rect, r.radii);
+        super::rounded_clip::push_corner_spandrel_shields(&mut blocked, r.rect, r.radii);
+        if let Some(rc) = r.partial_rounded {
+            super::rounded_clip::push_corner_spandrel_shields(&mut blocked, rc.rect, rc.radii);
+        }
         for rect in subtract_rects(r.rect, &blocked) {
             holes.push(ClipCutout { rect, radii: [0.0; 4] });
         }

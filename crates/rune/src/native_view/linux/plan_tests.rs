@@ -652,3 +652,124 @@ fn x11_rounded_ancestor_clip_trims_corners_intersects_occluders_and_clears() {
     assert_eq!(cleared.clip_shape, None);
     assert!(X11SlotDiff::compute(Some(&st), &cleared).clip_shape_changed);
 }
+
+#[test]
+fn x11_rounded_clip_enforces_strict_yx_banding_and_clamps_above_i16_max() {
+    use crate::NativeViewRoundedClip;
+    use super::plan::X11ShapeRect;
+    use super::rounded_clip::apply_x11_rounded_clip;
+
+    let assert_strict_yx_banded = |rects: &[X11ShapeRect]| {
+        let max = i32::from(i16::MAX);
+        for &r in rects {
+            assert!(r.w > 0 && r.h > 0, "empty rect in YX-banded output: {r:?}");
+            assert!(r.x >= 0 && r.y >= 0, "negative origin in output: {r:?}");
+            assert!(i32::from(r.x) + i32::from(r.w) <= max, "x2 exceeds i16::MAX: {r:?}");
+            assert!(i32::from(r.y) + i32::from(r.h) <= max, "y2 exceeds i16::MAX: {r:?}");
+        }
+        let mut i = 0;
+        let mut prev_y_end: Option<i32> = None;
+        let mut prev_spans: Vec<(i32, i32)> = Vec::new();
+        while i < rects.len() {
+            let y0 = i32::from(rects[i].y);
+            let h = i32::from(rects[i].h);
+            let y1 = y0 + h;
+            if let Some(py1) = prev_y_end {
+                assert!(y0 >= py1, "bands overlap or are out of order: prev_y1={py1}, y0={y0}");
+            }
+            let mut spans = Vec::new();
+            let mut prev_x_end: Option<i32> = None;
+            while i < rects.len() && i32::from(rects[i].y) == y0 {
+                let r = rects[i];
+                assert_eq!(i32::from(r.h), h, "mixed heights inside band y={y0}: {r:?}");
+                let x0 = i32::from(r.x);
+                let x1 = x0 + i32::from(r.w);
+                if let Some(px1) = prev_x_end {
+                    assert!(x0 > px1, "overlapping or unmerged spans in band y={y0}: {px1} vs {x0}");
+                }
+                spans.push((x0, x1));
+                prev_x_end = Some(x1);
+                i += 1;
+            }
+            if prev_y_end == Some(y0) {
+                assert_ne!(spans, prev_spans, "abutting identical bands at y={y0} were not merged");
+            }
+            prev_y_end = Some(y1);
+            prev_spans = spans;
+        }
+    };
+
+    // Unsorted, overlapping, staggered base rects intersected with rounded clip produce exact
+    // strict YX-banded output.
+    let card = NativeViewRoundedClip { rect: [0.0, 0.0, 40.0, 40.0], radii: [8.0; 4] };
+    let clip = X11Rect::new(0, 0, 40, 40);
+    let raw_base = vec![
+        X11ShapeRect::new(20, 10, 20, 30),
+        X11ShapeRect::new(0, 0, 25, 25),
+        X11ShapeRect::new(25, 10, 15, 15),
+    ];
+    let banded = apply_x11_rounded_clip(clip, Some(card), Some(raw_base.clone())).unwrap();
+    assert_strict_yx_banded(&banded);
+    let expected_mask = apply_x11_rounded_clip(clip, Some(card), None).unwrap();
+    assert_strict_yx_banded(&expected_mask);
+    let contains = |rs: &[X11ShapeRect], x: i32, y: i32| {
+        rs.iter().any(|r| {
+            let (rx, ry) = (i32::from(r.x), i32::from(r.y));
+            x >= rx && x < rx + i32::from(r.w) && y >= ry && y < ry + i32::from(r.h)
+        })
+    };
+    for y in 0..40 {
+        for x in 0..40 {
+            let want = contains(&raw_base, x, y) && contains(&expected_mask, x, y);
+            assert_eq!(contains(&banded, x, y), want, "coverage mismatch at ({x}, {y})");
+        }
+    }
+
+    // Two staggered occluders through `plan_x11_slot` stay strictly YX-banded.
+    let slot = NativeView::new();
+    let full = X11Capabilities::from_shape_version(1, 1);
+    let big_card = NativeViewRoundedClip { rect: [0.0, 0.0, 200.0, 200.0], radii: [12.0; 4] };
+    let draw = make_draw(
+        &slot,
+        [0.0, 0.0, 200.0, 200.0],
+        None,
+        0.0,
+        false,
+        vec![occ([20.0, 30.0, 60.0, 50.0]), occ([100.0, 50.0, 60.0, 60.0])],
+    )
+    .with_rounded_clip(Some(big_card));
+    let X11SlotPlan::Visible(st) = plan_x11_slot(&draw, full) else {
+        panic!("expected visible slot");
+    };
+    assert_strict_yx_banded(st.clip_shape.as_deref().expect("clip shape"));
+
+    // Coordinates above `i16::MAX` (32_767) are clipped cleanly before conversion without overlaps.
+    let huge = X11Rect::new(0, 0, 40_000, 40_000);
+    let huge_card = NativeViewRoundedClip { rect: [0.0, 0.0, 40_000.0, 40_000.0], radii: [12.0; 4] };
+    let huge_none = apply_x11_rounded_clip(huge, Some(huge_card), None).unwrap();
+    assert!(!huge_none.is_empty());
+    assert_strict_yx_banded(&huge_none);
+
+    let edge_base = vec![
+        X11ShapeRect::new(32_760, 0, 100, 100),
+        X11ShapeRect::new(32_767, 0, 50, 100),
+        X11ShapeRect::new(0, 32_767, 100, 50),
+    ];
+    let huge_base = apply_x11_rounded_clip(huge, Some(huge_card), Some(edge_base)).unwrap();
+    assert!(!huge_base.is_empty());
+    assert_strict_yx_banded(&huge_base);
+
+    // A rounded clip starting entirely past `i16::MAX` is discarded instead of clamped onto 32_767.
+    let past = NativeViewRoundedClip { rect: [33_000.0, 0.0, 200.0, 200.0], radii: [12.0; 4] };
+    assert_eq!(apply_x11_rounded_clip(huge, Some(past), None).as_deref(), Some(&[][..]));
+
+    // When only right corners past `i16::MAX` are rounded, clamping collapses bands into one rect.
+    let right_only = NativeViewRoundedClip {
+        rect: [0.0, 0.0, 40_000.0, 200.0],
+        radii: [0.0, 12.0, 12.0, 0.0],
+    };
+    let collapsed = apply_x11_rounded_clip(X11Rect::new(0, 0, 40_000, 200), Some(right_only), None)
+        .unwrap();
+    assert_eq!(collapsed, vec![X11ShapeRect::new(0, 0, i16::MAX as u16, 200)]);
+    assert_strict_yx_banded(&collapsed);
+}

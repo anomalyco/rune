@@ -482,6 +482,56 @@ impl SlotDiff {
     Some(FocusDir::from_back(shift))
 }
 
+/// Nearest enclosing rounded ancestor clip translated into `clip_visual`-local physical pixels
+/// for [`DcompUnderState`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub struct DcompRoundedClip {
+    #[doc(hidden)] pub left: f32,
+    #[doc(hidden)] pub top: f32,
+    #[doc(hidden)] pub right: f32,
+    #[doc(hidden)] pub bottom: f32,
+    /// Normalized per-corner radii `[tl, tr, br, bl]` in physical pixels.
+    #[doc(hidden)] pub radii: [f32; 4],
+}
+
+fn dcomp_rounded_clip_from_draw(
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    rounded_clip: Option<NativeViewRoundedClip>,
+) -> Option<DcompRoundedClip> {
+    let rc = rounded_clip?;
+    if !rc.rect.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let rx = sanitize_px(rc.rect[0]);
+    let ry = sanitize_px(rc.rect[1]);
+    let rw = sanitize_px(rc.rect[2]).max(0.0);
+    let rh = sanitize_px(rc.rect[3]).max(0.0);
+    if rw <= 0.0 || rh <= 0.0 {
+        return None;
+    }
+    let left = rx - cx;
+    let top = ry - cy;
+    let right = left + rw;
+    let bottom = top + rh;
+    if right <= 0.0 || bottom <= 0.0 || left >= cw || top >= ch {
+        return None;
+    }
+    let raw_r = rc.radii.map(|v| if v.is_finite() && v > 0.0 { f64::from(v) } else { 0.0 });
+    let radii = normalize_radii(raw_r, f64::from(rw), f64::from(rh)).map(|v| v as f32);
+    if radii == [0.0; 4] {
+        return None;
+    }
+    let [tl, tr, br, bl] = radii;
+    let touches_corner = (tl > 0.0 && left < cw && top < ch && left + tl > 0.0 && top + tl > 0.0)
+        || (tr > 0.0 && right > 0.0 && top < ch && right - tr < cw && top + tr > 0.0)
+        || (br > 0.0 && right > 0.0 && bottom > 0.0 && right - br < cw && bottom - br < ch)
+        || (bl > 0.0 && left < cw && bottom > 0.0 && left + bl > 0.0 && bottom - bl < ch);
+    touches_corner.then_some(DcompRoundedClip { left, top, right, bottom, radii })
+}
+
 /// Target DirectComposition visual geometry and styling for one visible
 /// [`NativeViewPlacement::Under`] slot, in window physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -491,6 +541,8 @@ impl SlotDiff {
     #[doc(hidden)] pub clip_origin: [f32; 2],
     /// Outer clipping rectangle size `[w, h]` in physical pixels.
     #[doc(hidden)] pub clip_size: [f32; 2],
+    /// Optional enclosing rounded ancestor clip intersecting the outer clipping visual's corners.
+    #[doc(hidden)] pub rounded_clip: Option<DcompRoundedClip>,
     /// Inner container visual offset `[rect.x - clip.x, rect.y - clip.y]` relative to the outer
     /// clipping visual so scroll/ancestor clips never resize or shift hosted content.
     #[doc(hidden)] pub inner_offset: [f32; 2],
@@ -548,10 +600,12 @@ impl DcompUnderState {
         } else {
             0.0
         };
+        let rounded_clip = dcomp_rounded_clip_from_draw(cx, cy, cw, ch, draw.rounded_clip);
         Some(Self {
             view_id: draw.view_id,
             clip_origin: [cx, cy],
             clip_size: [cw, ch],
+            rounded_clip,
             inner_offset: [rx - cx, ry - cy],
             inner_size: [rw, rh],
             radius,

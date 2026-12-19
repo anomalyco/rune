@@ -441,3 +441,63 @@ fn win_rounded_ancestor_clip_translates_diffs_and_clears() {
     assert_eq!(cleared_state.clip_region, None);
     assert!(SlotDiff::compute(Some(&rounded_state), &cleared_state).clip_region_changed);
 }
+
+#[test]
+fn dcomp_under_state_translates_normalizes_and_clears_rounded_ancestor_clip() {
+    use super::plan::{DcompRoundedClip, DcompUnderState};
+    use crate::{NativeViewDraw, NativeViewPlacement, NativeViewRoundedClip};
+
+    let slot = NativeView::new();
+    let card = NativeViewRoundedClip { rect: [20.0, 20.0, 240.0, 200.0], radii: [8.0, 12.0, 16.0, 6.0] };
+    let base = NativeViewDraw::from_parts(
+        rune_motion::NodeId(2),
+        slot.id(),
+        [20.0, 100.0, 240.0, 120.0],
+        None,
+        4.0,
+        false,
+        1.0,
+        NativeViewPlacement::Under,
+        false,
+        true,
+        Vec::new(),
+        slot.downgrade(),
+        None,
+    );
+    let rounded = DcompUnderState::from_draw(&base.clone().with_rounded_clip(Some(card))).unwrap();
+    assert_eq!(
+        rounded.rounded_clip,
+        Some(DcompRoundedClip {
+            left: 0.0,
+            top: -80.0,
+            right: 240.0,
+            bottom: 120.0,
+            radii: [8.0, 12.0, 16.0, 6.0],
+        })
+    );
+
+    // Explicit rectangular scroll clip shifts rounded_clip into clip_visual-local pixels.
+    let mut scrolled = base.clone().with_rounded_clip(Some(card));
+    scrolled.clip = Some([20.0, 120.0, 240.0, 100.0]);
+    let scrolled_state = DcompUnderState::from_draw(&scrolled).unwrap();
+    assert_eq!(scrolled_state.rounded_clip.unwrap().top, -100.0);
+    assert_ne!(scrolled_state, rounded);
+
+    // Oversized radii normalize to fit the shorter edge.
+    let mut pill = base.clone();
+    pill.rect = [0.0, 0.0, 200.0, 100.0];
+    pill.rounded_clip = Some(NativeViewRoundedClip { rect: [0.0, 0.0, 200.0, 100.0], radii: [999.0; 4] });
+    assert_eq!(DcompUnderState::from_draw(&pill).unwrap().rounded_clip.unwrap().radii, [50.0; 4]);
+
+    // Inset view clear of all corners, zero radii, NaN rect, or None stay None.
+    let mut inset = base.clone().with_rounded_clip(Some(card));
+    inset.rect = [50.0, 50.0, 100.0, 100.0];
+    assert_eq!(DcompUnderState::from_draw(&inset).unwrap().rounded_clip, None);
+    let zero = NativeViewRoundedClip { rect: card.rect, radii: [0.0; 4] };
+    assert_eq!(DcompUnderState::from_draw(&base.clone().with_rounded_clip(Some(zero))).unwrap().rounded_clip, None);
+    let nan = NativeViewRoundedClip { rect: [f32::NAN, 0.0, 100.0, 100.0], radii: [12.0; 4] };
+    assert_eq!(DcompUnderState::from_draw(&base.clone().with_rounded_clip(Some(nan))).unwrap().rounded_clip, None);
+    let cleared = DcompUnderState::from_draw(&base).unwrap();
+    assert_eq!(cleared.rounded_clip, None);
+    assert_ne!(cleared, rounded);
+}
