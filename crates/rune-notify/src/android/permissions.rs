@@ -48,7 +48,7 @@ pub(super) fn query_notifications_enabled() -> Option<bool> {
     }
 }
 
-pub(super) fn interruptions_allowed() -> Option<bool> {
+pub(crate) fn interruptions_allowed() -> Option<bool> {
     let vm = resolve_vm()?;
     // SAFETY: `vm` is live for the process lifetime.
     unsafe {
