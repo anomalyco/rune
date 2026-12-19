@@ -1,12 +1,21 @@
-//! Bounded per-font cache of browser-measured text unit prefix widths (`platform_face`).
+//! Bounded per-font cache of browser-measured text unit prefix widths and FFI-free shaping logic
+//! (`platform_face`).
 //!
 //! Kept free of browser FFI so native unit tests exercise eviction, generation invalidation,
-//! and zero-allocation lookups directly.
+//! zero-allocation lookups, and per-grapheme vs. prefix-delta shaping directly.
 
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 
 use rune_core::fx::FxHashMap;
 
+use super::system_fonts::is_cjk;
+use super::web_fallback::format_canvas_font;
+
+/// The glyph that draws nothing: a unit's graphemes after the one carrying its image, or a space.
+pub(super) const BLANK: u32 = 1;
+/// Maximum retained capacity of each scratch vector across `shape_with` calls.
+pub(super) const SCRATCH_CAP: usize = 64;
 /// Maximum number of distinct `(font, unit)` entries retained across a generation.
 pub(super) const MAX_WIDTH_CACHE_ENTRIES: usize = 4096;
 /// Maximum total number of stored prefix width floats across all entries (~128 KiB).
@@ -14,6 +23,15 @@ pub(super) const MAX_WIDTH_CACHE_PREFIXES: usize = 32_768;
 /// Units with more graphemes than this are not inserted so a single giant word cannot churn or
 /// dominate the cache budget.
 pub(super) const MAX_SINGLE_CACHED_PREFIXES: usize = 1024;
+
+pub(super) struct PlatformText<'a> {
+    pub(super) text: &'a str, pub(super) size: f32, pub(super) weight: f32,
+    pub(super) italic: bool, pub(super) rtl: bool, pub(super) language: Option<&'a str>,
+    pub(super) units: &'a [u32], pub(super) graphemes: &'a [u32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PlatformGlyph { pub(super) id: u32, pub(super) advance: f32, pub(super) x_offset: f32 }
 
 /// Converts a Canvas 2D prefix width to `f32` without clamping decreasing values (preserving exact
 /// whole-word advances when contextual shaping or kerning narrows a prefix, e.g. `[10.0, 8.0]`),
@@ -154,107 +172,541 @@ impl WidthCache {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// What a glyph id draws: a unit of text in a style and browser CSS family stack.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Unit {
+    pub(super) text: String,
+    pub(super) family: String,
+    pub(super) weight: u16,
+    pub(super) italic: bool,
+    pub(super) rtl: bool,
+    pub(super) lang: String,
+    pub(super) generation: u32,
+}
 
-    fn key(font: &str, rtl: bool, lang: &str) -> FontKey {
-        FontKey { font: font.to_owned(), rtl, lang: lang.to_owned() }
-    }
+/// Inline index bucket for hash-indexed tables (zero heap allocation without collisions).
+pub(super) enum Bucket {
+    One(u32),
+    Many(Vec<u32>),
+}
 
-    #[test]
-    fn hit_miss_single_and_multi_and_generation_reset() {
-        let mut cache = WidthCache::default();
-        let k = key("400 14px sans-serif", false, "en");
-        let k_rtl = key("400 14px sans-serif", true, "ar");
-        assert!(cache.get_bucket(&k).is_none());
-
-        cache.insert(&k, " ", CachedWidths::Single(4.0));
-        cache.insert(&k, "\u{1F525}", CachedWidths::from_slice(&[14.0]).unwrap());
-        cache.insert(&k, "hello", CachedWidths::from_slice(&[6.0, 12.0, 15.0, 18.0, 24.0]).unwrap());
-        assert_eq!((cache.entries, cache.total_prefixes), (3, 7));
-
-        let b = cache.get_bucket(&k).unwrap();
-        assert_eq!(b.get(" "), Some(&CachedWidths::Single(4.0)));
-        assert_eq!(b.get("\u{1F525}"), Some(&CachedWidths::Single(14.0)));
-        assert_eq!(b.get("hello").map(CachedWidths::as_slice), Some(&[6.0, 12.0, 15.0, 18.0, 24.0][..]));
-        assert!(cache.get_bucket(&k_rtl).is_none());
-
-        cache.sync_generation(0);
-        assert_eq!(cache.entries, 3);
-        cache.sync_generation(1);
-        assert_eq!((cache.entries, cache.total_prefixes), (0, 0));
-        assert!(cache.get_bucket(&k).is_none());
-    }
-
-    #[test]
-    fn replacement_updates_total_prefixes_and_oversized_is_skipped() {
-        let mut cache = WidthCache::default();
-        let k = key("400 14px sans-serif", false, "");
-        cache.insert(&k, "ab", CachedWidths::from_slice(&[5.0, 10.0]).unwrap());
-        assert_eq!((cache.entries, cache.total_prefixes), (1, 2));
-
-        cache.insert(&k, "ab", CachedWidths::from_slice(&[3.0, 6.0, 9.0, 12.0]).unwrap());
-        assert_eq!((cache.entries, cache.total_prefixes), (1, 4));
-
-        cache.insert(&k, "ab", CachedWidths::Single(7.0));
-        assert_eq!((cache.entries, cache.total_prefixes), (1, 1));
-
-        // Oversized unit (> MAX_SINGLE_CACHED_PREFIXES) is skipped without clearing existing entries.
-        let huge = vec![1.0f32; MAX_SINGLE_CACHED_PREFIXES + 1];
-        cache.insert(&k, "huge", CachedWidths::from_slice(&huge).unwrap());
-        assert_eq!((cache.entries, cache.total_prefixes), (1, 1));
-        assert!(cache.get_bucket(&k).unwrap().get("huge").is_none());
-    }
-
-    #[test]
-    fn entry_and_prefix_caps_evict_cleanly() {
-        let mut cache = WidthCache::default();
-        let k = key("400 14px sans-serif", false, "");
-        for i in 0..MAX_WIDTH_CACHE_ENTRIES {
-            cache.insert(&k, &format!("u{i}"), CachedWidths::Single(i as f32));
+impl Bucket {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(idx) => std::slice::from_ref(idx),
+            Self::Many(idxs) => idxs,
         }
-        assert_eq!((cache.entries, cache.total_prefixes), (MAX_WIDTH_CACHE_ENTRIES, MAX_WIDTH_CACHE_ENTRIES));
-        cache.insert(&k, "overflow", CachedWidths::Single(99.0));
-        assert_eq!((cache.entries, cache.total_prefixes), (1, 1));
-        assert_eq!(cache.get_bucket(&k).unwrap().get("overflow"), Some(&CachedWidths::Single(99.0)));
-
-        // Prefix budget cap triggers before entry cap for large cached words.
-        let mut pcache = WidthCache::default();
-        let chunk = vec![1.0f32; MAX_SINGLE_CACHED_PREFIXES];
-        let fit = MAX_WIDTH_CACHE_PREFIXES / MAX_SINGLE_CACHED_PREFIXES;
-        for i in 0..fit {
-            pcache.insert(&k, &format!("w{i}"), CachedWidths::from_slice(&chunk).unwrap());
-        }
-        assert_eq!((pcache.entries, pcache.total_prefixes), (fit, MAX_WIDTH_CACHE_PREFIXES));
-        pcache.insert(&k, "next", CachedWidths::Single(2.0));
-        assert_eq!((pcache.entries, pcache.total_prefixes), (1, 1));
     }
 
-    #[test]
-    fn sanitize_and_collect_preserve_decreasing_prefixes_and_skip_non_finite() {
-        // Decreasing prefix `[10.0, 8.0]` (e.g. ligature/kerning narrowing) keeps total width 8.0.
-        let raw = [10.0_f64, 8.0];
-        let mut buf = Vec::new();
-        assert!(collect_cacheable_prefixes(&raw, 0, 2, &mut buf));
-        assert_eq!(buf, vec![10.0, 8.0]);
-        let mut before = 0.0f32;
-        let mut advances = Vec::new();
-        for &w in &buf {
-            advances.push(w - before);
-            before = w;
+    fn push(&mut self, idx: u32) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, idx]),
+            Self::Many(idxs) => idxs.push(idx),
         }
-        assert_eq!(advances, vec![10.0, -2.0]);
-        assert_eq!(advances.iter().sum::<f32>(), 8.0);
-
-        // Non-finite or truncated slices are rejected from caching, while `sanitize_prefix` falls back.
-        assert!(!collect_cacheable_prefixes(&[10.0, f64::NAN], 0, 2, &mut buf));
-        assert!(!collect_cacheable_prefixes(&[10.0, f64::INFINITY], 0, 2, &mut buf));
-        assert!(!collect_cacheable_prefixes(&[10.0, f64::MAX], 0, 2, &mut buf));
-        assert!(!collect_cacheable_prefixes(&[10.0], 0, 2, &mut buf));
-        assert_eq!(sanitize_prefix(8.0, 10.0), 8.0);
-        assert_eq!(sanitize_prefix(f64::NAN, 10.0), 10.0);
-        assert_eq!(sanitize_prefix(f64::INFINITY, 10.0), 10.0);
-        assert_eq!(sanitize_prefix(f64::MAX, 10.0), 10.0);
     }
 }
+
+/// Borrowed lookup key matching [`Unit`] without allocating owned strings on warm hits.
+#[derive(Clone, Copy)]
+pub(super) struct UnitKey<'a> {
+    pub(super) text: &'a str,
+    pub(super) family: &'a str,
+    pub(super) weight: u16,
+    pub(super) italic: bool,
+    pub(super) rtl: bool,
+    pub(super) lang: &'a str,
+    pub(super) generation: u32,
+}
+
+impl UnitKey<'_> {
+    #[inline]
+    fn matches(self, unit: &Unit) -> bool {
+        unit.weight == self.weight
+            && unit.italic == self.italic
+            && unit.rtl == self.rtl
+            && unit.generation == self.generation
+            && unit.text == self.text
+            && unit.family == self.family
+            && unit.lang == self.lang
+    }
+
+    fn owned(self) -> Unit {
+        Unit {
+            text: self.text.to_owned(),
+            family: self.family.to_owned(),
+            weight: self.weight,
+            italic: self.italic,
+            rtl: self.rtl,
+            lang: self.lang.to_owned(),
+            generation: self.generation,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Units {
+    // Preserves the previous `RandomState` / SipHash-1-3 baseline (randomized on native targets;
+    // unrandomized on `wasm32-unknown-unknown`), indexing `u64` in `FxHashMap` without double SipHash.
+    hasher: RandomState,
+    ids: FxHashMap<u64, Bucket>,
+    units: Vec<Unit>,
+}
+
+impl Units {
+    pub(super) fn get(&self, glyph: u32) -> Option<&Unit> {
+        self.units.get(glyph.checked_sub(BLANK + 1)? as usize)
+    }
+
+    pub(super) fn id_of_borrowed(&mut self, key: UnitKey<'_>) -> u32 {
+        let digest = self.hasher.hash_one((
+            key.text, key.family, key.weight, key.italic, key.rtl, key.lang, key.generation,
+        ));
+        self.id_of_with_digest(digest, key)
+    }
+
+    pub(super) fn id_of_with_digest(&mut self, digest: u64, key: UnitKey<'_>) -> u32 {
+        let Self { ids, units, .. } = self;
+        match ids.entry(digest) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                for &idx in slot.get().as_slice() {
+                    if key.matches(&units[idx as usize]) {
+                        return idx + BLANK + 1;
+                    }
+                }
+                let idx = units.len() as u32;
+                units.push(key.owned());
+                slot.get_mut().push(idx);
+                idx + BLANK + 1
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let idx = units.len() as u32;
+                units.push(key.owned());
+                slot.insert(Bucket::One(idx));
+                idx + BLANK + 1
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Units {
+    pub(super) fn len(&self) -> usize { self.units.len() }
+
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), allow(dead_code))]
+    pub(super) fn bucket_len(&self, digest: u64) -> usize {
+        self.ids.get(&digest).map_or(0, |b| b.as_slice().len())
+    }
+
+    pub(super) fn text_of(&self, id: u32) -> Option<&str> { self.get(id).map(|u| u.text.as_str()) }
+}
+
+#[inline]
+pub(super) fn trim_vec<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > SCRATCH_CAP {
+        v.shrink_to(SCRATCH_CAP);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WidthSource { Cached(usize), Measured(usize) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnitMode {
+    /// Joining/reordering script: measured via prefixes, rasterized once as the whole unit on `carrier`.
+    Whole(WidthSource),
+    /// Non-joining non-CJK multi-grapheme word: measured via cumulative prefixes to preserve kerning.
+    Prefix(WidthSource),
+    /// Empty, single-grapheme, or non-joining CJK/fullwidth punctuation unit: each grapheme measured
+    /// and rasterized independently so contextual narrowing cannot shift isolated glyph advances.
+    Isolated,
+}
+
+pub(super) struct UnitPlan {
+    pub(super) start: usize, pub(super) end: usize, pub(super) word_end: usize,
+    pub(super) first: usize, pub(super) last: usize, pub(super) inked: usize,
+    pub(super) mode: UnitMode,
+}
+
+#[derive(Default)]
+pub(super) struct RunUnits {
+    // Preserves the previous `RandomState` / SipHash-1-3 baseline (randomized on native targets;
+    // unrandomized on `wasm32-unknown-unknown`) for arbitrary run text slices.
+    hasher: RandomState,
+    pub(super) index: FxHashMap<u64, Bucket>,
+    pub(super) entries: Vec<(usize, usize, usize, WidthSource)>,
+}
+
+impl RunUnits {
+    pub(super) fn get(&self, run_text: &str, text: &str, count: usize) -> Option<WidthSource> {
+        let bucket = self.index.get(&self.hasher.hash_one((text, count)))?;
+        bucket.as_slice().iter().find_map(|&idx| {
+            let (start, end, n, src) = self.entries[idx as usize];
+            (n == count && &run_text[start..end] == text).then_some(src)
+        })
+    }
+
+    pub(super) fn insert(&mut self, run_text: &str, start: usize, end: usize, count: usize, src: WidthSource) {
+        let text = &run_text[start..end];
+        let digest = self.hasher.hash_one((text, count));
+        let Self { index, entries, .. } = self;
+        match index.entry(digest) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                for &idx in slot.get().as_slice() {
+                    let e = &mut entries[idx as usize];
+                    if e.2 == count && &run_text[e.0..e.1] == text {
+                        *e = (start, end, count, src);
+                        return;
+                    }
+                }
+                let idx = entries.len() as u32;
+                entries.push((start, end, count, src));
+                slot.get_mut().push(idx);
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let idx = entries.len() as u32;
+                entries.push((start, end, count, src));
+                slot.insert(Bucket::One(idx));
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.entries.clear();
+    }
+
+    pub(super) fn clear_and_trim(&mut self) {
+        self.index.clear();
+        if self.index.capacity() > SCRATCH_CAP {
+            self.index.shrink_to(SCRATCH_CAP);
+        }
+        trim_vec(&mut self.entries);
+    }
+
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), allow(dead_code))]
+    pub(super) fn take(&mut self) -> Self {
+        Self { hasher: self.hasher.clone(), index: std::mem::take(&mut self.index), entries: std::mem::take(&mut self.entries) }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ShapeScratch {
+    pub(super) plans: Vec<UnitPlan>, pub(super) spans: Vec<u32>, pub(super) prefix_ends: Vec<u32>,
+    pub(super) cached_widths: Vec<CachedWidths>, pub(super) run_units: RunUnits,
+    // `(start, end, prefix_base, prefix_count)` byte ranges into `run.text`.
+    pub(super) uncached: Vec<(usize, usize, usize, usize)>,
+}
+
+/// Tracks monotonic UTF-16 offset into `run.text` in O(run.text.len()).
+struct Utf16Cursor {
+    byte: usize,
+    utf16: u32,
+}
+
+impl Utf16Cursor {
+    fn at(&mut self, text: &str, byte_pos: usize) -> u32 {
+        if byte_pos > self.byte {
+            self.utf16 += text[self.byte..byte_pos].encode_utf16().count() as u32;
+            self.byte = byte_pos;
+        }
+        self.utf16
+    }
+}
+
+#[inline]
+fn end_of(text: &str, i: usize, ends: &[u32]) -> usize {
+    ends.get(i).map_or(text.len(), |&e| e as usize)
+}
+
+impl ShapeScratch {
+    fn clear(&mut self) {
+        self.plans.clear(); self.spans.clear(); self.prefix_ends.clear();
+        self.cached_widths.clear(); self.run_units.clear(); self.uncached.clear();
+    }
+
+    pub(super) fn clear_and_trim(&mut self) {
+        trim_vec(&mut self.plans); trim_vec(&mut self.spans); trim_vec(&mut self.prefix_ends);
+        trim_vec(&mut self.cached_widths); self.run_units.clear_and_trim(); trim_vec(&mut self.uncached);
+    }
+
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), allow(dead_code))]
+    pub(super) fn take(&mut self) -> Self {
+        Self {
+            plans: std::mem::take(&mut self.plans), spans: std::mem::take(&mut self.spans),
+            prefix_ends: std::mem::take(&mut self.prefix_ends), cached_widths: std::mem::take(&mut self.cached_widths),
+            run_units: self.run_units.take(), uncached: std::mem::take(&mut self.uncached),
+        }
+    }
+
+    fn plan_single(
+        &mut self,
+        run_text: &str,
+        s_from: usize,
+        s_to: usize,
+        bucket: Option<&FxHashMap<Box<str>, CachedWidths>>,
+        cursor: &mut Utf16Cursor,
+    ) {
+        let seg = &run_text[s_from..s_to];
+        if self.run_units.get(run_text, seg, 1).is_some() {
+            return;
+        }
+        if let Some(hit) = bucket.and_then(|b| b.get(seg)).filter(|w| w.len() == 1) {
+            let idx = self.cached_widths.len();
+            self.cached_widths.push(hit.clone());
+            self.run_units.insert(run_text, s_from, s_to, 1, WidthSource::Cached(idx));
+            return;
+        }
+        let base = self.prefix_ends.len();
+        let u16_start = cursor.at(run_text, s_from);
+        let u16_end = cursor.at(run_text, s_to);
+        let u16_len = u16_end.saturating_sub(u16_start);
+        self.spans.extend_from_slice(&[u16_start, u16_end, 1]);
+        self.prefix_ends.push(u16_len);
+        self.uncached.push((s_from, s_to, base, 1));
+        self.run_units.insert(run_text, s_from, s_to, 1, WidthSource::Measured(base));
+    }
+
+    fn plan_prefixes(
+        &mut self,
+        run: &PlatformText<'_>,
+        start: usize,
+        word_end: usize,
+        first: usize,
+        inked: usize,
+        bucket: Option<&FxHashMap<Box<str>, CachedWidths>>,
+        cursor: &mut Utf16Cursor,
+    ) -> WidthSource {
+        let word = &run.text[start..word_end];
+        if let Some(src) = self.run_units.get(run.text, word, inked) {
+            return src;
+        }
+        if let Some(hit) = bucket.and_then(|b| b.get(word)).filter(|w| w.len() == inked) {
+            let idx = self.cached_widths.len();
+            self.cached_widths.push(hit.clone());
+            let src = WidthSource::Cached(idx);
+            self.run_units.insert(run.text, start, word_end, inked, src);
+            return src;
+        }
+        let base = self.prefix_ends.len();
+        let u16_start = cursor.at(run.text, start);
+        let mut utf16 = 0u32;
+        for i in 0..inked {
+            let from = end_of(run.text, first + i, run.graphemes).min(word_end).max(start);
+            let to = end_of(run.text, first + i + 1, run.graphemes).min(word_end);
+            utf16 += run.text[from..to].encode_utf16().count() as u32;
+            self.prefix_ends.push(utf16);
+        }
+        let u16_end = cursor.at(run.text, word_end);
+        self.spans.extend_from_slice(&[u16_start, u16_end, inked as u32]);
+        self.uncached.push((start, word_end, base, inked));
+        let src = WidthSource::Measured(base);
+        self.run_units.insert(run.text, start, word_end, inked, src);
+        src
+    }
+}
+
+/// Host access for [`shape_with`] so browser FFI `measureRun` executes with neither `WIDTH_CACHE`
+/// nor `UNITS` borrowed.
+pub(super) trait ShapeStore {
+    fn with_cache<R>(&mut self, f: impl FnOnce(&mut WidthCache) -> R) -> R;
+    fn intern_unit(&mut self, key: UnitKey<'_>) -> u32;
+}
+
+/// Shapes one run: one glyph per grapheme. Trailing white space is emitted as [`BLANK`] glyphs so
+/// hanging spaces never shift rasterized images. Non-joining CJK and fullwidth punctuation units
+/// are measured and rasterized grapheme-by-grapheme to avoid contextual prefix-width narrowing
+/// mismatches (`chws`/`halt`/`palt`/`kern` or fallback switching), while Latin words keep prefix
+/// kerning and joining scripts stay whole on their visual `carrier` grapheme.
+pub(super) fn shape_with(
+    run: &PlatformText<'_>,
+    family: &str,
+    current_gen: u32,
+    scratch: &mut ShapeScratch,
+    store: &mut impl ShapeStore,
+    measure: impl FnOnce(&str, &[u32], &[u32]) -> Vec<f64>,
+    out: &mut Vec<PlatformGlyph>,
+) {
+    let weight = run.weight.round().clamp(1.0, 1000.0) as u16;
+    let lang = run.language.unwrap_or("");
+    let font = format_canvas_font(run.size, weight, run.italic, family);
+    let font_key = FontKey { font, rtl: run.rtl, lang: lang.to_owned() };
+
+    // Run-local storage of cached hits so clearing `WIDTH_CACHE` at capacity during insertion
+    // can never drop widths needed by this run, plus within-run deduplication of uncached units.
+    scratch.clear();
+    scratch.plans.reserve(run.units.len());
+
+    let mut cursor = Utf16Cursor { byte: 0, utf16: 0 };
+    store.with_cache(|cache| {
+        cache.sync_generation(current_gen);
+        let bucket = cache.get_bucket(&font_key);
+        for (u, &start) in run.units.iter().enumerate() {
+            let (start, end) = (start as usize, end_of(run.text, u + 1, run.units));
+            let first = run.graphemes.partition_point(|&g| (g as usize) < start);
+            let last = run.graphemes.partition_point(|&g| (g as usize) < end);
+            let graphemes = &run.graphemes[first..last];
+            let mut inked = graphemes.len();
+            while inked > 0
+                && run.text
+                    [graphemes[inked - 1] as usize..end_of(run.text, first + inked, run.graphemes)]
+                    .chars()
+                    .all(char::is_whitespace)
+            {
+                inked -= 1;
+            }
+            let word_end = end_of(run.text, first + inked, run.graphemes).min(end);
+            let mode = if inked == 0 || word_end <= start {
+                UnitMode::Isolated
+            } else {
+                let word = &run.text[start..word_end];
+                if word.chars().any(joins) {
+                    UnitMode::Whole(scratch.plan_prefixes(
+                        run, start, word_end, first, inked, bucket, &mut cursor,
+                    ))
+                } else if inked == 1 || word.chars().any(isolates_graphemes) {
+                    for i in 0..inked {
+                        let g_from = graphemes[i] as usize;
+                        let g_to = end_of(run.text, first + i + 1, run.graphemes).min(word_end);
+                        scratch.plan_single(run.text, g_from, g_to, bucket, &mut cursor);
+                    }
+                    UnitMode::Isolated
+                } else {
+                    UnitMode::Prefix(scratch.plan_prefixes(
+                        run, start, word_end, first, inked, bucket, &mut cursor,
+                    ))
+                }
+            };
+            for i in inked..graphemes.len() {
+                let s_from = graphemes[i] as usize;
+                let s_to = end_of(run.text, first + i + 1, run.graphemes).min(end);
+                scratch.plan_single(run.text, s_from, s_to, bucket, &mut cursor);
+            }
+            scratch.plans.push(UnitPlan { start, end, word_end, first, last, inked, mode });
+        }
+    });
+
+    let measured = if scratch.prefix_ends.is_empty() {
+        Vec::new()
+    } else {
+        measure(&font_key.font, &scratch.spans, &scratch.prefix_ends)
+    };
+
+    if !scratch.uncached.is_empty() {
+        let mut tmp: Vec<f32> = Vec::new();
+        store.with_cache(|cache| {
+            cache.sync_generation(current_gen);
+            for &(start, end, base, count) in &scratch.uncached {
+                if count > MAX_SINGLE_CACHED_PREFIXES {
+                    continue;
+                }
+                let text = &run.text[start..end];
+                if count == 1 {
+                    if let Some(&raw) = measured.get(base) {
+                        let w = raw as f32;
+                        if w.is_finite() {
+                            cache.insert(&font_key, text, CachedWidths::Single(w));
+                        }
+                    }
+                } else if collect_cacheable_prefixes(&measured, base, count, &mut tmp)
+                    && let Some(cw) = CachedWidths::from_slice(&tmp)
+                {
+                    cache.insert(&font_key, text, cw);
+                }
+            }
+        });
+    }
+
+    let width_at = |src: WidthSource, i: usize, prev: f32| -> f32 {
+        match src {
+            WidthSource::Cached(ci) => {
+                scratch.cached_widths[ci].as_slice().get(i).copied().unwrap_or(prev)
+            }
+            WidthSource::Measured(base) => {
+                measured.get(base + i).map_or(prev, |&raw| sanitize_prefix(raw, prev))
+            }
+        }
+    };
+    let single_width = |seg: &str| -> f32 {
+        scratch.run_units.get(run.text, seg, 1).map_or(0.0, |src| width_at(src, 0, 0.0))
+    };
+    let mut unit = |text: &str| {
+        store.intern_unit(UnitKey {
+            text,
+            family,
+            weight,
+            italic: run.italic,
+            rtl: run.rtl,
+            lang,
+            generation: current_gen,
+        })
+    };
+
+    for plan in &scratch.plans {
+        let graphemes = &run.graphemes[plan.first..plan.last];
+        match plan.mode {
+            UnitMode::Whole(src) => {
+                let id = unit(&run.text[plan.start..plan.word_end]);
+                let carrier = if run.rtl { plan.inked.saturating_sub(1) } else { 0 };
+                let mut before = 0.0f32;
+                for i in 0..plan.inked {
+                    let width = width_at(src, i, before);
+                    let gid = if i == carrier { id } else { BLANK };
+                    out.push(PlatformGlyph { id: gid, advance: width - before, x_offset: 0.0 });
+                    before = width;
+                }
+            }
+            UnitMode::Prefix(src) => {
+                let mut before = 0.0f32;
+                for i in 0..plan.inked {
+                    let width = width_at(src, i, before);
+                    let g_slice = &run.text[graphemes[i] as usize
+                        ..end_of(run.text, plan.first + i + 1, run.graphemes).min(plan.word_end)];
+                    out.push(PlatformGlyph {
+                        id: unit(g_slice),
+                        advance: width - before,
+                        x_offset: 0.0,
+                    });
+                    before = width;
+                }
+            }
+            UnitMode::Isolated => {
+                for i in 0..plan.inked {
+                    let g_slice = &run.text[graphemes[i] as usize
+                        ..end_of(run.text, plan.first + i + 1, run.graphemes).min(plan.word_end)];
+                    out.push(PlatformGlyph {
+                        id: unit(g_slice),
+                        advance: single_width(g_slice),
+                        x_offset: 0.0,
+                    });
+                }
+            }
+        }
+        for i in plan.inked..graphemes.len() {
+            let space = &run.text[graphemes[i] as usize
+                ..end_of(run.text, plan.first + i + 1, run.graphemes).min(plan.end)];
+            out.push(PlatformGlyph { id: BLANK, advance: single_width(space), x_offset: 0.0 });
+        }
+    }
+}
+
+/// Whether `c` is in a script whose letters join, or stack and reorder across graphemes: Arabic,
+/// Syriac, N'Ko, Mandaic, Mongolian, Adlam, Hanifi Rohingya, the Indic scripts and Tibetan,
+/// Myanmar, Khmer and the other Brahmic scripts of Southeast Asia.
+fn joins(c: char) -> bool {
+    matches!(c as u32, 0x0600..=0x08FF | 0x0900..=0x0DFF | 0x0F00..=0x0FFF | 0x1000..=0x109F | 0x1780..=0x18AF
+        | 0x1A00..=0x1AAF | 0x1B00..=0x1C4F | 0xA800..=0xA8FF | 0xA980..=0xAAFF | 0xABC0..=0xABFF | 0xFB50..=0xFDFF
+        | 0xFE70..=0xFEFF | 0x10D00..=0x10D3F | 0x11000..=0x11FFF | 0x1E900..=0x1E95F)
+}
+
+/// Whether `c` is a CJK, fullwidth, vertical-form, small-form, or kana-extension character whose
+/// contextual prefix width can narrow relative to its isolated rasterized glyph.
+fn isolates_graphemes(c: char) -> bool {
+    is_cjk(c)
+        || matches!(c as u32, 0xFE10..=0xFE1F | 0xFE50..=0xFE6F | 0x16FE0..=0x16FFF | 0x1B000..=0x1B16F)
+}
+
+#[cfg(test)]
+#[path = "width_cache_tests.rs"]
+mod tests;
