@@ -208,7 +208,12 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
         };
         let align_x = drawn_scroll_offset.x - base_scroll_offset.x;
         let align_y = drawn_scroll_offset.y - base_scroll_offset.y;
-        let mut entries: Vec<([f32; 4], crate::Live<[f32; 4]>)> = Vec::new();
+        let mut entries = self
+            .paint
+            .keep
+            .get_mut()
+            .map_or_else(Vec::new, |k| k.retained.take_drawn_rect_entries());
+        let start = entries.len();
         for &j in &lists.drawn_rect {
             let in_posed = if j == cap.node_index {
                 !skip_root
@@ -243,12 +248,12 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                 ));
             }
         }
-        if !entries.is_empty() {
-            self.paint.keep.or_insert().retained.push_drawn_rect_group(
-                cap.spec.id,
-                base_scroll_offset,
-                entries,
-            );
+        if entries.len() > start || entries.capacity() > 0 {
+            self.paint
+                .keep
+                .or_insert()
+                .retained
+                .finish_drawn_rect_entries(cap.spec.id, base_scroll_offset, start, entries);
         }
     }
 

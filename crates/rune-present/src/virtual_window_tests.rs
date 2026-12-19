@@ -274,10 +274,7 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
     };
     bridge
         .frame_captures
-        .push(crate::bridge::CapturedLayer::Eligible {
-            spec: Box::new(spec),
-            content: Box::new(content),
-        });
+        .push(crate::bridge::CapturedLayer::Eligible { spec, content });
     let f1 = bridge.commit_captures(vp, 2.0, 0.0).unwrap();
     let (mut ib, mut mb, mut ob) = (Vec::new(), Vec::new(), Vec::new());
     bridge.save_base_and_composite(
@@ -756,8 +753,8 @@ fn arm_attempt_state_machine_deferred_allows_same_rev_while_failed_suppresses_un
         let mut c = content.clone();
         c.content_hash = hash;
         b.frame_captures.push(crate::bridge::CapturedLayer::Eligible {
-            spec: Box::new(spec.clone()),
-            content: Box::new(c),
+            spec: spec.clone(),
+            content: c,
         });
         let frame = b.commit_captures(vp, 1.0, 0.0).expect("frame");
         let (mut inst, mut marks, mut ov) = (Vec::new(), Vec::new(), Vec::new());

@@ -484,10 +484,7 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
     };
     bridge
         .frame_captures
-        .push(crate::bridge::CapturedLayer::Eligible {
-            spec: Box::new(spec),
-            content: Box::new(content),
-        });
+        .push(crate::bridge::CapturedLayer::Eligible { spec, content });
     let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
     let mut inst_buf = Vec::new();
     let mut marks = Vec::new();
@@ -654,10 +651,7 @@ fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
     };
     bridge
         .frame_captures
-        .push(crate::bridge::CapturedLayer::Eligible {
-            spec: Box::new(spec),
-            content: Box::new(content),
-        });
+        .push(crate::bridge::CapturedLayer::Eligible { spec, content });
     let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
     let mut inst_buf = Vec::new();
     let mut marks = Vec::new();

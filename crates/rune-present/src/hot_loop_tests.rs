@@ -270,8 +270,8 @@ fn cached_base_fingerprint_skips_resplice_only_when_base_and_frame_match() {
         instances.push(base_b);
         overlay.clear();
         bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: Box::new(RetainedLayerSpec::new(id).with_translation(Vec2::new(tx, 0.0))),
-            content: Box::new(make_content(id.0, 1, 0, ret)),
+            spec: RetainedLayerSpec::new(id).with_translation(Vec2::new(tx, 0.0)),
+            content: make_content(id.0, 1, 0, ret),
         });
         let frame = bridge.commit_captures(vp, 1.0, t).unwrap();
         bridge.save_base_and_composite(
@@ -375,8 +375,8 @@ fn gpu_draw_pose_invalidates_saved_composited_so_unchanged_commit_recomputes_scr
     instances.push(base_a);
     instances.push(base_b);
     bridge.frame_captures.push(CapturedLayer::Eligible {
-        spec: Box::new(RetainedLayerSpec::new(id).with_scroll(scroll_cfg)),
-        content: Box::new(make_pose_content()),
+        spec: RetainedLayerSpec::new(id).with_scroll(scroll_cfg),
+        content: make_pose_content(),
     });
     let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
     bridge.save_base_and_composite(
@@ -424,8 +424,8 @@ fn gpu_draw_pose_invalidates_saved_composited_so_unchanged_commit_recomputes_scr
     instances.push(base_b);
     overlay.clear();
     bridge.frame_captures.push(CapturedLayer::Eligible {
-        spec: Box::new(RetainedLayerSpec::new(id).with_scroll(scroll_cfg)),
-        content: Box::new(make_pose_content()),
+        spec: RetainedLayerSpec::new(id).with_scroll(scroll_cfg),
+        content: make_pose_content(),
     });
     let f3 = bridge.commit_captures(vp, 1.0, 0.032).unwrap();
     assert_eq!(f3.frame_id, f2.frame_id);
@@ -464,8 +464,8 @@ fn post_composition_overlay_append_does_not_accumulate_across_unchanged_frames()
         instances.push(base_b);
         overlay.clear();
         bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: Box::new(RetainedLayerSpec::new(id)),
-            content: Box::new(make_content(id.0, 1, 0, ret)),
+            spec: RetainedLayerSpec::new(id),
+            content: make_content(id.0, 1, 0, ret),
         });
         let frame = bridge
             .commit_captures(vp, 1.0, frame_idx as f64 * 0.016)

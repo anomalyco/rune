@@ -31,6 +31,49 @@ use crate::runtime::rect::intersect;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use fallback::repack_fade_for_clip;
 
+/// Converts viewport-space hit edges `[left, top, right, bottom]` into retained-layer
+/// content-local points, accumulating in `f64` and quantizing onto the `1/64 pt` grid so `f32`
+/// cancellation across fractional-DPI scroll offsets does not churn
+/// `CommittedLayerMeta::hit_regions`. Positive spans narrower than `1/64 pt` (or collapsed by
+/// quantization) keep unquantized `f32` edges so tiny hit rects are neither dropped nor inflated.
+#[inline]
+#[doc(hidden)]
+pub fn retained_local_rect(
+    rect: [f32; 4],
+    base_bounds: PresentRect,
+    base_scroll_offset: rune_motion::Vec2,
+) -> PresentRect {
+    let axis = |lo: f32, hi: f32, base: f32, offset: f32| {
+        let base = f64::from(base);
+        let offset = f64::from(offset);
+        let raw0 = (f64::from(lo) - base) + offset;
+        let raw1 = (f64::from(hi) - base) + offset;
+        let q0 = crate::runtime::paint::inh::quantize_px_f64(raw0);
+        let q1 = crate::runtime::paint::inh::quantize_px_f64(raw1);
+        if hi > lo
+            && lo.is_finite()
+            && hi.is_finite()
+            && raw0.is_finite()
+            && raw1.is_finite()
+            && (q1 <= q0 || raw1 - raw0 < 1.0 / 64.0)
+        {
+            let f0 = raw0 as f32 + 0.0;
+            let raw1_f32 = raw1 as f32 + 0.0;
+            let f1 = if raw1_f32 > f0 || !f0.is_finite() || f0 == f32::MAX {
+                raw1_f32
+            } else {
+                f0.next_up()
+            };
+            (f0, f1)
+        } else {
+            (q0, q1)
+        }
+    };
+    let (l, r) = axis(rect[0], rect[2], base_bounds.x, base_scroll_offset.x);
+    let (t, b) = axis(rect[1], rect[3], base_bounds.y, base_scroll_offset.y);
+    PresentRect::from_edges(l, t, r, b)
+}
+
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct RetainedOpenArgs {
@@ -466,14 +509,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
             &self.instances[inst_start..],
         );
 
-        let to_local_rect = |rect: [f32; 4]| {
-            PresentRect::from_edges(
-                rect[0] - cap.base_bounds.x + base_scroll_offset.x,
-                rect[1] - cap.base_bounds.y + base_scroll_offset.y,
-                rect[2] - cap.base_bounds.x + base_scroll_offset.x,
-                rect[3] - cap.base_bounds.y + base_scroll_offset.y,
-            )
-        };
+        let to_local_rect =
+            |rect: [f32; 4]| retained_local_rect(rect, cap.base_bounds, base_scroll_offset);
         let hit_start = cap.hit_start.min(self.hit.hits.len());
         let wheel_start = cap.wheel_start.min(self.hit.wheel_hits.len());
         let help_start = cap.help_start.min(self.hit.help_hits.len());
@@ -578,8 +615,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
         }
         let layer_id = cap.spec.id;
         bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: Box::new(cap.spec),
-            content: Box::new(RetainedLayerContent {
+            spec: cap.spec,
+            content: RetainedLayerContent {
                 key,
                 layer_id,
                 root_node: cap.root_node,
@@ -607,7 +644,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 virtual_window,
                 scroll_chrome: None,
                 content_hash,
-            }),
+            },
         });
     }
 }
