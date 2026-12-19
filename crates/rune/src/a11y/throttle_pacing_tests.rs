@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use super::{
-    Effect, Event, MAX_ADAPTIVE_INTERVAL, MOTION_MAX_DEFER, SYNC_INTERVAL, State,
+    Effect, Event, GEOMETRY_SETTLE_DEBOUNCE, MAX_ADAPTIVE_INTERVAL, MOTION_MAX_DEFER, SYNC_INTERVAL, State,
     adaptive_interval, step_with_interval,
 };
 use crate::a11y::AccessibilityLink;
@@ -83,8 +83,8 @@ fn live_width_spring_bumps_live_layout_gen_only_and_is_paced_while_live_text_sta
     // Geometry-only live_width spring enters Defer without Frame-0 SyncNow or an 80 ms timer;
     // deadline() exposes strictly the 1000 ms safety cap.
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
-    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
-    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER, settle_due: t0 + GEOMETRY_SETTLE_DEBOUNCE });
+    assert_eq!(throttle.deadline(), Some(t0 + GEOMETRY_SETTLE_DEBOUNCE));
 
     let layout_gen1 = rt.core().frame.live_layout_gen;
     rt.frame(1.0 / 60.0);
@@ -96,7 +96,7 @@ fn live_width_spring_bumps_live_layout_gen_only_and_is_paced_while_live_text_sta
             .is_none(),
         "consecutive live_width spring ticks must remain deferred",
     );
-    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
+    assert_eq!(throttle.deadline(), Some(t0 + Duration::from_millis(16) + GEOMETRY_SETTLE_DEBOUNCE));
 
     // Genuine LiveText mutation still increments `live_text_gen` and flushes urgently at 0 ms.
     let t_text = t0 + Duration::from_millis(24);
@@ -121,7 +121,7 @@ fn live_width_spring_bumps_live_layout_gen_only_and_is_paced_while_live_text_sta
     }
     assert!(!rt.core().a11y_motion_active());
     let settled = link
-        .update_paced(rt.core_mut(), &mut throttle, t_text + SYNC_INTERVAL)
+        .update_paced(rt.core_mut(), &mut throttle, t_text + GEOMETRY_SETTLE_DEBOUNCE)
         .expect("settled live_width geometry must emit final bounds");
     assert!(
         settled
@@ -162,12 +162,7 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
     // First streaming frame syncs at `t0`.
     let fx: Vec<_> = step_with_interval(
         &mut state,
-        Event::Turn {
-            now: t0,
-            motion: false,
-            streaming: true,
-            urgent: false,
-        },
+        Event::Turn { now: t0, motion: false, streaming: true, urgent: false, geometry_only_dirty: false },
         SYNC_INTERVAL,
     )
     .into_iter()
@@ -189,12 +184,7 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
     assert!(
         step_with_interval(
             &mut state,
-            Event::Turn {
-                now: t_next,
-                motion: false,
-                streaming: true,
-                urgent: false,
-            },
+            Event::Turn { now: t_next, motion: false, streaming: true, urgent: false, geometry_only_dirty: false },
             interval,
         )
         .is_empty(),
@@ -206,12 +196,7 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
     assert!(
         step_with_interval(
             &mut state,
-            Event::Turn {
-                now: t_done + Duration::from_millis(100),
-                motion: false,
-                streaming: true,
-                urgent: false,
-            },
+            Event::Turn { now: t_done + Duration::from_millis(100), motion: false, streaming: true, urgent: false, geometry_only_dirty: false },
             interval,
         )
         .is_empty(),
@@ -220,12 +205,7 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
     // Flushes cleanly once the full adaptive post-sync cooldown elapses.
     let fx: Vec<_> = step_with_interval(
         &mut state,
-        Event::Turn {
-            now: t_done + interval,
-            motion: false,
-            streaming: true,
-            urgent: false,
-        },
+        Event::Turn { now: t_done + interval, motion: false, streaming: true, urgent: false, geometry_only_dirty: false },
         interval,
     )
     .into_iter()
@@ -426,29 +406,19 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
 
     // Frame 0 through 999 ms stay deferred with ZERO mid-animation fires; deadline is strictly
     // the 1000 ms safety cap (never 80 ms).
-    for ms in [0u64, 16, 80, 160, 500, 999] {
+    for ms in [0u64, 100, 200, 300, 400, 500, 600, 700, 800, 900, 999] {
         rt.frame(1.0 / 60.0);
-        // Keep the spring perpetually active for the cap test.
-        if ms == 500 {
-            live_w.set(120.0);
-        }
-        assert!(
-            link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(ms))
-                .is_none(),
-            "geometry-only motion at +{ms} ms must hold in Defer without mid-animation flush",
-        );
+        if ms == 500 { live_w.set(120.0); }
+        let now_ms = t0 + Duration::from_millis(ms);
+        assert!(link.update_paced(rt.core_mut(), &mut throttle, now_ms).is_none(), "+{ms} ms must hold");
         assert!(throttle.is_deferred());
-        assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
+        assert_eq!(throttle.deadline(), Some((now_ms + GEOMETRY_SETTLE_DEBOUNCE).min(t0 + MOTION_MAX_DEFER)));
     }
 
-    // At 1000 ms (MOTION_MAX_DEFER), perpetual motion flushes once so screen readers never starve.
     let t_cap = t0 + MOTION_MAX_DEFER;
-    assert!(
-        link.update_paced(rt.core_mut(), &mut throttle, t_cap).is_some(),
-        "1000 ms perpetual-motion safety cap must flush",
-    );
-    assert_eq!(throttle, State::Defer { cap_due: t_cap + MOTION_MAX_DEFER });
-    assert_eq!(throttle.deadline(), Some(t_cap + MOTION_MAX_DEFER));
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_cap).is_some(), "1000 ms cap must flush");
+    assert_eq!(throttle, State::SettleCooldown { last_sync: t_cap });
+    assert_eq!(throttle.deadline(), None);
 
     // Urgent semantic & interactive control changes flush immediately (0 ms) during motion:
     // focus, input edit, slider value, checkbox toggle, selection, non-modal expanded, modal,
@@ -550,10 +520,10 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
         }
     }
     assert!(!rt.core().a11y_non_streaming_motion_active());
-    let settled = link
-        .update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(72))
-        .expect("clearing motion must flush deferred geometry immediately");
-    assert_eq!(throttle, State::Rest);
+    let t_settled = t_cap + Duration::from_millis(56) + GEOMETRY_SETTLE_DEBOUNCE;
+    let settled = link.update_paced(rt.core_mut(), &mut throttle, t_settled)
+        .expect("settling past trailing debounce must flush deferred geometry");
+    assert_eq!(throttle, State::SettleCooldown { last_sync: t_settled });
     assert!(
         settled
             .nodes
@@ -739,7 +709,7 @@ fn pane_resize_drag_and_geometry_only_hover_input_commits_stay_deferred_while_se
     rt.frame(1.0 / 60.0);
     assert!(rt.pointer_captured());
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
-    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER, settle_due: t0 + GEOMETRY_SETTLE_DEBOUNCE });
 
     for step in 1..=4u32 {
         rt.pointer_move(dx + step as f32 * 12.0, dy);
@@ -760,7 +730,7 @@ fn pane_resize_drag_and_geometry_only_hover_input_commits_stay_deferred_while_se
             .is_none(),
             "geometry-only pane-resize drag step {step} must remain deferred"
         );
-        assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+        assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER, settle_due: t0 + Duration::from_millis(u64::from(step) * 16) + GEOMETRY_SETTLE_DEBOUNCE });
     }
 
     // Releasing the divider settles motion and flushes the final pane bounds once.
@@ -773,18 +743,15 @@ fn pane_resize_drag_and_geometry_only_hover_input_commits_stay_deferred_while_se
         rt.frame(1.0 / 60.0);
     }
     assert!(!rt.core().a11y_non_streaming_motion_active());
-    let settled = link
-        .update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(80))
+    let t_settled = t0 + Duration::from_millis(64) + GEOMETRY_SETTLE_DEBOUNCE;
+    let settled = link.update_paced(rt.core_mut(), &mut throttle, t_settled)
         .expect("pane-resize release must flush final bounds");
-    assert!(settled
-        .nodes
-        .iter()
-        .any(|(_, n)| n.author_id() == Some("sidebar")
-            && n.bounds().is_some_and(|b| (b.width() - 168.0).abs() < 1.0)));
-    assert_eq!(throttle, State::Rest);
+    assert!(settled.nodes.iter().any(|(_, n)| n.author_id() == Some("sidebar")
+        && n.bounds().is_some_and(|b| (b.width() - 168.0).abs() < 1.0)));
+    assert_eq!(throttle, State::SettleCooldown { last_sync: t_settled });
 
     // 2. Slider drag updating range_value still flushes immediately (0 ms) via urgent_non_commit.
-    let t_slider = t0 + Duration::from_millis(120);
+    let t_slider = t_settled + Duration::from_millis(40);
     let (sx, sy) = rt.find("slider").expect("slider");
     rt.pointer_move(sx, sy);
     rt.pointer_down(sx, sy);
@@ -797,11 +764,11 @@ fn pane_resize_drag_and_geometry_only_hover_input_commits_stay_deferred_while_se
     );
     rt.pointer_up(sx + 20.0, sy);
     rt.frame(1.0 / 60.0);
-    let _ = link.update_paced(rt.core_mut(), &mut throttle, t_slider + Duration::from_millis(16));
+    let _ = link.update_paced(rt.core_mut(), &mut throttle, t_slider + GEOMETRY_SETTLE_DEBOUNCE);
 
     // 3. Geometry/visual-only hover commit (CommitWhy::INPUT, !dragging) during a layout spring
     //    stays deferred, while a discrete semantic button click flushes at 0 ms.
-    let t_spring = t_slider + Duration::from_millis(40);
+    let t_spring = t_slider + GEOMETRY_SETTLE_DEBOUNCE + Duration::from_millis(40);
     rt.update(|s, tx| {
         s.sidebar_w = 220.0;
         tx.motion(Spring::new(0.35, 0.0));
@@ -923,10 +890,10 @@ fn commit_free_growth_fold_and_reveal_fade_tail_defer_with_zero_mid_animation_sy
         rt.frame(1.0 / 60.0);
         assert!(!rt.core().a11y_motion_active() || link.update_paced(rt.core_mut(), &mut throttle, now).is_none());
     }
-    let settled = link
-        .update_paced(rt.core_mut(), &mut throttle, now + Duration::from_millis(16))
+    let t_settled = now + GEOMETRY_SETTLE_DEBOUNCE;
+    let settled = link.update_paced(rt.core_mut(), &mut throttle, t_settled)
         .expect("settle turn must flush final growth bounds once");
-    assert_eq!(throttle, State::Rest);
+    assert_eq!(throttle, State::SettleCooldown { last_sync: t_settled });
     assert!(settled
         .nodes
         .iter()
@@ -936,7 +903,7 @@ fn commit_free_growth_fold_and_reveal_fade_tail_defer_with_zero_mid_animation_sy
     // 2. Urgent commit-free update (Tx::announce) during State::Cooldown flushes at 0 ms while
     //    preserving State::Cooldown so the next ordinary streaming commit still respects adaptive
     //    backoff instead of resetting Cooldown -> Defer and firing immediately.
-    let t_cd = now + Duration::from_millis(40);
+    let t_cd = t_settled + Duration::from_millis(40);
     rt.update(|s, _| s.content.push_str(" cd token"));
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_streaming_active());
@@ -994,6 +961,7 @@ fn commit_free_growth_fold_and_reveal_fade_tail_defer_with_zero_mid_animation_sy
     while rt.core().a11y_streaming_active() {
         rt.frame(1.0 / 60.0);
     }
-    let _ = link.update_paced(rt.core_mut(), &mut throttle, rev_now + Duration::from_millis(20));
-    assert_eq!(throttle, State::Rest);
+    let t_end = rev_now + Duration::from_millis(4) + GEOMETRY_SETTLE_DEBOUNCE;
+    let _ = link.update_paced(rt.core_mut(), &mut throttle, t_end);
+    assert_eq!(throttle, State::SettleCooldown { last_sync: t_end });
 }

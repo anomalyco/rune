@@ -510,4 +510,30 @@ impl<'a> SemanticView<'a> {
                 && (self.core.motion.anim_sources() == 0
                     || (self.core.motion.anim_sources() & !STREAMING) != 0))
     }
+
+    /// Whether non-streaming spatial motion is active (scroll, drag, `live_size_springs`,
+    /// window move, or animation sources outside pure `GROWTH | REVEAL` streaming and non-spatial
+    /// ambient/visual sources `CARET_PULSE | ICON_ANIM | LOOP | TEXT_FILL | VIDEO | SHADER_CLOCK`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn spatial_non_streaming_motion_active(self) -> bool {
+        use crate::runtime::AnimSource;
+        const STREAMING: u16 = AnimSource::GROWTH | AnimSource::REVEAL;
+        const NON_SPATIAL: u16 = AnimSource::CARET_PULSE
+            | AnimSource::ICON_ANIM
+            | AnimSource::LOOP
+            | AnimSource::TEXT_FILL
+            | AnimSource::VIDEO
+            | AnimSource::SHADER_CLOCK;
+        self.core.a11y_scroll_active()
+            || self.core.pointer_captured()
+            || self.core.is_app_dragging()
+            || self.core.has_active_drag_out()
+            || self.core.frame.live_size_springs
+            || self.core.host.window_motion_moving()
+            || (self.core.animating && {
+                let sources = self.core.motion.anim_sources();
+                sources == 0 || (sources & !(STREAMING | NON_SPATIAL)) != 0
+            })
+    }
 }

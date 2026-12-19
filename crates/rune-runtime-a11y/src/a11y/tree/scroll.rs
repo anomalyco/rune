@@ -326,6 +326,12 @@ pub(super) fn prepare_scroll_batch(
         tree.sent_prints = sent_prints;
         tree.sent_sub_children = sent_sub_children;
         tree.sticky_geom = sticky_geom;
+        for sc in &batch_scrollers {
+            tree.sent_slot_meta.remove(&sc.id.0);
+        }
+        for st in &batch_sticky {
+            tree.sent_slot_meta.remove(&st.id.0);
+        }
         tree.sub_prints = sub_prints;
         #[cfg(any(test, feature = "test-helpers"))]
         {
@@ -358,6 +364,7 @@ pub(super) fn prepare_scroll_batch(
         shared,
         drawn_gen,
         had_defer_candidates: false,
+        suppressed_bounds: false,
         check_shrink: false,
     })
 }

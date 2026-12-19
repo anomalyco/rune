@@ -1,18 +1,19 @@
 //! Motion-deferral and commit-pacing state machine for desktop AccessKit tree updates.
 //!
-//! At rest every host turn syncs tree changes immediately. While non-streaming motion runs
-//! (scroll momentum, pointer/payload drag, layout/size springs, window motion, or non-streaming
-//! animation tracks), geometry-only updates hold in [`State::Defer`] without firing a Frame-0
-//! sync or arming an 80 ms mid-animation wake timer (exposing only the [`MOTION_MAX_DEFER`]
-//! 1000 ms safety-cap deadline), flushing once motion clears or when the 1000 ms cap expires so
-//! screen readers never starve). Pure `GROWTH | REVEAL` streaming and back-to-back unprompted
-//! background/poll commits (`CommitWhy::POLL | CommitWhy::RETAINED` without `CommitWhy::INPUT`
-//! or layout reset) are paced to [`SYNC_INTERVAL`] (80 ms, adaptive up to
-//! [`MAX_ADAPTIVE_INTERVAL`]). Urgent semantic changes (activation, held announcement, discrete
-//! semantic user input commits with `CommitWhy::INPUT`, live-text edit, focus/proxy-focus move,
-//! modal/`a11y_modal` toggle, live-region update, focused input edit, caret-browse selection,
-//! `Tx::announce`) always flush immediately (0 ms), while geometry-only drag/hover input commits
-//! stay deferred during active motion.
+//! At rest every host turn carrying semantic changes syncs immediately (0 ms). While non-streaming
+//! spatial motion runs (scroll momentum, pointer/payload drag, layout/size springs, window motion,
+//! or spatial animation tracks) or unsmoothed `drawn_gen`-only `paint_keep` frames arrive
+//! (`geometry_only_dirty && !urgent`), updates hold in [`State::Defer`] with a trailing
+//! [`GEOMETRY_SETTLE_DEBOUNCE`] (150 ms) quiet window bounded by the [`MOTION_MAX_DEFER`]
+//! (1000 ms) safety cap. Flushing at `settle_due` or `cap_due` transitions to
+//! [`State::SettleCooldown`] so back-to-back micro-animations coalesce cleanly without an idle
+//! wake timer. Pure `GROWTH | REVEAL` streaming and back-to-back unprompted background/poll
+//! commits (`CommitWhy::POLL | CommitWhy::RETAINED` without `CommitWhy::INPUT` or layout reset)
+//! are paced to [`SYNC_INTERVAL`] (80 ms, adaptive up to [`MAX_ADAPTIVE_INTERVAL`]). Urgent
+//! semantic changes (activation, held announcement, discrete semantic user input commits with
+//! `CommitWhy::INPUT`, live-text edit, focus/proxy-focus move, modal/`a11y_modal` toggle,
+//! live-region update, focused input edit, caret-browse selection, `Tx::announce`) always flush
+//! immediately (0 ms), while geometry-only drag/hover input commits stay deferred during motion.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))), allow(dead_code))]
 
@@ -24,6 +25,10 @@ use crate::time::Instant;
 /// Minimum spacing between non-urgent desktop AccessKit syncs during active streaming or
 /// back-to-back background poll commits (12.5 Hz).
 #[doc(hidden)] pub const SYNC_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Trailing quiet window waited after the last `geometry_only_dirty` or motion turn before
+/// flushing deferred geometry bounds (bounded by [`MOTION_MAX_DEFER`]).
+#[doc(hidden)] pub const GEOMETRY_SETTLE_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Upper bound for adaptive non-urgent cooldown spacing when accessibility tree building and
 /// platform dispatch are slow (8× backoff at >= 8 ms syncs, capped at 600 ms).
@@ -48,15 +53,22 @@ use crate::time::Instant;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {
-    /// At rest: every turn's changes sync immediately.
+    /// At rest: every semantic turn's changes sync immediately.
     #[default]
     Rest,
-    /// Geometry-only updates are deferred while active motion runs (`motion == true` and
-    /// `!urgent`). Never arms an 80 ms mid-animation timer: exposes only the guaranteed
-    /// [`MOTION_MAX_DEFER`] (1000 ms) safety-cap deadline `cap_due` via [`Self::deadline`] so
-    /// finite animations flush cleanly on settle while genuinely perpetual motion can never
-    /// starve assistive clients even across `Unchanged` turns.
-    Defer { cap_due: Instant },
+    /// Geometry-only updates are deferred while active motion runs or unsmoothed `drawn_gen`-only
+    /// turns arrive (`(motion || geometry_only_dirty) && !urgent`). `settle_due` trails each
+    /// turn by [`GEOMETRY_SETTLE_DEBOUNCE`] (150 ms) without shortening below an existing floor
+    /// (such as adaptive backoff from [`Self::SettleCooldown`]), clamped to `cap_due`
+    /// ([`MOTION_MAX_DEFER`], 1000 ms) so finite animations flush once quiet while perpetual
+    /// motion never starves assistive clients.
+    Defer { cap_due: Instant, settle_due: Instant },
+    /// Synced after a deferred geometry flush at `last_sync`; no timer is armed
+    /// (`deadline() == None`). A back-to-back micro-animation immediately re-enters
+    /// [`Self::Defer`] while respecting adaptive backoff `last_sync + interval`, whereas
+    /// non-geometry turns (including commit-free semantic updates) flush immediately (`0 ms`)
+    /// back to [`Self::Rest`].
+    SettleCooldown { last_sync: Instant },
     /// Synced while `GROWTH | REVEAL` streaming was active at `last_sync`;
     /// no update is currently held.
     Cooldown { last_sync: Instant },
@@ -74,17 +86,19 @@ pub enum State {
 
 impl State {
     /// Wake deadline for a held update, so the event loop flushes even when frames stop arriving
-    /// or remain `FrameOutcome::Unchanged`. In [`State::Defer`] this is strictly the
-    /// [`MOTION_MAX_DEFER`] (1000 ms) safety cap — never an 80 ms mid-animation timer.
+    /// or remain `FrameOutcome::Unchanged`. In [`State::Defer`] this returns
+    /// `settle_due.min(cap_due)` so the host wakes to flush the final settled geometry.
     #[cfg(any(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")), any(test, feature = "test-helpers")))]
     #[inline]
     #[doc(hidden)]
     pub fn deadline(&self) -> Option<Instant> {
         match *self {
-            Self::Defer { cap_due: due } | Self::Holding { due } | Self::HoldingCommit { due } => {
-                Some(due)
-            }
-            Self::Rest | Self::Cooldown { .. } | Self::CommitCooldown { .. } => None,
+            Self::Defer { cap_due, settle_due } => Some(settle_due.min(cap_due)),
+            Self::Holding { due } | Self::HoldingCommit { due } => Some(due),
+            Self::Rest
+            | Self::SettleCooldown { .. }
+            | Self::Cooldown { .. }
+            | Self::CommitCooldown { .. } => None,
         }
     }
 
@@ -111,11 +125,15 @@ impl State {
     #[inline]
     #[doc(hidden)] pub fn record_sync_finished(&mut self, finished_at: Instant) {
         match self {
-            Self::Cooldown { last_sync } | Self::CommitCooldown { last_sync } => {
+            Self::Cooldown { last_sync }
+            | Self::CommitCooldown { last_sync }
+            | Self::SettleCooldown { last_sync } => {
                 *last_sync = finished_at;
             }
-            Self::Defer { cap_due } => {
-                *cap_due = finished_at + MOTION_MAX_DEFER;
+            Self::Defer { cap_due, settle_due } => {
+                let next_cap = finished_at + MOTION_MAX_DEFER;
+                *cap_due = next_cap;
+                *settle_due = (finished_at + GEOMETRY_SETTLE_DEBOUNCE).min(next_cap);
             }
             Self::Rest | Self::Holding { .. } | Self::HoldingCommit { .. } => {}
         }
@@ -128,15 +146,20 @@ impl State {
     /// End of a host turn while the accessibility tree is active.
     Turn {
         now: Instant,
-        /// A scroll viewport has ongoing motion or a pointer/payload drag is active.
+        /// Spatial non-streaming motion (scroll, drag, layout/size springs, window move, or
+        /// commit-free streaming interpolation) is active.
         motion: bool,
         /// Unprompted streaming text growth or reveal (`AnimSource::GROWTH | AnimSource::REVEAL`)
-        /// is active, pacing non-urgent token commits identically to motion.
+        /// is active, pacing non-urgent token commits at [`SYNC_INTERVAL`].
         streaming: bool,
         /// Activation, held announcement, input/non-streaming commit, live-text change, focus
         /// move, modal toggle, caret-browse selection change, live-region update, or
         /// `Tx::announce` requires an immediate flush even during motion or streaming.
         urgent: bool,
+        /// Geometry changed (`drawn_gen`, live bounds/layout, or active motion) without urgent
+        /// semantic changes or a pending semantic commit — including unsmoothed `paint_keep`
+        /// frames where `rt.animating == false`.
+        geometry_only_dirty: bool,
     },
     /// End of a host turn carrying an unprompted background/poll commit without active scroll,
     /// drag, or `GROWTH | REVEAL` streaming.
@@ -165,7 +188,7 @@ impl State {
 #[doc(hidden)] pub fn is_defer_deadline(state: State, event: Event) -> bool {
     matches!(
         (state, event),
-        (State::Defer { cap_due }, Event::Turn { now, motion: true, .. }) if now >= cap_due
+        (State::Defer { cap_due, .. }, Event::Turn { now, .. }) if now >= cap_due
     )
 }
 
@@ -189,17 +212,109 @@ impl State {
         }
         Event::Turn {
             now,
+            motion: true,
+            urgent: true,
+            ..
+        } => match *state {
+            State::Defer {
+                cap_due,
+                settle_due,
+            } if now < cap_due && now < settle_due => {
+                *state = State::Defer {
+                    cap_due,
+                    settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE)
+                        .max(settle_due)
+                        .min(cap_due),
+                };
+                Effects::one(Effect::SyncNow)
+            }
+            State::Defer { .. } => {
+                *state = State::SettleCooldown { last_sync: now };
+                Effects::one(Effect::SyncNow)
+            }
+            _ => {
+                let cap_due = now + MOTION_MAX_DEFER;
+                *state = State::Defer {
+                    cap_due,
+                    settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE).min(cap_due),
+                };
+                Effects::one(Effect::SyncNow)
+            }
+        },
+        Event::Turn {
+            now,
+            motion: true,
+            urgent: false,
+            ..
+        }
+        | Event::Turn {
+            now,
+            geometry_only_dirty: true,
+            urgent: false,
+            ..
+        } => match *state {
+            State::Defer { cap_due, settle_due } => {
+                if now >= cap_due || now >= settle_due {
+                    *state = State::SettleCooldown { last_sync: now };
+                    Effects::one(Effect::SyncNow)
+                } else {
+                    *state = State::Defer {
+                        cap_due,
+                        settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE)
+                            .max(settle_due)
+                            .min(cap_due),
+                    };
+                    Effects::none()
+                }
+            }
+            State::SettleCooldown { last_sync } => {
+                let cap_due = now + MOTION_MAX_DEFER;
+                let settle_due = (now + GEOMETRY_SETTLE_DEBOUNCE)
+                    .max(last_sync + interval)
+                    .min(cap_due);
+                *state = State::Defer { cap_due, settle_due };
+                Effects::none()
+            }
+            State::Rest
+            | State::Cooldown { .. }
+            | State::Holding { .. }
+            | State::CommitCooldown { .. }
+            | State::HoldingCommit { .. } => {
+                let cap_due = now + MOTION_MAX_DEFER;
+                *state = State::Defer {
+                    cap_due,
+                    settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE).min(cap_due),
+                };
+                Effects::none()
+            }
+        },
+        Event::Turn {
+            now,
             motion: false,
             streaming: false,
             urgent,
+            ..
         } => match *state {
-            State::Rest | State::Defer { .. } | State::Cooldown { .. } | State::Holding { .. } => {
+            State::Rest
+            | State::SettleCooldown { .. }
+            | State::Cooldown { .. }
+            | State::Holding { .. } => {
                 *state = State::Rest;
                 Effects::one(Effect::SyncNow)
             }
-            State::CommitCooldown { .. } | State::HoldingCommit { .. } if urgent => {
+            State::Defer { .. } | State::CommitCooldown { .. } | State::HoldingCommit { .. }
+                if urgent =>
+            {
                 *state = State::Rest;
                 Effects::one(Effect::SyncNow)
+            }
+            State::Defer { cap_due, settle_due } => {
+                if now >= settle_due || now >= cap_due {
+                    *state = State::SettleCooldown { last_sync: now };
+                    Effects::one(Effect::SyncNow)
+                } else {
+                    Effects::none()
+                }
             }
             State::CommitCooldown { last_sync } => {
                 if now >= last_sync + interval {
@@ -220,45 +335,10 @@ impl State {
         },
         Event::Turn {
             now,
-            motion: true,
-            urgent: true,
-            ..
-        } => {
-            let cap_due = match *state {
-                State::Defer { cap_due } if now < cap_due => cap_due,
-                _ => now + MOTION_MAX_DEFER,
-            };
-            *state = State::Defer { cap_due };
-            Effects::one(Effect::SyncNow)
-        }
-        Event::Turn {
-            now,
-            motion: true,
-            urgent: false,
-            ..
-        } => match *state {
-            State::Defer { cap_due } => {
-                if now >= cap_due {
-                    *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
-                    Effects::one(Effect::SyncNow)
-                } else {
-                    Effects::none()
-                }
-            }
-            State::Rest
-            | State::Cooldown { .. }
-            | State::Holding { .. }
-            | State::CommitCooldown { .. }
-            | State::HoldingCommit { .. } => {
-                *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
-                Effects::none()
-            }
-        },
-        Event::Turn {
-            now,
             motion: false,
             streaming: true,
             urgent: true,
+            ..
         } => {
             *state = State::Cooldown { last_sync: now };
             Effects::one(Effect::SyncNow)
@@ -268,8 +348,9 @@ impl State {
             motion: false,
             streaming: true,
             urgent: false,
+            ..
         } => match *state {
-            State::Rest | State::Defer { .. } => {
+            State::Rest | State::Defer { .. } | State::SettleCooldown { .. } => {
                 *state = State::Cooldown { last_sync: now };
                 Effects::one(Effect::SyncNow)
             }
@@ -298,7 +379,7 @@ impl State {
             Effects::one(Effect::SyncNow)
         }
         Event::PollCommit { now, urgent: false } => match *state {
-            State::Rest | State::Defer { .. } => {
+            State::Rest | State::Defer { .. } | State::SettleCooldown { .. } => {
                 *state = State::CommitCooldown { last_sync: now };
                 Effects::one(Effect::SyncNow)
             }

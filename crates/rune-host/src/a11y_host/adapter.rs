@@ -232,6 +232,15 @@ impl Adapter {
         queued
     }
 
+    /// Runs what the adapter heard on `rt`, then sends the tree's changes through the desktop
+    /// motion-deferral and commit pacer (`receive_core` + `sync_core`). Callers must fold
+    /// [`Self::sync_deadline`] into their host wake deadline so deferred updates flush on time.
+    #[doc(hidden)] pub fn service_paced_core(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
+        let queued = self.receive_core(rt, name);
+        self.sync_core(rt);
+        queued
+    }
+
     /// Runs what the adapter heard on `rt`: activation, deactivation, actions, and (on macOS)
     /// main-thread draining of `NSAccessibility` notifications queued by the `"rune-a11y"` worker.
     #[doc(hidden)] pub fn receive_core(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
@@ -405,6 +414,7 @@ impl Adapter {
     #[inline(always)] #[doc(hidden)] pub fn focus(&mut self, _focused: bool) { match *self {} }
     #[inline(always)] #[doc(hidden)] pub fn bounds(&mut self, _outer: [f64; 4], _inner: [f64; 4]) { match *self {} }
     #[inline(always)] #[doc(hidden)] pub fn service_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
+    #[inline(always)] #[doc(hidden)] pub fn service_paced_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
     #[inline(always)] #[doc(hidden)] pub fn receive_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
     #[cfg(target_os = "windows")]
     #[inline(always)] #[doc(hidden)] pub fn notify_structure(&self) { match *self {} }

@@ -967,3 +967,5 @@ fn same_topology_skips_clean_interiors_and_invalidates_dirty_subtrees() {
 mod context_tests;
 #[path = "cache_skip_tests.rs"]
 mod skip_tests;
+#[path = "update_fast_tests.rs"]
+mod update_fast_tests;

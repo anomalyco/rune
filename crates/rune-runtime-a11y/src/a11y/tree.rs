@@ -70,6 +70,31 @@ const SUB: u32 = 16;
     (id & ((1 << SUB) - 1)) == 0 || id == ROOT.0 || id == TOOLTIP.0 || id == ANNOUNCER.0
 }
 
+/// Geometry snapshot recorded on the prior paced turn or sync so trailing settle debounce only
+/// extends when geometry actually changes since the previous turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedGeom {
+    pub(crate) drawn_gen: u64,
+    pub(crate) live_layout: u64,
+    pub(crate) exiting_len: usize,
+    pub(crate) viewport: (u32, u32, u32),
+    pub(crate) live_geom_sig: u64,
+}
+
+impl ObservedGeom {
+    #[inline]
+    fn new(view: SemanticView<'_>, live_geom_sig: u64) -> Self {
+        let vp = view.viewport();
+        Self {
+            drawn_gen: view.drawn_gen(),
+            live_layout: view.live_layout_gen(),
+            exiting_len: view.exiting_len(),
+            viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
+            live_geom_sig,
+        }
+    }
+}
+
 #[inline]
 pub(super) fn is_owned_sub_id(id: AkId) -> bool {
     split_id(id).1 != 0 && !is_top_sent_id(id.0)
@@ -102,6 +127,8 @@ pub(super) fn remove_sent_subtree(
     #[doc(hidden)] pub sent_top_ids: rune_core::fx::FxHashSet<u64>,
     /// Direct owned sub-node children per parent id (`id.0`), populated only when non-empty.
     sent_sub_children: rune_core::fx::FxHashMap<u64, Vec<AkId>>,
+    /// Last emitted slot metadata per top-level element id (`id.0`) for lock-free pre-build defer.
+    pub(crate) sent_slot_meta: rune_core::fx::FxHashMap<u64, update::SentSlotMeta>,
     /// Last emitted `(bounds, transform)` per sticky element id (`id.0`) for lock-free scrolls.
     sticky_geom: rune_core::fx::FxHashMap<u64, (Option<AkRect>, Option<rune_a11y::Affine>)>,
     /// Latest canonical `CanonicalTree::heap_bytes()` published by the worker or sync commit.
@@ -148,6 +175,12 @@ pub(super) fn remove_sent_subtree(
     /// `PaintState::drawn_gen()` at the last emitted update, used to skip full walks in `O(1)`
     /// when `Stamp::animating` flips without any drawn geometry or scale change.
     #[doc(hidden)] pub drawn_gen: u64,
+    /// Geometry snapshot observed on the previous paced turn or committed sync so unchanged host
+    /// turns do not extend `State::Defer::settle_due`.
+    pub(crate) last_observed_geom: std::cell::Cell<Option<ObservedGeom>>,
+    /// Single-turn handoff from `paced_bounds_mode` to the immediately following `prepare_batch`
+    /// so `live_geom_watch` is hashed once across pacing, classification, and recording.
+    pub(crate) pending_paced_geom: std::cell::Cell<Option<(ObservedGeom, bool)>>,
     /// Single-turn cache shared between `dirty_state_for_turn` and `stamp::compute`.
     urgent_cache: std::cell::Cell<Option<(stamp::UrgentPropsKey, u64, u64)>>,
     proxy_focus: Option<AkId>,
@@ -215,6 +248,17 @@ impl A11yTree {
         self.cache.prev_nodes_gen()
     }
 
+    #[inline]
+    pub(crate) fn observed_geom_with_clean(&self, view: SemanticView<'_>) -> (ObservedGeom, bool) {
+        let (sig, clean) = self.cache.live_geom_state(view);
+        (ObservedGeom::new(view, sig), clean)
+    }
+
+    #[inline]
+    pub(crate) fn observed_geom_stored(&self, view: SemanticView<'_>) -> ObservedGeom {
+        ObservedGeom::new(view, self.cache.stored_live_geom_sig())
+    }
+
     fn shrink_buffers(&mut self) {
         let spr = cache::target_cap(self.sent_prints.len(), 64);
         if self.sent_prints.capacity() > crate::runtime::hash_usable_cap(spr) { self.sent_prints.shrink_to(spr); }
@@ -222,6 +266,8 @@ impl A11yTree {
         if self.sent_top_ids.capacity() > crate::runtime::hash_usable_cap(stp) { self.sent_top_ids.shrink_to(stp); }
         let ssc = cache::target_cap(self.sent_sub_children.len(), 16);
         if self.sent_sub_children.capacity() > crate::runtime::hash_usable_cap(ssc) { self.sent_sub_children.shrink_to(ssc); }
+        let ssm = cache::target_cap(self.sent_slot_meta.len(), 64);
+        if self.sent_slot_meta.capacity() > crate::runtime::hash_usable_cap(ssm) { self.sent_slot_meta.shrink_to(ssm); }
         let sg = cache::target_cap(self.sticky_geom.len(), 8);
         if self.sticky_geom.capacity() > crate::runtime::hash_usable_cap(sg) { self.sticky_geom.shrink_to(sg); }
         let sp = cache::target_cap(self.sub_prints.len(), 16);
@@ -275,6 +321,7 @@ impl A11yTree {
         let own = self.sent_prints.capacity() * std::mem::size_of::<(AkId, u64)>()
             + self.sent_top_ids.capacity() * std::mem::size_of::<u64>()
             + self.sent_sub_children.capacity() * std::mem::size_of::<(u64, Vec<AkId>)>()
+            + self.sent_slot_meta.capacity() * std::mem::size_of::<(u64, update::SentSlotMeta)>()
             + self.sticky_geom.capacity()
                 * std::mem::size_of::<(u64, (Option<AkRect>, Option<rune_a11y::Affine>))>()
             + self.sub_prints.capacity() * std::mem::size_of::<(u64, u64)>()
@@ -441,6 +488,7 @@ thread_local! {
     tree.sent_prints.clear();
     tree.sent_top_ids.clear();
     tree.sent_sub_children.clear();
+    tree.sent_slot_meta.clear();
     tree.sticky_geom.clear();
     tree.shared_heap_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     tree.deferred_reconcile = std::sync::Arc::new(rune_runtime::a11y::batch::DeferredReconcile::default());
@@ -451,6 +499,8 @@ thread_local! {
     tree.stamp = None;
     tree.stamp_key = None;
     tree.drawn_gen = 0;
+    tree.last_observed_geom.set(None);
+    tree.pending_paced_geom.set(None);
     tree.urgent_cache.set(None);
     if first && stale { tree.activation_build = true; }
     name.clone_into(&mut tree.name);

@@ -27,13 +27,20 @@ impl OverlayCore {
             rt,
             crate::a11y_host::system_screen_reader_active,
         );
-        let queued = adapter.service_core(rt, self.name) || sr_queued;
+        let queued = adapter.service_paced_core(rt, self.name) || sr_queued;
         if queued {
             self.dirty = true;
             self.idle = false;
             self.release_frame_hold();
         }
         queued
+    }
+
+    fn a11y_deadline(&self) -> Option<Instant> {
+        let a = self.surface.live().and_then(|l| l.a11y.as_ref());
+        #[cfg(target_os = "windows")]
+        let a = a.or_else(|| self.cpu.as_ref().and_then(|c| c.a11y.as_ref()));
+        a.and_then(crate::a11y_host::Adapter::sync_deadline)
     }
 
     /// Releases host-side pointer and drag-position ownership on blur. When already unfocused,
@@ -123,7 +130,11 @@ impl AnyHost for OverlayHost {
     }
 
     fn wake_deadline(&self) -> Option<Instant> {
-        self.core.wake_deadline(self.app.rt())
+        let base = self.core.wake_deadline(self.app.rt());
+        if self.core.closed || self.core.gpu_loss_failed() {
+            return base;
+        }
+        base.into_iter().chain(self.core.a11y_deadline()).min()
     }
 
     fn wants_display_watch(&self) -> bool {

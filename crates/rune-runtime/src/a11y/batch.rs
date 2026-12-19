@@ -399,6 +399,7 @@ pub struct PreparedBatch {
     #[doc(hidden)] pub shared: SharedA11yTree,
     #[doc(hidden)] pub drawn_gen: u64,
     #[doc(hidden)] pub had_defer_candidates: bool,
+    #[doc(hidden)] pub suppressed_bounds: bool,
     #[doc(hidden)] pub check_shrink: bool,
 }
 
