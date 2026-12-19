@@ -333,8 +333,7 @@ impl Measurement<'_> {
             let discovered = discover_solve_scan_flags(self.node_index, self.nodes, &nodes, reused);
             has_aspect_fit = (discovered & crate::runtime::node_index::SCAN_ASPECT_FIT) != 0;
             has_trailing = Some((discovered & crate::runtime::node_index::SCAN_TRAILING) != 0);
-            has_auto_line_widgets =
-                Some((discovered & crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS) != 0);
+            has_auto_line_widgets = Some((discovered & crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS) != 0);
             has_secure_nodes = Some((discovered & crate::runtime::node_index::SCAN_SECURE) != 0);
             self.node_index.set_pending_scan_flags(discovered);
             #[cfg(debug_assertions)]
@@ -350,18 +349,10 @@ impl Measurement<'_> {
             }
         } else {
             let mut flags = 0u8;
-            if has_aspect_fit {
-                flags |= crate::runtime::node_index::SCAN_ASPECT_FIT;
-            }
-            if has_trailing == Some(true) {
-                flags |= crate::runtime::node_index::SCAN_TRAILING;
-            }
-            if has_auto_line_widgets == Some(true) {
-                flags |= crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS;
-            }
-            if has_secure_nodes == Some(true) {
-                flags |= crate::runtime::node_index::SCAN_SECURE;
-            }
+            if has_aspect_fit { flags |= crate::runtime::node_index::SCAN_ASPECT_FIT; }
+            if has_trailing == Some(true) { flags |= crate::runtime::node_index::SCAN_TRAILING; }
+            if has_auto_line_widgets == Some(true) { flags |= crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS; }
+            if has_secure_nodes == Some(true) { flags |= crate::runtime::node_index::SCAN_SECURE; }
             self.node_index.set_pending_scan_flags(flags);
         }
         let has_secure = has_secure_nodes.unwrap_or(true);
@@ -651,9 +642,7 @@ impl Measurement<'_> {
 #[inline(always)]
 fn scan_node_solve_flags(n: &Node) -> u8 {
     let mut bits = 0u8;
-    if n.is_secure() || n.in_secure() {
-        bits |= crate::runtime::node_index::SCAN_SECURE;
-    }
+    if n.is_secure() || n.in_secure() { bits |= crate::runtime::node_index::SCAN_SECURE; }
     if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.aspect_fit.is_some()) {
         bits |= crate::runtime::node_index::SCAN_ASPECT_FIT;
     }

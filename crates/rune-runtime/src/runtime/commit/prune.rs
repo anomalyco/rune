@@ -408,6 +408,7 @@ impl RuntimeCore {
         let has_secure = (bits & F_SECURE) != 0;
         if has_secure {
             propagate_secure_flags(&mut self.tree.nodes, (bits & F_NON_PREORDER) == 0);
+            self.tree.node_index.mark_committed_secure();
         }
         self.tree.has_secure_nodes = has_secure;
         self.motion.set_has_secure_nodes(has_secure);
