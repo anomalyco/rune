@@ -29,7 +29,7 @@ use crate::render::{Instance, Kind};
 #[doc(hidden)] pub mod trim;
 
 use diff::{
-    Scratch, add, area_u64, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
+    Scratch, add, area_u64, bounds_from_quad, changed_with_edges_inline, checked_bounds,
     clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(any(test, feature = "test-hooks"))]
@@ -342,25 +342,21 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn classify_changed_from_inline(
-    last: &[Instance],
-    instances: &[Instance],
-    size: (u32, u32),
-    atlas: GlyphAtlas,
-    prev_rasterized: u64,
-    scratch: &mut Scratch,
-    skip_prefix: usize,
-    most_pct: u32,
+    last: &[Instance], instances: &[Instance], size: (u32, u32), atlas: GlyphAtlas,
+    prev_rasterized: u64, scratch: &mut Scratch, skip_prefix: usize, most_pct: u32,
+) -> (InlineArea, &'static str, Option<[u32; 4]>) {
+    let edges = trim::trim_common_edges(last, instances, skip_prefix);
+    classify_changed_with_edges_inline(last, instances, size, atlas, prev_rasterized, scratch, edges, most_pct)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_changed_with_edges_inline(
+    last: &[Instance], instances: &[Instance], size: (u32, u32), atlas: GlyphAtlas,
+    prev_rasterized: u64, scratch: &mut Scratch, edges: (usize, usize), most_pct: u32,
 ) -> (InlineArea, &'static str, Option<[u32; 4]>) {
     let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-    let (now, raw_unchanged) = changed_with_occlude_inline(
-        last,
-        instances,
-        size,
-        scratch,
-        !inplace_atlas_overwrite,
-        skip_prefix,
-        most_pct,
-    );
+    let (now, raw_unchanged) =
+        changed_with_edges_inline(last, instances, size, scratch, !inplace_atlas_overwrite, edges, most_pct);
     let seen = match now {
         InlineArea::Rects(r) => r.iter().copied().reduce(join),
         InlineArea::All | InlineArea::Many => None,

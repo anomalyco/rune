@@ -4,7 +4,7 @@
 
 use super::super::{
     Damage, DirtyAtlasRect, GlyphAtlas, InlineArea, InlineImagePlan, InlinePlan, Instance, Shape,
-    area_u64, images, occlude, scroll, trim,
+    area_u64, images, occlude, scroll,
 };
 
 /// Consecutive localized non-scroll partial frames before scroll-hint continuity expires.
@@ -123,6 +123,7 @@ fn scroll_beats_area(
 /// any `(dx, dy)` already evaluated and rejected in pre-diff planning.
 #[doc(hidden)] pub struct PreplanState {
     prev_delta: Option<(i32, i32)>,
+    effective_scrolling_hint: bool,
     deferred: Option<(scroll::ScrollPlan, Option<usize>)>,
     ctx: scroll::ScrollPlanContext,
 }
@@ -157,7 +158,7 @@ fn try_preplan_scroll(
     instances: &[Instance],
     dirty_images: &[DirtyAtlasRect],
     size: (u32, u32),
-    skip_prefix: usize,
+    edges: (usize, usize),
     prev_delta: Option<(i32, i32)>,
     effective_scrolling_hint: bool,
     image_damage_cache: &mut Option<images::ImageDamage>,
@@ -166,7 +167,7 @@ fn try_preplan_scroll(
     scroll_scratch: &mut scroll::ScrollScratch,
 ) -> PreplanScroll {
     let mut ctx = scroll::ScrollPlanContext::default();
-    let (start, end) = trim::trim_common_edges(last, instances, skip_prefix);
+    let (start, end) = edges;
     if last.len() - start - end < 64 || instances.len() - start - end < 64 {
         return PreplanScroll::None(ctx);
     }
@@ -205,22 +206,21 @@ fn try_preplan_scroll(
             return PreplanScroll::None(ctx);
         }
     };
-    let suffix_occluded = if end > 0 {
+    let occluders: &[[u32; 4]] = if end > 0 {
         occlude::collect_suffix_occluders(last, instances, start, end, size, suffix_occluders);
-        !suffix_occluders.is_empty()
+        suffix_occluders.as_slice()
     } else {
-        false
+        &[]
     };
-    if !suffix_occluded
-        && scroll::should_fast_accept_scroll(
-            &sp,
-            &instances[start..instances.len() - end],
-            hdx,
-            hdy,
-            size,
-            effective_scrolling_hint,
-        )
-    {
+    if scroll::should_fast_accept_scroll(
+        &sp,
+        &instances[start..instances.len() - end],
+        occluders,
+        hdx,
+        hdy,
+        size,
+        effective_scrolling_hint,
+    ) {
         PreplanScroll::FastAccept(sp, img_first_idx)
     } else {
         PreplanScroll::Deferred(sp, img_first_idx)
@@ -238,13 +238,32 @@ fn try_postplan_scroll(
     instances: &[Instance],
     dirty_images: &[DirtyAtlasRect],
     size: (u32, u32),
-    skip_prefix: usize,
+    edges: (usize, usize),
     prev_delta: Option<(i32, i32)>,
+    effective_scrolling_hint: bool,
     image_damage_cache: &mut Option<images::ImageDamage>,
     clip_stack: &mut Vec<[u32; 4]>,
     scroll_scratch: &mut scroll::ScrollScratch,
 ) -> Option<(scroll::ScrollPlan, Option<usize>)> {
     if let Some((sp, img_first_idx)) = preplanned {
+        return scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx));
+    }
+    if !effective_scrolling_hint && matches!(now, InlineArea::Rects(_)) {
+        let (start, end) = edges;
+        // `try_preplan_scroll` already probed `detect_fast_scroll_delta` whenever both differing
+        // middles had `>= 64` instances; skip unhinted two-axis `vote_axis` on bounded partial
+        // damage frames. For smaller middles, run only the O(1) fast-delta + hinted probe.
+        if last.len() - start - end >= 64 && instances.len() - start - end >= 64 {
+            return None;
+        }
+        let (hdx, hdy) = scroll::detect_fast_scroll_delta(last, instances, start, end, size)?;
+        let dmg = super::cached_image_damage(image_damage_cache, instances, dirty_images, size, clip_stack);
+        let (extra_dirty, img_first_idx) = scroll_image_damage_slice(dmg)?;
+        let scroll::HintedScrollOutcome::Planned(sp) = scroll::plan_scroll_hinted(
+            last, instances, start, end, hdx, hdy, size, extra_dirty, scroll_scratch,
+        ) else {
+            return None;
+        };
         return scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx));
     }
     let dmg = super::cached_image_damage(
@@ -255,12 +274,12 @@ fn try_postplan_scroll(
         clip_stack,
     );
     let (extra_dirty, img_first_idx) = scroll_image_damage_slice(dmg)?;
-    let sp = scroll::plan_scroll_with_context(
+    let sp = scroll::plan_scroll_with_context_and_edges(
         last,
         instances,
         size,
         extra_dirty,
-        skip_prefix,
+        edges,
         prev_delta,
         ctx,
         scroll_scratch,
@@ -283,7 +302,7 @@ fn try_postplan_scroll(
     shape: Shape,
     atlas: GlyphAtlas,
     prev_rasterized: u64,
-    skip_prefix: usize,
+    edges: (usize, usize),
     allow_scroll: bool,
     scrolling_hint: bool,
     image_damage_cache: &mut Option<images::ImageDamage>,
@@ -293,6 +312,7 @@ fn try_postplan_scroll(
     let prev_delta = active_scroll.and_then(|h| h.last_delta);
     let mut state = PreplanState {
         prev_delta,
+        effective_scrolling_hint,
         deferred: None,
         ctx: scroll::ScrollPlanContext::default(),
     };
@@ -307,7 +327,7 @@ fn try_postplan_scroll(
         instances,
         dirty_images,
         size,
-        skip_prefix,
+        edges,
         prev_delta,
         effective_scrolling_hint,
         image_damage_cache,
@@ -360,7 +380,7 @@ fn try_postplan_scroll(
     size: (u32, u32),
     atlas: GlyphAtlas,
     prev_rasterized: u64,
-    skip_prefix: usize,
+    edges: (usize, usize),
     allow_scroll: bool,
     image_damage_cache: &mut Option<images::ImageDamage>,
     first_dirty_image: &mut Option<usize>,
@@ -381,8 +401,9 @@ fn try_postplan_scroll(
             instances,
             dirty_images,
             size,
-            skip_prefix,
+            edges,
             state.prev_delta,
+            state.effective_scrolling_hint,
             image_damage_cache,
             &mut dmg.scratch.clip_stack,
             &mut dmg.scroll,

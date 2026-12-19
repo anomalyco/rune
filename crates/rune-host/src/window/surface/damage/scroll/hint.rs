@@ -329,9 +329,12 @@ impl ScrollPlanContext {
 
 /// Zero-allocation, pairwise-disjoint `8×8` cell lower bound on the partial-damage pixel area
 /// covered by scrolling primitives inside `dst` (excluding layer markers, large potentially
-/// `flat_rect`-stripped backgrounds, and full-span axis-invariant rects).
+/// `flat_rect`-stripped backgrounds, full-span axis-invariant rects, and any cell whose joined
+/// bounds overlap a stationary opaque `suffix_occluders` rect so the bound stays strictly
+/// conservative after `narrow_with_suffix_inline`).
 fn partial_coverage_lower_bound(
     new_mid: &[Instance],
+    suffix_occluders: &[[u32; 4]],
     dst: [u32; 4],
     dx: i32,
     dy: i32,
@@ -375,16 +378,23 @@ fn partial_coverage_lower_bound(
             }
         }
     }
-    cells.into_iter().flatten().map(area_u64).sum()
+    cells
+        .into_iter()
+        .flatten()
+        .filter(|&r| suffix_occluders.iter().all(|&o| intersect_rect(r, o).is_none()))
+        .map(area_u64)
+        .sum()
 }
 
-/// Whether a pre-diff hinted [`ScrollPlan`] (with zero suffix opaque occluders) is provably
-/// cheaper than `classify_changed_from_inline` (matching `scroll_beats_area`), either on `> MANY`
+/// Whether a pre-diff hinted [`ScrollPlan`] is provably cheaper than `classify_changed_from_inline`
+/// (matching `scroll_beats_area`), even with conservative opaque `suffix_occluders` (any `8×8`
+/// cell overlapping an occluder is excluded from the coverage lower bound), either on `> MANY`
 /// shifted matches or an active runtime scroll moving `> 20%` of the viewport with narrow dirty strips.
 #[inline]
 #[doc(hidden)] pub fn should_fast_accept_scroll(
     sp: &ScrollPlan,
     new_mid: &[Instance],
+    suffix_occluders: &[[u32; 4]],
     dx: i32,
     dy: i32,
     size: (u32, u32),
@@ -411,7 +421,7 @@ fn partial_coverage_lower_bound(
     {
         return false;
     }
-    let covered = partial_coverage_lower_bound(new_mid, dst, dx, dy, size);
+    let covered = partial_coverage_lower_bound(new_mid, suffix_occluders, dst, dx, dy, size);
     covered > dirty_area
         && (dirty_area.saturating_mul(2) < covered || covered.saturating_mul(5) > viewport_area)
 }
