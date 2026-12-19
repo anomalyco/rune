@@ -948,3 +948,141 @@ fn after_draw_events_with_zero_rest_after_keep_drawing_and_trim_until_woke() {
     );
     assert_eq!(state, Rest::Idle);
 }
+
+#[test]
+fn ambient_draws_every_33ms_emit_give_back_once_and_stay_idle() {
+    let t0 = crate::time::now();
+    let mut from_rested = Rest::default();
+    let ev = |now, low| RestEvent::AmbientDrew { now, low };
+    assert!(step(&mut from_rested, ev(t0, false)).is_empty());
+    assert_eq!(from_rested.deadline(), Some(t0 + REST_AFTER));
+    let unseen: Vec<_> = step(&mut from_rested, RestEvent::Unseen)
+        .into_iter()
+        .collect();
+    assert_eq!(unseen, vec![RestEffect::GiveBackAll]);
+
+    let mut state = Rest::default();
+    assert!(
+        step(
+            &mut state,
+            RestEvent::Drew {
+                now: t0,
+                low: false
+            }
+        )
+        .is_empty()
+    );
+    let due = t0 + REST_AFTER;
+    let tick = Duration::from_millis(33);
+    let mut give_backs = 0usize;
+    let mut elapsed = Duration::ZERO;
+    while elapsed < Duration::from_secs(10) {
+        elapsed += tick;
+        let now = t0 + elapsed;
+        let woke: Vec<_> = step(&mut state, RestEvent::Woke { now })
+            .into_iter()
+            .collect();
+        if !woke.is_empty() {
+            assert_eq!(woke, vec![RestEffect::GiveBackUnused]);
+            assert!(now >= due);
+            give_backs += 1;
+        }
+        assert!(step(&mut state, ev(now, false)).is_empty());
+        let expected_due = (now < due).then_some(due);
+        assert_eq!(state.deadline(), expected_due);
+        assert_eq!(state.wake_deadline(false, true, now), expected_due);
+        assert_eq!(state.wake_deadline(true, false, now), None);
+        if now >= due {
+            assert_eq!(state, Rest::Idle);
+        }
+    }
+    assert_eq!(give_backs, 1);
+
+    // Ambient draw right after GiveBackUnused and under low memory does not re-arm rest.
+    let after = t0 + elapsed + tick;
+    assert!(step(&mut state, ev(after, true)).is_empty());
+    assert_eq!(state, Rest::Idle);
+    assert_eq!(
+        step(&mut state, RestEvent::Unseen)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackAll],
+    );
+
+    // A real Drew exits Rested/Idle; AmbientDrew past due leaves Woke to fire once, and
+    // low-memory AmbientDrew only tightens an existing deadline.
+    let active = after + Duration::from_secs(1);
+    let ten_s = Duration::from_secs(10);
+    let drew = RestEvent::Drew {
+        now: active,
+        low: false,
+    };
+    assert!(step_with_delay(&mut state, drew, ten_s).is_empty());
+    assert_eq!(state.deadline(), Some(active + ten_s));
+    let press = active + Duration::from_millis(500);
+    assert!(step_with_delay(&mut state, ev(press, true), ten_s).is_empty());
+    assert_eq!(state.deadline(), Some(press + PRESSED_AFTER));
+    let later = press + Duration::from_millis(800);
+    assert!(step_with_delay(&mut state, ev(later, true), ten_s).is_empty());
+    assert_eq!(state.deadline(), Some(press + PRESSED_AFTER));
+    let past = press + PRESSED_AFTER + Duration::from_millis(1);
+    assert!(step_with_delay(&mut state, ev(past, false), ten_s).is_empty());
+    assert_eq!(state.deadline(), Some(press + PRESSED_AFTER));
+    assert_eq!(
+        step_with_delay(&mut state, RestEvent::Woke { now: past }, ten_s)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackUnused],
+    );
+    assert_eq!(state, Rest::Idle);
+    let resume = past + Duration::from_secs(1);
+    let wake = RestEvent::Drew {
+        now: resume,
+        low: false,
+    };
+    assert!(step(&mut state, wake).is_empty());
+    assert_eq!(state.deadline(), Some(resume + REST_AFTER));
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn ambient_draw_keeps_rest_filters_active_and_allows_post_rest_rebuild() {
+    use crate::frame::stage::FrameExecPath as P;
+    use crate::runtime::AnimSource as A;
+    use crate::window::host::draw::settle::ambient_draw_keeps_rest as keeps;
+    use crate::window::surface::FrameDecision as D;
+
+    let t = crate::time::now();
+    let drawing = Rest::Drawing {
+        due: t,
+        soft_due: t,
+    };
+    for rest in [drawing, Rest::Idle] {
+        assert!(keeps(D::LoopOnly, P::LoopOnly, rest, A::LOOP, false));
+        assert!(keeps(D::LoopOnly, P::LoopOnly, rest, A::ICON_ANIM, false));
+        assert!(keeps(D::LoopOnly, P::LoopOnly, rest, 0, true));
+        assert!(!keeps(D::LoopOnly, P::LoopOnly, rest, 0, false));
+        assert!(!keeps(D::Full, P::LoopOnly, rest, A::LOOP, true));
+        assert!(!keeps(D::PoseOnly, P::PoseOnly, rest, A::LOOP, true));
+        assert!(!keeps(D::LoopOnly, P::Commit, rest, A::LOOP, true));
+        assert!(!keeps(D::LoopOnly, P::PoseArm, rest, A::LOOP, true));
+        let bad = [
+            A::VIDEO,
+            A::TRACKS,
+            A::LIVE,
+            A::SCROLL,
+            A::GROWTH,
+            A::REVEAL,
+            A::CARET_PULSE,
+            A::SHADER_CLOCK,
+            A::VIRTUAL_FILL,
+            A::TEXT_FILL,
+        ];
+        for src in bad {
+            assert!(!keeps(D::LoopOnly, P::LoopOnly, rest, A::LOOP | src, true));
+        }
+    }
+    assert!(!keeps(D::LoopOnly, P::PaintKeep, drawing, A::LOOP, true));
+    assert!(keeps(D::LoopOnly, P::PaintKeep, Rest::Idle, A::LOOP, true));
+    assert!(keeps(D::LoopOnly, P::IdlePaintSkip, Rest::Idle, 0, true));
+}
