@@ -704,7 +704,7 @@ fn try_match_deferred_parked(
     meta: &crate::runtime::memo_reuse::ParkedVirtualMeta,
     list_offset: f64,
     list_pinned: bool,
-    clear_anchor: bool,
+    held: bool,
     snap_range: &std::ops::Range<usize>,
     force_all: bool,
     has_seed_scroll: bool,
@@ -717,7 +717,7 @@ fn try_match_deferred_parked(
         || v.has_unhydrated_prefix()
         || v.keeps_all_mounted()
         || (!list_pinned
-            && v.no_anchor
+            && (v.no_anchor || held)
             && tx.commit.lands()
             && v.fill_mode() != crate::el::VirtualFill::Lazy)
         || !v.viewport.is_finite()
@@ -737,7 +737,7 @@ fn try_match_deferred_parked(
     }
     v.place(parked_rows.clone());
     v.hold(list_offset, list_pinned);
-    if clear_anchor {
+    if held && !has_seed_scroll {
         v.anchor = None;
         v.anchor_offset = None;
     }
@@ -837,7 +837,7 @@ fn probe_parked_list(
         && !v.has_deferred_overscan_fill();
     let deferred_match = !exact_match
         && try_match_deferred_parked(
-            v, meta, list_offset, list_pinned, clear_anchor, &snap.range, force_all,
+            v, meta, list_offset, list_pinned, pinned, &snap.range, force_all,
             seed_scroll.is_some(), tx,
         );
     let ok = (exact_match || deferred_match)
