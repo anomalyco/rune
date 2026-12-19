@@ -470,7 +470,6 @@ pub(super) fn finish_layer(
     }
     let rewind_exact = !has_rewind_target
         || (os.base_own == 1.0
-            && os.pinh_opacity == 1.0
             && descendants.iter().all(|&(j, op_scale, _, _)| {
                 !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
             }));
@@ -631,7 +630,7 @@ pub(super) fn maybe_record_leaf(
         border_above: info.border_base_a * info.o > 0.0005,
     });
     let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
-    let rewind_exact = !has_rewind_target || (info.base_own == 1.0 && pinh_opacity == 1.0);
+    let rewind_exact = !has_rewind_target || info.base_own == 1.0;
     let cycles = &mut rt.paint.keep.or_insert().cycles;
     cycles.has_keyed_cycle |= has_rewind_target;
     cycles.has_inexact_rewind_cycle |= !rewind_exact;
@@ -658,13 +657,18 @@ pub(super) fn maybe_record_leaf(
     });
 }
 
-pub(super) fn plan_opacities(rt: &RuntimeCore, t: f64) -> Result<Vec<f32>, &'static str> {
+pub(super) fn plan_opacities_into(
+    rt: &RuntimeCore,
+    t: f64,
+    values: &mut Vec<f32>,
+) -> Result<(), &'static str> {
+    values.clear();
     let sequences = &rt.paint.keep.or_init().cycles.sequences;
     if sequences.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let store = rt.scene.store();
-    let mut values = Vec::with_capacity(sequences.len());
+    values.reserve(sequences.len());
     for s in sequences {
         let track = rt
             .motion
@@ -702,7 +706,7 @@ pub(super) fn plan_opacities(rt: &RuntimeCore, t: f64) -> Result<Vec<f32>, &'sta
         }
         values.push(v);
     }
-    Ok(values)
+    Ok(())
 }
 
 pub(super) fn apply_opacities(

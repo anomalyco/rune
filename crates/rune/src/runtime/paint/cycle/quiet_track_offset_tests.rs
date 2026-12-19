@@ -12,7 +12,8 @@ use rune_runtime_paint::paint_ext::*;
 use std::time::Duration;
 
 use crate::present::{RetainedLayerId, RetainedLayerSpec};
-use crate::{Beat, Color, Cx, Easing, El, Env, LoopSpec, ManualClock, Runtime, Sequence, Spring, Tween, col, el, row};
+use crate::rewind::Rewind;
+use crate::{Beat, Color, Cx, Easing, El, Env, Live, LoopSpec, ManualClock, Runtime, Sequence, Spring, Tween, col, el, row};
 
 const DT: f64 = 1.0 / 60.0;
 const BG: Color = Color { r: 0.10, g: 0.12, b: 0.16, a: 1.0 };
@@ -633,4 +634,317 @@ fn unsupported_sequences_fail_closed_to_full_build() {
     let fb0 = fin.core().tree.build_gen;
     fin.frame(DT);
     assert_eq!(fin.core().tree.build_gen, fb0 + 1, "finite sequence must rebuild");
+}
+
+fn assert_rewind_parity(actual: &Rewind, expected: &Rewind, label: &str) {
+    let clip_a = actual.freeze();
+    let clip_b = expected.freeze();
+    assert_eq!(clip_a.len(), clip_b.len(), "{label}: rewind frame count mismatch");
+    for k in 0..clip_a.len() {
+        assert_eq!(clip_a.frame(k), clip_b.frame(k), "{label}: rewind frame {k} differed");
+        assert_eq!(clip_a.changes(k), clip_b.changes(k), "{label}: rewind changes {k} differed");
+    }
+}
+
+#[test]
+fn p_fill_and_direct_live_fill_patch_in_place_under_rewind_with_tape_parity() {
+    const FROM: Color = Color { r: 0.20, g: 0.30, b: 0.80, a: 1.0 };
+    const TO: Color = Color { r: 0.90, g: 0.40, b: 0.20, a: 1.0 };
+
+    // 1. Active `P_FILL` spring patches in place on quiet `frame()` and `loop_step()` with Rewind.
+    struct FillRewindState {
+        color: Color,
+        rewind: Rewind,
+    }
+    fn fill_view(s: &FillRewindState, _: &mut Cx<FillRewindState>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                el().key("ret")
+                    .absolute(8.0, 8.0)
+                    .size(80.0, 24.0)
+                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9805)))
+                    .child(el().size(24.0, 12.0).fill(CARD)),
+            )
+            .child(el().key("swatch").absolute(20.0, 48.0).size(48.0, 24.0).fill(s.color))
+    }
+    let make_fill = || {
+        let mut rt = Runtime::new(
+            FillRewindState { color: FROM, rewind: Rewind::new() },
+            fill_view,
+            (160.0, 100.0),
+            Env::new(true, 1.25),
+        );
+        attach_manual_clock(&mut rt, 1.0);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.record_rewind(Some(&s.rewind));
+            s.color = TO;
+            tx.color_motion(Spring::new(0.8, 0.0));
+        });
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+        rt.frame(DT);
+        rt
+    };
+    let (mut fast, mut ref_rt) = (make_fill(), make_fill());
+    assert_eq!(fast.core().paint.keep.or_init().cycles.fill_slots.len(), 1);
+    assert!(fast.core().paint.fast.or_init().idle_stamp.is_some());
+    assert_eq!(fast.state.rewind.frames(), 1);
+
+    let mut now = 1.0 + DT;
+    let builds0 = fast.core().tree.build_gen;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
+    for step in 1..=4u64 {
+        now += DT;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        assert!(fast.frame(DT), "fill track still animating at step={step}");
+        assert!(ref_rt.frame(DT));
+        assert_bit_identical(&fast, &ref_rt, &format!("rewind quiet P_FILL step={step}"));
+    }
+    assert_eq!(fast.core().tree.build_gen, builds0, "quiet P_FILL with Rewind must skip build()");
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 4);
+
+    let steps0 = fast.core().paint.fast.or_init().loop_steps;
+    for step in 1..=3u64 {
+        now += DT;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        let patched = fast
+            .core_mut()
+            .loop_step(DT)
+            .unwrap_or_else(|why| panic!("P_FILL loop_step with Rewind failed at step={step}: {why}"));
+        assert_eq!(patched.len(), 1, "P_FILL loop_step must patch only the swatch rect");
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        assert!(ref_rt.frame(DT));
+        assert_bit_identical(&fast, &ref_rt, &format!("rewind loop_step P_FILL step={step}"));
+    }
+    assert_eq!(fast.core().paint.fast.or_init().loop_steps, steps0 + 3);
+    assert_eq!(fast.state.rewind.frames(), 8);
+    assert_rewind_parity(&fast.state.rewind, &ref_rt.state.rewind, "P_FILL");
+
+    // 2. Direct unsmoothed `El::live_fill` patches in place with Rewind and appends unchanged frames.
+    struct DirectFillState {
+        live: Live<Color>,
+        rewind: Rewind,
+    }
+    fn direct_view(s: &DirectFillState, _: &mut Cx<DirectFillState>) -> El {
+        col().key("root")
+            .w_full()
+            .h_full()
+            .fill(BG)
+            .child(el().key("label").size(40.0, 12.0).fill(CARD))
+            .child(el().key("lamp").size(32.0, 32.0).live_fill(&s.live))
+    }
+    let make_direct = || {
+        let mut rt = Runtime::new(
+            DirectFillState { live: Live::new(FROM), rewind: Rewind::new() },
+            direct_view,
+            (160.0, 100.0),
+            Env::new(true, 1.25),
+        );
+        attach_manual_clock(&mut rt, 1.0);
+        rt.frame(0.0);
+        rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+        rt.frame(DT);
+        rt
+    };
+    let (mut lrt, mut rrt) = (make_direct(), make_direct());
+    assert!(lrt.core().paint.fast.or_init().idle_stamp.is_some());
+    assert_eq!(lrt.state.rewind.frames(), 1);
+    let mut dnow = 1.0 + DT;
+    let lb0 = lrt.core().tree.build_gen;
+    let dp0 = lrt.core().paint.keep.or_init().direct_live_fill_patches;
+    for (step, next) in [TO, ACCENT].into_iter().enumerate() {
+        dnow += DT;
+        lrt.core_mut().frame.test_clock_mut().expect("manual clock").seek(dnow);
+        rrt.core_mut().frame.test_clock_mut().expect("manual clock").seek(dnow);
+        lrt.state.live.set(next);
+        rrt.state.live.set(next);
+        rrt.core_mut().clear_idle_stamp_for_test();
+        assert!(!lrt.frame(DT), "direct live_fill stays settled (step={step})");
+        assert!(!rrt.frame(DT));
+        assert_bit_identical(&lrt, &rrt, &format!("rewind direct_live_fill step={step}"));
+    }
+    assert_eq!(lrt.core().tree.build_gen, lb0, "direct_live_fill with Rewind must skip build()");
+    assert_eq!(lrt.core().paint.keep.or_init().direct_live_fill_patches, dp0 + 2);
+    assert_eq!(lrt.state.rewind.frames(), 3);
+    assert_rewind_parity(&lrt.state.rewind, &rrt.state.rewind, "direct_live_fill");
+}
+
+#[test]
+fn keyed_sequence_under_dimmed_parent_is_rewind_exact_and_matches_full_build() {
+    let dt32 = 1.0 / 32.0;
+    let dt64 = 1.0 / 64.0;
+    struct SeqRewindState {
+        own_op: f32,
+        include_layer: bool,
+        rewind: Rewind,
+    }
+    fn seq_view(s: &SeqRewindState, _: &mut Cx<SeqRewindState>) -> El {
+        let spec = LoopSpec::sequence(Sequence::new(&GRID2_RING_32[0]).repeating().fps(32.0));
+        let mut parent = el()
+            .key("dim-parent")
+            .opacity(0.5)
+            .size(80.0, 48.0)
+            .child(el().absolute(0.0, 0.0).size(4.0, 4.0).fill(CARD))
+            .child(
+                el().key("dim-seq-leaf")
+                    .absolute(8.0, 8.0)
+                    .size(12.0, 12.0)
+                    .opacity(s.own_op)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .looping(spec),
+            );
+        if s.include_layer {
+            parent = parent.child(
+                el().key("dim-seq-layer")
+                    .absolute(28.0, 8.0)
+                    .size(20.0, 20.0)
+                    .a11y_hidden()
+                    .looping(spec)
+                    .child(el().absolute(0.0, 0.0).size(6.0, 6.0).fill(Color::WHITE))
+                    .child(el().absolute(8.0, 0.0).size(6.0, 6.0).fill(ACCENT)),
+            );
+        }
+        el().size(120.0, 80.0).fill(BG).child(parent)
+    }
+    let make = |own_op: f32, include_layer: bool| {
+        let mut rt = Runtime::new(
+            SeqRewindState { own_op, include_layer, rewind: Rewind::new() },
+            seq_view,
+            (120.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        attach_manual_clock(&mut rt, 1.0);
+        rt.frame(0.0);
+        rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + dt32);
+        rt.frame(dt32);
+        rt
+    };
+
+    // 1. Both keyed leaf and keyed isolated-layer `Sequence` with `base_own == 1.0` stay exact
+    //    under a dimmed (`pinh_opacity == 0.5`) ancestor and match full `build()` bit-for-bit.
+    let (mut fast, mut ref_rt) = (make(1.0, true), make(1.0, true));
+    let cycles = &fast.core().paint.keep.or_init().cycles;
+    assert_eq!(cycles.sequences.len(), 2);
+    assert!(!cycles.has_inexact_rewind_cycle, "base_own == 1.0 sequence must stay rewind-exact");
+    let mut now = 1.0 + dt32;
+    let builds0 = fast.core().tree.build_gen;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
+    for step in 1..=4u64 {
+        now += dt32;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        fast.core_mut()
+            .loop_step(dt32)
+            .unwrap_or_else(|why| panic!("dimmed sequence loop_step failed at step={step}: {why}"));
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        ref_rt.frame(dt32);
+        assert_bit_identical(&fast, &ref_rt, &format!("dimmed seq loop_step={step}"));
+    }
+    for step in 1..=3u64 {
+        now += dt64;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        fast.frame(dt64);
+        ref_rt.frame(dt64);
+        assert_bit_identical(&fast, &ref_rt, &format!("dimmed seq quiet frame={step}"));
+    }
+    assert_eq!(fast.core().tree.build_gen, builds0, "dimmed keyed sequence must skip build()");
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 3);
+    assert_rewind_parity(&fast.state.rewind, &ref_rt.state.rewind, "dimmed keyed sequence");
+
+    // 2. Non-unit `base_own` on a keyed `Sequence` remains inexact and fails closed under Rewind.
+    let mut inexact = make(0.7, false);
+    assert_eq!(inexact.core().paint.keep.or_init().cycles.sequences.len(), 1);
+    assert!(inexact.core().paint.keep.or_init().cycles.has_inexact_rewind_cycle);
+    inexact.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + 2.0 * dt32);
+    assert_eq!(inexact.core_mut().loop_step(dt32), Err("rewind: keyed cycle"));
+}
+
+#[test]
+fn fill_record_slots_recycles_capacity_and_zero_allocs_non_leaf_tracks() {
+    use crate::tooling::test_alloc::allocs;
+    const FROM: Color = Color { r: 0.20, g: 0.30, b: 0.80, a: 1.0 };
+    const TO: Color = Color { r: 0.90, g: 0.40, b: 0.20, a: 1.0 };
+
+    // 1. Plain-leaf `P_FILL` reuses `fill_slots` capacity in place with zero allocations.
+    fn leaf_view(c: &Color, _: &mut Cx<Color>) -> El {
+        el().size(120.0, 80.0)
+            .fill(BG)
+            .child(el().key("swatch").absolute(12.0, 12.0).size(40.0, 24.0).fill(*c))
+    }
+    let mut rt = Runtime::new(FROM, leaf_view, (120.0, 80.0), Env::new(true, 1.0));
+    attach_manual_clock(&mut rt, 1.0);
+    rt.frame(0.0);
+    rt.update(|c, tx| {
+        *c = TO;
+        tx.color_motion(Spring::new(0.8, 0.0));
+    });
+    rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+    rt.frame(DT);
+    let (cap0, ptr0) = {
+        let fs = &rt.core().paint.keep.or_init().cycles.fill_slots;
+        assert_eq!(fs.len(), 1);
+        (fs.capacity(), fs.as_ptr())
+    };
+    rt.core_mut().paint.keep.or_insert().cycles.fill_slots.clear();
+    let a0 = allocs();
+    rt.core_mut().record_offset_slots([0.0, 0.0, 120.0, 80.0]);
+    let delta = allocs() - a0;
+    let fs = &rt.core().paint.keep.or_init().cycles.fill_slots;
+    assert_eq!(delta, 0, "re-recording an existing P_FILL slot must allocate 0 times");
+    assert_eq!(fs.len(), 1);
+    assert_eq!(fs.capacity(), cap0, "fill_slots capacity must be recycled");
+    assert_eq!(fs.as_ptr(), ptr0, "fill_slots backing buffer must be reused");
+
+    // 2. Non-leaf `P_FILL` allocates 0 capacity on frame 1 and preserves any pre-existing buffer.
+    fn parent_view(c: &Color, _: &mut Cx<Color>) -> El {
+        el().size(120.0, 80.0).fill(BG).child(
+            el().key("card")
+                .absolute(12.0, 12.0)
+                .size(48.0, 32.0)
+                .fill(*c)
+                .child(el().size(12.0, 12.0).fill(CARD)),
+        )
+    }
+    let mut nrt = Runtime::new(FROM, parent_view, (120.0, 80.0), Env::new(true, 1.0));
+    attach_manual_clock(&mut nrt, 1.0);
+    nrt.frame(0.0);
+    nrt.update(|c, tx| {
+        *c = TO;
+        tx.color_motion(Spring::new(0.8, 0.0));
+    });
+    nrt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+    nrt.frame(DT);
+    assert!(nrt.core().scene.store().active_len() > 0, "non-leaf P_FILL track must be active");
+    {
+        let fs = &nrt.core().paint.keep.or_init().cycles.fill_slots;
+        assert!(fs.is_empty());
+        assert_eq!(fs.capacity(), 0, "non-leaf P_FILL must not pre-allocate fill_slots");
+    }
+    let na0 = allocs();
+    nrt.core_mut().record_offset_slots([0.0, 0.0, 120.0, 80.0]);
+    assert_eq!(allocs() - na0, 0, "non-leaf P_FILL record_slots must allocate 0 times");
+    assert_eq!(nrt.core().paint.keep.or_init().cycles.fill_slots.capacity(), 0);
+
+    let (rcap, rptr) = {
+        let fs = &mut nrt.core_mut().paint.keep.or_insert().cycles.fill_slots;
+        fs.reserve(4);
+        (fs.capacity(), fs.as_ptr())
+    };
+    let ra0 = allocs();
+    nrt.core_mut().record_offset_slots([0.0, 0.0, 120.0, 80.0]);
+    assert_eq!(allocs() - ra0, 0);
+    let nfs = &nrt.core().paint.keep.or_init().cycles.fill_slots;
+    assert!(nfs.is_empty());
+    assert_eq!(nfs.capacity(), rcap, "empty record_slots must still return recycled capacity");
+    assert_eq!(nfs.as_ptr(), rptr);
 }

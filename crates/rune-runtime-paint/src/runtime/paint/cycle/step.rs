@@ -316,13 +316,35 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         }
         let step_dt = (t - self.t) as f32;
         self.paint.slide_poses(&self.tree.nodes, &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, rewind_active, t)?;
-        let seq_vals = sequence::plan_opacities(self, t)?;
-        let turns = self.rotation_turns(wall, t)?;
-        let mut offset_plan = offset::OffsetPlan::default();
-        let opacity_plan = self.plan_opacity_slots(wall, t, has_live, &mut offset_plan)?;
-        let scroll_steps = self.plan_scroll_slots(step_dt)?;
-        let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse)?;
-        let shape_plan = if has_dirty_shapes { Some(crate::runtime::paint::hooks::plan_loop_shape_splices(self)?) } else { None };
+        let mut seq_vals = self
+            .paint
+            .keep
+            .get_mut()
+            .map_or_else(Vec::new, |k| std::mem::take(&mut k.cycles.seq_vals_scratch));
+        let planned: Result<_, &'static str> = (|| {
+            sequence::plan_opacities_into(self, t, &mut seq_vals)?;
+            let turns = self.rotation_turns(wall, t)?;
+            let mut offset_plan = offset::OffsetPlan::default();
+            let opacity_plan = self.plan_opacity_slots(wall, t, has_live, &mut offset_plan)?;
+            let scroll_steps = self.plan_scroll_slots(step_dt)?;
+            let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse)?;
+            let shape_plan = if has_dirty_shapes {
+                Some(crate::runtime::paint::hooks::plan_loop_shape_splices(self)?)
+            } else {
+                None
+            };
+            Ok((turns, offset_plan, opacity_plan, scroll_steps, caret_plan, shape_plan))
+        })();
+        let (turns, offset_plan, opacity_plan, scroll_steps, caret_plan, shape_plan) = match planned {
+            Ok(plans) => plans,
+            Err(err) => {
+                if seq_vals.capacity() > 0 {
+                    seq_vals.clear();
+                    self.paint.keep.or_insert().cycles.seq_vals_scratch = seq_vals;
+                }
+                return Err(err);
+            }
+        };
         if check {
             // What the step would draw, for the ordinary frame that runs instead (`loop_checked`).
             let mut predicted = self.instances.clone();
@@ -356,6 +378,10 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             self.paint.keep.or_insert().cycles.check = Some(predicted);
             self.paint.keep.or_insert().cycles.check_clock = Some(wall);
             self.paint.keep.or_insert().cycles.check_t = Some(t);
+            if seq_vals.capacity() > 0 {
+                seq_vals.clear();
+                self.paint.keep.or_insert().cycles.seq_vals_scratch = seq_vals;
+            }
             return Err("checked against an ordinary frame");
         }
         let stamp_snap = self.idle_stamp_loop_snapshot();
@@ -371,6 +397,10 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         let _ = self.text.mask_cache_frame(false);
         self.sample_cycle_slots(patched);
         sequence::apply_opacities(self, &seq_vals, patched, true);
+        if seq_vals.capacity() > 0 {
+            seq_vals.clear();
+            self.paint.keep.or_insert().cycles.seq_vals_scratch = seq_vals;
+        }
         self.apply_rotations(&turns, patched);
         self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, patched, false);
         let icon_wake = if has_icons { self.sample_icon_slots(patched) } else { None };
