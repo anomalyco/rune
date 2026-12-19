@@ -12,13 +12,15 @@ Options:
   --features LIST        Pass --features LIST to cargo build
   --no-default-features  Pass --no-default-features to cargo build
   --out DIR              Output directory (default: target/web)
-  --opt                  Run wasm-opt -Oz (requires binaryen's wasm-opt on PATH)
-  --opt-level LEVEL      Select wasm-opt level per build: z, s, 3, or none
+  --opt                  Run wasm-opt -Oz and keep it only if it shrinks Brotli size
+                         (requires binaryen's wasm-opt on PATH)
+  --opt-level LEVEL      Force a specific wasm-opt level per build: z, s, 3, or none
   --opt-by brotli        Trial wasm-opt -Oz/-Os/-O3 and raw bytes per .wasm artifact
                          and keep the smallest brotli-compressed output
   --size                 Size-optimized release preset: opt-level=z, fat LTO,
-                         codegen-units=1, panic=abort, plus wasm-opt -Oz and per-file
-                         esbuild JS minification when available on PATH
+                         codegen-units=1, panic=abort, plus wasm-opt -Oz (kept only
+                         when it shrinks Brotli size) and per-file esbuild JS
+                         minification when available on PATH
   --build-std            Opt-in nightly build: rebuild std from source with
                          -Z build-std=std,panic_abort,
                          -Z build-std-features=optimize_for_size,
@@ -732,7 +734,8 @@ measure_wasm_brotli() {
 }
 
 # Optimizes a single .wasm file in place according to --opt-by brotli, --opt-level z|s|3|none,
-# or the default --opt/--size -Oz pass.
+# or the default --opt/--size/--split -Oz pass (which compares Brotli-11 size against the
+# unoptimized bytes and keeps whichever is smaller).
 optimize_wasm_file() {
     local wasm_path=$1 keep_names=$2 strip_for_measure=$3 run_opt=${4:-true}
     local keep=()
@@ -773,9 +776,30 @@ optimize_wasm_file() {
         return 0
     fi
     if $run_opt; then
+        local opt_file="${wasm_path}.opt.wasm"
         wasm-opt -Oz ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" \
-            "$wasm_path" -o "${wasm_path}.opt.wasm" || return 1
-        mv "${wasm_path}.opt.wasm" "$wasm_path" || return 1
+            "$wasm_path" -o "$opt_file" || { rm -f "$opt_file"; return 1; }
+        local orig_br="" opt_br=""
+        if orig_br=$(measure_wasm_brotli "$wasm_path" "$strip_for_measure" 2>/dev/null) \
+            && opt_br=$(measure_wasm_brotli "$opt_file" "$strip_for_measure" 2>/dev/null) \
+            && [[ $orig_br =~ ^[0-9]+$ && $opt_br =~ ^[0-9]+$ ]]; then
+            local orig_raw opt_raw
+            orig_raw=$(wc -c < "$wasm_path" | tr -d '[:space:]')
+            opt_raw=$(wc -c < "$opt_file" | tr -d '[:space:]')
+            if (( opt_br < orig_br || (opt_br == orig_br && opt_raw < orig_raw) )); then
+                mv "$opt_file" "$wasm_path" || { rm -f "$opt_file"; return 1; }
+            else
+                rm -f "$opt_file" || return 1
+                if (( opt_br > orig_br )); then
+                    echo "note: wasm-opt -Oz grew $(basename "$wasm_path") in brotli (${orig_br} -> ${opt_br} bytes); keeping unoptimized output (pass --opt-level z to force -Oz, or --opt-by brotli to trial -Oz/-Os/-O3)" >&2
+                elif (( opt_raw > orig_raw )); then
+                    echo "note: wasm-opt -Oz did not shrink $(basename "$wasm_path") in brotli (${orig_br} bytes, raw ${orig_raw} -> ${opt_raw} bytes); keeping unoptimized output (pass --opt-level z to force -Oz, or --opt-by brotli to trial -Oz/-Os/-O3)" >&2
+                fi
+            fi
+        else
+            mv "$opt_file" "$wasm_path" || { rm -f "$opt_file"; return 1; }
+            echo "note: brotli compression unavailable; keeping wasm-opt -Oz output for $(basename "$wasm_path") (install node, bun, or brotli to compare transfer size)" >&2
+        fi
     fi
 }
 

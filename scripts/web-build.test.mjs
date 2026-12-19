@@ -3703,3 +3703,399 @@ exit 1
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+test('--size and --opt keep unoptimized wasm when wasm-opt -Oz grows Brotli, keep -Oz when it shrinks Brotli, honor --opt-level z, and fall back when Brotli is unavailable (#10287)', async () => {
+    const { measureBrotliSize, parseWasm } = await import('./wasm-size-report.mjs');
+    const ws = makeStubWorkspace();
+    try {
+        const encodeU32 = (n) => {
+            const out = [];
+            let v = n >>> 0;
+            do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+            return out;
+        };
+        const encodeStr = (s) => { const b = [...new TextEncoder().encode(s)]; return [...encodeU32(b.length), ...b]; };
+        const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+        const highEntropy = (len, seed) => {
+            const out = new Array(len);
+            let s = seed >>> 0;
+            for (let i = 0; i < len; i++) {
+                s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+                out[i] = (s >>> 24) & 0xff;
+            }
+            return out;
+        };
+        const makePayloadWasm = (payload) => new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+            ...encodeSec(11, payload),
+        ]);
+        const encodeNameSection = (entries) => {
+            const sub = [...encodeU32(entries.length)];
+            for (const [idx, nm] of entries) {
+                sub.push(...encodeU32(idx), ...encodeStr(nm));
+            }
+            return encodeSec(0, [...encodeStr('name'), 1, ...encodeU32(sub.length), ...sub]);
+        };
+
+        // Compressible raw (larger raw, small Brotli) vs high-entropy -Oz (smaller raw, LARGER Brotli)
+        const rawCompressible = makePayloadWasm(new Array(320).fill(0x41));
+        const ozWorseBrotli = makePayloadWasm(highEntropy(220, 77));
+        const ozBetterBrotli = makePayloadWasm(new Array(180).fill(0x42));
+        const rawHighEntropy = makePayloadWasm(highEntropy(280, 99));
+
+        const bulkyNames = encodeNameSection(
+            Array.from({ length: 40 }, (_, i) => [
+                i,
+                `rune::main::symbol_${i}_${((i * 2654435761) >>> 0).toString(16)}_${((i * 1597334677) >>> 0).toString(36)}`,
+            ]),
+        );
+        const rawCompressibleNamed = new Uint8Array([...rawCompressible, ...bulkyNames]);
+
+        assert.ok(ozWorseBrotli.length < rawCompressible.length, 'fixture sanity: -Oz is smaller raw');
+        assert.ok(measureBrotliSize(ozWorseBrotli) > measureBrotliSize(rawCompressible), 'fixture sanity: -Oz is larger in Brotli');
+        assert.ok(
+            measureBrotliSize(rawCompressibleNamed) > measureBrotliSize(ozWorseBrotli),
+            'fixture sanity: unstripped name section would skew Brotli if not stripped for measurement',
+        );
+        assert.ok(measureBrotliSize(ozBetterBrotli) < measureBrotliSize(rawHighEntropy), 'fixture sanity: -Oz shrinks Brotli');
+
+        const bindgenSrc = join(ws.dir, 'bindgen-src.wasm');
+        const optOutSrc = join(ws.dir, 'opt-out.wasm');
+        const optLog = join(ws.dir, 'wasm-opt.log');
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=; out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+cp "${toPosix(bindgenSrc)}" "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const wasmOptPath = join(ws.dir, 'bin', 'wasm-opt');
+        writeFileSync(
+            wasmOptPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+level=""; out_file=""
+while (($#)); do
+    case "$1" in
+        -Oz|-Os|-O3) level="$1"; shift ;;
+        -o) out_file="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+printf '%s\\n' "$level" >> "${toPosix(optLog)}"
+cp "${toPosix(optOutSrc)}" "$out_file"
+`,
+        );
+        chmodSync(wasmOptPath, 0o755);
+
+        writeFileSync(bindgenSrc, rawCompressible);
+        writeFileSync(optOutSrc, ozWorseBrotli);
+
+        // 1. Default build (no --size/--opt) still skips wasm-opt even when on PATH.
+        const defaultRes = spawnSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(defaultRes.status, 0, defaultRes.stderr);
+        assert.equal(existsSync(optLog), false, 'default build must not invoke wasm-opt');
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawCompressible);
+
+        // 2. --size when -Oz shrinks raw but grows Brotli: invokes wasm-opt -Oz once, keeps unoptimized, notes on stderr.
+        const sizeWorse = spawnSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(sizeWorse.status, 0, sizeWorse.stderr);
+        assert.deepEqual(readFileSync(optLog, 'utf8').trim().split(/\r?\n/), ['-Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawCompressible);
+        assert.match(sizeWorse.stderr, /note: wasm-opt -Oz grew app_bg\.wasm in brotli \(\d+ -> \d+ bytes\); keeping unoptimized output/);
+        assert.equal(existsSync(join(ws.out, 'app_bg.wasm.opt.wasm')), false);
+
+        // 3. --size --report-json strips name section before comparing Brotli and emits pure JSON on stdout.
+        writeFileSync(bindgenSrc, rawCompressibleNamed);
+        writeFileSync(optLog, '');
+        const reportRes = spawnSync('bash', [SCRIPT, 'demo', '--size', '--report-json', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(reportRes.status, 0, reportRes.stderr);
+        assert.deepEqual(readFileSync(optLog, 'utf8').trim().split(/\r?\n/), ['-Oz']);
+        const shippedReported = new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm')));
+        assert.equal(parseWasm(shippedReported).hasNameSection, false);
+        assert.deepEqual(shippedReported, rawCompressible);
+        const parsedReport = JSON.parse(reportRes.stdout);
+        assert.equal(parsedReport.sizes.raw, rawCompressible.length);
+        assert.match(reportRes.stderr, /note: wasm-opt -Oz grew app_bg\.wasm in brotli/);
+
+        // 4. --opt also guards against Brotli regression.
+        writeFileSync(bindgenSrc, rawCompressible);
+        writeFileSync(optLog, '');
+        const optWorse = spawnSync('bash', [SCRIPT, 'demo', '--opt', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(optWorse.status, 0, optWorse.stderr);
+        assert.deepEqual(readFileSync(optLog, 'utf8').trim().split(/\r?\n/), ['-Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), rawCompressible);
+        assert.match(optWorse.stderr, /note: wasm-opt -Oz grew app_bg\.wasm in brotli/);
+
+        // 5. Explicit --opt-level z forces -Oz unconditionally even when Brotli grows.
+        writeFileSync(optLog, '');
+        const forcedZ = spawnSync('bash', [SCRIPT, 'demo', '--size', '--opt-level', 'z', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(forcedZ.status, 0, forcedZ.stderr);
+        assert.deepEqual(readFileSync(optLog, 'utf8').trim().split(/\r?\n/), ['-Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozWorseBrotli);
+        assert.doesNotMatch(forcedZ.stderr, /grew .* in brotli/);
+
+        // 6. --size when -Oz DOES shrink Brotli keeps -Oz output quietly.
+        writeFileSync(bindgenSrc, rawHighEntropy);
+        writeFileSync(optOutSrc, ozBetterBrotli);
+        writeFileSync(optLog, '');
+        const sizeBetter = spawnSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(sizeBetter.status, 0, sizeBetter.stderr);
+        assert.deepEqual(readFileSync(optLog, 'utf8').trim().split(/\r?\n/), ['-Oz']);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozBetterBrotli);
+        assert.doesNotMatch(sizeBetter.stderr, /grew .* in brotli/);
+
+        // 7. When Brotli measurement is unavailable, falls back to keeping -Oz with a note instead of failing.
+        writeFileSync(bindgenSrc, rawCompressible);
+        writeFileSync(optOutSrc, ozWorseBrotli);
+        writeFileSync(optLog, '');
+        const noBrotliBin = join(ws.dir, 'no-brotli-bin');
+        mkdirSync(noBrotliBin, { recursive: true });
+        writeFileSync(join(noBrotliBin, 'node'), '#!/usr/bin/env bash\nexit 1\n');
+        chmodSync(join(noBrotliBin, 'node'), 0o755);
+        const noBrotliEnv = { ...ws.env, PATH: `${noBrotliBin}${delimiter}${ws.env.PATH}` };
+        const fallbackRes = spawnSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: noBrotliEnv,
+            encoding: 'utf8',
+        });
+        assert.equal(fallbackRes.status, 0, fallbackRes.stderr);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm'))), ozWorseBrotli);
+        assert.match(fallbackRes.stderr, /note: brotli compression unavailable; keeping wasm-opt -Oz output for app_bg\.wasm/);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--split --dual-gpu guards main and chunks independently against -Oz Brotli regressions in one wasm-opt pass (#10287)', async () => {
+    const { measureBrotliSize } = await import('./wasm-size-report.mjs');
+    const ws = makeStubWorkspace();
+    try {
+        const encodeU32 = (n) => {
+            const out = [];
+            let v = n >>> 0;
+            do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+            return out;
+        };
+        const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+        const highEntropy = (len, seed) => {
+            const out = new Array(len);
+            let s = seed >>> 0;
+            for (let i = 0; i < len; i++) {
+                s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+                out[i] = (s >>> 24) & 0xff;
+            }
+            return out;
+        };
+        const makePayloadWasm = (payload) => new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+            ...encodeSec(11, payload),
+        ]);
+
+        // Main (WebGPU and WebGL2): compressible pre-opt beats high-entropy -Oz in Brotli.
+        const mainPre = makePayloadWasm(new Array(320).fill(0x55));
+        const mainOzWorse = makePayloadWasm(highEntropy(220, 51));
+        // Settings chunk: high-entropy pre-opt loses to compressible -Oz in Brotli.
+        const chunkPre = makePayloadWasm(highEntropy(260, 61));
+        const chunkOzBetter = makePayloadWasm(new Array(240).fill(0x66));
+
+        assert.ok(measureBrotliSize(mainPre) < measureBrotliSize(mainOzWorse));
+        assert.ok(measureBrotliSize(chunkOzBetter) < measureBrotliSize(chunkPre));
+
+        const fixturesDir = join(ws.dir, 'fixtures');
+        mkdirSync(fixturesDir, { recursive: true });
+        writeFileSync(join(fixturesDir, 'main-pre.wasm'), mainPre);
+        writeFileSync(join(fixturesDir, 'main-oz-worse.wasm'), mainOzWorse);
+        writeFileSync(join(fixturesDir, 'chunk-pre.wasm'), chunkPre);
+        writeFileSync(join(fixturesDir, 'chunk-oz-better.wasm'), chunkOzBetter);
+
+        const optLog = join(ws.dir, 'wasm-opt.log');
+        const fakeRune = join(ws.dir, 'bin', 'rune');
+        writeFileSync(
+            fakeRune,
+            `#!/usr/bin/env bash
+set -euo pipefail
+shift # split
+finalize_dir=; out_dir=; chunk_tag=
+while (($#)); do
+    case "$1" in
+        --finalize-manifest) finalize_dir=$2; shift 2 ;;
+        --out-dir|-o) out_dir=$2; shift 2 ;;
+        --chunk-tag) chunk_tag=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ -n $finalize_dir ]]; then
+    python3 - "$finalize_dir" <<'PY'
+import hashlib, json, os, pathlib, sys
+stage = pathlib.Path(sys.argv[1])
+mpath = stage / "split-manifest.json"
+m = json.loads(mpath.read_text(encoding="utf-8"))
+tag = m.get("chunk_tag")
+def h12(name, b):
+    return hashlib.sha256((name + "\\0").encode() + b).hexdigest()[:12]
+def fmt(name, d12):
+    return f"{name}.{tag}.{d12}.wasm" if tag else f"{name}.{d12}.wasm"
+main_p = stage / m["main"]["file"]
+main_b = main_p.read_bytes()
+bid = hashlib.sha256(("bid:" + (tag or "webgpu") + ":" + str(len(main_b))).encode()).hexdigest()[:16]
+sec = b"\\x0drune_build_id" + bid.encode()
+stamped = main_b + b"\\x00" + bytes([len(sec)]) + sec
+main_p.write_bytes(stamped)
+m["build_id"] = bid
+m["main"]["raw_bytes"] = len(stamped)
+for ent in m.get("chunks") or []:
+    p = stage / ent["file"]
+    b = p.read_bytes()
+    nf = fmt(ent["name"], h12(ent["name"], b))
+    if nf != ent["file"]:
+        os.replace(p, stage / nf)
+        ent["file"] = nf
+    ent["raw_bytes"] = len(b)
+mpath.write_text(json.dumps(m, indent=2) + "\\n", encoding="utf-8")
+PY
+    exit 0
+fi
+mkdir -p "$out_dir"
+cf="settings.000000000002.wasm"
+[[ -n $chunk_tag ]] && cf="settings.\${chunk_tag}.000000000002.wasm"
+cp "${toPosix(join(fixturesDir, 'main-pre.wasm'))}" "$out_dir/main.wasm"
+cp "${toPosix(join(fixturesDir, 'chunk-pre.wasm'))}" "$out_dir/$cf"
+python3 - "$out_dir" "$cf" "$chunk_tag" <<'PY'
+import json, pathlib, sys
+out, cf, tag = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] or None
+man = {
+    "build_id": "0000000000000001",
+    "main": {"file": "main.wasm", "hash": "0"*64, "raw_bytes": (out / "main.wasm").stat().st_size, "brotli_bytes": None},
+    "shared": None,
+    "chunks": [{"name": "settings", "file": cf, "hash": "2"*64, "raw_bytes": (out / cf).stat().st_size, "brotli_bytes": None, "imports": ["main"], "split_points": []}],
+}
+if tag:
+    man["chunk_tag"] = tag
+(out / "split-manifest.json").write_text(json.dumps(man, indent=2) + "\\n", encoding="utf-8")
+PY
+`,
+        );
+        chmodSync(fakeRune, 0o755);
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=; out_name=; in_wasm=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        --target) shift 2 ;;
+        --*) shift ;;
+        *) in_wasm=$1; shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+cp "$in_wasm" "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const wasmOptPath = join(ws.dir, 'bin', 'wasm-opt');
+        writeFileSync(
+            wasmOptPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+level=""; out_file=""; in_file=""
+while (($#)); do
+    case "$1" in
+        -Oz|-Os|-O3) level="$1"; shift ;;
+        -o) out_file="$2"; shift 2 ;;
+        -*) shift ;;
+        *) in_file="$1"; shift ;;
+    esac
+done
+base=$(basename "$in_file")
+printf '%s %s\\n' "$base" "$level" >> "${toPosix(optLog)}"
+if [[ "$base" == app_bg.wasm || "$base" == app-webgl_bg.wasm ]]; then
+    cp "${toPosix(join(fixturesDir, 'main-oz-worse.wasm'))}" "$out_file"
+else
+    cp "${toPosix(join(fixturesDir, 'chunk-oz-better.wasm'))}" "$out_file"
+fi
+`,
+        );
+        chmodSync(wasmOptPath, 0o755);
+
+        const env = { ...ws.env, RUNE_CLI: toPosix(fakeRune) };
+        const res = spawnSync('bash', [SCRIPT, 'demo', '--split', '--dual-gpu', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env,
+            encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, res.stderr);
+
+        // Exactly 1 wasm-opt -Oz call per artifact (2 mains + 2 chunks = 4 calls, not 12).
+        const optCalls = readFileSync(optLog, 'utf8').trim().split(/\r?\n/);
+        assert.equal(optCalls.length, 4, optCalls.join(' | '));
+        for (const line of optCalls) {
+            assert.match(line, / -Oz$/);
+        }
+
+        // Both mains kept unoptimized bytes (plus stamped rune_build_id custom section).
+        for (const mainName of ['app_bg.wasm', 'app-webgl_bg.wasm']) {
+            const shipped = new Uint8Array(readFileSync(join(ws.out, mainName)));
+            assert.deepEqual(shipped.subarray(0, mainPre.length), mainPre, `${mainName} must keep unoptimized bytes`);
+            assert.ok(Buffer.from(shipped).includes(Buffer.from('rune_build_id')), `${mainName} must keep stamped build_id`);
+        }
+        assert.match(res.stderr, /note: wasm-opt -Oz grew app_bg\.wasm in brotli/);
+        assert.match(res.stderr, /note: wasm-opt -Oz grew app-webgl_bg\.wasm in brotli/);
+
+        // Both settings chunks kept -Oz bytes because -Oz shrank their Brotli size.
+        const gpuMan = JSON.parse(readFileSync(join(ws.out, 'split-manifest.json'), 'utf8'));
+        const glMan = JSON.parse(readFileSync(join(ws.out, 'split-manifest-webgl.json'), 'utf8'));
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, gpuMan.chunks[0].file))), chunkOzBetter);
+        assert.deepEqual(new Uint8Array(readFileSync(join(ws.out, glMan.chunks[0].file))), chunkOzBetter);
+        assert.doesNotMatch(res.stderr, /grew settings\./);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});

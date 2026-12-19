@@ -26,9 +26,15 @@ files and stamp 16-hex `?v=<sha256>` query strings into the generated `index.htm
 `--opt` additionally runs an installed `wasm-opt -Oz`; the default build does not need it.
 `--size` selects the slower, smaller release preset (`CARGO_PROFILE_RELEASE_OPT_LEVEL=z`,
 `CARGO_PROFILE_RELEASE_LTO=fat`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`,
-`CARGO_PROFILE_RELEASE_PANIC=abort`) and runs `wasm-opt -Oz` whenever `wasm-opt` is on `PATH`
-(default builds remain unchanged and each `CARGO_PROFILE_RELEASE_*` variable can still be
-overridden in the environment).
+`CARGO_PROFILE_RELEASE_PANIC=abort`) and runs `wasm-opt -Oz` (and per-file `esbuild` JS
+minification) whenever those tools are on `PATH` (default builds remain unchanged and each
+`CARGO_PROFILE_RELEASE_*` variable can still be overridden in the environment). Because
+`wasm-opt -Oz` can shrink raw `.wasm` bytes while increasing compressed transfer size, the
+default `--opt` / `--size` / `--split` pass compares Brotli-11 size against the unoptimized
+`.wasm` and keeps the unoptimized output (with a note on `stderr`) whenever `-Oz` does not
+shrink Brotli. Pass `--opt-by brotli` to trial `-Oz`, `-Os`, `-O3`, and unoptimized per
+artifact (3× `wasm-opt` passes), or `--opt-level z|s|3|none` to force a specific level
+unconditionally.
 A release build drops the wasm's function-name section, so a panic's stack shows offsets
 instead of Rust names; `--names` keeps it for profiling, and `--dev` builds always keep it.
 `--size-report` (or `--report`, and `--report-json` for machine-readable output) keeps the
@@ -39,7 +45,7 @@ the script prints raw and gzip wasm sizes. Configure gzip or Brotli on the stati
 the corresponding transfer size.
 
 ```text
-usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
+usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli] [--size] [--build-std] [--split] [--keep-chunks N] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]
 ```
 
 The script builds with the toolchain's own cargo (`rustup which cargo`), not a `cargo` wrapper
