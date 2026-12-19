@@ -544,7 +544,6 @@ impl SplitView {
             let s = p.state;
             let open = sidebar_open;
             let shown = peek.is_some() && !open && s.is_peeking();
-            let floating = peek.is_some() && s.peek_phase_for(open) != Peek::None;
             if toggle {
                 let label = if open {
                     t.hide_label.unwrap_or(DEFAULT_HIDE_SIDEBAR)
@@ -593,9 +592,6 @@ impl SplitView {
                     } else {
                         bind_peek_hover(b, Rc::clone(&p.access), pk.toggle_delay, Duration::ZERO, PeekHover::Open(PaneState::PEEK_TOGGLE))
                     };
-                }
-                if floating {
-                    b = b.raise();
                 }
                 overlay = Some(b);
             }
@@ -737,7 +733,7 @@ impl SplitView {
         if let Some(s) = sidebar {
             split = split.child(s);
         }
-        let mut root = el().key(shell_key).w_full().h_full().child(split.child(main)).children(zones);
+        let mut root = el().key(shell_key).w_full().h_full().child(split.child(main).children(zones));
         if let Some(bg) = bg {
             root = root.fill(bg);
         }

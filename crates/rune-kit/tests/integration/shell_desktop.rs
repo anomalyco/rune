@@ -666,3 +666,146 @@ fn no_change_resize_drag_moves_commit_zero_times() {
     assert!(rt.state.sidebar.is_open());
     assert_eq!(rt.state.sidebar.width(), max_w);
 }
+
+#[test]
+fn peek_and_docked_from_peek_sidebar_paint_below_root_modal_dialog() {
+    use rune_kit::{Button, Dialog, root};
+
+    struct ModalShell {
+        sidebar: PaneState,
+        open: bool,
+    }
+
+    fn modal_view(s: &ModalShell, _: &mut Cx<ModalShell>) -> El {
+        let k = Kit::neutral(false);
+        let sidebar = Sidebar::new()
+            .inset(0.0)
+            .row_gap(2.0)
+            .child(SidebarRow::new("History").height(32.0).build(&k))
+            .child(SidebarRow::new("Profiles").height(32.0).selected(true).build(&k).key("profiles"))
+            .build(&k);
+        let main = col().w_full().h_full().center().child(
+            Button::new("Open")
+                .on_press(|s: &mut ModalShell| s.open = true)
+                .build(&k)
+                .key("new-profile"),
+        );
+        let split = SplitView::new(main)
+            .sidebar(&s.sidebar, |s: &mut ModalShell| &mut s.sidebar, sidebar)
+            .sidebar_toggle(SidebarToggle::new().in_header())
+            .sidebar_peek(SidebarPeek::new().edge(16.0, ms(40)))
+            .toolbar_in_panel()
+            .sidebar_padding(12.0, 10.0);
+        let mut layer = Vec::new();
+        Dialog::new("profile-editor", "New profile")
+            .width(644.0)
+            .height(690.0)
+            .child(el().w_full().h_full())
+            .open(s.open)
+            .on_close(|s: &mut ModalShell| s.open = false)
+            .build(&k, &mut layer);
+        root(split.build(&k), layer)
+    }
+
+    let rank_of = |rt: &Runtime<ModalShell>, x: f32, y: f32, key: &str| -> Option<usize> {
+        rt.elements_at(x, y).iter().position(|p| p.key() == Some(key))
+    };
+    let assert_above = |rt: &Runtime<ModalShell>, x: f32, y: f32, top: &str, below: &str, ctx: &str| {
+        let stack: Vec<_> = rt.elements_at(x, y).into_iter().filter_map(|p| p.key().map(str::to_owned)).collect();
+        let top_i = stack.iter().position(|k| k == top)
+            .unwrap_or_else(|| panic!("{ctx}: missing top key `{top}` at ({x}, {y}); stack={stack:?}"));
+        let below_i = stack.iter().position(|k| k == below)
+            .unwrap_or_else(|| panic!("{ctx}: missing below key `{below}` at ({x}, {y}); stack={stack:?}"));
+        assert!(top_i < below_i, "{ctx}: expected `{top}` above `{below}` at ({x}, {y}); stack={stack:?}");
+    };
+
+    let mut rt = Runtime::new(
+        ModalShell { sidebar: PaneState::new(236.0).range(180.0, 360.0), open: false },
+        modal_view,
+        (1038.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt, 1.0 / 60.0, 90);
+
+    // 1. Hide sidebar, then hover left edge to open peek.
+    rt.click("sidebar-toggle");
+    settle(&mut rt, 1.0 / 60.0, 90);
+    assert!(!rt.state.sidebar.is_open());
+
+    rt.pointer_move(4.0, 250.0);
+    rt.frame(0.05);
+    assert!(rt.state.sidebar.is_peeking(), "edge hover opens peek");
+    settle(&mut rt, 1.0 / 60.0, 90);
+
+    // While peeking without a dialog, sidebar content paints above main-pane and peek-hold,
+    // and sidebar-toggle paints above pane-content.
+    let (px, py) = rt.find("profiles").expect("profiles");
+    assert_above(&rt, px, py, "profiles", "main-pane", "peeking row over main");
+    assert_above(&rt, px, py, "profiles", "sidebar-peek-hold", "peeking row over hold zone");
+    let (tx, ty) = rt.find("sidebar-toggle").expect("sidebar-toggle");
+    assert_above(&rt, tx, ty, "sidebar-toggle", "pane-content", "toggle over peeking pane");
+    assert_above(&rt, 236.0 + 6.0, 250.0, "sidebar-peek-hold", "main-pane", "hold margin over main");
+
+    // 2. Opening modal dialog while peeking (Peek::Shown): scrim and dialog paint above sidebar & toggle.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_peeking(), "still peeking on frame modal opens");
+    let dialog_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("profile-editor-dialog")).unwrap().rect;
+    let profiles_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("profiles")).unwrap().rect;
+    let overlap_x = (dialog_rect[0] + profiles_rect[0] + profiles_rect[2]) * 0.5;
+    let overlap_y = profiles_rect[1] + profiles_rect[3] * 0.5;
+    assert_above(&rt, overlap_x, overlap_y, "profile-editor-dialog", "profiles", "Peek::Shown dialog over row");
+    assert_above(&rt, 40.0, overlap_y, "profile-editor-scrim", "profiles", "Peek::Shown scrim over row");
+    assert_above(&rt, tx, ty, "profile-editor-scrim", "sidebar-toggle", "Peek::Shown scrim over toggle");
+
+    // 3. Close dialog, end peek (Peek::Left), open dialog: scrim paints above toggle.
+    rt.update(|s, _| {
+        s.open = false;
+        s.sidebar.end_peek();
+    });
+    settle(&mut rt, 1.0 / 60.0, 90);
+    rt.update(|s, _| s.open = true);
+    settle(&mut rt, 1.0 / 60.0, 90);
+    assert_above(&rt, tx, ty, "profile-editor-scrim", "sidebar-toggle", "Peek::Left scrim over toggle");
+
+    // 4. Close dialog, peek from edge, click toggle to dock from peek (Peek::Docked), then open dialog.
+    rt.update(|s, _| s.open = false);
+    settle(&mut rt, 1.0 / 60.0, 90);
+    rt.pointer_move(400.0, 400.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(4.0, 250.0);
+    rt.frame(0.05);
+    assert!(rt.state.sidebar.is_peeking(), "re-peek from edge");
+    settle(&mut rt, 1.0 / 60.0, 90);
+    rt.click("sidebar-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_open() && !rt.state.sidebar.is_peeking(), "docked from peek");
+
+    // Mid-docking: pane-content still paints above main-pane, grip above pane-content, toggle above pane-content.
+    let main_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("main-pane")).unwrap().rect;
+    assert!(main_rect[0] < 236.0, "main pane still sliding aside during docking: {main_rect:?}");
+    assert_above(&rt, main_rect[0] + 10.0, overlap_y, "pane-content", "main-pane", "docking pane over main");
+    let (gx, gy) = rt.find("sidebar-grip").expect("sidebar-grip");
+    assert_above(&rt, gx, gy, "sidebar-grip", "pane-content", "docking grip over pane-content");
+    let (dtx, dty) = rt.find("sidebar-toggle").expect("sidebar-toggle");
+    assert_above(&rt, dtx, dty, "sidebar-toggle", "pane-content", "docking toggle over pane-content");
+
+    settle(&mut rt, 1.0 / 60.0, 90);
+    rt.click("new-profile");
+    settle(&mut rt, 1.0 / 60.0, 90);
+    assert!(rt.state.open, "dialog opened");
+
+    let (dtx, dty) = rt.find("sidebar-toggle").expect("docked sidebar-toggle");
+    let (dgx, dgy) = rt.find("sidebar-grip").expect("docked sidebar-grip");
+    assert!(rank_of(&rt, dtx, dty, "profile-editor-dialog").is_some(), "docked toggle overlaps dialog");
+    assert_above(&rt, dtx, dty, "profile-editor-dialog", "sidebar-toggle", "Peek::Docked dialog over toggle");
+    assert_above(&rt, overlap_x, overlap_y, "profile-editor-dialog", "profiles", "Peek::Docked dialog over row");
+    assert_above(&rt, 40.0, overlap_y, "profile-editor-scrim", "profiles", "Peek::Docked scrim over row");
+    assert_above(&rt, dgx, dgy, "profile-editor-dialog", "sidebar-grip", "Peek::Docked dialog over grip");
+    assert_eq!(rt.element_at(40.0, overlap_y).and_then(|p| p.key().map(str::to_owned)).as_deref(), Some("profile-editor-layer"));
+    assert_ne!(rt.element_at(dtx, dty).and_then(|p| p.key().map(str::to_owned)).as_deref(), Some("sidebar-toggle"));
+}
