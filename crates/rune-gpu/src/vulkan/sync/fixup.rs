@@ -14,6 +14,7 @@ use std::sync::Arc;
 use rune_alloc::SmallBuf;
 use rune_core::FxHashMap;
 
+use super::pending_init::SkippedPendingInits;
 use super::submit::INLINE_SUBMIT_SCRATCH;
 use crate::types::TextureAspect;
 use crate::vulkan::command::{SubresourceTransition, VulkanCommandBuffer, VulkanCommandEncoder};
@@ -345,6 +346,7 @@ fn subresource_to_fixup(tr: &SubresourceTransition) -> FixupTransition {
 pub(crate) fn build_interleaved_layout_fixups(
     shared: &Arc<VulkanDeviceShared>,
     cbs: &[VulkanCommandBuffer],
+    skipped_inits: &SkippedPendingInits,
     preambles: &mut SmallBuf<Option<VulkanCommandBuffer>, INLINE_SUBMIT_SCRATCH>,
     deferred_encoders: &mut SmallBuf<VulkanCommandEncoder, INLINE_SUBMIT_SCRATCH>,
 ) -> Result<(), VulkanError> {
@@ -358,6 +360,9 @@ pub(crate) fn build_interleaved_layout_fixups(
         cbs.iter()
             .map(|cb| cb.uses.image_transitions.iter().map(subresource_to_fixup)),
         |cb_idx, tr_idx, tr| {
+            if !skipped_inits.is_empty() && skipped_inits.contains(tr.tex_key) {
+                return (ImageAccessState::UNDEFINED, vk::ImageAspectFlags::empty());
+            }
             let inner = &cbs[cb_idx].uses.image_transitions[tr_idx].texture.inner;
             (
                 inner.snapshot_subresource(tr.mip, tr.layer),

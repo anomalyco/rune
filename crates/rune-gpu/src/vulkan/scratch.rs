@@ -47,6 +47,7 @@ pub(crate) struct SubresourceTransition {
     pub(crate) assumed_initial: ImageAccessState,
     pub(crate) final_state: ImageAccessState,
     pub(crate) first_use_barrier: bool,
+    pub(crate) first_use_full_overwrite: bool,
     pub(crate) required_aspects: vk::ImageAspectFlags,
     pub(crate) final_valid_aspects: Option<vk::ImageAspectFlags>,
 }
@@ -90,6 +91,7 @@ pub(crate) struct EncoderUses {
     pub(crate) touched_images: Vec<vk::Image>,
     pub(crate) deferred_maps: Vec<DeferredMapEntry>,
     pub(crate) work_done: Vec<Box<dyn FnOnce() + Send + Sync + 'static>>,
+    pub(crate) has_raw_vk_cmd: bool,
 }
 
 impl EncoderUses {
@@ -134,6 +136,7 @@ impl EncoderUses {
             touched_images,
             deferred_maps,
             work_done,
+            has_raw_vk_cmd,
         } = self;
         clear_and_cap_vec(buffers);
         clear_and_cap_vec(textures);
@@ -148,6 +151,7 @@ impl EncoderUses {
         clear_and_cap_vec(touched_images);
         clear_and_cap_vec(deferred_maps);
         clear_and_cap_vec(work_done);
+        *has_raw_vk_cmd = false;
     }
 
     #[cfg(test)]
@@ -165,6 +169,7 @@ impl EncoderUses {
             && self.touched_images.is_empty()
             && self.deferred_maps.is_empty()
             && self.work_done.is_empty()
+            && !self.has_raw_vk_cmd
     }
 }
 
@@ -334,6 +339,7 @@ mod tests {
         scratch.uses.buffers.reserve(16);
         scratch.uses.textures.reserve(SCRATCH_VEC_RETAIN_CAP * 4);
         scratch.uses.touched_images.push(vk::Image::from_raw(1));
+        scratch.uses.has_raw_vk_cmd = true;
         scratch.pending_post_pass_transitions.reserve(8);
         scratch.flush_scratch.reserve(SCRATCH_VEC_RETAIN_CAP * 4);
         scratch.local_images.reserve(8);
