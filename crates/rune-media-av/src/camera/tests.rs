@@ -4,20 +4,22 @@
 #![forbid(unsafe_code)]
 
 use super::apple::{
-    PermissionCallback, invoke_permission_callback, is_valid_usage_description,
-    map_authorization_status, map_device_position,
+    PermissionCallback, classify_av_error_code, invoke_permission_callback,
+    is_valid_usage_description, map_authorization_status, map_device_position,
+    select_supported_pixel_format, session_preset_candidates,
 };
 use super::linux::{
-    V4L2_CAP_DEVICE_CAPS, V4L2_CAP_META_CAPTURE, V4L2_CAP_VIDEO_CAPTURE,
-    build_linux_camera_device, effective_v4l2_caps, is_video_capture_caps, parse_cstr_bytes,
-    parse_sysfs_name, parse_video_node_index,
+    V4L2_CAP_DEVICE_CAPS, V4L2_CAP_META_CAPTURE, V4L2_CAP_VIDEO_CAPTURE, build_linux_camera_device,
+    effective_v4l2_caps, is_video_capture_caps, parse_cstr_bytes, parse_sysfs_name,
+    parse_video_node_index,
 };
 use super::web::{
-    classify_get_user_media_error_permission, map_permission_state, parse_web_camera_devices,
+    classify_get_user_media_error, classify_get_user_media_error_permission,
+    fallback_poll_interval_ms, map_permission_state, parse_web_camera_devices,
 };
 use super::{
-    Camera, CameraDevice, CameraPosition, FakeCamera, MediaPermission, clean_device_string,
-    normalize_camera_devices,
+    Camera, CameraConfig, CameraDevice, CameraError, CameraPosition, CaptureState, FakeCamera,
+    MediaPermission, clean_device_string, normalize_camera_devices,
 };
 use crate::MicPermission;
 use std::any::TypeId;
@@ -55,7 +57,10 @@ fn mic_permission_reexports_media_permission_and_variants() {
         [Granted, Denied, Undetermined, Restricted],
         [RecGranted, RecDenied, RecUndetermined, RecRestricted]
     );
-    assert_eq!(TypeId::of::<MicPermission>(), TypeId::of::<MediaPermission>());
+    assert_eq!(
+        TypeId::of::<MicPermission>(),
+        TypeId::of::<MediaPermission>()
+    );
     assert_eq!(
         TypeId::of::<crate::recorder::MicPermission>(),
         TypeId::of::<crate::recorder::MediaPermission>()
@@ -94,7 +99,12 @@ fn fake_camera_guard_overrides_nests_and_restores_on_drop() {
 
     let outer = FakeCamera::new()
         .permission(MediaPermission::Denied)
-        .device(CameraDevice::new("outer", "Outer Cam", true, CameraPosition::Front));
+        .device(CameraDevice::new(
+            "outer",
+            "Outer Cam",
+            true,
+            CameraPosition::Front,
+        ));
     let outer_guard = outer.install();
     assert_eq!(Camera::permission(), MediaPermission::Denied);
     assert_eq!(Camera::devices().len(), 1);
@@ -104,7 +114,12 @@ fn fake_camera_guard_overrides_nests_and_restores_on_drop() {
         let inner = FakeCamera::new()
             .permission(MediaPermission::Undetermined)
             .answers(MediaPermission::Granted)
-            .device(CameraDevice::new("inner", "Inner Cam", false, CameraPosition::External));
+            .device(CameraDevice::new(
+                "inner",
+                "Inner Cam",
+                false,
+                CameraPosition::External,
+            ));
         let _inner_guard = inner.install();
         assert_eq!(Camera::permission(), MediaPermission::Undetermined);
         assert_eq!(request_sync(), MediaPermission::Granted);
@@ -165,7 +180,12 @@ fn fake_camera_permission_resolution_and_shared_clones() {
     assert_eq!(Camera::devices()[0].id(), "a");
 
     // Adding a new default clears the previous default flag.
-    handle.add_device(CameraDevice::new("b", "Cam B Updated", true, CameraPosition::Back));
+    handle.add_device(CameraDevice::new(
+        "b",
+        "Cam B Updated",
+        true,
+        CameraPosition::Back,
+    ));
     let listed = Camera::devices();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].id(), "b");
@@ -232,19 +252,41 @@ fn normalize_camera_devices_leaves_all_non_default_when_none_flagged() {
 fn linux_sysfs_and_v4l2_helpers_skip_metadata_nodes() {
     assert_eq!(parse_video_node_index("video0"), Some(0));
     assert_eq!(parse_video_node_index("video12"), Some(12));
-    for bad in ["", "video", "video-1", "video+1", "video0a", "vbi0", "radio0", "v4l-subdev0"] {
-        assert_eq!(parse_video_node_index(bad), None, "expected None for {bad:?}");
+    for bad in [
+        "",
+        "video",
+        "video-1",
+        "video+1",
+        "video0a",
+        "vbi0",
+        "radio0",
+        "v4l-subdev0",
+    ] {
+        assert_eq!(
+            parse_video_node_index(bad),
+            None,
+            "expected None for {bad:?}"
+        );
     }
 
-    assert_eq!(parse_sysfs_name("Integrated Webcam\n").as_deref(), Some("Integrated Webcam"));
+    assert_eq!(
+        parse_sysfs_name("Integrated Webcam\n").as_deref(),
+        Some("Integrated Webcam")
+    );
     assert_eq!(parse_sysfs_name("  \0 \n "), None);
 
-    assert_eq!(parse_cstr_bytes(b"HD Pro Webcam\0garbage"), Some("HD Pro Webcam".to_owned()));
+    assert_eq!(
+        parse_cstr_bytes(b"HD Pro Webcam\0garbage"),
+        Some("HD Pro Webcam".to_owned())
+    );
     assert_eq!(parse_cstr_bytes(b"NoNul"), Some("NoNul".to_owned()));
     assert_eq!(parse_cstr_bytes(b"\0ignored"), None);
 
     // Legacy driver without `V4L2_CAP_DEVICE_CAPS`.
-    assert_eq!(effective_v4l2_caps(V4L2_CAP_VIDEO_CAPTURE, 0), V4L2_CAP_VIDEO_CAPTURE);
+    assert_eq!(
+        effective_v4l2_caps(V4L2_CAP_VIDEO_CAPTURE, 0),
+        V4L2_CAP_VIDEO_CAPTURE
+    );
     assert!(is_video_capture_caps(V4L2_CAP_VIDEO_CAPTURE, 0));
     assert!(!is_video_capture_caps(V4L2_CAP_META_CAPTURE, 0));
 
@@ -290,15 +332,9 @@ fn linux_sysfs_and_v4l2_helpers_skip_metadata_nodes() {
     .expect("card fallback");
     assert_eq!(from_card.name(), "Card Name");
 
-    let from_path = build_linux_camera_device(
-        "video3",
-        None,
-        b"\0",
-        V4L2_CAP_VIDEO_CAPTURE,
-        0,
-        false,
-    )
-    .expect("path fallback");
+    let from_path =
+        build_linux_camera_device("video3", None, b"\0", V4L2_CAP_VIDEO_CAPTURE, 0, false)
+            .expect("path fallback");
     assert_eq!(from_path.name(), "/dev/video3");
 }
 
@@ -323,7 +359,9 @@ fn apple_status_position_and_usage_description_helpers() {
     assert!(!is_valid_usage_description(None));
     assert!(!is_valid_usage_description(Some("")));
     assert!(!is_valid_usage_description(Some("  \t\n ")));
-    assert!(is_valid_usage_description(Some("Camera access for video calls.")));
+    assert!(is_valid_usage_description(Some(
+        "Camera access for video calls."
+    )));
 }
 
 #[test]
@@ -353,8 +391,14 @@ fn web_permission_and_device_parsing_helpers() {
     assert_eq!(map_permission_state("granted"), MediaPermission::Granted);
     assert_eq!(map_permission_state(" granted "), MediaPermission::Granted);
     assert_eq!(map_permission_state("denied"), MediaPermission::Denied);
-    assert_eq!(map_permission_state("prompt"), MediaPermission::Undetermined);
-    assert_eq!(map_permission_state("unknown"), MediaPermission::Undetermined);
+    assert_eq!(
+        map_permission_state("prompt"),
+        MediaPermission::Undetermined
+    );
+    assert_eq!(
+        map_permission_state("unknown"),
+        MediaPermission::Undetermined
+    );
 
     assert_eq!(
         classify_get_user_media_error_permission("SecurityError"),
@@ -397,4 +441,415 @@ fn web_permission_and_device_parsing_helpers() {
     assert_eq!(parsed[1].id(), "cam-b");
     assert_eq!(parsed[1].name(), "USB Webcam");
     assert!(!parsed[1].is_default());
+}
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn camera_types_are_send_sync_and_errors_format_cleanly() {
+    assert_send_sync::<Camera>();
+    assert_send_sync::<CameraConfig>();
+    assert_send_sync::<CameraDevice>();
+    assert_send_sync::<CameraPosition>();
+    assert_send_sync::<CameraError>();
+    assert_send_sync::<FakeCamera>();
+
+    let cases = [
+        (
+            CameraError::InvalidConfig("bad config".into()),
+            "bad config",
+        ),
+        (CameraError::PermissionDenied("denied".into()), "denied"),
+        (CameraError::DeviceNotFound("missing".into()), "missing"),
+        (CameraError::Busy("in use".into()), "in use"),
+        (CameraError::Unsupported("not yet".into()), "not yet"),
+        (CameraError::Backend("failed".into()), "failed"),
+    ];
+    for (err, expected) in cases {
+        assert_eq!(err.message(), expected);
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(err.clone(), err);
+        let _: &dyn std::error::Error = &err;
+    }
+}
+
+#[test]
+fn camera_config_defaults_builders_and_validation() {
+    let default_cfg = CameraConfig::new();
+    assert_eq!(default_cfg, CameraConfig::default());
+    assert_eq!(default_cfg.device_id, None);
+    assert_eq!(default_cfg.width, None);
+    assert_eq!(default_cfg.height, None);
+    assert_eq!(default_cfg.fps, None);
+    assert!(default_cfg.validate().is_ok());
+
+    let custom = CameraConfig::new()
+        .device_id("cam-1")
+        .width(1920)
+        .height(1080)
+        .fps(60);
+    assert_eq!(
+        custom,
+        CameraConfig::new()
+            .device_id("cam-1")
+            .size(1920, 1080)
+            .fps(60)
+    );
+    assert!(custom.validate().is_ok());
+    assert!(CameraConfig::new().size(1, 1).fps(1).validate().is_ok());
+    assert!(
+        CameraConfig::new()
+            .size(CameraConfig::MAX_DIMENSION, CameraConfig::MAX_DIMENSION)
+            .fps(CameraConfig::MAX_FPS)
+            .validate()
+            .is_ok()
+    );
+
+    let invalid = [
+        CameraConfig::new().device_id(""),
+        CameraConfig::new().device_id("   \0\t "),
+        CameraConfig::new().width(0),
+        CameraConfig::new().width(CameraConfig::MAX_DIMENSION + 1),
+        CameraConfig::new().height(0),
+        CameraConfig::new().height(CameraConfig::MAX_DIMENSION + 1),
+        CameraConfig::new().fps(0),
+        CameraConfig::new().fps(CameraConfig::MAX_FPS + 1),
+    ];
+    for cfg in invalid {
+        assert!(
+            matches!(cfg.validate(), Err(CameraError::InvalidConfig(_))),
+            "expected InvalidConfig for {cfg:?}"
+        );
+    }
+}
+
+#[test]
+fn fake_camera_start_frames_cloning_stop_and_drop() {
+    let fake = FakeCamera::new()
+        .device(CameraDevice::new(
+            "cam-a",
+            "Front Cam",
+            true,
+            CameraPosition::Front,
+        ))
+        .device(CameraDevice::new(
+            "cam-b",
+            "USB Cam",
+            false,
+            CameraPosition::External,
+        ));
+    let _guard = fake.install();
+
+    let cfg = CameraConfig::new()
+        .device_id(" cam-a\0 ")
+        .size(1280, 720)
+        .fps(30);
+    let cam = Camera::start(cfg).unwrap();
+    assert!(cam.is_active());
+    assert!(!cam.is_stopped());
+    assert_eq!(cam.last_error(), None);
+    assert_eq!(cam.config().device_id.as_deref(), Some("cam-a"));
+    assert_eq!(cam.config().width, Some(1280));
+    assert_eq!(cam.config().height, Some(720));
+    assert_eq!(cam.config().fps, Some(30));
+    assert_eq!(fake.active_count(), 1);
+    assert_eq!(fake.stop_count(), 0);
+    assert_eq!(fake.started_configs().len(), 1);
+    assert_eq!(fake.started_configs()[0], *cam.config());
+    assert!(cam.surface().latest().is_some());
+
+    let rev_before = cam.surface().revision();
+    assert_eq!(fake.push_test_frame(8, 8).unwrap(), 1);
+    assert!(cam.surface().revision() > rev_before);
+
+    let bgra = [0, 0, 255, 255].repeat(4);
+    assert_eq!(fake.push_bgra_frame(2, 2, &bgra).unwrap(), 1);
+    assert_eq!(fake.push_bgra_frame_for("cam-a", 2, 2, &bgra).unwrap(), 1);
+    assert_eq!(fake.push_bgra_frame_for("cam-b", 2, 2, &bgra).unwrap(), 0);
+
+    // Clones share the underlying surface and session lifecycle; dropping one clone keeps it live.
+    let clone = cam.clone();
+    assert_eq!(clone.surface().id(), cam.surface().id());
+    drop(clone);
+    assert!(cam.is_active());
+    assert_eq!(fake.active_count(), 1);
+    assert_eq!(fake.stop_count(), 0);
+
+    // Stopping is idempotent and increments `stop_count` once.
+    let clone2 = cam.clone();
+    cam.stop();
+    cam.stop();
+    clone2.stop();
+    assert!(!cam.is_active());
+    assert!(cam.is_stopped());
+    assert!(clone2.is_stopped());
+    assert_eq!(fake.active_count(), 0);
+    assert_eq!(fake.stop_count(), 1);
+    drop(clone2);
+    drop(cam);
+    assert_eq!(fake.stop_count(), 1);
+
+    // Default device selection (`device_id: None`) picks the default device, and dropping the last
+    // clone stops the session.
+    let cam_default = Camera::start(CameraConfig::new()).unwrap();
+    assert_eq!(fake.push_bgra_frame_for("cam-a", 2, 2, &bgra).unwrap(), 1);
+    assert_eq!(fake.active_count(), 1);
+    drop(cam_default);
+    assert_eq!(fake.active_count(), 0);
+    assert_eq!(fake.stop_count(), 2);
+}
+
+#[test]
+fn fake_camera_errors_initial_frame_flag_and_headless_fallback() {
+    let fake = FakeCamera::new()
+        .permission(MediaPermission::Undetermined)
+        .answers(MediaPermission::Granted)
+        .emit_initial_frame(false);
+    let _guard = fake.install();
+
+    assert!(matches!(
+        Camera::start(CameraConfig::new()),
+        Err(CameraError::PermissionDenied(_))
+    ));
+    assert_eq!(request_sync(), MediaPermission::Granted);
+
+    // No devices registered -> DeviceNotFound.
+    assert!(matches!(
+        Camera::start(CameraConfig::new()),
+        Err(CameraError::DeviceNotFound(_))
+    ));
+
+    // Falls back to the first sorted device when none is marked default.
+    fake.add_device(CameraDevice::new(
+        "cam-2",
+        "Beta",
+        false,
+        CameraPosition::Back,
+    ));
+    fake.add_device(CameraDevice::new(
+        "cam-1",
+        "Alpha",
+        false,
+        CameraPosition::Front,
+    ));
+    assert!(matches!(
+        Camera::start(CameraConfig::new().device_id("missing")),
+        Err(CameraError::DeviceNotFound(_))
+    ));
+
+    // Simulated start error blocks `start` without recording a session.
+    fake.set_start_error(Some(CameraError::Busy("held by another app".into())));
+    assert_eq!(
+        Camera::start(CameraConfig::new()).unwrap_err(),
+        CameraError::Busy("held by another app".into())
+    );
+    assert_eq!(fake.active_count(), 0);
+    fake.set_start_error(None);
+
+    let cam = Camera::start(CameraConfig::new()).unwrap();
+    assert!(cam.surface().latest().is_none());
+    assert_eq!(
+        fake.push_bgra_frame_for("cam-1", 2, 2, &[255; 16]).unwrap(),
+        1
+    );
+    assert!(cam.surface().latest().is_some());
+
+    // Simulated backend failure transitions active session to stopped with error without counting
+    // as a caller-initiated stop.
+    let err = CameraError::Backend("device disconnected".into());
+    assert_eq!(fake.fail_active(err.clone()), 1);
+    assert!(cam.is_stopped());
+    assert!(!cam.is_active());
+    assert_eq!(cam.last_error(), Some(err));
+    assert_eq!(fake.active_count(), 0);
+    drop(cam);
+    assert_eq!(fake.stop_count(), 0);
+
+    // Builder `start_error` works directly, and Denied blocks capture.
+    let busy_fake = FakeCamera::new()
+        .device(CameraDevice::new(
+            "cam-1",
+            "Cam",
+            true,
+            CameraPosition::Front,
+        ))
+        .start_error(CameraError::Busy("busy".into()));
+    {
+        let _busy_guard = busy_fake.install();
+        assert!(matches!(
+            Camera::start(CameraConfig::new()),
+            Err(CameraError::Busy(_))
+        ));
+    }
+    fake.set_permission(MediaPermission::Denied);
+    assert!(matches!(
+        Camera::start(CameraConfig::new()),
+        Err(CameraError::PermissionDenied(_))
+    ));
+
+    // Without `FakeCamera` in headless mode, `Camera::start` returns `Unsupported`.
+    drop(_guard);
+    FakeCamera::uninstall();
+    assert!(matches!(
+        Camera::start(CameraConfig::new()),
+        Err(CameraError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn capture_state_publishes_error_before_stopped_flag() {
+    let state = CaptureState::new();
+    assert!(!state.is_stopped());
+    assert_eq!(state.last_error(), None);
+
+    let first = CameraError::Busy("busy".into());
+    state.fail(first.clone());
+    state.fail(CameraError::Backend("ignored second".into()));
+    assert!(state.is_stopped());
+    assert_eq!(state.last_error(), Some(first));
+
+    let clean = CaptureState::new();
+    clean.mark_stopped();
+    assert!(clean.is_stopped());
+    assert_eq!(clean.last_error(), None);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    for _ in 0..64 {
+        let shared = Arc::new(CaptureState::new());
+        let writer = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            writer.fail(CameraError::DeviceNotFound("unplugged".into()));
+        });
+        while !shared.is_stopped() {
+            std::hint::spin_loop();
+        }
+        assert_eq!(
+            shared.last_error(),
+            Some(CameraError::DeviceNotFound("unplugged".into()))
+        );
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn apple_and_web_capture_helpers() {
+    assert_eq!(
+        classify_av_error_code(-11852, "no auth".into()),
+        CameraError::PermissionDenied("no auth".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11836, "denied".into()),
+        CameraError::PermissionDenied("denied".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11814, "gone".into()),
+        CameraError::DeviceNotFound("gone".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11808, "disconnected".into()),
+        CameraError::DeviceNotFound("disconnected".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11815, "in use".into()),
+        CameraError::Busy("in use".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11804, "other session".into()),
+        CameraError::Busy("other session".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11817, "locked".into()),
+        CameraError::Busy("locked".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11840, "encoder busy".into()),
+        CameraError::Backend("encoder busy".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11816, "other".into()),
+        CameraError::Backend("other".into())
+    );
+    assert_eq!(
+        classify_av_error_code(-11800, "unknown".into()),
+        CameraError::Backend("unknown".into())
+    );
+
+    let preferred = [0x3432_3076, 0x3432_3066, 0x4247_5241];
+    assert_eq!(
+        select_supported_pixel_format(&preferred, &[0x4247_5241, 0x3432_3076]),
+        Some(0x3432_3076)
+    );
+    assert_eq!(
+        select_supported_pixel_format(&preferred, &[0x3276_7579, 0x3432_3066]),
+        Some(0x3432_3066)
+    );
+    assert_eq!(
+        select_supported_pixel_format(&preferred, &[0x4247_5241]),
+        Some(0x4247_5241)
+    );
+    assert_eq!(
+        select_supported_pixel_format(&preferred, &[0x3276_7579]),
+        None
+    );
+    assert_eq!(select_supported_pixel_format(&preferred, &[]), None);
+
+    assert_eq!(session_preset_candidates(None, None), None);
+    assert_eq!(
+        session_preset_candidates(Some(1280), Some(720)).unwrap()[0],
+        c"AVCaptureSessionPreset1280x720"
+    );
+    assert_eq!(
+        session_preset_candidates(Some(1920), Some(1080)).unwrap()[0],
+        c"AVCaptureSessionPreset1920x1080"
+    );
+    assert_eq!(
+        session_preset_candidates(Some(640), Some(480)).unwrap()[0],
+        c"AVCaptureSessionPreset640x480"
+    );
+    assert_eq!(
+        session_preset_candidates(Some(3840), Some(2160)).unwrap()[0],
+        c"AVCaptureSessionPreset3840x2160"
+    );
+    assert_eq!(
+        session_preset_candidates(None, Some(720)).unwrap()[0],
+        c"AVCaptureSessionPreset1280x720"
+    );
+
+    assert!(matches!(
+        classify_get_user_media_error("NotAllowedError", "user denied"),
+        CameraError::PermissionDenied(ref msg) if msg == "camera permission was denied: user denied"
+    ));
+    assert!(matches!(
+        classify_get_user_media_error("SecurityError", ""),
+        CameraError::PermissionDenied(ref msg) if msg == "camera capture requires a secure context"
+    ));
+    assert!(matches!(
+        classify_get_user_media_error("NotFoundError", ""),
+        CameraError::DeviceNotFound(_)
+    ));
+    assert!(matches!(
+        classify_get_user_media_error("NotReadableError", "in use"),
+        CameraError::Busy(_)
+    ));
+    assert!(matches!(
+        classify_get_user_media_error("TrackStartError", ""),
+        CameraError::Busy(_)
+    ));
+    assert!(matches!(
+        classify_get_user_media_error("OverconstrainedError", "deviceId"),
+        CameraError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        classify_get_user_media_error("TypeError", ""),
+        CameraError::InvalidConfig(_)
+    ));
+    assert!(matches!(
+        classify_get_user_media_error("AbortError", "oops"),
+        CameraError::Backend(_)
+    ));
+
+    assert_eq!(fallback_poll_interval_ms(None), 33);
+    assert_eq!(fallback_poll_interval_ms(Some(30)), 33);
+    assert_eq!(fallback_poll_interval_ms(Some(120)), 16);
+    assert_eq!(fallback_poll_interval_ms(Some(1)), 1000);
 }

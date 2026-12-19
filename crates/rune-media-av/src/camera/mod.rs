@@ -1,29 +1,36 @@
-//! Cross-platform camera permission queries, device enumeration, and headless [`FakeCamera`] test
-//! double.
+//! Cross-platform camera permission queries, device enumeration, live capture into
+//! [`NativeSurface`](crate::NativeSurface), and headless [`FakeCamera`] test double.
 //!
-//! Live frame capture into [`NativeSurface`](crate::NativeSurface) is not included in this module
-//! yet; [`Camera`] exposes permission inspection/requesting and device discovery across platforms:
+//! Platform backends:
 //!
 //! - **Apple (`macos-media` / `ios-media`):** `AVCaptureDevice` (`AVMediaTypeVideo`) and
-//!   `AVCaptureDeviceDiscoverySession` via `rune-objc`, checking `NSCameraUsageDescription` in the
-//!   bundle's `Info.plist` before prompting so missing keys return [`MediaPermission::Denied`]
-//!   instead of terminating the process.
-//! - **Windows (`windows-media`):** Media Foundation `MFEnumDeviceSources`
-//!   (`MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID`) loaded dynamically from System32
-//!   (`mfplat.dll` / `mf.dll`).
+//!   `AVCaptureDeviceDiscoverySession` for permission/enumeration, plus `AVCaptureSession` +
+//!   `AVCaptureDeviceInput` + `AVCaptureVideoDataOutput` (`420v` NV12 `CVPixelBuffer`) pushing
+//!   zero-copy frames into [`NativeSurface`] from a dedicated serial dispatch queue. Checks a
+//!   non-blank `NSCameraUsageDescription` in the main bundle's `Info.plist` before prompting or
+//!   starting capture so missing keys return [`MediaPermission::Denied`] /
+//!   [`CameraError::PermissionDenied`] instead of terminating the process.
+//! - **Web (`wasm32-unknown-unknown`, without `atomics`):**
+//!   `navigator.mediaDevices.enumerateDevices()` (`videoinput`) and cached permission queries via
+//!   `navigator.permissions.query({ name: "camera" })` under `web-audio`; with `web-video`, live
+//!   `navigator.mediaDevices.getUserMedia({ video })` capture through a detached `<video>` element
+//!   (`requestVideoFrameCallback` with timer fallback) and `Camera::web_media_stream()` for WebRTC
+//!   forwarding. Accessed through `js_sys::Reflect` with no extra `web-sys` features.
+//! - **Windows (`windows-media`):** Media Foundation `MFEnumDeviceSources` enumeration loaded
+//!   dynamically from System32 (`mfplat.dll` / `mf.dll`). Live capture returns
+//!   [`CameraError::Unsupported`] pending the Windows/Linux capture backend.
 //! - **Linux:** `/sys/class/video4linux/video*` enumeration verified via V4L2 `VIDIOC_QUERYCAP`
-//!   (`V4L2_CAP_VIDEO_CAPTURE`), skipping metadata-only nodes such as `/dev/video1`.
-//! - **Web (`wasm32-unknown-unknown`, without `atomics`, `web-audio`):**
-//!   `navigator.mediaDevices.enumerateDevices()` filtered to `videoinput`, cached permission reads
-//!   refreshed via `navigator.permissions.query({ name: "camera" })`, and `getUserMedia({ video })`
-//!   prompting (immediately stopping tracks) for [`Camera::request_permission`].
-//! - **Other targets / disabled features:** [`MediaPermission::Restricted`] and an empty list.
+//!   (`V4L2_CAP_VIDEO_CAPTURE`), skipping metadata-only nodes such as `/dev/video1`. Live capture
+//!   returns [`CameraError::Unsupported`] pending the Windows/Linux capture backend.
+//! - **Other targets / disabled features:** [`MediaPermission::Restricted`], an empty device list,
+//!   and [`CameraError::Unsupported`].
 //!
 //! When a [`FakeCamera`] is installed on the current thread (via [`FakeCamera::install`]), it
 //! always overrides the platform backend until its [`FakeCameraGuard`] is dropped. Otherwise,
 //! native headless runs before [`crate::video::enable_playback`] report
-//! [`MediaPermission::Granted`] and an empty device list without touching host hardware (matching
-//! [`Recorder`](crate::Recorder)).
+//! [`MediaPermission::Granted`], an empty device list, and [`CameraError::Unsupported`] on
+//! [`Camera::start`] without touching host hardware (matching [`Recorder`](crate::Recorder) and
+//! [`ScreenCapture`](crate::ScreenCapture)).
 
 #![deny(unsafe_code)]
 
@@ -46,143 +53,263 @@ mod fake;
 mod linux;
 #[cfg(test)]
 mod tests;
+mod types;
 #[cfg(not(any(
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "ios", feature = "ios-media"),
     all(target_os = "windows", feature = "windows-media"),
     target_os = "linux",
-    all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"),
+    all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-audio"
+    ),
 )))]
 mod unsupported;
 #[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"),
+    all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-audio"
+    ),
     test
 ))]
 #[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")),
+    not(all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-audio"
+    )),
     allow(dead_code)
 )]
 mod web;
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;
 
+#[cfg(target_os = "linux")]
+use self::linux as backend;
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(target_feature = "atomics"),
+    feature = "web-audio"
+))]
+use self::web as backend;
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+use self::windows as backend;
 #[cfg(any(
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "ios", feature = "ios-media")
 ))]
 use apple as backend;
-#[cfg(target_os = "linux")]
-use self::linux as backend;
 #[cfg(not(any(
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "ios", feature = "ios-media"),
     all(target_os = "windows", feature = "windows-media"),
     target_os = "linux",
-    all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"),
+    all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-audio"
+    ),
 )))]
 use unsupported as backend;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"))]
-use self::web as backend;
-#[cfg(all(target_os = "windows", feature = "windows-media"))]
-use self::windows as backend;
 
 pub use crate::recorder::MediaPermission;
 pub use fake::{FakeCamera, FakeCameraGuard};
+pub use types::{CameraConfig, CameraDevice, CameraError, CameraPosition};
 
+use crate::lock::lock;
+use crate::native_surface::NativeSurface;
 use rune_core::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-/// Physical mounting position of a camera relative to the host device.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CameraPosition {
-    /// Faces the user (for example, a built-in laptop webcam or phone front camera).
-    Front,
-    /// Faces away from the user (for example, a phone or tablet rear camera).
-    Back,
-    /// Externally connected camera (for example, USB or continuity camera).
-    External,
-    /// Mounting position is unspecified or not reported by the platform.
-    #[default]
-    Unknown,
+pub(super) struct CaptureState {
+    stopped: AtomicBool,
+    error: Mutex<Option<CameraError>>,
 }
 
-/// Description of an available video capture (camera) device.
-///
-/// ```
-/// use rune_media_av::{CameraDevice, CameraPosition};
-///
-/// let cam = CameraDevice::new("cam-0", "Built-in Camera", true, CameraPosition::Front);
-/// assert_eq!(cam.id(), "cam-0");
-/// assert_eq!(cam.name(), "Built-in Camera");
-/// assert!(cam.is_default());
-/// assert_eq!(cam.position(), CameraPosition::Front);
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct CameraDevice {
-    /// Stable platform device identifier.
-    pub id: String,
-    /// Human-readable display name shown in device pickers.
-    pub name: String,
-    /// Whether this device is currently the default camera.
-    pub is_default: bool,
-    /// Physical mounting position of the camera, when reported by the platform.
-    pub position: CameraPosition,
-}
-
-impl CameraDevice {
-    /// Constructs a normalized [`CameraDevice`] descriptor.
-    pub fn new(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        is_default: bool,
-        position: CameraPosition,
-    ) -> Self {
-        let id = clean_device_string(&id.into());
-        let cleaned_name = clean_device_string(&name.into());
-        let name = if cleaned_name.is_empty() {
-            id.clone()
-        } else {
-            cleaned_name
-        };
+impl CaptureState {
+    pub(super) fn new() -> Self {
         Self {
-            id,
-            name,
-            is_default,
-            position,
+            stopped: AtomicBool::new(false),
+            error: Mutex::new(None),
         }
     }
 
-    /// Stable platform device identifier.
-    pub fn id(&self) -> &str {
-        &self.id
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
-    /// Human-readable device display name.
-    pub fn name(&self) -> &str {
-        &self.name
+    pub(super) fn mark_stopped(&self) {
+        self.stopped.store(true, Ordering::Release);
     }
 
-    /// Whether this device is currently the default camera.
-    pub fn is_default(&self) -> bool {
-        self.is_default
+    pub(super) fn fail(&self, err: CameraError) {
+        {
+            let mut slot = lock(&self.error);
+            if slot.is_none() {
+                *slot = Some(err);
+            }
+        }
+        // Release pairs with `Acquire` in `is_stopped` so readers always see the stored error.
+        self.stopped.store(true, Ordering::Release);
     }
 
-    /// Physical mounting position of the camera.
-    pub fn position(&self) -> CameraPosition {
-        self.position
+    pub(super) fn last_error(&self) -> Option<CameraError> {
+        lock(&self.error).clone()
     }
 }
 
-/// Camera permission queries and device discovery entry point.
-#[derive(Clone, Debug)]
+enum ActiveBackend {
+    Fake(#[allow(dead_code)] fake::FakeSessionHandle),
+    #[cfg(any(
+        all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "ios", feature = "ios-media")
+    ))]
+    Apple(#[allow(dead_code)] apple::AppleSession),
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-video"
+    ))]
+    Web(web::WebSessionHandle),
+}
+
+struct CameraInner {
+    surface: NativeSurface,
+    config: CameraConfig,
+    state: Arc<CaptureState>,
+    backend: Mutex<Option<ActiveBackend>>,
+}
+
+impl CameraInner {
+    fn stop_inner(&self) {
+        self.state.mark_stopped();
+        let active = lock(&self.backend).take();
+        drop(active);
+    }
+}
+
+impl Drop for CameraInner {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Active camera capture session streaming frames into a [`NativeSurface`], and entry point for
+/// camera permission queries and device discovery.
+///
+/// Clones share the same underlying capture session and [`NativeSurface`]. Calling
+/// [`stop`](Self::stop) or dropping the last clone stops capture and releases platform resources.
+///
+/// ```
+/// use rune_media_av::{Camera, CameraConfig, CameraDevice, CameraPosition, FakeCamera};
+///
+/// let fake = FakeCamera::new().device(CameraDevice::new(
+///     "cam-1",
+///     "Built-in Camera",
+///     true,
+///     CameraPosition::Front,
+/// ));
+/// let _guard = fake.install();
+/// let camera = Camera::start(CameraConfig::new().size(1280, 720).fps(30)).unwrap();
+/// assert!(camera.is_active());
+/// assert!(!camera.is_stopped());
+/// camera.stop();
+/// assert!(camera.is_stopped());
+/// ```
+#[derive(Clone)]
 pub struct Camera {
-    _private: (),
+    inner: Arc<CameraInner>,
+}
+
+impl fmt::Debug for Camera {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Camera")
+            .field("config", &self.inner.config)
+            .field("active", &self.is_active())
+            .field("last_error", &self.last_error())
+            .finish()
+    }
 }
 
 /// Whether camera queries use the live platform backend: after [`crate::video::enable_playback`]
 /// on native hosts, and always in browser builds (which have no headless runtime mode).
 fn use_real_devices() -> bool {
     cfg!(all(target_arch = "wasm32", target_os = "unknown")) || crate::video::playback_enabled()
+}
+
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media")
+))]
+fn start_platform(
+    config: &CameraConfig,
+    surface: &NativeSurface,
+    state: Arc<CaptureState>,
+) -> Result<ActiveBackend, CameraError> {
+    apple::start(config, surface, state).map(ActiveBackend::Apple)
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(target_feature = "atomics"),
+    feature = "web-video"
+))]
+fn start_platform(
+    config: &CameraConfig,
+    surface: &NativeSurface,
+    state: Arc<CaptureState>,
+) -> Result<ActiveBackend, CameraError> {
+    web::start(config, surface, state).map(ActiveBackend::Web)
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media"),
+    all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-video"
+    ),
+)))]
+fn start_platform(
+    _config: &CameraConfig,
+    _surface: &NativeSurface,
+    _state: Arc<CaptureState>,
+) -> Result<ActiveBackend, CameraError> {
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-audio"
+    ))]
+    {
+        Err(CameraError::Unsupported(
+            "camera capture requires the web-video feature on web".into(),
+        ))
+    }
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-audio"
+    )))]
+    {
+        Err(CameraError::Unsupported(
+            "camera capture isn't supported on this platform yet".into(),
+        ))
+    }
 }
 
 impl Camera {
@@ -263,13 +390,109 @@ impl Camera {
             callback(Vec::new());
             return;
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"))]
+        #[cfg(all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(target_feature = "atomics"),
+            feature = "web-audio"
+        ))]
         {
             web::list_devices_async(Box::new(callback));
         }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")))]
+        #[cfg(not(all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(target_feature = "atomics"),
+            feature = "web-audio"
+        )))]
         {
             callback(normalize_camera_devices(backend::list_devices()));
+        }
+    }
+
+    /// Starts live camera capture with `config` into a newly allocated [`NativeSurface`].
+    ///
+    /// On Apple platforms, strictly checks `NSCameraUsageDescription` and requires
+    /// [`MediaPermission::Granted`] before configuring `AVCaptureSession` and dispatching
+    /// `startRunning` onto a dedicated serial queue. On web, invokes `getUserMedia` synchronously
+    /// while returning the handle whose [`surface`](Self::surface) receives frames once resolved.
+    /// If asynchronous setup or playback later fails, [`is_stopped`](Self::is_stopped) becomes
+    /// `true` and [`last_error`](Self::last_error) holds the cause.
+    pub fn start(mut config: CameraConfig) -> Result<Self, CameraError> {
+        config.validate()?;
+        config.device_id = config.device_id.map(|id| clean_device_string(&id));
+
+        let surface = NativeSurface::new();
+        let state = Arc::new(CaptureState::new());
+
+        let active = if let Some(res) = fake::start_installed(&config, &surface, Arc::clone(&state))
+        {
+            ActiveBackend::Fake(res?)
+        } else if !use_real_devices() {
+            return Err(CameraError::Unsupported(
+                "camera capture is unavailable in headless mode without FakeCamera".into(),
+            ));
+        } else {
+            start_platform(&config, &surface, Arc::clone(&state))?
+        };
+
+        Ok(Self {
+            inner: Arc::new(CameraInner {
+                surface,
+                config,
+                state,
+                backend: Mutex::new(Some(active)),
+            }),
+        })
+    }
+
+    /// The [`NativeSurface`] receiving captured camera frames.
+    pub fn surface(&self) -> &NativeSurface {
+        &self.inner.surface
+    }
+
+    /// The normalized configuration passed to [`start`](Self::start).
+    pub fn config(&self) -> &CameraConfig {
+        &self.inner.config
+    }
+
+    /// Whether this capture session is still starting or actively streaming.
+    pub fn is_active(&self) -> bool {
+        !self.inner.state.is_stopped()
+    }
+
+    /// Whether this capture session has stopped (via [`stop`](Self::stop), platform termination,
+    /// or a terminal error).
+    pub fn is_stopped(&self) -> bool {
+        self.inner.state.is_stopped()
+    }
+
+    /// Most recent terminal error reported by the session, if any.
+    pub fn last_error(&self) -> Option<CameraError> {
+        self.inner.state.last_error()
+    }
+
+    /// Stops capture and releases underlying platform handles. Idempotent.
+    pub fn stop(&self) {
+        self.inner.stop_inner();
+    }
+
+    /// On web (`wasm32-unknown-unknown`, without `atomics`, with `web-video`), returns the active
+    /// browser `MediaStream` returned by `getUserMedia` for forwarding to WebRTC.
+    ///
+    /// Returns `None` while waiting for `getUserMedia` to resolve, after capture stops, or when
+    /// backed by [`FakeCamera`].
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        not(target_feature = "atomics"),
+        feature = "web-video"
+    ))]
+    pub fn web_media_stream(&self) -> Option<wasm_bindgen::JsValue> {
+        let guard = lock(&self.inner.backend);
+        match guard.as_ref() {
+            Some(ActiveBackend::Web(handle)) => web::media_stream(handle),
+            _ => None,
         }
     }
 }

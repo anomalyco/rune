@@ -1,15 +1,37 @@
-//! Apple (macOS and iOS) camera permission and device enumeration via `AVCaptureDevice` and
-//! `AVCaptureDeviceDiscoverySession` (`rune-objc`).
+//! Apple (macOS and iOS) camera permission queries, device enumeration, and live capture via
+//! `AVCaptureDevice`, `AVCaptureDeviceDiscoverySession`, and `AVCaptureSession` (`rune-objc`).
 //!
-//! Uses only public AVFoundation symbols. OS-version-dependent `AVCaptureDeviceType*` string
-//! constants are resolved at runtime via `dlsym(RTLD_DEFAULT, ...)` so builds targeting older
-//! deployment floors (such as iOS 15) never hard-link symbols introduced in later SDKs.
+//! Uses only public AVFoundation symbols. OS-version-dependent `AVCaptureDeviceType*`,
+//! `AVCaptureSessionPreset*`, and notification string constants are resolved at runtime via
+//! `dlsym(RTLD_DEFAULT, ...)` so builds targeting older deployment floors (such as iOS 15) never
+//! hard-link symbols introduced in later SDKs.
 
-use super::{CameraPosition, MediaPermission};
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media")
+))]
+mod device;
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media")
+))]
+mod stream;
+
+use super::{CameraError, CameraPosition, MediaPermission};
 use crate::lock::lock;
+use std::ffi::CStr;
 use std::sync::Mutex;
 
 pub(super) type PermissionCallback = Box<dyn FnOnce(MediaPermission) + Send>;
+
+/// Standard public `AVCaptureSessionPreset*` symbols ordered from smallest to largest.
+const PRESET_LADDER: [(u32, u32, &CStr); 5] = [
+    (352, 288, c"AVCaptureSessionPreset352x288"),
+    (640, 480, c"AVCaptureSessionPreset640x480"),
+    (1280, 720, c"AVCaptureSessionPreset1280x720"),
+    (1920, 1080, c"AVCaptureSessionPreset1920x1080"),
+    (3840, 2160, c"AVCaptureSessionPreset3840x2160"),
+];
 
 /// Maps a raw `AVAuthorizationStatus` (`NSInteger`) to [`MediaPermission`].
 pub(super) const fn map_authorization_status(raw: isize) -> MediaPermission {
@@ -35,8 +57,9 @@ pub(super) const fn map_device_position(raw: isize, is_external: bool) -> Camera
 
 /// Returns `true` when an `Info.plist` usage-description string is present and non-blank.
 ///
-/// Enforced unconditionally before every `requestAccessForMediaType:` call on Apple platforms;
-/// missing `NSBundle.mainBundle` lookups or non-`.app`/`.appex` paths never bypass this check.
+/// Enforced unconditionally before every `requestAccessForMediaType:` call and before starting
+/// camera capture on Apple platforms; missing `NSBundle.mainBundle` lookups or non-`.app`/`.appex`
+/// paths never bypass this check.
 pub(super) fn is_valid_usage_description(value: Option<&str>) -> bool {
     value.is_some_and(|text| !text.trim().is_empty())
 }
@@ -57,25 +80,80 @@ pub(super) fn invoke_permission_callback(
     }
 }
 
+/// Maps a public `AVFoundationErrorDomain` (`AVError`) numeric code to [`CameraError`].
+pub(super) fn classify_av_error_code(code: isize, message: String) -> CameraError {
+    match code {
+        // `AVErrorApplicationIsNotAuthorized` (-11836),
+        // `AVErrorApplicationIsNotAuthorizedToUseDevice` (-11852).
+        -11836 | -11852 => CameraError::PermissionDenied(message),
+        // `AVErrorDeviceWasDisconnected` (-11808), `AVErrorDeviceNotConnected` (-11814).
+        -11808 | -11814 => CameraError::DeviceNotFound(message),
+        // `AVErrorDeviceAlreadyUsedByAnotherSession` (-11804),
+        // `AVErrorDeviceInUseByAnotherApplication` (-11815),
+        // `AVErrorDeviceLockedForConfigurationByAnotherProcess` (-11817).
+        -11804 | -11815 | -11817 => CameraError::Busy(message),
+        _ => CameraError::Backend(message),
+    }
+}
+
+/// Returns the first CoreVideo pixel format in `preferred` present in `available`.
+pub(super) fn select_supported_pixel_format(preferred: &[u32], available: &[u32]) -> Option<u32> {
+    preferred
+        .iter()
+        .copied()
+        .find(|fmt| available.contains(fmt))
+}
+
+/// Ranks standard `AVCaptureSessionPreset*` symbol names by proximity to `(width, height)`.
+///
+/// Returns `None` when neither dimension was requested so the session keeps its default preset.
+pub(super) fn session_preset_candidates(
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Option<[&'static CStr; 5]> {
+    if width.is_none() && height.is_none() {
+        return None;
+    }
+    let mut ordered = PRESET_LADDER;
+    ordered.sort_by_key(|&(pw, ph, _)| {
+        let (dist, fits) = match (width, height) {
+            (Some(w), Some(h)) => (
+                u64::from(pw.abs_diff(w)) + u64::from(ph.abs_diff(h)),
+                pw >= w && ph >= h,
+            ),
+            (Some(w), None) => (u64::from(pw.abs_diff(w)), pw >= w),
+            (None, Some(h)) => (u64::from(ph.abs_diff(h)), ph >= h),
+            (None, None) => (0, true),
+        };
+        (dist, !fits, pw)
+    });
+    Some([
+        ordered[0].2,
+        ordered[1].2,
+        ordered[2].2,
+        ordered[3].2,
+        ordered[4].2,
+    ])
+}
+
 #[cfg(any(
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "ios", feature = "ios-media")
 ))]
 #[allow(unsafe_code)]
-mod imp {
+pub(super) mod imp {
     use super::{
         PermissionCallback, invoke_permission_callback, is_valid_usage_description,
         map_authorization_status, map_device_position,
     };
     use crate::camera::{CameraDevice, MediaPermission, clean_device_string};
     use rune_objc::av_foundation::{
-        AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition,
-        AVMediaTypeVideo,
+        AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition, AVMediaTypeVideo,
     };
-    use rune_objc::foundation::{NSArray, NSBundle, NSString};
+    use rune_objc::foundation::{NSArray, NSBundle, NSError, NSString};
     use rune_objc::{
-        AnyObject, BOOL, RcBlock, Retained, autoreleasepool, from_objc_bool, lookup_class,
-        msg_send,
+        AnyObject, BOOL, Class, RcBlock, Retained, Sel, autoreleasepool, from_objc_bool,
+        lookup_class, msg_send,
     };
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
@@ -112,23 +190,48 @@ mod imp {
         c"AVCaptureDeviceTypeDeskViewCamera",
     ];
 
-    fn video_media_type() -> Option<NSString> {
+    pub(super) fn video_media_type() -> Option<NSString> {
         // SAFETY: `AVMediaTypeVideo` is an immutable process-lifetime AVFoundation `NSString *`.
         unsafe { NSString::retain_ptr(AVMediaTypeVideo) }
     }
 
-    /// Resolves an exported AVFoundation `NSString * const` device-type constant by name.
-    fn lookup_device_type(symbol: &CStr) -> Option<NSString> {
+    /// Resolves an exported Apple `NSString * const` symbol by name.
+    pub(super) fn lookup_nsstring_symbol(symbol: &CStr) -> Option<NSString> {
         // SAFETY: `RTLD_DEFAULT` searches already-linked frameworks (including `AVFoundation`)
         // and `symbol` is a static NUL-terminated C string.
         let sym = unsafe { dlsym(RTLD_DEFAULT, symbol.as_ptr()) };
         if sym.is_null() {
             return None;
         }
-        // SAFETY: Every `AVCaptureDeviceType*` symbol is an immutable `NSString * const` global.
+        // SAFETY: Every caller passes an immutable `NSString * const` global symbol name.
         let ptr = unsafe { *sym.cast::<*const AnyObject>() };
         // SAFETY: `ptr` is null or a live toll-free bridged `NSString *`.
         unsafe { NSString::retain_ptr(ptr) }
+    }
+
+    pub(super) fn responds_to_cls(cls: &Class, selector: Sel) -> bool {
+        // SAFETY: `cls` is a live Objective-C class; `+respondsToSelector:` is standard.
+        let ok: BOOL = unsafe { msg_send![cls, respondsToSelector: selector] };
+        from_objc_bool(ok)
+    }
+
+    pub(super) fn responds_to_obj(obj: *mut AnyObject, selector: Sel) -> bool {
+        if obj.is_null() {
+            return false;
+        }
+        // SAFETY: Caller passes a valid non-null Objective-C instance pointer.
+        let ok: BOOL = unsafe { msg_send![obj, respondsToSelector: selector] };
+        from_objc_bool(ok)
+    }
+
+    pub(super) fn error_description(error: &NSError, fallback: &str) -> String {
+        let text = error.localized_description().to_string_utf8();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            fallback.to_owned()
+        } else {
+            trimmed.to_owned()
+        }
     }
 
     fn read_usage_description() -> Option<String> {
@@ -149,7 +252,7 @@ mod imp {
         Some(unsafe { NSString::read_ptr(value.as_ptr().cast_const()) })
     }
 
-    fn has_usage_description() -> bool {
+    pub(super) fn has_usage_description() -> bool {
         autoreleasepool(|| is_valid_usage_description(read_usage_description().as_deref()))
     }
 
@@ -213,23 +316,23 @@ mod imp {
             let mut device_types = Vec::with_capacity(BUILTIN_DEVICE_TYPES.len() + 2);
             let mut external_types = Vec::with_capacity(2);
             for &sym in BUILTIN_DEVICE_TYPES {
-                if let Some(ty) = lookup_device_type(sym) {
+                if let Some(ty) = lookup_nsstring_symbol(sym) {
                     device_types.push(ty);
                 }
             }
             // Prefer macOS 14+ / iOS 17+ `AVCaptureDeviceTypeExternal`.
-            let external = lookup_device_type(c"AVCaptureDeviceTypeExternal");
+            let external = lookup_nsstring_symbol(c"AVCaptureDeviceTypeExternal");
             // Fall back to `AVCaptureDeviceTypeExternalUnknown` on older macOS runtimes
             // (macOS 10.15–14.0 only; unavailable on iOS).
             #[cfg(target_os = "macos")]
             let external =
-                external.or_else(|| lookup_device_type(c"AVCaptureDeviceTypeExternalUnknown"));
+                external.or_else(|| lookup_nsstring_symbol(c"AVCaptureDeviceTypeExternalUnknown"));
             if let Some(ty) = external {
                 external_types.push(ty.clone());
                 device_types.push(ty);
             }
             // Available on macOS 14+ and iOS 17+; probed dynamically for older deployment floors.
-            if let Some(ty) = lookup_device_type(c"AVCaptureDeviceTypeContinuityCamera") {
+            if let Some(ty) = lookup_nsstring_symbol(c"AVCaptureDeviceTypeContinuityCamera") {
                 external_types.push(ty.clone());
                 device_types.push(ty);
             }
@@ -288,3 +391,8 @@ mod imp {
     all(target_os = "ios", feature = "ios-media")
 ))]
 pub(super) use imp::{IS_SUPPORTED, list_devices, permission, request_permission};
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media")
+))]
+pub(super) use stream::{AppleSession, start};
