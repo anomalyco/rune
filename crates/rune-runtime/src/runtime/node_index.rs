@@ -16,7 +16,8 @@ use super::{HashMap, Node, NodeId};
     overflow: HashMap<NodeId, usize>,
     len: usize,
     /// `Some(len)` only when `slots`/`overflow` hold the exact bijection for the committed
-    /// `TreeState::nodes[..len]`, cleared on any `rebuild` or `insert` outside `finalize_apply`.
+    /// `TreeState::nodes[..len]`, cleared on any `rebuild`, `insert`, or matching `remove` until
+    /// re-synchronized by `finalize_apply`, `prune_exited`, or `rest`.
     synced_len: Option<usize>,
     /// Committed tree-wide presence bits (`SCAN_*`) for `TreeState::nodes`, valid when `synced_len`
     /// matches and `SCAN_VALID` is set.
@@ -110,6 +111,15 @@ impl NodeIndex {
             self.committed_scan_flags = 0;
         }
         self.pending_scan_flags = 0;
+    }
+
+    /// Marks this index as synchronized with `TreeState::nodes` of length `len` without promoting
+    /// staged `solve_inner` scan summary flags, clearing `committed_scan_flags` so the next solve
+    /// rescans.
+    #[inline]
+    #[doc(hidden)] pub fn mark_synced_unscanned(&mut self, len: usize) {
+        self.pending_scan_flags = 0;
+        self.mark_synced(len);
     }
 
     #[inline(always)]
@@ -371,5 +381,26 @@ mod tests {
         assert!(!idx.fits_len(4097));
         assert!(idx.fits_len(2048));
         assert!(!idx.fits_len(1024));
+    }
+
+    #[test]
+    fn mark_synced_unscanned_sets_len_and_drops_scan_flags() {
+        let mut idx = NodeIndex::default();
+        idx.rebuild(2);
+        idx.insert(NodeId(1), 0);
+        idx.insert(NodeId(2), 1);
+        idx.set_pending_scan_flags(SCAN_TRAILING);
+        idx.mark_synced_unscanned(2);
+        assert!(idx.is_synced_len(2));
+        assert_eq!(idx.committed_scan_flags_if_synced(2), None);
+
+        // Staged flags must be cleared so a later `mark_synced` cannot promote them.
+        idx.mark_synced(2);
+        assert_eq!(idx.committed_scan_flags_if_synced(2), None);
+
+        // Mismatched length clears synchronization instead of claiming parity.
+        idx.mark_synced_unscanned(3);
+        assert!(!idx.is_synced_len(3));
+        assert!(!idx.is_synced_len(2));
     }
 }
