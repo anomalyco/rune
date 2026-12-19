@@ -354,7 +354,7 @@ pub(super) fn start_analyser_meter(
             let (peak, ms) = compute_time_domain_rms_peak(&scratch);
             meter.push(peak, ms, dt);
             if let Some(shared) = weak.upgrade() {
-                shared.metered(attempt, meter.level());
+                shared.metered(attempt, meter.level(), meter.raw_level());
             }
         }
     });

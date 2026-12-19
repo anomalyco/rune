@@ -448,7 +448,7 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
                 let now = rune_core::time::now();
                 meter.push_db(peak, average, (now - last).as_secs_f64());
                 last = now;
-                shared.metered(attempt, meter.level());
+                shared.metered(attempt, meter.level(), meter.raw_level());
                 ticks += 1;
                 let lost = if !recording {
                     Some("recording stopped: the input device went away")
