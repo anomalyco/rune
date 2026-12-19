@@ -5,6 +5,9 @@ use super::*;
 /// one pass so [`OverscanFill::Settled`] unlocks `VirtualWindowCertificate` (`PoseOnly`) on
 /// the remount frame instead of deferring offscreen overscan across multiple follow-up commits.
 #[doc(hidden)] pub const MAX_INSTANT_POSE_ROWS: usize = 12;
+/// Maximum unmounted offscreen extent (in viewports) allowed by the single-pass
+/// [`MAX_INSTANT_POSE_ROWS`] bypass so a few tall rows still fill incrementally.
+const MAX_INSTANT_POSE_SPAN_VP: f64 = 0.75;
 
 /// Incremental fill phase for deferred offscreen overscan rows on pinned and unpinned lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,9 +27,9 @@ use super::*;
 #[doc(hidden)] pub enum SelectBudget<'a> {
     /// Mount the full target window (overscan plus any pixel-capped pinned-row floor).
     None,
-    /// Unpinned scroll budget: pace proactive offscreen overscan refill to
-    /// `INDEXED_PACED_BUDGET` per side only while already settled with ample buffer, and burst up
-    /// to `INDEXED_BUDGET.max(overscan_vp / 6.0)` per side whenever the viewport is uncovered,
+    /// Unpinned scroll budget: pace proactive offscreen overscan refill to `INDEXED_PACED_BUDGET`
+    /// shared across above and below while settled with ample buffer, and burst up to
+    /// `INDEXED_BUDGET.max(overscan_vp / 6.0)` combined whenever the viewport is uncovered,
     /// buffer falls below the floor, or an active [`OverscanFill`] run is still completing;
     /// pinned lists stay unbudgeted on normal non-deferred commits.
     Scroll(&'a HashSet<RowKey>),
@@ -47,8 +50,8 @@ use super::*;
     /// mounted without expanding offscreen guard rows until scrolling starts.
     LazyStationary(&'a HashSet<RowKey>),
     /// Per-list instant programmatic scroll remount: mount the full target overscan in one pass
-    /// when `<= MAX_INSTANT_POSE_ROWS` rows are unmounted, settling immediately when row heights
-    /// are exact or entering [`OverscanFill::Verifying`] until layout confirms coverage.
+    /// when unmounted rows fit [`MAX_INSTANT_POSE_ROWS`] and `MAX_INSTANT_POSE_SPAN_VP`,
+    /// settling immediately when heights are exact or entering [`OverscanFill::Verifying`].
     InstantPose(&'a HashSet<RowKey>),
 }
 
@@ -151,27 +154,50 @@ impl VirtualList {
         })
     }
 
-    /// Number of rows in `full_start..full_end` not currently present in `shown`.
     #[inline]
-    fn unmounted_rows_in(&self, full_start: usize, full_end: usize, shown: &HashSet<RowKey>) -> usize {
-        (full_start..full_end)
-            .filter(|&r| {
-                let first_k = self.first_windowed_item_of_row(r);
-                first_k >= self.keys.len() || !shown.contains(self.keys[first_k].as_str())
-            })
-            .count()
+    fn row_shown(&self, r: usize, shown: &HashSet<RowKey>) -> bool {
+        let first_k = self.first_windowed_item_of_row(r);
+        first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
+    }
+
+    /// Whether `full_start..full_end` has at most [`MAX_INSTANT_POSE_ROWS`] unmounted rows and at
+    /// most `MAX_INSTANT_POSE_SPAN_VP` viewports of unmounted offscreen extent.
+    #[inline]
+    fn fits_instant_pose_window(&self, offset: f64, full_start: usize, full_end: usize, is_mounted: impl Fn(usize) -> bool) -> bool {
+        let vp = f64::from(self.viewport);
+        if !vp.is_finite() || vp <= 0.0 { return false; }
+        if full_start >= full_end { return true; }
+        let (pad, gap, est, max_span) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.estimate), vp * MAX_INSTANT_POSE_SPAN_VP);
+        let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
+        let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
+        let (mut unmounted, mut offscreen_span) = (0usize, 0.0_f64);
+        for r in full_start..full_end {
+            if is_mounted(r) { continue; }
+            unmounted += 1;
+            if unmounted > MAX_INSTANT_POSE_ROWS { return false; }
+            if !(first..last).contains(&r) {
+                offscreen_span += self.extents.extent_of(r).unwrap_or(est) + gap;
+                if offscreen_span > max_span { return false; }
+            }
+        }
+        true
     }
 
     /// Whether this indexed, unpinned list can fill its full target overscan at `offset` in one
-    /// remount pass (`<= MAX_INSTANT_POSE_ROWS` unmounted rows), allowing immediate
-    /// [`OverscanFill::Settled`] and `VirtualWindowCertificate` arming.
+    /// remount pass within [`MAX_INSTANT_POSE_ROWS`] and `MAX_INSTANT_POSE_SPAN_VP`.
     #[inline]
     #[doc(hidden)] pub fn fits_instant_pose_overscan(&self, offset: f64, pinned: bool) -> bool {
-        self.indexed
-            && !pinned
-            && self.viewport > 0.0
-            && !self.keys.is_empty()
-            && self.unfilled(offset, false) <= MAX_INSTANT_POSE_ROWS
+        if !self.indexed || pinned || !self.viewport.is_finite() || self.viewport <= 0.0 || self.keys.is_empty() {
+            return false;
+        }
+        let unfilled = self.unfilled(offset, false);
+        if unfilled == 0 { return true; }
+        if unfilled > MAX_INSTANT_POSE_ROWS { return false; }
+        let passed = self.passed || self.passes_at(offset, false);
+        let offset = if self.nested && passed { offset } else { offset.min(self.camera_max_offset()) };
+        let (full_start, full_end) = self.overscan(offset);
+        let cur = self.mounted_row_range();
+        self.fits_instant_pose_window(offset, full_start, full_end, |r| cur.contains(&r))
     }
 
     /// Monotonic counter incremented whenever row keys change, append, splice, or park.
@@ -267,11 +293,7 @@ impl VirtualList {
                 let cur = self.mounted_row_range();
                 let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
                 let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
-                let uncovered = self.viewport_uncovered(offset, false)
-                    || (first..last).any(|r| {
-                        let first_k = self.first_windowed_item_of_row(r);
-                        first_k < self.keys.len() && !shown.contains(self.keys[first_k].as_str())
-                    });
+                let uncovered = self.viewport_uncovered(offset, false) || (first..last).any(|r| !self.row_shown(r, shown));
                 let buffer_floor = vp * f64::from((self.edge_vp() * 0.5).min(1.0));
                 let low_buffer = buffer_floor > 0.0
                     && ((full_start < cur.start
@@ -283,7 +305,7 @@ impl VirtualList {
                 let exact_stride_pose_fit = self.indexed
                     && self.fill_mode != VirtualFill::Lazy
                     && (!self.known.is_empty() || self.grid_cols > 0)
-                    && self.unmounted_rows_in(full_start, full_end, shown) <= MAX_INSTANT_POSE_ROWS;
+                    && self.fits_instant_pose_window(offset, full_start, full_end, |r| self.row_shown(r, shown));
                 let picked = if cap >= overscan_vp || exact_stride_pose_fit {
                     scroll_fill = false;
                     if exact_stride_pose_fit && !self.exact_heights_in(full_start, full_end) {
@@ -298,7 +320,7 @@ impl VirtualList {
                 self.expand_for_undershoot(offset, false, pad, gap, vp, est, picked)
             }
             SelectBudget::InstantPose(shown) if !pinned => {
-                if self.unmounted_rows_in(full_start, full_end, shown) <= MAX_INSTANT_POSE_ROWS {
+                if self.fits_instant_pose_window(offset, full_start, full_end, |r| self.row_shown(r, shown)) {
                     scroll_fill = false;
                     verify_pose_fill = !self.exact_heights_in(full_start, full_end);
                     (full_start, full_end)
@@ -317,6 +339,7 @@ impl VirtualList {
                 if self.fill_mode != VirtualFill::Lazy
                     && full_end.saturating_sub(full_start) <= MAX_INSTANT_POSE_ROWS
                     && (exact || self.grid_cols > 0)
+                    && self.fits_instant_pose_window(offset, full_start, full_end, |_| false)
                 {
                     instant_unpinned_first = true;
                     verify_pose_fill = !exact;
@@ -397,7 +420,6 @@ impl VirtualList {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn select_viewport_first(
         &self,
         offset: f64,
@@ -413,11 +435,7 @@ impl VirtualList {
     ) -> (usize, usize) {
         let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
         let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
-        let any_visible = !shown.is_empty()
-            && (first..last).any(|r| {
-                let first_k = self.first_windowed_item_of_row(r);
-                first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
-            });
+        let any_visible = !shown.is_empty() && (first..last).any(|r| self.row_shown(r, shown));
         if any_visible && self.fill_mode != VirtualFill::Lazy {
             (full_start, full_end)
         } else {
@@ -556,45 +574,31 @@ impl VirtualList {
         shown: &HashSet<RowKey>,
         budget: f64,
     ) -> (usize, usize) {
-        let row_mounted = |r: usize| {
-            let first_k = self.first_windowed_item_of_row(r);
-            first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
-        };
-        // The viewport's own rows always mount; the overscan takes new rows up to `budget`.
+        // The viewport's own rows always mount; above and below overscan share one `budget`,
+        // expanding the leading scroll direction first. Checking `spent >= budget` before adding
+        // `step` (and `spent + step > budget` once one row is mounted) guarantees >= 1 unmounted
+        // row overall whenever `budget > 0.0` while keeping combined overscan within `budget`.
         let first = self.extents.first_ending_after_with_pad(pad, offset).max(start);
         let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
-        // Checking `spent >= budget` before adding `step` (and `spent + step > budget` once one
-        // unmounted row has been mounted) guarantees >= 1 unmounted row of forward progress per
-        // frame whenever `budget > 0.0`, while stopping before a trailing tall row blows past
-        // the frame budget after an earlier row already spent most of it.
-        let mut spent = 0.0_f64;
-        let mut mounted_new = false;
-        let mut from = first;
-        while from > start {
-            let r = from - 1;
-            if !row_mounted(r) {
-                let step = self.extents.extent_of(r).unwrap_or(est) + gap;
-                if budget <= 0.0 || spent >= budget || (mounted_new && spent + step > budget) {
-                    break;
-                }
-                spent += step;
-                mounted_new = true;
+        let (mut spent, mut mounted_new) = (0.0_f64, false);
+        let mut take = |r: usize| -> bool {
+            if self.row_shown(r, shown) { return true; }
+            let step = self.extents.extent_of(r).unwrap_or(est) + gap;
+            if budget <= 0.0 || spent >= budget || (mounted_new && spent + step > budget) {
+                return false;
             }
-            from = r;
-        }
-        let mut spent = 0.0_f64;
-        let mut mounted_new = false;
-        let mut to = last.min(end);
-        while to < end {
-            if !row_mounted(to) {
-                let step = self.extents.extent_of(to).unwrap_or(est) + gap;
-                if budget <= 0.0 || spent >= budget || (mounted_new && spent + step > budget) {
-                    break;
-                }
-                spent += step;
-                mounted_new = true;
+            spent += step;
+            mounted_new = true;
+            true
+        };
+        let (mut from, mut to) = (first, last.min(end));
+        let order = if self.last_scroll_vel > 0.0 { [true, false] } else { [false, true] };
+        for below in order {
+            if below {
+                while to < end && take(to) { to += 1; }
+            } else {
+                while from > start && take(from - 1) { from -= 1; }
             }
-            to += 1;
         }
         (from, to.max(from))
     }

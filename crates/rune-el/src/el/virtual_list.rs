@@ -335,8 +335,8 @@ impl Mounted {
 /// How far ahead a virtual list keeps rows mounted by default, in viewports either side.
 const OVERSCAN: f32 = 0.75;
 /// Immediate overscan band (in viewports either side) hydrated before deferring the remaining
-/// default tail (`IDLE_OVERSCAN..OVERSCAN`, or `IDLE_OVERSCAN..FAST_SCROLL_OVERSCAN` leading) on
-/// un-overridden lists.
+/// outer tail (`IDLE_OVERSCAN..OVERSCAN`, `IDLE_OVERSCAN..FAST_SCROLL_OVERSCAN` leading, or
+/// explicit `overscan_override > IDLE_OVERSCAN`) on unpinned lists.
 const IDLE_OVERSCAN: f32 = 0.5;
 /// Leading-side overscan (in viewports) for un-overridden lists scrolling faster than
 /// [`FAST_SCROLL_VEL_VP`] viewports per second.
@@ -358,12 +358,13 @@ const EAGER_EDGE: f32 = 0.25;
 const COL_OVERSCAN: f32 = 0.5;
 /// Default horizontal window-move edge (in viewports either side) for 2D column-windowed grids.
 const COL_EDGE: f32 = 0.25;
-/// How much of an index-built list's overscan, in viewports per side, may be new in one commit
-/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or while a deferred
-/// overscan fill (pinned or unpinned) is still completing. Rows past it mount over the next
-/// frames, so a jump or a prepended page doesn't shape it all in one frame.
+/// How much of an index-built list's overscan, in viewports (shared across above and below), may
+/// be new in one commit when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or
+/// while a deferred overscan fill (pinned or unpinned) is still completing. Rows past it mount
+/// over the next frames, so a jump or a prepended page doesn't shape it all in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
-/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when an already
+/// Paced overscan budget, in viewports (shared across above and below), for
+/// [`SelectBudget::Scroll`] when an already
 /// settled list has every visible row covered (`!viewport_uncovered`) and ample buffer ahead:
 /// spreads steady-state proactive lookahead refill across frames (~1–2 rows/frame).
 const INDEXED_PACED_BUDGET: f32 = 0.15;

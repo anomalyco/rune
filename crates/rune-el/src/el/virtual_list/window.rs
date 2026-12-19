@@ -177,11 +177,12 @@ impl VirtualList {
         (clamp(before_vp), clamp(after_vp))
     }
 
-    /// Whether an un-overridden, unpinned, indexed list already covers the viewport plus its
-    /// immediate `IDLE_OVERSCAN` (`0.5` vp) band (clamped to each side's active overscan) so only
-    /// the remaining offscreen overscan tail awaits lazy idle fill.
+    /// Whether an unpinned, indexed list whose active overscan extends past `IDLE_OVERSCAN`
+    /// (`0.5` vp) already covers the viewport plus its immediate `IDLE_OVERSCAN` band (clamped to
+    /// each side's active overscan) so only the remaining offscreen overscan tail awaits lazy idle
+    /// fill. Explicit `overscan_override <= IDLE_OVERSCAN` and pinned lists bypass the idle delay.
     #[doc(hidden)] pub fn idle_overscan_covered(&self, offset: f64, pinned: bool) -> bool {
-        if self.overscan_override.is_some()
+        if self.overscan_override.is_some_and(|(o, _)| o <= IDLE_OVERSCAN)
             || !self.indexed
             || pinned
             || !self.viewport.is_finite()
