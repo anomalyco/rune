@@ -644,6 +644,341 @@ pub(super) struct ResolvedGpos {
     pub(super) active: Vec<u16>,
     pub(super) has_optional_kern: bool,
     pub(super) has_any_kern: bool,
+    pub(super) has_alt_rvrn: bool,
+}
+
+/// Single-glyph `GSUB` initial operation budget (`input_len * 1024 + MAX_LOOKUP_OPS` at
+/// `input_len == 1`, matching `rune_font::ot::shape::ShapePlan::shape_slots`).
+const SINGLE_GLYPH_GSUB_BUDGET: u32 = 1024 + 65_536;
+const MAX_GSUB_NESTING_DEPTH: usize = 64;
+const MAX_GSUB_BUDGET_MEMO: usize = 1024;
+
+fn ctx_nested_ops(
+    lookups: &rune_font::audit::GsubLookupList<'_>,
+    records: SeqLookupArray<'_>,
+    depth: usize,
+    memo: &mut Vec<(u16, u32)>,
+) -> Option<u32> {
+    let mut total = 0_u32;
+    for rec in records.iter() {
+        total = total.checked_add(1)?;
+        let cost = gsub_lookup_max_ops(lookups, rec.lookup_list_index(), depth + 1, memo)?;
+        total = total.checked_add(cost)?;
+        if total >= SINGLE_GLYPH_GSUB_BUDGET {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+/// Conservative upper bound on `GSUB` budget operations consumed by lookup `idx` on a 1-glyph
+/// buffer with empty `OuterContext`. Returns `None` if a `Multiple` substitution could expand the
+/// buffer past 1 glyph, recursion hits `MAX_GSUB_NESTING_DEPTH`, a subtable is malformed, or the
+/// bound reaches `SINGLE_GLYPH_GSUB_BUDGET`.
+fn gsub_lookup_max_ops(
+    lookups: &rune_font::audit::GsubLookupList<'_>,
+    idx: u16,
+    depth: usize,
+    memo: &mut Vec<(u16, u32)>,
+) -> Option<u32> {
+    if depth >= MAX_GSUB_NESTING_DEPTH {
+        return None;
+    }
+    // Safe across depths: a shallower call's bound is an upper bound at any deeper depth (which
+    // can only stop earlier at `MAX_GSUB_NESTING_DEPTH`), and `None` results are never cached.
+    if let Some(&(_, cached)) = memo.iter().find(|&&(k, _)| k == idx) {
+        return Some(cached);
+    }
+    let lookup = lookups.get(usize::from(idx)).ok()?;
+    let mut total = 0_u32;
+    match lookup.subtables().ok()? {
+        // Conservative: an `EmptyExtension` lookup can carry multiple empty subtable entries.
+        SubstitutionSubtables::EmptyExtension => return None,
+        SubstitutionSubtables::Single(subs) => {
+            total = u32::try_from(subs.iter().count()).ok()?;
+        }
+        SubstitutionSubtables::Alternate(subs) => {
+            total = u32::try_from(subs.iter().count()).ok()?;
+        }
+        SubstitutionSubtables::Reverse(subs) => {
+            total = u32::try_from(subs.iter().count()).ok()?;
+        }
+        SubstitutionSubtables::Multiple(_) => return None,
+        SubstitutionSubtables::Ligature(subs) => {
+            for sub in subs.iter() {
+                let mut max_ligs = 0_u32;
+                for lset in sub.ok()?.ligature_sets().iter() {
+                    max_ligs = max_ligs.max(u32::try_from(lset.ok()?.ligatures().len()).ok()?);
+                }
+                total = total.checked_add(1)?.checked_add(max_ligs)?;
+                if total >= SINGLE_GLYPH_GSUB_BUDGET {
+                    return None;
+                }
+            }
+        }
+        SubstitutionSubtables::Contextual(subs) => {
+            for sub in subs.iter() {
+                total = total.checked_add(1)?;
+                let mut sub_max = 0_u32;
+                match sub.ok()? {
+                    SequenceContext::Format1(f1) => {
+                        for rs in f1.seq_rule_sets().iter() {
+                            let Some(rs) = rs.ok()? else { continue };
+                            let mut set_cost = 0_u32;
+                            for rule in rs.seq_rules().iter() {
+                                let rule = rule.ok()?;
+                                set_cost = set_cost.checked_add(1)?;
+                                if rule.input_sequence().is_empty() {
+                                    let nested = ctx_nested_ops(lookups, rule.seq_lookup_records(), depth, memo)?;
+                                    set_cost = set_cost.checked_add(nested)?;
+                                }
+                                if set_cost >= SINGLE_GLYPH_GSUB_BUDGET { return None; }
+                            }
+                            sub_max = sub_max.max(set_cost);
+                        }
+                    }
+                    SequenceContext::Format2(f2) => {
+                        for rs in f2.class_seq_rule_sets().iter() {
+                            let Some(rs) = rs.ok()? else { continue };
+                            let mut set_cost = 0_u32;
+                            for rule in rs.class_seq_rules().iter() {
+                                let rule = rule.ok()?;
+                                set_cost = set_cost.checked_add(1)?;
+                                if rule.input_sequence().is_empty() {
+                                    let nested = ctx_nested_ops(lookups, rule.seq_lookup_records(), depth, memo)?;
+                                    set_cost = set_cost.checked_add(nested)?;
+                                }
+                                if set_cost >= SINGLE_GLYPH_GSUB_BUDGET { return None; }
+                            }
+                            sub_max = sub_max.max(set_cost);
+                        }
+                    }
+                    SequenceContext::Format3(f3) => {
+                        sub_max = 1;
+                        if f3.coverages().len() <= 1 {
+                            sub_max = sub_max.checked_add(ctx_nested_ops(lookups, f3.seq_lookup_records(), depth, memo)?)?;
+                        }
+                    }
+                }
+                total = total.checked_add(sub_max)?;
+                if total >= SINGLE_GLYPH_GSUB_BUDGET {
+                    return None;
+                }
+            }
+        }
+        SubstitutionSubtables::ChainContextual(subs) => {
+            for sub in subs.iter() {
+                total = total.checked_add(1)?;
+                let mut sub_max = 0_u32;
+                match sub.ok()? {
+                    ChainedSequenceContext::Format1(f1) => {
+                        for rs in f1.chained_seq_rule_sets().iter() {
+                            let Some(rs) = rs.ok()? else { continue };
+                            let mut set_cost = 0_u32;
+                            for rule in rs.chained_seq_rules().iter() {
+                                let rule = rule.ok()?;
+                                set_cost = set_cost.checked_add(1)?;
+                                if rule.backtrack_sequence().is_empty()
+                                    && rule.input_sequence().is_empty()
+                                    && rule.lookahead_sequence().is_empty()
+                                {
+                                    let nested = ctx_nested_ops(lookups, rule.seq_lookup_records(), depth, memo)?;
+                                    set_cost = set_cost.checked_add(nested)?;
+                                }
+                                if set_cost >= SINGLE_GLYPH_GSUB_BUDGET { return None; }
+                            }
+                            sub_max = sub_max.max(set_cost);
+                        }
+                    }
+                    ChainedSequenceContext::Format2(f2) => {
+                        for rs in f2.chained_class_seq_rule_sets().iter() {
+                            let Some(rs) = rs.ok()? else { continue };
+                            let mut set_cost = 0_u32;
+                            for rule in rs.chained_class_seq_rules().iter() {
+                                let rule = rule.ok()?;
+                                set_cost = set_cost.checked_add(1)?;
+                                if rule.backtrack_sequence().is_empty()
+                                    && rule.input_sequence().is_empty()
+                                    && rule.lookahead_sequence().is_empty()
+                                {
+                                    let nested = ctx_nested_ops(lookups, rule.seq_lookup_records(), depth, memo)?;
+                                    set_cost = set_cost.checked_add(nested)?;
+                                }
+                                if set_cost >= SINGLE_GLYPH_GSUB_BUDGET { return None; }
+                            }
+                            sub_max = sub_max.max(set_cost);
+                        }
+                    }
+                    ChainedSequenceContext::Format3(f3) => {
+                        sub_max = 1;
+                        if f3.backtrack_coverages().is_empty()
+                            && f3.input_coverages().len() <= 1
+                            && f3.lookahead_coverages().is_empty()
+                        {
+                            sub_max = sub_max.checked_add(ctx_nested_ops(lookups, f3.seq_lookup_records(), depth, memo)?)?;
+                        }
+                    }
+                }
+                total = total.checked_add(sub_max)?;
+                if total >= SINGLE_GLYPH_GSUB_BUDGET {
+                    return None;
+                }
+            }
+        }
+    }
+    if memo.len() >= MAX_GSUB_BUDGET_MEMO {
+        return None;
+    }
+    memo.push((idx, total));
+    Some(total)
+}
+
+/// Encodes `plan`'s exact resolved `GSUB` and `GPOS` lookup schedules into `out` for probe-cache
+/// lookup, returning `Some(has_single_gpos)`. `GSUB` `Ligature` lookups (which cannot match on a
+/// 1-glyph buffer because `apply_ligature` requires `comp_count >= 2`) are omitted only when the
+/// conservative worst-case 1-glyph `GSUB` budget stays strictly below `SINGLE_GLYPH_GSUB_BUDGET`
+/// (and no `Multiple` or `EmptyExtension` lookup is present). Multi-glyph `GPOS` entries are
+/// omitted only when the plan schedules zero `Single`/`Contextual`/`ChainContextual` `GPOS` lookups
+/// (so skipping them cannot affect any subsequent `GPOS` lookup's budget).
+pub(super) fn collect_plan_probe_key(
+    plan: &rune_font::ShapePlan,
+    gsub: Option<&Gsub<'_>>,
+    gpos: Option<&Gpos<'_>>,
+    out: &mut Vec<u64>,
+) -> Option<bool> {
+    out.clear();
+    let gs_lookups = match gsub {
+        Some(gs) => Some(gs.lookup_list().ok()?),
+        None => None,
+    };
+    let mut gsub_budget_safe = true;
+    if let Some(lookups) = gs_lookups.as_ref() {
+        let mut memo = Vec::new();
+        let mut total = 0_u32;
+        for (idx, _, _, _, _) in plan.gsub_plan_entries() {
+            let Some(cost) = gsub_lookup_max_ops(lookups, idx, 0, &mut memo) else {
+                gsub_budget_safe = false;
+                break;
+            };
+            match total.checked_add(cost) {
+                Some(next) if next < SINGLE_GLYPH_GSUB_BUDGET => total = next,
+                _ => {
+                    gsub_budget_safe = false;
+                    break;
+                }
+            }
+        }
+    }
+    out.push(u64::from(plan.has_rphf()));
+    let gsub_count_pos = out.len();
+    out.push(0);
+    let mut kept_gsub = 0_u64;
+    for (idx, value, mask, feat_mask, flags) in plan.gsub_plan_entries() {
+        if gsub_budget_safe && let Some(lookups) = gs_lookups.as_ref() {
+            let lk = lookups.get(usize::from(idx)).ok()?;
+            if matches!(lk.subtables().ok()?, SubstitutionSubtables::Ligature(_)) {
+                continue;
+            }
+        }
+        out.push(u64::from(idx) | (u64::from(flags) << 16) | (u64::from(value) << 32));
+        out.push(u64::from(mask));
+        out.push(feat_mask);
+        kept_gsub += 1;
+    }
+    out[gsub_count_pos] = kept_gsub;
+
+    let gp_lookups = match gpos {
+        Some(gp) => Some(gp.lookup_list().ok()?),
+        None => None,
+    };
+    let mut has_single_gpos = false;
+    if let Some(lookups) = gp_lookups.as_ref() {
+        for (idx, _, _, _, _) in plan.gpos_plan_entries() {
+            let lk = lookups.get(usize::from(idx)).ok()?;
+            if matches!(
+                lk.subtables().ok()?,
+                PositionSubtables::Single(_)
+                    | PositionSubtables::Contextual(_)
+                    | PositionSubtables::ChainContextual(_)
+            ) {
+                has_single_gpos = true;
+                break;
+            }
+        }
+    }
+    let gpos_count_pos = out.len();
+    out.push(0);
+    if has_single_gpos {
+        let mut kept_gpos = 0_u64;
+        for (idx, value, mask, feat_mask, flags) in plan.gpos_plan_entries() {
+            out.push(u64::from(idx) | (u64::from(flags) << 16) | (u64::from(value) << 32));
+            out.push(u64::from(mask));
+            out.push(feat_mask);
+            kept_gpos += 1;
+        }
+        out[gpos_count_pos] = kept_gpos;
+    }
+    Some(has_single_gpos)
+}
+
+/// Returns the mask of audited bytes whose single-glyph `slot_gid` is touched by any active
+/// `SinglePos`, `Contextual`, or `ChainContextual` `GPOS` subtable (so a cached probe must
+/// re-shape those slots when variation coordinates change).
+pub(super) fn probe_gpos_reprobe_mask(
+    gpos: &Gpos<'_>,
+    active: &[u16],
+    slot_gid: &[GlyphId; TOTAL_SLOTS],
+) -> Option<u128> {
+    if active.is_empty() {
+        return Some(0);
+    }
+    let lookups = gpos.lookup_list().ok()?;
+    let sets: [[GlyphId; 1]; TOTAL_SLOTS] = std::array::from_fn(|s| [slot_gid[s]]);
+    let gidx = GlyphIndex::from_sets(&sets, slot_to_byte);
+    let mut mask = 0_u128;
+    for &idx in active {
+        let lookup = lookups.get(usize::from(idx)).ok()?;
+        match lookup.subtables().ok()? {
+            PositionSubtables::Single(subs) => {
+                for sub in subs.iter() {
+                    let sub = sub.ok()?;
+                    for (s, &g) in slot_gid.iter().enumerate() {
+                        if sub.get(g).ok()?.is_some() {
+                            mask |= 1_u128 << slot_to_byte(s);
+                        }
+                    }
+                }
+            }
+            PositionSubtables::Contextual(subs) => {
+                for sub in subs.iter() {
+                    let cov = match sub.ok()? {
+                        SequenceContext::Format1(f) => f.coverage(),
+                        SequenceContext::Format2(f) => f.coverage(),
+                        SequenceContext::Format3(f) => match f.coverages().iter().next() {
+                            Some(c) => c.ok()?,
+                            None => continue,
+                        },
+                    };
+                    mask |= gidx.covered_mask(&cov, ALL_AUDITED_MASK);
+                }
+            }
+            PositionSubtables::ChainContextual(subs) => {
+                for sub in subs.iter() {
+                    let cov = match sub.ok()? {
+                        ChainedSequenceContext::Format1(f) => f.coverage(),
+                        ChainedSequenceContext::Format2(f) => f.coverage(),
+                        ChainedSequenceContext::Format3(f) => match f.input_coverages().iter().next() {
+                            Some(c) => c.ok()?,
+                            None => continue,
+                        },
+                    };
+                    mask |= gidx.covered_mask(&cov, ALL_AUDITED_MASK);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(mask)
 }
 
 pub(super) fn resolve_gpos_active(
@@ -653,7 +988,7 @@ pub(super) fn resolve_gpos_active(
 ) -> Option<ResolvedGpos> {
     if gpos.has_feature_variations() { return None; }
     let Some(script) = select_latin(&gpos.script_list().ok()?)? else {
-        return Some(ResolvedGpos { active: Vec::new(), has_optional_kern: false, has_any_kern: false });
+        return Some(ResolvedGpos { active: Vec::new(), has_optional_kern: false, has_any_kern: false, has_alt_rvrn: false });
     };
     let (fl, lookups) = (gpos.feature_list().ok()?, gpos.lookup_list().ok()?);
     let dflt = match select_default_lang_sys(&script)? {
@@ -667,12 +1002,14 @@ pub(super) fn resolve_gpos_active(
     let is_pair = |idx: u16| -> Option<bool> { Some(matches!(lookups.get(usize::from(idx)).ok()?.subtables().ok()?, PositionSubtables::Pair(_))) };
     let mut active = dflt.lookups.clone();
     let mut has_any_kern = dflt.has_any_kern;
+    let mut has_alt_rvrn = false;
     if has_language && script.lang_sys_count() > 0 {
         let mut dflt_pair = Vec::new();
         for &i in &dflt.lookups { if is_pair(i)? { dflt_pair.push(i); } }
         let mut check_alt = |ls: &LangSys<'_>| -> Option<()> {
             let res = lang_sys_lookups(ls, &fl, active_tags)?;
             has_any_kern |= res.has_any_kern;
+            has_alt_rvrn |= res.has_rvrn_lookups;
             if res.has_optional_kern != dflt.has_optional_kern { return None; }
             let mut ls_pair = Vec::new();
             for &i in &res.lookups { if is_pair(i)? { ls_pair.push(i); } else { active.push(i); } }
@@ -684,7 +1021,7 @@ pub(super) fn resolve_gpos_active(
         rune_core::sort::small_sort_unstable_by(&mut active, |a, b| a < b);
         active.dedup();
     }
-    Some(ResolvedGpos { active, has_optional_kern: dflt.has_optional_kern, has_any_kern })
+    Some(ResolvedGpos { active, has_optional_kern: dflt.has_optional_kern, has_any_kern, has_alt_rvrn })
 }
 
 #[allow(clippy::too_many_arguments)]

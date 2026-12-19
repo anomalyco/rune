@@ -340,15 +340,57 @@ impl GposSnapshot {
     }
 }
 
-/// Bounded per-`Shaper` MRU cache of variation-invariant `GSUB` and `GPOS` audit results.
+struct ProbeKey {
+    hash: u64,
+    blob_id: u64,
+    face_index: u32,
+    words: Box<[u64]>,
+}
+
+impl ProbeKey {
+    fn hash_of(blob_id: u64, face_index: u32, words: &[u64]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        h = fnv_mix(h, blob_id);
+        h = fnv_mix(h, u64::from(face_index));
+        h = fnv_mix(h, words.len() as u64);
+        for &w in words {
+            h = fnv_mix(h, w);
+        }
+        h
+    }
+
+    fn matches(&self, hash: u64, blob_id: u64, face_index: u32, words: &[u64]) -> bool {
+        self.hash == hash && self.blob_id == blob_id && self.face_index == face_index && &*self.words == words
+    }
+
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.words)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ProbeSnapshot {
+    pub init_eligible: u128,
+    pub reprobe_mask: u128,
+    pub cmap_gids: [GlyphId; ASCII_COUNT],
+    pub slot_gid: [GlyphId; TOTAL_SLOTS],
+    pub glyph_id: [u16; ASCII_COUNT],
+}
+
+/// Bounded per-`Shaper` MRU cache of variation-invariant `GSUB`/`GPOS` audit results and
+/// single-glyph ASCII probe snapshots.
 pub(crate) struct FaceAuditCache {
     gsub: Vec<(GsubKey, Option<GsubSnapshot>)>,
     gpos: Vec<(GposKey, Option<GposSnapshot>)>,
+    probes: Vec<(ProbeKey, ProbeSnapshot)>,
+    pub(super) probe_scratch: Vec<u64>,
     dirty: bool,
     #[cfg(test)]
     pub(crate) gsub_hits: usize,
     #[cfg(test)]
     pub(crate) gpos_hits: usize,
+    #[cfg(test)]
+    pub(crate) probe_hits: usize,
 }
 
 impl Default for FaceAuditCache {
@@ -362,24 +404,36 @@ impl FaceAuditCache {
         Self {
             gsub: Vec::new(),
             gpos: Vec::new(),
+            probes: Vec::new(),
+            probe_scratch: Vec::new(),
             dirty: false,
             #[cfg(test)]
             gsub_hits: 0,
             #[cfg(test)]
             gpos_hits: 0,
+            #[cfg(test)]
+            probe_hits: 0,
         }
     }
 
     pub(crate) fn clear(&mut self) {
         if !self.gsub.is_empty()
             || !self.gpos.is_empty()
+            || !self.probes.is_empty()
+            || !self.probe_scratch.is_empty()
             || self.gsub.capacity() > 0
             || self.gpos.capacity() > 0
+            || self.probes.capacity() > 0
+            || self.probe_scratch.capacity() > 0
         {
             self.gsub.clear();
             self.gsub.shrink_to_fit();
             self.gpos.clear();
             self.gpos.shrink_to_fit();
+            self.probes.clear();
+            self.probes.shrink_to_fit();
+            self.probe_scratch.clear();
+            self.probe_scratch.shrink_to_fit();
             self.dirty = true;
         }
     }
@@ -404,7 +458,43 @@ impl FaceAuditCache {
                 .iter()
                 .map(|(k, v)| k.heap_bytes() + v.as_ref().map_or(0, GposSnapshot::heap_bytes))
                 .sum::<usize>();
-        gsub_b + gpos_b
+        let probes_b: usize = self.probes.capacity()
+            * std::mem::size_of::<(ProbeKey, ProbeSnapshot)>()
+            + self.probes.iter().map(|(k, _)| k.heap_bytes()).sum::<usize>()
+            + self.probe_scratch.capacity() * std::mem::size_of::<u64>();
+        gsub_b + gpos_b + probes_b
+    }
+
+    pub(super) fn get_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64]) -> Option<ProbeSnapshot> {
+        let hash = ProbeKey::hash_of(blob_id, face_index, words);
+        let pos = self.probes.iter().position(|(k, _)| k.matches(hash, blob_id, face_index, words))?;
+        if pos > 0 {
+            self.probes[..=pos].rotate_right(1);
+        }
+        #[cfg(test)]
+        {
+            self.probe_hits += 1;
+        }
+        Some(self.probes[0].1)
+    }
+
+    pub(super) fn insert_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64], snap: ProbeSnapshot) {
+        let hash = ProbeKey::hash_of(blob_id, face_index, words);
+        if let Some(pos) = self.probes.iter().position(|(k, _)| k.matches(hash, blob_id, face_index, words)) {
+            self.probes.remove(pos);
+        } else if self.probes.len() >= MAX_ENTRIES {
+            self.probes.pop();
+        }
+        self.probes.insert(0, (ProbeKey { hash, blob_id, face_index, words: words.to_vec().into_boxed_slice() }, snap));
+        self.dirty = true;
+    }
+
+    #[inline]
+    pub(super) fn restore_probe_scratch(&mut self, scratch: Vec<u64>, prev_cap: usize) {
+        if scratch.capacity() != prev_cap {
+            self.dirty = true;
+        }
+        self.probe_scratch = scratch;
     }
 
     #[allow(clippy::too_many_arguments)]

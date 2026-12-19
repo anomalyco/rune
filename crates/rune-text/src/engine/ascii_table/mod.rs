@@ -569,6 +569,20 @@ impl AsciiShapeTable {
     }
 }
 
+/// Matches `rune_font::be::round_f32_to_i32` (ties away from zero, saturating on overflow).
+#[inline]
+fn round_font_f32_to_i32(x: f32) -> i32 {
+    if !x.is_finite() {
+        0
+    } else if x >= 2_147_483_520.0 {
+        i32::MAX
+    } else if x <= -2_147_483_648.0 {
+        i32::MIN
+    } else {
+        x.round() as i32
+    }
+}
+
 fn build_gpos_var<'a>(
     font: &FontRef<'a>,
     item_var_store: Option<rune_font::ItemVariationStore<'a>>,
@@ -617,26 +631,55 @@ fn build_inner(
     let item_var_store = gdef.and_then(|g| g.item_var_store());
     let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
 
-    let charmap = font.cmap().ok();
+    let coords = harf_shaper.coords();
+    let has_nonzero_coords = coords.iter().any(|c| c.to_raw() != 0);
+    let hmtx = font.hmtx().ok();
+    let hvar = if has_nonzero_coords { font.hvar().ok().flatten() } else { None };
+    let metrics_direct = hmtx.is_some() && (!has_nonzero_coords || hvar.is_some());
+    let active_tags = audit::active_feature_tags(features);
+    let gsub = Gsub::from_font(&font).ok()?;
+    let gsub_active = match gsub.as_ref() {
+        Some(gr) => audit::resolve_gsub_active(gr, &active_tags, language.is_some())?,
+        None => Vec::new(),
+    };
+    let gpos = Gpos::from_font(&font).ok()?;
+    let gpos_resolved = match gpos.as_ref() {
+        Some(gr) => Some(audit::resolve_gpos_active(gr, &active_tags, language.is_some())?),
+        None => None,
+    };
+    let gpos_has_alt_rvrn = gpos_resolved.as_ref().is_some_and(|r| r.has_alt_rvrn);
+    let can_cache_probe = metrics_direct
+        && !gpos_has_alt_rvrn
+        && (gdef.is_some() || gpos.is_some())
+        && shaper_plan.matches_single_glyph_plan(tags::LATN, Direction::LeftToRight, features);
+    let mut probe_key: Option<(Vec<u64>, usize, bool)> = None;
+    let cached_probe = if can_cache_probe && let Some((blob_id, cache)) = audit_cache.as_mut() {
+        let mut scratch = std::mem::take(&mut cache.probe_scratch);
+        let prev_cap = scratch.capacity();
+        let Some(has_single_gpos) = audit::collect_plan_probe_key(shaper_plan, gsub.as_ref(), gpos.as_ref(), &mut scratch) else {
+            cache.restore_probe_scratch(scratch, prev_cap);
+            return None;
+        };
+        let hit = cache.get_probe(*blob_id, font_index, &scratch);
+        if hit.is_some() {
+            cache.restore_probe_scratch(scratch, prev_cap);
+        } else {
+            probe_key = Some((scratch, prev_cap, has_single_gpos));
+        }
+        hit
+    } else {
+        None
+    };
+
     let mut glyph_id = [0_u16; ASCII_COUNT];
     let mut base_x_advance = [0_i32; ASCII_COUNT];
     let mut cmap_gids = [GlyphId::NOTDEF; ASCII_COUNT];
     let mut slot_gid = [GlyphId::NOTDEF; TOTAL_SLOTS];
     let mut reachable: Vec<Vec<GlyphId>> = vec![Vec::new(); TOTAL_SLOTS];
     let mut st = audit::AuditState::new();
+    let mut probe_mismatch_mask = 0_u128;
 
-    for slot in 0..TOTAL_SLOTS {
-        let byte = slot_to_byte(slot);
-        let cmap_gid = charmap
-            .as_ref()
-            .and_then(|c| c.map(char::from(byte)))
-            .unwrap_or(GlyphId::NOTDEF);
-        if slot < ASCII_COUNT {
-            cmap_gids[slot] = cmap_gid;
-        }
-        slot_gid[slot] = cmap_gid;
-        reachable[slot].push(cmap_gid);
-
+    let probe_one = |byte: u8, cmap_gid: GlyphId, buffer: &mut UnicodeBuffer| -> Option<(GlyphId, i32)> {
         let mut probe = std::mem::take(buffer);
         probe.clear();
         probe.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
@@ -646,43 +689,139 @@ fn build_inner(
         if let Some(&lang) = language {
             probe.set_language(lang);
         }
-        let gbuf = harf_shaper.shape(
-            probe,
-            ShapeOptions::new()
-                .plan(Some(shaper_plan))
-                .features(features),
-        );
+        let gbuf = harf_shaper.shape(probe, ShapeOptions::new().plan(Some(shaper_plan)).features(features));
         let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
-        if infos.len() == 1
+        let out = if infos.len() == 1
             && positions.len() == 1
             && let Ok(gid16) = u16::try_from(infos[0].glyph_id)
         {
             let (sg, pos) = (GlyphId::new(gid16), positions[0]);
-            if pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 && !is_mark(cmap_gid) && !is_mark(sg) {
+            (pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 && !is_mark(cmap_gid) && !is_mark(sg))
+                .then_some((sg, pos.x_advance))
+        } else {
+            None
+        };
+        *buffer = gbuf.clear();
+        out
+    };
+    let direct_adv = |hmtx_ref: &rune_font::Hmtx<'_>, sg: GlyphId| -> i32 {
+        let base = i32::from(hmtx_ref.advance(sg).unwrap_or(0));
+        let delta = hvar.map_or(0, |h| round_font_f32_to_i32(h.advance_delta(sg, coords)));
+        round_font_f32_to_i32(base.saturating_add(delta) as f32)
+    };
+
+    if let (Some(snap), Some(hmtx_ref)) = (cached_probe, hmtx.as_ref()) {
+        cmap_gids = snap.cmap_gids;
+        slot_gid = snap.slot_gid;
+        glyph_id = snap.glyph_id;
+        st.eligible = snap.init_eligible & !snap.reprobe_mask;
+        let charmap = (snap.reprobe_mask != 0).then(|| font.cmap().ok()).flatten();
+        for slot in 0..TOTAL_SLOTS {
+            let byte = slot_to_byte(slot);
+            if has_byte(snap.reprobe_mask, byte) {
+                let cg = if slot < ASCII_COUNT {
+                    cmap_gids[slot]
+                } else {
+                    charmap.as_ref().and_then(|c| c.map(char::from(byte))).unwrap_or(GlyphId::NOTDEF)
+                };
+                slot_gid[slot] = cg;
+                reachable[slot].push(cg);
+                if let Some((sg, adv)) = probe_one(byte, cg, buffer) {
+                    st.eligible |= 1_u128 << byte;
+                    slot_gid[slot] = sg;
+                    if slot < ASCII_COUNT {
+                        glyph_id[slot] = sg.0;
+                        base_x_advance[slot] = adv;
+                    }
+                    if sg != cg {
+                        reachable[slot].push(sg);
+                    }
+                } else if slot < ASCII_COUNT {
+                    glyph_id[slot] = 0;
+                    base_x_advance[slot] = 0;
+                }
+            } else {
+                let sg = slot_gid[slot];
+                if slot < ASCII_COUNT {
+                    let cg = cmap_gids[slot];
+                    reachable[slot].push(cg);
+                    if has_byte(st.eligible, byte) {
+                        if sg != cg {
+                            reachable[slot].push(sg);
+                        }
+                        base_x_advance[slot] = direct_adv(hmtx_ref, sg);
+                    }
+                } else {
+                    reachable[slot].push(sg);
+                }
+            }
+        }
+    } else {
+        let charmap = font.cmap().ok();
+        for slot in 0..TOTAL_SLOTS {
+            let byte = slot_to_byte(slot);
+            let cmap_gid = charmap
+                .as_ref()
+                .and_then(|c| c.map(char::from(byte)))
+                .unwrap_or(GlyphId::NOTDEF);
+            if slot < ASCII_COUNT {
+                cmap_gids[slot] = cmap_gid;
+            }
+            slot_gid[slot] = cmap_gid;
+            reachable[slot].push(cmap_gid);
+            if let Some((sg, adv)) = probe_one(byte, cmap_gid, buffer) {
                 st.eligible |= 1_u128 << byte;
                 slot_gid[slot] = sg;
                 if slot < ASCII_COUNT {
-                    glyph_id[slot] = gid16;
-                    base_x_advance[slot] = pos.x_advance;
+                    glyph_id[slot] = sg.0;
+                    base_x_advance[slot] = adv;
+                    if can_cache_probe && let Some(hmtx_ref) = hmtx.as_ref() && direct_adv(hmtx_ref, sg) != adv {
+                        probe_mismatch_mask |= 1_u128 << byte;
+                    }
+                } else if sg != cmap_gid {
+                    probe_mismatch_mask |= 1_u128 << byte;
                 }
                 if sg != cmap_gid {
                     reachable[slot].push(sg);
                 }
             }
         }
-        *buffer = gbuf.clear();
+    }
+    let probe_init_eligible = st.eligible;
+    if let (Some((scratch, prev_cap, has_single_gpos)), Some((blob_id, cache))) = (probe_key.take(), audit_cache.as_mut()) {
+        if (probe_init_eligible & PRINTABLE_MASK).count_ones() >= MIN_ELIGIBLE_PRINTABLE {
+            let gpos_mask = if has_single_gpos && let Some(gr) = gpos.as_ref() {
+                let mut plan_gpos: Vec<u16> = shaper_plan.gpos_plan_entries().map(|e| e.0).collect();
+                rune_core::sort::small_sort_unstable_by(&mut plan_gpos, |a, b| a < b);
+                plan_gpos.dedup();
+                audit::probe_gpos_reprobe_mask(gr, &plan_gpos, &slot_gid).unwrap_or(ALL_AUDITED_MASK)
+            } else {
+                0
+            };
+            // Also re-probe initially ineligible slots so a GSUB-substituted glyph rejected for a
+            // variable nonzero GPOS offset at one weight is not permanently hidden at another weight.
+            let ineligible_mask = ALL_AUDITED_MASK & !probe_init_eligible;
+            cache.insert_probe(
+                *blob_id,
+                font_index,
+                &scratch,
+                face_cache::ProbeSnapshot {
+                    init_eligible: probe_init_eligible,
+                    reprobe_mask: probe_mismatch_mask | gpos_mask | ineligible_mask,
+                    cmap_gids,
+                    slot_gid,
+                    glyph_id,
+                },
+            );
+        }
+        cache.restore_probe_scratch(scratch, prev_cap);
     }
     if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
 
-    let active_tags = audit::active_feature_tags(features);
-    let coords = harf_shaper.coords();
-    let has_nonzero_coords = coords.iter().any(|c| c.to_raw() != 0);
-
-    let gsub = Gsub::from_font(&font).ok()?;
     if let Some(gsub_ref) = gsub.as_ref() {
-        let active = audit::resolve_gsub_active(gsub_ref, &active_tags, language.is_some())?;
+        let active = gsub_active;
         if !active.is_empty() {
             let init_eligible = st.eligible;
             let hit = match audit_cache.as_mut() {
@@ -719,9 +858,7 @@ fn build_inner(
     }
 
     let gpos_var = build_gpos_var(&font, item_var_store, coords);
-    let gpos = Gpos::from_font(&font).ok()?;
-    let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos_ref) = gpos.as_ref() {
-        let resolved = audit::resolve_gpos_active(gpos_ref, &active_tags, language.is_some())?;
+    let (has_opt_gpos_kern, has_any_gpos_kern) = if let (Some(gpos_ref), Some(resolved)) = (gpos.as_ref(), gpos_resolved) {
         if !resolved.active.is_empty() {
             let var_mode = if !gpos_var.has_nonzero_coords {
                 0_u8

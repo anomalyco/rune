@@ -735,7 +735,7 @@ fn cached_face_audit_matches_uncached_across_weights_and_features() {
             ],
         );
         let shaper = data.shaper(&font).instance(Some(&inst)).build();
-        for &feats in &feature_sets {
+        for (fi, &feats) in feature_sets.iter().enumerate() {
             let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, feats)
                 .expect("plan");
             let (uncached, b1) = AsciiShapeTable::build_deferred(
@@ -757,14 +757,27 @@ fn cached_face_audit_matches_uncached_across_weights_and_features() {
             assert_eq!(c.fallback_next_mask, u.fallback_next_mask);
             assert_eq!(c.segment_guard(), u.segment_guard());
             assert_eq!(c.segment_pad, u.segment_pad);
+            assert_eq!(c.glyph_id, u.glyph_id, "glyph_id mismatch wght={wght}");
+            assert_eq!(c.base_x_advance, u.base_x_advance, "base_x_advance mismatch wght={wght}");
             assert_eq!(c.heap_bytes(), u.heap_bytes());
             for s1 in 0..super::ASCII_COUNT {
                 assert_eq!(c.kern_row(s1), u.kern_row(s1), "kern_row mismatch wght={wght} s1={s1}");
+            }
+            if wght == 400.0 {
+                match fi {
+                    0 => assert_eq!(cache.probe_hits, 0, "initial empty features must miss probe cache"),
+                    1 => assert_eq!(cache.probe_hits, 1, "liga/clig/dlig/hlig=0 must share probe entry with []"),
+                    2 => assert_eq!(cache.probe_hits, 1, "tnum=1 must miss and not collide with []"),
+                    3 => assert_eq!(cache.probe_hits, 2, "liga..hlig=0 + tnum=1 must share probe entry with tnum=1"),
+                    4 => assert_eq!(cache.probe_hits, 2, "cv05=1 must not collide with [] or tnum=1"),
+                    _ => {}
+                }
             }
         }
     }
     assert!(cache.gsub_hits >= 15, "expected GSUB cache hits across weights, got {}", cache.gsub_hits);
     assert!(cache.gpos_hits >= 15, "expected GPOS cache hits across weights/features, got {}", cache.gpos_hits);
+    assert!(cache.probe_hits >= 15, "expected probe cache hits across weights/features, got {}", cache.probe_hits);
     assert!(cache.heap_bytes() > 0);
     assert!(cache.take_dirty());
     cache.clear();
