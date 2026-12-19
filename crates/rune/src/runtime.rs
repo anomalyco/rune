@@ -4171,6 +4171,8 @@ pub mod types {
     pub use rune_runtime::runtime::types::TitlebarAction;
     #[allow(unused_imports)]
     pub use rune_runtime::runtime::types::*;
+    #[path = "types/topo_tests.rs"]
+    mod topo_tests;
     #[path = "width_hold_tests.rs"]
     mod width_hold_tests;
     #[doc(hidden)]

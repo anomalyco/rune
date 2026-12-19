@@ -1,6 +1,7 @@
 //! Retained node tree, id/key lookup tables, and per-commit node capability flags.
 
 #[doc(hidden)] pub mod gauges;
+mod topo;
 #[doc(hidden)] pub use gauges::sync_tracked_slab_gauge;
 
 use super::*;
@@ -177,6 +178,12 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     #[doc(hidden)] pub exit_slots: HashMap<NodeId, NodeId>,
     /// Dense root-space `[x0, y0]` origins parallel to `nodes` (`8 B/node`, not ping-ponged).
     #[doc(hidden)] pub root_origins: Vec<[f32; 2]>,
+    /// Intrusive first/last-child and sibling links parallel to `nodes` (`16 B/node`).
+    #[doc(hidden)] pub topo: Vec<SlotTopo>,
+    /// `nodes_gen` for which `topo` was last synchronized (`0` matches an empty initial tree).
+    topo_gen: u64,
+    /// Present-node prefix length (`0..present_len` present, `present_len..nodes.len()` exiting).
+    #[doc(hidden)] pub present_len: usize,
     /// Sparse parent-space `local` overrides (0 B when empty; gated by `HAS_LOCAL_OVERRIDE`).
     #[doc(hidden)] pub local_overrides: HashMap<NodeId, MRect>,
     /// Resolved `BoxLayout` snapshots for exiting nodes (0 B when empty; gated by `EXITING`).
@@ -376,6 +383,9 @@ impl TreeState {
             input_indices: InputIndices::default(),
             exit_slots: HashMap::default(),
             root_origins: Vec::new(),
+            topo: Vec::new(),
+            topo_gen: 0,
+            present_len: 0,
             local_overrides: HashMap::default(),
             exiting_boxes: HashMap::default(),
             hidden_boxes: Vec::new(),

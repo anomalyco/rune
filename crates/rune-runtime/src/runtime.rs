@@ -303,7 +303,7 @@ pub use pick::{Pick, Picked};
 #[doc(hidden)] pub use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 #[doc(hidden)] pub use rect::intersect;
 use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
-#[doc(hidden)] pub use types::{AnimSource, Node};
+#[doc(hidden)] pub use types::{AnimSource, Node, NodeSlot};
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use types::NodeKey;
 #[cfg(any(test, feature = "test-helpers"))]

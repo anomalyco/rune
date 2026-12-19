@@ -426,7 +426,7 @@ impl RuntimeCore {
         if !self.tree.hidden_boxes.is_empty() {
             self.tree.hidden_boxes = Vec::new();
         }
-        self.tree.nodes = nodes;
+        self.tree.nodes = nodes; self.tree.sync_topo_after_commit(present_len, prev_nodes_gen, same_id_topo);
         self.tree.node_index.mark_synced(self.tree.nodes.len());
         self.tree.node_index.clear_solve_meta();
         let final_geom = self.tree.geom(&taffy);

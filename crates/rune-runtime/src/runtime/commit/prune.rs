@@ -658,7 +658,7 @@ impl RuntimeCore {
             self.commit.memo_reuse.on_prune(&remap);
             self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
         }
-        self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len());
+        self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len()); self.tree.sync_topo_with_present(self.commit.memo.present_len);
         if tail_only {
             debug_assert!(self.tree.node_index.is_synced_len(self.tree.nodes.len()));
         }
