@@ -2854,6 +2854,8 @@ pub mod paint {
                 pub use rune_runtime_paint::runtime::paint::keep::cycle::quiet::*;
                 #[path = "paint/cycle_quiet_tests.rs"]
                 mod quiet_tests;
+                #[path = "paint/cycle/quiet_track_offset_tests.rs"]
+                mod quiet_track_offset_tests;
                 #[path = "paint/cycle/unchanged_leak_tests.rs"]
                 mod unchanged_leak_tests;
             }

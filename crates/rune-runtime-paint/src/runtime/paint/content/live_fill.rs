@@ -133,7 +133,10 @@ fn presented_non_fill_hash(p: &rune_motion::Presented) -> u64 {
     retained_keep::bits(&mut h, &p.mask.inset.0);
     retained_keep::bits(&mut h, &p.mask.feather.0);
     h.write_u8(u8::from(p.in_flow));
-    h.write_u32(p.flags);
+    // `Scene::present_dirty` emits `ANIMATED` for a leaf-only `scene.set(P_FILL)` versus
+    // `ANCESTOR_ANIMATED` (or `0`) on a dirty-parent frame; callers also gate
+    // `scene.exact_rest(node_id).is_none()` so `build.rs` keeps `rest == None` across that flip.
+    h.write_u32(p.flags & !(rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED));
     h.finish()
 }
 
@@ -183,6 +186,9 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             || !retained_keep::scan::static_ok_ignoring_live(n)
             || !has_only_direct_fill_bindings(n)
         {
+            return;
+        }
+        if self.scene.exact_rest(node_id).is_some() {
             return;
         }
         let Some(presented) = self.scene.presented(node_id).filter(|pr| {
@@ -393,6 +399,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 || in_cached_subtree
                 || retained_keep::scan::own_key(self, i) != slot.own
                 || self.scene.store().is_animating(node_id, P_FILL)
+                || self.scene.exact_rest(node_id).is_some()
                 || !self.scene.presented(node_id).is_some_and(|p| {
                     p.phase == rune_motion::Phase::Present
                         && p.blur == 0.0

@@ -552,18 +552,18 @@ impl RuntimeCore {
         let committed = self.commit.commits != commits0;
         hooks::paint::sync_app_drag_preview(self, app, committed);
         let instant_scroll = tx.commit.snaps() || self.settled;
-        let frame_no_commit = !ran
+        let base_no_commit = !ran
             && !handler_ran
             && !interaction_changed
             && !drag_cancelled
             && !ran_layout
             && !read_moved
             && !spell_marked
-            && !live_animating
             && !live_size.relaid_out
             && !live_size.layout_reads_moved
             && !self.settled
             && self.commit.commits == commits0;
+        let frame_no_commit = base_no_commit && !live_animating;
         let frame_quiet = frame_no_commit && !live_mutated && !self.live_pending();
         let frame_pixels_candidate = frame_no_commit && !live_mutated;
         let frame_active_shape_candidate = frame_no_commit
@@ -584,6 +584,15 @@ impl RuntimeCore {
             && !self.frame.live_size_springs
             && self.frame.live_size_patches.is_empty()
             && self.frame.live_text_reflows.is_empty();
+        self.frame.frame_quiet_track_live_candidate = base_no_commit
+            && (live_animating || live_mutated)
+            && self.frame.last_latch_only_quiet_tracks
+            && !self.frame.live.waker().visible_pending()
+            && !self.tree.has_live_pixels
+            && !self.tree.has_pixel_aspect
+            && !self.frame.live_size_springs
+            && self.frame.live_size_patches.is_empty()
+            && self.frame.live_text_reflows.is_empty();
         hooks::paint::set_frame_candidates(
             &mut self.paint,
             frame_quiet,
@@ -601,6 +610,9 @@ impl RuntimeCore {
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
         self.frame.frame_direct_fill_candidate = false;
         self.frame.last_latch_direct_fills.clear();
+        self.frame.frame_quiet_track_live_candidate = false;
+        self.frame.last_latch_only_quiet_tracks = false;
+        self.frame.last_latch_quiet_tracks.clear();
         hooks::paint::set_frame_candidates(&mut self.paint, false, false, false);
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true, true);

@@ -448,8 +448,7 @@ impl RuntimeCore {
                 .caret_blink
                 .tick_if_due(self.clock, self.host.system_caret_blink);
         }
-        let motion_clean = manual == 0.0
-            && !out_animating
+        let motion_clean_base = manual == 0.0
             && !exited
             && !completions_queued
             && !gate_flipped
@@ -474,7 +473,7 @@ impl RuntimeCore {
             self.invalidate_resident_cache_idle_cold();
         }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
-            self.try_skip_idle_build(motion_clean)
+            self.try_skip_idle_build(motion_clean_base && !out_animating, motion_clean_base && out_animating)
         {
             return self.handle_idle_build_skip_wakes_cold(animating, hold_wake, chrome_hold_wake);
         }

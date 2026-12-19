@@ -120,6 +120,7 @@ impl RuntimeCore {
         allow_slide_moved: bool,
         allow_caret_pulse: bool,
         allow_tooltip_fade: bool,
+        allow_tracks: bool,
     ) -> bool {
         let interaction_active = self.pointer.pos.is_some()
             || self.kbd.focus.keyboard()
@@ -145,14 +146,14 @@ impl RuntimeCore {
                 .motion
                 .launches()
                 .placeholder_fading(self.t, self.reduced_motion)
-            && !self.scene.store().running()
+            && (allow_tracks || !self.scene.store().running())
             && self.scene.exiting().is_empty()
             && !self.tree.text_fill_due(&self.paint.text_rows)
             && !self.has_pull_video_surface()
             && hooks::paint::idle_fast_base_eligible(
                 &self.paint,
                 !self.pointer.hover_dirty
-                    && !self.scene.store().running()
+                    && (allow_tracks || !self.scene.store().running())
                     && self.frame.queue.is_empty(),
             )
             && !self.paint.videos_active()
@@ -221,7 +222,7 @@ impl RuntimeCore {
                             .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
             }
         };
-        self.idle_paint_base_eligible(allow_slide_moved, false, false)
+        self.idle_paint_base_eligible(allow_slide_moved, false, false, false)
             && !self.motion.loops_active()
             && scroll_hold_ok
             && image_wake_ok
@@ -244,7 +245,7 @@ impl RuntimeCore {
             && !self.pointer.help_wait_due(self.clock)
             && start <= end
             && end == self.instances.len()
-            && self.idle_paint_base_eligible(false, false, true)
+            && self.idle_paint_base_eligible(false, false, true, false)
             && !self.motion.loops_active()
             && !hooks::paint::has_running_painted_loop(self)
             && !self.paint.animated_icons()
@@ -257,16 +258,20 @@ impl RuntimeCore {
     /// skip, content-only same-size `Pixels` refresh, active/passive versioned-shape splice, or
     /// in-place patching of `loop_step`-compatible loops and animated SVG icons).
     #[inline]
-    #[doc(hidden)] pub fn try_skip_idle_build(&mut self, motion_clean: bool) -> IdleBuildSkip {
+    #[doc(hidden)] pub fn try_skip_idle_build(
+        &mut self,
+        motion_clean: bool,
+        tracks_only: bool,
+    ) -> IdleBuildSkip {
         let has_stamp = hooks::paint::clear_last_idle_quiet_skip_and_has_stamp(&mut self.paint);
-        if !motion_clean || !has_stamp || !self.frame.queue.is_empty() {
+        if (!motion_clean && !tracks_only) || !has_stamp || !self.frame.queue.is_empty() {
             return IdleBuildSkip::Rebuild;
         }
-        self.try_skip_idle_build_active()
+        self.try_skip_idle_build_active(tracks_only)
     }
 
     #[inline(never)]
-    fn try_skip_idle_build_active(&mut self) -> IdleBuildSkip {
+    fn try_skip_idle_build_active(&mut self, tracks_only: bool) -> IdleBuildSkip {
         let fast = hooks::paint::idle_fast_snapshot(&self.paint);
         let headless = fast.headless_step;
         if fast.has_snapshot_recorder || (!headless && fast.headless_geom_only) {
@@ -283,6 +288,13 @@ impl RuntimeCore {
         );
         if self.text.has_pending_smoothing_change() || self.help_changes() {
             return IdleBuildSkip::Rebuild;
+        }
+        if tracks_only || self.frame.frame_quiet_track_live_candidate {
+            return if headless {
+                IdleBuildSkip::Rebuild
+            } else {
+                self.try_skip_quiet_loop_build(prev)
+            };
         }
         let direct_fill_only = !headless
             && !headless_geom_only
@@ -527,13 +539,15 @@ impl RuntimeCore {
 
     fn try_skip_quiet_loop_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
         let has_dirty_shapes = hooks::paint::has_dirty_shape_for_mode(self);
-        if !hooks::paint::frame_quiet(&self.paint)
+        let quiet_ok =
+            hooks::paint::frame_quiet(&self.paint) || self.frame.frame_quiet_track_live_candidate;
+        if !quiet_ok
             || !self.images.all_shown_current()
             || !matches!(
                 self.paint.passive_shape_mode,
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
-            || !self.idle_paint_base_eligible(true, true, false)
+            || !self.idle_paint_base_eligible(true, true, false, true)
             || !hooks::paint::quiet_scene_and_moved_clean(self)
             || !hooks::paint::quiet_loop_slots_eligible(self)
         {
@@ -621,10 +635,16 @@ impl RuntimeCore {
             && !dirty_active_shape
             && !self.text.has_pending_smoothing_change()
             && images_current;
-        let quiet_allowed_sources =
-            AnimSource::LOOP | AnimSource::ICON_ANIM | AnimSource::CARET_PULSE;
+        let quiet_allowed_sources = AnimSource::LOOP
+            | AnimSource::ICON_ANIM
+            | AnimSource::CARET_PULSE
+            | AnimSource::TRACKS
+            | AnimSource::LIVE;
+        let has_quiet_tracks = !self.scene.store().has_pending_sets()
+            && ((self.motion.anim_sources() & (AnimSource::TRACKS | AnimSource::LIVE)) != 0
+                || self.scene.store().running());
         let only_quiet_anim = !other_anim
-            || (self.edit.caret_blink.is_pulsing()
+            || ((self.edit.caret_blink.is_pulsing() || has_quiet_tracks)
                 && (self.motion.anim_sources() & !quiet_allowed_sources) == 0);
         let eligible = base_ok
             && ((!animating
@@ -632,7 +652,7 @@ impl RuntimeCore {
                     || (!is_snap && self.tooltip_fade_only_eligible())))
                 || (!is_snap
                     && only_quiet_anim
-                    && self.idle_paint_base_eligible(true, true, false)
+                    && self.idle_paint_base_eligible(true, true, false, true)
                     && hooks::paint::quiet_moved_clean(self)
                     && hooks::paint::quiet_loop_slots_eligible(self)));
         let stamp = eligible.then(|| self.compute_idle_paint_stamp());

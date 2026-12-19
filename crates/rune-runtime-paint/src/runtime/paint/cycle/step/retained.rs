@@ -184,12 +184,14 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         // Never return early when `bridge.shifts.entries` is empty while `bridge.contents` is
         // non-empty: an invisible/clipped-out retained layer still drained its captured cycle slots
         // and must mark `retained_conflict = true` so `loop_step` cannot patch unrelated base slots.
-        if bridge.contents.is_empty() && bridge.shifts.entries.is_empty() {
+        if (bridge.contents.is_empty() && bridge.shifts.entries.is_empty())
+            || self.paint.keep.get().is_none_or(|k| !k.cycles.has_any_retained_slot())
+        {
             return;
         }
         // Per-content stationary Direct mapping: `Some((z_slot, comp_start, inst_len, outer_clip))`
         // only when the layer actually spliced a non-empty 1:1 visible slice into `composited`.
-        let cap_meta: Vec<(Option<usize>, bool, Option<(usize, usize, usize, [f32; 4])>)> = bridge
+        let cap_meta: rune_core::SmallBuf<(Option<usize>, bool, Option<(usize, usize, usize, [f32; 4])>), 4> = bridge
             .contents
             .iter()
             .enumerate()
@@ -350,6 +352,26 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
                 }
             }
         }
+        let has_retained_overlays =
+            bridge.contents.iter().any(|c| !c.overlay_local_rects.is_empty());
+        for sl in &mut cycles.offsets {
+            let has_nested_capture = cap_meta
+                .iter()
+                .any(|&(root_idx, _, _)| root_idx.is_some_and(|r| r > sl.node && r < sl.end));
+            if has_nested_capture
+                || owner_capture(sl.node).is_some()
+                || (has_retained_overlays && sl.has_overlay_hits())
+                || !shifts.range_is_contiguous(sl.inst.start, sl.inst.end)
+            {
+                ok = false;
+                break;
+            }
+            let old_start = sl.inst.start;
+            let len = sl.inst.end.saturating_sub(old_start);
+            let new_start = shifts.offset_for(old_start as u32) as usize;
+            sl.inst = new_start..new_start + len;
+            sl.rebase_check(old_start, new_start);
+        }
         if !ok {
             cycles.retained_conflict = true;
         }
@@ -377,8 +399,9 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
             bridge.clear_base_stream();
             return false;
         };
-        let mut dirty_contents = vec![false; bridge.contents.len()];
-        let ranges: Vec<Option<(usize, usize, [f32; 4])>> = bridge
+        let mut dirty_contents: rune_core::SmallBuf<bool, 4> =
+            core::iter::repeat_n(false, bridge.contents.len()).collect();
+        let ranges: rune_core::SmallBuf<Option<(usize, usize, [f32; 4])>, 4> = bridge
             .contents
             .iter()
             .enumerate()
