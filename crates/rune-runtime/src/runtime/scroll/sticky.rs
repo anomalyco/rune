@@ -63,6 +63,12 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
     dx.abs().max(dy.abs())
 }
 
+/// Fade factor in `0.0..=1.0` for `El::stuck_shadow` from a sticky `[dx, dy]` shift.
+#[inline]
+#[doc(hidden)] pub fn shadow_alpha(stuck: [f32; 2]) -> f32 {
+    (max_stuck(stuck) / SHADOW_RAMP).min(1.0)
+}
+
 /// Resolve an authored horizontal sticky edge to its physical edge: mirrors `Left` <-> `Right`
 /// when node `i` sits inside a `Flow::Rtl` parent unless `El::unmirrored` keeps it physical,
 /// matching Rune's `El::pin` / child-placement mirroring rule.

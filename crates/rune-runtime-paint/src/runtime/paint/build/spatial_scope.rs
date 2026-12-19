@@ -128,13 +128,25 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let pmod = self.paint.inh_mod_of(pinh);
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let parent_sid = self.paint.spatial.cur_sid();
-        let bad_sticky = n.sticky.as_deref().is_some_and(|st| st.fade.is_some() || st.reveal.is_some() || !st.shadows.is_empty());
+        let has_stuck_shadow = n.sticky.as_deref().is_some_and(|st| !st.shadows.is_empty());
+        let bad_sticky = n.sticky.as_deref().is_some_and(|st| st.fade.is_some() || st.reveal.is_some());
         let has_band = crate::runtime::scroll::edge::sticky_band_for(&self.scroll.sticky_bands, pr).is_some();
+        let is_virtual_sticky_section = !self.commit.virtuals.is_empty()
+            && sticky_y.is_some_and(|(edge, ..)| {
+                crate::runtime::scroll::sticky::virtual_stack::virtual_sticky_section(
+                    &self.tree.nodes,
+                    &self.commit.virtuals,
+                    i,
+                    pr,
+                    edge,
+                )
+                .is_some()
+            });
         if !layers.is_empty() || self.paint.spatial.current_is_sticky() || !self.paint.spatial.can_push()
             || (pmod.scale - 1.0).abs() > 1e-5 || pmod.turn != 0 || pinh.in_cache()
             || pinh_clips.1 != NO_CLIP || pcold.rounded.is_some() || has_nonzero_fade(pcold.paint_fade)
             || bad_sticky || has_band || self.scroll.hold_of(&n.path).is_some()
-            || !self.paint.row_dy.is_empty() || !self.commit.virtuals.is_empty() || n.above.is_some()
+            || !self.paint.row_dy.is_empty() || is_virtual_sticky_section || n.above.is_some()
         {
             self.spill_active_spatial();
             return 1.0;
@@ -180,6 +192,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let pe = self.paint.spatial.entries[usize::from(parent_sid)];
         let entry = SpatialEntry {
             parent: parent_sid, node_id: self.tree.node(i).id, node_idx: i, is_sticky: true,
+            has_stuck_shadow,
             snap_int: pe.snap_int, outline_glide: pe.outline_glide, rigid_corr_px: pe.rigid_corr_px,
             pixel_locked_y: pe.pixel_locked_y, sticky: Some(spec), ..SpatialEntry::IDENTITY
         };
@@ -188,6 +201,10 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let off = self.paint.spatial.entries[usize::from(sid)].offset_pt;
         let stuck_xy = [off[0] as f32, off[1] as f32];
         if let Some(slot) = self.scroll.stuck.get_mut(i) { *slot = stuck_xy; }
+        if has_stuck_shadow {
+            let alpha = self.stuck_shadow_alpha(i);
+            self.paint.spatial.entries[usize::from(sid)].shadow_alpha_baked = alpha;
+        }
         if stuck_xy[1] > 0.0 { self.scroll.sticky_nodes.record_painted(i); }
         1.0
     }
@@ -242,7 +259,6 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             || a.loop_drawn || n.looping.is_some() || n.growth.is_some()
             || self.motion.growth_active() || !self.paint.row_dy.is_empty()
             || self.scroll.requests.has_keeps() || self.paint.has_active_retained_layers()
-            || (self.tree.has_sticky && !self.commit.virtuals.is_empty() && self.scroll.sticky_frame.is_ancestor(a.i))
             || (has_edge_fade && (n.scroll_edges.fade_style.has_blur()
                 || n.scroll_edges.fade_style.below_sticky
                 || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(a.i))))
@@ -365,7 +381,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             || !self.edit.input_scroll.is_empty() || !self.scroll.requests.is_empty()
             || self.motion.growth_active() || self.scene.store().has_pending_sets()
             || !self.scene.changed().is_empty() || !self.images.all_shown_current()
-            || self.virtual_viewport_uncovered() || !self.idle_paint_eligible()
+            || self.virtual_viewport_uncovered() || !self.idle_paint_eligible_for_spatial_scroll()
             || self.text.has_pending_smoothing_change() || self.help_changes() || self.has_visible_help()
             || non_spatial_scroll_mix(&self.scroll.scrolls, &self.paint.spatial.entries) != stamp.non_spatial_scroll_mix
             || self.compute_idle_paint_stamp_with_scroll_mix(Some(0)) != stamp.idle_base
@@ -432,6 +448,15 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let prev_n = self.paint.spatial.nodes().len().min(len);
         prev_damage_nodes.extend_from_slice(&self.paint.spatial.nodes()[..prev_n]);
         let prev_hash = self.paint.spatial.content_hash();
+        let has_stuck_shadow = self.paint.spatial.entries[1..len].iter().any(|e| e.has_stuck_shadow);
+        let prev_entry_state = has_stuck_shadow.then(|| {
+            let mut buf = [([0.0f64; 2], [0.0f32; 2], ([0.0f32; 4], [0.0f32; 4])); MAX_SPATIAL_NODES];
+            for sid in 1..len {
+                let e = self.paint.spatial.entries[sid];
+                buf[sid] = (e.offset_pt, e.rigid_corr_px, e.fade);
+            }
+            buf
+        });
         let committed = if always_snap {
             for sid in 1..len {
                 let e = &mut self.paint.spatial.entries[sid];
@@ -445,11 +470,20 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         } else {
             try_commit_spatial_rigid_scroll(self, len, s, vp, &next_offsets, (&next_fade_sids, &next_fades, next_fade_len))
         };
-        // On failure, `flatten_within_populated` restores full `nodes[1..]` and `offsets_pt[1..]`;
-        // also copy `prev_damage_nodes` back into `nodes` so fallback `begin_pass(false, ...)`
-        // snapshots exact prior `offset`/`clip`/`fade`/`meta`/`opacity` into `prev_nodes`.
+        // On failure, `flatten_within_populated` restores full `nodes[1..]`, `offsets_pt[1..]`,
+        // and sticky `offset_pt` without advancing `content_hash` (and `try_commit_spatial_rigid_scroll`
+        // restores rigid tracks/frame). Also restore mutated `entries` fields when a `stuck_shadow`
+        // entry is present and copy `prev_damage_nodes` back into `nodes` so fallback
+        // `begin_pass(false, ...)` snapshots exact prior `SpatialNode` state into `prev_nodes`.
         if !committed {
             let sp = &mut self.paint.spatial;
+            if let Some(prev_entries) = prev_entry_state {
+                for sid in 1..len {
+                    let (off, corr, fade) = prev_entries[sid];
+                    let e = &mut sp.entries[sid];
+                    (e.offset_pt, e.rigid_corr_px, e.fade) = (off, corr, fade);
+                }
+            }
             let n = prev_damage_nodes.len().min(sp.nodes.len());
             sp.nodes[..n].copy_from_slice(&prev_damage_nodes[..n]);
             sp.prev_nodes = prev_damage_nodes;

@@ -552,7 +552,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn stuck_shadow_alpha(&self, i: usize) -> f32 {
         if !self.tree.has_sticky { return 0.0; }
         let stuck = self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]);
-        (sticky::max_stuck(stuck) / sticky::SHADOW_RAMP).min(1.0)
+        sticky::shadow_alpha(stuck)
     }
 
     /// Presented shadows for node `i`: sprung `El::box_shadow`s followed by active

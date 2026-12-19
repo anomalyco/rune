@@ -123,6 +123,7 @@ impl RuntimeCore {
         allow_caret_pulse: bool,
         allow_tooltip_fade: bool,
         allow_tracks: bool,
+        allow_hover_held: bool,
     ) -> bool {
         let interaction_active = self.pointer.pos.is_some()
             || self.kbd.focus.keyboard()
@@ -168,7 +169,7 @@ impl RuntimeCore {
             && !self.edit.app_ime_composing()
             && self.scroll_keeps_passive_and_unchanged()
             && (!interaction_active || !self.pointer.hover_dirty)
-            && !self.pointer.hover_held()
+            && (allow_hover_held || !self.pointer.hover_held())
             && !self.pointer.any_button_down()
             && !self.pointer_captured()
             && !self.pointer.hover_delays.waiting()
@@ -194,10 +195,21 @@ impl RuntimeCore {
     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
     #[doc(hidden)] pub fn idle_paint_eligible(&self) -> bool {
-        self.idle_paint_eligible_with_moved(false)
+        self.idle_paint_eligible_inner(false, false)
+    }
+
+    /// Like [`Self::idle_paint_eligible`], except allowing a steady `self.pointer.hover_held()`
+    /// during continuous spatial pure scrolling. Hover/hold changes still fail closed via
+    /// `IdlePaintStamp`, `hover_dirty`, or a due `scroll_hold_wake`.
+    #[doc(hidden)] pub fn idle_paint_eligible_for_spatial_scroll(&self) -> bool {
+        self.idle_paint_eligible_inner(false, true)
     }
 
     fn idle_paint_eligible_with_moved(&self, allow_slide_moved: bool) -> bool {
+        self.idle_paint_eligible_inner(allow_slide_moved, false)
+    }
+
+    fn idle_paint_eligible_inner(&self, allow_slide_moved: bool, allow_hover_held: bool) -> bool {
         // Inspect each wake lane separately (`raw_loop_wake`, `image_wake`, `scroll_hold_wake`)
         // instead of only the combined min `motion.loop_wake()`, so an earlier `scroll_hold_wake`
         // can never mask (or drop upon expiry) a pending delayed loop wake or animated-image wake.
@@ -225,7 +237,7 @@ impl RuntimeCore {
                             .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
             }
         };
-        self.idle_paint_base_eligible(allow_slide_moved, false, false, false)
+        self.idle_paint_base_eligible(allow_slide_moved, false, false, false, allow_hover_held)
             && !self.motion.loops_active()
             && scroll_hold_ok
             && image_wake_ok
@@ -248,7 +260,7 @@ impl RuntimeCore {
             && !self.pointer.help_wait_due(self.clock)
             && start <= end
             && end == self.instances.len()
-            && self.idle_paint_base_eligible(false, false, true, false)
+            && self.idle_paint_base_eligible(false, false, true, false, false)
             && !self.motion.loops_active()
             && !hooks::paint::has_running_painted_loop(self)
             && !self.paint.animated_icons()
@@ -555,7 +567,7 @@ impl RuntimeCore {
                 self.paint.passive_shape_mode,
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
-            || !self.idle_paint_base_eligible(true, true, false, true)
+            || !self.idle_paint_base_eligible(true, true, false, true, false)
             || !hooks::paint::quiet_scene_and_moved_clean(self)
             || !hooks::paint::quiet_loop_slots_eligible(self)
         {
@@ -660,7 +672,7 @@ impl RuntimeCore {
                     || (!is_snap && self.tooltip_fade_only_eligible())))
                 || (!is_snap
                     && only_quiet_anim
-                    && self.idle_paint_base_eligible(true, true, false, true)
+                    && self.idle_paint_base_eligible(true, true, false, true, false)
                     && hooks::paint::quiet_moved_clean(self)
                     && hooks::paint::quiet_loop_slots_eligible(self)));
         let stamp = eligible.then(|| self.compute_idle_paint_stamp());

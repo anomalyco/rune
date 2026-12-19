@@ -7,11 +7,12 @@ use rune_runtime::runtime::paint::inh::Inh;
 use rune_runtime::runtime::paint::spatial::{
     SPATIAL_NODES_ENV, spatial_nodes_enabled, with_spatial_nodes_enabled,
 };
+use rune_runtime::runtime::scroll::nudge::HAND_HOLD;
 
 use rune_paint::MAX_SPATIAL_NODES;
 
 use super::cpu_boot::{self, Scene, Target};
-use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el, row};
+use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Shadow, col, el, row};
 
 const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
 
@@ -613,4 +614,116 @@ fn raise_and_above_scope_per_scrollport() {
     with_spatial_nodes_enabled(false, || { set_scroll(&mut off_t, "vp", None, Some(25.0)); let _ = off_t.build(); });
     with_spatial_nodes_enabled(true, || { set_scroll(&mut on_t, "vp", None, Some(25.0)); let _ = on_t.build(); });
     assert_eq!(max_channel_diff(&render_cpu(&off_t, 160, 100), &render_cpu(&on_t, 160, 100)), 0);
+}
+
+#[test]
+fn hover_held_pure_scroll_hits_and_restores_on_expiry() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("vp").size(160.0, 120.0).scroll(ScrollSpec::default()).children((0..40).map(|i| {
+            el().key(format!("r{i}")).size(160.0, 24.0).shrink_by(0.0)
+                .fill(palette(i)).hover(Color::WHITE.alpha(0.25)).on_press(|_: &mut ()| {})
+        }))
+    }
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(view, (160.0, 120.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(view, (160.0, 120.0), 1.0));
+    for (en, rt) in [(false, &mut off), (true, &mut on)] {
+        with_spatial_nodes_enabled(en, || {
+            rt.pointer_move(80.0, 50.0);
+            for _ in 0..4 { rt.frame(1.0 / 60.0); }
+        });
+    }
+    assert!(on.core().pointer.hovered.as_deref().is_some_and(|p| p.ends_with("r2")));
+
+    let wheel_step = |off: &mut Runtime<()>, on: &mut Runtime<()>, dy: f32| {
+        with_spatial_nodes_enabled(false, || { off.wheel(80.0, 50.0, dy); off.frame(1.0 / 120.0); });
+        with_spatial_nodes_enabled(true, || { on.wheel(80.0, 50.0, dy); on.frame(1.0 / 120.0); });
+        assert_eq!(max_channel_diff(&render_cpu(off, 160, 120), &render_cpu(on, 160, 120)), 0);
+    };
+    // Wheel r2 off the pointer to engage `hover_held()`, then step past the 0.1 s hover exit tween.
+    wheel_step(&mut off, &mut on, -28.0);
+    for _ in 0..30 { wheel_step(&mut off, &mut on, -1.0); }
+    assert!(on.core().pointer.hover_held() && on.core().pointer.hovered.is_none());
+    assert!(!on.core().scene.store().running());
+
+    let hits0 = on.core().paint.spatial.fast_scroll_hits;
+    for _ in 0..6 {
+        wheel_step(&mut off, &mut on, -4.0);
+        assert!(on.core().pointer.hover_held() && on.core().pointer.hovered.is_none());
+    }
+    assert!(on.core().paint.spatial.fast_scroll_hits >= hits0 + 4);
+
+    // Advance past `HAND_HOLD` with no wheel input: hold releases and hover restores on r5.
+    let settle_frames = ((HAND_HOLD + 0.05) * 60.0).ceil() as usize;
+    for (en, rt) in [(false, &mut off), (true, &mut on)] {
+        with_spatial_nodes_enabled(en, || { for _ in 0..settle_frames { rt.frame(1.0 / 60.0); } });
+    }
+    assert!(!on.core().pointer.hover_held());
+    assert_eq!(on.core().pointer.hovered, off.core().pointer.hovered);
+    assert!(on.core().pointer.hovered.as_deref().is_some_and(|p| p.ends_with("r5")));
+    assert_eq!(max_channel_diff(&render_cpu(&off, 160, 120), &render_cpu(&on, 160, 120)), 0);
+}
+
+#[test]
+fn sticky_in_virtual_row_with_stuck_shadow_uses_spatial_node() {
+    const SHADOW: Shadow = Shadow { x: 0.0, y: 4.0, blur: 6.0, spread: 0.0, color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.6 }, inset: false };
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col().key("list").w_full().virtual_overscan(2.0, 0.25).virtual_rows(
+            12, 40.0, |_: &(), i| format!("row-{i}").into(),
+            |_: &(), i| {
+                if i == 1 {
+                    col().size(160.0, 200.0).shrink_by(0.0)
+                        .child(el().key("hdr").size(160.0, 24.0).shrink_by(0.0).fill(rgb(0.95, 0.85, 0.15)).sticky_top(0.0).stuck_shadow(SHADOW))
+                        .child(el().size(160.0, 176.0).shrink_by(0.0).fill(rgb(0.2, 0.4, 0.6)))
+                } else {
+                    el().size(160.0, 40.0).shrink_by(0.0).fill(palette(i))
+                }
+            },
+        );
+        col().key("vp").size(160.0, 120.0).scroll(ScrollSpec::default()).child(list)
+    }
+    fn init(v: fn(&(), &mut Cx<()>) -> El, enabled: bool) -> Runtime<()> {
+        with_spatial_nodes_enabled(enabled, || {
+            let mut rt = Runtime::new((), v, (160.0, 120.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            for _ in 0..8 { rt.frame(1.0 / 60.0); }
+            rt
+        })
+    }
+    let step = |off: &mut Runtime<()>, on: &mut Runtime<()>, y: f64| {
+        with_spatial_nodes_enabled(false, || { set_scroll(off, "vp", None, Some(y)); off.frame(1.0 / 60.0); });
+        with_spatial_nodes_enabled(true, || { set_scroll(on, "vp", None, Some(y)); on.frame(1.0 / 60.0); });
+        assert_eq!(max_channel_diff(&render_cpu(off, 160, 120), &render_cpu(on, 160, 120)), 0, "y={y}");
+    };
+    let (mut off, mut on) = (init(view, false), init(view, true));
+    assert_eq!(on.spatial_nodes().len(), 3);
+    let hdr_idx = on.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let (mut full, mut hits) = (on.core().paint.spatial.full_builds, on.core().paint.spatial.fast_scroll_hits);
+
+    for (y, rebuild, alpha) in [
+        (10.0, false, 0.0), (28.0, false, 0.0), (44.0, true, 0.5), (52.0, true, 1.0),
+        (56.0, false, 1.0), (59.0, false, 1.0), (46.0, true, 0.75), (40.0, true, 0.0), (20.0, false, 0.0),
+    ] {
+        step(&mut off, &mut on, y);
+        if rebuild { full += 1; } else { hits += 1; }
+        assert_eq!((on.core().paint.spatial.full_builds, on.core().paint.spatial.fast_scroll_hits), (full, hits), "y={y}");
+        assert_eq!(on.core().stuck_shadow_alpha(hdr_idx), alpha, "y={y}");
+        assert_eq!(on.spatial_nodes().len(), 3, "y={y}");
+        let expected_stuck: &[usize] = if alpha > 0.0 { &[hdr_idx] } else { &[] };
+        assert_eq!(on.core().scroll.sticky_nodes.painted_for(&on.core().scroll.stuck), Some(expected_stuck), "y={y}");
+    }
+
+    // Direct virtual-section sticky headers (`virtual_sticky_headers`) still fail closed.
+    fn section_view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col().key("list").w_full().virtual_sticky_headers([0, 6]).virtual_rows(
+            12, 24.0, |_: &(), i| format!("r{i}").into(),
+            |_: &(), i| {
+                let r = el().size(160.0, 24.0).shrink_by(0.0).fill(palette(i));
+                if i == 0 || i == 6 { r.sticky_top(0.0) } else { r }
+            },
+        );
+        col().key("vp").size(160.0, 120.0).scroll(ScrollSpec::default()).child(list)
+    }
+    let (mut off_s, mut on_s) = (init(section_view, false), init(section_view, true));
+    assert!(on_s.spatial_nodes().is_empty(), "virtual_sticky_headers section must fail closed");
+    step(&mut off_s, &mut on_s, 36.0);
 }
