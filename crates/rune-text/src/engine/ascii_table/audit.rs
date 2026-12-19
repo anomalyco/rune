@@ -464,6 +464,7 @@ pub(super) fn resolve_gsub_active(
     if gsub.has_feature_variations() { return None; }
     let Some(script) = select_latin(&gsub.script_list().ok()?)? else { return Some(Vec::new()) };
     let fl = gsub.feature_list().ok()?;
+    let _ = gsub.lookup_list().ok()?;
     let mut active = Vec::new();
     let mut add_ls = |ls: &LangSys<'_>| -> Option<()> {
         let res = lang_sys_lookups(ls, &fl, active_tags)?;

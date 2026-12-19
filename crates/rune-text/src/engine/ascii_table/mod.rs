@@ -810,15 +810,17 @@ fn build_inner(
                                 }
                             }
                             None => {
-                                cache.insert_gpos(
-                                    *blob_id,
-                                    font_index,
-                                    var_mode,
-                                    in_eligible,
-                                    slot_gid,
-                                    &active_key,
-                                    None,
-                                );
+                                if recorder.cacheable {
+                                    cache.insert_gpos(
+                                        *blob_id,
+                                        font_index,
+                                        var_mode,
+                                        in_eligible,
+                                        slot_gid,
+                                        &active_key,
+                                        None,
+                                    );
+                                }
                                 return None;
                             }
                         }
