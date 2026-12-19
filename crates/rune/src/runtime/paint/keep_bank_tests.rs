@@ -233,9 +233,10 @@ fn run_settled_prop_bank_invalidation(
     view: fn(&TabState, &mut Cx<TabState>) -> El,
     target_key: &str,
     hover_pt: Option<(f32, f32)>,
+    seed: impl Fn(&mut rune_motion::Scene, &[Node], NodeId),
     mutate: impl Fn(&mut rune_motion::Scene, NodeId),
     check_value: impl Fn(&rune_motion::Scene, NodeId),
-    check_pixels: bool,
+    check_instances: bool,
 ) {
     let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let env = Env::new(true, 1.0);
@@ -247,16 +248,33 @@ fn run_settled_prop_bank_invalidation(
 
     banked.frame(0.0);
     fresh.frame(0.0);
-    let b_node = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("banked target");
-    let (b_id, epoch0) = (b_node.id, b_node.epoch);
+    let b_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("banked target").id;
     let f_id = fresh.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("fresh target").id;
+
+    // Warm the initial tab-0 bank entry with an equivalent settled track so the node is already
+    // promoted (`Presented::flags` identical before and after the swap); only the track value changes.
+    {
+        let c = banked.core_mut();
+        seed(&mut c.scene, &c.tree.nodes, b_id);
+    }
+    {
+        let c = fresh.core_mut();
+        seed(&mut c.scene, &c.tree.nodes, f_id);
+    }
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
+    banked.frame(1.0 / 60.0);
+    fresh.frame(1.0 / 60.0);
+    let b_node = banked.core().tree.nodes.iter().find(|n| n.id == b_id).expect("seeded target");
+    let epoch0 = b_node.epoch;
+    let flags0 = banked.core().scene.presented(b_id).expect("seeded presented").flags;
+    assert!(!banked.core().scene.store().is_node_animating(b_id), "{target_key}: seed must be settled");
 
     for rt in [&mut banked, &mut fresh] {
         rt.update(|s, tx| { s.active = 1; tx.instant(); });
     }
     fresh.core_mut().paint.keep.or_insert().off_once = true;
-    banked.frame(1.0 / 60.0);
-    fresh.frame(1.0 / 60.0);
+    banked.frame(2.0 / 60.0);
+    fresh.frame(2.0 / 60.0);
 
     if let Some((x, y)) = hover_pt {
         banked.pointer_move(x, y);
@@ -268,17 +286,22 @@ fn run_settled_prop_bank_invalidation(
         rt.update(|s, tx| { s.active = 0; tx.instant(); });
     }
     fresh.core_mut().paint.keep.or_insert().off_once = true;
-    banked.frame(2.0 / 60.0);
-    fresh.frame(2.0 / 60.0);
+    banked.frame(3.0 / 60.0);
+    fresh.frame(3.0 / 60.0);
 
     let b_idx = banked.core().tree.nodes.iter().position(|n| n.id == b_id).expect("target back");
     assert_eq!(banked.core().tree.nodes[b_idx].epoch, epoch0, "{target_key}: epoch must stay stable");
+    assert_eq!(
+        banked.core().scene.presented(b_id).expect("returned presented").flags,
+        flags0,
+        "{target_key}: Presented::flags must stay equal so invalidation relies on track fingerprint"
+    );
     assert!(!banked.core().scene.store().is_node_animating(b_id), "{target_key}: must remain settled");
     check_value(&banked.core().scene, b_id);
     let k = banked.core().paint.keep.or_init();
     assert!(k.last_swapped_from_bank(), "{target_key}: expected bank swap");
     assert_eq!(k.scan_flags[b_idx] & SCAN_MOVED, SCAN_MOVED, "{target_key}: must be marked SCAN_MOVED");
-    if check_pixels {
+    if check_instances {
         assert_eq!(inst_bytes(&banked), inst_bytes(&fresh), "{target_key}: must match fresh");
     }
 }
@@ -297,6 +320,7 @@ fn paint_bank_invalidates_changed_settled_hover_scale() {
         view,
         "hdr",
         Some((10.0, 10.0)),
+        |s, _, id| { s.set(id, P_HOVER_SCALE, 1.0); },
         |s, id| { s.set(id, P_HOVER_SCALE, 1.25); },
         |s, id| {
             assert!(!s.store().has(id, P_HOVER), "P_HOVER must remain absent so only P_HOVER_SCALE is tested");
@@ -308,7 +332,7 @@ fn paint_bank_invalidates_changed_settled_hover_scale() {
 
 #[test]
 fn paint_bank_invalidates_changed_settled_group_lit() {
-    use crate::runtime::motion::props::P_GROUP_LIT;
+    use crate::runtime::motion::props::{P_GROUP_LIT, P_HOVER};
     use crate::Anim;
     fn view(s: &TabState, _: &mut Cx<TabState>) -> El {
         header_tab_view(s, col().key("grp").w(120.0).h(20.0).hover_group().hover_motion(Anim::INSTANT, Anim::INSTANT).child(
@@ -319,6 +343,12 @@ fn paint_bank_invalidates_changed_settled_group_lit() {
         view,
         "lbl",
         Some((10.0, 6.0)),
+        |s, nodes, id| {
+            // Also promote `grp` before banking so hovering it on return does not flip `lbl`'s `ANCESTOR_ANIMATED` flag.
+            let grp_id = nodes.iter().find(|n| n.key.as_deref() == Some("grp")).expect("grp").id;
+            s.set(grp_id, P_HOVER, 0.0);
+            s.set(id, P_GROUP_LIT, 0.0);
+        },
         |s, id| { s.set(id, P_GROUP_LIT, 1.0); },
         |s, id| assert_eq!(s.get(id, P_GROUP_LIT), Some(1.0)),
         true,
@@ -337,6 +367,7 @@ fn paint_bank_invalidates_changed_settled_group_rest_without_group_fade() {
         view,
         "lbl",
         None,
+        |s, _, id| { s.set(id, P_GROUP_REST, 0.25); },
         |s, id| { s.set(id, P_GROUP_REST, 0.5); },
         |s, id| assert_eq!(s.get(id, P_GROUP_REST), Some(0.5)),
         true,
@@ -346,6 +377,7 @@ fn paint_bank_invalidates_changed_settled_group_rest_without_group_fade() {
         view,
         "lbl",
         None,
+        |s, _, id| { s.set(id, P_GROUP_REST, 0.25); },
         |s, id| { s.set(id, P_GROUP_REST, f32::from_bits(u32::MAX)); },
         |s, id| assert_eq!(s.get(id, P_GROUP_REST).map(f32::to_bits), Some(u32::MAX)),
         false,
@@ -362,6 +394,7 @@ fn paint_bank_invalidates_changed_settled_dash_phase() {
         view,
         "dash",
         None,
+        |s, _, id| { s.set(id, P_DASH_PHASE, 0.5); },
         |s, id| { s.set(id, P_DASH_PHASE, 3.0); },
         |s, id| assert_eq!(s.get(id, P_DASH_PHASE), Some(3.0)),
         true,
