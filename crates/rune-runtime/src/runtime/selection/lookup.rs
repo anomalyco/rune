@@ -145,18 +145,15 @@ impl RuntimeCore {
         if !x.is_finite() || !y.is_finite() || !self.in_viewport(x, y) {
             return None;
         }
-        let n_nodes = self.tree.nodes.len();
+        use std::ops::ControlFlow;
         let order = self.paint.layer_paint_order();
-        let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
-        let count = if order.is_empty() { n_nodes } else { order.len() };
-        for rev in (0..count).rev() {
-            let i = at(rev);
+        let step = |i: usize| -> ControlFlow<Option<LookupWord>> {
             if self.paint.drawn.get(i).is_none()
                 || self.subtree_exiting(i)
                 || self.subtree_unmounted(i)
                 || !self.allowed(i)
             {
-                continue;
+                return ControlFlow::Continue(());
             }
             let Some(opacity) = self
                 .paint
@@ -165,34 +162,47 @@ impl RuntimeCore {
                 .map(|h| h.opacity)
                 .filter(|&o| o > 0.001)
             else {
-                continue;
+                return ControlFlow::Continue(());
             };
             if !self.node_contains(i, x, y) {
-                continue;
+                return ControlFlow::Continue(());
             }
             // Security: never leak text from a secure/redacted node or subtree, and never
             // fall through a secure element to text painted behind it.
             if self.node_or_ancestor_is_secure(i) {
-                return None;
+                return ControlFlow::Break(None);
             }
-            if self.tree.nodes[i].text().is_some()
+            let node = self.tree.node(i);
+            if node.text().is_some()
                 && !self.is_text_hidden(i)
                 && let Some(found) = self.word_in_text_node(i, x, y)
             {
-                return Some(found);
+                return ControlFlow::Break(Some(found));
             }
             // An opaque painted surface occludes text underneath it.
-            if self.tree.nodes[i].vis.fill.a * opacity >= 0.99 {
-                return None;
+            if node.vis.fill.a * opacity >= 0.99 {
+                return ControlFlow::Break(None);
             }
-        }
-        None
+            ControlFlow::Continue(())
+        };
+        let found = if order.is_empty() {
+            self.tree.root_slot().and_then(|root| {
+                crate::runtime::selectable::virtual_selection::order::for_each_rev_preorder(
+                    &self.tree,
+                    root,
+                    step,
+                )
+            })
+        } else {
+            order.iter().rev().find_map(|&raw| step(raw as usize).break_value())
+        };
+        found.flatten()
     }
 
     #[cfg_attr(not(any(target_os = "macos", any(test, feature = "test-helpers"))), allow(dead_code))]
     fn node_or_ancestor_is_secure(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .any(|k| self.tree.nodes[k].is_secure())
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .any(|k| self.tree.node(k).is_secure())
     }
 
     #[cfg_attr(not(any(target_os = "macos", any(test, feature = "test-helpers"))), allow(dead_code))]
@@ -209,7 +219,7 @@ impl RuntimeCore {
 
     #[cfg_attr(not(any(target_os = "macos", any(test, feature = "test-helpers"))), allow(dead_code))]
     fn word_in_text_node(&self, i: usize, x: f32, y: f32) -> Option<LookupWord> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let spec = n.text()?;
         if n.is_secure() || spec.redacted {
             return None;

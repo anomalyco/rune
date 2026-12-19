@@ -65,10 +65,10 @@ impl RuntimeCore {
             }
         };
         for &(i, a, b) in &ranges {
-            let Some(spec) = self.tree.nodes[i].text() else { continue };
+            let Some(spec) = self.tree.node(i).text() else { continue };
             let mut block = self.block_of(i);
             // A list's markers are the list's own: `<ol>` and `<ul>` draw them.
-            if (self.tree.nodes[i].a11y.hidden || self.tree.nodes[i].role() == "list-marker")
+            if (self.tree.node(i).a11y.hidden || self.tree.node(i).role() == "list-marker")
                 && matches!(block, HtmlBlock::Item { .. })
             {
                 continue;
@@ -99,9 +99,13 @@ impl RuntimeCore {
             let inline = inline_html(spec, a, b);
             if inline.trim().is_empty() { continue; }
             if let Some((p, last)) = prev
-                && last + 1 < i
+                && last != i
                 && !matches!((p, block), (HtmlBlock::Cell { table: t1, .. }, HtmlBlock::Cell { table: t2, .. }) if t1 == t2)
-                && (last + 1..i).any(|k| self.is_horizontal_rule(k, i))
+                && let Some(root) = self.group_of(i).or_else(|| self.tree.root_slot())
+                && crate::runtime::selectable::virtual_selection::order::walk_preorder_inclusive(&self.tree, root, last, i)
+                    .skip(1)
+                    .take_while(|&k| k != i)
+                    .any(|k| self.is_horizontal_rule(k, i))
             {
                 if !matches!(p, HtmlBlock::Item { .. }) { close(&mut out, p, None, &mut table_head); }
                 close_lists(&mut out, &mut lists, 0);
@@ -162,45 +166,45 @@ impl RuntimeCore {
     /// Whether node `k` is a visible horizontal rule (not a vertical/widget separator such as a
     /// table column resize handle or toolbar divider) strictly outside `i`'s ancestor chain.
     fn is_horizontal_rule(&self, k: usize, i: usize) -> bool {
-        let n = &self.tree.nodes[k];
+        let n = self.tree.node(k);
         if n.role() != "separator" || n.a11y.hidden || self.within(i, k) {
             return false;
         }
         if n.a11y.more.as_deref().and_then(|m| m.orientation) == Some(crate::el::Orientation::Vertical) {
             return false;
         }
-        !std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
-            .any(|p| matches!(self.tree.nodes[p].role(), "table" | "grid" | "row" | "toolbar" | "menu" | "menubar"))
+        !std::iter::successors(n.parent(), |&p| self.tree.node(p).parent())
+            .any(|p| matches!(self.tree.node(p).role(), "table" | "grid" | "row" | "toolbar" | "menu" | "menubar"))
     }
 
     /// Node `j` is inside node `a`'s subtree.
     fn within(&self, j: usize, a: usize) -> bool {
-        std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == a)
+        j != a && self.tree.contains_descendant(a, j)
     }
 
     fn block_of(&self, i: usize) -> HtmlBlock {
-        let mono = self.tree.nodes[i].text().is_some_and(|t| matches!(t.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono));
-        let up = || std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent());
-        let role = |j: usize| self.tree.nodes[j].role();
+        let mono = self.tree.node(i).text().is_some_and(|t| matches!(t.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono));
+        let up = || std::iter::successors(Some(i), |&p| self.tree.node(p).parent());
+        let role = |j: usize| self.tree.node(j).role();
         let mut quote = None;
         let mut code_node = None;
         for j in up() {
             match role(j) {
-                "heading" => return HtmlBlock::Heading(j, self.tree.nodes[j].a11y.level.unwrap_or(2).clamp(1, 6) as u8),
+                "heading" => return HtmlBlock::Heading(j, self.tree.node(j).a11y.level.unwrap_or(2).clamp(1, 6) as u8),
                 "checkbox" => {
-                    if let Some(list) = std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| role(p) == "list") {
-                        return HtmlBlock::Item { list, item: j, ordered: false, checked: self.tree.nodes[j].a11y.checked };
+                    if let Some(list) = std::iter::successors(self.tree.node(j).parent(), |&p| self.tree.node(p).parent()).find(|&p| role(p) == "list") {
+                        return HtmlBlock::Item { list, item: j, ordered: false, checked: self.tree.node(j).a11y.checked };
                     }
                 }
                 "listitem" => {
-                    let list = std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| role(p) == "list").unwrap_or(j);
+                    let list = std::iter::successors(self.tree.node(j).parent(), |&p| self.tree.node(p).parent()).find(|&p| role(p) == "list").unwrap_or(j);
                     // Ordered when the list sets `list_start`, or its first item's marker is a number.
-                    let ordered = self.tree.nodes[list].a11y.more.as_deref().is_some_and(|m| m.list_start.is_some())
-                        || self.tree.nodes.get(j + 1).filter(|n| n.input.is_none()).and_then(|n| n.text()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
-                    return HtmlBlock::Item { list, item: j, ordered, checked: self.tree.nodes[j].a11y.checked };
+                    let ordered = self.tree.node(list).a11y.more.as_deref().is_some_and(|m| m.list_start.is_some())
+                        || self.tree.first_child(j).map(|c| self.tree.node(c)).filter(|n| n.input.is_none()).and_then(|n| n.text()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
+                    return HtmlBlock::Item { list, item: j, ordered, checked: self.tree.node(j).a11y.checked };
                 }
                 "cell" | "gridcell" | "columnheader" | "rowheader" => {
-                    let ancestors = || std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent());
+                    let ancestors = || std::iter::successors(self.tree.node(j).parent(), |&p| self.tree.node(p).parent());
                     let row = ancestors().find(|&p| role(p) == "row").unwrap_or(j);
                     let table = ancestors().find(|&p| matches!(role(p), "table" | "grid")).unwrap_or(row);
                     let r = role(j);
@@ -214,7 +218,7 @@ impl RuntimeCore {
         if let Some(c) = code_node {
             HtmlBlock::Code(c)
         } else if mono {
-            HtmlBlock::Code(self.tree.nodes[i].parent().unwrap_or(i))
+            HtmlBlock::Code(self.tree.node(i).parent().unwrap_or(i))
         } else if let Some(q) = quote {
             HtmlBlock::Quote(q)
         } else {

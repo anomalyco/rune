@@ -343,7 +343,7 @@ impl RuntimeCore {
         let single_flat = crossed.len() == 1 && {
             let (ref lp, ln, _, _) = crossed[0];
             !self.commit.virtuals.keys().any(|other| {
-                other != lp && self.selection_live(other).is_some_and(|on| self.tree.is_descendant(on, ln))
+                other != lp && self.selection_live(other).is_some_and(|on| self.tree.contains_descendant(ln, on))
             })
         };
         let mode = if single_flat {

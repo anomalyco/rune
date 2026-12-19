@@ -150,9 +150,10 @@ impl crate::runtime::RuntimeCore {
         {
             return Vec::new();
         }
-        let watchers: Vec<usize> = (0..self.tree.nodes.len())
+        let watchers: Vec<usize> = self.tree
+            .walk_present()
             .filter(|&i| {
-                self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_selection_change.is_some())
+                self.tree.node(i).handlers.get().is_some_and(|h| h.on_selection_change.is_some())
                     && !self.subtree_exiting(i)
                     && self.selection_allowed(i)
             })
@@ -180,7 +181,7 @@ impl crate::runtime::RuntimeCore {
                 }
             }
         }
-        let inside = |w: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent()).any(|p| p == w);
+        let inside = |w: usize, j: usize| self.tree.contains_descendant(w, j);
         if self.edit.sel_heard.by_path.is_empty() && !watchers.iter().any(|&w| selected.iter().any(|&j| inside(w, j))) {
             return Vec::new();
         }
@@ -188,7 +189,7 @@ impl crate::runtime::RuntimeCore {
         let (sel, vsel) = if !selected.is_empty() { self.selection_state_snapshot(app) } else { (None, None) };
         let (mut out, mut heard) = (Vec::new(), crate::runtime::HashMap::default());
         for w in watchers {
-            let path = self.tree.nodes[w].path.clone();
+            let path = self.tree.node(w).path.clone();
             let now = if !selected.iter().any(|&j| inside(w, j)) {
                 None
             } else if skip_eager_text && let Some(v) = vsel.clone() {

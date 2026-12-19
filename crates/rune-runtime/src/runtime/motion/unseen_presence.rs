@@ -151,7 +151,7 @@ impl RuntimeCore {
         // During `apply`, `self.tree.nodes` holds the previous commit (matching `paint.drawn`)
         // while `self.tree.node_index` already indexes the incoming `nodes`. Probe `hint` first to
         // stay O(1) without forcing `last`'s map build on in-step commits, then use `last`.
-        let Some(i) = self.tree.nodes.get(hint).filter(|n| n.id == id).map(|_| hint)
+        let Some(i) = self.tree.get_node(hint).filter(|n| n.id == id).map(|_| hint)
             .or_else(|| last.find(&self.tree.nodes, id))
         else { return f32::INFINITY };
         // Only the held header's owner can cut a nested fold: it propagates the same
@@ -160,20 +160,20 @@ impl RuntimeCore {
             let nested = self.tree.nodes[i + 1..].iter()
                 .take_while(|n| n.parent().is_some_and(|p| p >= i))
                 .any(|n| n.growth.is_some());
-            let enclosing = std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+            let enclosing = std::iter::successors(self.tree.node(i).parent(), |&a| self.tree.node(a).parent())
                 .skip(1)
-                .take_while(|&a| !(self.tree.nodes[a].scroll.is_some() && self.tree.nodes[a].scroll_axes.y()))
-                .any(|a| self.tree.nodes[a].growth.is_some());
+                .take_while(|&a| !(self.tree.node(a).scroll.is_some() && self.tree.node(a).scroll_axes.y()))
+                .any(|a| self.tree.node(a).growth.is_some());
             if nested || enclosing { return f32::INFINITY; }
             // `ride_from_end` already bounds pinned opening sweeps via `Stage::RideTo`; shutting or
             // reversing a bottom-pinned fold must never cut `g.h` at `dt = 0`. When an active `Keep`
             // at or above this fold in the incoming tree will unpin `ride_from_end` on an opening
             // from rest, keep the viewport clip limit so the fold stops past the viewport edge.
-            let pinned_scroll = std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
-                .find(|&a| self.tree.nodes[a].scroll.is_some() && self.tree.nodes[a].scroll_axes.y())
+            let pinned_scroll = std::iter::successors(self.tree.node(i).parent(), |&a| self.tree.node(a).parent())
+                .find(|&a| self.tree.node(a).scroll.is_some() && self.tree.node(a).scroll_axes.y())
                 .is_some_and(|a| {
-                    let pinned = self.tree.nodes[a].scroll.is_some_and(|sp| sp.stick_bottom)
-                        && self.scroll.scrolls.get(&self.tree.nodes[a].id)
+                    let pinned = self.tree.node(a).scroll.is_some_and(|sp| sp.stick_bottom)
+                        && self.scroll.scrolls.get(&self.tree.node(a).id)
                             .is_some_and(|st| st.pinned() && st.slack.height() == 0.0);
                     if !pinned {
                         return false;
@@ -217,7 +217,7 @@ impl RuntimeCore {
         let d = self.paint.drawn[i];
         let k = d[3] / shown;
         if k.is_nan() || k <= 0.01 { return f32::INFINITY; }
-        let bottom = (self.screen_clip_of_parent(self.tree.nodes[i].parent())[3] / self.env.scale).min(self.viewport.1);
+        let bottom = (self.screen_clip_of_parent(self.tree.node(i).parent())[3] / self.env.scale).min(self.viewport.1);
         let room = bottom - d[1] - d[3];
         let room = if room < 0.0 && room * self.env.scale >= -1.0 { 0.0 } else { room };
         g.h + room / k
@@ -274,13 +274,13 @@ impl RuntimeCore {
             for (j, n) in self.tree.nodes.iter().enumerate() {
                 let (mut cur, mut steps) = (Some(j), 0usize);
                 while let Some(k) = cur {
-                    if ids.contains(&self.tree.nodes[k].id) {
+                    if ids.contains(&self.tree.node(k).id) {
                         self.motion.landed.note_gone(n.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                         break;
                     }
                     steps += 1;
                     if steps >= len { break; }
-                    cur = self.tree.nodes[k].parent();
+                    cur = self.tree.node(k).parent();
                 }
             }
         }
@@ -456,7 +456,7 @@ impl RuntimeCore {
                         { *visited_nodes += 1; }
                         let seen_o = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes);
                         if !seen_o
-                            && self.tree.node_index.get(&self.tree.nodes[o].id)
+                            && self.tree.node_index.get(&self.tree.node(o).id)
                                 .is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
                         {
                             any_active_unseen = true;
@@ -470,7 +470,7 @@ impl RuntimeCore {
                         { *visited_nodes += 1; }
                         let seen_o = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes);
                         if !seen_o
-                            && self.tree.node_index.get(&self.tree.nodes[o].id)
+                            && self.tree.node_index.get(&self.tree.node(o).id)
                                 .is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
                         {
                             any_active_unseen = true;
@@ -552,7 +552,7 @@ impl RuntimeCore {
                 .get(skip_idx)
                 .filter(|sp| i >= sp.new_start && i < sp.new_start + sp.len)
                 .map(|sp| sp.old_start + (i - sp.new_start))
-                .filter(|&o| self.tree.nodes.get(o).is_some_and(|old| old.id == n.id));
+                .filter(|&o| self.tree.get_node(o).is_some_and(|old| old.id == n.id));
             let old_i = if let Some(o) = span_old {
                 last.advance(o + 1);
                 Some(o)
@@ -623,7 +623,7 @@ impl RuntimeCore {
                 (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
             ];
             let drew = olds[i].filter(|&o| { let t = old_geom.target(&self.tree.nodes, o); t[2] > t[0] || t[3] > t[1] });
-            let swept = match drew.map(|o| self.offset_rect_for_presented(o, self.paint.drawn.get(o).map_or_else(|| { let t = old_geom.target(&self.tree.nodes, o); let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.nodes.first().map_or(0.0, |rt| self.fit_anchor_offset_for(old_geom.h(rt), self.host.resize_anchor)) }; [t[0], t[1] + dy, t[2], t[3] + dy] }, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]))) {
+            let swept = match drew.map(|o| self.offset_rect_for_presented(o, self.paint.drawn.get(o).map_or_else(|| { let t = old_geom.target(&self.tree.nodes, o); let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.root_slot().map_or(0.0, |r| self.fit_anchor_offset_for(old_geom.h(self.tree.node(r)), self.host.resize_anchor)) }; [t[0], t[1] + dy, t[2], t[3] + dy] }, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]))) {
                 Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
                 None => r,
             };

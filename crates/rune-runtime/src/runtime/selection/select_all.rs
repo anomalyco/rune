@@ -39,12 +39,12 @@ impl RuntimeCore {
         }
         let live = |i: usize| self.is_selectable(i) && !self.subtree_exiting(i) && self.allowed(i);
         let picked = self.edit.selectable.pick.0.as_deref().and_then(|p| self.live(p)).filter(|&u| {
-            if self.tree.nodes[u].selection_group() { (u + 1..self.tree.nodes.len()).any(|j| self.member(j, u)) } else { live(u) }
+            if self.tree.node(u).selection_group() { self.tree.walk_preorder(u).skip(1).any(|j| self.member(j, u)) } else { live(u) }
         });
         if picked.is_some() {
             return picked;
         }
-        let mut units = (0..self.tree.nodes.len()).filter(|&i| live(i)).map(|i| self.select_unit(i));
+        let mut units = self.tree.walk_present().filter(|&i| live(i)).map(|i| self.select_unit(i));
         let first = units.next()?;
         units.all(|u| u == first).then_some(first)
     }
@@ -90,15 +90,15 @@ impl RuntimeCore {
             }
         }
         let Some(u) = self.select_all_target() else { return false };
-        if self.tree.nodes[u].selection_group()
+        if self.tree.node(u).selection_group()
             && let Some((first, last)) = self.virtual_span_under(app, u)
         {
-            let path = self.tree.nodes[u].path.clone();
+            let path = self.tree.node(u).path.clone();
             self.select_span_ends(first, last);
             log_event!(self, "select all {path}");
             return true;
         }
-        let (first, last) = if self.tree.nodes[u].selection_group() {
+        let (first, last) = if self.tree.node(u).selection_group() {
             let texts = self.group_texts(u);
             let (Some(&first), Some(&last)) = (texts.first(), texts.last()) else { return false };
             (first, last)
@@ -106,7 +106,7 @@ impl RuntimeCore {
             (u, u)
         };
         self.select_span(first, last);
-        log_event!(self, "select all {}", self.tree.nodes[u].path);
+        log_event!(self, "select all {}", self.tree.node(u).path);
         true
     }
 }

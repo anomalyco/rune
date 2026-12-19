@@ -167,7 +167,7 @@ impl types::TreeState {
             } else {
                 (drawn[view][1], drawn[view][1] + drawn[view][3])
             };
-            let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(list)).filter(|&j| nodes[j].parent() == Some(list));
+            let rows = self.children(list).filter(|&j| !self.is_exiting(j));
             for j in rows.filter(|&j| {
                 let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
                 ext > 0.0 && pos < end && pos + ext > start
@@ -191,7 +191,7 @@ impl types::TreeState {
         let Some(si) = self.index_of_path(&v.scroll_path) else {
             return (0.0, false);
         };
-        let Some(s) = scrolls.get(&self.nodes[si].id) else {
+        let Some(s) = scrolls.get(&self.node(si).id) else {
             return (0.0, false);
         };
         let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
@@ -225,7 +225,7 @@ impl types::TreeState {
             return None;
         }
         let sxi = self.index_of_path(v.grid_scroll_x_path())?;
-        let sn = &self.nodes[sxi];
+        let sn = self.node(sxi);
         if sn.hidden() {
             return None;
         }
@@ -251,7 +251,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path();
         self.commit.virtual_items.iter().any(|(path, c)| {
             let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-            !self.tree.nodes[i].hidden() && !self.subtree_exiting(i) && c.wants_window(path, focused)
+            !self.tree.node(i).hidden() && !self.subtree_exiting(i) && c.wants_window(path, focused)
         })
     }
 
@@ -263,7 +263,7 @@ impl RuntimeCore {
 
     fn viewport_uncovered(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
+        if self.tree.node(i).hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
         v.viewport_uncovered(offset, pinned)
             || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.col_window_uncovered(sx, vw))
@@ -283,13 +283,13 @@ impl RuntimeCore {
         let mut uncovered_eager = false;
         let lists = self.node_lists();
         for &i in &lists.on_visible_rows {
-            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { continue; }
-            let Some(h) = self.tree.nodes[i].handlers.get() else { continue };
+            if self.tree.node(i).hidden() || self.subtree_exiting(i) { continue; }
+            let Some(h) = self.tree.node(i).handlers.get() else { continue };
             let want_ov = h.on_visible_rows.is_some();
             let want_full = h.on_fully_visible_rows.is_some();
             let want_detail = h.on_visible_rows_detail.is_some();
             if !want_ov && !want_full && !want_detail { continue; }
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             let Some(v_ref) = self.commit.virtuals.get(path.as_str()) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path.as_str(), v_ref);
             let uncovered = v_ref.viewport_uncovered(offset, pinned);
@@ -297,7 +297,7 @@ impl RuntimeCore {
             let custom_inset = v_ref.visible_inset;
             let scroll_idx = self.tree.index_of_path(&v_ref.scroll_path);
             let (raw_scroll, raw_pinned) = scroll_idx
-                .and_then(|si| self.scroll.scrolls.get(&self.tree.nodes[si].id).map(|s| (si, s)))
+                .and_then(|si| self.scroll.scrolls.get(&self.tree.node(si).id).map(|s| (si, s)))
                 .map_or((0.0, false), |(si, s)| {
                     if horizontal {
                         (s.x.offset, false)
@@ -471,7 +471,7 @@ impl RuntimeCore {
 
     fn wants_window_raw(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
+        if self.tree.node(i).hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
         v.needs_window(offset, pinned)
             || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw))
@@ -479,7 +479,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
+        if self.tree.node(i).hidden() || self.subtree_exiting(i) { return false; }
         if self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw)) {
             return true;
         }

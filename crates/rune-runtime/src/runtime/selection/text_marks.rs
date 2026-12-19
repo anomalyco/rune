@@ -25,7 +25,7 @@ impl RuntimeCore {
             let Some(i) = self.tree.index_of_path(m.path.as_str()) else {
                 continue;
             };
-            if self.subtree_exiting(i) || self.tree.nodes[i].input.is_some() {
+            if self.subtree_exiting(i) || self.tree.node(i).input.is_some() {
                 continue;
             }
             let content = self.content_of(i);

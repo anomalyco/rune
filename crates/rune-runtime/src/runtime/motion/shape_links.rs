@@ -5,7 +5,7 @@ impl RuntimeCore {
         let Some(link) = n.vis.shape_builder.as_ref().and_then(|b| b.link()) else { return };
         let id = n.id;
         let animate = !quiet && !self.reduced_motion;
-        let prev = old.and_then(|i| self.tree.nodes[i].vis.shape_builder.as_ref()?.link());
+        let prev = old.and_then(|i| self.tree.node(i).vis.shape_builder.as_ref()?.link());
         if let Some(prev) = prev {
             let t = animate.then(|| self.scene.get(id, P_SHAPE_MIX).unwrap_or(1.0));
             if let Some((start, sign, spring)) = link.retarget(prev, t) {
@@ -44,7 +44,7 @@ impl RuntimeCore {
     fn project_shape_links_cold(&self) {
         let mut path = String::new();
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else { continue };
+            let Some(n) = self.tree.get_node(i) else { continue };
             let Some(link) = n.vis.shape_builder.as_ref().and_then(|b| b.link()) else { continue };
             if link.active() {
                 link.sync(self.shape_progress(n.id));
@@ -53,10 +53,10 @@ impl RuntimeCore {
             let Some(canvas) = self.scene.presented(n.id) else { continue };
             let mut frame = |key: &str| {
                 path.clear();
-                path.push_str(self.tree.nodes[parent].path.as_str());
+                path.push_str(self.tree.node(parent).path.as_str());
                 commit::path::push_segment(&mut path, Some(key), 0);
                 let &id = self.tree.path_ids.get(path.as_str())?;
-                let node = &self.tree.nodes[*self.tree.node_index.get(&id)?];
+                let node = self.tree.node(*self.tree.node_index.get(&id)?);
                 let p = self.scene.presented(id)?;
                 let k = self.scene.get(id, P_SCALE).unwrap_or(node.static_scale) * p.transform.scale.x;
                 let [ox, oy] = node.vis.origin.unwrap_or([0.5, 0.5]);

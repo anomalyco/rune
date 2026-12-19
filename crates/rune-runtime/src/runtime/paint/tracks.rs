@@ -556,7 +556,7 @@ impl LiveColors {
     reorder_jump: impl FnOnce() -> f32,
 ) -> bool {
     let Some(o_idx) = old else { return false };
-    let o = &tree.nodes[o_idx];
+    let o = tree.node(o_idx);
     if o.is_moved_stub() {
         return false;
     }
@@ -588,7 +588,7 @@ impl LiveColors {
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()
-        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.nodes[p].id)
+        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.node(p).id)
         && plain_cold(n)
         && plain_cold(o)
         && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == n.id))

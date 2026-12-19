@@ -35,7 +35,7 @@ impl RuntimeCore {
             revealed_override,
             line_home_end_override,
             overrides,
-        )) = self.tree.nodes[i].input.as_deref().map(|inp| {
+        )) = self.tree.node(i).input.as_deref().map(|inp| {
             (
                 inp.access.clone(),
                 inp.change.clone(),
@@ -153,7 +153,7 @@ impl RuntimeCore {
                 return false;
             };
             if self.tree.node_is_secure(i)
-                || self.tree.nodes[i]
+                || self.tree.node(i)
                     .input
                     .as_deref()
                     .is_some_and(|inp| inp.edit.is_secure() || !inp.accepts_text_drop)
@@ -186,7 +186,7 @@ impl RuntimeCore {
         if self.tree.node_is_secure(si) || !self.can_drop_text_into_input(ti) {
             return false;
         }
-        let src_access = self.tree.nodes[si]
+        let src_access = self.tree.node(si)
             .input
             .as_deref()
             .and_then(|inp| inp.access.clone());
@@ -197,7 +197,7 @@ impl RuntimeCore {
                 }
                 _ => None,
             },
-            None => self.tree.nodes[si]
+            None => self.tree.node(si)
                 .input
                 .as_deref()
                 .filter(|inp| !inp.edit.is_secure() && inp.edit.range() == drop.source_range)
@@ -250,7 +250,7 @@ impl RuntimeCore {
         dst: usize,
         slice: &crate::edit::DraggedSlice,
     ) -> bool {
-        let Some(inp) = self.tree.nodes[ti].input.as_deref() else {
+        let Some(inp) = self.tree.node(ti).input.as_deref() else {
             return false;
         };
         let Some(access) = inp.access.clone() else {
@@ -322,11 +322,11 @@ impl RuntimeCore {
         if !self.can_drop_text_into_input(ji) || text.is_empty() {
             return false;
         }
-        let path = self.tree.nodes[ji].path.to_string();
+        let path = self.tree.node(ji).path.to_string();
         let drop_byte = at
             .and_then(|(x, y)| self.input_drop_caret_at(ji, x, y).map(|(b, _)| b))
             .or_else(|| {
-                self.tree.nodes[ji]
+                self.tree.node(ji)
                     .input
                     .as_deref()
                     .map(|inp| inp.edit.focus)

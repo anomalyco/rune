@@ -53,7 +53,7 @@ impl MotionState {
     /// Largest remaining reveal fade fraction (`0.0..=1.0`) among running reveals in `ri`'s subtree.
     #[doc(hidden)] pub fn subtree_reveal_remaining(
         &self,
-        nodes: &[Node],
+        tree: &crate::runtime::types::TreeState,
         scene: &Scene,
         time_scale: f32,
         ri: usize,
@@ -63,9 +63,8 @@ impl MotionState {
         }
         let store = scene.store();
         let mut rem = 0.0_f32;
-        let mut j = ri;
-        while j < nodes.len() && (j == ri || nodes[j].parent().is_some_and(|p| p >= ri)) {
-            let nid = nodes[j].id;
+        for j in tree.walk_preorder(ri) {
+            let nid = tree.node(j).id;
             if let Some(fade) = self.reveal_fade(nid)
                 && store.node_time_scale(nid) > 0.0
             {
@@ -74,7 +73,6 @@ impl MotionState {
                     return 1.0;
                 }
             }
-            j += 1;
         }
         rem
     }

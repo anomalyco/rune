@@ -4,9 +4,9 @@ use super::*;
 impl RuntimeCore {
     /// What a press on node `i` leaves as it is, from it and its ancestors.
     fn on_press_keeps(&self, i: usize) -> OnPress {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
             .take_while(|&p| self.allowed(p))
-            .map(|p| self.tree.nodes[p].focus.preserve_on_press)
+            .map(|p| self.tree.node(p).focus.preserve_on_press)
             .fold(OnPress::default(), |a, b| OnPress { focus: a.focus || b.focus, selection: a.selection || b.selection })
     }
 
@@ -25,8 +25,8 @@ impl RuntimeCore {
     /// from the nearest [`El::trailing_space_on_double_click`] on `i` or its ancestors (`true`
     /// when unset).
     #[doc(hidden)] pub fn trailing_space_on_double_click_for(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .find_map(|p| self.tree.nodes[p].cold.trailing_space_on_double_click)
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .find_map(|p| self.tree.node(p).cold.trailing_space_on_double_click)
             .unwrap_or(true)
     }
 
@@ -34,51 +34,49 @@ impl RuntimeCore {
     /// if no selectable text or overlying hit target sits above it. Works in both LTR and RTL
     /// lists and nested lists because it checks the marker node's own drawn box.
     #[doc(hidden)] pub fn marker_anchor_at(&self, x: f32, y: f32) -> Option<usize> {
-        let top_hit = self.top_hit(x, y);
-        let nodes = &self.tree.nodes;
-        for li in (0..nodes.len()).rev() {
-            let n = &nodes[li];
+        use std::ops::ControlFlow;
+        let root = self.top_hit(x, y).or_else(|| self.tree.root_slot())?;
+        crate::runtime::selectable::virtual_selection::order::for_each_rev_preorder(&self.tree, root, |li| {
+            let n = self.tree.node(li);
             let in_list = || {
-                std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                std::iter::successors(n.parent(), |&p| self.tree.parent_of(p))
                     .find(|&p| {
-                        let r = nodes[p].role();
+                        let r = self.tree.node(p).role();
                         !matches!(r, "" | "none" | "presentation")
-                            && !(r == "group" && !nodes[p].explicit_group())
+                            && !(r == "group" && !self.tree.node(p).explicit_group())
                     })
-                    .is_some_and(|p| nodes[p].role() == "list")
+                    .is_some_and(|p| self.tree.node(p).role() == "list")
             };
             let is_item = n.role() == "listitem"
                 || (n.role() == "checkbox" && !n.has_primary_handler() && in_list());
             if !is_item || !self.allowed(li) || self.subtree_exiting(li) {
-                continue;
+                return ControlFlow::Continue(());
             }
-            if let Some(th) = top_hit
-                && !self.node_holds(th, li)
-            {
-                continue;
-            }
-            let marker = li + 1;
-            if marker >= nodes.len()
-                || nodes[marker].parent() != Some(li)
-                || !(nodes[marker].a11y.hidden || nodes[marker].role() == "list-marker")
-            {
-                continue;
-            }
-            if !self.allowed(marker)
+            let Some(marker) = self.tree.first_child(li) else {
+                return ControlFlow::Continue(());
+            };
+            let mn = self.tree.node(marker);
+            if !(mn.a11y.hidden || mn.role() == "list-marker")
+                || !self.allowed(marker)
                 || self.subtree_exiting(marker)
                 || self.paint.drawn.get(marker).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0)
                 || !self.node_contains(marker, x, y)
             {
-                continue;
+                return ControlFlow::Continue(());
             }
-            let first = (li + 1..nodes.len())
-                .take_while(|&j| self.node_holds(li, j))
-                .find(|&j| !self.node_holds(marker, j) && self.is_selectable(j) && self.allowed(j) && !self.subtree_exiting(j));
-            if first.is_some() {
-                return first;
+            let mut cur = self.tree.walk_preorder_skip(li);
+            cur.next();
+            while let Some(j) = cur.next() {
+                if j == marker {
+                    cur.skip_subtree(marker);
+                    continue;
+                }
+                if self.is_selectable(j) && self.allowed(j) && !self.subtree_exiting(j) {
+                    return ControlFlow::Break(j);
+                }
             }
-        }
-        None
+            ControlFlow::Continue(())
+        })
     }
 
     /// A primary press on `target` (None: on nothing). On selectable text it starts a selection
@@ -98,7 +96,7 @@ impl RuntimeCore {
         };
         let on_link = self.link_at(i, x, y).is_some();
         let Some(at) = self.text_index_at(i, x, y) else { return };
-        let path = self.tree.nodes[i].path.clone();
+        let path = self.tree.node(i).path.clone();
         let content = self.content_of(i).to_owned();
         let now = self.now_clock();
         let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3);
@@ -142,7 +140,7 @@ impl RuntimeCore {
     /// and triple-click select the first word or paragraph of `i` (never the marker itself).
     fn selection_down_marker(&mut self, i: usize, x: f32, y: f32, touch: bool) {
         use super::selectable::{Unit, phase, virtual_selection::EndRef, with_trailing_space};
-        let path = self.tree.nodes[i].path.clone();
+        let path = self.tree.node(i).path.clone();
         let content = self.content_of(i).to_owned();
         let now = self.now_clock();
         let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3);
@@ -187,10 +185,10 @@ impl RuntimeCore {
     /// Whether a visible descendant of `off_node` covering `(x, y)` re-enabled text selection
     /// (`El::selection_enabled(true)` inside `El::selection_enabled(false)`).
     fn selection_re_enabled_at(&self, off_node: usize, x: f32, y: f32) -> bool {
-        let nodes = &self.tree.nodes;
-        (off_node + 1..nodes.len())
-            .take_while(|&j| self.node_holds(off_node, j))
-            .any(|j| !nodes[j].selection_off() && self.node_visible_at(j, x, y))
+        self.tree
+            .walk_preorder(off_node)
+            .skip(1)
+            .any(|j| !self.tree.node(j).selection_off() && self.node_visible_at(j, x, y))
     }
 
     /// Whether node `i` must keep primary presses / drags instead of letting an enclosing
@@ -202,7 +200,7 @@ impl RuntimeCore {
     /// containers, modals, and caret-browsing / group containers still allow empty-space drags
     /// inside their padding.
     fn blocks_group_empty_drag(&self, i: usize, inside_group: bool) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let h = &*n.handlers;
         if h.on_press.is_some()
             || h.on_double_press.is_some()
@@ -276,27 +274,28 @@ impl RuntimeCore {
             return None;
         }
         let top_hit = self.top_hit(x, y);
+        use std::ops::ControlFlow;
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
         let mut disabled_descendant: Option<usize> = None;
         let mut blocked_descendant: Option<usize> = None;
+        let mut abort = false;
         let mut group: Option<usize> = None;
-        for k in (0..count).rev() {
-            let i = if order.is_empty() { k } else { order[k] as usize };
-            let n = &self.tree.nodes[i];
+        let mut step = |i: usize| -> ControlFlow<()> {
+            let n = self.tree.node(i);
             let wants_check = n.selection_group()
                 || n.focus.preserve_on_press.selection
                 || n.role() == "button"
                 || (disabled_descendant.is_none() && n.selection_off());
             if !wants_check || !self.node_visible_at(i, x, y) {
-                continue;
+                return ControlFlow::Continue(());
             }
             if n.focus.preserve_on_press.selection {
-                return None;
+                abort = true;
+                return ControlFlow::Break(());
             }
             if n.selection_group() {
                 group = Some(i);
-                break;
+                return ControlFlow::Break(());
             }
             if n.role() == "button" && blocked_descendant.is_none() {
                 blocked_descendant = Some(i);
@@ -304,6 +303,25 @@ impl RuntimeCore {
             if disabled_descendant.is_none() && n.selection_off() {
                 disabled_descendant = Some(i);
             }
+            ControlFlow::Continue(())
+        };
+        if order.is_empty() {
+            if let Some(root) = self.tree.root_slot() {
+                let _ = crate::runtime::selectable::virtual_selection::order::for_each_rev_preorder(
+                    &self.tree,
+                    root,
+                    &mut step,
+                );
+            }
+        } else {
+            for &raw in order.iter().rev() {
+                if step(raw as usize).is_break() {
+                    break;
+                }
+            }
+        }
+        if abort {
+            return None;
         }
         let g = group?;
         if blocked_descendant.is_some_and(|b| self.node_holds(g, b)) {
@@ -311,7 +329,7 @@ impl RuntimeCore {
         }
         let off_node = disabled_descendant
             .filter(|&c| self.node_holds(g, c))
-            .or_else(|| self.tree.nodes[g].selection_off().then_some(g));
+            .or_else(|| self.tree.node(g).selection_off().then_some(g));
         if let Some(off) = off_node
             && !self.selection_re_enabled_at(off, x, y)
         {
@@ -326,7 +344,7 @@ impl RuntimeCore {
                 if self.blocks_group_empty_drag(a, a != g && self.node_holds(g, a)) {
                     return None;
                 }
-                cur = self.tree.nodes[a].parent();
+                cur = self.tree.node(a).parent();
             }
         }
         let mut cur = Some(g);
@@ -334,7 +352,7 @@ impl RuntimeCore {
             if self.blocks_group_empty_drag(a, false) {
                 return None;
             }
-            cur = self.tree.nodes[a].parent();
+            cur = self.tree.node(a).parent();
         }
         self.group_anchor_point(g, x, y)
     }
@@ -345,7 +363,7 @@ impl RuntimeCore {
     fn selection_down_group_space(&mut self, i: usize, at: usize, x: f32, y: f32) {
         use super::selectable::phase;
         self.edit.selectable.presses.clear();
-        let path = self.tree.nodes[i].path.clone();
+        let path = self.tree.node(i).path.clone();
         let content = self.content_of(i).to_owned();
         let at = at.min(content.len());
         self.select_step(phase::Event::Arm {
@@ -377,7 +395,7 @@ impl RuntimeCore {
     /// while a finger is down still applies `CLICK_SLOP`.
     #[doc(hidden)] pub fn press_selection_for_impl(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool) {
         if target.or_else(|| self.top_hit(x, y)).is_some_and(|t| self.press_keeps_selection(t)) { return; }
-        let wait_slop = !touch && target.is_some_and(|t| self.tree.nodes[t].handlers.click_slop.is_some());
+        let wait_slop = !touch && target.is_some_and(|t| self.tree.node(t).handlers.click_slop.is_some());
         if let Some(i) = self.selectable_at(x, y) {
             self.selection_down_with_primary(Some(i), target, x, y, touch, wait_slop);
         } else if let Some(i) = self.marker_anchor_at(x, y) {

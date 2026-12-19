@@ -91,19 +91,22 @@ impl RuntimeCore {
                 let indices = |f: Face| Some((self.tree.index_of_id(f.row)?, self.tree.index_of_id(f.ink)?));
                 let (Some((a, i)), Some((b, j))) = (indices(seam.top), indices(seam.bottom)) else { continue };
                 let geom = self.tree.geom(&self.commit.layout);
-                if geom.h(&self.tree.nodes[i]) != seam.top.height || geom.h(&self.tree.nodes[j]) != seam.bottom.height {
+                if geom.h(self.tree.node(i)) != seam.top.height || geom.h(self.tree.node(j)) != seam.bottom.height {
                     continue;
                 }
                 let top = |row: usize, ink: usize, dy: &[f32]| {
-                    self.scene.presented(self.tree.nodes[ink].id).map(|p| {
+                    self.scene.presented(self.tree.node(ink).id).map(|p| {
                         p.rect.y
-                            + std::iter::successors(Some(ink), |&k| self.tree.nodes[k].parent().filter(|&q| q >= row))
+                            + std::iter::successors(
+                                self.tree.contains_descendant(row, ink).then_some(ink),
+                                |&k| (k != row).then(|| self.tree.parent_of(k)).flatten(),
+                            )
                                 .map(|k| dy.get(k).copied().unwrap_or(0.0))
                                 .sum::<f32>()
                     })
                 };
                 let (Some(ay), Some(by)) = (top(a, i, &self.paint.row_dy), top(b, j, &self.paint.row_dy)) else { continue };
-                let end = ay + geom.h(&self.tree.nodes[i]);
+                let end = ay + geom.h(self.tree.node(i));
                 let raw = by - end;
                 let goal = geom.target(&self.tree.nodes, j)[1] - geom.target(&self.tree.nodes, i)[3];
                 let want = match seam.boundary {
@@ -133,7 +136,7 @@ impl RuntimeCore {
                 // through a reveal layer; new rows and streaming edges retain their masks.
                 if !self.paint.row_mask.is_empty() {
                     for r in [a, b] {
-                        if self.motion.grows.get(&self.tree.nodes[r].id).is_some_and(|g| g.whole && g.linear_edge) {
+                        if self.motion.grows.get(&self.tree.node(r).id).is_some_and(|g| g.whole && g.linear_edge) {
                             self.paint.row_mask[r] = -1.0;
                         }
                     }

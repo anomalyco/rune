@@ -143,7 +143,7 @@ impl RuntimeCore {
     /// the composition covers read as one line.
     pub fn text_line(&self, key: &str, byte: usize) -> Option<TextLine> {
         let i = self.live_named(None, key)?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() { return None; }
         let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         let e = &inp.edit;
@@ -215,12 +215,12 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || self.subtree_unmounted(i) {
             return None;
         }
-        if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .any(|k| self.tree.nodes[k].is_secure())
+        if std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .any(|k| self.tree.node(k).is_secure())
         {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if live.is_some_and(crate::edit::TextEdit::is_secure) {
             return None;
@@ -415,7 +415,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || self.node_disabled(i) {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() {
             return None;
         }
@@ -473,7 +473,7 @@ impl RuntimeCore {
     /// Window point `(x, y)` in field-local logical points from node `i`'s top-left, matching
     /// [`crate::el::TextGeometryLine`] coordinates.
     #[doc(hidden)] pub fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
-        let _ = self.tree.nodes.get(i)?;
+        let _ = self.tree.get_node(i)?;
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
         let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
@@ -490,7 +490,7 @@ impl RuntimeCore {
         y: f32,
         single: bool,
     ) -> Option<super::click::Hit> {
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         let g = n.input.as_deref().and_then(|inp| inp.geometry.as_deref());
         resolve_input_hit(
             edit,
@@ -735,7 +735,7 @@ impl RuntimeCore {
     pub(super) fn focused_field_lines_candidate(&self) -> Option<super::field_lines_lazy::Candidate<'_>> {
         let i = self.focused_index()?;
         if self.subtree_exiting(i) || self.node_disabled(i) { return None; }
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         if n.is_secure() { return None; }
         let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if !inp.edit.focused || inp.edit.is_secure() || inp.single_line || inp.geometry.is_some()

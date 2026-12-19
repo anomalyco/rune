@@ -370,7 +370,7 @@ impl RuntimeCore {
     /// runs: reusing a `memo` moves its nodes out of the last commit's, leaving placeholders
     /// the selection can't be found in.
     #[doc(hidden)] pub fn selection_by_path(&self) -> Vec<SelectedRange> {
-        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.nodes[i].path.to_string(), a, b)).collect()
+        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.node(i).path.to_string(), a, b)).collect()
     }
 
     /// The line boxes of `ranges` laid out in a measure's `nodes`, found there by path.
@@ -476,7 +476,7 @@ impl RuntimeCore {
                 if live_tree {
                     Some(held)
                 } else {
-                    let path = &self.tree.nodes[held].path;
+                    let path = &self.tree.node(held).path;
                     nodes.iter().position(|n| n.path == *path)
                 }
             })?;

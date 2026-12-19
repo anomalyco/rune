@@ -34,7 +34,7 @@ impl RuntimeCore {
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;
-        let base_path = base.map(|b| self.tree.nodes[b].path.as_str());
+        let base_path = base.map(|b| self.tree.node(b).path.as_str());
 
         if h == f {
             let (a, b) = (sel.anchor.min(sel.focus), sel.anchor.max(sel.focus));
@@ -96,7 +96,6 @@ impl RuntimeCore {
         }
 
         let g = self.selection_live(g_path)?;
-        let g_end = self.tree.subtree_end(g);
         let mut ctx = PinnedCollectCtx {
             base,
             base_path,
@@ -114,7 +113,7 @@ impl RuntimeCore {
             skipped_unbuilt: false,
             byte_capped: false,
         };
-        self.walk_mounted_range_pinned(g, g_end, &mut ctx);
+        self.walk_mounted_range_pinned(g, &mut ctx);
 
         let text = ctx.out.finish();
         (!text.is_empty()).then_some(TextSelection {
@@ -135,7 +134,7 @@ impl RuntimeCore {
         let a = if end_ref == ctx.first_end { ctx.first_byte.min(len) } else { 0 };
         let b = if end_ref == ctx.last_end { ctx.last_byte.min(len) } else { len };
         if a >= b {
-            if len == 0 && let Some(spec) = self.tree.nodes[j].text() {
+            if len == 0 && let Some(spec) = self.tree.node(j).text() {
                 let beside = ctx.prev_mounted.is_some_and(|p| self.beside(p, j));
                 ctx.out.push_empty(spec, beside);
                 ctx.prev_mounted = Some(j);
@@ -143,7 +142,7 @@ impl RuntimeCore {
             return false;
         }
         let piece = self.selected_piece(j, a..b, ctx.base);
-        let Some(spec) = self.tree.nodes[j].text() else { return false };
+        let Some(spec) = self.tree.node(j).text() else { return false };
         let beside = ctx.prev_mounted.is_some_and(|p| self.beside(p, j));
         let capped = ctx.out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
         ctx.texts.push(piece);
@@ -151,38 +150,36 @@ impl RuntimeCore {
         capped
     }
 
-    fn walk_mounted_range_pinned(&self, start: usize, end: usize, ctx: &mut PinnedCollectCtx<'_>) {
-        let mut j = start;
-        while j <= end && !ctx.byte_capped {
-            let path = self.tree.nodes[j].path.as_str();
+    fn walk_mounted_range_pinned(&self, root: usize, ctx: &mut PinnedCollectCtx<'_>) {
+        let mut cur = self.tree.walk_preorder_skip(root);
+        while !ctx.byte_capped
+            && let Some(j) = cur.next()
+        {
+            let path = self.tree.node(j).path.as_str();
             if let Some(v) = self.commit.virtuals.get(path)
                 && !self.subtree_exiting(j)
                 && self.selection_allowed(j)
                 && !v.selection.scope.inert
             {
-                let list_end = self.tree.subtree_end(j);
                 if !v.keys.is_empty()
                     && let Some((row_start, row_end)) =
                         self.list_row_span_in_range(j, v, &ctx.first_ord, &ctx.last_ord)
                 {
-                    self.walk_virtual_list_pinned(j, list_end, path, v, row_start, row_end, ctx);
+                    self.walk_virtual_list_pinned(j, path, v, row_start, row_end, ctx);
                 }
-                j = list_end + 1;
+                cur.skip_subtree(j);
                 continue;
             }
             if self.member(j, ctx.g) && self.append_mounted_pinned(j, ctx) {
                 ctx.byte_capped = true;
                 break;
             }
-            j += 1;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn walk_virtual_list_pinned(
         &self,
         list_node: usize,
-        list_end: usize,
         list_path: &str,
         v: &VirtualList,
         row_start: usize,
@@ -225,11 +222,10 @@ impl RuntimeCore {
             prev_r = Some(r);
             if v.is_mounted(r) {
                 let row_path = crate::runtime::flatten::node_path(list_path, Some(&v.keys[r]), 0);
-                let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path) else {
+                let Some(row_node) = self.tree.children(list_node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c)) else {
                     continue;
                 };
-                let row_end_node = self.tree.subtree_end(row_node);
-                self.walk_mounted_range_pinned(row_node, row_end_node, ctx);
+                self.walk_mounted_range_pinned(row_node, ctx);
             } else if v.selection.pins.has_text_row(&v.keys[r]) {
                 ctx.prev_mounted = None;
                 let row_key = &v.keys[r];

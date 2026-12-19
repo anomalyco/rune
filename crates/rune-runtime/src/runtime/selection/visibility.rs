@@ -33,7 +33,7 @@ impl RuntimeCore {
             if super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, self.geom(), j) {
                 return true;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
@@ -63,12 +63,12 @@ impl RuntimeCore {
                     own = self.scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
                 }
                 if n.vis.group_opacity.is_some() {
-                    let parent_group = std::iter::successors(n.parent(), |&k| self.tree.nodes[k].parent())
+                    let parent_group = std::iter::successors(n.parent(), |&k| self.tree.node(k).parent())
                         .find(|&k| {
-                            let an = &self.tree.nodes[k];
+                            let an = self.tree.node(k);
                             an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
                         })
-                        .map_or(0.0, |k| self.scene.get(self.tree.nodes[k].id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0));
+                        .map_or(0.0, |k| self.scene.get(self.tree.node(k).id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0));
                     own *= group_factor(
                         &self.scene,
                         self.kbd.focus.keyboard(),

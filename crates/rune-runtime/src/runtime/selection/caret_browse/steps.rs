@@ -53,7 +53,7 @@ impl RuntimeCore {
             let content = self.content_of(focus_node);
             let a = content.floor_char_boundary(sel.anchor.min(focus_byte).min(content.len()));
             let b = content.floor_char_boundary(sel.anchor.max(focus_byte).min(content.len()));
-            let n = &self.tree.nodes[focus_node];
+            let n = self.tree.node(focus_node);
             let flow = n.text_layout().map(TextLayout::view);
             let to = match (flow.as_ref(), n.elided) {
                 (Some(l), Some(e)) => {
@@ -68,7 +68,7 @@ impl RuntimeCore {
             return StepOut::Mounted(focus_node, to, crate::text::Affinity::Downstream);
         }
         let anchor_first = self.tree_order(anchor_end) < self.tree_order(EndRef::Mounted(focus_node));
-        let forward = right == (self.tree.nodes[host].flow() == crate::el::Flow::Ltr);
+        let forward = right == (self.tree.node(host).flow() == crate::el::Flow::Ltr);
         let pick_focus = forward == anchor_first;
         if pick_focus {
             StepOut::Mounted(focus_node, focus_byte, crate::text::Affinity::Downstream)
@@ -103,7 +103,7 @@ impl RuntimeCore {
         shift: bool,
     ) -> StepOut {
         let i = texts[focus_pos];
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text() else {
             return StepOut::Mounted(i, focus_byte, affinity);
         };
@@ -181,7 +181,7 @@ impl RuntimeCore {
             if focus_pos + 1 < texts.len() {
                 let next_node = texts[focus_pos + 1];
                 let next_byte = if word && self.kbd.key_platform == crate::KeyPlatform::Mac
-                    && let Some(next_spec) = self.tree.nodes[next_node].text()
+                    && let Some(next_spec) = self.tree.node(next_node).text()
                 {
                     let next_pills = pill_ranges(next_spec);
                     crate::edit::next_word_in_on(next_spec.content_str(), 0, &next_pills, self.kbd.key_platform)
@@ -210,7 +210,7 @@ impl RuntimeCore {
         }
         if focus_pos > 0 {
             let prev_node = texts[focus_pos - 1];
-            let Some(prev_spec) = self.tree.nodes[prev_node].text() else {
+            let Some(prev_spec) = self.tree.node(prev_node).text() else {
                 return StepOut::Mounted(prev_node, 0, crate::text::Affinity::Downstream);
             };
             let prev_len = prev_spec.content_str().len();
@@ -227,7 +227,7 @@ impl RuntimeCore {
 
     /// Visual line start or end inside `i`, preserving soft-wrapped end affinity.
     #[doc(hidden)] pub fn step_line_edge(&self, i: usize, byte: usize, affinity: crate::text::Affinity, end: bool) -> (usize, crate::text::Affinity) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let content = self.content_of(i);
         let byte = content.floor_char_boundary(byte.min(content.len()));
         if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
@@ -295,7 +295,7 @@ impl RuntimeCore {
         goal_x: f32,
     ) -> StepOut {
         let i = texts[focus_pos];
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let content = self.content_of(i);
         if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
             let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, self.node_target(i), 1.0);
@@ -324,7 +324,7 @@ impl RuntimeCore {
         }
         if let Some(adj) = adj {
             let (byte, aff) = self.edge_hit_unscrolled(adj, goal_x, down);
-            let pills = self.tree.nodes[adj].text_spec().map(pill_ranges).unwrap_or_default();
+            let pills = self.tree.node(adj).text_spec().map(pill_ranges).unwrap_or_default();
             return StepOut::Mounted(adj, snap_out_of_pill(&pills, byte, down), aff);
         }
         StepOut::Mounted(i, if down { content.len() } else { 0 }, crate::text::Affinity::Downstream)
@@ -342,7 +342,7 @@ impl RuntimeCore {
         shift: bool,
     ) -> StepOut {
         let i = texts[focus_pos];
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let content = self.content_of(i);
         let macos = self.kbd.key_platform == crate::KeyPlatform::Mac;
         let pills = n.text_spec().map(pill_ranges).unwrap_or_default();
@@ -365,7 +365,7 @@ impl RuntimeCore {
             if focus_pos + 1 < texts.len() {
                 let next_node = texts[focus_pos + 1];
                 let next_content = self.content_of(next_node);
-                let next_pills = self.tree.nodes[next_node].text_spec().map(pill_ranges).unwrap_or_default();
+                let next_pills = self.tree.node(next_node).text_spec().map(pill_ranges).unwrap_or_default();
                 let next_byte = if macos { para_end(next_content, 0) } else { 0 };
                 return StepOut::Mounted(next_node, snap_out_of_pill(&next_pills, next_byte, true), crate::text::Affinity::Downstream);
             }
@@ -393,7 +393,7 @@ impl RuntimeCore {
         if focus_pos > 0 {
             let prev_node = texts[focus_pos - 1];
             let prev_content = self.content_of(prev_node);
-            let prev_pills = self.tree.nodes[prev_node].text_spec().map(pill_ranges).unwrap_or_default();
+            let prev_pills = self.tree.node(prev_node).text_spec().map(pill_ranges).unwrap_or_default();
             let prev_byte = para_start(prev_content, prev_content.len());
             return StepOut::Mounted(prev_node, snap_out_of_pill(&prev_pills, prev_byte, false), crate::text::Affinity::Downstream);
         }
@@ -414,8 +414,8 @@ impl RuntimeCore {
         goal_x: f32,
     ) -> StepOut {
         let i = texts[focus_pos];
-        let page_h = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(false))
+        let page_h = std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .find(|&p| self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.has(false))
             .map(|v| { let vt = self.node_target(v); (vt[3] - vt[1]).max(1.0) });
         let last_text = texts.last().copied().unwrap_or(texts[0]);
         let Some(page_h) = page_h else {
@@ -482,7 +482,7 @@ impl RuntimeCore {
         } else {
             self.hit_unscrolled(chosen, goal_x, target_y)
         };
-        let pills = self.tree.nodes[chosen].text_spec().map(pill_ranges).unwrap_or_default();
+        let pills = self.tree.node(chosen).text_spec().map(pill_ranges).unwrap_or_default();
         let byte = snap_out_of_pill(&pills, byte, down);
         if chosen == i && byte == focus_byte {
             return self.step_vertical(host, texts, focus_pos, focus_byte, affinity, down, shift, goal_x);

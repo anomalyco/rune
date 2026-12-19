@@ -87,23 +87,23 @@ impl RuntimeCore {
                     let b = anchor::boundary_index(nodes, i);
                     if b.is_none_or(|b| b < i) && deferred.is_empty() {
                         let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, None, b, inset_win);
-                        set_live_check_anchor_target(nodes, self.geom(), &mut rects, &mut modes, i, placed, mode);
+                        set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, placed, mode);
                     } else {
                         deferred.push((i, None, b));
                     }
                 } else {
-                    set_live_check_anchor_target(nodes, self.geom(), &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
+                    set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
                 }
             } else if let Some(j) = anchor::anchor_index(nodes, i, a) {
                 let b = anchor::boundary_index(nodes, i);
                 if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
                     let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, Some(j), b, inset_win);
-                    set_live_check_anchor_target(nodes, self.geom(), &mut rects, &mut modes, i, placed, mode);
+                    set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, placed, mode);
                 } else {
                     deferred.push((i, Some(j), b));
                 }
             } else {
-                set_live_check_anchor_target(nodes, self.geom(), &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
+                set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
             }
         }
         let mut remaining = deferred;
@@ -113,15 +113,15 @@ impl RuntimeCore {
             for &(i, j, b) in &remaining {
                 if remaining.iter().any(|&(k, _, _)| {
                     k != i
-                        && (j.is_some_and(|j| anchor::in_subtree(nodes, j, k))
-                            || b.is_some_and(|b| anchor::in_subtree(nodes, b, k)))
+                        && (j.is_some_and(|j| self.tree.contains_descendant(k, j))
+                            || b.is_some_and(|b| self.tree.contains_descendant(k, b)))
                 }) {
                     next.push((i, j, b));
                     continue;
                 }
                 let a = nodes[i].above.as_ref().unwrap();
                 let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, j, b, inset_win);
-                set_live_check_anchor_target(nodes, self.geom(), &mut rects, &mut modes, i, placed, mode);
+                set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, placed, mode);
                 progressed = true;
             }
             if !progressed {
@@ -133,7 +133,7 @@ impl RuntimeCore {
             remaining = next;
         }
         for i in span_y {
-            apply_live_check_span_y(nodes, self.geom(), &mut rects, &mut modes, i);
+            apply_live_check_span_y(&self.tree, self.geom(), &mut rects, &mut modes, i);
         }
         Some((rects, modes))
     }
@@ -293,9 +293,9 @@ impl RuntimeCore {
         let t = self.live_check_target_rect(rects, b, win);
         let mut r = if zoomed { self.live_check_zoomed_rect(rects, b, t, win) } else { t };
         if zoomed {
-            let own = self.tree.nodes[b].static_scale;
+            let own = self.tree.node(b).static_scale;
             if (own - 1.0).abs() > 1e-5 {
-                let [ox, oy] = self.tree.nodes[b].vis.origin.unwrap_or([0.5, 0.5]);
+                let [ox, oy] = self.tree.node(b).vis.origin.unwrap_or([0.5, 0.5]);
                 let (px, py) = (r[0] + ox * (r[2] - r[0]), r[1] + oy * (r[3] - r[1]));
                 r = [px + (r[0] - px) * own, py + (r[1] - py) * own, px + (r[2] - px) * own, py + (r[3] - py) * own];
             }
@@ -378,45 +378,39 @@ impl RuntimeCore {
 /// Propagates updated `(px, py)` from `root` into all non-`above` descendants using stored
 /// post-RTL `Node::local` coordinates (mirroring `Measurement::place` / `place_deferred` to 0 ULP).
 #[cfg(debug_assertions)]
-fn propagate_live_check_subtree(nodes: &[Node], geom: types::NodeGeom<'_>, rects: &mut [[f32; 4]], root: usize) {
-    let mut c = root + 1;
-    while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= root) {
-        if nodes[c].above.is_some() || is_elided_inline_child(nodes, geom, c) {
-            let skip = c;
-            c += 1;
-            while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= skip) {
-                c += 1;
-            }
+fn propagate_live_check_subtree(tree: &types::TreeState, geom: types::NodeGeom<'_>, rects: &mut [[f32; 4]], root: usize) {
+    let nodes = &tree.nodes;
+    let mut cur = tree.walk_preorder_skip(root);
+    cur.next();
+    while let Some(c) = cur.next() {
+        let node = tree.node(c);
+        if node.above.is_some() || is_elided_inline_child(nodes, geom, c) {
+            cur.skip_subtree(c);
             continue;
         }
-        let p = nodes[c].parent().unwrap();
+        let p = node.parent().unwrap();
         let (px, py) = (rects[p][0], rects[p][1]);
-        rects[c] = if nodes[c].deferred_offscreen() {
+        rects[c] = if node.deferred_offscreen() {
             [px, py, px, py]
         } else {
             let l = geom.local(nodes, c);
             [px + l.x, py + l.y, px + l.x + l.w, py + l.y + l.h]
         };
-        c += 1;
     }
 }
 
 /// Marks `root` and its own non-`above` descendants with `mode` in `modes`.
 #[cfg(debug_assertions)]
-fn mark_live_check_mode_subtree(nodes: &[Node], modes: &mut [TargetMode], root: usize, mode: TargetMode) {
+fn mark_live_check_mode_subtree(tree: &types::TreeState, modes: &mut [TargetMode], root: usize, mode: TargetMode) {
     modes[root] = mode;
-    let mut c = root + 1;
-    while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= root) {
-        if nodes[c].above.is_some() {
-            let skip = c;
-            c += 1;
-            while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= skip) {
-                c += 1;
-            }
+    let mut cur = tree.walk_preorder_skip(root);
+    cur.next();
+    while let Some(c) = cur.next() {
+        if tree.node(c).above.is_some() {
+            cur.skip_subtree(c);
             continue;
         }
         modes[c] = mode;
-        c += 1;
     }
 }
 
@@ -424,7 +418,7 @@ fn mark_live_check_mode_subtree(nodes: &[Node], modes: &mut [TargetMode], root: 
 /// moved, and marks `root`'s own non-`above` subtree in `modes` when non-`Exact`.
 #[cfg(debug_assertions)]
 fn set_live_check_anchor_target(
-    nodes: &[Node],
+    tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
     rects: &mut [[f32; 4]],
     modes: &mut [TargetMode],
@@ -433,11 +427,11 @@ fn set_live_check_anchor_target(
     mode: TargetMode,
 ) {
     rects[root] = placed;
-    if bits(&placed) != bits(&geom.target(nodes, root)) {
-        propagate_live_check_subtree(nodes, geom, rects, root);
+    if bits(&placed) != bits(&geom.target(&tree.nodes, root)) {
+        propagate_live_check_subtree(tree, geom, rects, root);
     }
     if mode != TargetMode::Exact {
-        mark_live_check_mode_subtree(nodes, modes, root, mode);
+        mark_live_check_mode_subtree(tree, modes, root, mode);
     }
 }
 
@@ -445,26 +439,30 @@ fn set_live_check_anchor_target(
 /// unconditionally normalizing descendants from `(px, py) + Node::local` in both `before` and
 /// `after` snapshots so fractional moves stay bit-identical regardless of `orig_y`.
 #[cfg(debug_assertions)]
-fn apply_live_check_span_y(nodes: &[Node], geom: types::NodeGeom<'_>, rects: &mut [[f32; 4]], modes: &mut [TargetMode], i: usize) {
-    let Some(parent) = nodes[i].parent() else { return };
-    let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
+fn apply_live_check_span_y(tree: &types::TreeState, geom: types::NodeGeom<'_>, rects: &mut [[f32; 4]], modes: &mut [TargetMode], i: usize) {
+    let Some(parent) = tree.parent_of(i) else { return };
+    let Some(key) = tree.node(i).cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
     let mut found = None;
-    let mut j = parent + 1;
-    while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= parent) {
-        if j != i && !anchor::in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
+    let mut cur = tree.walk_preorder_skip(parent);
+    cur.next();
+    while let Some(j) = cur.next() {
+        if j == i {
+            cur.skip_subtree(i);
+            continue;
+        }
+        if tree.node(j).key.as_deref() == Some(key) {
             found = Some(j);
             break;
         }
-        j += 1;
     }
     let Some(j) = found else { return };
     let y0 = rects[j][1];
     let h = (rects[j][3] - y0).max(0.0);
     rects[i][1] = y0;
     rects[i][3] = y0 + h;
-    propagate_live_check_subtree(nodes, geom, rects, i);
+    propagate_live_check_subtree(tree, geom, rects, i);
     if modes[j] != TargetMode::Exact && modes[i] != TargetMode::Omitted {
-        mark_live_check_mode_subtree(nodes, modes, i, modes[j]);
+        mark_live_check_mode_subtree(tree, modes, i, modes[j]);
     }
 }
 

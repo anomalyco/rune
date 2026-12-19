@@ -75,7 +75,7 @@ impl RuntimeCore {
     /// Node `i` takes part in the text selection: `allowed`, or only behind an open menu (as
     /// `selection_live`), so a selection across a group's texts is drawn, read and copied whole.
     #[doc(hidden)] pub fn selection_allowed(&self, i: usize) -> bool {
-        self.allowed(i) || (self.tree.nodes.get(i).is_some_and(|n| !n.inert()) && self.blocked_only_by_menu_modal(i))
+        self.allowed(i) || (self.tree.get_node(i).is_some_and(|n| !n.inert()) && self.blocked_only_by_menu_modal(i))
     }
 
     #[doc(hidden)] pub fn virtual_list_allowed(&self, list_path: &str) -> bool {
@@ -91,7 +91,7 @@ impl RuntimeCore {
     #[track_caller]
     #[doc(hidden)] pub fn end_path(&self, end: EndRef) -> &str {
         match end {
-            EndRef::Mounted(i) => &self.tree.nodes[i].path,
+            EndRef::Mounted(i) => &self.tree.node(i).path,
             EndRef::Offscreen(vi, ti) => &self.offscreen_text(vi, ti).path,
         }
     }
@@ -107,7 +107,7 @@ impl RuntimeCore {
     #[track_caller]
     #[doc(hidden)] pub fn end_group_path(&self, end: EndRef) -> Option<&str> {
         match end {
-            EndRef::Mounted(i) => self.group_of(i).map(|g| self.tree.nodes[g].path.as_str()),
+            EndRef::Mounted(i) => self.group_of(i).map(|g| self.tree.node(g).path.as_str()),
             EndRef::Offscreen(vi, ti) => self.offscreen_text(vi, ti).group_path.as_deref(),
         }
     }
@@ -134,18 +134,18 @@ impl RuntimeCore {
             }
             EndRef::Mounted(i) => {
                 let mut cur = i;
-                while let Some(p) = self.tree.nodes[cur].parent() {
-                    if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str()) {
-                        let row_key = self.tree.nodes[cur].key.as_deref()?;
+                while let Some(p) = self.tree.node(cur).parent() {
+                    if let Some(v) = self.commit.virtuals.get(self.tree.node(p).path.as_str()) {
+                        let row_key = self.tree.node(cur).key.as_deref()?;
                         let row_index = v.index_of(row_key)?;
-                        let row_path = &self.tree.nodes[cur].path;
+                        let row_path = &self.tree.node(cur).path;
                         let rel_path = if i == cur {
                             String::new()
                         } else {
-                            self.tree.nodes[i].path.strip_prefix(row_path.as_str())?.strip_prefix('/')?.to_owned()
+                            self.tree.node(i).path.strip_prefix(row_path.as_str())?.strip_prefix('/')?.to_owned()
                         };
                         return Some(VirtualEnd {
-                            list_path: self.tree.nodes[p].path.to_string(),
+                            list_path: self.tree.node(p).path.to_string(),
                             row_key: row_key.to_owned(),
                             row_index,
                             rel_path,
@@ -259,15 +259,15 @@ impl RuntimeCore {
     fn mounted_row_hash(&self, list_path: &str, row_key: &str, g_path: &str) -> Option<u64> {
         let list_node = self.live(list_path)?;
         let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
-        let row_node = self.tree.direct_child_by_path(list_node, self.tree.nodes.len(), &row_path)?;
+        let row_node = self.tree.children(list_node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c))?;
         let mut hasher = rune_core::fx::FxHasher::default();
-        for j in (row_node..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, row_node)) {
+        for j in self.tree.walk_preorder(row_node) {
             if self.is_selectable(j)
                 && !self.subtree_exiting(j)
                 && self.allowed(j)
-                && self.group_of(j).is_some_and(|g| self.tree.nodes[g].path == g_path)
+                && self.group_of(j).is_some_and(|g| self.tree.node(g).path == g_path)
             {
-                (&self.tree.nodes[j].path, self.content_of(j)).hash(&mut hasher);
+                (&self.tree.node(j).path, self.content_of(j)).hash(&mut hasher);
             }
         }
         Some(hasher.finish())
@@ -404,8 +404,7 @@ impl RuntimeCore {
             return false;
         };
         if let Some(g) = group.or_else(|| self.selection_live(g_path)) {
-            let g_end = self.tree.subtree_end(g);
-            for j in (g + 1)..=g_end {
+            for j in self.tree.walk_preorder(g).skip(1) {
                 if self.member(j, g) && !self.content_of(j).is_empty() {
                     let ord = self.tree_order(EndRef::Mounted(j));
                     if ord > first_ord && ord < last_ord {
@@ -497,9 +496,9 @@ impl RuntimeCore {
 
     /// A unique live selectable node at `path`'s keyed identity when an unkeyed ancestor moved.
     fn rebound(&self, path: &str, content: &str, upto: usize) -> Option<usize> {
-        let mut hits = (0..self.tree.nodes.len()).filter(|&i| {
+        let mut hits = self.tree.walk_present().filter(|&i| {
             self.is_selectable(i) && !self.subtree_exiting(i) && self.allowed(i)
-                && same_keyed_path(path, &self.tree.nodes[i].path) && kept(content, self.content_of(i), upto)
+                && same_keyed_path(path, &self.tree.node(i).path) && kept(content, self.content_of(i), upto)
         });
         let first = hits.next()?;
         hits.next().is_none().then_some(first)
@@ -518,13 +517,13 @@ impl RuntimeCore {
             let upto = sel.anchor.max(sel.focus).max(sel.origin.1);
             if let Some(i) = self.rebound(&old_path, &sel.content, upto) {
                 let old_ancs: Vec<&str> = std::iter::successors(Some(old_path.as_str()), |p| p.rsplit_once('/').map(|(a, _)| a)).collect();
-                let new_ancs: Vec<usize> = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).collect();
+                let new_ancs: Vec<usize> = std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).collect();
                 for (&old_anc, &new_anc) in old_ancs.iter().zip(&new_ancs) {
                     if let Some(v) = self.edit.sel_heard.by_path.remove(old_anc) {
-                        self.edit.sel_heard.by_path.insert(self.tree.nodes[new_anc].path.to_string(), v);
+                        self.edit.sel_heard.by_path.insert(self.tree.node(new_anc).path.to_string(), v);
                     }
                 }
-                if let Some(sel) = self.edit.selectable.phase.selection_mut() { sel.path = self.tree.nodes[i].path.to_string(); }
+                if let Some(sel) = self.edit.selectable.phase.selection_mut() { sel.path = self.tree.node(i).path.to_string(); }
                 rebind = true;
             }
         }
@@ -534,7 +533,7 @@ impl RuntimeCore {
             && let Some(far) = sel.far.as_ref().filter(|f| f.end.is_none())
             && let Some(j) = self.rebound(&far.path, &far.content, sel.focus)
         {
-            if let Some(far) = self.edit.selectable.phase.selection_mut().and_then(|s| s.far.as_mut()) { far.path = self.tree.nodes[j].path.to_string(); }
+            if let Some(far) = self.edit.selectable.phase.selection_mut().and_then(|s| s.far.as_mut()) { far.path = self.tree.node(j).path.to_string(); }
             rebind = true;
         }
         if rebind && let Some((h, f)) = self.selection_holder_end().and_then(|h| Some((h, self.focus_holder_end(h)?))) {

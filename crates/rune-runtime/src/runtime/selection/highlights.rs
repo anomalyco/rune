@@ -222,9 +222,7 @@ impl RuntimeCore {
         match self.key_index_for(nodes) {
             Some(index) => index.marked(key).into_iter().for_each(&mut visit),
             None => {
-                visit(root);
-                for i in (root + 1)..nodes.len() {
-                    if !in_subtree(&nodes[i].path) { break; }
+                for i in self.tree.walk_preorder(root) {
                     visit(i);
                 }
             }
@@ -287,14 +285,15 @@ impl RuntimeCore {
     /// Owning text node and first drawn line box `[x0, y0, x1, y1]` (in points) of the highlight
     /// keyed `key`.
     #[doc(hidden)] pub fn find_highlight_box(&self, key: &str) -> Option<(usize, [f32; 4])> {
-        (0..self.tree.nodes.len())
+        self.tree
+            .walk_present()
             .filter(|&i| {
                 !self.subtree_exiting(i)
                     && !self.subtree_unmounted(i)
                     && !self.tree.node_is_secure(i)
             })
             .find_map(|i| {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let highlights = &n.text()?.cold.highlights;
                 let mut layout = None;
                 for (k, h) in highlights.iter().enumerate() {
@@ -327,7 +326,7 @@ impl RuntimeCore {
         let text_elements: rune_core::fx::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
             if self.tree.node_is_secure(i) { continue; }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
             let Some(&at) = text_elements.get(n.path.as_str()) else { continue };
             let text = elements[at].clone();
