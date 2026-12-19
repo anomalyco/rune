@@ -54,6 +54,7 @@ pub use rune_present::MAX_HISTORY_CAPACITY;
 pub use rune_present::POSE_CHROME_QUAD_BYTES;
 pub use rune_present::POSE_MAX_ARMED_LAYERS;
 pub use rune_present::POSE_MAX_CHROME_QUADS;
+pub use rune_present::POSE_MAX_FADE_QUADS;
 pub use rune_present::POSE_MAX_REARM_COMMITS;
 pub use rune_present::POSE_MAX_RETAINED_INSTANCES;
 pub use rune_present::POSE_MAX_STATIONARY_SPANS;

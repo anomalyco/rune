@@ -1,6 +1,9 @@
 //! Armed GPU layout, staged op and GPU state types of the pose-only draw path.
 
-use rune_present::{LayerContentKey, POSE_MAX_CHROME_QUADS, PosePlan, PoseSubmit, RetainedLayerId};
+use rune_present::{
+    LayerContentKey, POSE_MAX_CHROME_QUADS, POSE_MAX_FADE_QUADS, PosePlan, PoseSubmit,
+    RetainedLayerId,
+};
 use rune_paint::atlas::GlyphAtlas;
 
 use crate::{ElementShaderDraw, Instance, LayerDropShadowDraw, LayerMaskDraw, LayerMotionBlurDraw};
@@ -14,6 +17,7 @@ pub struct ArmedGpuLayout {
     pub prefix_end: u32,
     pub retained_start: u32,
     pub retained_end: u32,
+    pub fade_count: u8,
     pub total_instances: u32,
     pub viewport: (u32, u32),
     pub format: rune_gpu::TextureFormat,
@@ -77,6 +81,7 @@ pub struct PoseGpuState {
     pub targets_encoded: bool,
     pub staged: Option<StagedPoseOp>,
     pub chrome_resident: [Option<(u32, Instance)>; POSE_MAX_CHROME_QUADS],
+    pub fade_resident: [Option<Instance>; POSE_MAX_FADE_QUADS],
     pub last_submit: Option<PoseSubmit>,
     pub pose_16b_writes: u64,
     pub pose_chrome_quad_writes: u64,

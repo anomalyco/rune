@@ -23,6 +23,7 @@ use crate::runtime::rect::intersect;
 #[doc(hidden)] pub mod latch;
 #[doc(hidden)] pub mod passthrough;
 #[doc(hidden)] pub mod pose;
+#[doc(hidden)] pub mod scroll_fade;
 #[doc(hidden)] pub mod stationary;
 #[doc(hidden)] pub mod touch_pose;
 #[doc(hidden)] pub mod virtual_window;
@@ -446,6 +447,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
             early_fallback,
             duplicate_id,
             stationary: crate::present::StationaryCapture::default(),
+            scroll_fade: None,
         });
     }
 
@@ -517,7 +519,23 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
         }
+        if cap.scroll_fade.is_none()
+            && !cap.fixed_viewport_box
+            && self
+                .tree
+                .nodes
+                .get(cap.node_index)
+                .is_some_and(scroll_fade::is_certifiable_root_scroll_fade)
+        {
+            traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
+        }
         if let Some(reason) = traits.first_unsupported() {
+            if cap.scroll_fade.is_some() {
+                self.abort_scroll_fade_capture_and_retry(
+                    cap, traits, reason, cap.fixed_viewport_box, true,
+                );
+                return;
+            }
             if cap.fixed_viewport_box && self.retained_presenter_scroll_idle(&cap.spec) {
                 self.close_passthrough_ineligible_scrollport(cap, traits, reason, true);
                 return;
@@ -544,6 +562,16 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 || painted_coverage.enclosing_layer_depth > 0
                 || painted_coverage.clip_provenance
                     != crate::present::ClipProvenance::ProvenFixedRect;
+            if cap.scroll_fade.is_some() {
+                self.abort_scroll_fade_capture_and_retry(
+                    cap,
+                    LayerTraits::SUPPORTED_2D,
+                    crate::present::FallbackReason::StickyOverlap,
+                    memoize,
+                    true,
+                );
+                return;
+            }
             self.close_passthrough_ineligible_scrollport(
                 cap,
                 LayerTraits::SUPPORTED_2D,
@@ -552,6 +580,27 @@ impl PaintRetainedCoreExt for RuntimeCore {
             );
             return;
         }
+        let scroll_fade = match cap.scroll_fade {
+            Some(sf_cap) => match self.certify_retained_scroll_fade(
+                &cap,
+                sf_cap,
+                inst_start,
+                &mut painted_coverage,
+            ) {
+                Ok(spec) => spec,
+                Err((reason, memoize)) => {
+                    let fail_traits = if reason == crate::present::FallbackReason::NonRectangularClip
+                    {
+                        LayerTraits::SUPPORTED_2D.with_non_rectangular_clip()
+                    } else {
+                        LayerTraits::SUPPORTED_2D
+                    };
+                    self.abort_scroll_fade_capture_and_retry(cap, fail_traits, reason, memoize, false);
+                    return;
+                }
+            },
+            None => None,
+        };
         if cap.cycles_active {
             self.paint.keep.or_insert().cycles.end_retained_capture(true);
         }
@@ -563,6 +612,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
             base_scroll_offset,
             &self.instances[inst_start..],
             active_stationary,
+            scroll_fade.as_ref(),
         );
 
         let to_local_rect =
@@ -585,6 +635,10 @@ impl PaintRetainedCoreExt for RuntimeCore {
                     prev.content_hash == content_hash
                         && prev.stationary_span_count == stationary_span_count
                         && prev.stationary_spans() == active_stationary
+                        && crate::present::RetainedScrollFadeSpec::opt_bit_eq(
+                            prev.scroll_fade.as_ref(),
+                            scroll_fade.as_ref(),
+                        )
                         && instances_bytes_eq(&prev.instances, &self.instances[inst_start..])
                         && prev.marks.as_deref().map(Vec::as_slice) == marks_slice
                 })
@@ -694,6 +748,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 painted_coverage,
                 virtual_window,
                 scroll_chrome: None,
+                scroll_fade,
                 stationary_span_count,
                 stationary_spans,
                 stationary_targets,

@@ -6,7 +6,7 @@ use crate::composite::sample_outer_clip_px;
 use crate::frame::PresentedFrame;
 use crate::pose::{
     ArmedPoseLayer, POSE_MAX_ARMED_LAYERS, POSE_MAX_CHROME_QUADS, POSE_MAX_STATIONARY_SPANS,
-    PoseChromeQuad, PosePlan, PoseRejectReason, compute_pose_projection,
+    PoseChromeQuad, PosePlan, PoseRejectReason, compute_pose_projection, evaluate_plan_fade,
     outer_clip_to_integer_scissor, stationary_spans_valid,
 };
 use crate::types::{CompositingMode, sanitize_scale};
@@ -103,13 +103,31 @@ impl PresentBridge {
             return Err(PoseRejectReason::EmptyOrClippedOut);
         };
         let scissor_px = outer_clip_to_integer_scissor(outer_clip_px, target_size_px)?;
+        if content.scroll_fade.is_some() && !content.painted_coverage.fixed_viewport_box {
+            return Err(PoseRejectReason::UnsupportedSubtree);
+        }
+        let (fade_count, fade_quads, rows_scissor_top_px) =
+            evaluate_plan_fade(content.scroll_fade, sample.scroll_offset.y, scissor_px);
         let prefix_end = content.z_slot.min(self.base_instances.len());
         let retained_len = content.instances.len();
-        let total = self.base_instances.len().saturating_add(retained_len);
+        let Some(total) = self
+            .base_instances
+            .len()
+            .checked_add(retained_len)
+            .and_then(|v| v.checked_add(usize::from(fade_count)))
+        else {
+            return Err(PoseRejectReason::ResourceBudgetExceeded);
+        };
         let (Ok(prefix_u32), Ok(retained_u32), Ok(total_u32)) = (
             u32::try_from(prefix_end),
             u32::try_from(retained_len),
             u32::try_from(total),
+        ) else {
+            return Err(PoseRejectReason::ResourceBudgetExceeded);
+        };
+        let (Some(suffix_shift), Some(retained_end)) = (
+            retained_u32.checked_add(u32::from(fade_count)),
+            prefix_u32.checked_add(retained_u32),
         ) else {
             return Err(PoseRejectReason::ResourceBudgetExceeded);
         };
@@ -128,7 +146,7 @@ impl PresentBridge {
                 }
                 let (quads, count, _) = sc.build_pose_quads(
                     prefix_u32,
-                    retained_u32,
+                    suffix_shift,
                     total_u32,
                     sample.scroll_offset.y,
                 )?;
@@ -178,6 +196,7 @@ impl PresentBridge {
             painted_coverage: content.painted_coverage,
             virtual_window: content.virtual_window.clone(),
             scroll_chrome: content.scroll_chrome,
+            scroll_fade: content.scroll_fade,
             stationary_span_count,
             stationary_spans,
             atlas_epoch,
@@ -192,7 +211,7 @@ impl PresentBridge {
             content_key: content.key,
             prefix_end: prefix_u32,
             retained_start: prefix_u32,
-            retained_end: prefix_u32.saturating_add(retained_u32),
+            retained_end,
             total_instances: total_u32,
             projection,
             scissor_px,
@@ -200,6 +219,9 @@ impl PresentBridge {
             chrome,
             stationary_span_count,
             stationary_spans,
+            fade_count,
+            fade_quads,
+            rows_scissor_top_px,
         };
         Ok((armed, plan))
     }

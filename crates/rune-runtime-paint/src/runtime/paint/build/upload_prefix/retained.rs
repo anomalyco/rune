@@ -83,6 +83,7 @@ fn try_close_open_self_layer(
     bounds_px_bits: [u32; 4],
     dx_bits: u32,
     dy_bits: u32,
+    fade_scroll_y_bits: u32,
     stationary_direct: bool,
     has_layers: bool,
     has_effects: bool,
@@ -137,11 +138,7 @@ fn single_retained_sig_for_frame(
     } else {
         [0.0; 4]
     };
-    let s = if frame.dpi_scale.is_finite() && frame.dpi_scale > 0.0 {
-        frame.dpi_scale
-    } else {
-        1.0
-    };
+    let s = if frame.dpi_scale.is_finite() && frame.dpi_scale > 0.0 { frame.dpi_scale } else { 1.0 };
     // Match `rune_present::composite::sample_bounds_px` (for `!sample.has_active_motion`), so any
     // synthesized outer `Direct` wrapper `Kind::Layer` rect change invalidates certification.
     let bounds_px = [
@@ -151,6 +148,7 @@ fn single_retained_sig_for_frame(
         (sample.screen_bounds.h * s).round(),
     ];
     let (dx_px, dy_px) = sample_translation_px(sample, content, frame.dpi_scale);
+    let fade_scroll_y_bits = content.scroll_fade.map_or(0, |_| sample.scroll_offset.y.to_bits());
     let end = entry.z_slot.checked_add(entry.inserted)?;
     let slice = composited.get(entry.z_slot..end)?;
     let (has_layers, has_effects, balanced) = classify_layer_and_effect(slice);
@@ -168,6 +166,7 @@ fn single_retained_sig_for_frame(
         bounds_px_bits: bounds_px.map(f32::to_bits),
         dx_bits: dx_px.to_bits(),
         dy_bits: dy_px.to_bits(),
+        fade_scroll_y_bits,
         stationary_direct,
         has_layers,
         has_effects,
@@ -344,6 +343,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
                 && cur_s.bounds_px_bits == prev_s.bounds_px_bits
                 && cur_s.dx_bits == prev_s.dx_bits
                 && cur_s.dy_bits == prev_s.dy_bits
+                && cur_s.fade_scroll_y_bits == prev_s.fade_scroll_y_bits
                 && no_effects;
             let ret_start = cur_s.z_slot;
             let ret_end = cur_s.z_slot.checked_add(cur_s.inserted)?;

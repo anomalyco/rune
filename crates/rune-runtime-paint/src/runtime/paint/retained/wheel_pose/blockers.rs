@@ -220,7 +220,9 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
                             .map(|r| present_rect_to_px(r, armed.dpi_scale))
                     })?;
                 let start = armed.prefix_end as usize;
-                let end = start.saturating_add(armed.retained_len as usize);
+                let end = start
+                    .saturating_add(armed.retained_len as usize)
+                    .saturating_add(usize::from(armed.fade_count()));
                 return Some((outer_clip_px, Some((start, end))));
             }
             if bridge.contents.len() == 1 {
@@ -244,7 +246,9 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
                                 .map(|r| present_rect_to_px(r, content.dpi_scale))
                         })?;
                     let start = content.z_slot.min(bridge.base_instances.len());
-                    let end = start.saturating_add(content.instances.len());
+                    let end = start
+                        .saturating_add(content.instances.len())
+                        .saturating_add(usize::from(content.fade_count()));
                     return Some((outer_clip_px, Some((start, end))));
                 }
             }

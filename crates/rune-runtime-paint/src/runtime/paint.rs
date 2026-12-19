@@ -195,6 +195,7 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::retained::latch::PaintRetainedLatchCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::passthrough::PaintRetainedPassthroughCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::pose::PaintRetainedPoseCoreExt;
+    #[doc(hidden)] pub use crate::runtime::paint::retained::scroll_fade::PaintRetainedScrollFadeCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::stationary::PaintRetainedStationaryCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::touch_pose::PaintRetainedTouchPoseCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::virtual_window::auto_pose::PaintRetainedVirtualWindowAutoPoseCoreExt;

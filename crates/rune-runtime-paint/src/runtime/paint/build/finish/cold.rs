@@ -350,16 +350,18 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     ) -> [f32; 4] {
         let mut own_child_fade = [0.0f32; 4];
         let n = &self.tree.nodes[i];
-        let skip_retained_root_scroll_clip = self.retained_capture_is_node(i)
-            && n.scroll.is_some()
-            && n.vis.clip.is_none()
-            && n.scroll_edges.fade == 0.0
-            && self
-                .paint
-                .present
-                .as_deref()
-                .and_then(|p| p.open_capture.as_ref())
-                .is_some_and(|c| c.early_fallback.is_none() && c.spec.scroll.is_some());
+        let skip_retained_root_scroll_fade = self.should_skip_retained_root_scroll_fade(i);
+        let skip_retained_root_scroll_clip = skip_retained_root_scroll_fade
+            || (self.retained_capture_is_node(i)
+                && n.scroll.is_some()
+                && n.vis.clip.is_none()
+                && n.scroll_edges.fade == 0.0
+                && self
+                    .paint
+                    .present
+                    .as_deref()
+                    .and_then(|p| p.open_capture.as_ref())
+                    .is_some_and(|c| c.early_fallback.is_none() && c.spec.scroll.is_some()));
         if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
             let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));
             let outer = [*clip, *fade, *fade_origin];
@@ -379,21 +381,23 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
             let allow_sfb = allow_layer && !in_cache && !self.paint.is_snapshot();
             let bounds = [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)];
-            own_child_fade = self.apply_child_clip_fade(
-                i,
-                bounds,
-                axes,
-                fade_axes.mask_fade(f),
-                rs,
-                sc * s,
-                p.rect.edges()[3],
-                skip_retained_root_scroll_clip,
-                allow_layer,
-                allow_sfb,
-                *rounded,
-                (clip, fade, fade_origin),
-                layers,
-            );
+            if !skip_retained_root_scroll_fade {
+                own_child_fade = self.apply_child_clip_fade(
+                    i,
+                    bounds,
+                    axes,
+                    fade_axes.mask_fade(f),
+                    rs,
+                    sc * s,
+                    p.rect.edges()[3],
+                    skip_retained_root_scroll_clip,
+                    allow_layer,
+                    allow_sfb,
+                    *rounded,
+                    (clip, fade, fade_origin),
+                    layers,
+                );
+            }
             if loop_drawn {
                 let root_inh = self.root_inh();
                 self.paint.note_slide(
@@ -637,19 +641,21 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn finish_sticky_fade_cold(&mut self, i: usize, s: f32, first_instance: usize, faded_slot: Option<usize>) {
-        let n = &self.tree.nodes[i];
-        if n.scroll.is_some()
-            && n.scroll_edges.fade_style.below_sticky
-            && n.scroll_edges.fade > 0.0
-        {
-            if n.scroll_axes.x() {
-                self.scroll.sticky_frame.mark_below_sticky_x();
+        if !self.should_skip_retained_root_scroll_fade(i) {
+            let n = &self.tree.nodes[i];
+            if n.scroll.is_some()
+                && n.scroll_edges.fade_style.below_sticky
+                && n.scroll_edges.fade > 0.0
+            {
+                if n.scroll_axes.x() {
+                    self.scroll.sticky_frame.mark_below_sticky_x();
+                }
+                if n.scroll_axes.y() {
+                    self.scroll.sticky_frame.mark_below_sticky_y();
+                }
             }
-            if n.scroll_axes.y() {
-                self.scroll.sticky_frame.mark_below_sticky_y();
-            }
+            self.fade_below_header(i, s);
         }
-        self.fade_below_header(i, s);
         self.fade_beside_sticky_with_own(i, s, first_instance, faded_slot);
     }
 

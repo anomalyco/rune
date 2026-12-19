@@ -36,6 +36,47 @@ pub(super) fn for_each_retained_subspan(
     }
 }
 
+/// Emits the retained sub-spans inside `plan.retained_start..plan.retained_end` with their
+/// target scissor rect (`scissor` for stationary clamped headers, `rows_scissor` for scrolling
+/// rows and fade scrims): preserves alternating painter order when `fade_count == 0`, and draws
+/// scrolling rows -> stationary fade scrims -> clamped stationary headers when `fade_count > 0`.
+#[inline]
+pub(super) fn for_each_retained_draw_step(
+    plan: &PosePlan,
+    scissor: [u32; 4],
+    opaque_safe_pose: bool,
+    unscaled_viewport: bool,
+    mut f: impl FnMut([u32; 4], Range<u32>, PoseBindMode, bool),
+) {
+    let [x0, y0, x1, y1] = scissor;
+    if plan.fade_count == 0 {
+        for_each_retained_subspan(plan, opaque_safe_pose, unscaled_viewport, |range, mode, ok| {
+            f(scissor, range, mode, ok);
+        });
+        return;
+    }
+    let ry0 = plan.rows_scissor_top_px.clamp(y0, y1);
+    if y1 > ry0 {
+        let rows_sc = [x0, ry0, x1, y1];
+        let mut cursor = plan.retained_start;
+        for &[s, e] in plan.stationary_spans() {
+            if cursor < s {
+                f(rows_sc, cursor..s, PoseBindMode::RetainedPose, opaque_safe_pose);
+            }
+            cursor = e;
+        }
+        if cursor < plan.retained_end {
+            f(rows_sc, cursor..plan.retained_end, PoseBindMode::RetainedPose, opaque_safe_pose);
+        }
+        f(rows_sc, plan.retained_end..plan.fade_end(), PoseBindMode::Normal, unscaled_viewport);
+    }
+    for &[s, e] in plan.stationary_spans() {
+        if s < e {
+            f(scissor, s..e, PoseBindMode::Normal, unscaled_viewport);
+        }
+    }
+}
+
 impl Renderer {
     /// Executes one 16-byte GPU pose-only window frame with zero instance uploads, zero rebatching,
     /// and zero offscreen layer passes:
@@ -123,7 +164,7 @@ impl Renderer {
         let load = rune_gpu::LoadOp::Clear(clear_color);
         let raw_range = 0..plan.total_instances;
         let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
-        let suffix = plan.retained_end..plan.total_instances;
+        let suffix = plan.fade_end()..plan.total_instances;
         let has_blurs = self.has_backdrop_blur();
         let (root_clear_bits, cached_blur_epoch, encode_blur_now) = if has_blurs {
             let unscaled_pre = target_size[0] > 0
@@ -162,7 +203,9 @@ impl Renderer {
         // Record the 16-byte pose projection uniform write plus any changed bounded chrome slots
         // directly into this frame's encoder ahead of the render pass (0 child-instance uploads).
         self.write_buffer(device, queue, encoder, &proj_buf, 0, &proj_bytes);
-        let chrome_quads_written = self.apply_pose_chrome_writes(device, queue, encoder, &plan);
+        let chrome_quads_written = self
+            .apply_pose_chrome_writes(device, queue, encoder, &plan)
+            .saturating_add(self.apply_pose_fade_writes(device, queue, encoder, &plan));
         self.flush_uploads(encoder);
         let opaque = clear[3] >= 1.0;
         let mut read_tiled = false;
@@ -228,25 +271,11 @@ impl Renderer {
                     }
                     if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
                         let raw = &mut *active;
-                        raw.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                        for_each_retained_subspan(
-                            &plan,
-                            opaque_safe_pose,
-                            unscaled_viewport,
-                            |range, mode, opaque_safe| {
-                                self.draw_pose_span(raw, self.format, range, mode, opaque_safe);
-                            },
-                        );
+                        self.draw_pose_retained_region(raw, &plan, [x0, y0, x1, y1], opaque_safe_pose, unscaled_viewport);
                     }
                     active.set_scissor(None, [cw, ch]);
-                    if plan.retained_end < plan.total_instances {
-                        self.draw_layer_range(
-                            &mut active,
-                            self.format,
-                            plan.retained_end..plan.total_instances,
-                            None,
-                            &mut |_, _| {},
-                        );
+                    if !suffix.is_empty() {
+                        self.draw_layer_range(&mut active, self.format, suffix.clone(), None, &mut |_, _| {});
                     }
                     reused_blur |= active.reused_blur();
                     read_tiled |= active.read_tiled();
@@ -283,24 +312,15 @@ impl Renderer {
                             );
                         }
                     }
-                    // 2. Retained range [retained_start..retained_end) with 16 B pose projection.
+                    // 2. Retained range [retained_start..retained_end) (+ fade scrims) with scissor.
                     if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
-                        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                        for_each_retained_subspan(
-                            &plan,
-                            opaque_safe_pose,
-                            unscaled_viewport,
-                            |range, mode, opaque_safe| {
-                                self.draw_pose_span(&mut pass, self.format, range, mode, opaque_safe);
-                            },
-                        );
+                        self.draw_pose_retained_region(&mut pass, &plan, [x0, y0, x1, y1], opaque_safe_pose, unscaled_viewport);
                         pass.set_scissor_rect(0, 0, cw, ch);
                     } else if use_layer_range && cw > 0 && ch > 0 {
                         pass.set_scissor_rect(0, 0, cw, ch);
                     }
-                    // 3. Stable suffix [retained_end..total_instances) with restored identity globals.
-                    if plan.retained_end < plan.total_instances {
-                        let suffix = plan.retained_end..plan.total_instances;
+                    // 3. Stable suffix [fade_end..total_instances) with restored identity globals.
+                    if !suffix.is_empty() {
                         if use_layer_range {
                             let mut active =
                                 pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
@@ -554,6 +574,24 @@ impl Renderer {
         }
         self.disarm_pose();
         None
+    }
+
+    fn draw_pose_retained_region(
+        &self,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        plan: &PosePlan,
+        scissor: [u32; 4],
+        opaque_safe_pose: bool,
+        unscaled_viewport: bool,
+    ) {
+        let mut active_sc: Option<[u32; 4]> = None;
+        for_each_retained_draw_step(plan, scissor, opaque_safe_pose, unscaled_viewport, |sc, range, mode, ok| {
+            if active_sc != Some(sc) {
+                pass.set_scissor_rect(sc[0], sc[1], sc[2] - sc[0], sc[3] - sc[1]);
+                active_sc = Some(sc);
+            }
+            self.draw_pose_span(pass, self.format, range, mode, ok);
+        });
     }
 
     fn draw_pose_span(

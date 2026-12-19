@@ -3,6 +3,7 @@
 //! admission/rejection telemetry.
 
 pub mod chrome;
+mod scroll_fade;
 mod step;
 mod telemetry;
 
@@ -12,6 +13,10 @@ use rune_paint::{Instance, Kind};
 pub use chrome::{
     ArmedScrollChrome, EvaluatedScrollChrome, POSE_CHROME_QUAD_BYTES, POSE_MAX_CHROME_QUADS,
     PoseChromeQuad, PoseSubmit, VerticalNativeChromeSpec,
+};
+pub use scroll_fade::{
+    POSE_MAX_FADE_QUADS, RetainedScrollFadeEdge, RetainedScrollFadeSpec, ScrollFadeCapture,
+    ZERO_FADE_QUADS, evaluate_plan_fade,
 };
 pub use step::step_pose_fast_path;
 pub use telemetry::{PoseDirtySubreason, PoseNoArmedReason, PoseRejectReason, PoseTelemetry};
@@ -409,6 +414,8 @@ pub struct ArmedPoseLayer {
     pub painted_coverage: PaintedCoverage,
     pub virtual_window: Option<VirtualWindowCertificate>,
     pub scroll_chrome: Option<ArmedScrollChrome>,
+    /// Optional certified root 1D vertical `.scroll_fade(...)` scrim spec (`0` or `2` fixed GPU slots).
+    pub scroll_fade: Option<RetainedScrollFadeSpec>,
     /// Number of active stationary sub-spans in [`Self::stationary_spans`].
     pub stationary_span_count: u8,
     /// Absolute instance-buffer sub-spans `[start, end)` inside `prefix_end..prefix_end + retained_len`.
@@ -420,8 +427,16 @@ pub struct ArmedPoseLayer {
     pub last_translation: Vec2,
 }
 
-/// Validated, zero-allocation GPU draw plan for one pose-only window frame (`[prefix, retained, suffix]`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+impl ArmedPoseLayer {
+    /// Number of fixed GPU fade-scrim slots reserved right after `retained` (`0` or `2`).
+    #[inline]
+    pub const fn fade_count(&self) -> u8 {
+        if self.scroll_fade.is_some() { POSE_MAX_FADE_QUADS as u8 } else { 0 }
+    }
+}
+
+/// Validated, zero-allocation GPU draw plan for one pose-only window frame (`[prefix, retained, fade, suffix]`).
+#[derive(Clone, Copy, Debug)]
 pub struct PosePlan {
     /// Exact [`FrameId`] latched at prepare time and carried through submit/settle (never re-queried).
     pub encoded_frame_id: FrameId,
@@ -437,16 +452,77 @@ pub struct PosePlan {
     pub scissor_px: [u32; 4],
     /// Number of active chrome patches in [`Self::chrome`] (`0..=POSE_MAX_CHROME_QUADS`).
     pub chrome_count: u8,
-    /// Inline bounded scroll-chrome patches outside `retained_start..retained_end` (zero alloc).
+    /// Inline bounded scroll-chrome patches outside `retained_start..fade_end()` (zero alloc).
     pub chrome: [PoseChromeQuad; POSE_MAX_CHROME_QUADS],
     /// Number of active stationary sub-spans in [`Self::stationary_spans`] (`0..=POSE_MAX_STATIONARY_SPANS`).
     pub stationary_span_count: u8,
     /// Ordered, non-overlapping absolute instance-buffer sub-spans `[start, end)` inside
     /// `retained_start..retained_end` drawn with identity projection (`PoseBindMode::Normal`).
     pub stationary_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    /// Number of fixed stationary fade-scrim slots reserved at `retained_end..fade_end()` (`0` or `2`).
+    pub fade_count: u8,
+    /// Evaluated stationary `[top_scrim, bottom_scrim]` instances (`Instance::zeroed()` when inactive).
+    pub fade_quads: [Instance; POSE_MAX_FADE_QUADS],
+    /// Top device-pixel row of `rows_scissor_px` used for scrolling rows and scrims when `fade_count > 0`.
+    pub rows_scissor_top_px: u32,
+}
+
+impl PartialEq for PosePlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.encoded_frame_id == other.encoded_frame_id
+            && self.layer_id == other.layer_id
+            && self.content_key == other.content_key
+            && self.prefix_end == other.prefix_end
+            && self.retained_start == other.retained_start
+            && self.retained_end == other.retained_end
+            && self.total_instances == other.total_instances
+            && self.projection == other.projection
+            && self.scissor_px == other.scissor_px
+            && self.chrome_count == other.chrome_count
+            && self.chrome == other.chrome
+            && self.stationary_span_count == other.stationary_span_count
+            && self.stationary_spans == other.stationary_spans
+            && self.fade_count == other.fade_count
+            && bytemuck::bytes_of(&self.fade_quads) == bytemuck::bytes_of(&other.fade_quads)
+            && self.rows_scissor_top_px == other.rows_scissor_top_px
+    }
 }
 
 impl PosePlan {
+    /// Zero-initialized [`Self::fade_quads`] array for plans with `fade_count == 0`.
+    pub const ZERO_FADE_QUADS: [Instance; POSE_MAX_FADE_QUADS] = ZERO_FADE_QUADS;
+
+    /// Active stationary fade-scrim slice at `retained_end..fade_end()` (`&[]` when `fade_count == 0`).
+    #[inline]
+    pub fn fade_quads(&self) -> &[Instance] {
+        &self.fade_quads[..(self.fade_count as usize).min(POSE_MAX_FADE_QUADS)]
+    }
+
+    /// Exclusive end index of the fade-scrim range (also the start index of the static suffix).
+    #[inline]
+    pub const fn fade_end(&self) -> u32 {
+        self.retained_end.saturating_add(self.fade_count as u32)
+    }
+
+    /// Returns `true` when `fade_count` is `0` or `POSE_MAX_FADE_QUADS`, `retained_end..fade_end()`
+    /// fits inside `total_instances`, and `rows_scissor_top_px` lies within `scissor_px`.
+    #[inline]
+    pub const fn has_valid_fade_quads(&self) -> bool {
+        if self.fade_count == 0 {
+            return true;
+        }
+        if self.fade_count as usize != POSE_MAX_FADE_QUADS {
+            return false;
+        }
+        let Some(fade_end) = self.retained_end.checked_add(self.fade_count as u32) else {
+            return false;
+        };
+        let sy = self.scissor_px[1];
+        let sy1 = sy.saturating_add(self.scissor_px[3]);
+        fade_end <= self.total_instances
+            && self.rows_scissor_top_px >= sy
+            && self.rows_scissor_top_px <= sy1
+    }
     /// Active scroll-chrome quad patches for this frame (`&[]` when no chrome is attached).
     #[inline]
     pub fn chrome_quads(&self) -> &[PoseChromeQuad] {

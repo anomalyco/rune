@@ -695,6 +695,9 @@ fn compact_nonzero_style_block_patched_layer_and_pose_roundtrip_match_0_lsb() {
         chrome: [rune_present::PoseChromeQuad::default(); rune_present::POSE_MAX_CHROME_QUADS],
         stationary_span_count: 0,
         stationary_spans: Default::default(),
+        fade_count: 0,
+        fade_quads: rune_present::PosePlan::ZERO_FADE_QUADS,
+        rows_scissor_top_px: 0,
     };
     assert!(compact_r.arm_pose_ui(device, queue, &mut text_c.atlas, &prefix, &retained, &suffix, (w, h), plan));
     assert!(wide_r.arm_pose_ui(device, queue, &mut text_w.atlas, &prefix, &retained, &suffix, (w, h), plan));

@@ -93,6 +93,7 @@ fn armed_layer(painted: PopulatedRange) -> ArmedPoseLayer {
         ),
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
         stationary_span_count: 0,
         stationary_spans: Default::default(),
         atlas_epoch: 10,
@@ -482,6 +483,7 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         ),
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
         stationary_span_count: 0,
         stationary_spans: Default::default(),
         stationary_targets: Default::default(),
@@ -653,6 +655,7 @@ fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
         painted_coverage: short_y,
         virtual_window: None,
         scroll_chrome: None,
+        scroll_fade: None,
         stationary_span_count: 0,
         stationary_spans: Default::default(),
         stationary_targets: Default::default(),
@@ -724,6 +727,7 @@ fn open_capture_note_unpainted_narrows_above_below_overlap_and_straddle_spans() 
         early_fallback: None,
         duplicate_id: false,
         stationary: Default::default(),
+        scroll_fade: None,
     };
 
     // 1. Omitted bands above [0, 90] and below [640, 1000] narrow proven_interval to [90, 640].

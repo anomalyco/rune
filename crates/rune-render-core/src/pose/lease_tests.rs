@@ -76,6 +76,9 @@ fn base_plan(
         chrome: [PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS],
         stationary_span_count: 0,
         stationary_spans: Default::default(),
+        fade_count: 0,
+        fade_quads: PosePlan::ZERO_FADE_QUADS,
+        rows_scissor_top_px: 0,
     }
 }
 
@@ -279,4 +282,140 @@ fn retained_subspan_partition_alternates_pose_and_normal_and_rejects_invalid() {
     assert!(!bad.has_valid_stationary_spans());
     bad.stationary_span_count = 5;
     assert!(!bad.has_valid_stationary_spans());
+}
+
+#[test]
+fn retained_draw_steps_hoist_fade_scrims_before_clamped_stationary_spans() {
+    // prefix [0..2), retained [2..12), fade scrims [12..14), suffix [14..17).
+    let mut plan = base_plan(2, 10, 5, [0.0, -4.0, 0.0, 0.0], [10, 20, 100, 200]);
+    plan.stationary_span_count = 2;
+    plan.stationary_spans[0] = [4, 6];
+    plan.stationary_spans[1] = [10, 12];
+    plan.fade_count = 2;
+    plan.rows_scissor_top_px = 60;
+    assert!(plan.has_valid_fade_quads());
+    assert_eq!(plan.fade_end(), 14);
+    let mut steps = Vec::new();
+    let sc = [10, 20, 110, 220];
+    super::encode::for_each_retained_draw_step(&plan, sc, false, true, |r_sc, r, mode, opaque| {
+        steps.push((r_sc, r, matches!(mode, super::types::PoseBindMode::Normal), opaque));
+    });
+    let rows_sc = [10, 60, 110, 220];
+    assert_eq!(
+        steps,
+        vec![
+            (rows_sc, 2..4, false, false),
+            (rows_sc, 6..10, false, false),
+            (rows_sc, 12..14, true, true),
+            (sc, 4..6, true, true),
+            (sc, 10..12, true, true),
+        ]
+    );
+    let mut bad = plan;
+    bad.fade_count = 1;
+    assert!(!bad.has_valid_fade_quads());
+    bad.fade_count = 2;
+    bad.rows_scissor_top_px = 19;
+    assert!(!bad.has_valid_fade_quads());
+    bad.rows_scissor_top_px = 221;
+    assert!(!bad.has_valid_fade_quads());
+    bad.rows_scissor_top_px = 60;
+    bad.total_instances = 13;
+    assert!(!bad.has_valid_fade_quads());
+}
+
+#[test]
+fn fade_resident_dirty_tracking_writes_zero_on_interior_and_patches_on_ramp() {
+    let Some((device, queue)) = test_gpu() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let (w, h) = (128u32, 96u32);
+    let bg = [0.08, 0.10, 0.14, 1.0];
+    let prefix = [rect_inst([0.0, 0.0, w as f32, h as f32], bg)];
+    let retained = [rect_inst([0.0, 0.0, w as f32, 240.0], [0.25, 0.45, 0.85, 1.0])];
+    let suffix = [rect_inst([120.0, 0.0, 8.0, h as f32], [0.7, 0.7, 0.7, 1.0])];
+
+    let spec = rune_present::RetainedScrollFadeSpec {
+        top: rune_present::RetainedScrollFadeEdge {
+            width_pt: 16.0,
+            full_at_pt: 1.0,
+            feather: false,
+            linear: true,
+            backdrop_fill: bg,
+        },
+        bottom: rune_present::RetainedScrollFadeEdge::default(),
+        top_hidden_origin_y: 0.0,
+        scroll_max_y: 200.0,
+        top_inset_px: 0.0,
+        dpi_scale: 1.0,
+    };
+    let rows_rect = [0.0, 0.0, w as f32, h as f32];
+    // prefix(1) + retained(1) + fade(2) + suffix(1) = 5.
+    let mut plan = base_plan(1, 1, 3, [0.0; 4], [0, 0, w, h]);
+    plan.fade_count = 2;
+    plan.rows_scissor_top_px = 0;
+    plan.fade_quads = spec.evaluate(0.0, rows_rect);
+    assert!(renderer.arm_pose_ui(
+        &device, &queue, &mut atlas, &prefix, &retained, &suffix, (w, h), plan
+    ));
+    // Lease encoder rejects active fade slots.
+    assert!(
+        renderer
+            .build_pose_lease_encoder(&device, &queue, OFFSCREEN_FORMAT, bg)
+            .is_none()
+    );
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("fade resident target"),
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&rune_gpu::TextureViewDescriptor::default());
+
+    let draw = |r: &mut Renderer, p: PosePlan| {
+        let mut enc = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
+        let submit = r
+            .draw_pose_only_with_stats(&device, &queue, &mut enc, &view, bg, p)
+            .expect("draw_pose_only_with_stats must succeed");
+        let _ = queue.submit([enc.finish()]);
+        submit
+    };
+
+    // Initial arm frame: already uploaded during arm_pose_ui -> 0 writes.
+    let s0 = draw(&mut renderer, plan);
+    assert_eq!(s0.chrome_quads_written, 0);
+    assert_eq!(renderer.pose_chrome_bytes(), 0);
+
+    // Mid-ramp frame (y = 0.5): top scrim slot 2 changes (bottom slot stays zeroed) -> 128 B write.
+    plan.encoded_frame_id = FrameId(2);
+    plan.projection = [0.0, 0.5, 0.0, 0.0];
+    plan.fade_quads = spec.evaluate(0.5, rows_rect);
+    let s1 = draw(&mut renderer, plan);
+    assert_eq!(s1.chrome_quads_written, 1);
+    assert_eq!(s1.chrome_bytes_written, 128);
+    assert_eq!(renderer.kinds[2], crate::draw::RunKind::of(&plan.fade_quads[0]));
+
+    // Full ramp frame (y = 1.0): top scrim changes again -> 128 B write.
+    plan.encoded_frame_id = FrameId(3);
+    plan.projection = [0.0, 1.0, 0.0, 0.0];
+    plan.fade_quads = spec.evaluate(1.0, rows_rect);
+    let s2 = draw(&mut renderer, plan);
+    assert_eq!(s2.chrome_quads_written, 1);
+    assert_eq!(s2.chrome_bytes_written, 128);
+
+    // Interior frame (y = 40.0): saturated scrim is bit-identical -> 0 bytes written.
+    plan.encoded_frame_id = FrameId(4);
+    plan.projection = [0.0, 40.0, 0.0, 0.0];
+    plan.fade_quads = spec.evaluate(40.0, rows_rect);
+    let s3 = draw(&mut renderer, plan);
+    assert_eq!(s3.chrome_quads_written, 0);
+    assert_eq!(s3.chrome_bytes_written, 0);
+
+    // Disarming resets PoseGpuState (including fade_resident).
+    renderer.disarm_pose();
+    assert!(!renderer.is_pose_armed());
 }

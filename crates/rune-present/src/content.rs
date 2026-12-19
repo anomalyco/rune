@@ -8,7 +8,10 @@ use rune_motion::{NodeId, Spring, Vec2};
 use rune_paint::Instance;
 
 use super::geom::PresentRect;
-use super::pose::{ArmedScrollChrome, POSE_MAX_STATIONARY_SPANS, PaintedCoverage, StationaryTargetSpans};
+use super::pose::{
+    ArmedScrollChrome, POSE_MAX_FADE_QUADS, POSE_MAX_STATIONARY_SPANS, PaintedCoverage,
+    RetainedScrollFadeSpec, StationaryTargetSpans,
+};
 use super::types::{
     LayerTraits, ResourceFence, RetainedLayerId, ScrollConfig, TargetGeneration, TargetId,
     sanitize_opacity, sanitize_scale, sanitize_vec2,
@@ -248,6 +251,8 @@ pub struct RetainedLayerContent {
     pub virtual_window: Option<VirtualWindowCertificate>,
     /// Optional certified declarative vertical native scrollbar bound to this viewport.
     pub scroll_chrome: Option<ArmedScrollChrome>,
+    /// Optional certified root 1D vertical `.scroll_fade(...)` scrim specification.
+    pub scroll_fade: Option<RetainedScrollFadeSpec>,
     /// Number of active stationary sub-spans in [`Self::stationary_spans`].
     pub stationary_span_count: u8,
     /// Relative instance sub-spans `[start, end)` inside `instances` drawn without scroll pose.
@@ -261,6 +266,12 @@ pub struct RetainedLayerContent {
 }
 
 impl RetainedLayerContent {
+    /// Fixed GPU fade-scrim slot count appended after `instances` (`0` or `2`).
+    #[inline]
+    pub const fn fade_count(&self) -> u8 {
+        if self.scroll_fade.is_some() { POSE_MAX_FADE_QUADS as u8 } else { 0 }
+    }
+
     /// Active stationary sub-spans relative to `instances` (`&[]` when none).
     #[inline]
     pub fn stationary_spans(&self) -> &[[u32; 2]] {
@@ -295,6 +306,7 @@ fn hash_retained_header(
     base_scroll_offset: Vec2,
     inst_len: usize,
     stationary_spans: &[[u32; 2]],
+    scroll_fade: Option<&RetainedScrollFadeSpec>,
 ) -> rune_motion::Fx {
     let mut h = rune_motion::Fx::default();
     sanitize_scale(dpi_scale).to_bits().hash(&mut h);
@@ -308,6 +320,7 @@ fn hash_retained_header(
         s.hash(&mut h);
         e.hash(&mut h);
     }
+    RetainedScrollFadeSpec::opt_hash_into(scroll_fade, &mut h);
     h
 }
 
@@ -330,6 +343,7 @@ pub fn hash_retained_content(
     base_scroll_offset: Vec2,
     instances: &[Instance],
     stationary_spans: &[[u32; 2]],
+    scroll_fade: Option<&RetainedScrollFadeSpec>,
 ) -> u64 {
     let mut h = hash_retained_header(
         dpi_scale,
@@ -338,6 +352,7 @@ pub fn hash_retained_content(
         base_scroll_offset,
         instances.len(),
         stationary_spans,
+        scroll_fade,
     );
     for inst in instances {
         mix_instance_words(&mut h, inst);
@@ -354,6 +369,7 @@ pub fn hash_and_scan_retained_content(
     base_scroll_offset: Vec2,
     instances: &[Instance],
     stationary_spans: &[[u32; 2]],
+    scroll_fade: Option<&RetainedScrollFadeSpec>,
 ) -> (u64, u32) {
     let mut h = hash_retained_header(
         dpi_scale,
@@ -362,6 +378,7 @@ pub fn hash_and_scan_retained_content(
         base_scroll_offset,
         instances.len(),
         stationary_spans,
+        scroll_fade,
     );
     let mut mask = 0u32;
     for inst in instances {
