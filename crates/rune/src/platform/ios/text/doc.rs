@@ -56,6 +56,8 @@ pub(crate) struct TextDoc {
     /// `setSelectedTextRange:`, kept separate from `selection` so `selectedTextRange` stays
     /// collapsed and `textInRange(selectedTextRange)` never exposes sentinel bytes.
     pending_sentinel_delete: Option<Range<usize>>,
+    /// Monotonic counter incremented whenever `text` or `base_start` changes.
+    text_revision: u64,
 }
 
 // The same UTF-16 <-> UTF-8 conversions the Windows and Android bridges use
@@ -91,6 +93,7 @@ impl TextDoc {
             secure_nonempty: false,
             delete_sentinel: false,
             pending_sentinel_delete: None,
+            text_revision: 0,
         };
         let _ = doc.reconcile(
             single_line,
@@ -99,6 +102,7 @@ impl TextDoc {
             preedit,
             secure_nonempty,
         );
+        doc.text_revision = 0;
         doc
     }
 
@@ -114,10 +118,24 @@ impl TextDoc {
         self.base_start
     }
 
+    /// Monotonic counter incremented whenever this document's visible text or window start changes.
+    #[inline]
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.text_revision
+    }
+
     /// Current shadow UTF-8 text (always empty for `SecureField`).
     #[inline]
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    #[inline]
+    fn replace_text_range(&mut self, range: Range<usize>, with: &str) {
+        if self.text.get(range.clone()) != Some(with) {
+            self.text_revision = self.text_revision.wrapping_add(1);
+        }
+        self.text.replace_range(range, with);
     }
 
     /// Converts a UTF-16 code-unit offset inside this document into a full-field UTF-8 byte
@@ -249,7 +267,7 @@ impl TextDoc {
     pub(crate) fn insert_text(&mut self, text: &str) -> Vec<KeyboardEdit> {
         if text.is_empty() {
             if let Some(mr) = self.marked.take() {
-                self.text.replace_range(mr.clone(), "");
+                self.replace_text_range(mr.clone(), "");
                 self.selection = mr.start..mr.start;
                 if self.delete_sentinel {
                     self.ensure_terminal_sentinel_armed();
@@ -279,7 +297,7 @@ impl TextDoc {
         if let Some(mr) = self.marked.take() {
             match self.kind {
                 DocKind::PlainField => {
-                    self.text.replace_range(mr.clone(), text);
+                    self.replace_text_range(mr.clone(), text);
                     let end = mr.start + text.len();
                     self.selection = end..end;
                 }
@@ -299,7 +317,7 @@ impl TextDoc {
             if self.kind == DocKind::PlainField && !self.single_line && self.return_inserts_newline
             {
                 let a = self.selection.start;
-                self.text.replace_range(self.selection.clone(), "\n");
+                self.replace_text_range(self.selection.clone(), "\n");
                 self.selection = (a + 1)..(a + 1);
             }
             return vec![KeyboardEdit::Key(KeyEvent::from(Key::Enter))];
@@ -311,7 +329,7 @@ impl TextDoc {
 
         if self.kind == DocKind::PlainField {
             let a = self.selection.start;
-            self.text.replace_range(self.selection.clone(), text);
+            self.replace_text_range(self.selection.clone(), text);
             let end = a + text.len();
             self.selection = end..end;
         }
@@ -332,24 +350,24 @@ impl TextDoc {
                 && self.selection.end <= mr.end
             {
                 let removed = self.selection.end - self.selection.start;
-                self.text.replace_range(self.selection.clone(), "");
+                self.replace_text_range(self.selection.clone(), "");
                 let pos = self.selection.start;
                 self.selection = pos..pos;
                 mr.end -= removed;
             } else if self.selection.start > mr.start && self.selection.start <= mr.end {
                 let from = prev_backspace_byte(&self.text, self.selection.start).max(mr.start);
                 let removed = self.selection.start - from;
-                self.text.replace_range(from..self.selection.start, "");
+                self.replace_text_range(from..self.selection.start, "");
                 self.selection = from..from;
                 mr.end -= removed;
             } else {
                 // Caret was at the start of marked text: cancel marked text and backspace before it.
-                self.text.replace_range(mr.clone(), "");
+                self.replace_text_range(mr.clone(), "");
                 let pos = mr.start;
                 self.selection = pos..pos;
                 if pos > 0 && (self.kind == DocKind::PlainField || self.delete_sentinel) {
                     let from = prev_backspace_byte(&self.text, pos);
-                    self.text.replace_range(from..pos, "");
+                    self.replace_text_range(from..pos, "");
                     self.selection = from..from;
                 }
                 if self.delete_sentinel {
@@ -388,12 +406,12 @@ impl TextDoc {
         if self.kind == DocKind::PlainField {
             if self.selection.start < self.selection.end {
                 let a = self.selection.start;
-                self.text.replace_range(self.selection.clone(), "");
+                self.replace_text_range(self.selection.clone(), "");
                 self.selection = a..a;
             } else if self.selection.start > 0 {
                 let a = self.selection.start;
                 let from = prev_backspace_byte(&self.text, a);
-                self.text.replace_range(from..a, "");
+                self.replace_text_range(from..a, "");
                 self.selection = from..from;
             }
         }
@@ -427,7 +445,7 @@ impl TextDoc {
             DocKind::SecureField => unreachable!(),
         };
 
-        self.text.replace_range(replace.clone(), text);
+        self.replace_text_range(replace.clone(), text);
         if text.is_empty() {
             self.marked = None;
             self.selection = replace.start..replace.start;
@@ -520,7 +538,8 @@ impl TextDoc {
                         return self.replace_terminal_marked(mr, s, e, text);
                     }
                     self.marked = None;
-                    self.text.clear();
+                    let len = self.text.len();
+                    self.replace_text_range(0..len, "");
                     self.selection = 0..0;
                     if text.is_empty() {
                         vec![KeyboardEdit::Ime(Ime::Preedit(
@@ -548,7 +567,7 @@ impl TextDoc {
                 if let Some(mr) = self.marked.clone() {
                     if mr == (a..b) {
                         self.marked = None;
-                        self.text.replace_range(a..b, text);
+                        self.replace_text_range(a..b, text);
                         let end = a + text.len();
                         self.selection = end..end;
                         return if text.is_empty() {
@@ -579,7 +598,7 @@ impl TextDoc {
         }
         let old_sel = self.selection.clone();
         let field_range = (self.base_start + a)..(self.base_start + b);
-        self.text.replace_range(a..b, text);
+        self.replace_text_range(a..b, text);
         let end = a + text.len();
         self.selection = end..end;
 
@@ -696,8 +715,8 @@ impl TextDoc {
                     {
                         return false;
                     }
-                    self.text.clear();
-                    self.text.push_str(comp_text);
+                    let len = self.text.len();
+                    self.replace_text_range(0..len, comp_text);
                     self.marked = next_marked;
                     self.selection = next_sel;
                     true
@@ -706,7 +725,8 @@ impl TextDoc {
                     if self.text.is_empty() && self.marked.is_none() && self.selection == (0..0) {
                         return false;
                     }
-                    self.text.clear();
+                    let len = self.text.len();
+                    self.replace_text_range(0..len, "");
                     self.marked = None;
                     self.selection = 0..0;
                     true
@@ -726,14 +746,14 @@ impl TextDoc {
                         {
                             return false;
                         }
-                        self.text.replace_range(mr.clone(), comp_text);
+                        self.replace_text_range(mr.clone(), comp_text);
                         let next_mr = mr.start..(mr.start + comp_text.len());
                         self.marked = Some(next_mr);
                         self.selection = expected_sel;
                         return true;
                     }
                     let a = self.selection.start;
-                    self.text.replace_range(self.selection.clone(), comp_text);
+                    self.replace_text_range(self.selection.clone(), comp_text);
                     self.marked = Some(a..(a + comp_text.len()));
                     self.selection = (a + ca)..(a + cb);
                     return true;
@@ -751,6 +771,9 @@ impl TextDoc {
                     && self.marked.is_none()
                 {
                     return false;
+                }
+                if self.base_start != ime.start || self.text != ime.text {
+                    self.text_revision = self.text_revision.wrapping_add(1);
                 }
                 self.base_start = ime.start;
                 self.text.clear();

@@ -27,7 +27,7 @@ use crate::platform::ios::text::traits::TextTraits;
 use crate::platform::ios::view::{mutate_text_session, query_text_session};
 
 use super::{
-    apply_coordinator_replacement, apply_coordinator_selection,
+    ContextStamp, apply_coordinator_replacement, apply_coordinator_selection,
     map_context_range_to_doc, plan_context_range, should_clear_context_for_state,
     underline_segment,
 };
@@ -39,7 +39,7 @@ type VoidCompletion = Block<dyn Fn()>;
 
 struct ActiveContext {
     id: String,
-    base_start: usize,
+    stamp: ContextStamp,
 }
 
 struct DelegateState {
@@ -175,12 +175,41 @@ unsafe fn read_context_id(context: *mut AnyObject) -> Option<String> {
     unsafe { read_nsstring_opt(ns_str) }
 }
 
-/// Returns the cached `base_start` iff `state` is active and `context`'s UUID matches.
-unsafe fn matching_context_base(state: &DelegateState, context: *mut AnyObject) -> Option<usize> {
+fn clear_active_context(state: &DelegateState) {
+    if let Ok(mut slot) = state.active_context.try_borrow_mut() {
+        *slot = None;
+    }
+}
+
+unsafe fn verify_context_session(
+    view: &Retained<AnyObject>,
+    sid: SessionId,
+    stamp: ContextStamp,
+) -> bool {
+    // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+    unsafe {
+        query_text_session(view, sid, |s| {
+            !s.traits.secure_text_entry
+                && s.traits.writing_tools_enabled()
+                && s.doc.kind() == DocKind::PlainField
+                && ContextStamp::of(&s.doc) == stamp
+        })
+        .unwrap_or(false)
+    }
+}
+
+/// Returns the cached `(uuid, stamp)` iff `state` is active and `context`'s UUID matches.
+unsafe fn matching_context(
+    state: &DelegateState,
+    context: *mut AnyObject,
+) -> Option<(String, ContextStamp)> {
     // SAFETY: caller guarantees `context` is null or a live `UIWritingToolsCoordinatorContext *`.
     let id = unsafe { read_context_id(context) }?;
     let guard = state.active_context.try_borrow().ok()?;
-    guard.as_ref().filter(|ctx| ctx.id == id).map(|ctx| ctx.base_start)
+    guard
+        .as_ref()
+        .filter(|ctx| ctx.id == id)
+        .map(|ctx| (ctx.id.clone(), ctx.stamp))
 }
 
 unsafe fn class_responds(cls: &Class, selector: Sel) -> bool {
@@ -257,19 +286,25 @@ extern "C-unwind" fn wt_requests_contexts(
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
         let snap = unsafe {
             query_text_session(&view, sid, |s| {
-                if !s.traits.writing_tools_enabled() || s.doc.kind() != DocKind::PlainField {
+                if s.traits.secure_text_entry
+                    || !s.traits.writing_tools_enabled()
+                    || s.doc.kind() != DocKind::PlainField
+                {
                     return None;
                 }
                 Some((
                     s.doc.text().to_owned(),
-                    s.doc.base_start(),
+                    ContextStamp::of(&s.doc),
                     s.doc.utf16_len(),
                     s.doc.selected_range_utf16(),
                 ))
             })
             .flatten()
-        }?;
-        let (text, base_start, utf16_len, selection) = snap;
+        };
+        let Some((text, stamp, utf16_len, selection)) = snap else {
+            clear_active_context(state);
+            return None;
+        };
         let (loc, len) = plan_context_range(scope, utf16_len, selection);
         let ns_text = NSString::from_str(&text);
         let attr = NSAttributedString::from_nsstring(&ns_text);
@@ -293,7 +328,7 @@ extern "C-unwind" fn wt_requests_contexts(
         // SAFETY: `ctx` is a live `UIWritingToolsCoordinatorContext`.
         let id = unsafe { read_context_id(ctx.as_ptr()) }?;
         if let Ok(mut slot) = state.active_context.try_borrow_mut() {
-            *slot = Some(ActiveContext { id, base_start });
+            *slot = Some(ActiveContext { id, stamp });
         } else {
             return None;
         }
@@ -333,17 +368,7 @@ extern "C-unwind" fn wt_replace_range(
         let state = unsafe { read_boxed_ivars::<DelegateState>(this) }?;
         let (view, sid) = state.upgrade_live()?;
         // SAFETY: `context` is null or a live `UIWritingToolsCoordinatorContext *`.
-        let base_start = unsafe { matching_context_base(state, context) }?;
-        // SAFETY: verify the live session still permits Writing Tools before mutating.
-        let allowed = unsafe {
-            query_text_session(&view, sid, |s| {
-                s.traits.writing_tools_enabled() && s.doc.kind() == DocKind::PlainField
-            })
-            .unwrap_or(false)
-        };
-        if !allowed {
-            return None;
-        }
+        let (ctx_id, stamp) = unsafe { matching_context(state, context) }?;
         // SAFETY: guarded selector check on live `NSAttributedString *`.
         if !unsafe { responds_to(proposed_text, sel!(string)) } {
             return None;
@@ -352,6 +377,11 @@ extern "C-unwind" fn wt_replace_range(
         let ns_str: *mut AnyObject = unsafe { msg_send![proposed_text, string] };
         // SAFETY: `ns_str` is null or a live `NSString *`.
         let replacement = unsafe { read_nsstring_opt(ns_str) }?;
+        // SAFETY: verify policy and context revision immediately before mutating (no ObjC calls between).
+        if !unsafe { verify_context_session(&view, sid, stamp) } {
+            clear_active_context(state);
+            return None;
+        }
         let mut applied = false;
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread; no borrows held.
         unsafe {
@@ -360,10 +390,18 @@ extern "C-unwind" fn wt_replace_range(
                     doc,
                     range.location,
                     range.length,
-                    base_start,
+                    stamp,
                     &replacement,
                 ) {
                     applied = true;
+                    let next_stamp = ContextStamp::of(doc);
+                    if let Ok(mut slot) = state.active_context.try_borrow_mut()
+                        && let Some(ctx) = slot.as_mut()
+                        && ctx.id == ctx_id
+                        && ctx.stamp == stamp
+                    {
+                        ctx.stamp = next_stamp;
+                    }
                     edits
                 } else {
                     Vec::new()
@@ -401,7 +439,7 @@ extern "C-unwind" fn wt_select_ranges(
             return;
         };
         // SAFETY: `context` is null or a live `UIWritingToolsCoordinatorContext *`.
-        let Some(base_start) = (unsafe { matching_context_base(state, context) }) else {
+        let Some((_, stamp)) = (unsafe { matching_context(state, context) }) else {
             return;
         };
         // SAFETY: `ranges` is null or UIKit's `NSArray<NSValue *> *` on the main thread.
@@ -415,10 +453,15 @@ extern "C-unwind" fn wt_select_ranges(
         let Some(r) = first_range else {
             return;
         };
+        // SAFETY: verify policy and context revision immediately before mutating.
+        if !unsafe { verify_context_session(&view, sid, stamp) } {
+            clear_active_context(state);
+            return;
+        }
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
         unsafe {
             mutate_text_session(&view, sid, |doc| {
-                apply_coordinator_selection(doc, r.location, r.length, base_start)
+                apply_coordinator_selection(doc, r.location, r.length, stamp)
                     .unwrap_or_default()
             });
         }
@@ -437,19 +480,22 @@ fn query_paths(
     let state = unsafe { read_boxed_ivars::<DelegateState>(this) }?;
     let (view, sid) = state.upgrade_live()?;
     // SAFETY: `context` is null or a live `UIWritingToolsCoordinatorContext *`.
-    let base_start = unsafe { matching_context_base(state, context) }?;
+    let (_, stamp) = unsafe { matching_context(state, context) }?;
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let rects = unsafe {
         query_text_session(&view, sid, |s| {
-            if !s.traits.writing_tools_enabled() || s.doc.kind() != DocKind::PlainField {
+            if s.traits.secure_text_entry
+                || !s.traits.writing_tools_enabled()
+                || s.doc.kind() != DocKind::PlainField
+            {
                 return Vec::new();
             }
             let Some((start, end)) = map_context_range_to_doc(
                 range.location,
                 range.length,
-                base_start,
-                s.doc.base_start(),
-                s.doc.utf16_len(),
+                stamp,
+                ContextStamp::of(&s.doc),
+                s.doc.text(),
             ) else {
                 return Vec::new();
             };
@@ -555,9 +601,8 @@ extern "C-unwind" fn wt_will_change_state(
         // SAFETY: `this` is a live `RuneWritingToolsDelegate` on UIKit's main thread.
         if let Some(state) = unsafe { read_boxed_ivars::<DelegateState>(this) }
             && should_clear_context_for_state(new_state)
-            && let Ok(mut slot) = state.active_context.try_borrow_mut()
         {
-            *slot = None;
+            clear_active_context(state);
         }
     }));
     // SAFETY: always invoke UIKit's completion block on the main thread.
@@ -683,6 +728,47 @@ impl WritingToolsCoordinatorHost {
         }
     }
 
+    /// Returns `true` when a cached context's revision differs from `current_revision` (or when
+    /// `current_revision` is `None`). Pure Rust; sends no Objective-C messages.
+    pub(in crate::platform::ios::text) unsafe fn is_context_stale(
+        &self,
+        current_revision: Option<u64>,
+    ) -> bool {
+        // SAFETY: caller guarantees main thread.
+        unsafe { self.check_or_clear_stale(current_revision, false) }
+    }
+
+    /// Clears any stale cached context and stops Writing Tools so UIKit does not keep targeting
+    /// outdated offsets after an external text change.
+    pub(in crate::platform::ios::text) unsafe fn invalidate_if_stale(
+        &self,
+        current_revision: Option<u64>,
+    ) {
+        // SAFETY: caller guarantees main thread with no `cell.inner` or `text_host` borrow held.
+        if unsafe { self.check_or_clear_stale(current_revision, true) } {
+            // SAFETY: main thread with no borrows held.
+            unsafe { self.stop_if_supported() };
+        }
+    }
+
+    unsafe fn check_or_clear_stale(&self, current_revision: Option<u64>, clear: bool) -> bool {
+        // SAFETY: `self.delegate` is a live `RuneWritingToolsDelegate` on the main thread.
+        let Some(state) = (unsafe { read_boxed_ivars::<DelegateState>(self.delegate.as_ptr()) })
+        else {
+            return false;
+        };
+        let Ok(mut slot) = state.active_context.try_borrow_mut() else {
+            return false;
+        };
+        let stale = slot
+            .as_ref()
+            .is_some_and(|ctx| current_revision != Some(ctx.stamp.text_revision));
+        if stale && clear {
+            *slot = None;
+        }
+        stale
+    }
+
     /// Marks the delegate retired and stops any in-flight Writing Tools session when the owning
     /// responder is no longer available.
     ///
@@ -692,10 +778,13 @@ impl WritingToolsCoordinatorHost {
         // SAFETY: `self.delegate` is a live `RuneWritingToolsDelegate` on the main thread.
         if let Some(state) = unsafe { read_boxed_ivars::<DelegateState>(self.delegate.as_ptr()) } {
             state.retired.set(true);
-            if let Ok(mut slot) = state.active_context.try_borrow_mut() {
-                *slot = None;
-            }
+            clear_active_context(state);
         }
+        // SAFETY: main thread with retained coordinator.
+        unsafe { self.stop_if_supported() };
+    }
+
+    unsafe fn stop_if_supported(&self) {
         // SAFETY: guarded `stopWritingTools` on the retained `UIWritingToolsCoordinator`.
         unsafe {
             if responds_to(self.coordinator.as_ptr(), sel!(stopWritingTools)) {

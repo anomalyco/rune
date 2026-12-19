@@ -51,33 +51,71 @@ pub(crate) const fn plan_context_range(
     }
 }
 
+/// Snapshot of a [`TextDoc`]'s window offset and monotonic text revision captured when a Writing
+/// Tools context was issued (or last updated by the coordinator itself).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContextStamp {
+    pub(crate) base_start: usize,
+    pub(crate) text_revision: u64,
+}
+
+impl ContextStamp {
+    /// Captures `doc`'s current window offset and text revision.
+    #[inline]
+    pub(crate) fn of(doc: &TextDoc) -> Self {
+        Self {
+            base_start: doc.base_start(),
+            text_revision: doc.text_revision(),
+        }
+    }
+}
+
+/// Returns `true` iff `offset` lies on a Unicode scalar boundary in `text`'s UTF-16 encoding,
+/// rejecting offsets that split a surrogate pair (`0xD800..=0xDBFF` followed by
+/// `0xDC00..=0xDFFF`) or exceed `text`'s UTF-16 length.
+fn is_utf16_boundary(text: &str, offset: usize) -> bool {
+    let mut acc = 0usize;
+    for ch in text.chars() {
+        if acc == offset {
+            return true;
+        }
+        acc += ch.len_utf16();
+        if acc > offset {
+            return false;
+        }
+    }
+    acc == offset
+}
+
 /// Validates and maps a context-relative UTF-16 `(location, length)` range onto the active
 /// `TextDoc` window, returning `(start_u16, end_u16)`.
 ///
-/// Rejects `NSNotFound`, arithmetic overflow, out-of-bounds endpoints, and any range whose
-/// originating `context_base_start` no longer matches `doc_base_start` (meaning the `ImeText`
-/// paragraph window shifted since the context was issued).
-pub(crate) const fn map_context_range_to_doc(
+/// Rejects `NSNotFound`, arithmetic overflow, out-of-bounds endpoints, endpoints that split a
+/// UTF-16 surrogate pair, and any range whose originating [`ContextStamp`] no longer matches
+/// `doc_stamp` (meaning the `ImeText` paragraph window shifted or its text changed since the
+/// context was issued).
+pub(crate) fn map_context_range_to_doc(
     location: usize,
     length: usize,
-    context_base_start: usize,
-    doc_base_start: usize,
-    doc_utf16_len: usize,
+    context: ContextStamp,
+    doc_stamp: ContextStamp,
+    doc_text: &str,
 ) -> Option<(usize, usize)> {
-    if context_base_start != doc_base_start || location == NS_NOT_FOUND_USIZE {
+    if context != doc_stamp || location == NS_NOT_FOUND_USIZE {
         return None;
     }
-    let Some(end) = location.checked_add(length) else {
-        return None;
-    };
-    if end > doc_utf16_len {
+    let end = location.checked_add(length)?;
+    if end > doc_text.len()
+        || !is_utf16_boundary(doc_text, location)
+        || (end != location && !is_utf16_boundary(doc_text, end))
+    {
         return None;
     }
     Some((location, end))
 }
 
-/// Applies a Writing Tools replacement to `doc` iff it is a `PlainField` whose window still aligns
-/// with `context_base_start` and contains `(location, length)`.
+/// Applies a Writing Tools replacement to `doc` iff it is a `PlainField` whose [`ContextStamp`]
+/// still matches `context` and whose UTF-16 scalar boundaries contain `(location, length)`.
 ///
 /// Returns `None` when rejected (caller must pass `nil` to UIKit's completion block), or
 /// `Some(edits)` containing the `KeyboardEdit` commands to queue onto `RuntimeCore` (which record
@@ -86,30 +124,31 @@ pub(crate) fn apply_coordinator_replacement(
     doc: &mut TextDoc,
     location: usize,
     length: usize,
-    context_base_start: usize,
+    context: ContextStamp,
     replacement: &str,
 ) -> Option<Vec<KeyboardEdit>> {
     if doc.kind() != DocKind::PlainField {
         return None;
     }
     let (start, end) =
-        map_context_range_to_doc(location, length, context_base_start, doc.base_start(), doc.utf16_len())?;
+        map_context_range_to_doc(location, length, context, ContextStamp::of(doc), doc.text())?;
     Some(doc.replace_range(start, end, replacement))
 }
 
-/// Applies a Writing Tools selection update to `doc` iff it is a `PlainField` whose window still
-/// aligns with `context_base_start` and contains `(location, length)`.
+/// Applies a Writing Tools selection update to `doc` iff it is a `PlainField` whose
+/// [`ContextStamp`] still matches `context` and whose UTF-16 scalar boundaries contain
+/// `(location, length)`.
 pub(crate) fn apply_coordinator_selection(
     doc: &mut TextDoc,
     location: usize,
     length: usize,
-    context_base_start: usize,
+    context: ContextStamp,
 ) -> Option<Vec<KeyboardEdit>> {
     if doc.kind() != DocKind::PlainField {
         return None;
     }
     let (start, end) =
-        map_context_range_to_doc(location, length, context_base_start, doc.base_start(), doc.utf16_len())?;
+        map_context_range_to_doc(location, length, context, ContextStamp::of(doc), doc.text())?;
     Some(doc.set_selected_range(start, end))
 }
 

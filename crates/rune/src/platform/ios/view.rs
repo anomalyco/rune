@@ -203,7 +203,7 @@ pub(super) unsafe fn mutate_text_session(
         return;
     }
     let mut pending_ui = selection::PendingSelectionUi::default();
-    let (needs_wake, notify_document_changed, reload_traits) = {
+    let (needs_wake, notify_document_changed, reload_traits, stale_wt_rev) = {
         // SAFETY: `cell` stays alive while `view` is retained on the main thread.
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return;
@@ -211,9 +211,17 @@ pub(super) unsafe fn mutate_text_session(
         let Some(inner) = guard.as_mut() else {
             return;
         };
+        let prev_rev = inner
+            .text_sessions
+            .active_for(id)
+            .map(|s| s.doc.text_revision());
         let Some(outcome) = inner.text_sessions.mutate(id, f) else {
             return;
         };
+        let next_rev = inner
+            .text_sessions
+            .active_for(id)
+            .map(|s| s.doc.text_revision());
         let has_edits = !outcome.edits.is_empty();
         if has_edits {
             selection::hide_edit_menu(inner, &mut pending_ui);
@@ -225,6 +233,7 @@ pub(super) unsafe fn mutate_text_session(
             has_edits,
             outcome.notify_document_changed,
             outcome.reload_traits,
+            (prev_rev != next_rev).then_some(next_rev),
         )
     };
     if !pending_ui.is_empty() {
@@ -259,6 +268,12 @@ pub(super) unsafe fn mutate_text_session(
                 effects,
                 (*cell).slot.is_alive(),
             );
+        }
+    }
+    if let Some(rev) = stale_wt_rev {
+        // SAFETY: `cell` is live on the main thread and `cell.inner` borrow has ended.
+        unsafe {
+            text_input_host::invalidate_stale_writing_tools(&(*cell).text_host, id, rev);
         }
     }
     if needs_wake {

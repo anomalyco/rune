@@ -17,9 +17,10 @@ use rune_objc::{
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::host::objc::{lookup_protocol, read_nsstring_opt, rune_subclass};
 use crate::platform::ios::presses;
+use crate::platform::ios::view::query_text_session;
 
 use super::session::{SessionEffect, SessionId};
-use super::traits::TextTraits;
+use super::traits::{TextTraits, UI_WRITING_TOOLS_BEHAVIOR_NONE, UI_WRITING_TOOLS_RESULT_DEFAULT};
 use super::writing_tools::WritingToolsCoordinatorHost;
 
 mod editing;
@@ -195,6 +196,50 @@ impl TextInputHost {
             let _: () = msg_send![view, addSubview: responder.as_ptr()];
         }
         Some(responder)
+    }
+}
+
+/// Clears any cached Writing Tools context for `id` whose revision no longer matches
+/// `current_revision` and stops the coordinator outside `host_cell` and `cell.inner` borrows.
+pub(in crate::platform::ios) unsafe fn invalidate_stale_writing_tools(
+    host_cell: &RefCell<TextInputHost>,
+    id: SessionId,
+    current_revision: Option<u64>,
+) {
+    let (responder, taken_wt) = {
+        let Ok(mut host) = host_cell.try_borrow_mut() else {
+            return;
+        };
+        let is_stale = host.writing_tools.as_ref().is_some_and(|(cur_id, wt)| {
+            // SAFETY: main thread; pure Rust check with no Objective-C calls.
+            *cur_id == id && unsafe { wt.is_context_stale(current_revision) }
+        });
+        if !is_stale {
+            return;
+        }
+        let responder = host
+            .current
+            .as_ref()
+            .filter(|(cur_id, _)| *cur_id == id)
+            .map(|(_, obj)| Retained::clone(obj));
+        (responder, host.writing_tools.take().map(|(_, wt)| wt))
+    };
+    let Some(mut wt) = taken_wt else {
+        return;
+    };
+    // SAFETY: main thread with no `cell.inner` or `host_cell` borrow held.
+    unsafe { wt.invalidate_if_stale(current_revision) };
+    if let Ok(mut host) = host_cell.try_borrow_mut()
+        && host.current.as_ref().is_some_and(|(cur_id, _)| *cur_id == id)
+        && host.writing_tools.is_none()
+    {
+        host.writing_tools = Some((id, wt));
+    } else if let Some(responder) = responder {
+        // SAFETY: session rotated reentrantly during `stopWritingTools`; detach stale coordinator.
+        unsafe { wt.detach(&responder) };
+    } else {
+        // SAFETY: main thread teardown of an orphaned coordinator.
+        unsafe { wt.retire_and_stop() };
     }
 }
 
@@ -430,7 +475,61 @@ pub(in crate::platform::ios) unsafe fn apply_effects(
                     let _: () = unsafe { msg_send![&*responder, reloadInputViews] };
                 }
             }
+            SessionEffect::DisableWritingTools { id } => {
+                let (responder, old_wt) = {
+                    let Ok(mut host) = host_cell.try_borrow_mut() else {
+                        continue;
+                    };
+                    let responder = host
+                        .current
+                        .as_ref()
+                        .filter(|(cur_id, _)| *cur_id == id)
+                        .map(|(_, obj)| Retained::clone(obj));
+                    let old_wt = if host
+                        .writing_tools
+                        .as_ref()
+                        .is_some_and(|(cur_id, _)| *cur_id == id)
+                    {
+                        host.writing_tools.take().map(|(_, wt)| wt)
+                    } else {
+                        None
+                    };
+                    (responder, old_wt)
+                };
+                if let Some(responder) = responder {
+                    // SAFETY: `responder` is a live retained `RuneTextInput` on the main thread.
+                    unsafe {
+                        let _ = with_bridge(responder.as_ptr(), |b| {
+                            let mut traits = b.traits.get();
+                            traits.writing_tools_behavior = UI_WRITING_TOOLS_BEHAVIOR_NONE;
+                            traits.allowed_writing_tools_result_options =
+                                UI_WRITING_TOOLS_RESULT_DEFAULT;
+                            b.traits.set(traits);
+                        });
+                    }
+                    if let Some(mut wt) = old_wt {
+                        // SAFETY: `responder` is a live retained `RuneTextInput`; no borrows held.
+                        unsafe { wt.detach(&responder) };
+                    }
+                } else if let Some(mut wt) = old_wt {
+                    // SAFETY: main thread teardown of an orphaned coordinator.
+                    unsafe { wt.retire_and_stop() };
+                }
+            }
             SessionEffect::NotifyDocumentChanged { id } => {
+                let has_wt = host_cell.try_borrow().ok().is_some_and(|h| {
+                    h.writing_tools
+                        .as_ref()
+                        .is_some_and(|(cur_id, _)| *cur_id == id)
+                });
+                if has_wt {
+                    let current_rev = slot.upgrade().and_then(|v| {
+                        // SAFETY: `v` is a strongly retained live `RuneView` on the main thread.
+                        unsafe { query_text_session(&v, id, |s| s.doc.text_revision()) }
+                    });
+                    // SAFETY: main thread with no `cell.inner` or `host_cell` borrow held.
+                    unsafe { invalidate_stale_writing_tools(host_cell, id, current_rev) };
+                }
                 let responder = {
                     let Ok(host) = host_cell.try_borrow() else {
                         continue;
