@@ -124,7 +124,11 @@ fn offset_track_slot_patches_at_125x_with_stationary_direct_retained_layer_and_d
     assert!(fast_hits >= 5, "expected >= 5 live 1.25x offset loop_step hits, got {fast_hits}");
 
     // 3. Moving the pointer inside the swept mover bounds forces fallback to full `build()`.
-    fast.pointer_move(80.0, 92.0);
+    // `tx.motion_curve` maps `prop::OFFSET` to `Spring::new(0.4, 0.0)` via `MotionSource::spring`,
+    // which is already past 78% (~87 pt left edge) after 11 frames, so aim at the live hit center.
+    assert_eq!(fast.hit.overlay_hits.len(), 1, "expected single mover overlay hit rect");
+    let r = fast.hit.overlay_hits[0];
+    fast.pointer_move((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5);
     now += DT;
     fast.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
     fast.frame(DT);
