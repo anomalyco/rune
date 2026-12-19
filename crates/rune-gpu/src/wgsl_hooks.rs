@@ -81,6 +81,7 @@ pub struct SpvEmitRequest<'a> {
     pub source: &'a str,
     pub constants: &'a [(&'a str, f64)],
     pub entry_point: Option<&'a str>,
+    pub shader_f16: bool,
 }
 
 /// Pure-data SPIR-V 1.3 binary words returned by [`WgslHookTable::emit_spv`].

@@ -9,6 +9,7 @@ use super::{GLSL_PACK_HALF_2X16, GLSL_UNPACK_HALF_2X16};
 use crate::WgslError;
 use crate::ast::{BinOp, Expr, FnDecl, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
 use crate::check::{Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
+use crate::spv::f16::OP_F_CONVERT;
 use crate::spv::fn_emit::FnCtx;
 use crate::spv::{matrix, ptr_wg};
 use crate::spv::{
@@ -29,22 +30,6 @@ pub(super) const OP_LOGICAL_EQUAL: u16 = 164;
 pub(super) const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 const MAX_LOAD_DEPTH: usize = 64;
 
-/// Widens `Scalar::F16` to `Scalar::F32` for SPIR-V 1.3 emission without `Float16`.
-#[inline]
-pub(in crate::spv) const fn spv_scalar(s: Scalar) -> Scalar {
-    if matches!(s, Scalar::F16) { Scalar::F32 } else { s }
-}
-
-/// Normalizes widened `f16` scalar, vector, and matrix value types to `f32`.
-pub(in crate::spv) fn normalize_spv_val_ty(ty: &Type) -> Type {
-    match ty {
-        Type::Scalar(s) => Type::Scalar(spv_scalar(*s)),
-        Type::Vec(n, s) => Type::Vec(*n, spv_scalar(*s)),
-        Type::Mat(c, r, s) => Type::Mat(*c, *r, spv_scalar(*s)),
-        other => other.clone(),
-    }
-}
-
 pub(in crate::spv) fn scalar_of(ty: &Type) -> Scalar {
     match ty {
         Type::Scalar(s) | Type::Vec(_, s) | Type::Mat(_, _, s) | Type::Atomic(s) => *s,
@@ -56,14 +41,14 @@ pub(in crate::spv) fn is_float(ty: &Type) -> bool {
     matches!(scalar_of(ty), Scalar::F32 | Scalar::F16)
 }
 
-pub(super) fn common_numeric_scalar(tys: &[&Type]) -> Scalar {
-    if tys.iter().any(|t| is_float(t)) {
-        Scalar::F32
-    } else if tys.iter().any(|t| scalar_of(t) == Scalar::U32) {
-        Scalar::U32
-    } else {
-        tys.first().map_or(Scalar::F32, |t| spv_scalar(scalar_of(t)))
+pub(in crate::spv) fn is_module_const_or_override_half(m: &ValidatedModule, name: &str) -> bool {
+    if let Some(c) = m.ast.consts.iter().find(|c| c.name == name) {
+        return c.ty.as_ref().map_or_else(
+            || expr_is_half(&c.init, &HashMap::new(), m, 0),
+            |t| type_expr_is_half(m, t),
+        );
     }
+    m.overrides.get(name).is_some_and(|(ty, _)| type_is_half(ty))
 }
 
 /// Returns `ty` with its scalar element replaced by `s` for scalar, vector, and matrix types.
@@ -90,7 +75,7 @@ fn type_expr_is_half(module: &ValidatedModule, expr: &TypeExpr) -> bool {
 }
 
 /// Resolves a WGSL `TypeExpr` while retaining `Scalar::F16` on half scalars/vectors/matrices/arrays.
-pub(super) fn resolve_logical_type(module: &ValidatedModule, expr: &TypeExpr) -> Result<Type, WgslError> {
+pub(in crate::spv) fn resolve_logical_type(module: &ValidatedModule, expr: &TypeExpr) -> Result<Type, WgslError> {
     resolve_logical_type_at(module, expr, 0)
 }
 
@@ -294,7 +279,7 @@ fn bitcast_32_shape(ty: &Type) -> Option<(u8, Scalar)> {
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
-    pub(super) fn is_logical_half_expr(&self, expr: &Expr, val_ty: &Type) -> bool {
+    pub(in crate::spv) fn is_logical_half_expr(&self, expr: &Expr, val_ty: &Type) -> bool {
         if is_half_val_ty(val_ty) { return true; }
         if !matches!(val_ty, Type::Scalar(Scalar::F32) | Type::Vec(_, Scalar::F32) | Type::Mat(_, _, Scalar::F32)) {
             return false;
@@ -322,7 +307,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         id
     }
 
-    pub(super) fn emit_composite(&mut self, tid: u32, elems: &[u32]) -> u32 {
+    pub(in crate::spv) fn emit_composite(&mut self, tid: u32, elems: &[u32]) -> u32 {
         let id = self.b.alloc_id();
         let mut w = Vec::with_capacity(2 + elems.len());
         w.push(tid);
@@ -332,12 +317,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         id
     }
 
-    fn emit_bitcast_if_needed(&mut self, id: u32, from: Scalar, to: Scalar, dst_spv: SpvType) -> Result<u32, WgslError> {
-        if from == to { return Ok(id); }
+    fn emit_raw_bitcast(&mut self, id: u32, dst_spv: SpvType) -> Result<u32, WgslError> {
         let tid = self.b.intern_type(dst_spv)?;
         let out = self.b.alloc_id();
         push_inst(&mut self.body, OP_BITCAST, &[tid, out, id]);
         Ok(out)
+    }
+
+    fn emit_bitcast_if_needed(&mut self, id: u32, from: Scalar, to: Scalar, dst_spv: SpvType) -> Result<u32, WgslError> {
+        if from == to { Ok(id) } else { self.emit_raw_bitcast(id, dst_spv) }
     }
 
     pub(super) fn emit_bitcast(
@@ -363,43 +351,60 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 return Ok(Val { id: v.id, ty: Type::Vec(*a, Scalar::F16) });
             }
             (Type::Vec(2, Scalar::F16), Type::Scalar(dst_s)) if is_32_bit_numeric(*dst_s) => {
-                let u32_tid = self.b.intern_type(SpvType::U32)?;
-                let packed = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[v.id]);
                 let dst_spv = self.b.spv_type_for(&target, false)?;
-                let id = self.emit_bitcast_if_needed(packed, Scalar::U32, *dst_s, dst_spv)?;
+                let id = if self.b.native_f16() {
+                    self.emit_raw_bitcast(v.id, dst_spv)?
+                } else {
+                    let u32_tid = self.b.intern_type(SpvType::U32)?;
+                    let packed = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[v.id]);
+                    self.emit_bitcast_if_needed(packed, Scalar::U32, *dst_s, dst_spv)?
+                };
                 return Ok(Val { id, ty: target });
             }
             (Type::Scalar(src_s), Type::Vec(2, Scalar::F16)) if is_32_bit_numeric(*src_s) => {
-                let bits = self.emit_bitcast_if_needed(v.id, *src_s, Scalar::U32, SpvType::U32)?;
-                let v2f_tid = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
-                let id = self.emit_ext(v2f_tid, GLSL_UNPACK_HALF_2X16, &[bits]);
+                let id = if self.b.native_f16() {
+                    self.emit_raw_bitcast(v.id, SpvType::Vec(2, Scalar::F16))?
+                } else {
+                    let bits = self.emit_bitcast_if_needed(v.id, *src_s, Scalar::U32, SpvType::U32)?;
+                    let v2f_tid = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
+                    self.emit_ext(v2f_tid, GLSL_UNPACK_HALF_2X16, &[bits])
+                };
                 return Ok(Val { id, ty: Type::Vec(2, Scalar::F16) });
             }
             (Type::Vec(4, Scalar::F16), Type::Vec(2, dst_s)) if is_32_bit_numeric(*dst_s) => {
-                let v2f_tid = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
-                let (lo_f, hi_f) = (self.b.alloc_id(), self.b.alloc_id());
-                push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &[v2f_tid, lo_f, v.id, v.id, 0, 1]);
-                push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &[v2f_tid, hi_f, v.id, v.id, 2, 3]);
-                let u32_tid = self.b.intern_type(SpvType::U32)?;
-                let lo_u = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[lo_f]);
-                let hi_u = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[hi_f]);
-                let v2u_tid = self.b.intern_type(SpvType::Vec(2, Scalar::U32))?;
-                let packed = self.emit_composite(v2u_tid, &[lo_u, hi_u]);
-                let id = self.emit_bitcast_if_needed(packed, Scalar::U32, *dst_s, SpvType::Vec(2, *dst_s))?;
+                let id = if self.b.native_f16() {
+                    self.emit_raw_bitcast(v.id, SpvType::Vec(2, *dst_s))?
+                } else {
+                    let v2f_tid = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
+                    let (lo_f, hi_f) = (self.b.alloc_id(), self.b.alloc_id());
+                    push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &[v2f_tid, lo_f, v.id, v.id, 0, 1]);
+                    push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &[v2f_tid, hi_f, v.id, v.id, 2, 3]);
+                    let u32_tid = self.b.intern_type(SpvType::U32)?;
+                    let lo_u = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[lo_f]);
+                    let hi_u = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[hi_f]);
+                    let v2u_tid = self.b.intern_type(SpvType::Vec(2, Scalar::U32))?;
+                    let packed = self.emit_composite(v2u_tid, &[lo_u, hi_u]);
+                    self.emit_bitcast_if_needed(packed, Scalar::U32, *dst_s, SpvType::Vec(2, *dst_s))?
+                };
                 return Ok(Val { id, ty: target });
             }
             (Type::Vec(2, src_s), Type::Vec(4, Scalar::F16)) if is_32_bit_numeric(*src_s) => {
-                let bits = self.emit_bitcast_if_needed(v.id, *src_s, Scalar::U32, SpvType::Vec(2, Scalar::U32))?;
-                let u32_tid = self.b.intern_type(SpvType::U32)?;
-                let (lo_u, hi_u) = (self.b.alloc_id(), self.b.alloc_id());
-                push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[u32_tid, lo_u, bits, 0]);
-                push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[u32_tid, hi_u, bits, 1]);
-                let v2f_tid = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
-                let lo_f = self.emit_ext(v2f_tid, GLSL_UNPACK_HALF_2X16, &[lo_u]);
-                let hi_f = self.emit_ext(v2f_tid, GLSL_UNPACK_HALF_2X16, &[hi_u]);
-                let v4f_tid = self.b.intern_type(SpvType::Vec(4, Scalar::F32))?;
-                let id = self.b.alloc_id();
-                push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &[v4f_tid, id, lo_f, hi_f, 0, 1, 2, 3]);
+                let id = if self.b.native_f16() {
+                    self.emit_raw_bitcast(v.id, SpvType::Vec(4, Scalar::F16))?
+                } else {
+                    let bits = self.emit_bitcast_if_needed(v.id, *src_s, Scalar::U32, SpvType::Vec(2, Scalar::U32))?;
+                    let u32_tid = self.b.intern_type(SpvType::U32)?;
+                    let (lo_u, hi_u) = (self.b.alloc_id(), self.b.alloc_id());
+                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[u32_tid, lo_u, bits, 0]);
+                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[u32_tid, hi_u, bits, 1]);
+                    let v2f_tid = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
+                    let lo_f = self.emit_ext(v2f_tid, GLSL_UNPACK_HALF_2X16, &[lo_u]);
+                    let hi_f = self.emit_ext(v2f_tid, GLSL_UNPACK_HALF_2X16, &[hi_u]);
+                    let v4f_tid = self.b.intern_type(SpvType::Vec(4, Scalar::F32))?;
+                    let id = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &[v4f_tid, id, lo_f, hi_f, 0, 1, 2, 3]);
+                    id
+                };
                 return Ok(Val { id, ty: Type::Vec(4, Scalar::F16) });
             }
             _ => {}
@@ -469,23 +474,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         } else {
             self.match_vec_pair(l, r)?
         };
-        let s = spv_scalar(scalar_of(&l.ty));
+        let s = self.b.spv_scalar(scalar_of(&l.ty));
         if matches!(op, BinOp::Div | BinOp::Mod) && matches!(s, Scalar::U32 | Scalar::I32) {
             r.id = self.sanitize_int_divisor(&l.ty, s, l.id, r.id)?;
         }
         let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
         let res_ty = if is_cmp { with_scalar(&l.ty, Scalar::Bool) } else { l.ty.clone() };
         let spv_op = match (op, s) {
-            (BinOp::Add, Scalar::F32) => OP_F_ADD,
+            (BinOp::Add, Scalar::F32 | Scalar::F16) => OP_F_ADD,
             (BinOp::Add, _) => OP_I_ADD,
-            (BinOp::Sub, Scalar::F32) => OP_F_SUB,
+            (BinOp::Sub, Scalar::F32 | Scalar::F16) => OP_F_SUB,
             (BinOp::Sub, _) => OP_I_SUB,
-            (BinOp::Mul, Scalar::F32) => OP_F_MUL,
+            (BinOp::Mul, Scalar::F32 | Scalar::F16) => OP_F_MUL,
             (BinOp::Mul, _) => OP_I_MUL,
-            (BinOp::Div, Scalar::F32) => OP_F_DIV,
+            (BinOp::Div, Scalar::F32 | Scalar::F16) => OP_F_DIV,
             (BinOp::Div, Scalar::U32) => OP_U_DIV,
             (BinOp::Div, _) => OP_S_DIV,
-            (BinOp::Mod, Scalar::F32) => OP_F_REM,
+            (BinOp::Mod, Scalar::F32 | Scalar::F16) => OP_F_REM,
             (BinOp::Mod, Scalar::U32) => OP_U_MOD,
             (BinOp::Mod, _) => OP_S_REM,
             (BinOp::BitAnd | BinOp::LogAnd, Scalar::Bool) => OP_LOGICAL_AND,
@@ -500,21 +505,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             (BinOp::LogAnd, _) => OP_LOGICAL_AND,
             (BinOp::LogOr, _) => OP_LOGICAL_OR,
             (BinOp::Eq, Scalar::Bool) => OP_LOGICAL_EQUAL,
-            (BinOp::Eq, Scalar::F32) => OP_F_ORD_EQUAL,
+            (BinOp::Eq, Scalar::F32 | Scalar::F16) => OP_F_ORD_EQUAL,
             (BinOp::Eq, _) => OP_I_EQUAL,
             (BinOp::Ne, Scalar::Bool) => OP_LOGICAL_NOT_EQUAL,
-            (BinOp::Ne, Scalar::F32) => OP_F_UNORD_NOT_EQUAL,
+            (BinOp::Ne, Scalar::F32 | Scalar::F16) => OP_F_UNORD_NOT_EQUAL,
             (BinOp::Ne, _) => OP_I_NOT_EQUAL,
-            (BinOp::Lt, Scalar::F32) => OP_F_ORD_LESS_THAN,
+            (BinOp::Lt, Scalar::F32 | Scalar::F16) => OP_F_ORD_LESS_THAN,
             (BinOp::Lt, Scalar::U32) => OP_U_LESS_THAN,
             (BinOp::Lt, _) => OP_S_LESS_THAN,
-            (BinOp::Le, Scalar::F32) => OP_F_ORD_LESS_THAN_EQUAL,
+            (BinOp::Le, Scalar::F32 | Scalar::F16) => OP_F_ORD_LESS_THAN_EQUAL,
             (BinOp::Le, Scalar::U32) => OP_U_LESS_THAN_EQUAL,
             (BinOp::Le, _) => OP_S_LESS_THAN_EQUAL,
-            (BinOp::Gt, Scalar::F32) => OP_F_ORD_GREATER_THAN,
+            (BinOp::Gt, Scalar::F32 | Scalar::F16) => OP_F_ORD_GREATER_THAN,
             (BinOp::Gt, Scalar::U32) => OP_U_GREATER_THAN,
             (BinOp::Gt, _) => OP_S_GREATER_THAN,
-            (BinOp::Ge, Scalar::F32) => OP_F_ORD_GREATER_THAN_EQUAL,
+            (BinOp::Ge, Scalar::F32 | Scalar::F16) => OP_F_ORD_GREATER_THAN_EQUAL,
             (BinOp::Ge, Scalar::U32) => OP_U_GREATER_THAN_EQUAL,
             (BinOp::Ge, _) => OP_S_GREATER_THAN_EQUAL,
         };
@@ -526,7 +531,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let s = if is_half_val_ty(&l.ty) || is_half_val_ty(&r.ty) {
             Scalar::F16
         } else {
-            common_numeric_scalar(&[&l.ty, &r.ty])
+            self.b.common_numeric_scalar(&[&l.ty, &r.ty], false)
         };
         let target = match (&l.ty, &r.ty) {
             (Type::Vec(n, _), _) | (_, Type::Vec(n, _)) => Type::Vec(*n, s),
@@ -541,7 +546,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     pub(in crate::spv) fn splat_or_coerce(&mut self, v: Val, target: &Type) -> Result<Val, WgslError> {
         if let Type::Vec(n, ts) = *target && matches!(v.ty, Type::Scalar(_)) {
-            let spv_ts = spv_scalar(ts);
+            let spv_ts = self.b.spv_scalar(ts);
             let sv = self.convert_value(v, &Type::Scalar(spv_ts))?;
             let tid = self.b.intern_type(SpvType::Vec(n, spv_ts))?;
             let elems = [sv.id; 4];
@@ -556,23 +561,36 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     pub(in crate::spv) fn convert_value(&mut self, v: Val, target: &Type) -> Result<Val, WgslError> {
         if &v.ty == target { return Ok(v); }
-        let (from_s, to_s) = (spv_scalar(scalar_of(&v.ty)), spv_scalar(scalar_of(target)));
+        let (from_s, to_s) = (self.b.spv_scalar(scalar_of(&v.ty)), self.b.spv_scalar(scalar_of(target)));
         if from_s == to_s { return Ok(Val { id: v.id, ty: target.clone() }); }
         let op = match (from_s, to_s) {
-            (Scalar::Bool, Scalar::F32 | Scalar::U32 | Scalar::I32)
-            | (Scalar::F32 | Scalar::U32 | Scalar::I32, Scalar::Bool) => {
+            (Scalar::Bool, Scalar::F32 | Scalar::F16 | Scalar::U32 | Scalar::I32)
+            | (Scalar::F32 | Scalar::F16 | Scalar::U32 | Scalar::I32, Scalar::Bool) => {
                 let mut out = self.convert_bool_value(v, target, from_s, to_s)?;
                 out.ty = target.clone();
                 return Ok(out);
             }
-            (Scalar::F32, Scalar::U32) => OP_CONVERT_F_TO_U,
-            (Scalar::F32, Scalar::I32) => OP_CONVERT_F_TO_S,
-            (Scalar::U32, Scalar::F32) => OP_CONVERT_U_TO_F,
-            (Scalar::I32, Scalar::F32) => OP_CONVERT_S_TO_F,
+            (Scalar::F32, Scalar::F16) | (Scalar::F16, Scalar::F32) => OP_F_CONVERT,
+            (Scalar::F32 | Scalar::F16, Scalar::U32) => OP_CONVERT_F_TO_U,
+            (Scalar::F32 | Scalar::F16, Scalar::I32) => OP_CONVERT_F_TO_S,
+            (Scalar::U32, Scalar::F32 | Scalar::F16) => OP_CONVERT_U_TO_F,
+            (Scalar::I32, Scalar::F32 | Scalar::F16) => OP_CONVERT_S_TO_F,
             (Scalar::I32, Scalar::U32) | (Scalar::U32, Scalar::I32) => OP_BITCAST,
             _ => return Ok(v),
         };
-        let norm_target = normalize_spv_val_ty(target);
+        if op == OP_F_CONVERT && let (Type::Mat(c, r, _), Type::Mat(tc, tr, _)) = (&v.ty, target) && c == tc && r == tr {
+            let (src_col, dst_col) = (self.b.intern_type(SpvType::Vec(*r, from_s))?, self.b.intern_type(SpvType::Vec(*r, to_s))?);
+            let mat_tid = self.b.intern_type(SpvType::Mat(*c, *r, to_s))?;
+            let mut cols = [0u32; 4];
+            for i in 0..usize::from(*c) {
+                let (ext, cvt) = (self.b.alloc_id(), self.b.alloc_id());
+                push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[src_col, ext, v.id, i as u32]);
+                push_inst(&mut self.body, OP_F_CONVERT, &[dst_col, cvt, ext]);
+                cols[i] = cvt;
+            }
+            return Ok(Val { id: self.emit_composite(mat_tid, &cols[..usize::from(*c)]), ty: target.clone() });
+        }
+        let norm_target = self.b.normalize_val_ty(target);
         let tid = self.b.intern_type(self.b.spv_type_for(&norm_target, false)?)?;
         let id = self.b.alloc_id();
         push_inst(&mut self.body, op, &[tid, id, v.id]);
@@ -581,20 +599,22 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     pub(in crate::spv) fn zero_value(&mut self, ty: &Type) -> Result<Val, WgslError> {
         match ty {
-            Type::Scalar(Scalar::F32 | Scalar::F16) => Ok(Val { id: self.b.intern_const_f32(0.0)?, ty: ty.clone() }),
+            Type::Scalar(Scalar::F32) => Ok(Val { id: self.b.intern_const_f32(0.0)?, ty: ty.clone() }),
+            Type::Scalar(Scalar::F16) => Ok(Val { id: self.b.intern_const_float(Scalar::F16, 0.0)?, ty: ty.clone() }),
             Type::Scalar(Scalar::U32) => Ok(Val { id: self.b.intern_const_u32(0)?, ty: ty.clone() }),
             Type::Scalar(Scalar::I32) => Ok(Val { id: self.b.intern_const_i32(0)?, ty: ty.clone() }),
             Type::Scalar(Scalar::Bool) => Ok(Val { id: self.b.intern_const_bool(false)?, ty: ty.clone() }),
             Type::Vec(n, s) => {
-                let spv_s = spv_scalar(*s);
+                let spv_s = self.b.spv_scalar(*s);
                 let z = self.zero_value(&Type::Scalar(spv_s))?;
                 let tid = self.b.intern_type(SpvType::Vec(*n, spv_s))?;
                 let elems = [z.id; 4];
                 Ok(Val { id: self.emit_composite(tid, &elems[..usize::from(*n)]), ty: Type::Vec(*n, *s) })
             }
             Type::Mat(c, r, s) => {
-                let col = self.zero_value(&Type::Vec(*r, Scalar::F32))?;
-                let tid = self.b.intern_type(SpvType::Mat(*c, *r, Scalar::F32))?;
+                let spv_s = self.b.spv_scalar(*s);
+                let col = self.zero_value(&Type::Vec(*r, spv_s))?;
+                let tid = self.b.intern_type(SpvType::Mat(*c, *r, spv_s))?;
                 let elems = [col.id; 4];
                 Ok(Val { id: self.emit_composite(tid, &elems[..usize::from(*c)]), ty: Type::Mat(*c, *r, *s) })
             }
@@ -624,8 +644,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 "SPIR-V: struct load nesting exceeds maximum depth ({MAX_LOAD_DEPTH})"
             )));
         }
-        if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = *ty {
-            return self.load_split_uniform_mat(ptr_id, 0, c);
+        if sc == SC_UNIFORM && let Type::Mat(c, r, s) = *ty && matrix::is_split_uniform_mat(r, s) {
+            return self.load_split_uniform_mat(ptr_id, 0, c, r, s);
         }
         let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
         if is_block && let Type::Array { elem, len, .. } = ty {
@@ -644,8 +664,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             let mut field_vals = Vec::with_capacity(sl.fields.len());
             let mut spv_idx = 0u32;
             for fl in &sl.fields {
-                if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = fl.ty {
-                    field_vals.push(self.load_split_uniform_mat(ptr_id, spv_idx, c)?.id);
+                if sc == SC_UNIFORM && let Type::Mat(c, r, s) = fl.ty && matrix::is_split_uniform_mat(r, s) {
+                    field_vals.push(self.load_split_uniform_mat(ptr_id, spv_idx, c, r, s)?.id);
                     spv_idx += u32::from(c);
                 } else {
                     let idx_id = self.b.intern_const_i32(spv_idx as i32)?;

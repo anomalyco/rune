@@ -144,7 +144,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         } else if let Some(g) = self.b.globals.get(root) {
             if g.wrapped_block
                 && g.storage_class == SC_UNIFORM
-                && matches!(g.ty, Type::Mat(_, 2, _))
+                && matches!(g.ty, Type::Mat(_, r, s) if matrix::is_split_uniform_mat(r, s))
             {
                 return None;
             }
@@ -158,12 +158,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 (PlaceStep::Member(field), PlaceTy::Ref(Type::Struct(sn))) => {
                     let sl = self.b.module.struct_layout_for(sn, is_uniform)?;
                     let fl = sl.fields.iter().find(|f| f.name == field)?;
-                    if is_uniform && matches!(fl.ty, Type::Mat(_, 2, _)) {
+                    if is_uniform && matches!(fl.ty, Type::Mat(_, r, s) if matrix::is_split_uniform_mat(r, s)) {
                         return None;
                     }
                     PlaceTy::Ref(&fl.ty)
                 }
-                (PlaceStep::Index, PlaceTy::Ref(Type::Mat(_, 2, _))) if is_uniform => return None,
+                (PlaceStep::Index, PlaceTy::Ref(Type::Mat(_, r, s))) if is_uniform && matrix::is_split_uniform_mat(*r, *s) => return None,
                 (PlaceStep::Index, PlaceTy::Ref(Type::Array { elem, .. })) => PlaceTy::Ref(elem),
                 (PlaceStep::Index, PlaceTy::Ref(Type::Vec(..)) | PlaceTy::Vec) => PlaceTy::Scalar,
                 (PlaceStep::Index, PlaceTy::Ref(Type::Mat(..))) => PlaceTy::Vec,

@@ -20,30 +20,33 @@ pub(crate) const GLSL_DETERMINANT: u32 = 33;
 pub(crate) const DEC_COL_MAJOR: u32 = 5;
 pub(crate) const DEC_MATRIX_STRIDE: u32 = 7;
 
-pub(super) fn emit_matrix_member_decorations(
-    decorations: &mut Vec<u32>,
-    struct_id: u32,
-    member: u32,
-    ty: &SpvType,
-) {
+#[inline]
+pub(super) const fn mat_col_stride(r: u8, s: Scalar) -> u32 {
+    let elem = if matches!(s, Scalar::F16) { 2 } else { 4 };
+    if r == 2 { elem * 2 } else { elem * 4 }
+}
+
+/// Returns `true` when a `matCxR<S>` has column stride `< 16` and must split into separate
+/// column vectors inside a Vulkan 1.1 std140 `Uniform` block.
+#[inline]
+pub(super) const fn is_split_uniform_mat(r: u8, s: Scalar) -> bool {
+    matches!(s, Scalar::F16) || r == 2
+}
+
+pub(super) fn emit_matrix_member_decorations(decorations: &mut Vec<u32>, struct_id: u32, member: u32, ty: &SpvType) {
     let mut cur = ty;
-    while let SpvType::Array { elem, .. } = cur {
-        cur = elem;
-    }
-    if let SpvType::Mat(_, r, _) = cur {
-        let stride = if *r == 2 { 8u32 } else { 16u32 };
+    while let SpvType::Array { elem, .. } = cur { cur = elem; }
+    if let SpvType::Mat(_, r, s) = cur {
         push_inst(decorations, OP_MEMBER_DECORATE, &[struct_id, member, DEC_COL_MAJOR]);
-        push_inst(decorations, OP_MEMBER_DECORATE, &[struct_id, member, DEC_MATRIX_STRIDE, stride]);
+        push_inst(decorations, OP_MEMBER_DECORATE, &[struct_id, member, DEC_MATRIX_STRIDE, mat_col_stride(*r, *s)]);
     }
 }
 
 pub(super) fn spv_struct_member_index(sl: &StructLayout, field_idx: usize, is_uniform: bool) -> u32 {
-    if !is_uniform {
-        return field_idx as u32;
-    }
+    if !is_uniform { return field_idx as u32; }
     sl.fields[..field_idx]
         .iter()
-        .map(|f| if let Type::Mat(c, 2, _) = f.ty { u32::from(c) } else { 1 })
+        .map(|f| if let Type::Mat(c, r, s) = f.ty && is_split_uniform_mat(r, s) { u32::from(c) } else { 1 })
         .sum()
 }
 
@@ -64,17 +67,17 @@ pub(super) fn assign_op_to_bin(op: AssignOp) -> BinOp {
 }
 
 impl<'a> SpvBuilder<'a> {
-    pub(super) fn intern_uniform_mat_cols(&mut self, c: u8) -> Result<u32, WgslError> {
-        let vec2_id = self.intern_type(SpvType::Vec(2, Scalar::F32))?;
+    pub(super) fn intern_uniform_mat_cols(&mut self, c: u8, r: u8, s: Scalar) -> Result<u32, WgslError> {
+        let spv_s = self.spv_scalar(s);
+        let col_id = self.intern_type(SpvType::Vec(r, spv_s))?;
+        let stride = mat_col_stride(r, spv_s);
         let id = self.alloc_id();
         let mut words = Vec::with_capacity(1 + usize::from(c));
         words.push(id);
-        for _ in 0..c {
-            words.push(vec2_id);
-        }
+        for _ in 0..c { words.push(col_id); }
         push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &words);
         for i in 0..u32::from(c) {
-            push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, i, DEC_OFFSET, i * 8]);
+            push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, i, DEC_OFFSET, i * stride]);
         }
         Ok(id)
     }
@@ -95,11 +98,14 @@ impl<'a> SpvBuilder<'a> {
         let mut member_ids = Vec::with_capacity(sl.fields.len());
         let mut member_meta: Vec<(u32, Option<SpvType>)> = Vec::with_capacity(sl.fields.len());
         for f in &sl.fields {
-            if is_uniform && let Type::Mat(c, 2, _) = f.ty {
-                let vec2_id = self.intern_type(SpvType::Vec(2, Scalar::F32))?;
+            if is_uniform && let Type::Mat(c, r, s) = f.ty && is_split_uniform_mat(r, s) {
+                if s == Scalar::F16 && !self.native_f16() { return Err(WgslError::msg(F16_BLOCK_ERR)); }
+                let spv_s = self.spv_scalar(s);
+                let col_id = self.intern_type(SpvType::Vec(r, spv_s))?;
+                let stride = mat_col_stride(r, spv_s);
                 for i in 0..u32::from(c) {
-                    member_ids.push(vec2_id);
-                    member_meta.push((f.offset + i * 8, None));
+                    member_ids.push(col_id);
+                    member_meta.push((f.offset + i * stride, None));
                 }
             } else {
                 let mt = self.spv_type_with_mode(&f.ty, child_mode)?;
@@ -136,8 +142,8 @@ impl<'a> SpvBuilder<'a> {
         non_writable: bool,
         uniform: bool,
     ) -> Result<u32, WgslError> {
-        if uniform && let SpvType::Mat(c, 2, _) = *elem {
-            let id = self.intern_uniform_mat_cols(c)?;
+        if uniform && let SpvType::Mat(c, r, s) = *elem && is_split_uniform_mat(r, s) {
+            let id = self.intern_uniform_mat_cols(c, r, s)?;
             push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
             return Ok(id);
         }
@@ -154,62 +160,61 @@ impl<'a> SpvBuilder<'a> {
     }
 }
 
-fn parse_mat_ctor(callee: &str, module: &ValidatedModule) -> Option<(u8, u8)> {
-    if let Some((c, r, _)) = parse_mat_alias(callee) {
-        return Some((c, r));
-    }
+fn parse_mat_ctor(callee: &str, targs: &[TemplateArg], module: &ValidatedModule) -> Option<(u8, u8, Option<Scalar>)> {
+    if let Some((c, r, s)) = parse_mat_alias(callee) { return Some((c, r, Some(s))); }
     if let Some((c, r)) = parse_mat_dims(callee) {
-        return Some((c, r));
+        let s = match targs.first() {
+            Some(TemplateArg::Type(t)) => match calls::resolve_logical_type(module, t).ok()? {
+                Type::Scalar(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        };
+        return Some((c, r, s));
     }
     match module.aliases.get(callee) {
-        Some(Type::Mat(c, r, _)) => Some((*c, *r)),
+        Some(Type::Mat(c, r, s)) => Some((*c, *r, Some(*s))),
         _ => None,
     }
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
-    pub(super) fn try_emit_mat_ctor(
-        &mut self,
-        callee: &str,
-        args: &[Expr],
-    ) -> Result<Option<Val>, WgslError> {
-        let Some((c, r)) = parse_mat_ctor(callee, self.b.module) else {
-            return Ok(None);
+    pub(super) fn try_emit_mat_ctor(&mut self, callee: &str, targs: &[TemplateArg], args: &[Expr]) -> Result<Option<Val>, WgslError> {
+        let Some((c, r, s_opt)) = parse_mat_ctor(callee, targs, self.b.module) else { return Ok(None); };
+        let s = if self.b.native_f16() {
+            match s_opt {
+                Some(sc) => self.b.spv_scalar(sc),
+                None if args.iter().any(|a| self.is_logical_half_expr(a, &Type::Scalar(Scalar::F32))) => Scalar::F16,
+                None => Scalar::F32,
+            }
+        } else {
+            Scalar::F32
         };
-        let target = Type::Mat(c, r, Scalar::F32);
-        if args.is_empty() {
-            return Ok(Some(self.zero_value(&target)?));
-        }
+        let target = Type::Mat(c, r, s);
+        if args.is_empty() { return Ok(Some(self.zero_value(&target)?)); }
         if args.len() == 1 {
             let v = self.emit_expr(&args[0], Some(&target))?;
             if matches!(v.ty, Type::Mat(vc, vr, _) if vc == c && vr == r) {
-                return Ok(Some(Val { id: v.id, ty: target }));
+                return Ok(Some(self.convert_value(v, &target)?));
             }
         }
-        let col_ty = Type::Vec(r, Scalar::F32);
-        let mat_ty_id = self.b.intern_type(SpvType::Mat(c, r, Scalar::F32))?;
-        let col_ty_id = self.b.intern_type(SpvType::Vec(r, Scalar::F32))?;
+        let col_ty = Type::Vec(r, s);
+        let mat_ty_id = self.b.intern_type(SpvType::Mat(c, r, s))?;
+        let col_ty_id = self.b.intern_type(SpvType::Vec(r, s))?;
         if args.len() == usize::from(c) {
             let mut cols = Vec::with_capacity(usize::from(c));
             for a in args {
                 let v = self.emit_expr(a, Some(&col_ty))?;
-                let cv = self.convert_value(v, &col_ty)?;
-                cols.push(cv.id);
+                cols.push(self.convert_value(v, &col_ty)?.id);
             }
-            let id = self.b.alloc_id();
-            let mut w = Vec::with_capacity(2 + cols.len());
-            w.push(mat_ty_id);
-            w.push(id);
-            w.extend_from_slice(&cols);
-            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
-            return Ok(Some(Val { id, ty: target }));
+            return Ok(Some(Val { id: self.emit_composite(mat_ty_id, &cols), ty: target }));
         }
         if args.len() == usize::from(c) * usize::from(r) {
-            let f32_ty = Type::Scalar(Scalar::F32);
+            let sc_ty = Type::Scalar(s);
             let mut scalars = Vec::with_capacity(args.len());
             for a in args {
-                let v = self.emit_expr(a, Some(&f32_ty))?;
-                scalars.push(self.convert_value(v, &f32_ty)?.id);
+                let v = self.emit_expr(a, Some(&sc_ty))?;
+                scalars.push(self.convert_value(v, &sc_ty)?.id);
             }
             let mut cols = Vec::with_capacity(usize::from(c));
             for chunk in scalars.chunks_exact(usize::from(r)) {
@@ -236,141 +241,125 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     pub(super) fn emit_matrix_binary(&mut self, op: BinOp, l: Val, r: Val) -> Result<Val, WgslError> {
+        let s = self.b.float_scalar(calls::scalar_of(&l.ty) == Scalar::F16 || calls::scalar_of(&r.ty) == Scalar::F16);
         match (op, &l.ty, &r.ty) {
-            (BinOp::Mul, Type::Mat(_, r_dim, _), Type::Vec(v_dim, _)) => {
-                let (r_dim, v_dim) = (*r_dim, *v_dim);
-                let rv = self.convert_value(r, &Type::Vec(v_dim, Scalar::F32))?;
-                let res_ty = Type::Vec(r_dim, Scalar::F32);
-                let tid = self.b.intern_type(SpvType::Vec(r_dim, Scalar::F32))?;
-                let id = self.b.alloc_id();
-                push_inst(&mut self.body, OP_MATRIX_TIMES_VECTOR, &[tid, id, l.id, rv.id]);
+            (BinOp::Mul, Type::Mat(lc, r_dim, _), Type::Vec(v_dim, _)) => {
+                let (lc, r_dim, v_dim) = (*lc, *r_dim, *v_dim);
+                let lv = self.coerce(l, &Type::Mat(lc, r_dim, s))?;
+                let rv = self.convert_value(r, &Type::Vec(v_dim, s))?;
+                let (res_ty, tid, id) = (Type::Vec(r_dim, s), self.b.intern_type(SpvType::Vec(r_dim, s))?, self.b.alloc_id());
+                push_inst(&mut self.body, OP_MATRIX_TIMES_VECTOR, &[tid, id, lv.id, rv.id]);
                 Ok(Val { id, ty: res_ty })
             }
-            (BinOp::Mul, Type::Vec(v_dim, _), Type::Mat(c_dim, _, _)) => {
-                let (v_dim, c_dim) = (*v_dim, *c_dim);
-                let lv = self.convert_value(l, &Type::Vec(v_dim, Scalar::F32))?;
-                let res_ty = Type::Vec(c_dim, Scalar::F32);
-                let tid = self.b.intern_type(SpvType::Vec(c_dim, Scalar::F32))?;
-                let id = self.b.alloc_id();
-                push_inst(&mut self.body, OP_VECTOR_TIMES_MATRIX, &[tid, id, lv.id, r.id]);
+            (BinOp::Mul, Type::Vec(v_dim, _), Type::Mat(c_dim, rr, _)) => {
+                let (v_dim, c_dim, rr) = (*v_dim, *c_dim, *rr);
+                let lv = self.convert_value(l, &Type::Vec(v_dim, s))?;
+                let rv = self.coerce(r, &Type::Mat(c_dim, rr, s))?;
+                let (res_ty, tid, id) = (Type::Vec(c_dim, s), self.b.intern_type(SpvType::Vec(c_dim, s))?, self.b.alloc_id());
+                push_inst(&mut self.body, OP_VECTOR_TIMES_MATRIX, &[tid, id, lv.id, rv.id]);
                 Ok(Val { id, ty: res_ty })
             }
-            (BinOp::Mul, Type::Mat(_, r_dim, _), Type::Mat(c_dim, _, _)) => {
-                let (c_dim, r_dim) = (*c_dim, *r_dim);
-                let res_ty = Type::Mat(c_dim, r_dim, Scalar::F32);
-                let tid = self.b.intern_type(SpvType::Mat(c_dim, r_dim, Scalar::F32))?;
-                let id = self.b.alloc_id();
-                push_inst(&mut self.body, OP_MATRIX_TIMES_MATRIX, &[tid, id, l.id, r.id]);
+            (BinOp::Mul, Type::Mat(lc, r_dim, _), Type::Mat(c_dim, rr, _)) => {
+                let (lc, c_dim, r_dim, rr) = (*lc, *c_dim, *r_dim, *rr);
+                let lv = self.coerce(l, &Type::Mat(lc, r_dim, s))?;
+                let rv = self.coerce(r, &Type::Mat(c_dim, rr, s))?;
+                let (res_ty, tid, id) = (Type::Mat(c_dim, r_dim, s), self.b.intern_type(SpvType::Mat(c_dim, r_dim, s))?, self.b.alloc_id());
+                push_inst(&mut self.body, OP_MATRIX_TIMES_MATRIX, &[tid, id, lv.id, rv.id]);
                 Ok(Val { id, ty: res_ty })
             }
             (BinOp::Mul, Type::Mat(c, r_dim, _), Type::Scalar(_)) => {
-                let (c, r_dim) = (*c, *r_dim);
-                let sv = self.coerce(r, &Type::Scalar(Scalar::F32))?;
-                let res_ty = Type::Mat(c, r_dim, Scalar::F32);
-                let tid = self.b.intern_type(SpvType::Mat(c, r_dim, Scalar::F32))?;
-                let id = self.b.alloc_id();
-                push_inst(&mut self.body, OP_MATRIX_TIMES_SCALAR, &[tid, id, l.id, sv.id]);
-                Ok(Val { id, ty: res_ty })
+                let (c, r_dim, mty) = (*c, *r_dim, Type::Mat(*c, *r_dim, s));
+                let (lv, sv) = (self.coerce(l, &mty)?, self.coerce(r, &Type::Scalar(s))?);
+                let (tid, id) = (self.b.intern_type(SpvType::Mat(c, r_dim, s))?, self.b.alloc_id());
+                push_inst(&mut self.body, OP_MATRIX_TIMES_SCALAR, &[tid, id, lv.id, sv.id]);
+                Ok(Val { id, ty: mty })
             }
             (BinOp::Mul, Type::Scalar(_), Type::Mat(c, r_dim, _)) => {
-                let (c, r_dim) = (*c, *r_dim);
-                let sv = self.coerce(l, &Type::Scalar(Scalar::F32))?;
-                let res_ty = Type::Mat(c, r_dim, Scalar::F32);
-                let tid = self.b.intern_type(SpvType::Mat(c, r_dim, Scalar::F32))?;
-                let id = self.b.alloc_id();
-                push_inst(&mut self.body, OP_MATRIX_TIMES_SCALAR, &[tid, id, r.id, sv.id]);
-                Ok(Val { id, ty: res_ty })
+                let (c, r_dim, mty) = (*c, *r_dim, Type::Mat(*c, *r_dim, s));
+                let (sv, rv) = (self.coerce(l, &Type::Scalar(s))?, self.coerce(r, &mty)?);
+                let (tid, id) = (self.b.intern_type(SpvType::Mat(c, r_dim, s))?, self.b.alloc_id());
+                push_inst(&mut self.body, OP_MATRIX_TIMES_SCALAR, &[tid, id, rv.id, sv.id]);
+                Ok(Val { id, ty: mty })
             }
             (BinOp::Add | BinOp::Sub, Type::Mat(c, r_dim, _), Type::Mat(..)) => {
                 let (c, r_dim) = (*c, *r_dim);
+                let mty = Type::Mat(c, r_dim, s);
+                let (lv, rv) = (self.coerce(l, &mty)?, self.coerce(r, &mty)?);
                 let col_op = if op == BinOp::Add { OP_F_ADD } else { OP_F_SUB };
-                let col_ty_id = self.b.intern_type(SpvType::Vec(r_dim, Scalar::F32))?;
-                let mat_ty_id = self.b.intern_type(SpvType::Mat(c, r_dim, Scalar::F32))?;
+                let col_ty_id = self.b.intern_type(SpvType::Vec(r_dim, s))?;
+                let mat_ty_id = self.b.intern_type(SpvType::Mat(c, r_dim, s))?;
                 let id = self.b.alloc_id();
-                let mut w = Vec::with_capacity(2 + usize::from(c));
-                w.push(mat_ty_id);
-                w.push(id);
-                for i in 0..u32::from(c) {
-                    let lc = self.b.alloc_id();
-                    let rc = self.b.alloc_id();
-                    let out = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[col_ty_id, lc, l.id, i]);
-                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[col_ty_id, rc, r.id, i]);
+                let mut w = [0u32; 6];
+                (w[0], w[1]) = (mat_ty_id, id);
+                for i in 0..usize::from(c) {
+                    let (lc, rc, out) = (self.b.alloc_id(), self.b.alloc_id(), self.b.alloc_id());
+                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[col_ty_id, lc, lv.id, i as u32]);
+                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[col_ty_id, rc, rv.id, i as u32]);
                     push_inst(&mut self.body, col_op, &[col_ty_id, out, lc, rc]);
-                    w.push(out);
+                    w[2 + i] = out;
                 }
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
-                Ok(Val { id, ty: Type::Mat(c, r_dim, Scalar::F32) })
+                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w[..2 + usize::from(c)]);
+                Ok(Val { id, ty: mty })
             }
-            _ => Err(WgslError::msg(format!(
-                "SPIR-V: unsupported matrix binary op {op:?} on {:?} and {:?}",
-                l.ty, r.ty
-            ))),
+            _ => Err(WgslError::msg(format!("SPIR-V: unsupported matrix binary op {op:?} on {:?} and {:?}", l.ty, r.ty))),
         }
     }
 
-    pub(super) fn emit_matrix_negate(&mut self, mat_id: u32, c: u8, r: u8) -> Result<Val, WgslError> {
-        let col_ty_id = self.b.intern_type(SpvType::Vec(r, Scalar::F32))?;
-        let mat_ty_id = self.b.intern_type(SpvType::Mat(c, r, Scalar::F32))?;
+    pub(super) fn emit_matrix_negate(&mut self, mat_id: u32, c: u8, r: u8, ms: Scalar) -> Result<Val, WgslError> {
+        let s = self.b.spv_scalar(ms);
+        let col_ty_id = self.b.intern_type(SpvType::Vec(r, s))?;
+        let mat_ty_id = self.b.intern_type(SpvType::Mat(c, r, s))?;
         let id = self.b.alloc_id();
-        let mut w = Vec::with_capacity(2 + usize::from(c));
-        w.push(mat_ty_id);
-        w.push(id);
-        for i in 0..u32::from(c) {
-            let col = self.b.alloc_id();
-            let neg = self.b.alloc_id();
-            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[col_ty_id, col, mat_id, i]);
+        let mut w = [0u32; 6];
+        (w[0], w[1]) = (mat_ty_id, id);
+        for i in 0..usize::from(c) {
+            let (col, neg) = (self.b.alloc_id(), self.b.alloc_id());
+            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[col_ty_id, col, mat_id, i as u32]);
             push_inst(&mut self.body, OP_F_NEGATE, &[col_ty_id, neg, col]);
-            w.push(neg);
+            w[2 + i] = neg;
         }
-        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
-        Ok(Val { id, ty: Type::Mat(c, r, Scalar::F32) })
+        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w[..2 + usize::from(c)]);
+        Ok(Val { id, ty: Type::Mat(c, r, s) })
     }
 
     pub(super) fn emit_transpose(&mut self, arg: &Expr) -> Result<Val, WgslError> {
         let v = self.emit_expr(arg, None)?;
-        let Type::Mat(c, r, _) = v.ty else {
+        let Type::Mat(c, r, ms) = v.ty else {
             return Err(WgslError::msg(format!("SPIR-V: transpose() expects matrix, got {:?}", v.ty)));
         };
-        let res_ty = Type::Mat(r, c, Scalar::F32);
-        let tid = self.b.intern_type(SpvType::Mat(r, c, Scalar::F32))?;
-        let id = self.b.alloc_id();
+        let s = self.b.spv_scalar(ms);
+        let (res_ty, tid, id) = (Type::Mat(r, c, s), self.b.intern_type(SpvType::Mat(r, c, s))?, self.b.alloc_id());
         push_inst(&mut self.body, OP_TRANSPOSE, &[tid, id, v.id]);
         Ok(Val { id, ty: res_ty })
     }
 
     pub(super) fn emit_determinant(&mut self, arg: &Expr) -> Result<Val, WgslError> {
         let v = self.emit_expr(arg, None)?;
-        let f32_ty = self.b.intern_type(SpvType::F32)?;
+        let s = self.b.float_scalar(calls::scalar_of(&v.ty) == Scalar::F16);
+        let f_ty = Type::Scalar(s);
+        let f_tid = self.b.intern_type(self.b.spv_type_for(&f_ty, false)?)?;
         let id = self.b.alloc_id();
-        push_inst(&mut self.body, OP_EXT_INST, &[f32_ty, id, self.b.glsl_ext_id, GLSL_DETERMINANT, v.id]);
-        Ok(Val { id, ty: Type::Scalar(Scalar::F32) })
+        push_inst(&mut self.body, OP_EXT_INST, &[f_tid, id, self.b.glsl_ext_id, GLSL_DETERMINANT, v.id]);
+        Ok(Val { id, ty: f_ty })
     }
 
-    pub(super) fn load_split_uniform_mat(
-        &mut self,
-        ptr_id: u32,
-        first_member: u32,
-        c: u8,
-    ) -> Result<Val, WgslError> {
-        let vec2_id = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
-        let ptr_vec2_id =
-            self.b.intern_type(SpvType::Ptr(SC_UNIFORM, Box::new(SpvType::Vec(2, Scalar::F32))))?;
-        let mat_ty_id = self.b.intern_type(SpvType::Mat(c, 2, Scalar::F32))?;
+    pub(super) fn load_split_uniform_mat(&mut self, ptr_id: u32, first_member: u32, c: u8, r: u8, s: Scalar) -> Result<Val, WgslError> {
+        let spv_s = self.b.spv_scalar(s);
+        let col_id = self.b.intern_type(SpvType::Vec(r, spv_s))?;
+        let ptr_col_id = self.b.intern_type(SpvType::Ptr(SC_UNIFORM, Box::new(SpvType::Vec(r, spv_s))))?;
+        let mat_ty_id = self.b.intern_type(SpvType::Mat(c, r, spv_s))?;
         let out_id = self.b.alloc_id();
-        let mut w = Vec::with_capacity(2 + usize::from(c));
-        w.push(mat_ty_id);
-        w.push(out_id);
-        for i in 0..u32::from(c) {
-            let idx_id = self.b.intern_const_i32((first_member + i) as i32)?;
-            let ac = self.b.alloc_id();
-            let col = self.b.alloc_id();
-            push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_vec2_id, ac, ptr_id, idx_id]);
-            push_inst(&mut self.body, OP_LOAD, &[vec2_id, col, ac]);
-            w.push(col);
+        let mut w = [0u32; 6];
+        (w[0], w[1]) = (mat_ty_id, out_id);
+        for i in 0..usize::from(c) {
+            let idx_id = self.b.intern_const_i32((first_member + i as u32) as i32)?;
+            let (ac, col) = (self.b.alloc_id(), self.b.alloc_id());
+            push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_col_id, ac, ptr_id, idx_id]);
+            push_inst(&mut self.body, OP_LOAD, &[col_id, col, ac]);
+            w[2 + i] = col;
         }
-        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
-        Ok(Val { id: out_id, ty: Type::Mat(c, 2, Scalar::F32) })
+        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w[..2 + usize::from(c)]);
+        Ok(Val { id: out_id, ty: Type::Mat(c, r, spv_s) })
     }
 
     pub(super) fn try_load_uniform_member(
@@ -395,8 +384,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return Ok(None);
         };
         let spv_idx = spv_struct_member_index(&sl, idx, true);
-        if let Type::Mat(c, 2, _) = fl.ty {
-            return Ok(Some(self.load_split_uniform_mat(base_ptr, spv_idx, c)?));
+        if let Type::Mat(c, r, s) = fl.ty && is_split_uniform_mat(r, s) {
+            return Ok(Some(self.load_split_uniform_mat(base_ptr, spv_idx, c, r, s)?));
         }
         let idx_id = self.b.intern_const_i32(spv_idx as i32)?;
         let fspv = self.b.spv_type_for_sc(&fl.ty, SC_UNIFORM)?;
@@ -428,9 +417,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let res = c
             .ty
             .as_ref()
-            .map(|t| resolve_ast_type(self.b.module, t))
+            .map(|t| self.b.resolve_type(t))
             .transpose()
-            .and_then(|h| self.emit_expr(&c.init, h.as_ref()));
+            .and_then(|h| {
+                let v = self.emit_expr(&c.init, h.as_ref())?;
+                match h.as_ref() {
+                    Some(ht) if self.b.native_f16() => self.coerce(v, ht),
+                    _ => Ok(v),
+                }
+            });
         if let Some(locals) = saved_locals {
             self.locals = locals;
         }
@@ -731,7 +726,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if from_s == Scalar::Bool {
             let zero = self.zero_value(&out_ty)?;
             let one_scalar = match to_s {
-                Scalar::F32 => self.b.intern_const_f32(1.0)?,
+                Scalar::F32 | Scalar::F16 => self.b.intern_const_float(to_s, 1.0)?,
                 Scalar::U32 => self.b.intern_const_u32(1)?,
                 Scalar::I32 => self.b.intern_const_i32(1)?,
                 _ => unreachable!(),
@@ -753,7 +748,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         } else {
             let src_ty = vec_len.map_or(Type::Scalar(from_s), |n| Type::Vec(n, from_s));
             let zero = self.zero_value(&src_ty)?;
-            let cmp_op = if from_s == Scalar::F32 { OP_F_UNORD_NOT_EQUAL } else { OP_I_NOT_EQUAL };
+            let cmp_op = if matches!(from_s, Scalar::F32 | Scalar::F16) { OP_F_UNORD_NOT_EQUAL } else { OP_I_NOT_EQUAL };
             push_inst(&mut self.body, cmp_op, &[tid, id, v.id, zero.id]);
         }
         Ok(Val { id, ty: out_ty })
