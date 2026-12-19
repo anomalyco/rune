@@ -10,12 +10,14 @@
 //!
 //! **Snapshot semantics:** Because `LIVE + sum(pending_live)` conserves every byte across shards
 //! (including after threads exit), [`live_bytes`] and [`heap`] are exact when the process is
-//! quiescent. Under concurrent allocation/free activity across threads, `live_bytes()` and
-//! `heap()` are best-effort (bounded to `±FLUSH_STEP` per active shard of in-flight flush skew,
-//! clamped non-negative) rather than a stop-the-world snapshot; `Heap::peak` is monotonically
-//! non-decreasing, always `>= Heap::live`, tracks [`LIVE`] at each flush and [`heap`] call, and
-//! cannot be permanently inflated by cross-shard `>= FLUSH_STEP` churn (transient spikes strictly
-//! below `FLUSH_STEP` per active shard between [`heap`] calls may go unobserved).
+//! quiescent. Under concurrent allocation/free activity across threads, they are best-effort
+//! rather than a stop-the-world snapshot: because `LIVE`, each shard's `pending_live`, and the
+//! `swap(0)` / `LIVE.fetch_add` transfer are separate atomic operations, concurrent reads can
+//! overestimate or underestimate live memory (clamped non-negative), and `FLUSH_STEP` is a flush
+//! trigger threshold rather than a strict error bound. `Heap::peak` is monotonically
+//! non-decreasing, always `>= Heap::live`, and may permanently retain a concurrent overestimate
+//! observed by [`heap`] or miss transient spikes below [`FLUSH_STEP`] between flushes and [`heap`]
+//! calls.
 //!
 //! ```
 //! #[cfg(debug_assertions)]
@@ -55,9 +57,9 @@ const SHARDS: usize = 1;
 
 const _: () = assert!(SHARDS.is_power_of_two() && SHARDS <= u8::MAX as usize);
 
-/// Per-shard `pending_live` threshold before flushing into [`LIVE`] and updating [`PEAK`].
-/// Requests with `|delta| >= FLUSH_STEP` update [`LIVE`] directly, preventing large cross-shard
-/// churn from producing inflated concurrent snapshots or phantom peaks.
+/// Per-shard `pending_live` trigger threshold before flushing into [`LIVE`] and updating
+/// [`PEAK`]. Requests with `|delta| >= FLUSH_STEP` update [`LIVE`] directly; this is a flush
+/// trigger threshold, not a strict bound on concurrent read skew.
 const FLUSH_STEP: i64 = 64 << 10;
 
 /// Sentinel stored in [`ThreadCounters::shard`] before a thread claims its shard.
@@ -421,8 +423,9 @@ pub fn thread_traffic() -> Option<ThreadTraffic> {
 /// Live heap bytes currently counted by [`Counting`] across the process, or `None` until
 /// [`Counting`] has served a request. Unlike [`heap`], never allocates or enumerates tags.
 ///
-/// Exact when quiescent; under concurrent allocation/free activity, bounded to `±64 KiB` per
-/// active shard of in-flight flush skew and clamped non-negative.
+/// Exact when quiescent; under concurrent allocation/free activity, best-effort (can
+/// overestimate or underestimate live memory due to separate atomic reads/flushes) and clamped
+/// non-negative.
 pub fn live_bytes() -> Option<i64> {
     if INSTALLED.0.load(Acquire) == 0 {
         return None;
@@ -541,8 +544,9 @@ pub struct Heap {
 /// The counters, or `None` when [`Counting`] isn't the global allocator.
 ///
 /// Exact when quiescent; under concurrent allocation/free activity across threads, `live`,
-/// `allocations`, and per-tag sums are best-effort (not a stop-the-world snapshot), and `peak` is
-/// monotonically non-decreasing with `peak >= live`.
+/// `allocations`, and per-tag sums are best-effort (not a stop-the-world snapshot and may
+/// overestimate or underestimate), `live` is clamped non-negative, and `peak` is monotonically
+/// non-decreasing with `peak >= live` (and may permanently retain a concurrent overestimate).
 #[allow(unsafe_code)]
 pub fn heap() -> Option<Heap> {
     if INSTALLED.0.load(Acquire) == 0 {

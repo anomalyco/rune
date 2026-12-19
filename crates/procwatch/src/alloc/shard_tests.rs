@@ -72,22 +72,31 @@ fn sharded_counters_reconcile_across_threads_tags_and_wraparound() {
     assert_eq!(dt.dealloc_bytes, 128 + 256 + 64 + 128);
     assert_eq!(dt.net_bytes(), 0);
 
-    // BIG boundary: cross below -> >= BIG -> stay >= BIG -> drop.
-    let big_before = alloc::heap().unwrap().big_blocks;
+    // BIG boundary: cross below -> >= BIG -> stay >= BIG -> drop (no other procwatch test
+    // allocates >= 64 MiB, so `big_blocks` and `big_live` reconcile strictly).
+    let h_big0 = alloc::heap().unwrap();
     // SAFETY: valid layouts, checked allocations, freed once with final layout.
     unsafe {
         let below = Layout::from_size_align(alloc::BIG - 4096, 8).unwrap();
         let p = allocator.alloc(below);
         assert!(!p.is_null());
+        assert_eq!(alloc::heap().unwrap().big_blocks, h_big0.big_blocks);
         let p = allocator.realloc(p, below, alloc::BIG);
         assert!(!p.is_null());
-        assert!(alloc::heap().unwrap().big_blocks >= big_before + 1);
+        let h_big1 = alloc::heap().unwrap();
+        assert_eq!(h_big1.big_blocks, h_big0.big_blocks + 1);
+        assert_eq!(h_big1.big_live, h_big0.big_live + alloc::BIG as i64);
         let at_big = Layout::from_size_align(alloc::BIG, 8).unwrap();
         let p = allocator.realloc(p, at_big, alloc::BIG + 4096);
         assert!(!p.is_null());
+        let h_big2 = alloc::heap().unwrap();
+        assert_eq!(h_big2.big_blocks, h_big0.big_blocks + 1);
+        assert_eq!(h_big2.big_live, h_big0.big_live + (alloc::BIG + 4096) as i64);
         allocator.dealloc(p, Layout::from_size_align(alloc::BIG + 4096, 8).unwrap());
     }
-    assert!(alloc::heap().unwrap().big_blocks <= big_before + 1);
+    let h_big3 = alloc::heap().unwrap();
+    assert_eq!(h_big3.big_blocks, h_big0.big_blocks);
+    assert_eq!(h_big3.big_live, h_big0.big_live);
 
     // 4. Barrier-synchronized 72 threads forcing overlapping writes across wrapped SHARDS=64,
     //    plus negative shard-balance cross-thread drops, concurrent same-tag registration, and
