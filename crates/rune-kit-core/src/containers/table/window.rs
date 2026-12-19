@@ -22,6 +22,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{Color, Direction, El, Key, KeyEvent, Shadow, Tx, el};
+use rune_core::SmallVec;
 
 use super::{ColumnResizeMode, TableColumn, TableState, Width};
 
@@ -223,10 +224,10 @@ pub(super) enum FrozenPin {
 }
 
 /// One emitted child of a table header row or body row.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ColumnItem {
     /// Fixed-width empty spacer preserving exact total scroll width and column x-positions.
-    Spacer { key: String, width: f32 },
+    Spacer { spacer_index: usize, width: f32 },
     /// Visible column `index` (`0..cols.len()`).
     Col {
         index: usize,
@@ -269,9 +270,50 @@ pub(super) fn opaque_over(base: Color, top: Color) -> Color {
     }
 }
 
+const SPACER_KEY_PREFIX: &[u8] = b"__rune_sp_";
+const SPACER_KEYS: [&str; 16] = [
+    "__rune_sp_0",
+    "__rune_sp_1",
+    "__rune_sp_2",
+    "__rune_sp_3",
+    "__rune_sp_4",
+    "__rune_sp_5",
+    "__rune_sp_6",
+    "__rune_sp_7",
+    "__rune_sp_8",
+    "__rune_sp_9",
+    "__rune_sp_10",
+    "__rune_sp_11",
+    "__rune_sp_12",
+    "__rune_sp_13",
+    "__rune_sp_14",
+    "__rune_sp_15",
+];
+
+fn format_spacer_key(mut index: usize, buf: &mut [u8; 32]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (index % 10) as u8;
+        index /= 10;
+        if index == 0 {
+            break;
+        }
+    }
+    pos -= SPACER_KEY_PREFIX.len();
+    buf[pos..pos + SPACER_KEY_PREFIX.len()].copy_from_slice(SPACER_KEY_PREFIX);
+    core::str::from_utf8(&buf[pos..]).expect("ASCII spacer key")
+}
+
 /// Fixed-width invisible spacer standing in for unmounted columns.
-pub(super) fn spacer_el(key: &str, width: f32) -> El {
-    el().key(key.to_owned()).w(width).min_w(width).h(0.0).a11y_hidden()
+pub(super) fn spacer_el(spacer_index: usize, width: f32) -> El {
+    let mut buf = [0u8; 32];
+    let key = if let Some(&k) = SPACER_KEYS.get(spacer_index) {
+        k
+    } else {
+        format_spacer_key(spacer_index, &mut buf)
+    };
+    el().key(key).w(width).min_w(width).h(0.0).a11y_hidden()
 }
 
 /// 1 pt inward divider faded in while the innermost frozen column is stuck (`1.0` for leading,
@@ -300,8 +342,8 @@ pub(super) fn pinned_indices(
     state: &TableState,
     columns: &[TableColumn],
     resize_mode: ColumnResizeMode,
-) -> Vec<usize> {
-    let mut out = Vec::with_capacity(6);
+) -> SmallVec<usize, 6> {
+    let mut out = SmallVec::new();
     let mut push = |idx: usize| {
         if !out.contains(&idx) {
             out.push(idx);
@@ -427,13 +469,14 @@ impl ColumnPlan {
 
         // Merge pinned non-frozen columns (resizing, reordering, focused/caret-browsing) with the
         // contiguous window `win_start..win_end` in strictly increasing column order.
-        let mut extra: Vec<usize> = pinned
+        let mut extra: SmallVec<usize, 6> = pinned
             .iter()
             .copied()
             .filter(|&idx| idx >= lead && idx < trail_start && !(win_start..win_end).contains(&idx))
             .collect();
         rune_core::sort::sort_usize(&mut extra);
-        extra.dedup();
+        let mut prev = None;
+        extra.retain(|&idx| prev.replace(idx) != Some(idx));
 
         let mut items = Vec::with_capacity(lead + trail + (win_end - win_start) + extra.len() + 4);
         for (index, &left) in xs[..lead].iter().enumerate() {
@@ -444,19 +487,21 @@ impl ColumnPlan {
             });
         }
 
-        let mut mounted = Vec::with_capacity((win_end - win_start) + extra.len());
-        let split = extra.iter().position(|&e| e >= win_start).unwrap_or(extra.len());
+        let split = extra.partition_point(|&e| e < win_start);
         let (before, after) = extra.split_at(split);
-        mounted.extend(before.iter().map(|&e| (e, false)));
-        mounted.extend((win_start..win_end).map(|idx| (idx, true)));
-        mounted.extend(after.iter().map(|&e| (e, false)));
+        let mounted = before
+            .iter()
+            .copied()
+            .map(|e| (e, false))
+            .chain((win_start..win_end).map(|idx| (idx, true)))
+            .chain(after.iter().copied().map(|e| (e, false)));
 
         let mut cur_x = frozen_w;
         let mut spacer_n = 0usize;
         for (index, in_base_window) in mounted {
             let gap = xs[index] - cur_x;
             if gap.is_finite() && gap > 0.01 {
-                items.push(ColumnItem::Spacer { key: format!("__rune_sp_{spacer_n}"), width: gap });
+                items.push(ColumnItem::Spacer { spacer_index: spacer_n, width: gap });
                 spacer_n += 1;
             }
             items.push(ColumnItem::Col { index, frozen: None, in_base_window });
@@ -464,7 +509,7 @@ impl ColumnPlan {
         }
         let tail = mid_end_x - cur_x;
         if tail.is_finite() && tail > 0.01 {
-            items.push(ColumnItem::Spacer { key: format!("__rune_sp_{spacer_n}"), width: tail });
+            items.push(ColumnItem::Spacer { spacer_index: spacer_n, width: tail });
         }
 
         for index in trail_start..n {
@@ -796,5 +841,38 @@ mod tests {
         st.reorder.press(super::super::order::ColumnLift::Pressed { id: "c10".into(), index: 10 }, None);
         assert_eq!(pinned_indices(&st, &cols[2..], ColumnResizeMode::Pair), [8]);
         assert!(pinned_indices(&st, &cols[..5], ColumnResizeMode::Pair).is_empty());
+    }
+
+    #[test]
+    fn spacer_keys_and_spilled_duplicate_pins_preserve_order_and_indices() {
+        for (i, &key) in SPACER_KEYS.iter().enumerate() {
+            assert_eq!(key, format!("__rune_sp_{i}"));
+            drop(spacer_el(i, 10.0));
+        }
+        let mut buf = [0u8; 32];
+        for idx in [0, 15, 16, 42, 999, usize::MAX] {
+            assert_eq!(format_spacer_key(idx, &mut buf), format!("__rune_sp_{idx}"));
+        }
+        drop(spacer_el(16, 10.0));
+        drop(spacer_el(usize::MAX, 10.0));
+
+        let (cols, sizes) = fixed_cols(200, 100.0);
+        let pins = [190, 5, 10, 5, 15, 190, 20, 170, 180, 185, 55];
+        let plan = ColumnPlan::compute(&cols, &sizes, true, true, (1, 1), 1000.0, 5000.0, &pins);
+        let mut expected_spacer = 0usize;
+        let mut prev_col = None;
+        for &item in &plan.items {
+            match item {
+                ColumnItem::Spacer { spacer_index, .. } => {
+                    assert_eq!(spacer_index, expected_spacer);
+                    expected_spacer += 1;
+                }
+                ColumnItem::Col { index, .. } => {
+                    assert!(prev_col.is_none_or(|p| p < index));
+                    prev_col = Some(index);
+                }
+            }
+        }
+        assert_eq!(expected_spacer, 10);
     }
 }

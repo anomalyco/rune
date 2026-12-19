@@ -71,6 +71,12 @@ thread_local! {
         rune::register_thread_trim_hook(clear_code_spans_scratch);
         RefCell::new(CodeSpansScratch::new())
     };
+
+    static TABBED_SHIFTS_SCRATCH: RefCell<Vec<Shift>> = {
+        rune::register_thread_rest_hook(clear_tabbed_shifts_scratch);
+        rune::register_thread_trim_hook(clear_tabbed_shifts_scratch);
+        RefCell::new(Vec::new())
+    };
 }
 
 /// Maximum capacity (in entries) retained by each buffer of [`CodeSpansScratch`] between diff
@@ -160,6 +166,55 @@ pub(super) fn with_code_spans_scratch<R>(f: impl FnOnce(&mut CodeSpansScratch) -
         Ok(Some(out)) => out,
         _ => {
             let mut local = CodeSpansScratch::new();
+            let f = slot.expect("closure runs once");
+            f(&mut local)
+        }
+    }
+}
+
+/// Maximum capacity (in [`Shift`] entries) retained by [`TABBED_SHIFTS_SCRATCH`] between
+/// [`tabbed`] calls so a giant line cannot pin idle heap slack.
+const TABBED_SHIFTS_SCRATCH_MAX_CAP: usize = 512;
+
+struct TabbedShiftsScratchGuard<'a>(&'a mut Vec<Shift>);
+
+impl Drop for TabbedShiftsScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > TABBED_SHIFTS_SCRATCH_MAX_CAP {
+            self.0.shrink_to(TABBED_SHIFTS_SCRATCH_MAX_CAP);
+        }
+    }
+}
+
+fn clear_tabbed_shifts_scratch() {
+    TABBED_SHIFTS_SCRATCH
+        .try_with(|c| {
+            if let Ok(mut buf) = c.try_borrow_mut() {
+                release_scratch_vec(&mut buf);
+            }
+        })
+        .ok();
+}
+
+/// Runs `f` with the thread-local [`TABBED_SHIFTS_SCRATCH`] buffer, falling back to a fresh
+/// local `Vec` when re-entered or during thread teardown. Always clears and shrinks the
+/// retained buffer back to [`TABBED_SHIFTS_SCRATCH_MAX_CAP`] on exit, including unwinds.
+fn with_tabbed_shifts_scratch<R>(f: impl FnOnce(&mut Vec<Shift>) -> R) -> R {
+    let mut slot = Some(f);
+    let result = TABBED_SHIFTS_SCRATCH.try_with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let f = slot.take().expect("closure runs once");
+        guard.clear();
+        let scratch = TabbedShiftsScratchGuard(&mut guard);
+        Some(f(scratch.0))
+    });
+    match result {
+        Ok(Some(out)) => out,
+        _ => {
+            let mut local = Vec::new();
             let f = slot.expect("closure runs once");
             f(&mut local)
         }
@@ -304,69 +359,70 @@ pub(super) fn tabbed(
         };
         return (Cow::Borrowed(code), spans, mapped, Vec::new());
     }
-    let mut shown = String::with_capacity(code.len() + 8);
-    let mut shifts: Vec<Shift> = Vec::new();
-    let mut pads = Vec::new();
-    let mut col = 0;
-    let mut chars = code.char_indices().peekable();
-    while let Some((i, ch)) = chars.next() {
-        shown.push(ch);
-        col += 1;
-        let start = shown.len();
-        let mut is_tab = false;
-        if ch == '\t' {
-            let pad = 3 - (col - 1) % 4;
-            shown.extend(std::iter::repeat_n(' ', pad));
-            col += pad;
-            is_tab = true;
-        } else if wrap && matches!(ch, '.' | '(' | '[' | '/') && chars.peek().is_some_and(|(_, c)| !c.is_whitespace()) {
-            shown.push('\u{200B}');
+    with_tabbed_shifts_scratch(|shifts| {
+        let mut shown = String::with_capacity(code.len() + 8);
+        let mut pads = Vec::new();
+        let mut col = 0;
+        let mut chars = code.char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            shown.push(ch);
+            col += 1;
+            let start = shown.len();
+            let mut is_tab = false;
+            if ch == '\t' {
+                let pad = 3 - (col - 1) % 4;
+                shown.extend(std::iter::repeat_n(' ', pad));
+                col += pad;
+                is_tab = true;
+            } else if wrap && matches!(ch, '.' | '(' | '[' | '/') && chars.peek().is_some_and(|(_, c)| !c.is_whitespace()) {
+                shown.push('\u{200B}');
+            }
+            if shown.len() > start {
+                pads.push(start..shown.len());
+                let prev_total = shifts.last().map_or(0, |s| s.total);
+                shifts.push(Shift {
+                    raw_after: i + ch.len_utf8(),
+                    prev_total,
+                    total: prev_total + shown.len() - start,
+                    include_at_end: is_tab,
+                });
+            }
         }
-        if shown.len() > start {
-            pads.push(start..shown.len());
-            let prev_total = shifts.last().map_or(0, |s| s.total);
-            shifts.push(Shift {
-                raw_after: i + ch.len_utf8(),
-                prev_total,
-                total: prev_total + shown.len() - start,
-                include_at_end: is_tab,
-            });
+        let shift_start = |b: usize| match shifts.partition_point(|s| s.raw_after <= b) {
+            0 => b,
+            n => b + shifts[n - 1].total,
+        };
+        let shift_end = |b: usize| match shifts.partition_point(|s| s.raw_after <= b) {
+            0 => b,
+            n => {
+                let s = shifts[n - 1];
+                let added = if s.raw_after == b && !s.include_at_end { s.prev_total } else { s.total };
+                b + added
+            }
+        };
+        if !shifts.is_empty() {
+            for sp in &mut spans {
+                (sp.start, sp.end) = (shift_start(sp.start as usize) as u32, shift_start(sp.end as usize) as u32);
+            }
         }
-    }
-    let shift_start = |b: usize| match shifts.partition_point(|s| s.raw_after <= b) {
-        0 => b,
-        n => b + shifts[n - 1].total,
-    };
-    let shift_end = |b: usize| match shifts.partition_point(|s| s.raw_after <= b) {
-        0 => b,
-        n => {
-            let s = shifts[n - 1];
-            let added = if s.raw_after == b && !s.include_at_end { s.prev_total } else { s.total };
-            b + added
-        }
-    };
-    if !shifts.is_empty() {
-        for sp in &mut spans {
-            (sp.start, sp.end) = (shift_start(sp.start as usize) as u32, shift_start(sp.end as usize) as u32);
-        }
-    }
-    let mapped = if highlights.is_empty() {
-        Vec::new()
-    } else if shifts.is_empty() {
-        highlights
-            .into_iter()
-            .filter_map(|h| clamp_char_range(code, h.range()).map(|r| h.with_range(r)))
-            .collect()
-    } else {
-        highlights
-            .into_iter()
-            .filter_map(|h| {
-                let r = clamp_char_range(code, h.range())?;
-                Some(h.with_range(shift_start(r.start)..shift_end(r.end)))
-            })
-            .collect()
-    };
-    (Cow::Owned(shown), spans, mapped, pads)
+        let mapped = if highlights.is_empty() {
+            Vec::new()
+        } else if shifts.is_empty() {
+            highlights
+                .into_iter()
+                .filter_map(|h| clamp_char_range(code, h.range()).map(|r| h.with_range(r)))
+                .collect()
+        } else {
+            highlights
+                .into_iter()
+                .filter_map(|h| {
+                    let r = clamp_char_range(code, h.range())?;
+                    Some(h.with_range(shift_start(r.start)..shift_end(r.end)))
+                })
+                .collect()
+        };
+        (Cow::Owned(shown), spans, mapped, pads)
+    })
 }
 
 /// Maps a UTF-8 byte offset in the display string produced by [`tabbed`] back to the
@@ -414,3 +470,7 @@ pub(super) fn raw_byte_from_tabbed(code: &str, shown_byte: usize, wrap: bool) ->
 #[cfg(test)]
 #[path = "spans_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "spans_scratch_tests.rs"]
+mod scratch_tests;

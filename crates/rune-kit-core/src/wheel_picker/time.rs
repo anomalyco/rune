@@ -1,6 +1,7 @@
 //! Multi-column clock [`TimeWheel`] composite built on [`WheelPicker`], [`TimeValue`], and
 //! [`HourCycle`].
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rune::{El, StateAccess, Tx, row, text};
@@ -27,12 +28,12 @@ pub const fn normalize_minute_step(step: u8) -> u8 {
 struct TimeOptionCache {
     hours_24: Option<Rc<[WheelOption<u8>]>>,
     hours_12: Option<Rc<[WheelOption<u8>]>>,
-    minutes: Vec<(u8, Rc<[WheelOption<u8>]>)>,
+    minutes: VecDeque<(u8, Rc<[WheelOption<u8>]>)>,
 }
 
 impl TimeOptionCache {
     const fn new() -> Self {
-        Self { hours_24: None, hours_12: None, minutes: Vec::new() }
+        Self { hours_24: None, hours_12: None, minutes: VecDeque::new() }
     }
 }
 
@@ -57,7 +58,7 @@ fn cached_hours_12() -> Rc<[WheelOption<u8>]> {
     })
 }
 
-fn cached_minutes(step: u8) -> Rc<[WheelOption<u8>]> {
+pub(super) fn cached_minutes(step: u8) -> Rc<[WheelOption<u8>]> {
     let step = normalize_minute_step(step);
     TIME_OPTIONS.with_borrow_mut(|cache| {
         if let Some((_, rc)) = cache.minutes.iter().find(|(s, _)| *s == step) {
@@ -65,9 +66,9 @@ fn cached_minutes(step: u8) -> Rc<[WheelOption<u8>]> {
         }
         let built: Rc<[WheelOption<u8>]> = Rc::from(minute_options(step));
         if cache.minutes.len() >= 16 {
-            cache.minutes.remove(0);
+            cache.minutes.pop_front();
         }
-        cache.minutes.push((step, Rc::clone(&built)));
+        cache.minutes.push_back((step, Rc::clone(&built)));
         built
     })
 }

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
+use rune_core::SmallVec;
 
 use super::fit::{FitDoubleClick, FitMeasureFn, FitTarget, FitWithFn, ResizeEndFn};
 use super::render::{HeaderCellFn, RowHeightFn, build_row_el, header_row, resolve_row_height};
@@ -573,7 +574,7 @@ impl TableCore {
         let pinned = if scroll_wide && virtual_columns {
             window::pinned_indices(state, &layout.columns, resize_mode)
         } else {
-            Vec::new()
+            SmallVec::new()
         };
         let plan = Rc::new(ColumnPlan::compute(
             &layout.columns,
@@ -618,7 +619,7 @@ impl TableCore {
             rows = rows.virtual_overscan(overscan, edge);
         }
         let mut root = rune_headless::table::aria_table(
-            col().key(root_key.to_owned()),
+            col().key(root_key),
             role,
             None,
             Some(count + 1),
