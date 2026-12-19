@@ -59,7 +59,16 @@ impl PresentBridge {
         root_node: NodeId,
         chrome: &ArmedScrollChrome,
         eval: &EvaluatedScrollChrome,
+        allow_occluder: bool,
     ) -> bool {
+        if !allow_occluder
+            && chrome.spec.thumb_only
+            && let Some(nr) = ArmedScrollChrome::press_present_rect(eval)
+            && let Some(c0) = self.contents.first_mut()
+            && let Some(pos) = c0.overlay_occluders.iter().position(|&r| r == nr)
+        {
+            c0.overlay_occluders.swap_remove(pos);
+        }
         let next_key = (root_node, eval.logical_scroll_y.to_bits());
         if self.last_applied_chrome == Some(next_key) {
             return false;
@@ -81,7 +90,9 @@ impl PresentBridge {
             let old_rect = prev_eval
                 .as_ref()
                 .and_then(ArmedScrollChrome::press_present_rect);
-            let new_rect = ArmedScrollChrome::press_present_rect(eval);
+            let new_rect = allow_occluder
+                .then(|| ArmedScrollChrome::press_present_rect(eval))
+                .flatten();
             let occluders = &mut self.contents[0].overlay_occluders;
             // `overlay_occluders` is only queried via order-independent containment
             // (`RetainedLayerContent::is_occluded_at`), so O(1) `swap_remove` / `push`
@@ -113,11 +124,12 @@ impl PresentBridge {
     pub fn sync_input_chrome_at(
         &mut self,
         event_time_s: f64,
+        allow_occluder: bool,
     ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
         if !used() {
             return None;
         }
-        self.sync_input_chrome_at_cold(event_time_s)
+        self.sync_input_chrome_at_cold(event_time_s, allow_occluder)
     }
 
     #[cold]
@@ -125,9 +137,10 @@ impl PresentBridge {
     fn sync_input_chrome_at_cold(
         &mut self,
         event_time_s: f64,
+        allow_occluder: bool,
     ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
         let (root_node, chrome, eval) = self.evaluate_presented_chrome_at_cold(event_time_s)?;
-        if !self.sync_base_chrome_and_occluders(root_node, &chrome, &eval) {
+        if !self.sync_base_chrome_and_occluders(root_node, &chrome, &eval, allow_occluder) {
             return None;
         }
         Some((root_node, chrome, eval))
@@ -165,7 +178,7 @@ impl PresentBridge {
         let logical_y = chrome.logical_scroll_y_for_sample(sample.scroll_offset.y);
         let eval = chrome.evaluate(logical_y)?;
         let root_node = content.root_node;
-        let changed = self.sync_base_chrome_and_occluders(root_node, &chrome, &eval);
+        let changed = self.sync_base_chrome_and_occluders(root_node, &chrome, &eval, true);
         Some((root_node, chrome, eval, changed))
     }
 }

@@ -670,11 +670,19 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             return;
         }
         let event_time_s = self.present_event_time_s();
+        let allow_occluder = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|b| b.contents.first().and_then(|c| c.scroll_chrome))
+            .is_none_or(|chrome| {
+                !chrome.overlay || fade::chrome_effective_press_opacity(self, &chrome) > 0.001
+            });
         let sampled = self
             .paint
             .present
             .as_deref_mut()
-            .and_then(|b| b.sync_input_chrome_at(event_time_s));
+            .and_then(|b| b.sync_input_chrome_at(event_time_s, allow_occluder));
         if let Some((root_node, chrome, eval)) = sampled {
             self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, false, true);
         }

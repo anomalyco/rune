@@ -104,7 +104,7 @@ pub(super) fn chrome_node_emits_visible_box(rt: &RuntimeCore, node: &Node) -> bo
 }
 
 #[inline]
-fn chrome_effective_press_opacity(rt: &RuntimeCore, chrome: &ArmedScrollChrome) -> f32 {
+pub(super) fn chrome_effective_press_opacity(rt: &RuntimeCore, chrome: &ArmedScrollChrome) -> f32 {
     let track_op = rt
         .scene
         .get(chrome.track_node, rune_motion::prop::OPACITY)
@@ -197,8 +197,8 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
     }
 
     /// Computes a compact state key for `vp_idx`'s sibling scroll chrome (animation state,
-    /// track opacity bucket, snapshot visibility/extent) so `close_ineligible_memo` invalidates
-    /// immediately once any transient scrollbar animation or visibility state settles.
+    /// track opacity bucket, live thumb fill, and snapshot visibility/extent) so
+    /// `close_ineligible_memo` invalidates immediately once any transient scrollbar state settles.
     fn scroll_chrome_memo_key(&self, vp_idx: usize) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let Some(vp_node) = self.tree.nodes.get(vp_idx) else {
@@ -248,8 +248,15 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
                     let mut mask = 0u64;
                     let mut bit = 0u32;
                     while k < n_nodes && (k == j || self.is_descendant_of(k, j)) {
-                        if bit < 64 && store.is_node_animating(self.tree.nodes[k].id) {
+                        let node = &self.tree.nodes[k];
+                        if bit < 64 && store.is_node_animating(node.id) {
                             mask |= 1u64 << bit;
+                        }
+                        if node.key.as_deref() == Some("thumb") {
+                            let c = self.color(node.id, P_FILL, node.vis.fill);
+                            for ch in [c.r, c.g, c.b, c.a] {
+                                fnv_mix(&mut h, u64::from(ch.to_bits()));
+                            }
                         }
                         bit = bit.saturating_add(1);
                         k += 1;
@@ -420,15 +427,27 @@ impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
                 }
             }
         }
-        if chrome.spec.thumb_only
-            && press_op <= 0.001
-            && let Some(ev) = eval
-            && let Some(nr) = ArmedScrollChrome::press_present_rect(ev)
-            && let Some(c0) = bridge.contents.first_mut()
-            && !self.hit.hits.iter().any(|&(id, _)| id == chrome.press_node)
-            && let Some(pos) = c0.overlay_occluders.iter().position(|&r| r == nr)
-        {
-            c0.overlay_occluders.swap_remove(pos);
+        if press_op <= 0.001 {
+            let before = self.hit.hits.len();
+            self.hit.hits.retain(|&(id, _)| id != chrome.press_node);
+            let removed = self.hit.hits.len() != before;
+            if removed {
+                self.hit.invalidate_grids();
+            }
+            if (!press_was_off || removed)
+                && let Some(&pi) = self.tree.node_index.get(&chrome.press_node)
+                && pi < self.paint.inh_scratch.len()
+            {
+                self.paint.update_inh_mod_at_anim(pi, |m| m.hit_opacity = press_op);
+            }
+            if chrome.spec.thumb_only
+                && let Some(ev) = eval
+                && let Some(nr) = ArmedScrollChrome::press_present_rect(ev)
+                && let Some(c0) = bridge.contents.first_mut()
+                && let Some(pos) = c0.overlay_occluders.iter().position(|&r| r == nr)
+            {
+                c0.overlay_occluders.swap_remove(pos);
+            }
         }
         let base_fill = self
             .tree

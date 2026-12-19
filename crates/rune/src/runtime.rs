@@ -3081,6 +3081,8 @@ pub mod paint {
         use std::sync::Arc;
         #[path = "paint/retained/auto_pose_tests.rs"]
         mod auto_pose_tests;
+        #[path = "paint/retained/chrome_splice_tests.rs"]
+        mod chrome_splice_tests;
         #[path = "paint/retained/chrome_tests.rs"]
         mod chrome_tests;
         #[path = "paint/retained/coverage_tests.rs"]

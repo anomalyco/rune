@@ -19,37 +19,37 @@ use crate::{
     ScrollSpec, Spring, Tx, WheelEvent, col, el, text,
 };
 
-const BG: Color = Color {
+pub(super) const BG: Color = Color {
     r: 0.08,
     g: 0.10,
     b: 0.14,
     a: 1.0,
 };
-const BOX_BG: Color = Color {
+pub(super) const BOX_BG: Color = Color {
     r: 0.14,
     g: 0.17,
     b: 0.22,
     a: 1.0,
 };
-const THUMB_C: Color = Color {
+pub(super) const THUMB_C: Color = Color {
     r: 0.62,
     g: 0.72,
     b: 0.86,
     a: 0.90,
 };
 
-struct TestNativeBar {
-    pos: Cell<ScrollPos>,
+pub(super) struct TestNativeBar {
+    pub(super) pos: Cell<ScrollPos>,
     track: Live<[f32; 4]>,
     slot: Live<[f32; 4]>,
     thumb: Live<[f32; 4]>,
-    fill: Live<Color>,
+    pub(super) fill: Live<Color>,
     opacity: Live<f32>,
     last_grabbed_offset: Cell<Option<f32>>,
 }
 
 impl TestNativeBar {
-    fn new() -> Rc<Self> {
+    pub(super) fn new() -> Rc<Self> {
         Rc::new(Self {
             pos: Cell::new(ScrollPos::default()),
             track: Live::new([0.0; 4]),
@@ -83,7 +83,7 @@ impl TestNativeBar {
     }
 }
 
-struct TestDriver(Rc<TestNativeBar>);
+pub(super) struct TestDriver(pub(super) Rc<TestNativeBar>);
 
 impl ScrollChromeDriver for TestDriver {
     fn on_normal_scroll(&self, at: ScrollPos, _scrolled: bool, _instant: bool, _now: f64) {
@@ -137,7 +137,7 @@ fn attach_test_bar(viewport: El, bar: Rc<TestNativeBar>) -> El {
     attach_test_bar_with(viewport, bar.clone(), Rc::new(TestDriver(bar)), ("chrome_tests", 1, 1), None)
 }
 
-fn attach_test_bar_with(
+pub(super) fn attach_test_bar_with(
     viewport: El,
     bar: Rc<TestNativeBar>,
     driver: Rc<dyn ScrollChromeDriver>,
@@ -189,12 +189,12 @@ fn attach_test_bar_with(
 }
 
 #[derive(Clone)]
-struct HarnessState {
-    bar: Rc<TestNativeBar>,
-    retained: bool,
+pub(super) struct HarnessState {
+    pub(super) bar: Rc<TestNativeBar>,
+    pub(super) retained: bool,
 }
 
-fn harness_view(s: &HarnessState, _: &mut Cx<HarnessState>) -> El {
+pub(super) fn harness_view(s: &HarnessState, _: &mut Cx<HarnessState>) -> El {
     let mut vp = col()
         .key("vp")
         .absolute(16.0, 20.0)

@@ -419,6 +419,7 @@ impl PresentBridge {
     pub fn sync_input_chrome_at(
         &mut self,
         _event_time_s: f64,
+        _allow_occluder: bool,
     ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
         None
     }

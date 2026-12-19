@@ -19,7 +19,7 @@ use super::super::passthrough::IDENTITY_FALLBACK_POSE;
 
 /// Pre-commit check run inside `take_retained_fallback_retry` (after all nodes and sibling
 /// scrollbars have painted on the first pass): if a stationary idle scrollport fails post-paint
-/// scroll-chrome certification, splices it back in place when it is the sole eligible capture
+/// scroll-chrome certification, splices it back in place when it is the sole frame capture
 /// with identity pose and clean side tables; otherwise requests a clean same-frame ordinary
 /// paint retry (`keep_reset_retry`).
 pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) {
@@ -115,7 +115,7 @@ pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) 
     }
 }
 
-/// Splices the sole eligible stationary scrollport capture at `idx` back into `rt.instances`,
+/// Splices the sole stationary scrollport frame capture at `idx` back into `rt.instances`,
 /// `rt.marks`, and `rt.hit` (clipped to its rounded outer clip) and converts it into a
 /// `CapturedLayer::Fallback` with `IDENTITY_FALLBACK_POSE`, returning `true` when handled
 /// without requesting a `keep_reset_retry()` second paint pass.
@@ -136,15 +136,7 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
         return false;
     }
     let can_splice = rt.paint.present.as_deref().is_some_and(|bridge| {
-        if bridge.retry_fallback_build {
-            return false;
-        }
-        let eligible_count = bridge
-            .frame_captures
-            .iter()
-            .filter(|c| matches!(c, CapturedLayer::Eligible { .. }))
-            .count();
-        if eligible_count != 1 {
+        if bridge.retry_fallback_build || bridge.frame_captures.len() != 1 || idx != 0 {
             return false;
         }
         let Some(CapturedLayer::Eligible { spec, content }) = bridge.frame_captures.get(idx)
