@@ -86,14 +86,16 @@ impl MipChain {
         }
     }
 
-    pub(crate) fn from_eager(mut mips: Vec<Mip>) -> Self {
-        let mip0 = mips.remove(0);
+    pub(crate) fn from_eager(mips: Vec<Mip>) -> Self {
+        let mut iter = mips.into_iter();
+        let mip0 = iter.next().expect("MipChain::from_eager requires at least mip 0");
         let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
         let sub = OnceLock::new();
-        if !mips.is_empty() {
-            let sub_bytes: usize = mips.iter().map(|m| m.pixels.len()).sum();
+        if !iter.as_slice().is_empty() {
+            let tail: Box<[Mip]> = iter.collect();
+            let sub_bytes: usize = tail.iter().map(|m| m.pixels.len()).sum();
             let sub_lease = IMAGE_CACHES_GAUGE.track(sub_bytes);
-            sub.set((mips.into_boxed_slice(), sub_lease)).ok();
+            sub.set((tail, sub_lease)).ok();
         }
         Self {
             mip0,
@@ -330,3 +332,7 @@ impl Decoded {
             .saturating_add(self.motion.as_deref().map_or(0, animated::Motion::decoded_bytes))
     }
 }
+
+#[cfg(test)]
+#[path = "decoded_eager_tests.rs"]
+mod eager_tests;

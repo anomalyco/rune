@@ -666,7 +666,7 @@ impl HeadlessOverlay {
         if !new_committed.is_empty() {
             if self.presence.drawing() {
                 let evicted = self.host.core.after_committed.push(
-                    super::committed::Batch::WaitingCommit { ids: new_committed },
+                    super::committed::Batch::WaitingCommit { ids: new_committed.into() },
                 );
                 for id in evicted {
                     let _ = self.host.app.deliver_after_committed(id, super::CommittedOutcome::NotCommitted);

@@ -1,3 +1,6 @@
+#[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
+use std::collections::VecDeque;
+
 use crate::native_view::cutout::{ClipCutout, ClipMask, MaskPlan};
 pub use rune_el::system_material::params::*;
 
@@ -44,14 +47,14 @@ pub use rune_el::system_material::params::*;
 /// decoded pixel bytes ([`MAX_MASK_CACHE_BYTES`]).
 #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
 #[doc(hidden)] pub struct BoundedMaskCache<V> {
-    entries: Vec<(FadeMaskKey, usize, V)>,
+    entries: VecDeque<(FadeMaskKey, usize, V)>,
     total_bytes: usize,
 }
 
 #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
 impl<V> BoundedMaskCache<V> {
     #[doc(hidden)] pub const fn new() -> Self {
-        Self { entries: Vec::new(), total_bytes: 0 }
+        Self { entries: VecDeque::new(), total_bytes: 0 }
     }
 
     #[doc(hidden)] pub fn get_or_insert_with<F>(&mut self, key: FadeMaskKey, build: F) -> Option<&V>
@@ -62,16 +65,17 @@ impl<V> BoundedMaskCache<V> {
             return Some(&self.entries[pos].2);
         }
         let (bytes, value) = build(key)?;
-        while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_MASK_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(bytes) > MAX_MASK_CACHE_BYTES)
+        while self.entries.len() >= MAX_MASK_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > MAX_MASK_CACHE_BYTES
         {
-            let (_, evicted, _) = self.entries.remove(0);
+            let Some((_, evicted, _evicted_value)) = self.entries.pop_front() else {
+                break;
+            };
             self.total_bytes = self.total_bytes.saturating_sub(evicted);
         }
-        self.entries.push((key, bytes, value));
+        self.entries.push_back((key, bytes, value));
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.last().map(|(_, _, v)| v)
+        self.entries.back().map(|(_, _, v)| v)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -327,3 +331,7 @@ const _: () = {
     );
     assert!(MacVisualEffectMaterial::UnderPageBackground.to_raw() == Raw::UnderPageBackground.0);
 };
+
+#[cfg(test)]
+#[path = "params_deque_tests.rs"]
+mod deque_tests;
