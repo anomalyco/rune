@@ -10,6 +10,37 @@ pub use crate::runtime::CGAffineTransform;
 /// Glyph identifier (`CGGlyph`, identical to `core_graphics::CGGlyph`).
 pub type CGGlyph = u16;
 
+/// Four-character SFNT font table tag (`CTFontTableTag`, `FourCharCode`).
+pub type CTFontTableTag = u32;
+
+/// TrueType glyph outline table tag (`glyf`).
+pub const kCTFontTableGlyf: CTFontTableTag = u32::from_be_bytes(*b"glyf");
+/// Compact Font Format v1 outline table tag (`CFF `).
+pub const kCTFontTableCFF: CTFontTableTag = u32::from_be_bytes(*b"CFF ");
+/// Compact Font Format v2 outline table tag (`CFF2`).
+pub const kCTFontTableCFF2: CTFontTableTag = u32::from_be_bytes(*b"CFF2");
+
+/// Returns `true` when `tag` is a standard SFNT outline table (`glyf`, `CFF `, or `CFF2`).
+#[inline]
+pub const fn is_supported_outline_table_tag(tag: CTFontTableTag) -> bool {
+    matches!(tag, kCTFontTableGlyf | kCTFontTableCFF | kCTFontTableCFF2)
+}
+
+/// Returns `true` when `tags` contains at least one standard SFNT outline table
+/// (`glyf`, `CFF `, or `CFF2`).
+#[inline]
+pub fn has_supported_outline_tags(tags: impl IntoIterator<Item = CTFontTableTag>) -> bool {
+    tags.into_iter().any(is_supported_outline_table_tag)
+}
+
+define_bitflags! {
+    /// Options accepted by `CTFontCopyAvailableTables` (`CTFontTableOptions`).
+    pub struct CTFontTableOptions(u32) {
+        const NoOptions = 0;
+        const ExcludeSynthetic = 1 << 0;
+    }
+}
+
 /// Bit shift of the stylistic class field inside [`CTFontSymbolicTraits`].
 pub const kCTFontClassMaskShift: u32 = 28;
 

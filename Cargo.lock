@@ -1910,6 +1910,7 @@ dependencies = [
  "rune-objc",
  "rune-staging",
  "rune-wgsl",
+ "rune-wgsl-gpu",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
@@ -2060,6 +2061,7 @@ dependencies = [
  "rune-staging",
  "rune-text",
  "rune-wgsl",
+ "rune-wgsl-gpu",
  "rune-win32",
  "web-sys",
 ]
@@ -2408,6 +2410,14 @@ version = "0.1.0"
 [[package]]
 name = "rune-wgsl"
 version = "0.0.1"
+
+[[package]]
+name = "rune-wgsl-gpu"
+version = "0.0.1"
+dependencies = [
+ "rune-gpu",
+ "rune-wgsl",
+]
 
 [[package]]
 name = "rune-win-com"

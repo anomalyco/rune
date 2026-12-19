@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::adapter_info::Backend;
+
 /// Which rendering backend is actively presenting a window or overlay.
 ///
 /// Select per overlay with `OverlaySpec::renderer`
@@ -136,6 +138,75 @@ impl RenderTier {
         match tier {
             None => 0,
             Some(tier) => tier.to_u8(),
+        }
+    }
+}
+
+/// Controls when multi-pass blur effects (`El::blur`, `El::live_blur`, `El::backdrop_blur`,
+/// `Transition::blur`, `Transition::blur_replace`, and `ScrollFade::blur`) are emitted by the
+/// runtime.
+///
+/// Defaults to [`BlurPolicy::Always`] so existing GPU, software-GPU, WebGL2, headless, and CPU
+/// backdrop-blur output stays unchanged unless an app opts into [`BlurPolicy::Auto`] or
+/// [`BlurPolicy::Disabled`]. Configure per app via `App::blur_policy` or override per window via
+/// `WindowOptions::blur_policy`, and query the resolved state inside views with
+/// `Cx::blur_allowed`.
+///
+/// ```
+/// use rune_core::{Backend, BlurPolicy, RenderTier, RendererKind};
+///
+/// assert_eq!(BlurPolicy::default(), BlurPolicy::Always);
+/// assert!(BlurPolicy::Always.allows(RendererKind::Cpu, Some(RenderTier::SoftwareCpu), None, false));
+/// assert!(!BlurPolicy::Disabled.allows(RendererKind::Gpu, Some(RenderTier::HardwareGpu), Some(Backend::Metal), false));
+/// assert!(BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::HardwareGpu), Some(Backend::Metal), false));
+/// assert!(!BlurPolicy::Auto.allows(RendererKind::Cpu, None, None, false));
+/// assert!(!BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::SoftwareGpu), Some(Backend::Vulkan), false));
+/// assert!(!BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::HardwareGpu), Some(Backend::Gl), false));
+/// assert!(!BlurPolicy::Auto.allows(RendererKind::Gpu, Some(RenderTier::HardwareGpu), Some(Backend::Dx12), true));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlurPolicy {
+    /// Allow blur passes regardless of the active renderer backend or tier (the default).
+    ///
+    /// OS Reduce Transparency (`Cx::system_reduced_transparency`) continues to suppress
+    /// `El::backdrop_blur` and `ScrollFade::blur` independently.
+    #[default]
+    Always,
+    /// Automatically disable blur passes on CPU rendering (`RendererKind::Cpu`), software
+    /// rendering tiers (`RenderTier::SoftwareCpu` / `RenderTier::SoftwareGpu`), WebGL2/GL
+    /// (`Backend::Gl`), and when OS Reduce Transparency is active.
+    ///
+    /// Native hardware GPU backends (DX12, Metal, Vulkan) and WebGPU remain enabled.
+    Auto,
+    /// Unconditionally disable blur passes.
+    Disabled,
+}
+
+impl BlurPolicy {
+    /// Resolves whether blur passes are allowed for the given active backend, settled tier,
+    /// GPU adapter backend, and OS Reduce Transparency flag.
+    #[inline]
+    #[must_use]
+    pub const fn allows(
+        self,
+        renderer_kind: RendererKind,
+        render_tier: Option<RenderTier>,
+        backend: Option<Backend>,
+        reduced_transparency: bool,
+    ) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Disabled => false,
+            Self::Auto => {
+                let hardware_tier = match render_tier {
+                    Some(tier) => !tier.is_software(),
+                    None => true,
+                };
+                !reduced_transparency
+                    && !renderer_kind.is_cpu()
+                    && hardware_tier
+                    && !matches!(backend, Some(Backend::Gl))
+            }
         }
     }
 }

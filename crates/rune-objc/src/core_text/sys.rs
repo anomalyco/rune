@@ -14,8 +14,8 @@ use crate::core_graphics::{CGContextRef, CGFontRef, CGPathRef};
 use crate::runtime::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 
 use super::types::{
-    CGGlyph, CTFontManagerScope, CTFontOrientation, CTFontSymbolicTraits, CTFontUIFontType,
-    CTLineBoundsOptions, CTRunStatus,
+    CGGlyph, CTFontManagerScope, CTFontOrientation, CTFontSymbolicTraits, CTFontTableOptions,
+    CTFontUIFontType, CTLineBoundsOptions, CTRunStatus,
 };
 
 define_cf_type! {
@@ -161,6 +161,7 @@ unsafe extern "C-unwind" {
     pub fn CTFontCopyFullName(font: CTFontRef) -> CFStringRef;
     pub fn CTFontCopyDisplayName(font: CTFontRef) -> CFStringRef;
     pub fn CTFontCopyVariationAxes(font: CTFontRef) -> CFArrayRef;
+    pub fn CTFontCopyAvailableTables(font: CTFontRef, options: CTFontTableOptions) -> CFArrayRef;
     pub fn CTFontGetGlyphsForCharacters(
         font: CTFontRef,
         characters: *const UniChar,

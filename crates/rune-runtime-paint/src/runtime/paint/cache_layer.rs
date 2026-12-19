@@ -226,6 +226,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                 self.text.families(),
                 crate::text::icon::swap_id(),
                 self.host.system_reduced_transparency,
+                self.host.blur_allowed(),
                 self.host.system_invert_colors,
                 self.env.system_dark,
             )
@@ -271,7 +272,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                         vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live() || s.has_textures())
                             || (desc && vc.clip_in_scroll)
                             || (vc.backdrop_blur > 0.0
-                                && !self.host.system_reduced_transparency
+                                && self.host.backdrop_blur_allowed()
                                 && (desc || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id)))
                     })
                     || self.motion.loop_runs(n.id, store.node_time(n.id), self.reduced_motion)

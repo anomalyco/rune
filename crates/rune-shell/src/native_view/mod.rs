@@ -132,7 +132,9 @@ use self::stub::Backend;
     web::register_native_views();
 }
 
-pub use rune_el::runtime_pods::native_view::{NativeViewId, NativeViewPlacement};
+pub use rune_el::runtime_pods::native_view::{
+    NativeViewId, NativeViewPlacement, NativeViewRoundedClip,
+};
 
 #[doc(hidden)] pub struct NativeViewInner {
     #[doc(hidden)] pub id: NativeViewId,

@@ -109,6 +109,8 @@ impl Host {
             let was_screen_reader = self.app.rt().host.system_screen_reader;
             let screen_reader = crate::a11y_host::system_screen_reader_active();
             self.app.rt_mut().set_system_screen_reader(screen_reader);
+            #[cfg(target_os = "windows")]
+            self.app.rt_mut().set_a11y_expand_static_text_runs(screen_reader);
             let queued = adapter.receive_core(self.app.rt_mut(), &self.geometry.title);
             let covered = self.life.shown() && (self.life.covered() || w.minimized());
             let sr_covered_dirty = !was_screen_reader
@@ -191,6 +193,8 @@ impl Host {
                 let was_screen_reader = self.app.rt().host.system_screen_reader;
                 let screen_reader = crate::a11y_host::system_screen_reader_active();
                 self.app.rt_mut().set_system_screen_reader(screen_reader);
+                #[cfg(target_os = "windows")]
+                self.app.rt_mut().set_a11y_expand_static_text_runs(screen_reader);
                 if was_screen_reader != screen_reader
                     && self.app.rt().system_screen_reader_read()
                     && self.life.shown()

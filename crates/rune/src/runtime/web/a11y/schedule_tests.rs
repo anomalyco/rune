@@ -151,8 +151,9 @@ fn scrolling_and_virtual_shifts_defer_all_raf_syncs_until_settle_and_idle() {
         now: t0,
         document: false,
         dirty: true,
-        scrolling: true,
+        motion: true,
         non_virtual_commit: false,
+        urgent_live: false,
     });
     assert_eq!(e0, vec![ScheduleEffect::ScheduleSettle { attempt: Attempt(1), delay: SCROLL_SETTLE }]);
 
@@ -166,8 +167,9 @@ fn scrolling_and_virtual_shifts_defer_all_raf_syncs_until_settle_and_idle() {
             now,
             document: false,
             dirty: true,
-            scrolling: true,
+            motion: true,
             non_virtual_commit: false,
+            urgent_live: false,
         });
         assert!(!ef.contains(&ScheduleEffect::FlushNow), "must not flush during scroll frame {frame}");
         if now >= timer_due {
@@ -196,8 +198,9 @@ fn scrolling_and_virtual_shifts_defer_all_raf_syncs_until_settle_and_idle() {
             now: after_stop,
             document: false,
             dirty: true,
-            scrolling: false,
+            motion: false,
             non_virtual_commit: false,
+            urgent_live: false,
         }),
         vec![],
     );
@@ -266,8 +269,9 @@ fn non_scroll_app_commits_never_flush_synchronously_in_raf() {
         now: t0,
         document: false,
         dirty: true,
-        scrolling: false,
+        motion: false,
         non_virtual_commit: true,
+        urgent_live: false,
     });
     assert_eq!(e0, vec![ScheduleEffect::ScheduleIdle { attempt: Attempt(1), timeout: IDLE_TIMEOUT }]);
 
@@ -276,8 +280,9 @@ fn non_scroll_app_commits_never_flush_synchronously_in_raf() {
         now: t0 + Duration::from_millis(16),
         document: false,
         dirty: true,
-        scrolling: false,
+        motion: false,
         non_virtual_commit: true,
+        urgent_live: false,
     });
     assert_eq!(e1, vec![]);
 
@@ -302,8 +307,9 @@ fn consumer_demand_cancels_pending_timers_and_flushes_immediately() {
         now: t0,
         document: false,
         dirty: true,
-        scrolling: true,
+        motion: true,
         non_virtual_commit: false,
+        urgent_live: false,
     });
     assert!(matches!(state, ScheduleState::ScrollDefer { .. }));
 
@@ -340,8 +346,9 @@ fn document_mode_flushes_synchronously_on_first_frame_and_commits() {
             now: t0,
             document: true,
             dirty: true,
-            scrolling: false,
+            motion: false,
             non_virtual_commit: true,
+            urgent_live: false,
         }),
         vec![ScheduleEffect::FlushNow],
     );
@@ -352,8 +359,9 @@ fn document_mode_flushes_synchronously_on_first_frame_and_commits() {
             now: t0 + Duration::from_millis(16),
             document: true,
             dirty: false,
-            scrolling: false,
+            motion: false,
             non_virtual_commit: false,
+            urgent_live: false,
         }),
         vec![],
     );
@@ -396,7 +404,8 @@ fn host_settle_flushes_within_settle_time_when_frames_run_every_100ms_after_scro
         host.step_frame(Duration::from_millis(16));
         let moved = host.rt.core().web_a11y_scroll_active()
             || host.rt.core().commit.commits != commits_before
-            || host.rt.core().scroll_digest_for_test() != digest_before;
+            || host.rt.core().scroll_digest_for_test() != digest_before
+            || host.rt.core().web_a11y_spatial_moving(&host.mirror);
         if moved {
             last_scroll_at = host.now;
         } else {
@@ -546,8 +555,9 @@ fn max_defer_bound_prevents_starvation_under_repeated_scrolling_signals() {
             now,
             document: false,
             dirty: true,
-            scrolling: true,
+            motion: true,
             non_virtual_commit: false,
+            urgent_live: false,
         });
         apply(ef, now, true, &mut settle_timer, &mut idle_timer, &mut flushed_at);
     }
@@ -572,8 +582,9 @@ fn rapid_streaming_commits_coalesce_to_commit_coalesce_cadence() {
         now: t0,
         document: false,
         dirty: true,
-        scrolling: false,
+        motion: false,
         non_virtual_commit: true,
+        urgent_live: false,
     });
     let first_attempt = match e0.as_slice() {
         [ScheduleEffect::ScheduleIdle { attempt, timeout }] => {
@@ -598,8 +609,9 @@ fn rapid_streaming_commits_coalesce_to_commit_coalesce_cadence() {
             now,
             document: false,
             dirty: true,
-            scrolling: false,
+            motion: false,
             non_virtual_commit: true,
+            urgent_live: false,
         });
         if frame == 1 {
             match ef.as_slice() {
@@ -643,8 +655,9 @@ fn rapid_streaming_commits_coalesce_to_commit_coalesce_cadence() {
         now: burst_t,
         document: false,
         dirty: true,
-        scrolling: false,
+        motion: false,
         non_virtual_commit: true,
+        urgent_live: false,
     });
     assert!(matches!(state, ScheduleState::CommitDefer { .. }));
     assert_eq!(
@@ -760,8 +773,9 @@ fn safari_periodic_scroll_bursts_never_starve_past_max_defer() {
             now: burst_at,
             document: false,
             dirty: true,
-            scrolling: true,
+            motion: true,
             non_virtual_commit: false,
+            urgent_live: false,
         });
         apply(ef, burst_at, &mut settle_timer, &mut idle_timer, &mut flushed_at);
     }
@@ -792,11 +806,156 @@ fn spatial_slide_loop_marks_web_a11y_spatial_moving_and_updates_mirror() {
     let mut host = HostHarness::new(rt, t0);
     host.step_frame(Duration::ZERO);
     host.advance_timers_to(t0 + Duration::from_millis(10));
-    assert_eq!(host.flushes.len(), 1);
-    host.flushes.clear();
+    assert!(host.flushes.is_empty(), "spatial slide loop must hold in defer instead of flushing at 10 ms");
 
     for _ in 0..10 {
         host.step_frame(Duration::from_millis(16));
     }
     assert!(host.rt.core().web_a11y_spatial_moving(&host.mirror), "slide loop must report spatial motion");
+    assert!(host.flushes.is_empty(), "continuous spatial slide loop stays deferred before SCROLL_MAX_DEFER");
+    host.advance_timers_to(t0 + SCROLL_MAX_DEFER + host.idle_delay);
+    assert_eq!(host.raf_flushes, 0);
+    assert_eq!(host.flushes.len(), 1, "continuous spatial slide loop flushes once SCROLL_MAX_DEFER elapses");
+}
+
+#[test]
+fn motion_defer_settles_without_extending_and_urgent_live_flushes_at_zero_ms() {
+    let t0 = crate::time::now();
+    let mut seq = Seq::default();
+    let mut state = ScheduleState::default();
+    let frame = |now, dirty, motion, non_virtual_commit, urgent_live| ScheduleEvent::Frame {
+        now, document: false, dirty, motion, non_virtual_commit, urgent_live,
+    };
+
+    // Spatial motion arms the 150 ms settle timer.
+    assert_eq!(
+        effects(&mut seq, &mut state, frame(t0, true, true, false, false)),
+        vec![ScheduleEffect::ScheduleSettle { attempt: Attempt(1), delay: SCROLL_SETTLE }],
+    );
+    // Unchanged subsequent frames with motion=false do not extend the 150 ms settle deadline.
+    for ms in [32u64, 64, 96, 128] {
+        assert_eq!(effects(&mut seq, &mut state, frame(t0 + Duration::from_millis(ms), true, false, false, false)), vec![]);
+    }
+    assert_eq!(
+        effects(&mut seq, &mut state, ScheduleEvent::SettleDue { attempt: Attempt(1), now: t0 + SCROLL_SETTLE, scrolling: false }),
+        vec![ScheduleEffect::ScheduleIdle { attempt: Attempt(2), timeout: IDLE_TIMEOUT }],
+    );
+
+    // Urgent live-region update during ScrollDefer schedules a 0 ms post-frame macrotask.
+    let t1 = t0 + SCROLL_SETTLE + Duration::from_millis(16);
+    assert_eq!(
+        effects(&mut seq, &mut state, frame(t1, true, true, false, false)),
+        vec![ScheduleEffect::ScheduleSettle { attempt: Attempt(3), delay: SCROLL_SETTLE }],
+    );
+    let t2 = t1 + Duration::from_millis(16);
+    assert_eq!(
+        effects(&mut seq, &mut state, frame(t2, true, true, false, true)),
+        vec![ScheduleEffect::ScheduleSettle { attempt: Attempt(4), delay: Duration::ZERO }],
+    );
+    assert!(matches!(state, ScheduleState::UrgentPending { attempt: Attempt(4) }));
+    // Follow-up motion or duplicate urgent frames coalesce without downgrading UrgentPending.
+    assert_eq!(effects(&mut seq, &mut state, frame(t2 + Duration::from_millis(1), true, true, false, false)), vec![]);
+    assert_eq!(effects(&mut seq, &mut state, frame(t2 + Duration::from_millis(2), true, true, false, true)), vec![]);
+    // Stale ScrollDefer timer is ignored; urgent attempt flushes immediately even while moving.
+    assert_eq!(
+        effects(&mut seq, &mut state, ScheduleEvent::SettleDue { attempt: Attempt(3), now: t2, scrolling: true }),
+        vec![],
+    );
+    assert_eq!(
+        effects(&mut seq, &mut state, ScheduleEvent::SettleDue { attempt: Attempt(4), now: t2, scrolling: true }),
+        vec![ScheduleEffect::FlushNow],
+    );
+    // Urgent live-region update during Cooldown also preempts COMMIT_COALESCE at 0 ms.
+    let t3 = t2 + Duration::from_millis(16);
+    assert_eq!(
+        effects(&mut seq, &mut state, frame(t3, true, false, false, true)),
+        vec![ScheduleEffect::ScheduleSettle { attempt: Attempt(5), delay: Duration::ZERO }],
+    );
+    assert_eq!(
+        effects(&mut seq, &mut state, ScheduleEvent::ConsumerDemand),
+        vec![ScheduleEffect::CancelTimers, ScheduleEffect::FlushNow],
+    );
+    assert_eq!(state, ScheduleState::Clean);
+}
+
+#[test]
+fn host_live_region_spoken_text_change_flushes_at_zero_ms_during_spatial_motion() {
+    struct State { status: crate::LiveText, alert: Option<&'static str>, unrelated: crate::LiveText }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = crate::col().size(320.0, 200.0)
+            .child(crate::text("Sliding").key("slider").w(80.0).h(20.0).looping(rune_motion::LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0])))
+            .child(crate::text("0").key("tick").live_text(&s.unrelated))
+            .child(crate::col().key("live").live_region(crate::LiveRegion::Polite).size(200.0, 24.0).child(crate::text("").key("st").live_text(&s.status)));
+        if let Some(msg) = s.alert {
+            root = root.child(crate::text(msg).key("alert").role("alert").size(200.0, 24.0));
+        }
+        root
+    }
+
+    // Empty live region during initial spatial motion stays deferred with synced_build_id=None.
+    let (status, unrelated) = (crate::LiveText::new(""), crate::LiveText::new("0"));
+    let t0 = crate::time::now();
+    let rt = Runtime::new(State { status: status.clone(), alert: None, unrelated: unrelated.clone() }, view, (320.0, 200.0), Env::new(false, 1.0));
+    let mut host = HostHarness::new(rt, t0);
+    host.step_frame(Duration::ZERO);
+    assert!(host.mirror.patch.synced_build_id().is_none());
+    assert!(host.flushes.is_empty());
+    assert!(!matches!(host.state, ScheduleState::UrgentPending { .. }));
+
+    // Early live-region text while initial build is still unsynced flushes at 0 ms without demand.
+    status.set("Saved");
+    host.rt.frame(1.0 / 60.0);
+    host.now += Duration::from_millis(16);
+    let ev_early = host.rt.core().web_a11y_frame_event(&mut host.mirror, host.now, false);
+    assert!(matches!(ev_early, ScheduleEvent::Frame { dirty: true, motion: true, urgent_live: true, .. }), "{ev_early:?}");
+    let eff = effects(&mut host.seq, &mut host.state, ev_early);
+    assert!(matches!(eff.as_slice(), [ScheduleEffect::ScheduleSettle { delay: Duration::ZERO, .. }]), "{eff:?}");
+    host.apply_effects(eff, host.now, true);
+    assert_eq!(host.raf_flushes, 0);
+    host.advance_timers_to(host.now);
+    assert_eq!(host.flushes.len(), 1);
+    assert!(host.flushes[0].1.contains("Saved"), "expected live text in flush: {}", host.flushes[0].1);
+    assert!(host.mirror.patch.synced_build_id().is_some());
+    host.flushes.clear();
+
+    // Unrelated text update during spatial motion stays non-urgent and deferred.
+    unrelated.set("1");
+    host.rt.frame(1.0 / 60.0);
+    host.now += Duration::from_millis(16);
+    let ev_plain = host.rt.core().web_a11y_frame_event(&mut host.mirror, host.now, false);
+    assert!(matches!(ev_plain, ScheduleEvent::Frame { dirty: true, motion: true, urgent_live: false, .. }), "{ev_plain:?}");
+    let eff = effects(&mut host.seq, &mut host.state, ev_plain);
+    host.apply_effects(eff, host.now, true);
+    assert!(host.flushes.is_empty());
+
+    // Subsequent LiveText change inside El::live_region sets urgent_live=true and flushes at 0 ms.
+    status.set("Done");
+    host.rt.frame(1.0 / 60.0);
+    host.now += Duration::from_millis(16);
+    let ev_live = host.rt.core().web_a11y_frame_event(&mut host.mirror, host.now, false);
+    assert!(matches!(ev_live, ScheduleEvent::Frame { dirty: true, motion: true, urgent_live: true, .. }), "{ev_live:?}");
+    let eff = effects(&mut host.seq, &mut host.state, ev_live);
+    assert!(matches!(eff.as_slice(), [ScheduleEffect::ScheduleSettle { delay: Duration::ZERO, .. }]), "{eff:?}");
+    host.apply_effects(eff, host.now, true);
+    assert_eq!(host.raf_flushes, 0);
+    host.advance_timers_to(host.now);
+    assert_eq!(host.flushes.len(), 1);
+    assert!(host.flushes[0].1.contains("Done"), "expected live text in flush: {}", host.flushes[0].1);
+    host.flushes.clear();
+
+    // Newly mounted role("alert") during cooldown + spatial motion also sets urgent_live=true.
+    host.rt.update(|s, _| s.alert = Some("Disk full"));
+    host.rt.frame(1.0 / 60.0);
+    host.now += Duration::from_millis(16);
+    let ev_alert = host.rt.core().web_a11y_frame_event(&mut host.mirror, host.now, false);
+    assert!(matches!(ev_alert, ScheduleEvent::Frame { dirty: true, motion: true, urgent_live: true, .. }), "{ev_alert:?}");
+
+    // Initial-frame non-empty role("alert") during spatial motion also fires urgent_live at 0 ms.
+    let rt_boot = Runtime::new(State { status: crate::LiveText::new(""), alert: Some("Boot error"), unrelated: crate::LiveText::new("0") }, view, (320.0, 200.0), Env::new(false, 1.0));
+    let mut boot = HostHarness::new(rt_boot, t0);
+    boot.step_frame(Duration::ZERO);
+    assert_eq!(boot.raf_flushes, 0);
+    boot.advance_timers_to(t0);
+    assert_eq!(boot.flushes.len(), 1);
+    assert!(boot.flushes[0].1.contains("Boot error"), "expected initial alert in flush: {}", boot.flushes[0].1);
 }

@@ -349,6 +349,16 @@ impl NativeViewFocus {
     }
 }
 
+/// Nearest enclosing rounded clip (`El::clip_rounded` or `El::clip_corners`, inset inside any
+/// active border) affecting a hosted [`NativeViewDraw`], in the window's physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeViewRoundedClip {
+    /// Clip box `[x, y, width, height]` from the window's top left, in physical pixels.
+    pub rect: [f32; 4],
+    /// Corner radii `[top_left, top_right, bottom_right, bottom_left]` in physical pixels.
+    pub radii: [f32; 4],
+}
+
 /// Internal scaling bridge implemented by `rune::Occluder` so [`NativeViewDraw`] lives in
 /// `rune-el` while `Occluder` remains in `rune::runtime::elements::occluders`.
 #[doc(hidden)]
@@ -379,6 +389,10 @@ pub struct NativeViewDraw<O> {
     /// pixels, when enclosing clips or the window bounds cut into [`Self::rect`], or `None` when
     /// wholly visible.
     pub clip: Option<[f32; 4]>,
+    /// Nearest enclosing rounded clip (`El::clip_rounded` or `El::clip_corners`, inset inside any
+    /// active border) whose corner zones intersect this view's visible bounds, in physical pixels,
+    /// or `None` when no enclosing rounded clip applies (or all radii are `0.0`).
+    pub rounded_clip: Option<NativeViewRoundedClip>,
     /// Corner radius in physical pixels (largest corner), clamped to half the shorter side of
     /// [`Self::rect`].
     pub radius: f32,
@@ -441,6 +455,7 @@ impl<O> NativeViewDraw<O> {
             view_id,
             rect,
             clip,
+            rounded_clip: None,
             radius,
             continuous,
             opacity,
@@ -453,6 +468,14 @@ impl<O> NativeViewDraw<O> {
         }
     }
 
+    /// Attaches an optional enclosing rounded clip to this draw record.
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_rounded_clip(mut self, rounded_clip: Option<NativeViewRoundedClip>) -> Self {
+        self.rounded_clip = rounded_clip;
+        self
+    }
+
     /// The element's full frame, optional visible clip rect, and corner radius in window points,
     /// given the window backing scale (`Runtime::window_scale`).
     pub fn points(&self, scale: f32) -> ([f64; 4], Option<[f64; 4]>, f64) {
@@ -462,6 +485,15 @@ impl<O> NativeViewDraw<O> {
             self.clip.map(|c| c.map(|v| f64::from(v) / s)),
             f64::from(self.radius) / s,
         )
+    }
+
+    /// The nearest enclosing rounded clip's `(rect, radii)` in window points, given the window
+    /// backing scale (`Runtime::window_scale`), matching [`Self::points`].
+    #[inline]
+    pub fn rounded_clip_points(&self, scale: f32) -> Option<([f64; 4], [f64; 4])> {
+        let rc = self.rounded_clip?;
+        let s = f64::from(scale.max(1e-3));
+        Some((rc.rect.map(|v| f64::from(v) / s), rc.radii.map(|v| f64::from(v) / s)))
     }
 }
 
@@ -480,6 +512,7 @@ impl<O: PartialEq> PartialEq for NativeViewDraw<O> {
             && self.view_id == other.view_id
             && self.rect == other.rect
             && self.clip == other.clip
+            && self.rounded_clip == other.rounded_clip
             && self.radius == other.radius
             && self.continuous == other.continuous
             && self.opacity == other.opacity
@@ -497,6 +530,7 @@ impl<O: fmt::Debug> fmt::Debug for NativeViewDraw<O> {
             .field("view_id", &self.view_id)
             .field("rect", &self.rect)
             .field("clip", &self.clip)
+            .field("rounded_clip", &self.rounded_clip)
             .field("radius", &self.radius)
             .field("continuous", &self.continuous)
             .field("opacity", &self.opacity)

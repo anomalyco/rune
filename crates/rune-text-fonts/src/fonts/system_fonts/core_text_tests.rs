@@ -166,15 +166,45 @@ fn symbol_resolves_without_last_resort_beside_uncovered_char() {
     assert_eq!(mixed, symbol, "uncovered chars must not add files beside a real fallback symbol");
 }
 
-/// CoreText offers PingFang for Chinese, which Rune can't draw: Simplified takes Hiragino Sans
-/// GB and Traditional Heiti TC, once however many characters ask.
+/// Whether CoreText's Chinese fallback for `locale` on this host is a PingFang face that lacks
+/// readable outlines (`hvgl`-only on macOS 15+). Returns `None` when CoreText resolves another
+/// family or no font at all.
+fn system_chinese_pingfang_is_unsupported(locale: &str) -> Option<bool> {
+    let base = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)?;
+    let text = CFString::from_str("\u{4E2D}");
+    let lang = CFString::from_str(locale);
+    let font = base.for_string_with_language(
+        &text,
+        CFRange::new(0, text.utf16_len() as CFIndex),
+        Some(&lang),
+    )?;
+    // SAFETY: `font` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+    let (family, path) =
+        unsafe { (font_family_name(&font), path_of(font.copy_attribute(kCTFontURLAttribute))) };
+    let fam = family.as_deref().unwrap_or("");
+    is_pingfang(fam, path.as_deref()).then(|| is_unsupported_pingfang(&font, fam, path.as_deref()))
+}
+
+/// CoreText offers PingFang for Chinese: when PingFang carries only unsupported outlines (such as
+/// `hvgl` on macOS 15+), Simplified takes Hiragino Sans GB and Traditional takes Heiti TC; when
+/// PingFang exposes readable outlines (`glyf`/`CFF `/`CFF2`), it is loaded directly.
 #[test]
-fn chinese_loads_a_family_that_is_not_pingfang() {
-    if let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) {
+fn chinese_loads_supported_pingfang_or_non_pingfang_fallback() {
+    if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
+        let single = fresh_fallback(&['\u{4E2D}'], Some("zh-Hans"));
+        assert!(single.iter().any(|p| is_pingfang("", Some(p))), "expected PingFang: {single:?}");
+        assert_eq!(fresh_fallback(&['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'], Some("zh-Hans")), single);
+    } else if let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) {
         assert_eq!(names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hans"))), simplified);
-        assert_eq!(names(&fresh_fallback(&['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'], Some("zh-Hans"))), simplified);
+        assert_eq!(
+            names(&fresh_fallback(&['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'], Some("zh-Hans"))),
+            simplified
+        );
     }
-    if let Some(traditional) = installed(&["STHeiti Light.ttc", "STHeiti Medium.ttc"]) {
+    if system_chinese_pingfang_is_unsupported("zh-Hant") == Some(false) {
+        let trad = fresh_fallback(&['\u{4E2D}'], Some("zh-Hant"));
+        assert!(trad.iter().any(|p| is_pingfang("", Some(p))), "expected PingFang: {trad:?}");
+    } else if let Some(traditional) = installed(&["STHeiti Light.ttc", "STHeiti Medium.ttc"]) {
         assert_eq!(names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hant"))), traditional);
     }
 }
@@ -182,11 +212,23 @@ fn chinese_loads_a_family_that_is_not_pingfang() {
 /// What the first Chinese character found answers the later ones, through one kept state.
 #[test]
 fn later_chinese_characters_take_the_family_already_found() {
-    let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) else { return };
+    let expected = if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
+        let files = names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hans")));
+        assert!(!files.is_empty(), "expected readable PingFang fallback");
+        files
+    } else {
+        let Some(simplified) = installed(&["Hiragino Sans GB.ttc"]) else { return };
+        simplified
+    };
     let mut chinese = Chinese::default();
     for ch in ['\u{4E2D}', '\u{4EEC}', '\u{9F8D}'] {
-        let got = fallback_family_files_with(&[ch], Some("zh-Hans"), &mut ChineseStore::Local(&mut chinese), public_family);
-        assert_eq!(names(&got), simplified, "{ch}");
+        let got = fallback_family_files_with(
+            &[ch],
+            Some("zh-Hans"),
+            &mut ChineseStore::Local(&mut chinese),
+            public_family,
+        );
+        assert_eq!(names(&got), expected, "{ch}");
     }
 }
 
@@ -398,10 +440,14 @@ struct RegisteredTempFont {
 
 impl RegisteredTempFont {
     fn create(bytes: &[u8], register: bool) -> Self {
+        Self::create_named(bytes, "rune-text-nameless", register)
+    }
+
+    fn create_named(bytes: &[u8], prefix: &str, register: bool) -> Self {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-        let path = dir.join(format!("rune-text-nameless-{}-{id}.ttf", std::process::id()));
+        let path = dir.join(format!("{prefix}-{}-{id}.ttf", std::process::id()));
         std::fs::write(&path, bytes).expect("write temporary nameless font");
         let url = CFURL::from_file_system_representation(path.as_os_str().as_encoded_bytes(), false)
             .expect("file URL for temporary nameless font");
@@ -585,5 +631,93 @@ fn fallback_family_files_handles_process_registered_nameless_font() {
         canonical_files,
         vec![temp_a.canonical_path(), temp_b.canonical_path()],
         "fallback must return each distinct nameless font path once without falsely deduplicating them"
+    );
+}
+
+#[test]
+fn pingfang_rejection_tracks_outline_tables_and_skips_non_pingfang_probe() {
+    use rune_objc::core_text::{
+        CTFontTableTag, has_supported_outline_tags, kCTFontTableCFF, kCTFontTableCFF2,
+        kCTFontTableGlyf,
+    };
+
+    const HVGL: CTFontTableTag = u32::from_be_bytes(*b"hvgl");
+    const CMAP: CTFontTableTag = u32::from_be_bytes(*b"cmap");
+
+    let pingfang_path = Path::new("/System/Library/Fonts/PingFang.ttc");
+    let pingfang_ui_path = Path::new(
+        "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+    );
+
+    for (family, path) in [
+        ("PingFang SC", None),
+        (".PingFang UI SC", None),
+        ("PingFang HK", Some(Path::new("/System/Library/Fonts/Hiragino Sans GB.ttc"))),
+        ("Heiti SC", Some(pingfang_path)),
+        ("Heiti SC", Some(pingfang_ui_path)),
+        ("", Some(pingfang_path)),
+    ] {
+        for supported in [
+            [CMAP, kCTFontTableGlyf].as_slice(),
+            [kCTFontTableCFF].as_slice(),
+            [CMAP, kCTFontTableCFF2].as_slice(),
+            [HVGL, kCTFontTableGlyf].as_slice(),
+        ] {
+            assert!(
+                !is_unsupported_pingfang_with(family, path, || has_supported_outline_tags(
+                    supported.iter().copied()
+                )),
+                "{family:?} ({path:?}) with supported tags {supported:?} must be accepted"
+            );
+        }
+        for unsupported in [[HVGL].as_slice(), [CMAP, HVGL].as_slice(), [].as_slice()] {
+            assert!(
+                is_unsupported_pingfang_with(family, path, || has_supported_outline_tags(
+                    unsupported.iter().copied()
+                )),
+                "{family:?} ({path:?}) with unsupported tags {unsupported:?} must be rejected"
+            );
+        }
+    }
+
+    for (family, path) in [
+        ("Hiragino Sans GB", None),
+        ("Heiti SC", Some(Path::new("/System/Library/Fonts/STHeiti Light.ttc"))),
+        ("Other", Some(Path::new("/Fonts/PingFang/Other.ttc"))),
+        (".AppleSimplifiedChineseFont", None),
+    ] {
+        assert!(
+            !is_unsupported_pingfang_with(family, path, || {
+                panic!("non-PingFang face {family:?} ({path:?}) must not probe outline tables")
+            }),
+            "{family:?} ({path:?}) must not be rejected as PingFang"
+        );
+    }
+}
+
+#[test]
+fn pingfang_named_glyf_font_is_accepted_by_core_text_helpers() {
+    use rune_objc::core_text::CTFontTableOptions;
+
+    let ch = '\u{E124}';
+    let temp = RegisteredTempFont::create_named(&nameless_sfnt(ch), "PingFangSC-test", false);
+    let desc = descriptor_from_url(&temp.url);
+    let font =
+        CTFont::with_font_descriptor(&desc, 12.0, None).expect("font from PingFang-named .ttf");
+
+    let tables = font
+        .copy_available_tables(CTFontTableOptions::NoOptions)
+        .expect("available tables for synthetic glyf font");
+    assert!(!tables.is_empty());
+    assert!(font.has_supported_outlines());
+    let path = temp.path.as_path();
+    assert!(is_pingfang("", Some(path)));
+    assert!(!is_unsupported_pingfang(&font, "PingFang SC", Some(path)));
+    assert!(!is_unsupported_pingfang(&font, "", Some(path)));
+
+    let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
+    assert!(
+        stand_in(&[CascadeFont { font, via: None }], ch, &text).is_some(),
+        "stand_in must accept a PingFang-named font carrying glyf outlines"
     );
 }

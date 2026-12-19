@@ -9560,6 +9560,21 @@ test('syncNativeViews mounts under-layer with isolated stacking context, routes 
             assert.equal(slot.clipEl.style.visibility, 'visible');
             assert.equal(slot.clipEl.style.clipPath ?? '', '');
 
+            // Under-hosted slots apply and clear encoded rounded ancestor clip-paths.
+            const underCp = 'inset(0px 0px 0px 0px round 12px 12px 12px 12px)';
+            const [rcNums, rcClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], cp: underCp, z: 1 },
+            ]);
+            rcNums[12] |= 32; // NV_FLAG_UNDER
+            bridge.syncNativeViews(h, 1, false, rcNums, rcClips, false, '');
+            assert.equal(slot.clipEl.style.clipPath, underCp);
+            const [clrNums, clrClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], cp: '', z: 1 },
+            ]);
+            clrNums[12] |= 32; // NV_FLAG_UNDER
+            bridge.syncNativeViews(h, 1, false, clrNums, clrClips, false, '');
+            assert.equal(slot.clipEl.style.clipPath, '');
+
             // Pointer and wheel events on the shield forward to the canvas.
             const seen = [];
             canvas.addEventListener('pointerdown', e => seen.push(`down:${e.clientX},${e.clientY}`));

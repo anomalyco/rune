@@ -7292,9 +7292,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
         if (cur.pe !== pe) { cur.pe = pe; cs.pointerEvents = pe; }
         if (cur.z !== zStr) { cur.z = zStr; cs.zIndex = zStr; }
         if (cur.o !== oStr) { cur.o = oStr; cs.opacity = oStr; }
-        if (isUnder) {
-            if (cur.cp !== '') { cur.cp = ''; cs.clipPath = ''; }
-        } else if (cpChanged && cur.cp !== nextCp) {
+        if (cpChanged && cur.cp !== nextCp) {
             cur.cp = nextCp;
             cs.clipPath = nextCp;
         }

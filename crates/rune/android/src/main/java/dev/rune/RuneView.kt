@@ -97,6 +97,7 @@ open class RuneView @JvmOverloads constructor(
     private var surfaceSecure = false
     private var surfaceAttached = false
     private var firstFramePresented = false
+    private var lastRenderError: String? = null
     private var backGestureInterceptEnabled = false
     private var currentColorScheme: Int = COLOR_SCHEME_SYSTEM
     private var colorSchemeApplied = false
@@ -329,6 +330,58 @@ open class RuneView @JvmOverloads constructor(
                         if (!detached && firstFramePresented && field === value) {
                             field = null
                             value.invoke()
+                        }
+                    }
+                }
+            }
+        }
+
+    /** Last terminal render error reported for this [RuneView], or `null` when none is active. */
+    val renderError: String?
+        get() = lastRenderError
+
+    /**
+     * Internal fallback render-error hook reserved for [RuneActivity] when [onRenderError] is unset.
+     */
+    internal var onRenderErrorInternal: ((String) -> Unit)? = null
+        set(value) {
+            field = value
+            val err = lastRenderError
+            if (value != null && err != null && onRenderError == null && !detached) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    value.invoke(err)
+                } else {
+                    mainHandler.post {
+                        if (!detached && lastRenderError == err && onRenderError == null && field === value) {
+                            value.invoke(err)
+                        }
+                    }
+                }
+            }
+        }
+
+    /** Internal hook invoked on the UI thread when [RuneActivity]'s default error view should hide. */
+    internal var onRenderErrorClearedInternal: (() -> Unit)? = null
+
+    /**
+     * Optional observer invoked on the UI thread when Rune hits a terminal render error (for
+     * example, when Vulkan rejects pipeline creation and CPU fallback is unavailable or also
+     * fails). Assigning a non-null observer after [renderError] is set invokes it on the UI thread
+     * and dismisses any default [RuneActivity] fallback error view.
+     */
+    var onRenderError: ((String) -> Unit)? = null
+        set(value) {
+            field = value
+            val err = lastRenderError
+            if (value != null && err != null && !detached) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    onRenderErrorClearedInternal?.invoke()
+                    value.invoke(err)
+                } else {
+                    mainHandler.post {
+                        if (!detached && lastRenderError == err && field === value) {
+                            onRenderErrorClearedInternal?.invoke()
+                            value.invoke(err)
                         }
                     }
                 }
@@ -1889,6 +1942,10 @@ open class RuneView @JvmOverloads constructor(
         voteHighRefreshRate(holder.surface)
         val attached = nativeSurfaceCreated(holder.surface, widthPx, heightPx, density(), isDarkMode())
         surfaceAttached = attached
+        if (attached && lastRenderError != null) {
+            lastRenderError = null
+            onRenderErrorClearedInternal?.invoke()
+        }
         return attached
     }
 
@@ -2708,12 +2765,40 @@ open class RuneView @JvmOverloads constructor(
         }
         if (detached || firstFramePresented) return
         firstFramePresented = true
+        if (lastRenderError != null) {
+            lastRenderError = null
+            onRenderErrorClearedInternal?.invoke()
+        }
         val internalCb = onFirstFrameInternal
         onFirstFrameInternal = null
         val userCb = onFirstFrame
         onFirstFrame = null
         internalCb?.invoke()
         userCb?.invoke()
+    }
+
+    /**
+     * Called by Rust (UI thread) when rendering fails terminally on the current surface and cannot
+     * recover or fall back to CPU rendering.
+     */
+    fun onRenderErrorReported(message: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onRenderErrorReported(message) }
+            return
+        }
+        if (detached || lastRenderError == message) return
+        lastRenderError = message
+        // Dismiss any opt-in splash overlay so it cannot obscure the error diagnostic.
+        val splashCb = onFirstFrameInternal
+        onFirstFrameInternal = null
+        splashCb?.invoke()
+        val userCb = onRenderError
+        if (userCb != null) {
+            onRenderErrorClearedInternal?.invoke()
+            userCb.invoke(message)
+        } else {
+            onRenderErrorInternal?.invoke(message)
+        }
     }
 
     /** Returns true if Rune consumed Back (routed via back gesture / Escape); false lets the Activity go back. */
@@ -2822,6 +2907,9 @@ open class RuneView @JvmOverloads constructor(
         onDocumentPick = null
         onUserPresence = null
         onBackGestureInterceptChanged = null
+        onRenderError = null
+        onRenderErrorInternal = null
+        onRenderErrorClearedInternal = null
         backGestureInterceptEnabled = false
         currentColorScheme = COLOR_SCHEME_SYSTEM
         colorSchemeApplied = false

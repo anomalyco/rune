@@ -355,9 +355,10 @@ impl RuntimeCore {
         self.copy_content(app).map(|(text, _)| text)
     }
 
-    /// The text and HTML copying puts on the clipboard: the nearest [`El::selection_copy`] around
-    /// the selection when it answers, with its [`El::selection_copy_html`] when it has one (else
-    /// the drawn text's HTML, as before), else the text as drawn and its HTML.
+    /// The text and HTML copying puts on the clipboard: the nearest ancestor around the selection
+    /// carrying [`El::selection_copy`] or [`El::selection_copy_html`] when it answers (using the
+    /// drawn text when only `selection_copy_html` is set, and the drawn HTML when only
+    /// `selection_copy` is set), else the text as drawn and its HTML.
     #[doc(hidden)] pub fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         if self.is_host_selection() {
             return self.copy_host_content(app);
@@ -371,24 +372,17 @@ impl RuntimeCore {
         let ranges = self.selection_ranges();
         let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
         let drawn = self.joined(&ranges);
-        let around = |a: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent()).any(|p| p == a);
-        let provider = std::iter::successors(Some(first), |&p| self.tree.nodes[p].parent())
-            .find(|&p| self.tree.nodes[p].handlers.selection_copy.is_some() && around(p, last));
-        if let Some(p) = provider && let Some(f) = self.tree.nodes[p].handlers.selection_copy.clone() {
+        if let Some(p) = self.tree.selection_copy_provider(first, last) {
             let g = self.group_of(first);
             let texts = (p..self.tree.nodes.len())
-                .take_while(|&j| around(p, j))
+                .take_while(|&j| self.tree.is_descendant(j, p))
                 .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first })
                 .map(|j| self.selected_piece(j, range_in(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
                 .collect();
             let sel = TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false };
-            if let Some(text) = f(&sel) {
-                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                    Some(h) => h(&sel),
-                    None => self.copy_html(),
-                };
-                return Some((text, html));
+            if let Some(res) = self.run_selection_copy_hooks(p, &sel) {
+                return Some(res);
             }
         }
         (!drawn.is_empty()).then(|| (drawn, self.copy_html()))

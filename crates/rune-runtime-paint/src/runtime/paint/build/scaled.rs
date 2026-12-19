@@ -544,7 +544,7 @@ impl PaintBuildScaledCoreExt for RuntimeCore {
     /// active `El::backdrop_blur` nodes so outside-crop background contributors survive culling
     /// and blur seamlessly into crop edges.
     fn backdrop_blur_crop_pad(&mut self, origin_px: [f32; 2], size: (u32, u32), scale: f32) -> [u32; 4] {
-        if self.host.system_reduced_transparency {
+        if !self.host.backdrop_blur_allowed() {
             return [0; 4];
         }
         let win_w = self.viewport.0 * scale;

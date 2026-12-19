@@ -5,11 +5,12 @@ use std::ffi::c_int;
 use super::dav1d::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dMatrixCoefficients, Dav1dPicture};
 
 use super::super::checked_rgba_bytes_with;
+use super::super::color::{ColorTransform, NclxColor};
 use super::super::limits::too_large;
 use super::invalid;
 use super::picture::{
-    Chroma, Matrix, Plane, picture_chroma, picture_matrix, picture_range, plane_u8, plane_u16,
-    seq_hdr,
+    Chroma, Matrix, Plane, matrix_from_cicp, picture_chroma, picture_matrix, picture_range,
+    plane_u8, plane_u16, seq_hdr,
 };
 use crate::{ImageError, ImageLimits};
 
@@ -91,6 +92,76 @@ struct YuvPlanes<'a, T> {
     y: Plane<'a, T>,
     u: Plane<'a, T>,
     v: Plane<'a, T>,
+}
+
+enum AlphaData { U8(Vec<u8>), U16(Vec<u16>) }
+
+/// Validated auxiliary alpha plane retained across primary decode so premultiplied HDR/BT.709
+/// frames unpremultiply before evaluating a floating-point [`ColorTransform`].
+pub(super) struct AlphaBuf {
+    width: u32,
+    height: u32,
+    bpc: u32,
+    range: Range,
+    matrix: Option<Dav1dMatrixCoefficients>,
+    data: AlphaData,
+}
+
+impl AlphaBuf {
+    fn validate_for(&self, w: u32, h: u32, color_mc: Option<Dav1dMatrixCoefficients>) -> Result<(), ImageError> {
+        if self.width != w || self.height != h {
+            return Err(invalid("alpha dimensions do not match primary image"));
+        }
+        validate_alpha_matrix(self.matrix, color_mc)
+    }
+
+    fn as_premul(&self) -> Result<PremulAlpha<'_>, ImageError> {
+        let s = self.width as usize;
+        let samples = match &self.data {
+            AlphaData::U8(v) => AlphaSamples::U8(Plane::new(v, s)),
+            AlphaData::U16(v) => AlphaSamples::U16(Plane::new(v, s)),
+        };
+        PremulAlpha::new(samples, self.bpc, self.range)
+    }
+
+    pub(super) fn apply(&self, w: u32, h: u32, pixels: &mut [u8], color_mc: Option<Dav1dMatrixCoefficients>) -> Result<(), ImageError> {
+        self.validate_for(w, h, color_mc)?;
+        let (wu, hu) = (w as usize, h as usize);
+        validate_dst(wu, hu, pixels)?;
+        match &self.data {
+            AlphaData::U8(v) => write_alpha_plane(Plane::new(v, wu), wu, hu, 8, self.range, pixels, true),
+            AlphaData::U16(v) => write_alpha_plane(Plane::new(v, wu), wu, hu, self.bpc, self.range, pixels, true),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AlphaSamples<'a> { U8(Plane<'a, u8>), U16(Plane<'a, u16>) }
+
+#[derive(Clone, Copy)]
+enum AlphaRow<'a> { U8(&'a [u8]), U16(&'a [u16]) }
+
+#[derive(Clone, Copy)]
+struct PremulAlpha<'a> { samples: AlphaSamples<'a>, params: RangeParams, inv_span: f32 }
+
+impl<'a> PremulAlpha<'a> {
+    fn new(samples: AlphaSamples<'a>, bpc: u32, range: Range) -> Result<Self, ImageError> {
+        match samples { AlphaSamples::U8(_) => validate_bpc::<u8>(bpc)?, AlphaSamples::U16(_) => validate_bpc::<u16>(bpc)? }
+        let params = RangeParams::new(bpc, range);
+        Ok(Self { samples, params, inv_span: 1.0 / params.y_span as f32 })
+    }
+    fn validate(self, w: usize, h: usize) -> Result<(), ImageError> {
+        match self.samples { AlphaSamples::U8(p) => p.validate(w, h), AlphaSamples::U16(p) => p.validate(w, h) }
+    }
+    #[inline]
+    fn row(self, y: usize, w: usize) -> AlphaRow<'a> {
+        match self.samples { AlphaSamples::U8(p) => AlphaRow::U8(p.row(y, w)), AlphaSamples::U16(p) => AlphaRow::U16(p.row(y, w)) }
+    }
+    #[inline]
+    fn sample_at(self, row: AlphaRow<'_>, x: usize) -> (f32, u8) {
+        let raw = match row { AlphaRow::U8(r) => i32::from(r[x]), AlphaRow::U16(r) => i32::from(r[x]) } - self.params.y_bias;
+        ((raw as f32 * self.inv_span).clamp(0.0, 1.0), scale_clamped_to_u8(raw, self.params.y_span))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,17 +246,85 @@ impl YcbcrTransform {
     }
 }
 
-pub(super) fn picture_to_rgba(pic: &Dav1dPicture, limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
+#[derive(Clone, Copy, Debug)]
+struct YcbcrFloat {
+    y_bias: f32,
+    c_bias: f32,
+    inv_y_span: f32,
+    inv_c_span: f32,
+    cr_r: f32,
+    cb_b: f32,
+    cr_g: f32,
+    cb_g: f32,
+}
+
+impl YcbcrFloat {
+    fn new(matrix: StandardMatrix, bpc: u32, range: Range) -> Result<Self, ImageError> {
+        let (kr, kb) = matrix.kr_kb();
+        let kg = 1.0 - kr - kb;
+        if !kr.is_finite() || !kb.is_finite() || !kg.is_finite() || kg.abs() < 1e-6 {
+            return Err(invalid("invalid YCbCr matrix coefficients"));
+        }
+        let params = RangeParams::new(bpc, range);
+        Ok(Self {
+            y_bias: params.y_bias as f32,
+            c_bias: params.c_bias as f32,
+            inv_y_span: 1.0 / params.y_span as f32,
+            inv_c_span: 1.0 / params.c_span as f32,
+            cr_r: (2.0 * (1.0 - kr)) as f32,
+            cb_b: (2.0 * (1.0 - kb)) as f32,
+            cr_g: (2.0 * (1.0 - kr) * kr / kg) as f32,
+            cb_g: (2.0 * (1.0 - kb) * kb / kg) as f32,
+        })
+    }
+
+    #[inline]
+    fn pixel_rgb(self, y: i32, u: i32, v: i32) -> [f32; 3] {
+        let yn = (y as f32 - self.y_bias) * self.inv_y_span;
+        let cb = (u as f32 - self.c_bias) * self.inv_c_span;
+        let cr = (v as f32 - self.c_bias) * self.inv_c_span;
+        [
+            yn + self.cr_r * cr,
+            yn - self.cr_g * cr - self.cb_g * cb,
+            yn + self.cb_b * cb,
+        ]
+    }
+}
+
+pub(super) fn picture_to_rgba(
+    pic: &Dav1dPicture,
+    limits: ImageLimits,
+    cicp_override: Option<NclxColor>,
+    transform: Option<ColorTransform>,
+    premul_alpha: Option<&AlphaBuf>,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let (Ok(w), Ok(h)) = (usize::try_from(pic.p.w), usize::try_from(pic.p.h)) else {
         return Err(too_large());
     };
     let (w32, h32, byte_len) = checked_rgba_bytes_with(w, h, limits)?;
+    let premul = match premul_alpha {
+        Some(alpha) => {
+            alpha.validate_for(w32, h32, seq_hdr(pic).map(|s| s.mtrx))?;
+            Some(alpha.as_premul()?)
+        }
+        None => None,
+    };
     let chroma = picture_chroma(pic.p.layout)?;
     let bpc = match pic.p.bpc {
         8 | 10 | 12 | 16 => pic.p.bpc as u32,
         _ => return Err(invalid("unsupported bit depth")),
     };
-    let range = picture_range(pic);
+    let range = match cicp_override {
+        Some(c) => if c.full_range { Range::Full } else { Range::Limited },
+        None => picture_range(pic),
+    };
+    let resolve_matrix = || -> Result<ColorMatrix, ImageError> {
+        let m = match cicp_override {
+            Some(c) => matrix_from_cicp(c.matrix_coefficients)?,
+            None => picture_matrix(pic)?,
+        };
+        Ok(ColorMatrix::from_picture(m))
+    };
 
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(byte_len).map_err(|_| too_large())?;
@@ -194,28 +333,44 @@ pub(super) fn picture_to_rgba(pic: &Dav1dPicture, limits: ImageLimits) -> Result
     match (chroma, bpc) {
         (Chroma::Mono, 8) => {
             let y = plane_u8(pic, 0, w, h, chroma)?;
-            convert_mono(y, w, h, 8, range, &mut pixels)?;
+            if let Some(tf) = transform {
+                convert_mono_hdr(y, w, h, 8, range, tf, premul, &mut pixels)?;
+            } else {
+                convert_mono(y, w, h, 8, range, &mut pixels)?;
+            }
         }
         (Chroma::Mono, _) => {
             let y = plane_u16(pic, 0, w, h, chroma)?;
-            convert_mono(y.as_plane(), w, h, bpc, range, &mut pixels)?;
+            if let Some(tf) = transform {
+                convert_mono_hdr(y.as_plane(), w, h, bpc, range, tf, premul, &mut pixels)?;
+            } else {
+                convert_mono(y.as_plane(), w, h, bpc, range, &mut pixels)?;
+            }
         }
         (_, 8) => {
-            let matrix = ColorMatrix::from_picture(picture_matrix(pic)?);
+            let matrix = resolve_matrix()?;
             let planes = YuvPlanes {
                 y: plane_u8(pic, 0, w, h, chroma)?,
                 u: plane_u8(pic, 1, w, h, chroma)?,
                 v: plane_u8(pic, 2, w, h, chroma)?,
             };
-            convert_color(planes, w, h, 8, chroma, matrix, range, &mut pixels)?;
+            if let Some(tf) = transform {
+                convert_color_hdr(planes, w, h, 8, chroma, matrix, range, tf, premul, &mut pixels)?;
+            } else {
+                convert_color(planes, w, h, 8, chroma, matrix, range, &mut pixels)?;
+            }
         }
         (_, _) => {
-            let matrix = ColorMatrix::from_picture(picture_matrix(pic)?);
+            let matrix = resolve_matrix()?;
             let y = plane_u16(pic, 0, w, h, chroma)?;
             let u = plane_u16(pic, 1, w, h, chroma)?;
             let v = plane_u16(pic, 2, w, h, chroma)?;
             let planes = YuvPlanes { y: y.as_plane(), u: u.as_plane(), v: v.as_plane() };
-            convert_color(planes, w, h, bpc, chroma, matrix, range, &mut pixels)?;
+            if let Some(tf) = transform {
+                convert_color_hdr(planes, w, h, bpc, chroma, matrix, range, tf, premul, &mut pixels)?;
+            } else {
+                convert_color(planes, w, h, bpc, chroma, matrix, range, &mut pixels)?;
+            }
         }
     }
     Ok((w32, h32, pixels))
@@ -300,22 +455,122 @@ fn convert_color<T: Sample>(
         ColorMatrix::Identity => write_gbr(planes, w, h, RangeParams::new(bpc, range), pixels),
         ColorMatrix::YCgCo => {
             let params = RangeParams::new(bpc, range);
-            write_sampled(planes, w, h, cw, chroma, pixels, |y, u, v| ycgco_pixel(y, u, v, params));
+            write_sampled(planes, w, h, cw, chroma, None, pixels, |y, u, v, _| ycgco_pixel(y, u, v, params));
         }
         ColorMatrix::Standard(m) => {
             let transform = YcbcrTransform::new(m, bpc, range)?;
-            write_sampled(planes, w, h, cw, chroma, pixels, |y, u, v| transform.pixel(y, u, v));
+            write_sampled(planes, w, h, cw, chroma, None, pixels, |y, u, v, _| transform.pixel(y, u, v));
         }
     }
     Ok(())
 }
 
-fn write_sampled<T: Sample, F: Fn(i32, i32, i32) -> [u8; 4]>(
+fn convert_mono_hdr<T: Sample>(
+    y_plane: Plane<'_, T>,
+    w: usize,
+    h: usize,
+    bpc: u32,
+    range: Range,
+    transform: ColorTransform,
+    alpha: Option<PremulAlpha<'_>>,
+    pixels: &mut [u8],
+) -> Result<(), ImageError> {
+    validate_bpc::<T>(bpc)?;
+    validate_dst(w, h, pixels)?;
+    y_plane.validate(w, h)?;
+    if let Some(a) = alpha {
+        a.validate(w, h)?;
+    }
+    let params = RangeParams::new(bpc, range);
+    let inv_y = 1.0 / params.y_span as f32;
+    let row_bytes = w * 4;
+    for row in 0..h {
+        let src = y_plane.row(row, w);
+        let a_row = alpha.map(|a| (a, a.row(row, w)));
+        let dst = &mut pixels[row * row_bytes..(row + 1) * row_bytes];
+        for (x, (&v, px)) in src.iter().zip(dst.as_chunks_mut::<4>().0).enumerate() {
+            let luma = (v.to_i32() - params.y_bias) as f32 * inv_y;
+            *px = match a_row {
+                Some((a, r)) => {
+                    let (af, a_u8) = a.sample_at(r, x);
+                    transform.map_premul_mono_with_alpha_u8(luma, af, a_u8)
+                }
+                None => {
+                    let g = transform.map_mono_to_srgb_u8(luma);
+                    [g, g, g, 255]
+                }
+            };
+        }
+    }
+    Ok(())
+}
+
+fn convert_color_hdr<T: Sample>(
+    planes: YuvPlanes<'_, T>,
+    w: usize,
+    h: usize,
+    bpc: u32,
+    chroma: Chroma,
+    matrix: ColorMatrix,
+    range: Range,
+    transform: ColorTransform,
+    alpha: Option<PremulAlpha<'_>>,
+    pixels: &mut [u8],
+) -> Result<(), ImageError> {
+    validate_bpc::<T>(bpc)?;
+    if chroma == Chroma::Mono {
+        return Err(invalid("monochrome in color conversion"));
+    }
+    if matches!(matrix, ColorMatrix::Identity) && chroma != Chroma::Cs444 {
+        return Err(invalid("identity matrix requires 4:4:4 sampling"));
+    }
+    validate_dst(w, h, pixels)?;
+    planes.y.validate(w, h)?;
+    let (cw, ch) = chroma_dims(w, h, chroma);
+    planes.u.validate(cw, ch)?;
+    planes.v.validate(cw, ch)?;
+    if let Some(a) = alpha {
+        a.validate(w, h)?;
+    }
+
+    let finish = |rgb: [f32; 3], a_sample: Option<(f32, u8)>| match a_sample {
+        Some((af, a_u8)) => transform.map_premul_with_alpha_u8(rgb, af, a_u8),
+        None => { let [r, g, b] = transform.map_rgb_to_srgb_u8(rgb); [r, g, b, 255] }
+    };
+    match matrix {
+        ColorMatrix::Identity => {
+            let params = RangeParams::new(bpc, range);
+            let inv = 1.0 / params.y_span as f32;
+            write_sampled(planes, w, h, cw, chroma, alpha, pixels, |g, b, r, a| {
+                finish([(r - params.y_bias) as f32 * inv, (g - params.y_bias) as f32 * inv, (b - params.y_bias) as f32 * inv], a)
+            });
+        }
+        ColorMatrix::YCgCo => {
+            let params = RangeParams::new(bpc, range);
+            let inv = 1.0 / params.y_span as f32;
+            write_sampled(planes, w, h, cw, chroma, alpha, pixels, |y, u, v, a| {
+                let (yv, cg, co) = (y - params.y_bias, u - params.c_bias, v - params.c_bias);
+                let t = yv - cg;
+                finish([(t + co) as f32 * inv, (yv + cg) as f32 * inv, (t - co) as f32 * inv], a)
+            });
+        }
+        ColorMatrix::Standard(m) => {
+            let ycbcr = YcbcrFloat::new(m, bpc, range)?;
+            write_sampled(planes, w, h, cw, chroma, alpha, pixels, |y, u, v, a| {
+                finish(ycbcr.pixel_rgb(y, u, v), a)
+            });
+        }
+    }
+    Ok(())
+}
+
+fn write_sampled<T: Sample, F: Fn(i32, i32, i32, Option<(f32, u8)>) -> [u8; 4]>(
     planes: YuvPlanes<'_, T>,
     w: usize,
     h: usize,
     cw: usize,
     chroma: Chroma,
+    alpha: Option<PremulAlpha<'_>>,
     pixels: &mut [u8],
     pixel: F,
 ) {
@@ -327,21 +582,23 @@ fn write_sampled<T: Sample, F: Fn(i32, i32, i32) -> [u8; 4]>(
         let c_row = row >> y_shift;
         let u_row = planes.u.row(c_row, cw);
         let v_row = planes.v.row(c_row, cw);
+        let a_row = alpha.map(|a| (a, a.row(row, w)));
+        let alpha_at = |x: usize| a_row.map(|(a, r)| a.sample_at(r, x));
         let out = pixels[row * row_bytes..(row + 1) * row_bytes].as_chunks_mut::<4>().0;
         if halve_x {
             let pairs = w / 2;
             for cx in 0..pairs {
                 let (u, v, x) = (u_row[cx].to_i32(), v_row[cx].to_i32(), cx * 2);
-                out[x] = pixel(y_row[x].to_i32(), u, v);
-                out[x + 1] = pixel(y_row[x + 1].to_i32(), u, v);
+                out[x] = pixel(y_row[x].to_i32(), u, v, alpha_at(x));
+                out[x + 1] = pixel(y_row[x + 1].to_i32(), u, v, alpha_at(x + 1));
             }
             if w % 2 != 0 {
                 let x = pairs * 2;
-                out[x] = pixel(y_row[x].to_i32(), u_row[pairs].to_i32(), v_row[pairs].to_i32());
+                out[x] = pixel(y_row[x].to_i32(), u_row[pairs].to_i32(), v_row[pairs].to_i32(), alpha_at(x));
             }
         } else {
             for x in 0..w {
-                out[x] = pixel(y_row[x].to_i32(), u_row[x].to_i32(), v_row[x].to_i32());
+                out[x] = pixel(y_row[x].to_i32(), u_row[x].to_i32(), v_row[x].to_i32(), alpha_at(x));
             }
         }
     }
@@ -379,6 +636,53 @@ fn ycgco_pixel(y: i32, u: i32, v: i32, params: RangeParams) -> [u8; 4] {
     ]
 }
 
+fn validate_alpha_matrix(
+    alpha_mc: Option<Dav1dMatrixCoefficients>,
+    color_mc: Option<Dav1dMatrixCoefficients>,
+) -> Result<(), ImageError> {
+    if let Some(alpha_mc) = alpha_mc
+        && alpha_mc != DAV1D_MC_IDENTITY
+        && alpha_mc != DAV1D_MC_UNKNOWN
+        && color_mc.unwrap_or(DAV1D_MC_IDENTITY) != alpha_mc
+    {
+        return Err(invalid("alpha image has conflicting color matrix"));
+    }
+    Ok(())
+}
+
+fn copy_plane_rows<T: Copy>(plane: Plane<'_, T>, w: usize, h: usize) -> Result<Vec<T>, ImageError> {
+    let count = w.checked_mul(h).ok_or_else(too_large)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| too_large())?;
+    for y in 0..h {
+        out.extend_from_slice(plane.row(y, w));
+    }
+    Ok(out)
+}
+
+/// Copies and validates an auxiliary alpha plane under `limits` so premultiplied HDR/BT.709
+/// frames can unpremultiply in floating point before transfer evaluation and tone mapping.
+pub(super) fn extract_alpha(alpha: &Dav1dPicture, limits: ImageLimits) -> Result<AlphaBuf, ImageError> {
+    let (Ok(w), Ok(h)) = (usize::try_from(alpha.p.w), usize::try_from(alpha.p.h)) else {
+        return Err(too_large());
+    };
+    let (width, height, _) = checked_rgba_bytes_with(w, h, limits)?;
+    let chroma = picture_chroma(alpha.p.layout)?;
+    let bpc = match alpha.p.bpc {
+        8 | 10 | 12 | 16 => alpha.p.bpc as u32,
+        _ => return Err(invalid("unsupported alpha bit depth")),
+    };
+    let range = picture_range(alpha);
+    let matrix = seq_hdr(alpha).map(|s| s.mtrx);
+    let data = if bpc == 8 {
+        AlphaData::U8(copy_plane_rows(plane_u8(alpha, 0, w, h, chroma)?, w, h)?)
+    } else {
+        let plane = plane_u16(alpha, 0, w, h, chroma)?;
+        AlphaData::U16(copy_plane_rows(plane.as_plane(), w, h)?)
+    };
+    Ok(AlphaBuf { width, height, bpc, range, matrix, data })
+}
+
 pub(super) fn apply_alpha(
     alpha: &Dav1dPicture,
     w: u32,
@@ -390,13 +694,7 @@ pub(super) fn apply_alpha(
     if alpha.p.w != w as c_int || alpha.p.h != h as c_int {
         return Err(invalid("alpha dimensions do not match primary image"));
     }
-    if let Some(alpha_mc) = seq_hdr(alpha).map(|s| s.mtrx)
-        && alpha_mc != DAV1D_MC_IDENTITY
-        && alpha_mc != DAV1D_MC_UNKNOWN
-        && color_mc.unwrap_or(DAV1D_MC_IDENTITY) != alpha_mc
-    {
-        return Err(invalid("alpha image has conflicting color matrix"));
-    }
+    validate_alpha_matrix(seq_hdr(alpha).map(|s| s.mtrx), color_mc)?;
     let chroma = picture_chroma(alpha.p.layout)?;
     let bpc = match alpha.p.bpc {
         8 | 10 | 12 | 16 => alpha.p.bpc as u32,
@@ -666,6 +964,9 @@ mod tests {
         for (kr, kb) in [(0.5, 0.5), (f64::NAN, 0.1), (f64::INFINITY, 0.0)] {
             assert!(YcbcrTransform::new(StandardMatrix::Custom(kr, kb), 8, Range::Full).is_err());
         }
+        // Reject unsupported BT.2020 constant-luminance (10); BT.2020 NCL (9) succeeds.
+        assert!(matrix_from_cicp(10).is_err());
+        assert!(matrix_from_cicp(9).is_ok());
     }
 
     #[test]
@@ -679,5 +980,92 @@ mod tests {
         let mut p10 = [0u8; 12];
         write_alpha_plane(Plane::new(&[64u16, 502, 940], 3), 3, 1, 10, Range::Limited, &mut p10, false).unwrap();
         assert_eq!([p10[3], p10[7], p10[11]], [0, 128, 255]);
+    }
+
+    #[test]
+    fn hdr_10_and_12_bit_conversion_tonemaps_before_8_bit_quantization() {
+        use super::super::super::color::TransferKind;
+        use crate::ColorGamut;
+
+        let pq = ColorTransform::new(ColorGamut::Bt2020, TransferKind::Pq);
+        let hlg = ColorTransform::new(ColorGamut::Bt2020, TransferKind::Hlg);
+
+        // 10-bit full-range PQ: 393 and 395 both quantize to 8-bit 98, yet remain distinct when
+        // converted directly from u16 planes before 8-bit quantization.
+        let y_pair = [393u16, 395u16];
+        let mut mono_out = [0u8; 8];
+        convert_mono_hdr(Plane::new(&y_pair, 2), 2, 1, 10, Range::Full, pq, None, &mut mono_out).unwrap();
+        assert!(mono_out[4] > mono_out[0], "got {mono_out:?}");
+
+        // 10-bit and 12-bit limited-range BT.2020 PQ/HLG neutral ramps stay monotonic and map
+        // black -> 0, peak -> 255, and PQ diffuse white brighter than naive 8-bit quantization.
+        for (bpc, lo, hi, mid) in [(10u32, 64u16, 940u16, 573u16), (12, 256, 3760, 2292)] {
+            let chroma_mid = 1u16 << (bpc - 1);
+            let y = [0u16, lo, mid, hi];
+            let uv = [chroma_mid; 4];
+            let planes = YuvPlanes { y: Plane::new(&y, 4), u: Plane::new(&uv, 4), v: Plane::new(&uv, 4) };
+            for tf in [pq, hlg] {
+                let mut out = [0u8; 16];
+                convert_color_hdr(planes, 4, 1, bpc, Chroma::Cs444, ColorMatrix::Standard(StandardMatrix::Bt2020), Range::Limited, tf, None, &mut out).unwrap();
+                assert_eq!([out[0], out[4], out[12]], [0, 0, 255]);
+                assert!(out[8] > out[4] && out[8] < out[12], "{bpc}b {tf:?}: {out:?}");
+            }
+            let mut pq_out = [0u8; 16];
+            let mut raw_out = [0u8; 16];
+            convert_color_hdr(planes, 4, 1, bpc, Chroma::Cs444, ColorMatrix::Standard(StandardMatrix::Bt2020), Range::Limited, pq, None, &mut pq_out).unwrap();
+            convert_color(planes, 4, 1, bpc, Chroma::Cs444, ColorMatrix::Standard(StandardMatrix::Bt2020), Range::Limited, &mut raw_out).unwrap();
+            assert!(pq_out[8] > raw_out[8] + 50, "{bpc}b pq={} raw={}", pq_out[8], raw_out[8]);
+        }
+
+        // Reject invalid custom matrix in HDR float path as well.
+        assert!(YcbcrFloat::new(StandardMatrix::Custom(0.5, 0.5), 10, Range::Full).is_err());
+    }
+
+    #[test]
+    fn premultiplied_hdr_unpremultiplies_before_transfer_and_tonemap() {
+        use super::super::super::color::TransferKind;
+        use crate::ColorGamut;
+
+        let linear = ColorTransform::new(ColorGamut::Srgb, TransferKind::Linear);
+        let pq = ColorTransform::new(ColorGamut::Srgb, TransferKind::Pq);
+        let hlg = ColorTransform::new(ColorGamut::Srgb, TransferKind::Hlg);
+
+        // Linear premultiplied 0.25 at alpha 0.5 -> straight 0.5 -> sRGB ~188 (not 255).
+        // Also cover alpha == 0 (zeroed) and rgb > alpha (clamped to 1.0 -> 255).
+        let y8 = [64u8, 200, 200];
+        let a8 = [128u8, 0, 64];
+        let premul8 = PremulAlpha::new(AlphaSamples::U8(Plane::new(&a8, 3)), 8, Range::Full).unwrap();
+        let mut out8 = [0u8; 12];
+        convert_mono_hdr(Plane::new(&y8, 3), 3, 1, 8, Range::Full, linear, Some(premul8), &mut out8).unwrap();
+        assert_eq!(out8, [188, 188, 188, 128, 0, 0, 0, 0, 255, 255, 255, 64]);
+
+        // 10-bit Identity GBR and YCbCr color paths (odd width 3 exercises pair + tail).
+        let c10 = [256u16, 256, 800];
+        let a10 = [512u16, 0, 200];
+        let premul10 = PremulAlpha::new(AlphaSamples::U16(Plane::new(&a10, 3)), 10, Range::Full).unwrap();
+        let gbr = YuvPlanes { y: Plane::new(&c10, 3), u: Plane::new(&c10, 3), v: Plane::new(&c10, 3) };
+        let mut out10 = [0u8; 12];
+        convert_color_hdr(gbr, 3, 1, 10, Chroma::Cs444, ColorMatrix::Identity, Range::Full, linear, Some(premul10), &mut out10).unwrap();
+        assert_eq!(out10, [188, 188, 188, 128, 0, 0, 0, 0, 255, 255, 255, 50]);
+
+        let uv10 = [512u16, 512];
+        let yuv = YuvPlanes { y: Plane::new(&c10, 3), u: Plane::new(&uv10, 2), v: Plane::new(&uv10, 2) };
+        let mut yuv_out = [0u8; 12];
+        convert_color_hdr(yuv, 3, 1, 10, Chroma::Cs420, ColorMatrix::Standard(StandardMatrix::Bt709), Range::Full, linear, Some(premul10), &mut yuv_out).unwrap();
+        assert_eq!(yuv_out, [188, 188, 188, 128, 0, 0, 0, 0, 255, 255, 255, 50]);
+
+        // PQ and HLG 10-bit 256 at alpha 512 unpremultiply to straight 0.5 before EOTF/OETF.
+        for tf in [pq, hlg] {
+            let mut out = [0u8; 12];
+            convert_mono_hdr(Plane::new(&c10, 3), 3, 1, 10, Range::Full, tf, Some(premul10), &mut out).unwrap();
+            let want = tf.map_mono_to_srgb_u8(0.5);
+            assert_eq!(&out[0..4], &[want, want, want, 128], "{tf:?}");
+            assert_eq!(&out[4..8], &[0, 0, 0, 0], "{tf:?}");
+            assert_eq!(&out[8..12], &[255, 255, 255, 50], "{tf:?}");
+        }
+
+        // Undersized alpha plane is rejected cleanly.
+        let short_a = PremulAlpha::new(AlphaSamples::U8(Plane::new(&[128u8], 1)), 8, Range::Full).unwrap();
+        assert!(convert_mono_hdr(Plane::new(&y8, 3), 3, 1, 8, Range::Full, linear, Some(short_a), &mut out8).is_err());
     }
 }

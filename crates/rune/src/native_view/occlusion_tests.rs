@@ -137,6 +137,7 @@ fn non_modal_anchored_popover_occludes_native_view_and_closing_restores_it() {
         Some(WinClipRegion {
             width: 400,
             height: 280,
+            rounded: None,
             cutouts: vec![WinCutout {
                 left: 20,
                 top: -4,

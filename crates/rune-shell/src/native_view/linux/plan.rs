@@ -349,7 +349,7 @@ fn sanitize_px(v: f32) -> f32 {
 
 #[inline]
 #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
-fn edge_rounded_rect(r: [f32; 4]) -> X11Rect {
+pub(super) fn edge_rounded_rect(r: [f32; 4]) -> X11Rect {
     let left_f = sanitize_px(r[0]);
     let top_f = sanitize_px(r[1]);
     let w_f = sanitize_px(r[2]).max(0.0);
@@ -576,7 +576,7 @@ fn edge_rounded_rect(r: [f32; 4]) -> X11Rect {
     if !hit_enabled && !caps.shape_input {
         return X11SlotPlan::Hidden(X11HideReason::InertWithoutInputShape);
     }
-    let clip_shape = match subtract_occluders(clip_rect, &draw.occluders) {
+    let mut clip_shape = match subtract_occluders(clip_rect, &draw.occluders) {
         None => None,
         Some(_) if !caps.shape_bounding => {
             return X11SlotPlan::Hidden(X11HideReason::OccludedWithoutShape);
@@ -586,6 +586,13 @@ fn edge_rounded_rect(r: [f32; 4]) -> X11Rect {
         }
         Some(rects) => Some(rects),
     };
+    if caps.shape_bounding && draw.rounded_clip.is_some() {
+        clip_shape =
+            super::rounded_clip::apply_x11_rounded_clip(clip_rect, draw.rounded_clip, clip_shape);
+        if matches!(clip_shape.as_deref(), Some([])) {
+            return X11SlotPlan::Hidden(X11HideReason::FullyOccluded);
+        }
+    }
     let container_shape = if caps.shape_bounding {
         rounded_rect_bands(inner_rect.w, inner_rect.h, draw.radius)
     } else {
