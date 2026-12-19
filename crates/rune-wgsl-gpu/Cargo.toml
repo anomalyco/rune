@@ -1,0 +1,31 @@
+[package]
+name = "rune-wgsl-gpu"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Lazy Once-guarded bridge installing rune-wgsl into rune-gpu's runtime WGSL compiler hook table."
+
+[lib]
+doctest = false
+
+[features]
+default = ["metal-wgsl-compiler"]
+# macOS and iOS: forward `rune-gpu/metal-wgsl-compiler` so native Metal dispatches to the
+# installed `rune-wgsl` hooks even when `rune-gpu` is imported with `default-features = false`.
+# On non-Apple targets this only implies `rune-gpu/wgsl-compiler`.
+metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune-gpu = { workspace = true, features = ["wgsl-compiler"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rune-wgsl = { workspace = true, default-features = false, features = ["msl"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-wgsl = { workspace = true, default-features = false, features = ["hlsl"] }
+
+[target.'cfg(not(any(target_vendor = "apple", target_os = "windows", target_arch = "wasm32")))'.dependencies]
+rune-wgsl = { workspace = true, default-features = false, features = ["spv"] }
+
+[lints]
+workspace = true

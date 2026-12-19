@@ -293,9 +293,6 @@ pub mod upload;
 pub mod variant;
 #[doc(hidden)]
 pub mod warm;
-#[cfg(feature = "wgsl-compiler")]
-#[path = "pipelines/wgsl_bridge.rs"]
-mod wgsl_bridge;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod wgsl_minify;
@@ -1108,5 +1105,5 @@ pub const CONTINUOUS_K: f32 = instance::shader_consts::CONTINUOUS_K;
 #[inline]
 pub fn register_wgsl_compiler() {
     #[cfg(feature = "wgsl-compiler")]
-    wgsl_bridge::install();
+    rune_wgsl_gpu::install();
 }

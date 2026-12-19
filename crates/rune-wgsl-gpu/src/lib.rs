@@ -1,20 +1,37 @@
-//! Lazy `Once`-guarded bridge installing `rune-wgsl` into `rune-gpu::wgsl_hooks` for
-//! `rune-media-surface` without introducing a `rune-gpu -> rune-wgsl` dependency edge.
+//! Lazy `Once`-guarded bridge installing `rune-wgsl` into `rune-gpu::wgsl_hooks` without
+//! introducing a `rune-gpu -> rune-wgsl` or `rune-wgsl -> rune-gpu` dependency edge.
 //!
-//! Apps that render solely from precompiled built-in shader archives never call `install`, so Thin
-//! LTO dead-strips `rune-wgsl` completely even when `wgsl-compiler` is enabled. On `wasm32`,
-//! WebGPU consumes WGSL directly and `install` is a no-op with zero `rune-wgsl` imports. On
+//! Keeping this bridge in its own leaf-adjacent crate lets `rune-wgsl` remain a zero-dependency
+//! leaf compiled in parallel with `rune-core` and `rune-gpu`, while giving standalone compute
+//! callers, `rune-render-core`, and `rune-media-surface` a single public entry point
+//! ([`install`]).
+//!
+//! Apps that render solely from precompiled built-in shader archives never call [`install`], so
+//! Thin LTO dead-strips `rune-wgsl` completely even when `wgsl-compiler` is enabled. On `wasm32`,
+//! WebGPU consumes WGSL directly and [`install`] is a no-op with zero `rune-wgsl` imports. On
 //! native targets, only the active platform's backend (`msl` on Apple, `hlsl` on Windows, `spv`
 //! elsewhere) is wired; inactive hooks return an unsupported-target error.
 
 #![forbid(unsafe_code)]
 
+/// Installs the first-party `rune-wgsl` runtime WGSL compiler hooks into `rune-gpu` at most once
+/// per process and wires them into the active native backend adapters via
+/// `rune_gpu::register_wgsl_compiler`.
+///
+/// On `wasm32`, WebGPU consumes WGSL directly and this is an inline no-op.
 #[cfg(target_arch = "wasm32")]
 #[inline]
-pub(crate) fn install() {}
+pub fn install() {}
 
+/// Installs the first-party `rune-wgsl` runtime WGSL compiler hooks into `rune-gpu` at most once
+/// per process and wires them into the active native backend adapters via
+/// `rune_gpu::register_wgsl_compiler`.
+///
+/// On `wasm32`, WebGPU consumes WGSL directly and this is an inline no-op. On native targets, only
+/// the active platform's translator (`msl` on Apple, `hlsl` on Windows, `spv` elsewhere) is wired;
+/// inactive hooks return an unsupported-target error.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::install;
+pub use native::install;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -162,7 +179,7 @@ mod native {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn install() {
+    pub fn install() {
         INSTALLED.call_once(|| {
             let _installed = install_wgsl_hooks(WgslHookTable {
                 parse_msl,
@@ -176,5 +193,4 @@ mod native {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "wgsl_bridge_tests.rs"]
-mod tests;
+mod wgsl_bridge_tests;

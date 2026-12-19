@@ -8,14 +8,12 @@ mod dxbc_archive;
 mod dxbc_archive_tests;
 pub mod frame;
 pub mod native_surface;
-#[cfg(feature = "wgsl-compiler")]
-mod wgsl_bridge;
 
 #[doc(hidden)]
 #[inline]
 pub fn register_wgsl_compiler() {
     #[cfg(feature = "wgsl-compiler")]
-    wgsl_bridge::install();
+    rune_wgsl_gpu::install();
 }
 
 pub use clock::AudioPosition;

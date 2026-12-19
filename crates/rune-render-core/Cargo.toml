@@ -41,10 +41,10 @@ partial-damage = []
 # `Uber::FlatCore` (`rect_fast` + `glyph_compact_unfaded`) and lowers `Kind::Shadow` to an
 # outset feathered `Kind::Rect`.
 uber-shaders = ["rune-gpu/uber-shaders"]
-# Runtime WGSL shader compiler (`naga`) for custom shaders on direct native backends.
+# Runtime WGSL shader compiler (`rune-wgsl` via `rune-wgsl-gpu`) for custom shaders on direct native backends.
 # Off on lean direct-backend builds (`direct-metal`, `direct-dx12`, `direct-vulkan`),
 # `rune-render-core` emits `"b3:<64-hex>"` sentinels instead of raw WGSL source strings.
-wgsl-compiler = ["dep:rune-wgsl", "rune-gpu/wgsl-compiler"]
+wgsl-compiler = ["dep:rune-wgsl-gpu", "rune-gpu/wgsl-compiler"]
 # macOS and iOS: runtime WGSL->MSL translation via `naga` on Rune's native Metal backend.
 metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
@@ -67,27 +67,26 @@ rune-image = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
+rune-wgsl-gpu = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["console"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rune-objc = { workspace = true }
-rune-wgsl = { workspace = true, default-features = false, features = ["msl"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-rune-wgsl = { workspace = true, default-features = false, features = ["hlsl"], optional = true }
 rune-win32 = { workspace = true }
-
-[target.'cfg(not(any(target_vendor = "apple", target_os = "windows", target_arch = "wasm32")))'.dependencies]
-rune-wgsl = { workspace = true, default-features = false, features = ["spv"], optional = true }
 
 [dev-dependencies]
 rune-shape = { workspace = true }
 rune-text = { workspace = true, features = ["embedded-fonts", "icons"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rune-wgsl = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

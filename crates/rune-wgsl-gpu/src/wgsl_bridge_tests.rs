@@ -14,7 +14,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
     super::install();
     super::install();
-    let table = rune_gpu::wgsl_hooks::get().expect("wgsl_bridge::install must register hooks");
+    let table = rune_gpu::wgsl_hooks::get().expect("rune_wgsl_gpu::install must register hooks");
+
+    #[cfg(target_os = "windows")]
+    assert!(
+        rune_gpu::dx12::shader::wgsl_compiler().is_some(),
+        "rune_wgsl_gpu::install must wire DX12's WGSL compiler hook bridge"
+    );
 
     let msl_req = MslEmitRequest {
         stage: HookShaderStage::Compute,
@@ -92,4 +98,48 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
             "HLSL hook must be stubbed on non-Windows native targets"
         );
     }
+}
+
+#[cfg(any(not(target_vendor = "apple"), feature = "metal-wgsl-compiler"))]
+#[test]
+fn install_enables_standalone_create_shader_module_without_render_core() {
+    use std::borrow::Cow;
+
+    use rune_gpu::{
+        DeviceDescriptor, ErrorFilter, Instance, InstanceDescriptor, RequestAdapterOptions,
+        ShaderModuleDescriptor, ShaderSource,
+    };
+
+    super::install();
+
+    let mut desc = InstanceDescriptor::new_without_display_handle();
+    desc.backend_options.noop.enable = true;
+    let instance = Instance::new(desc);
+    let adapter = match instance
+        .request_adapter(&RequestAdapterOptions::default())
+        .into_inner()
+    {
+        Ok(adapter) => adapter,
+        Err(err) => {
+            let msg = format!("no GPU adapter: {err}");
+            if rune_gpu::skip_test_without_gpu(&msg) {
+                return;
+            }
+            unreachable!();
+        }
+    };
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor::default())
+        .into_inner()
+        .expect("standalone compute device");
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let _module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("wgsl_bridge_standalone_compute"),
+        source: ShaderSource::Wgsl(Cow::Borrowed(MINIMAL_COMPUTE_WGSL)),
+    });
+    let err = scope.pop().into_inner();
+    assert!(
+        err.is_none(),
+        "create_shader_module reported unexpected validation error: {err:?}"
+    );
 }
