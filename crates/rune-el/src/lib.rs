@@ -249,7 +249,7 @@ pub use el::{
     SubtreeCaptureOptions, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
     TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
-    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelForward, WheelHandler,
+    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelForward, WheelHandler, WritingTools,
     anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
     icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,

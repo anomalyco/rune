@@ -276,6 +276,9 @@ pub(crate) fn sample_runtime_for(
             let autofill = rt.focused_editable_autofill();
             let autocapitalize = rt.focused_editable_autocapitalize();
             let autocorrect = rt.focused_editable_autocorrect();
+            let writing_tools = rt
+                .focused_editable_writing_tools()
+                .unwrap_or(crate::WritingTools::None);
             let traits = TextTraits::from_field_with_overrides(
                 mode,
                 single_line,
@@ -285,7 +288,8 @@ pub(crate) fn sample_runtime_for(
                 autofill,
                 autocapitalize,
                 autocorrect,
-            );
+            )
+            .map(|t| t.with_writing_tools(mode, writing_tools));
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {
                 None

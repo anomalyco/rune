@@ -619,8 +619,37 @@ pub(crate) fn step_edit_menu(
     effects
 }
 
+/// Whether an Objective-C `UICommand` / `UIAction` selector name identifies UIKit's public
+/// Writing Tools responder action (`UIResponderStandardEditActions.showWritingTools:`).
+#[inline]
+pub(crate) fn is_writing_tools_selector(name: &str) -> bool {
+    name == "showWritingTools:"
+}
+
+/// Whether a `UIMenu.identifier` string identifies UIKit's Writing Tools menu container.
+#[inline]
+pub(crate) fn is_writing_tools_menu_identifier(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower == "com.apple.menu.writing-tools"
+        || lower.ends_with(".writing-tools")
+        || lower.ends_with(".writingtools")
+}
+
+/// Whether a `Standard` edit menu should append UIKit's suggested Writing Tools actions when
+/// Writing Tools is enabled (skips the three-finger tap Undo/Redo bar).
+#[inline]
+pub(crate) const fn standard_menu_allows_writing_tools(
+    actions: EditMenuActions,
+    writing_tools_enabled: bool,
+) -> bool {
+    writing_tools_enabled && (actions.0 & !(EditMenuActions::UNDO | EditMenuActions::REDO)) != 0
+}
+
 // ── UIKit `UIEditMenuInteraction` (iOS 16+) with iOS 15 `UIMenuController` fallback ─────────
 
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod suggested;
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit;

@@ -16,6 +16,7 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
   - Hosts a transparent `scrollsToTop` sentinel `UIScrollView` so tapping the status bar glides the focused or primary vertical scrollable list back to the top (`Runtime::scroll_to_top`).
 - **Text input & editing**:
   - `RuneTextInput` (`crates/rune/src/platform/ios/text/`) conforms to `UITextInput`, `UIKeyInput`, and `UITextInputTraits`, backed by a synchronous shadow document (`doc.rs`) supporting `insertText:`, `deleteBackward`, `setMarkedText:`, `unmarkText`, and `replaceRange:withText:` for autocorrect, predictive bar, dictation, floating cursor (`input/navigation.rs`), and shake / three-finger undo (`undo.rs`).
+  - System Writing Tools (`El::writing_tools` / `WritingTools`, `crates/rune/src/platform/ios/text/writing_tools.rs`): publishes `writingToolsBehavior` and `allowedWritingToolsResultOptions` on `RuneTextInput` (auto-disabled for `.secure()`, `ImePurpose::{Password, Terminal}`, and non-prose `InputMode`), runtime-probes `UIWritingToolsCoordinator` on iOS 18.2+ (keeping the iOS 15.0 deployment target intact), and forwards UIKit's Writing Tools `suggestedActions` in `UIEditMenuInteractionDelegate`.
   - Native selection handle overlays (`SelectionHandlesOverlay` in `crates/rune/src/platform/ios/field_touch.rs`) and `UIEditMenuInteraction` / `UIMenuController` (`edit_menu.rs`, coordinated in `view/selection.rs`).
 - **Clipboard, drag and drop & haptics**:
   - `UIPasteboard` clipboard backend (`crates/rune-transfer/src/clipboard/ios.rs`) handling plain text, HTML, RTF, PNG, custom MIME offers, metadata-only iOS 16+ change-count/type checks, and local-only expiring secrets.
@@ -192,6 +193,6 @@ let controller = RuneViewController(factory: { my_app_create_view() })
 ## Follow-up slices
 
 - Rendered magnifying loupe view during selection-handle drags (`FieldTouchState` tracks the focal point; `SelectionHandlesOverlay` currently renders start/end handles only).
-- Apple Intelligence Writing Tools / `UITextInteraction`.
+- `UITextInteraction` and Genmoji (`NSAdaptiveImageGlyph` follow-up tracked in #6136).
 - Split-process iPhone dev mode (Mac hot-patching driving an iOS `LayerHost` player over USB).
 - Dedicated `target_os = "tvos"` (Apple TV, Rust Tier-3 target) backend; UIKit `UIPress.type` fallback mapping for directional arrows, Select, Menu, and PageUp/PageDown (when `UIPress.key` is `nil`) is already wired in `crates/rune/src/platform/ios/{keys.rs,presses.rs}`.

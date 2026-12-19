@@ -154,6 +154,24 @@ pub(super) unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<A
     unsafe { Retained::retain_raw(view) }
 }
 
+pub(super) unsafe fn query_writing_tools_enabled(view: &Retained<AnyObject>) -> bool {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return false;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let Ok(guard) = (unsafe { (*cell).inner.try_borrow() }) else {
+        return false;
+    };
+    guard.as_ref().is_some_and(|inner| {
+        inner.text_sessions.active().is_some_and(|s| {
+            s.traits.writing_tools_enabled()
+                && s.doc.kind() == crate::platform::ios::text::doc::DocKind::PlainField
+        })
+    })
+}
+
 pub(super) unsafe fn query_text_session<R>(
     view: &Retained<AnyObject>,
     id: SessionId,

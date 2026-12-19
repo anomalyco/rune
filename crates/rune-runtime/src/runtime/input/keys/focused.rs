@@ -445,7 +445,7 @@ impl RuntimeCore {
     /// [`El::secure`](crate::El::secure) subtree, or carrying inherited `El::secure` ancestry on
     /// an offscreen virtual input).
     #[inline]
-    fn focused_ime_is_secure(&self) -> bool {
+    pub(crate) fn focused_ime_is_secure(&self) -> bool {
         self.focused_input()
             .is_some_and(|i| i.edit.is_secure() || i.secure)
             || self
