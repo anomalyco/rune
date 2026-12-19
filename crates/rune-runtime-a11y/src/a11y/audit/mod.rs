@@ -418,7 +418,6 @@ impl AuditCx<'_> {
 
     fn audit_unkeyed_pressables(&mut self) {
         let nodes = self.view.nodes();
-        let drawn = self.view.drawn();
         let min = self.options.min_target_size;
         for (i, n) in nodes.iter().enumerate() {
             if self.checked_rt_targets.contains(&i) {
@@ -435,7 +434,7 @@ impl AuditCx<'_> {
             {
                 continue;
             }
-            let Some(&r) = drawn.get(i) else { continue };
+            let Some(r) = self.view.drawn_get(i) else { continue };
             let w = r[2] - r[0];
             let h = r[3] - r[1];
             if w > 0.0 && h > 0.0 && (w < min || h < min) {

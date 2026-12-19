@@ -312,13 +312,65 @@ impl RuntimeCore {
     }
 
     #[inline(always)]
+    fn resolved_sid_of(&self, i: usize) -> u16 {
+        let sid = self.paint.spatial.cur_sid_of(i);
+        if sid != 0 || self.paint.seen().get(i).copied().unwrap_or(true) {
+            return sid;
+        }
+        self.fallback_spatial_sid(i)
+    }
+
+    /// Recovers the innermost enclosing `SpatialTree::entries` scope for an offscreen node whose
+    /// `cur_node_sid` stayed `0` after `try_skip_offscreen_subtree` populated `paint.drawn[i]` in
+    /// content-local coordinates.
+    #[cold]
+    #[inline(never)]
+    fn fallback_spatial_sid(&self, i: usize) -> u16 {
+        let entries = &self.paint.spatial.entries;
+        if entries.len() <= 1
+            || !(self.paint.spatial.frame_enabled || (self.tree.built && self.tree.built_matches()))
+            || self.paint.drawn.len() != self.tree.nodes.len()
+        {
+            return 0;
+        }
+        let Some(node) = self.tree.get_node(i) else {
+            return 0;
+        };
+        if node.hidden()
+            || node.above.is_some()
+            || self
+                .paint
+                .inh_scratch
+                .get(i)
+                .is_some_and(|h| h.anchor_hidden())
+            || self.scene.presented(node.id).is_none()
+        {
+            return 0;
+        }
+        let mut cur = node.parent();
+        while let Some(p) = cur {
+            let pn = self.tree.node(p);
+            for (sid, e) in entries.iter().enumerate().skip(1).rev() {
+                if e.node_idx == p && e.node_id == pn.id {
+                    return sid as u16;
+                }
+            }
+            if pn.above.is_some() {
+                break;
+            }
+            cur = pn.parent();
+        }
+        0
+    }
+
+    #[inline(always)]
     #[doc(hidden)]
     pub fn spatial_offset_edges(&self, i: usize, r: [f32; 4]) -> [f32; 4] {
         let nodes = self.paint.spatial.nodes();
         if nodes.is_empty() {
             return r;
         }
-        let sid = self.paint.spatial.cur_sid_of(i);
+        let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return r;
         }
@@ -333,7 +385,7 @@ impl RuntimeCore {
         if nodes.is_empty() {
             return r;
         }
-        let sid = self.paint.spatial.cur_sid_of(i);
+        let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return r;
         }
@@ -348,7 +400,7 @@ impl RuntimeCore {
         if nodes.is_empty() {
             return [x0, y0];
         }
-        let sid = self.paint.spatial.cur_sid_of(i);
+        let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return [x0, y0];
         }
@@ -367,7 +419,7 @@ impl RuntimeCore {
         if nodes.is_empty() {
             return clip_pt;
         }
-        let sid = self.paint.spatial.cur_sid_of(i);
+        let sid = self.resolved_sid_of(i);
         let clip_sid = if include_self {
             let owned = self.paint.spatial.scroll_scope_owned_by(i);
             if owned != 0 { owned } else { sid }
@@ -417,7 +469,7 @@ impl RuntimeCore {
         if nodes.is_empty() {
             return None;
         }
-        let sid = self.paint.spatial.cur_sid_of(i);
+        let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return None;
         }
@@ -441,7 +493,7 @@ impl RuntimeCore {
             return None;
         }
         let &i = self.tree.node_index.get(&id)?;
-        let sid = self.paint.spatial.cur_sid_of(i);
+        let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return None;
         }

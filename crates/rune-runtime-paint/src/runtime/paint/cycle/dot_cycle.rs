@@ -435,7 +435,7 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
         let own_mask_or_fold = self.paint.row_mask_at(p.i) >= 0.0
             || self.scene.presented(node_id).is_some_and(|pr| !pr.mask.is_none());
         let fade_origin = p.pcold.paint_fade_origin;
-        let ca_base_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !spec.held(self.reduced_motion)
+        let ca_base_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !self.paint.spatial.has_open() && !spec.held(self.reduced_motion)
             && self.frame.live.visible() && self.time_scale > 0.0 && node_time_scale > 0.0 && self.paint.srgb_blend
             && !self.paint.is_capturing_retained() && !self.paint.has_manual_retained_layers() && self.motion.flying.is_empty() && self.motion.flights().is_empty()
             && !self.subtree_exiting(p.i) && self.modal_member(p.i)

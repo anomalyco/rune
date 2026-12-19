@@ -345,7 +345,13 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         for (new_idx, &old_idx) in live_order.iter().enumerate() {
             let old = &self.tree.nodes[old_idx];
             let new_parent = if new_idx == 0 { None } else { old.parent().and_then(|p| old_to_new.get(&p).copied()) };
-            let drawn = self.paint.drawn.get(old_idx).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0);
+            let drawn = self
+                .paint
+                .drawn
+                .get(old_idx)
+                .copied()
+                .filter(|d| d[2] > 0.0 || d[3] > 0.0)
+                .map(|d| self.spatial_offset_xywh(old_idx, d));
             let rect = drawn.unwrap_or_else(|| {
                 let ot = self.node_target(old_idx);
                 [ot[0], ot[1], (ot[2] - ot[0]).max(0.0), (ot[3] - ot[1]).max(0.0)]
