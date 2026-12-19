@@ -182,21 +182,36 @@ impl Drop for PulseSink {
     }
 }
 
-pub(super) fn open(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, String> {
-    let api = pulse_fns()?;
-    PulseSink::open_with_api(api, spec).map(|sink| Box::new(sink) as Box<dyn SinkDevice>)
+pub(super) fn open_with_code(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, (i32, String)> {
+    let api = pulse_fns().map_err(|msg| (0, msg))?;
+    PulseSink::open_with_api_code(api, spec).map(|sink| Box::new(sink) as Box<dyn SinkDevice>)
 }
 
 impl PulseSink {
+    #[cfg(test)]
     pub(super) fn open_with_api(api: PulseFns, spec: &ValidatedSpec) -> Result<Self, String> {
+        Self::open_with_api_code(api, spec).map_err(|(_, msg)| msg)
+    }
+
+    pub(super) fn open_with_api_code(
+        api: PulseFns,
+        spec: &ValidatedSpec,
+    ) -> Result<Self, (i32, String)> {
         let app = sanitize_c_string(&spec.app_name, "Rune");
         let stream = sanitize_c_string(&spec.stream_name, "Audio");
+        let dev_cstr = crate::audio::output_devices::pulse_sink_param(spec.device_id.as_deref())
+            .map(|id| sanitize_c_string(&id, "default"));
+        let dev_ptr = dev_cstr.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         let ss = PaSampleSpec {
             format: pa_format(spec.format),
             rate: spec.sample_rate,
             channels: spec.channels as u8,
         };
-        let attr = buffer_attr_with_latency(spec.sample_rate, spec.frame_bytes, spec.target_latency_ms(TARGET_LATENCY_MS));
+        let attr = buffer_attr_with_latency(
+            spec.sample_rate,
+            spec.frame_bytes,
+            spec.target_latency_ms(TARGET_LATENCY_MS),
+        );
         let mut err: c_int = 0;
         // SAFETY: all pointers are either NULL or valid for the duration of `pa_simple_new`.
         let handle = unsafe {
@@ -204,7 +219,7 @@ impl PulseSink {
                 std::ptr::null(),
                 app.as_ptr(),
                 PA_STREAM_PLAYBACK,
-                std::ptr::null(),
+                dev_ptr,
                 stream.as_ptr(),
                 &ss,
                 std::ptr::null(),
@@ -213,7 +228,7 @@ impl PulseSink {
             )
         };
         if handle.is_null() {
-            return Err(pa_error(api, err));
+            return Err((err, pa_error(api, err)));
         }
         Ok(Self {
             api,

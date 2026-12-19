@@ -251,6 +251,7 @@ impl Native {
             generation: self.seeks.current().0,
             looping: c.looping,
             sound: (!c.muted).then_some(c.volume),
+            output_device: c.output_device.clone(),
             notify: Box::new(move || {
                 let Some(shared) = weak.upgrade() else { return };
                 match shared.kind {
@@ -368,9 +369,13 @@ impl Native {
             // had just opened and deselected the audio stream, which reads from the clip's
             // start when it's selected again.
             let sound = if self.facts.is_some() { self.sounding(c).then_some(c.volume) } else { inbox.sound };
-            if inbox.looping != c.looping || inbox.sound != sound {
+            if inbox.looping != c.looping
+                || inbox.sound != sound
+                || inbox.output_device != c.output_device
+            {
                 inbox.looping = c.looping;
                 inbox.sound = sound;
+                inbox.output_device = c.output_device.clone();
                 drop(inbox);
                 pipe.poke();
             }

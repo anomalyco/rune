@@ -861,11 +861,13 @@ pub use rune_media_surface::{
 pub use rune_media_av::{
     AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
     AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
-    AudioInputStream, AudioLoopBounds, AudioMixerOutput, AudioOutput, AudioOutputError,
+    AudioInputStream, AudioLoopBounds, AudioMixerOutput, AudioOutput, AudioOutputDevice,
+    AudioOutputError,
     AudioOutputSpec, AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback,
     AudioRenderInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
     CallbackPcmSource, ClockError, ClockMode, DEFAULT_FALLBACK_GOP_WINDOW,
-    DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket, DecodedThumbnail, FakeMicrophone,
+    DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket, DecodedThumbnail, FakeAudioDevices,
+    FakeMicrophone,
     FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest, FrameRingCache,
     GopBatch, GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession, GopIndex,
     GopRange, KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaInfo, MediaRequest, MediaSource,
@@ -885,7 +887,7 @@ pub use rune_media_av::{
     VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState, WarmupPlan, WaveformBin,
     WaveformBuilder, WaveformConfig, WaveformError, WaveformJob, WaveformLevel, WaveformMipmap,
     WaveformProgress, WaveformState, WindowStreamConfig, list_audio_input_devices,
-    list_audio_input_devices_async,
+    list_audio_input_devices_async, list_audio_output_devices, list_audio_output_devices_async,
     plan_gop_batches, probe_media, resolve_thumbnail_layout, step_shuttle,
 };
 #[cfg(feature = "full-runtime")]

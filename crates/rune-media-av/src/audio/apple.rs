@@ -64,6 +64,8 @@ pub(super) enum RebindReason {
     InterruptionEnded = 3,
     #[cfg(target_os = "ios")]
     MediaServicesReset = 4,
+    #[cfg(target_os = "macos")]
+    DeviceDisconnected = 5,
 }
 
 fn rebind_message(code: u8) -> Option<&'static str> {
@@ -76,6 +78,8 @@ fn rebind_message(code: u8) -> Option<&'static str> {
         3 => Some("iOS audio session interruption ended"),
         #[cfg(target_os = "ios")]
         4 => Some("iOS media services were reset"),
+        #[cfg(target_os = "macos")]
+        5 => Some("audio output device disconnected"),
         _ => None,
     }
 }
@@ -757,6 +761,12 @@ pub(super) fn open_audio_queue(
         started: false,
         staging: None,
     };
+
+    #[cfg(target_os = "macos")]
+    if let Some(uid) = spec.device_id.as_deref() {
+        // SAFETY: `sink.queue` is a live `AudioQueueRef` created above and owned by `sink`.
+        unsafe { super::coreaudio_hal::bind_output_queue_device(sink.queue, uid)? };
+    }
 
     for _ in 0..plan.buffer_count {
         let mut buf: *mut AudioQueueBuffer = std::ptr::null_mut();

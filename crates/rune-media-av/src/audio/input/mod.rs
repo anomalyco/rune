@@ -15,9 +15,9 @@ mod devices;
 mod error;
 mod feeder;
 #[cfg(target_os = "linux")]
-mod linux;
+pub(super) mod linux;
 #[cfg(any(target_os = "linux", test))]
-mod linux_sources;
+pub(super) mod linux_sources;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 mod ring;
@@ -32,7 +32,7 @@ mod unsupported;
 #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")), allow(dead_code))]
 mod web;
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
-mod windows;
+pub(super) mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
@@ -57,8 +57,7 @@ use crate::recorder::{Level, Meter};
 use crate::video::WakerSlot;
 pub use config::AudioInputConfig;
 use config::ValidatedInputConfig;
-#[cfg(test)]
-use devices::normalize_input_devices;
+pub(super) use devices::{clean_device_string, normalize_input_devices};
 pub use devices::{AudioInputDevice, list_audio_input_devices, list_audio_input_devices_async};
 pub use error::{AudioInputError, AudioInputState};
 pub use feeder::AudioInputFeeder;

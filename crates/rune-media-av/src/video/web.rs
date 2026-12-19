@@ -20,6 +20,8 @@ mod tracks;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::element::WebElement;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
+pub(super) use self::element::supports_sink_id;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::host::DomMediaHost;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::state::{

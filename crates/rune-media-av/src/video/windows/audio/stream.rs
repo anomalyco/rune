@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use crate::win_com::wasapi::{
     IAudioClient, IAudioClock, IAudioRenderClient, IAudioStreamVolume, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, NotificationHandler, notification_client,
+    IMMDeviceEnumerator, IMMEndpoint, IMMNotificationClient, NotificationHandler,
+    notification_client,
 };
-use crate::win_com::{ComResult, HResult, hr_message, pwstr_to_string_and_free};
+use crate::win_com::{ComResult, DxWrapper, HResult, hr_message, pwstr_to_string_and_free, wide_nul};
 use rune_win32::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use rune_win32::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, eConsole,
@@ -120,6 +121,7 @@ fn device_id_string(device: &IMMDevice) -> Option<String> {
 /// default render endpoint (`eConsole` or `eMultimedia`) and flags `endpoint_available` on device
 /// arrival/activation while the worker is disconnected. Allocates nothing after construction.
 struct DefaultDeviceNotifier {
+    follow_default: bool,
     default_changed: Arc<AtomicBool>,
     endpoint_available: Arc<AtomicBool>,
     disconnected: Arc<AtomicBool>,
@@ -152,6 +154,9 @@ impl NotificationHandler for DefaultDeviceNotifier {
     }
 
     fn on_default_device_changed(&self, flow: EDataFlow, role: ERole) {
+        if !self.follow_default {
+            return;
+        }
         if flow == eRender && (role == eConsole || role == eMultimedia) {
             self.default_changed.store(true, Ordering::Release);
             self.endpoint_available.store(true, Ordering::Release);
@@ -171,13 +176,14 @@ pub(super) struct DeviceMonitor {
 }
 
 impl DeviceMonitor {
-    pub(super) fn new(wake: Arc<OwnedEvent>) -> Result<Self, String> {
+    pub(super) fn new(wake: Arc<OwnedEvent>, follow_default: bool) -> Result<Self, String> {
         // SAFETY: Called on the MTA sound worker thread while `ComGuard` is live.
         let enumerator = unsafe { IMMDeviceEnumerator::create() }.map_err(hr_message)?;
         let default_changed = Arc::new(AtomicBool::new(false));
         let endpoint_available = Arc::new(AtomicBool::new(false));
         let disconnected = Arc::new(AtomicBool::new(false));
         let notifier_obj = notification_client(DefaultDeviceNotifier {
+            follow_default,
             default_changed: default_changed.clone(),
             endpoint_available: endpoint_available.clone(),
             disconnected: disconnected.clone(),
@@ -235,8 +241,41 @@ impl DeviceMonitor {
         }
     }
 
-    pub(super) fn open_stream(&self, sound: Sound) -> Result<Stream, OpenError> {
-        let device = self.default_endpoint()?;
+    fn target_endpoint(&self, device_id: Option<&str>) -> Result<IMMDevice, OpenError> {
+        let Some(id) = device_id else {
+            return self.default_endpoint();
+        };
+        let wide = wide_nul(id);
+        // SAFETY: `self.enumerator` is a live COM enumerator on this MTA thread.
+        unsafe {
+            let device = self.enumerator.GetDevice(wide.as_ptr()).map_err(|err| {
+                OpenError::from_hr_with_message(err, format!("audio output device '{id}' not found"))
+            })?;
+            if let Ok(endpoint) = device.cast::<IMMEndpoint>()
+                && endpoint.GetDataFlow().ok() != Some(eRender)
+            {
+                return Err(OpenError::other(format!(
+                    "device '{id}' is not an audio output endpoint"
+                )));
+            }
+            if let Ok(state) = device.GetState()
+                && state != DEVICE_STATE_ACTIVE
+            {
+                return Err(OpenError {
+                    kind: WasapiErrorKind::EndpointNotFound,
+                    message: format!("audio output device '{id}' is not active"),
+                });
+            }
+            Ok(device)
+        }
+    }
+
+    pub(super) fn open_stream(
+        &self,
+        sound: Sound,
+        device_id: Option<&str>,
+    ) -> Result<Stream, OpenError> {
+        let device = self.target_endpoint(device_id)?;
         Stream::from_device(&device, sound)
     }
 }

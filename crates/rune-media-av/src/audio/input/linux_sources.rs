@@ -12,7 +12,7 @@ use super::{AudioInputDevice, AudioInputError};
 pub(super) const PA_INVALID_INDEX: u32 = u32::MAX;
 
 /// `PA_ERR_NOENTITY` (`pulse/def.h` / `pulse/error.h`): requested source/entity does not exist.
-pub(super) const PA_ERR_NOENTITY: i32 = 5;
+pub(in crate::audio) const PA_ERR_NOENTITY: i32 = 5;
 
 /// Snapshot of one PulseAudio / PipeWire `pa_source_info` entry extracted from introspection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,10 +46,10 @@ pub(super) struct PulseQuery {
 
 /// Snapshot of one ALSA `snd_device_name_hint` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AlsaHintRecord {
-    pub(super) name: String,
-    pub(super) description: Option<String>,
-    pub(super) ioid: Option<String>,
+pub(in crate::audio) struct AlsaHintRecord {
+    pub(in crate::audio) name: String,
+    pub(in crate::audio) description: Option<String>,
+    pub(in crate::audio) ioid: Option<String>,
 }
 
 /// Failure details returned by `open_pulse` so callers can distinguish missing explicit devices

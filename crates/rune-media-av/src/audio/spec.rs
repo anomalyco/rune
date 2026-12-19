@@ -23,6 +23,7 @@ use std::time::Duration;
 /// low-latency clocked procedural audio.
 #[derive(Clone)]
 pub struct AudioOutputSpec {
+    device_id: Option<String>,
     format: SampleFormat,
     sample_rate: u32,
     channels: u16,
@@ -40,6 +41,7 @@ pub struct AudioOutputSpec {
 impl fmt::Debug for AudioOutputSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AudioOutputSpec")
+            .field("device_id", &self.device_id)
             .field("format", &self.format)
             .field("sample_rate", &self.sample_rate)
             .field("channels", &self.channels)
@@ -61,6 +63,7 @@ impl AudioOutputSpec {
     /// interleaved channel count (`1..=8`).
     pub fn new(format: SampleFormat, sample_rate: u32, channels: u16) -> Self {
         Self {
+            device_id: None,
             format,
             sample_rate,
             channels,
@@ -74,6 +77,21 @@ impl AudioOutputSpec {
             render: None,
             waker: None,
         }
+    }
+
+    /// Selects a specific output device by [`AudioOutputDevice::id`](super::AudioOutputDevice::id).
+    /// Empty or whitespace-only IDs fall back to the system default output and transparently
+    /// rebind when the default changes.
+    ///
+    /// Opening a missing or inactive explicit device returns
+    /// [`AudioOutputError::DeviceNotFound`](super::AudioOutputError::DeviceNotFound). If a pinned
+    /// output disconnects while open, the stream emits
+    /// [`AudioEvent::DeviceLost`](super::AudioEvent::DeviceLost) instead of silently switching to
+    /// the system default.
+    pub fn device_id(mut self, id: impl Into<String>) -> Self {
+        let cleaned = super::input::clean_device_string(&id.into());
+        self.device_id = (!cleaned.is_empty()).then_some(cleaned);
+        self
     }
 
     /// Sets the push-mode ring-buffer duration. Clamped to `100 ms..=10 s` and capped at 16 MiB.
@@ -178,6 +196,7 @@ impl AudioOutputSpec {
             bounded_capacity_frames(self.sample_rate, frame_bytes, self.buffer_duration)
         };
         Ok(ValidatedSpec {
+            device_id: self.device_id,
             format: self.format,
             sample_rate: self.sample_rate,
             channels: self.channels,
@@ -215,6 +234,7 @@ fn resolve_target_latency_ms(
 #[allow(dead_code)] // Platform backends read the subset of fields they support.
 #[derive(Clone)]
 pub(crate) struct ReopenSpec {
+    pub(crate) device_id: Option<String>,
     pub(crate) format: SampleFormat,
     pub(crate) sample_rate: u32,
     pub(crate) channels: u16,
@@ -235,6 +255,7 @@ impl ReopenSpec {
     pub(crate) fn to_backend_spec(&self) -> ValidatedSpec {
         let frame_bytes = self.format.bytes_per_sample() * usize::from(self.channels);
         ValidatedSpec {
+            device_id: self.device_id.clone(),
             format: self.format,
             sample_rate: self.sample_rate,
             channels: self.channels,
@@ -257,6 +278,7 @@ impl ReopenSpec {
 /// [`SinkDevice`] constructors.
 #[allow(dead_code)] // Fields like `app_name` and `stream_name` are read by platform backends.
 pub(crate) struct ValidatedSpec {
+    pub(crate) device_id: Option<String>,
     pub(crate) format: SampleFormat,
     pub(crate) sample_rate: u32,
     pub(crate) channels: u16,
@@ -276,6 +298,7 @@ pub(crate) struct ValidatedSpec {
 impl ValidatedSpec {
     pub(crate) fn reopen_spec(&self) -> ReopenSpec {
         ReopenSpec {
+            device_id: self.device_id.clone(),
             format: self.format,
             sample_rate: self.sample_rate,
             channels: self.channels,

@@ -506,6 +506,38 @@ pub(super) fn set_playback_rate(media: &web_sys::HtmlMediaElement, rate: f32) {
     }
 }
 
+pub(super) fn set_sink_id(media: &web_sys::HtmlMediaElement, sink_id: &str) {
+    let Some(func) = js_sys::Reflect::get(media.as_ref(), &JsValue::from_str("setSinkId"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+    else {
+        return;
+    };
+    if let Ok(result) = func.call1(media.as_ref(), &JsValue::from_str(sink_id))
+        && let Ok(promise) = result.dyn_into::<js_sys::Promise>()
+    {
+        rune_core::web_promise::spawn_local(async move {
+            match rune_core::web_promise::JsFuture::from(promise).await {
+                Ok(_) | Err(_) => {}
+            }
+        });
+    }
+}
+
+pub(in crate::video) fn supports_sink_id() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(ctor) = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("HTMLMediaElement"))
+    else {
+        return false;
+    };
+    let Ok(proto) = js_sys::Reflect::get(&ctor, &JsValue::from_str("prototype")) else {
+        return false;
+    };
+    js_sys::Reflect::get(&proto, &JsValue::from_str("setSinkId")).is_ok_and(|v| v.is_function())
+}
+
 #[cfg(feature = "web-video")]
 fn has_rvfc(video: &web_sys::HtmlVideoElement) -> bool {
     js_sys::Reflect::get(

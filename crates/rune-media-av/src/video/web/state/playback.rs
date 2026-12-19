@@ -300,6 +300,7 @@ pub(in crate::video::web) trait WebMediaHost {
     fn meta(&self, kind: Kind) -> Option<Meta>;
     fn set_muted(&mut self, muted: bool);
     fn set_volume(&mut self, volume: f32);
+    fn set_output_device(&mut self, _uid: Option<&str>) {}
     fn seek_to(&mut self, at: f64, exact: bool);
     fn set_rate(&mut self, rate: f32);
     fn restart(&mut self, rate: f32);
@@ -322,7 +323,8 @@ pub(in crate::video::web) trait WebMediaHost {
 fn carry_effects(c: &mut Control, host: &mut impl WebMediaHost, effects: rune_core::machine::Effects<Effect>) {
     for effect in effects {
         match effect {
-            Effect::AskPoster(..) | Effect::ShowPoster | Effect::Orient | Effect::SetOutputDevice => {}
+            Effect::AskPoster(..) | Effect::ShowPoster | Effect::Orient => {}
+            Effect::SetOutputDevice => host.set_output_device(c.output_device.as_deref()),
             Effect::MakePlayer => {}
             Effect::DropPlayer => host.drop_element(),
             Effect::ReadFacts => {

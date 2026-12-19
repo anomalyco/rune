@@ -120,6 +120,13 @@ impl IMMDevice {
         unsafe { (self.vtbl().GetId)(self.as_raw(), &mut out) }.ok()?;
         Ok(out)
     }
+
+    pub(crate) unsafe fn GetState(&self) -> ComResult<DEVICE_STATE> {
+        let mut out = 0;
+        // SAFETY: Caller guarantees `self` is a valid live `IMMDevice` COM pointer.
+        unsafe { (self.vtbl().GetState)(self.as_raw(), &mut out) }.ok()?;
+        Ok(out)
+    }
 }
 
 impl IMMDeviceCollection {

@@ -28,7 +28,21 @@ pub(in crate::audio) const IS_SUPPORTED: bool = true;
 /// Opens the best available Linux audio output sink for `spec`: PulseAudio first, then ALSA.
 pub(in crate::audio) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
     let validated = spec.to_backend_spec();
-    let device = open_with(&validated, pulse::open, alsa::open)?;
+    let device = match pulse::open_with_code(&validated) {
+        Ok(device) => device,
+        Err((pulse_code, pulse_err)) => match alsa::open_with_code(&validated) {
+            Ok(device) => device,
+            Err((alsa_not_found, alsa_err)) => {
+                return Err(super::output_devices::classify_linux_open_failure(
+                    spec.device_id.as_deref(),
+                    pulse_code,
+                    &pulse_err,
+                    alsa_not_found,
+                    &alsa_err,
+                ));
+            }
+        },
+    };
     Ok(OpenedSink {
         device,
         sample_rate: spec.sample_rate,
@@ -36,6 +50,7 @@ pub(in crate::audio) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutpu
     })
 }
 
+#[cfg(test)]
 pub(super) fn open_with(
     spec: &ValidatedSpec,
     try_pulse: impl FnOnce(&ValidatedSpec) -> Result<Box<dyn SinkDevice>, String>,
