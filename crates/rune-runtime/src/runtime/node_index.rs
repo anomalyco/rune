@@ -66,14 +66,15 @@ impl NodeIndex {
     }
 
     /// Removes `id` from `slots` or `overflow`, returning its previous index if present.
+    /// Leaves `synced_len` intact when `id` is absent.
     #[doc(hidden)] pub fn remove(&mut self, id: &NodeId) -> Option<usize> {
-        self.synced_len = None;
         let at = id.0 as usize & self.slots.len().wrapping_sub(1);
         let slot = self.slots.get_mut(at)?;
         if slot.1 != usize::MAX && slot.0 == *id {
             let prev = slot.1;
             *slot = (NodeId(0), usize::MAX);
             self.len -= 1;
+            self.synced_len = None;
             return Some(prev);
         }
         if self.overflow.is_empty() {
@@ -81,6 +82,7 @@ impl NodeIndex {
         }
         let prev = self.overflow.remove(id)?;
         self.len -= 1;
+        self.synced_len = None;
         Some(prev)
     }
 
@@ -316,9 +318,17 @@ mod tests {
         idx.insert(NodeId(1), 0);
         idx.insert(NodeId(5), 1);
         idx.insert(NodeId(9), 2);
+        idx.set_pending_scan_flags(SCAN_TRAILING);
         idx.mark_synced(3);
         assert!(idx.is_synced_len(3));
         assert_eq!(idx.overflow.len(), 2);
+
+        // Removing an absent key (empty slot or colliding slot/overflow miss) preserves `synced_len`.
+        assert_eq!(idx.remove(&NodeId(99)), None);
+        assert_eq!(idx.remove(&NodeId(13)), None);
+        assert!(idx.is_synced_len(3));
+        assert_eq!(idx.committed_scan_flags_if_synced(3), Some(SCAN_VALID | SCAN_TRAILING));
+        assert_eq!(idx.len(), 3);
 
         // Removing the direct-slot occupant invalidates `synced_len` and leaves overflow live.
         assert_eq!(idx.remove(&NodeId(1)), Some(0));
@@ -340,9 +350,17 @@ mod tests {
         assert_eq!(idx.remove(&NodeId(5)), Some(10));
         assert_eq!(idx.get(&NodeId(5)), None);
         assert_eq!(idx.len(), 1);
+
+        // Removing the remaining overflow key invalidates `synced_len`; misses on empty overflow do not.
+        idx.mark_synced(1);
+        assert!(idx.is_synced_len(1));
         assert_eq!(idx.remove(&NodeId(9)), Some(2));
+        assert!(!idx.is_synced_len(1));
+        assert!(!idx.is_synced_len(0));
         assert_eq!(idx.len(), 0);
+        idx.mark_synced(0);
         assert_eq!(idx.remove(&NodeId(99)), None);
+        assert!(idx.is_synced_len(0));
     }
 
     #[test]
