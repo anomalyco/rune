@@ -39,7 +39,7 @@ pub enum StructuralOp {
         id: RetainedLayerId,
         new_index: usize,
     },
-    /// Replace a layer's hit-test regions and bump its layer generation.
+    /// Replace a layer's hit-test regions (preserving or updating its layer generation).
     ReplaceHitRegions {
         id: RetainedLayerId,
         generation: TargetGeneration,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rune_motion::Vec2;
-use rune_core::fx::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::latch::used;
 use super::{CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PresentBridge};
@@ -106,6 +106,26 @@ impl PresentBridge {
         *entry = entry.next();
         if entry.0 == 0 {
             *entry = TargetGeneration(1);
+        }
+    }
+
+    pub(super) fn bump_removed_target_generations(&mut self, old: &[HitRegion], next: &[HitRegion]) {
+        if old.is_empty() {
+            return;
+        }
+        if next.len() <= 16 {
+            for r in old {
+                if !next.iter().any(|n| n.target == r.target) {
+                    self.bump_target_generation(r.target);
+                }
+            }
+        } else {
+            let live: FxHashSet<TargetId> = next.iter().map(|n| n.target).collect();
+            for r in old {
+                if !live.contains(&r.target) {
+                    self.bump_target_generation(r.target);
+                }
+            }
         }
     }
 
@@ -373,6 +393,11 @@ impl PresentBridge {
                 &self.capture_pool.scratch_hit_regions,
                 old.as_ref().map(|m| &m.hit_regions),
             );
+            if let Some(prev) = &old
+                && prev.hit_regions != hit_regions
+            {
+                self.bump_removed_target_generations(&prev.hit_regions, &hit_regions);
+            }
             let resource_fences = Self::shared_resource_fences(
                 core::mem::take(&mut spec.resource_fences),
                 old.as_ref().map(|m| &m.resource_fences),

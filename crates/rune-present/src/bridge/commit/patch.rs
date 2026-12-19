@@ -185,16 +185,21 @@ impl PresentBridge {
                     ops_added = true;
                 }
                 if &*meta.hit_regions != self.capture_pool.scratch_hit_regions.as_slice() {
-                    let generation = self.layer_generation_for(spec.id, true);
+                    // Keep the live layer's generation intact while replacing hit regions in
+                    // place so an in-flight unconfirmed frame does not reject unchanged targets
+                    // in the previously confirmed PresentedFrame (`StaleLayerGeneration`).
+                    // Removed targets are unregistered from `TargetRegistry::live_targets` and
+                    // bumped individually so reusing a TargetId cannot match stale frames.
+                    let generation = meta.generation;
                     let shared =
                         Self::shared_hit_regions(&self.capture_pool.scratch_hit_regions, None);
+                    self.bump_removed_target_generations(&meta.hit_regions, &shared);
                     patch = patch.with_structural(StructuralOp::ReplaceHitRegions {
                         id: spec.id,
                         generation,
                         hit_regions: Arc::clone(&shared),
                     });
                     meta.hit_regions = shared;
-                    meta.generation = generation;
                     ops_added = true;
                 }
                 if meta.translation.x.to_bits() != spec.translation.x.to_bits()

@@ -459,3 +459,128 @@ fn commit_captures_retains_frame_captures_and_scratch_vec_capacities_across_comm
     assert_eq!(bridge.capture_pool.scratch_live_ids.capacity(), 0);
     assert_eq!(bridge.capture_pool.scratch_next_order.capacity(), 0);
 }
+
+#[test]
+fn replace_hit_regions_keeps_live_layer_generation_and_rejects_removed_or_recycled_targets() {
+    use crate::query::{HitOutcome, HitQuery, HitRejectReason};
+    use crate::types::TargetGeneration;
+
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, rune_core::time::now());
+    let layer_id = RetainedLayerId(1);
+    let root_node = NodeId(1);
+    let t_keep = TargetId(10);
+    let t_drop = TargetId(20);
+    let t_add = TargetId(30);
+
+    let push_layer =
+        |bridge: &mut PresentBridge, targets: &[(TargetId, PresentRect)], hash: u64| {
+            let mut bindings = Vec::with_capacity(targets.len());
+            for &(tid, rect) in targets {
+                let generation = bridge.target_generation_for(tid);
+                bindings.push(RetainedTargetBinding {
+                    target: tid,
+                    generation,
+                    node_id: NodeId(tid.0),
+                    local_rect: rect,
+                });
+            }
+            let content = RetainedLayerContent {
+                layer_id,
+                root_node,
+                key: bridge.alloc_content_key(),
+                base_bounds: vp,
+                base_clip: vp,
+                base_scroll_offset: Vec2::ZERO,
+                dpi_scale: 1.0,
+                z_slot: 0,
+                surface_slot: 0,
+                hit_slot: 0,
+                wheel_slot: 0,
+                help_slot: 0,
+                drop_slot: 0,
+                overlay_slot: 0,
+                instances: Arc::new(Vec::new()),
+                marks: None,
+                targets: bindings,
+                wheel_targets: Vec::new(),
+                help_targets: Vec::new(),
+                overlay_local_rects: Vec::new(),
+                overlay_occluders: Vec::new(),
+                occluders_overflowed: false,
+                glyph_pages_mask: 0,
+                painted_coverage: PaintedCoverage::default(),
+                virtual_window: None,
+                scroll_chrome: None,
+                content_hash: hash,
+            };
+            bridge.frame_captures.push(CapturedLayer::Eligible {
+                spec: Box::new(RetainedLayerSpec::new(layer_id)),
+                content: Box::new(content),
+            });
+        };
+
+    // Frame 1: live layer with `t_keep` and `t_drop`, confirmed on scanout.
+    push_layer(
+        &mut bridge,
+        &[
+            (t_keep, PresentRect::new(10.0, 10.0, 120.0, 24.0)),
+            (t_drop, PresentRect::new(10.0, 44.0, 120.0, 24.0)),
+        ],
+        1,
+    );
+    let f1 = bridge.commit_captures(vp, 1.0, 0.010).expect("f1");
+    assert!(bridge.confirm_presented(f1.frame_id, 0.010));
+
+    // Frame 2: `t_keep` stays live, `t_drop` is removed, `t_add` is inserted.
+    // Leave Frame 2 `Submitted` (unconfirmed, in flight on GPU).
+    push_layer(
+        &mut bridge,
+        &[
+            (t_keep, PresentRect::new(10.0, 10.0, 120.0, 24.0)),
+            (t_add, PresentRect::new(10.0, 78.0, 120.0, 24.0)),
+        ],
+        2,
+    );
+    let f2 = bridge.commit_captures(vp, 1.0, 0.020).expect("f2");
+    assert_ne!(f2.frame_id, f1.frame_id);
+
+    // Unchanged `t_keep` must still hit against confirmed `f1` (no StaleLayerGeneration blackout).
+    match bridge.hit_test_presented(&HitQuery::hover(Vec2::new(40.0, 20.0), 0.020)) {
+        HitOutcome::Hit(hit) => {
+            assert_eq!(hit.target, t_keep);
+            assert_eq!(hit.frame_id, f1.frame_id);
+        }
+        other => panic!("expected Hit on unchanged live target t_keep, got {other:?}"),
+    }
+
+    // Removed `t_drop` must still be rejected as TargetRemoved against confirmed `f1`.
+    assert_eq!(
+        bridge.hit_test_presented(&HitQuery::hover(Vec2::new(40.0, 54.0), 0.020)),
+        HitOutcome::Rejected(HitRejectReason::TargetRemoved {
+            target: t_drop,
+            expected: TargetGeneration(1),
+        })
+    );
+
+    // Frame 3: re-adding `t_drop` allocates a strictly newer TargetGeneration so a historical
+    // query targeting `f1` rejects `t_drop` with StaleTargetGeneration.
+    push_layer(
+        &mut bridge,
+        &[
+            (t_keep, PresentRect::new(10.0, 10.0, 120.0, 24.0)),
+            (t_drop, PresentRect::new(10.0, 44.0, 120.0, 24.0)),
+        ],
+        3,
+    );
+    let f3 = bridge.commit_captures(vp, 1.0, 0.030).expect("f3");
+    assert!(bridge.confirm_presented(f3.frame_id, 0.030));
+    assert_eq!(
+        bridge.hit_test_presented(&HitQuery::release(Vec2::new(40.0, 54.0), 0.012)),
+        HitOutcome::Rejected(HitRejectReason::StaleTargetGeneration {
+            target: t_drop,
+            expected: TargetGeneration(1),
+            current: TargetGeneration(2),
+        })
+    );
+}
