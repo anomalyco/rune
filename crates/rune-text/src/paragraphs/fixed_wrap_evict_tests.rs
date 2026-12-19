@@ -793,3 +793,95 @@ fn fixed_wrap_bounded_midword_defer_matches_drained_and_fails_closed() {
         }
     }
 }
+
+#[test]
+fn wide_layout_skips_exact_pair_mask_until_narrow_midword_break_needs_it() {
+    let style = TextStyle::new(13.0, 400.0).lh(17.5);
+    let mut doc = String::new();
+    let mut ranges = Vec::with_capacity(160);
+    for i in 0..160 {
+        if i > 0 {
+            doc.push('\n');
+        }
+        let s = doc.len();
+        let mut row = format!("let row_{i:06} = buffer.get(index).map(|x| x + 1);");
+        while row.len() < 63 {
+            row.push(' ');
+        }
+        doc.push_str(&row);
+        ranges.push((s, doc.len()));
+    }
+
+    let mut ts = local_text_system();
+    let pl_wide = unwrap_pl(ts.layout_text(
+        &editor_input(&doc, style, 4, true),
+        true,
+        1.333,
+        Some((1100.0 - 16.0) * 1.333),
+        Alignment::Start,
+        None,
+    ));
+    assert_eq!(pl_wide.total_visual_lines(), 160);
+    let ascii = ts.ascii_line_with(style, 1.333, true, &[]).expect("inter ascii");
+    let table = &ascii.shape_plan.as_ref().expect("shape_plan").table;
+    let bounds = table.advance_bounds().expect("advance_bounds");
+    assert!(
+        bounds.exact_masks_if_init().is_none(),
+        "wide 1100 pt layout must not initialize exact_pair_mask"
+    );
+    let heap_before = table.heap_bytes();
+
+    // Direct bounded probe at 1100 pt (single-line row) must also leave exact_pair_mask cold.
+    let cfg_wide = lazy::FixedWrapCfg::from_ascii(
+        &ascii,
+        style.family,
+        1.333,
+        Some(1100.0 * 1.333),
+        NonZeroU8::new(4).unwrap(),
+        true,
+    )
+    .expect("wide cfg");
+    let row0 = &doc[ranges[0].0..ranges[0].1];
+    assert!(cfg_wide.measure_bounded_line(&ascii, row0, None).is_none());
+    assert!(bounds.exact_masks_if_init().is_none());
+    assert_eq!(table.heap_bytes(), heap_before);
+
+    // Narrow 160 pt (inner 144 pt) mid-word-break layout lazily initializes exact_pair_mask and
+    // defers with 0-ULP parity against full shaping.
+    let mw_narrow = (160.0 - 16.0) * 1.333;
+    let pl_narrow = unwrap_pl(ts.layout_text(
+        &editor_input(&doc, style, 4, true),
+        true,
+        1.333,
+        Some(mw_narrow),
+        Alignment::Start,
+        None,
+    ));
+    assert!(!pl_narrow.piece_at(ranges[80].0).shaped, "narrow row 80 must defer");
+    assert!(
+        bounds.exact_masks_if_init().is_some(),
+        "narrow mid-word break must initialize exact_pair_mask"
+    );
+    assert_eq!(
+        table.heap_bytes(),
+        heap_before + std::mem::size_of::<[u128; 95]>(),
+        "heap_bytes must grow by the boxed exact_pair_mask (1,520 bytes) once initialized"
+    );
+    let drained = drain_clone(&pl_narrow);
+    assert_eq!(pl_narrow.total_visual_lines(), drained.total_visual_lines());
+    assert_eq!(pl_narrow.height.to_bits(), drained.height.to_bits());
+    assert_eq!(pl_narrow.width.to_bits(), drained.width.to_bits());
+
+    // 156 pt (inner 140 pt) also stays bit-for-bit aligned with drained layout.
+    let pl_156 = unwrap_pl(ts.layout_text(
+        &editor_input(&doc, style, 4, true),
+        true,
+        1.333,
+        Some((156.0 - 16.0) * 1.333),
+        Alignment::Start,
+        None,
+    ));
+    let drained_156 = drain_clone(&pl_156);
+    assert_eq!(pl_156.total_visual_lines(), drained_156.total_visual_lines());
+    assert_eq!(pl_156.height.to_bits(), drained_156.height.to_bits());
+}

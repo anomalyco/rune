@@ -87,6 +87,17 @@ impl AsciiFallbackFace {
         }
     }
 
+    pub(super) fn exact_masks<'a>(
+        &self,
+        table: &'a crate::engine::ascii_table::AsciiShapeTable,
+    ) -> Option<&'a crate::engine::ascii_table::ExactMasks> {
+        if let Some(cached) = table.advance_bounds().and_then(crate::engine::ascii_table::AdvanceBounds::exact_masks_if_init) {
+            return Some(cached);
+        }
+        let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
+        table.exact_masks(&font_ref, &self.features)
+    }
+
     pub(super) fn build_latin1(
         &self,
         plan: &AsciiShapePlan,

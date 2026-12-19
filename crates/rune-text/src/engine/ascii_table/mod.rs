@@ -27,6 +27,7 @@ use rune_font::{
 };
 
 pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
+pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub use segment::SegmentPlan;
@@ -210,6 +211,16 @@ impl AsciiShapeTable {
         self.advance_bounds.as_deref()
     }
 
+    /// Returns cached exact-advance masks, computing them lazily on first demand using `font` and
+    /// `features` so no extra font reference is held inside `AdvanceBounds`.
+    #[inline]
+    pub(crate) fn exact_masks(&self, font: &FontRef<'_>, features: &[Feature]) -> Option<&ExactMasks> {
+        let bounds = self.advance_bounds.as_deref()?;
+        Some(bounds.exact_masks.get_or_init(|| {
+            bounds_exact::build_exact_masks(font, self, features, bounds.has_pair_value2)
+        }))
+    }
+
     #[inline]
     pub fn has_any_kerning(&self) -> bool {
         self.kern_first_mask != 0 && self.kern_second_mask != 0
@@ -351,8 +362,7 @@ impl AsciiShapeTable {
             max,
             gsub_mutable_mask: 0,
             ligature_mask: 0,
-            single_exact_tail_mask: 0,
-            exact_pair_mask: None,
+            exact_masks: std::sync::OnceLock::new(),
             has_pair_value2: false,
         }));
         self
