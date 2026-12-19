@@ -284,7 +284,8 @@ fn evaluate_edge(
                     .clamp(0.0, 0.995)
             };
             let w_eff = (w_nom_px / (1.0 - offset)).min(65504.0);
-            (edge.backdrop_fill, 1.0, w_nom_px, w_eff)
+            let band_w = w_nom_px.min(w_eff * (1.0 - offset));
+            (edge.backdrop_fill, 1.0, band_w, w_eff)
         }
     };
     // Extend the interior edge of `rect` by 1 px past `clip` so fractional `band_w` keeps

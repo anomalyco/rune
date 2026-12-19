@@ -288,6 +288,18 @@ fn scrim_evaluation_matches_linear_smoothstep_and_feather_ramps() {
     let s_full = sm.evaluate(10.0, rows);
     let s_int = sm.evaluate(60.0, rows);
     assert_eq!(bytemuck::bytes_of(&s_full), bytemuck::bytes_of(&s_int));
+    let mut sm_wide = make(false, false, 10.0);
+    sm_wide.top.width_pt = 1000.0;
+    let s_cap = sm_wide.evaluate(1e-5, [0.0, 40.0, 200.0, 1200.0]);
+    let (cw, co) = unpack_fade(s_cap[0].fade);
+    assert_eq!(cw[3], 65504.0, "wide near-zero smoothstep caps w_eff at f16::MAX");
+    assert_eq!(co, [0.0; 4]);
+    let exp_band = 65504.0_f32 * min_eff;
+    assert!(
+        ((s_cap[0].clip[3] - 40.0) - exp_band).abs() < 1e-3,
+        "capped smoothstep clamps band_w to w_eff * (1 - offset)={exp_band}, got {}",
+        s_cap[0].clip[3] - 40.0
+    );
 
     // Feather ramp (width grows with min(width_pt, hidden_pt) * s).
     let fea = make(true, true, 0.0);
@@ -574,12 +586,16 @@ fn preceding_drained_retained_sibling_overlapping_band_fails_closed() {
 
 #[test]
 fn unisolated_overlapping_siblings_fail_closed_while_isolated_cards_and_stacked_rows_certify() {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum OverlapCase {
         DirectOverlap,
         TransparentWrapOverlap,
+        OverflowingPaintedParent,
+        ClippedOverflowingPaintedParent,
         DisjointStack,
         IsolatedCard,
+        WideDisjointUnderCap,
+        WideDisjointOverCap,
     }
     fn view(case: &OverlapCase, _: &mut Cx<OverlapCase>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(75)).with_scroll(ScrollConfig::vertical(
@@ -601,6 +617,27 @@ fn unisolated_overlapping_siblings_fail_closed_while_isolated_cards_and_stacked_
                     .child(el().key("a").absolute(0.0, 0.0).size(120.0, 200.0).fill(CARD_A))
                     .child(el().key("b").absolute(40.0, 40.0).size(120.0, 200.0).fill(CARD_B)),
             ),
+            OverlapCase::OverflowingPaintedParent => scroller
+                .child(
+                    el().key("card")
+                        .size(200.0, 40.0)
+                        .fill(CARD_A)
+                        .child(el().key("ia").absolute(10.0, 50.0).size(80.0, 50.0).fill(CARD_B))
+                        .child(el().key("ib").absolute(30.0, 60.0).size(80.0, 50.0).fill(HEADER_BG)),
+                )
+                .child(el().key("gap").size(200.0, 100.0))
+                .child(el().key("tail").size(200.0, 400.0).fill(CARD_A)),
+            OverlapCase::ClippedOverflowingPaintedParent => scroller
+                .child(
+                    el().key("card")
+                        .size(200.0, 40.0)
+                        .fill(CARD_A)
+                        .clip_y()
+                        .child(el().key("ia").absolute(10.0, 20.0).size(80.0, 50.0).fill(CARD_B))
+                        .child(el().key("ib").absolute(30.0, 30.0).size(80.0, 50.0).fill(HEADER_BG)),
+                )
+                .child(el().key("gap").size(200.0, 100.0))
+                .child(el().key("tail").size(200.0, 400.0).fill(CARD_A)),
             OverlapCase::DisjointStack => scroller
                 .child(el().key("a").size(200.0, 200.0).fill(CARD_A))
                 .child(el().key("b").size(200.0, 200.0).fill(CARD_B)),
@@ -611,6 +648,17 @@ fn unisolated_overlapping_siblings_fail_closed_while_isolated_cards_and_stacked_
                     .child(el().key("ia").absolute(10.0, 10.0).size(80.0, 80.0).fill(CARD_B))
                     .child(el().key("ib").absolute(30.0, 30.0).size(80.0, 80.0).fill(HEADER_BG)),
             ),
+            OverlapCase::WideDisjointUnderCap | OverlapCase::WideDisjointOverCap => {
+                // C(10, 2) = 45 <= 4096 certifies; C(92, 2) = 4186 > 4096 fails closed.
+                let n = if matches!(case, OverlapCase::WideDisjointUnderCap) { 10 } else { 92 };
+                let cols = (0..n).map(|i| {
+                    el().key(format!("c-{i}"))
+                        .absolute((i as f32) * 2.0, 0.0)
+                        .size(1.0, 400.0)
+                        .fill(CARD_A)
+                });
+                scroller.child(el().key("h").size(200.0, 400.0)).children(cols)
+            }
         };
         el().w_full().h_full().fill(BG).child(scroller.retained_layer(spec))
     }
@@ -618,13 +666,17 @@ fn unisolated_overlapping_siblings_fail_closed_while_isolated_cards_and_stacked_
     for (case, expect_ok) in [
         (OverlapCase::DirectOverlap, false),
         (OverlapCase::TransparentWrapOverlap, false),
+        (OverlapCase::OverflowingPaintedParent, false),
+        (OverlapCase::ClippedOverflowingPaintedParent, true),
         (OverlapCase::DisjointStack, true),
         (OverlapCase::IsolatedCard, true),
+        (OverlapCase::WideDisjointUnderCap, true),
+        (OverlapCase::WideDisjointOverCap, false),
     ] {
         let mut rt = Runtime::new(case, view, (240.0, 180.0), Env::new(true, 1.0));
         let _ = rt.frame(0.0);
         let certified = rt.present_layer_content(RetainedLayerId(75)).and_then(|c| c.scroll_fade).is_some();
-        assert_eq!(certified, expect_ok);
+        assert_eq!(certified, expect_ok, "{case:?}");
     }
 }
 

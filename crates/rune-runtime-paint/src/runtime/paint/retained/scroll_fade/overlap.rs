@@ -1,13 +1,16 @@
 //! Drained retained-sibling backdrop hazard checks and unisolated scrolling sibling-overlap
 //! certification for root 1D vertical `.scroll_fade(...)` on the `PoseOnly` fast path.
 //!
-//! Full paint isolates every descendant satisfying `check_soft_fade_isolate_cold`
-//! (`build/layers/cold.rs:493-500`: `!defers_to_sticky && (paints >= 2 || (paints == 1 && has_child))`)
-//! into its own `Kind::Layer` so overlapping primitives inside that card fade once as a group,
-//! matching our single-pass scrim algebraically (`f * C + (1 - f * a_c) * B`). Transparent
-//! containers (`paints == 0`) or containers deferring to a vertical sticky descendant do not
-//! isolate, so two overlapping fade units inside them would fade individually and bleed through
-//! each other in full paint; this module detects and rejects those overlaps via a vertical sweep.
+//! Full paint isolates every visible descendant satisfying `check_soft_fade_isolate_cold`
+//! (`build/layers/cold.rs:493-500`: `!defers_to_sticky && in_fade(...) && (paints >= 2 ||
+//! (paints == 1 && has_child))`) into its own `Kind::Layer` so overlapping primitives inside that
+//! card fade once as a group, matching our single-pass scrim algebraically
+//! (`f * C + (1 - f * a_c) * B`). Transparent containers (`paints == 0`), containers deferring to
+//! a vertical sticky descendant, or painted parents whose emitted bounds overflow their own rect
+//! (so a child can enter a fade band while `in_fade` is `false` on the parent) do not reliably
+//! isolate, so overlapping fade units inside them would bleed through each other in full paint;
+//! this module collapses only self-contained candidates in `O(N)` and rejects overlaps (or sweeps
+//! exceeding [`MAX_OVERLAP_PAIR_CHECKS`]) via a bounded `O(N log N)` vertical sweep.
 
 #![forbid(unsafe_code)]
 #[allow(unused_imports)]
@@ -130,6 +133,24 @@ fn node_paint_bounds_px(rt: &RuntimeCore, j: usize, s: f32) -> Result<Option<[f3
     Ok((out[2] > out[0] && out[3] > out[1]).then_some(out))
 }
 
+/// Upper bound on active-pair comparisons in the vertical overlap sweep so wide horizontally
+/// disjoint sets stay strictly `O(N log N)` on capture close, failing closed once exceeded.
+const MAX_OVERLAP_PAIR_CHECKS: usize = 4096;
+
+fn node_box_px(rt: &RuntimeCore, j: usize, s: f32) -> Result<[f32; 4], ()> {
+    let d = rt.paint.drawn.get(j).copied().ok_or(())?;
+    if !all_finite(d) {
+        return Err(());
+    }
+    let box_px = [
+        d[0] * s,
+        d[1] * s,
+        (d[0] + d[2].max(0.0)) * s,
+        (d[1] + d[3].max(0.0)) * s,
+    ];
+    all_finite(box_px).then_some(box_px).ok_or(())
+}
+
 fn node_child_clip_px(
     rt: &RuntimeCore,
     j: usize,
@@ -141,16 +162,7 @@ fn node_child_clip_px(
     if !clips && !dn.collapsing() {
         return Ok(None);
     }
-    let d = rt.paint.drawn.get(j).copied().ok_or(())?;
-    let box_px = [
-        d[0] * s,
-        d[1] * s,
-        (d[0] + d[2].max(0.0)) * s,
-        (d[1] + d[3].max(0.0)) * s,
-    ];
-    if !all_finite(box_px) {
-        return Err(());
-    }
+    let box_px = node_box_px(rt, j, s)?;
     Ok(Some(if clips {
         dn.child_clip_axes().intersect(cur_clip, box_px)
     } else {
@@ -168,52 +180,54 @@ fn node_own_fade_paints(rt: &RuntimeCore, j: usize) -> (usize, bool) {
     (rt.live_own_paints(j, group) + usize::from(retreating), retreating)
 }
 
-fn isolated_subtree_bounds_px(
-    rt: &RuntimeCore,
-    root: usize,
-    root_end: usize,
-    base_clip: [f32; 4],
-    stationary: &[usize],
-    s: f32,
-) -> Result<Option<[f32; 4]>, ()> {
-    let mut bounds = None;
-    let mut clips: Vec<(usize, [f32; 4])> = Vec::new();
-    let mut k = root;
-    while k <= root_end {
-        while clips.last().is_some_and(|&(ce, _)| ce < k) {
-            clips.pop();
-        }
-        let cur = clips.last().map_or(base_clip, |&(_, c)| c);
-        let dn = &rt.tree.nodes[k];
-        let k_end = rt.tree.subtree_end(k);
-        if dn.hidden() || (k > root && stationary.contains(&k)) {
-            k = k_end + 1;
-            continue;
-        }
-        if rt.paint.seen.get(k).copied().unwrap_or(false) {
-            let (paints, retreating) = node_own_fade_paints(rt, k);
-            if retreating {
-                return Err(());
-            }
-            if paints > 0
-                && !(paints == 1 && is_transparent_only_text(rt, dn))
-                && let Some(r) = node_paint_bounds_px(rt, k, s)?
-            {
-                union_rect(&mut bounds, intersect(r, cur));
-            }
-        }
-        if k_end > k
-            && let Some(next) = node_child_clip_px(rt, k, cur, s)?
-        {
-            if next[2] <= next[0] || next[3] <= next[1] {
-                k = k_end + 1;
-                continue;
-            }
-            clips.push((k_end, next));
-        }
-        k += 1;
+struct IsoFrame {
+    end: usize,
+    parent_box: [f32; 4],
+    units_start: usize,
+    sub: Option<[f32; 4]>,
+    unresolved_multi_paint: bool,
+}
+
+/// Closes an open `soft_fade_isolate` candidate in `O(1)`. Collapses `units[frame.units_start..]`
+/// into one fade unit iff all emitted subtree paint bounds stay inside `frame.parent_box`,
+/// guaranteeing full paint's `in_fade` guard (`build/layers/cold.rs:494`) fires whenever any part
+/// of the subtree enters a fade band. Otherwise leaves children expanded and propagates (or
+/// rejects, returning `true`) any unresolved multi-paint node (`paints >= 2`).
+fn close_iso_frame(
+    frame: IsoFrame,
+    mut parent: Option<&mut IsoFrame>,
+    units: &mut Vec<[f32; 4]>,
+) -> bool {
+    if let (Some(p), Some(r)) = (parent.as_mut(), frame.sub) {
+        union_rect(&mut p.sub, r);
     }
-    Ok(bounds)
+    let contained = match frame.sub {
+        None => true,
+        Some(r) => {
+            let pb = frame.parent_box;
+            pb[2] > pb[0]
+                && pb[3] > pb[1]
+                && r[0] >= pb[0] - OVERLAP_EPS_PX
+                && r[1] >= pb[1] - OVERLAP_EPS_PX
+                && r[2] <= pb[2] + OVERLAP_EPS_PX
+                && r[3] <= pb[3] + OVERLAP_EPS_PX
+        }
+    };
+    if contained {
+        units.truncate(frame.units_start);
+        if let Some(r) = frame.sub {
+            units.push(r);
+        }
+        return false;
+    }
+    if frame.unresolved_multi_paint {
+        if let Some(p) = parent {
+            p.unresolved_multi_paint = true;
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 fn vertical_sticky_ancestors(rt: &RuntimeCore, root: usize, end: usize) -> Vec<bool> {
@@ -247,7 +261,8 @@ fn vertical_sticky_ancestors(rt: &RuntimeCore, root: usize, end: usize) -> Vec<b
 }
 
 /// Returns `true` when two scrolling fade units inside `cap.node_index` overlap without a shared
-/// `soft_fade_isolate` container (or when any painting node's bounds cannot be proven finite).
+/// `soft_fade_isolate` container, when any painting node's bounds cannot be proven finite, or when
+/// the sweep exceeds [`MAX_OVERLAP_PAIR_CHECKS`] active-pair comparisons.
 pub(super) fn has_unisolated_sibling_overlap(
     rt: &RuntimeCore,
     cap: &OpenRetainedCapture,
@@ -264,10 +279,19 @@ pub(super) fn has_unisolated_sibling_overlap(
     let defers_sticky = vertical_sticky_ancestors(rt, root, end);
     let mut units: Vec<[f32; 4]> = Vec::new();
     let mut clips: Vec<(usize, [f32; 4])> = Vec::new();
+    let mut iso_frames: Vec<IsoFrame> = Vec::new();
     let mut j = root + 1;
     while j <= end {
         while clips.last().is_some_and(|&(ce, _)| ce < j) {
             clips.pop();
+        }
+        while iso_frames.last().is_some_and(|f| f.end < j) {
+            let Some(frame) = iso_frames.pop() else {
+                break;
+            };
+            if close_iso_frame(frame, iso_frames.last_mut(), &mut units) {
+                return true;
+            }
         }
         let cur = clips.last().map_or(NO_CLIP, |&(_, c)| c);
         let dn = &rt.tree.nodes[j];
@@ -281,28 +305,41 @@ pub(super) fn has_unisolated_sibling_overlap(
         }
         let (paints, retreating) = node_own_fade_paints(rt, j);
         let has_child = j_end > j;
+        let seen = rt.paint.seen.get(j).copied().unwrap_or(false);
+        if seen && retreating {
+            return true;
+        }
         let defers = defers_sticky.get(j - root - 1).copied().unwrap_or(false);
-        if !defers && (paints >= 2 || (paints == 1 && has_child)) {
-            let Ok(maybe_box) = isolated_subtree_bounds_px(rt, j, j_end, cur, stationary, s) else {
+        if seen && !defers && (paints >= 2 || (paints == 1 && has_child)) {
+            let Ok(parent_box) = node_box_px(rt, j, s) else {
                 return true;
             };
-            if let Some(r) = maybe_box {
-                units.push(r);
-            }
-            j = j_end + 1;
-            continue;
+            iso_frames.push(IsoFrame {
+                end: j_end,
+                parent_box,
+                units_start: units.len(),
+                sub: None,
+                unresolved_multi_paint: paints >= 2,
+            });
         }
-        if paints > 0 && rt.paint.seen.get(j).copied().unwrap_or(false) {
-            if retreating || paints >= 2 {
-                return true;
+        if paints > 0 && seen {
+            if paints >= 2 {
+                if let Some(frame) = iso_frames.last_mut() {
+                    frame.unresolved_multi_paint = true;
+                } else {
+                    return true;
+                }
             }
-            if !is_transparent_only_text(rt, dn) {
+            if !(paints == 1 && is_transparent_only_text(rt, dn)) {
                 let Ok(maybe_box) = node_paint_bounds_px(rt, j, s) else {
                     return true;
                 };
                 if let Some(r) = maybe_box {
                     let clipped = intersect(r, cur);
                     if clipped[2] > clipped[0] && clipped[3] > clipped[1] {
+                        if let Some(frame) = iso_frames.last_mut() {
+                            union_rect(&mut frame.sub, clipped);
+                        }
                         units.push(clipped);
                     }
                 }
@@ -322,12 +359,22 @@ pub(super) fn has_unisolated_sibling_overlap(
         }
         j += 1;
     }
+    while let Some(frame) = iso_frames.pop() {
+        if close_iso_frame(frame, iso_frames.last_mut(), &mut units) {
+            return true;
+        }
+    }
     units.sort_unstable_by(|a, b| a[1].total_cmp(&b[1]));
+    let mut pair_checks = 0usize;
     for (i, &a) in units.iter().enumerate() {
         for &b in &units[(i + 1)..] {
             if b[1] >= a[3] - OVERLAP_EPS_PX {
                 break;
             }
+            if pair_checks >= MAX_OVERLAP_PAIR_CHECKS {
+                return true;
+            }
+            pair_checks += 1;
             if a[2] > b[0] + OVERLAP_EPS_PX && b[2] > a[0] + OVERLAP_EPS_PX {
                 return true;
             }
