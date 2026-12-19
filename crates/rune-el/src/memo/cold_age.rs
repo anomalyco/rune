@@ -7,7 +7,7 @@
 //!
 //! - `keep_since` stamps `Entry::cold_at_s` with one sampled `RuntimeCore::now_clock()` on an
 //!   entry's **first** live -> cold transition and never restamps it while it stays cold.
-//! - Every live, revive (`revive_entry`: memo hits, nested and partial/retained revival) and
+//! - Every live, revive (`touch_and_revive`: memo hits, nested and partial/retained revival) and
 //!   insert path clears the stamp back to `NaN`. `0.0` is a real reading (the clock starts at
 //!   `0.0`), so "unset" is `NaN`, never `0.0`.
 //! - The existing periodic native `RestEffect::TrimUnused` sweep (no new wake or timer) drops

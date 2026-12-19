@@ -74,6 +74,7 @@ fn record_hit_on_entry(
     e: &mut Entry,
     gauges: &mut retention::MemoGauges,
     retained_index: &mut rune_core::HashMap<u64, rune_core::HashSet<EntryKey>>,
+    retention: &mut retention::RetentionTrack,
     replayed: &mut Replayed,
     reads: &mut [Reads],
     nested_stack: &mut [Vec<EntryKey>],
@@ -83,12 +84,11 @@ fn record_hit_on_entry(
     virtual_row: u64,
     retained_region: u64,
 ) -> (BuiltRc, Option<Rc<str>>) {
-    e.pass = pass;
     if e.commit != keep_epoch {
         e.promoted = true;
         e.commit = keep_epoch;
     }
-    retention::revive_entry(gauges, e);
+    retention::touch_and_revive(gauges, retention, e, pass);
     e.virtual_row = virtual_row;
     let prev_region = e.cold.retained_region;
     if prev_region != retained_region {
@@ -99,6 +99,7 @@ fn record_hit_on_entry(
             retained_index.entry(retained_region).or_default().insert(e.id.clone());
         }
         e.set_retained_region(retained_region);
+        retention.invalidate();
     }
     if let Some(r) = e.reads.get() {
         r.replay_cx(replayed);
@@ -151,6 +152,7 @@ fn finish_entry_reuse(
         e,
         &mut s.cache.gauges,
         &mut s.cache.retained_index,
+        &mut s.cache.retention,
         &mut s.replayed,
         &mut s.reads,
         &mut s.nested,
@@ -420,6 +422,7 @@ pub(super) fn write_scope_prefix(
                                 e,
                                 &mut s.cache.gauges,
                                 &mut s.cache.retained_index,
+                                &mut s.cache.retention,
                                 &mut s.replayed,
                                 &mut s.reads,
                                 &mut s.nested,

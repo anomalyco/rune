@@ -11,6 +11,12 @@ use super::{Built, MemoCache};
 
 mod slru;
 #[doc(hidden)] pub mod vrow;
+mod wheel;
+mod wheel_rc;
+
+pub(super) use wheel::{RetentionTrack, touch_and_revive};
+use wheel::{ColdOutcome, classify_cold_entry, push_cold_wheel, take_cleared_wheel};
+use wheel_rc::{entry_has_shared_rc, record_shared_rc_map, take_cleared_shared_rc};
 
 #[doc(hidden)] pub use vrow::{
     DroppedVirtualRows, VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES,
@@ -184,31 +190,6 @@ impl GhostRing {
     }
 }
 
-/// Marks `e` live (`cold_since = 0`, cold clock stamp cleared), transferring its bytes from
-/// `cold` to `live` when gauges are enabled and it was previously cold.
-#[inline]
-#[doc(hidden)] pub fn revive_entry(gauges: &mut MemoGauges, e: &mut super::Entry) {
-    if e.cold.cold_since != 0 {
-        let cold_before = if procwatch::gauges_enabled() {
-            entry_cold_bytes(e)
-        } else {
-            0
-        };
-        e.clear_cold_state();
-        if procwatch::gauges_enabled() {
-            let live_after = entry_cold_bytes(e);
-            let cold = (gauges.cold.bytes() as u64).saturating_sub(cold_before);
-            let live = (gauges.live.bytes() as u64).saturating_add(live_after);
-            gauges.set(live, cold);
-            let extra = e.built.closure_extra_bytes;
-            if extra > 0 {
-                gauges.cold_closures = gauges.cold_closures.saturating_sub(extra);
-                gauges.live_closures = gauges.live_closures.saturating_add(extra);
-            }
-        }
-    }
-}
-
 #[inline]
 fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
@@ -318,6 +299,7 @@ impl MemoCache {
             .saturating_add(self.dropped_virtual_rows.heap_bytes())
             .saturating_add(vec_cap_bytes(&self.cold_evict_scratch))
             .saturating_add(self.ghost.heap_bytes())
+            .saturating_add(self.retention.heap_bytes())
             .saturating_add(map_cap_bytes(&self.retained_index));
         for keys in self.retained_index.values() {
             bytes = bytes.saturating_add(set_cap_bytes(keys));
@@ -354,6 +336,9 @@ impl MemoCache {
         if !procwatch::gauges_enabled() {
             return;
         }
+        if self.retention.counters_exact && !self.retention.shared_rc.is_empty() {
+            self.retention.invalidate();
+        }
         let (mut live, mut cold) = (0u64, 0u64);
         let (mut live_c, mut cold_c) = (0usize, 0usize);
         for e in self.entries.values().chain(self.digest_entries.values()) {
@@ -385,6 +370,14 @@ impl MemoCache {
             (0, 0)
         };
         let new_built_id = entry.built.id;
+        let new_pass = entry.pass;
+        let new_vrow = entry.virtual_row;
+        let new_is_invalid = entry.cold.cold_since != 0
+            || !entry.cold.cold_at_s.is_nan()
+            || new_pass < self.last_since;
+        let track_on = self.retention.counters_exact;
+        let key_for_rc = (track_on && gauges_on && !new_is_invalid && entry_has_shared_rc(&entry))
+            .then(|| key.clone());
         let region = entry.cold.retained_region;
         let key_for_index = (region != 0).then(|| key.clone());
         let prev = match key {
@@ -407,6 +400,26 @@ impl MemoCache {
         {
             self.dead_built_ids.insert(old.built.id);
         }
+        let old_bytes = if let Some(old) = prev.as_ref()
+            && (gauges_on || (track_on && old.cold.cold_since != 0))
+        {
+            if track_on {
+                self.retention.take_shared_rc_bytes(&old.id, old)
+            } else {
+                entry_cold_bytes(old)
+            }
+        } else {
+            0
+        };
+        self.retention.note_insert(
+            prev.as_ref(),
+            old_bytes,
+            new_pass,
+            new_is_invalid,
+            key_for_rc,
+            added,
+            new_vrow,
+        );
         if !gauges_on {
             return;
         }
@@ -415,13 +428,12 @@ impl MemoCache {
         let mut live_c = self.gauges.live_closures;
         let mut cold_c = self.gauges.cold_closures;
         if let Some(old) = prev {
-            let pb = entry_cold_bytes(&old);
             let old_extra = old.built.closure_extra_bytes;
             if old.cold.cold_since != 0 {
-                cold = cold.saturating_sub(pb);
+                cold = cold.saturating_sub(old_bytes);
                 cold_c = cold_c.saturating_sub(old_extra);
             } else {
-                live = live.saturating_sub(pb);
+                live = live.saturating_sub(old_bytes);
                 live_c = live_c.saturating_sub(old_extra);
             }
         }
@@ -431,7 +443,7 @@ impl MemoCache {
         self.gauges.set_tables(self.table_and_scratch_bytes());
     }
 
-    #[doc(hidden)] pub fn remove_entry(&mut self, id: &super::EntryKey) -> Option<super::Entry> {
+    fn remove_entry_untracked(&mut self, id: &super::EntryKey) -> Option<super::Entry> {
         let removed = match id {
             super::EntryKey::Named(name) => self.entries.remove(name),
             super::EntryKey::Digest(dk) => self.digest_entries.remove(dk),
@@ -444,12 +456,27 @@ impl MemoCache {
         removed
     }
 
+    #[doc(hidden)] pub fn remove_entry(&mut self, id: &super::EntryKey) -> Option<super::Entry> {
+        let removed = self.remove_entry_untracked(id);
+        if removed.is_some() && self.retention.counters_exact {
+            self.retention.invalidate();
+        }
+        removed
+    }
+
     /// Immediately drops every entry not used by the last applied commit (`e.pass < last_since`).
     /// Live entries stay intact so hidden image-free `rest()` does not force a rebuild on show.
     /// Returns `true` if at least one entry was dropped.
     #[doc(hidden)] pub fn flush_cold(&mut self) -> bool {
         let since = self.last_since;
         if since == 0 || (self.entries.is_empty() && self.digest_entries.is_empty()) {
+            if self.entries.is_empty() && self.digest_entries.is_empty() {
+                let had_wheel = self.retention.has_heap();
+                self.retention.clear();
+                if had_wheel {
+                    self.sync_tables_gauge();
+                }
+            }
             return false;
         }
         let before = self.entries.len() + self.digest_entries.len();
@@ -464,6 +491,7 @@ impl MemoCache {
         self.entries.retain(|_, e| keep_entry(e));
         self.digest_entries.retain(|_, e| keep_entry(e));
         let dropped_any = self.entries.len() + self.digest_entries.len() < before;
+        self.retention.invalidate();
         self.sync_gauges();
         dropped_any
     }
@@ -516,10 +544,18 @@ impl MemoCache {
             self.dropped_virtual_rows.clear();
             return false;
         }
+        let default_budget = grace == COLD_GRACE_COMMITS
+            && max_cold == COLD_MAX_ENTRIES
+            && max_cold_bytes == COLD_MAX_BYTES;
+        let dropped_empty = self.dropped_virtual_rows.is_empty();
+        let prev_last_since = self.last_since;
+        let mut retained_unmounted: Option<Vec<super::EntryKey>> = None;
+        let mut is_retained_unmount = false;
         let mut effective_since = since;
-        if self.last_since > 0 && self.retained_keep_pass == since {
-            let live_since = self.last_since;
+        if prev_last_since > 0 && self.retained_keep_pass == since {
+            let collect_unmounted = self.retention.counters_exact && default_budget && dropped_empty;
             let mut any_unmounted = false;
+            let mut unmounted = Vec::new();
             for &region_id in &self.retained_dirty {
                 if let Some(keys) = self.retained_index.get(&region_id) {
                     for key in keys {
@@ -528,28 +564,31 @@ impl MemoCache {
                             super::EntryKey::Digest(dk) => self.digest_entries.get_mut(dk),
                         };
                         if let Some(e) = entry
-                            && e.pass >= live_since
+                            && e.pass >= prev_last_since
                             && e.pass < since
                         {
                             e.pass = 0;
                             any_unmounted = true;
+                            if collect_unmounted {
+                                unmounted.push(key.clone());
+                            }
                         }
                     }
                 }
             }
             self.retained_dirty.clear();
             self.retained_keep_pass = 0;
-            if !any_unmounted
-                && matches!(&self.dropped_virtual_rows, DroppedVirtualRows::Tags(tags) if tags.is_empty())
-                && grace == COLD_GRACE_COMMITS
-                && max_cold == COLD_MAX_ENTRIES
-                && max_cold_bytes == COLD_MAX_BYTES
-            {
+            if !any_unmounted && dropped_empty && default_budget {
+                self.retention.reset_touch_window();
                 self.dead_built_ids.clear();
                 self.sync_tables_gauge();
                 return false;
             }
-            effective_since = live_since;
+            effective_since = prev_last_since;
+            if collect_unmounted && any_unmounted {
+                retained_unmounted = Some(unmounted);
+                is_retained_unmount = true;
+            }
         } else if self.retained_keep_pass != 0 {
             self.retained_dirty.clear();
             self.retained_keep_pass = 0;
@@ -561,6 +600,49 @@ impl MemoCache {
         let before = self.entries.len() + self.digest_entries.len();
         let vrow_max_entries = self.virtual_row_cold_budget.max_entries.min(max_cold);
         let vrow_max_bytes = self.virtual_row_cold_budget.max_bytes.min(max_cold_bytes);
+        let rebuild_all_live = !is_retained_unmount
+            && self.retention.counters_exact
+            && prev_last_since > 0
+            && since > 0
+            && self.retention.touched_since == since
+            && self.retention.touched_count == self.retention.live_count;
+        if default_budget
+            && dropped_empty
+            && epoch > self.retention.wheel_last_epoch
+            && (is_retained_unmount || rebuild_all_live)
+        {
+            return self.keep_since_fast(
+                epoch,
+                now_s,
+                vrow_max_entries,
+                vrow_max_bytes,
+                gauges_on,
+                before,
+                retained_unmounted,
+            );
+        }
+        drop(retained_unmounted);
+        #[cfg(test)]
+        {
+            self.retention.full_retain_scans += 1;
+        }
+        self.retention.counters_exact = false;
+        self.retention.reset_touch_window();
+        let mut wheel = if default_budget {
+            take_cleared_wheel(&mut self.retention.cold_wheel)
+        } else {
+            self.retention.cold_wheel = None;
+            None
+        };
+        let mut shared_rc = if default_budget {
+            take_cleared_shared_rc(&mut self.retention.shared_rc)
+        } else {
+            self.retention.shared_rc = rune_core::HashMap::default();
+            rune_core::HashMap::default()
+        };
+        let mut has_future_cold = false;
+        let mut rc_overflow = false;
+        let mut live_count = 0usize;
         let mut dropped_tags = std::mem::take(&mut self.dropped_virtual_rows);
         let mut live_bytes = 0u64;
         let mut live_closures = 0usize;
@@ -577,55 +659,72 @@ impl MemoCache {
                 } else {
                     super::cold_age::clear(e);
                 }
+                live_count += 1;
                 if gauges_on {
-                    live_bytes = live_bytes.saturating_add(entry_cold_bytes(e));
+                    let b = entry_cold_bytes(e);
+                    live_bytes = live_bytes.saturating_add(b);
                     live_closures = live_closures.saturating_add(e.built.closure_extra_bytes);
+                    if default_budget
+                        && !rc_overflow
+                        && entry_has_shared_rc(e)
+                        && !record_shared_rc_map(
+                            &mut shared_rc,
+                            e.id.clone(),
+                            b,
+                            false,
+                            e.virtual_row,
+                        )
+                    {
+                        rc_overflow = true;
+                    }
                 }
                 return true;
             }
-            if grace == 0 || max_cold == 0 || max_cold_bytes == 0 || e.built.has_pixels || e.built.has_surface {
-                return false;
-            }
-            let is_vrow = e.virtual_row != 0;
-            if is_vrow
-                && (vrow_max_entries == 0
-                    || vrow_max_bytes == 0
-                    || dropped_tags.contains(e.virtual_row))
-            {
-                return false;
-            }
-            let cap_bytes = if is_vrow { vrow_max_bytes } else { max_cold_bytes };
-            if e.cold.cold_since == 0 {
-                if !e.built.reusable && built_has_secure(&e.built) {
+            let bytes = match classify_cold_entry(
+                e,
+                epoch,
+                now_s,
+                grace,
+                max_cold,
+                max_cold_bytes,
+                vrow_max_entries,
+                vrow_max_bytes,
+                Some(&dropped_tags),
+            ) {
+                ColdOutcome::Keep(bytes) => bytes,
+                ColdOutcome::Drop => return false,
+                ColdOutcome::DropOversized => {
+                    oversized_ids
+                        .get_or_insert_with(Default::default)
+                        .insert(e.id.clone());
                     return false;
                 }
-                // Release Vec doubling slack once on cold parking instead of on every hot build.
-                if let Some(r) = e.reads.get_mut_if_some() {
-                    r.shrink_to_fit();
-                }
-                if let Some(c) = e.cold.get_mut_if_some()
-                    && c.nested.capacity() > c.nested.len()
-                {
-                    c.nested.shrink_to_fit();
-                }
-                e.cold.cold_since = epoch;
-                // First live -> cold transition only: a still-cold entry keeps its stamp.
-                super::cold_age::stamp(e, now_s);
-            }
-            let bytes = entry_cold_bytes(e);
-            if bytes > cap_bytes || (e.built.max_subtree_bytes as u64) > cap_bytes {
-                oversized_ids.get_or_insert_with(Default::default).insert(e.id.clone());
-                return false;
-            }
-            if epoch.saturating_sub(e.cold.cold_since) >= grace {
-                return false;
-            }
-            if is_vrow {
+            };
+            if e.virtual_row != 0 {
                 vrow_cold_count += 1;
                 vrow_cold_bytes = vrow_cold_bytes.saturating_add(bytes);
             } else {
                 view_cold_count += 1;
                 view_cold_bytes = view_cold_bytes.saturating_add(bytes);
+            }
+            if default_budget {
+                if e.cold.cold_since > epoch {
+                    has_future_cold = true;
+                } else if !has_future_cold {
+                    push_cold_wheel(&mut wheel, e.cold.cold_since, e.id.clone());
+                }
+                if !rc_overflow
+                    && entry_has_shared_rc(e)
+                    && !record_shared_rc_map(
+                        &mut shared_rc,
+                        e.id.clone(),
+                        bytes,
+                        true,
+                        e.virtual_row,
+                    )
+                {
+                    rc_overflow = true;
+                }
             }
             if gauges_on {
                 cold_closures = cold_closures.saturating_add(e.built.closure_extra_bytes);
@@ -645,49 +744,17 @@ impl MemoCache {
         dropped_tags.clear_and_shrink();
         self.dropped_virtual_rows = dropped_tags;
 
-        // Cascade-evict any cold parent whose `nested` references a dropped oversized entry
-        // (covers exact-boundary cases where a child's `Entry` overhead pushed it over cap
-        // while `Built::max_subtree_bytes` alone was `<= cap_bytes`).
-        if let Some(mut dropped) = oversized_ids {
-            loop {
-                self.cold_evict_scratch.clear();
-                self.cold_evict_scratch.extend(
-                    self.entries
-                        .values()
-                        .chain(self.digest_entries.values())
-                        .filter(|e| e.cold.cold_since != 0 && e.cold.nested.iter().any(|nid| dropped.contains(nid)))
-                        .map(|e| super::ColdEvictItem {
-                            cold_since: e.cold.cold_since,
-                            pass: e.pass,
-                            depth: e.depth,
-                            sort_len: e.id.sort_len(),
-                            id: e.id.clone(),
-                        }),
-                );
-                if self.cold_evict_scratch.is_empty() {
-                    break;
-                }
-                let mut scratch = std::mem::take(&mut self.cold_evict_scratch);
-                for item in scratch.drain(..) {
-                    if let Some(removed) = self.remove_entry(&item.id) {
-                        let rb = entry_cold_bytes(&removed);
-                        if removed.virtual_row != 0 {
-                            vrow_cold_count -= 1;
-                            vrow_cold_bytes = vrow_cold_bytes.saturating_sub(rb);
-                        } else {
-                            view_cold_count -= 1;
-                            view_cold_bytes = view_cold_bytes.saturating_sub(rb);
-                        }
-                        if gauges_on {
-                            cold_closures =
-                                cold_closures.saturating_sub(removed.built.closure_extra_bytes);
-                        }
-                        dropped.insert(item.id);
-                    }
-                }
-                self.cold_evict_scratch = scratch;
-            }
-            self.cold_evict_scratch.clear();
+        let had_oversized = oversized_ids.is_some();
+        if let Some(dropped) = oversized_ids {
+            self.cascade_evict_oversized(
+                dropped,
+                &mut view_cold_count,
+                &mut view_cold_bytes,
+                &mut vrow_cold_count,
+                &mut vrow_cold_bytes,
+                gauges_on,
+                &mut cold_closures,
+            );
         }
         let mut evicted_cold = false;
         if vrow_cold_count > vrow_max_entries || vrow_cold_bytes > vrow_max_bytes {
@@ -707,6 +774,23 @@ impl MemoCache {
                 max_cold,
                 max_cold_bytes,
             );
+        }
+        if (had_oversized || evicted_cold) && !shared_rc.is_empty() {
+            rc_overflow = true;
+        }
+        if default_budget && !has_future_cold && !rc_overflow && effective_since > 0 {
+            self.retention.cold_wheel = wheel;
+            self.retention.shared_rc = shared_rc;
+            self.retention.wheel_last_epoch = epoch;
+            self.retention.live_count = live_count;
+            self.retention.view_cold_count = view_cold_count;
+            self.retention.view_cold_bytes = view_cold_bytes;
+            self.retention.vrow_cold_count = vrow_cold_count;
+            self.retention.vrow_cold_bytes = vrow_cold_bytes;
+            self.retention.counters_exact = true;
+        } else {
+            self.retention.cold_wheel = None;
+            self.retention.shared_rc = rune_core::HashMap::default();
         }
         let dropped_any = self.entries.len() + self.digest_entries.len() < before;
         self.dead_built_ids.clear();
@@ -758,6 +842,7 @@ impl MemoCache {
         self.dropped_virtual_rows.clear();
         let flushed = self.flush_cold();
         self.ghost.clear();
+        self.retention.invalidate();
         self.shrink_sparse();
         flushed
     }
@@ -768,6 +853,7 @@ impl MemoCache {
         self.dropped_virtual_rows.clear();
         let flushed = self.flush_cold();
         self.ghost.clear();
+        self.retention.invalidate();
         self.shrink_sparse();
         super::reads::trim_dep_scratch_pool();
         super::reads::trim_reads_pool();
@@ -809,15 +895,31 @@ impl MemoCache {
             clear_vec(&mut self.retained_dirty, 0);
         }
         self.dropped_virtual_rows.clear_and_shrink();
+        let mut shrank_cold = false;
+        let track_on = self.retention.counters_exact;
         for e in self.entries.values_mut().chain(self.digest_entries.values_mut()) {
+            let is_cold = track_on && e.cold.cold_since != 0;
             if let Some(r) = e.reads.get_mut_if_some() {
+                let before = if is_cold { super::reads_heap_bytes(r) } else { 0 };
                 r.shrink_to_fit();
+                if is_cold && super::reads_heap_bytes(r) != before {
+                    shrank_cold = true;
+                }
             }
             if let Some(c) = e.cold.get_mut_if_some()
                 && c.nested.capacity() > c.nested.len()
             {
+                let before = c.nested.capacity();
                 c.nested.shrink_to_fit();
+                if is_cold && c.nested.capacity() != before {
+                    shrank_cold = true;
+                }
             }
+        }
+        if shrank_cold || (track_on && !self.retention.shared_rc.is_empty()) {
+            self.retention.invalidate();
+        } else {
+            self.retention.shrink_sparse();
         }
         self.sync_gauges();
     }
