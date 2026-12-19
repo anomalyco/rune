@@ -355,7 +355,7 @@ impl RadioGroup {
         let c = &k.c;
         let mut root = col().gap(8.0);
         if let Some(key) = &self.key {
-            root = root.key(key.clone());
+            root = root.key(key.as_str());
         }
         // The group's name and description say its label and the line under it.
         if !self.hide_label && let Some(l) = &self.label {

@@ -8,6 +8,7 @@
 
 mod pool;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 
@@ -383,7 +384,7 @@ fn merge_line_highlights(out: &mut Vec<Highlight>, runs: &[(Range<usize>, Token)
 #[derive(Debug)]
 pub struct SyntaxSessionPool<K> {
     /// MRU entry sits at the back; LRU entry sits at index `0`.
-    entries: Vec<(K, SyntaxSession)>,
+    entries: VecDeque<(K, SyntaxSession)>,
     max_sessions: usize,
     max_bytes: usize,
 }

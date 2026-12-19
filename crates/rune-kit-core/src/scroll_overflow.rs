@@ -165,7 +165,7 @@ impl ScrollOverflow {
     pub fn build(self, k: &Kit) -> El {
         let look = Look::from_kit(k, self.fill);
         let key = self.key;
-        let viewport = self.viewport.key(key.clone()).shrink().min_w(0.0).bind_path(|path, patch| {
+        let viewport = self.viewport.key(key.as_str()).shrink().min_w(0.0).bind_path(|path, patch| {
             let area = path.rsplit_once('/').map_or("", |(p, _)| p);
             let edges = kept(area);
             patch.on_scroll_offset(move |at| edges.follow(at));

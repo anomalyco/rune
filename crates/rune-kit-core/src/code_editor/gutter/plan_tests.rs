@@ -200,3 +200,61 @@ fn empty_fold_slices_share_singleton_rc() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn plan_cache_promotes_hits_in_true_lru_order() {
+    std::thread::spawn(|| {
+        let style = Kit::neutral(true).ty.mono;
+        let line_count = 12;
+        let src = (0..line_count)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let folds = FoldMap::new(
+            line_count,
+            &[FoldRange::expanded(1, 3), FoldRange::collapsed(5, 8)],
+        );
+        let disp = folds.display_text(&src, None);
+        let build = |first_line| {
+            GutterPlan::build_with_folds(
+                &src,
+                &disp,
+                line_count,
+                style,
+                GutterOptions {
+                    first_line,
+                    ..opts(Some(0), None, true)
+                },
+                Some(&folds),
+                None,
+            )
+        };
+
+        // Use two-digit line starts (10..=14) so all five plans have identical cached byte size.
+        // Fill MAX_PLAN_CACHE_ENTRIES (4): order is [10, 11, 12, 13] (LRU -> MRU).
+        let p1 = build(10);
+        let p2 = build(11);
+        let p3 = build(12);
+        let p4 = build(13);
+        let full_bytes = plan_cache_slot().borrow().bytes();
+        assert!(full_bytes > 0);
+
+        // Touching LRU `10` moves it to MRU: [11, 12, 13, 10] (unlike swap, which left `13` at LRU).
+        let p1_hit = build(10);
+        assert!(Rc::ptr_eq(&p1.fold_markers, &p1_hit.fold_markers));
+
+        // Inserting `14` evicts `11` and preserves `12`, `13`, `10`, and `14`.
+        let p5 = build(14);
+        assert!(Rc::ptr_eq(&p3.fold_markers, &build(12).fold_markers));
+        assert!(Rc::ptr_eq(&p4.fold_markers, &build(13).fold_markers));
+        assert!(Rc::ptr_eq(&p1.fold_markers, &build(10).fold_markers));
+        assert!(Rc::ptr_eq(&p5.fold_markers, &build(14).fold_markers));
+
+        // Keep `p2` alive so its `Rc` allocation cannot be reused when rebuilding `11`.
+        let p2_miss = build(11);
+        assert!(!Rc::ptr_eq(&p2.fold_markers, &p2_miss.fold_markers));
+        assert_eq!(plan_cache_slot().borrow().bytes(), full_bytes);
+    })
+    .join()
+    .unwrap();
+}

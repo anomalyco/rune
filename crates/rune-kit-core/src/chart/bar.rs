@@ -111,7 +111,7 @@ impl BarChart {
         let hovered = self.hovered.filter(|&i| i < self.bars.len());
         let tint = |i: usize| if hovered.is_some_and(|h| h != i) { ink.alpha(ink.a * 0.45) } else { ink };
         let scale = Scale::new(self.bars.iter().map(|b| b.1), self.range);
-        let mut root = col().key(self.key.clone()).role("group").w_full().gap(6.0);
+        let mut root = col().key(self.key.as_str()).role("group").w_full().gap(6.0);
         if let Some(l) = &self.label {
             root = root.label(l.clone());
         }

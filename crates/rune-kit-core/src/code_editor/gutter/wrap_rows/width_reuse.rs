@@ -9,6 +9,7 @@
 //! into `O(wrapped_lines)` incremental patching without re-scanning document fingerprints.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use rune::TextStyle;
@@ -76,8 +77,8 @@ pub(super) struct WrapRowsConfig {
 
 pub(in crate::code_editor::gutter) struct WrapRowsBucket {
     pub(super) config: WrapRowsConfig,
-    /// Most-recently-used document slot at the back (`slots.last()`).
-    pub(super) slots: Vec<WrapRowsSlot>,
+    /// Most-recently-used document slot at the back (`slots.back()`).
+    pub(super) slots: VecDeque<WrapRowsSlot>,
 }
 
 impl WrapRowsBucket {
@@ -553,18 +554,16 @@ pub(super) fn insert_slot_into_bucket(
         slots.remove(pos);
     }
     if let Some(pos) = slots.iter().position(|s| s.identity() == target_id) {
-        slots[pos] = new_slot;
-        slots[pos..].rotate_left(1);
-    } else {
-        slots.push(new_slot);
+        slots.remove(pos);
     }
+    slots.push_back(new_slot);
     while slots.len() > MAX_DOCS_PER_CONFIG {
-        slots.remove(0);
+        slots.pop_front();
     }
     let mut total_bytes: usize = slots.iter().map(WrapRowsSlot::estimated_bytes).sum();
     if total_bytes > budget && slots.len() > 1 {
         let keep_idx = slots.len() - 1;
-        for slot in &mut slots[..keep_idx] {
+        for slot in slots.iter_mut().take(keep_idx) {
             if total_bytes <= budget {
                 break;
             }
@@ -575,8 +574,11 @@ pub(super) fn insert_slot_into_bucket(
             }
         }
     }
-    while total_bytes > budget && slots.len() > 1 {
-        total_bytes = total_bytes.saturating_sub(slots.remove(0).estimated_bytes());
+    while total_bytes > budget
+        && slots.len() > 1
+        && let Some(dropped) = slots.pop_front()
+    {
+        total_bytes = total_bytes.saturating_sub(dropped.estimated_bytes());
     }
     guard.wrap_rows.insert(config_key, WrapRowsBucket { config, slots }, total_bytes);
     guard.wrap_rows.evict_lru_to(budget, &config_key);

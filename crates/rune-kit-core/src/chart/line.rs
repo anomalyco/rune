@@ -164,7 +164,7 @@ impl LineChart {
             }
         }
 
-        let mut root = col().key(self.key.clone()).role("group").w_full().gap(6.0);
+        let mut root = col().key(self.key.as_str()).role("group").w_full().gap(6.0);
         if let Some(l) = &self.label {
             root = root.label(l.clone());
         }

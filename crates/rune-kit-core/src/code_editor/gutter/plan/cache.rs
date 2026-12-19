@@ -1,6 +1,7 @@
 //! Fold-aware bounded cache and shared empty `Rc` slices for [`super::GutterPlan`].
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -110,7 +111,7 @@ impl CachedGutterPlan {
 
 #[derive(Default)]
 pub(in crate::code_editor::gutter) struct GutterPlanCache {
-    entries: Vec<CachedGutterPlan>,
+    entries: VecDeque<CachedGutterPlan>,
     bytes: usize,
 }
 
@@ -139,10 +140,12 @@ impl GutterPlanCache {
             .iter()
             .position(|e| e.matches(first_line, vis_count, line_px, folds_sig, line_metrics))?;
         let last = self.entries.len() - 1;
-        if pos != last {
-            self.entries.swap(pos, last);
+        if pos != last
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
         }
-        self.entries.last().cloned()
+        self.entries.back().cloned()
     }
 
     pub(super) fn insert(&mut self, entry: CachedGutterPlan) {
@@ -152,16 +155,16 @@ impl GutterPlanCache {
         let line_px = f32::from_bits(entry.line_px_bits);
         if let Some(pos) = self.entries.iter().position(|e| {
             e.matches(entry.first_line, entry.vis_count, line_px, entry.folds_sig, &entry.line_metrics)
-        }) {
-            let old = self.entries.remove(pos);
+        }) && let Some(old) = self.entries.remove(pos)
+        {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         self.bytes = self.bytes.saturating_add(entry.bytes);
-        self.entries.push(entry);
-        while self.entries.len() > MAX_PLAN_CACHE_ENTRIES
-            || (self.bytes > MAX_PLAN_CACHE_BYTES && self.entries.len() > 1)
+        self.entries.push_back(entry);
+        while (self.entries.len() > MAX_PLAN_CACHE_ENTRIES
+            || (self.bytes > MAX_PLAN_CACHE_BYTES && self.entries.len() > 1))
+            && let Some(dropped) = self.entries.pop_front()
         {
-            let dropped = self.entries.remove(0);
             self.bytes = self.bytes.saturating_sub(dropped.bytes);
         }
     }

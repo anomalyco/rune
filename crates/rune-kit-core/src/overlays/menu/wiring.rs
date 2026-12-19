@@ -136,7 +136,7 @@ pub(super) fn resolve_anchor(
                 layer,
                 menu_key,
                 scope_key,
-                el().key(rect_key.clone()).absolute(x, y).size(w, h).unmirrored().a11y_hidden(),
+                el().key(rect_key.as_str()).absolute(x, y).size(w, h).unmirrored().a11y_hidden(),
             );
             (placement, gutter, rect_key)
         }
@@ -146,7 +146,7 @@ pub(super) fn resolve_anchor(
                 layer,
                 menu_key,
                 scope_key,
-                el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden(),
+                el().key(point.as_str()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden(),
             );
             (Placement::BottomStart, 0.0, point)
         }

@@ -113,7 +113,7 @@ impl ImagePaneCore {
         }
         let key = self.key.into_owned();
         let mut pane = el()
-            .key(key.clone())
+            .key(key.as_str())
             .role("group")
             .w_full()
             .h_full()
