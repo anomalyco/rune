@@ -421,10 +421,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             .transpose()
             .and_then(|h| {
                 let v = self.emit_expr(&c.init, h.as_ref())?;
-                match h.as_ref() {
-                    Some(ht) if self.b.native_f16() => self.coerce(v, ht),
-                    _ => Ok(v),
-                }
+                self.coerce_native_f16(v, h.as_ref())
             });
         if let Some(locals) = saved_locals {
             self.locals = locals;

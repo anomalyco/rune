@@ -559,6 +559,16 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if &v.ty == target { Ok(v) } else { self.convert_value(v, target) }
     }
 
+    /// Coerces a typed binding only for native `f16` conversions (`f16` / `vecN<f16>` / `mat<f16>`)
+    /// so non-`f16` SPIR-V output stays byte-identical when `shader_f16` is enabled.
+    pub(in crate::spv) fn coerce_native_f16(&mut self, v: Val, target: Option<&Type>) -> Result<Val, WgslError> {
+        if let Some(t) = target && self.b.native_f16() && (is_half_val_ty(t) || is_half_val_ty(&v.ty)) {
+            self.coerce(v, t)
+        } else {
+            Ok(v)
+        }
+    }
+
     pub(in crate::spv) fn convert_value(&mut self, v: Val, target: &Type) -> Result<Val, WgslError> {
         if &v.ty == target { return Ok(v); }
         let (from_s, to_s) = (self.b.spv_scalar(scalar_of(&v.ty)), self.b.spv_scalar(scalar_of(target)));

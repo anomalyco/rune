@@ -50,6 +50,7 @@ fn f64_to_f16_bits_covers_specials_subnormals_and_ties_to_even() {
         (2049.0, 0x6800),
         (2050.0, 0x6801),
         (2051.0, 0x6802),
+        (1.00048829, 0x3c01),
     ];
     for (val, want) in cases {
         assert_eq!(f64_to_f16_bits(val), want, "f64_to_f16_bits({val:?})");
@@ -82,7 +83,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c1: f16 = 1.0h;
     let cm2: f16 = -2.0h;
     let v = vec4<f16>(x, c1, cm2, p_sub);
-    let m = mac(x, c1, cm2) + p_neg0 + cm0 + c0;
+    let m = mac(x, c1, cm2) * c1 + p_neg0 + cm0 + c0;
 
     let wf: f32 = f32(m);
     let nh: f16 = f16(wf);
@@ -324,5 +325,57 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
             assert_ne!(inst[1], CAP_STORAGE_BUFFER_16BIT_ACCESS);
             assert_ne!(inst[1], CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS);
         }
+    });
+}
+
+#[test]
+fn module_f16_const_avoids_double_rounding_through_f32() {
+    let src = r#"
+enable f16;
+const H_LIT = 1.00048829h;
+const H_TYPED: f16 = 1.00048829;
+const H_CAST = f16(1.00048829);
+const H_EXPR: f16 = 1.0 + 0.00048829;
+override H_OVR = 1.00048829h;
+@group(0) @binding(0) var<storage, read_write> out: array<f16>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    out[0] = H_LIT + H_TYPED + H_CAST + H_EXPR + H_OVR;
+}
+"#;
+    let spv = compile_to_spv(src, &native_opts()).expect("f16 const shader compiles");
+    let mut float_widths: HashMap<u32, u32> = HashMap::new();
+    let mut f16_consts: HashSet<u32> = HashSet::new();
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_TYPE_FLOAT if inst.len() >= 3 => { float_widths.insert(inst[1], inst[2]); }
+        OP_CONSTANT if inst.len() >= 4 && float_widths.get(&inst[1]) == Some(&16) => {
+            f16_consts.insert(inst[3]);
+        }
+        _ => {}
+    });
+    assert_eq!(f16_consts, HashSet::from([0x3c01]), "1.00048829h must not double-round to 0x3c00");
+    verify_spirv_with_spirv_val("module_f16_const_no_double_rounding", &spv);
+}
+
+#[test]
+fn typed_f32_local_abstract_int_is_byte_identical_with_shader_f16() {
+    let src = r#"
+const CV: vec2<f32> = vec2(1, 2);
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x: f32 = 1 + 2;
+    _ = x;
+    _ = CV;
+    out[id.x] = 0.0;
+}
+"#;
+    let off = compile_to_spv(src, &SpvOptions::default()).expect("default compiles");
+    let on = compile_to_spv(src, &native_opts()).expect("shader_f16 compiles");
+    assert_eq!(off, on, "typed f32 local and const must stay byte-identical with shader_f16");
+    for_each_spv_inst(&on, |op, _| {
+        assert_ne!(op, OP_CONVERT_S_TO_F, "unexpected OpConvertSToF for typed f32 local");
     });
 }

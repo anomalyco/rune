@@ -413,8 +413,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 } else if !is_const && matches!(hint, Some(Type::Ptr { .. })) {
                     return Err(WgslError::msg(format!("SPIR-V: pointer binding '{name}' requires a pointer initializer")));
                 } else {
-                    let mut v = self.emit_expr(init, hint.as_ref())?;
-                    if self.b.native_f16() && let Some(h) = hint.as_ref() { v = self.coerce(v, h)?; }
+                    let v = self.emit_expr(init, hint.as_ref())?;
+                    let v = self.coerce_native_f16(v, hint.as_ref())?;
                     if is_const { LocalSlot::Const { val: v, cval, ival } } else { LocalSlot::Value(v) }
                 };
                 self.locals.insert(name.clone(), slot);
@@ -652,6 +652,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         }
                         crate::check::ConstValue::U32(v) => Ok(Val { id: self.b.intern_const_u32(v)?, ty: Type::Scalar(Scalar::U32) }),
                         crate::check::ConstValue::I32(v) => Ok(Val { id: self.b.intern_const_i32(v)?, ty: Type::Scalar(Scalar::I32) }),
+                        // `check::eval` already rounded `f16` constants directly from `f64` and widened losslessly to `f32`.
                         crate::check::ConstValue::F32(v) if self.b.native_f16() && self.b.is_const_or_override_f16(name) => Ok(Val { id: self.b.intern_const_f16(f64::from(v))?, ty: Type::Scalar(Scalar::F16) }),
                         crate::check::ConstValue::F32(v) => Ok(Val { id: self.b.intern_const_f32(v)?, ty: Type::Scalar(Scalar::F32) }),
                         crate::check::ConstValue::AbstractInt(v) if self.b.is_f16_const_target(name, hint) => Ok(Val { id: self.b.intern_const_f16(v as f64)?, ty: Type::Scalar(Scalar::F16) }),

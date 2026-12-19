@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::ast::*;
 use super::lexer::Span;
 mod body;
-mod eval;
+pub(crate) mod eval;
 mod io;
 mod matrix;
 mod ops;
