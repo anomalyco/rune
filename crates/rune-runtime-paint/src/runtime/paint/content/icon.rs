@@ -48,7 +48,7 @@ impl PaintContentIconCoreExt for RuntimeCore {
         } = *b;
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
         let (w_exact, h_exact) = ((r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0));
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let color = text_tint(n, text_color, group, press_to, pressed);
         let has_rot_loop = matches!(
             n.looping.as_ref().map(|l| l.kind),

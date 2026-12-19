@@ -158,23 +158,23 @@ impl PaintBuildSnapshotGridCoreExt for RuntimeCore {
         if !(s.is_finite() && s > 0.0) || !self.paint.is_snapshot() {
             return;
         }
-        let Some(g) = self.tree.nodes[i].vis.grid.clone() else {
+        let Some(g) = self.tree.node(i).vis.grid.clone() else {
             return;
         };
         if g.cols == 0 {
             return;
         }
-        let flow = self.tree.nodes[i].flow();
-        let default_color = self.tree.nodes[i]
+        let flow = self.tree.node(i).flow();
+        let default_color = self.tree.node(i)
             .vis
             .grid_color
             .or(self.commit.defaults.foreground)
             .unwrap_or(Color::WHITE);
-        let caret_color = self.tree.nodes[i].vis.grid_caret_color;
+        let caret_color = self.tree.node(i).vis.grid_caret_color;
         let element_href: Option<Arc<str>> =
-            std::iter::successors(Some(i), |&idx| self.tree.nodes[idx].parent())
+            std::iter::successors(Some(i), |&idx| self.tree.node(idx).parent())
                 .find_map(|idx| {
-                    self.tree.nodes[idx]
+                    self.tree.node(idx)
                         .a11y
                         .more
                         .as_deref()

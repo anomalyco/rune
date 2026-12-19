@@ -51,7 +51,7 @@ use crate::runtime::paint::PaintSlotExt;
     {
         return None;
     }
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     if n.input.is_some()
         || n.scroll.is_some()
         || n.material.is_some()

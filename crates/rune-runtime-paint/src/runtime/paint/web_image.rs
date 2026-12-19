@@ -27,7 +27,7 @@ impl PaintWebImageCoreExt for RuntimeCore {
         content_clip: [f32; 4],
         turn_index: u32,
     ) {
-        if self.tree.nodes[i].vis.cold.get().and_then(|c| c.web_image.as_ref()).is_none() {
+        if self.tree.node(i).vis.cold.get().and_then(|c| c.web_image.as_ref()).is_none() {
             return;
         }
         // DOM-backed web images need exact window-space frames and viewport clips every scroll
@@ -38,12 +38,12 @@ impl PaintWebImageCoreExt for RuntimeCore {
             }
             return;
         }
-        let Some(web_img) = self.tree.nodes[i].vis.cold.get().and_then(|c| c.web_image.as_ref()) else {
+        let Some(web_img) = self.tree.node(i).vis.cold.get().and_then(|c| c.web_image.as_ref()) else {
             return;
         };
         let url = Arc::clone(&web_img.url);
         let fit = web_img.fit;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let id = n.id;
         let place = n.vis.surface_place;
         let nearest = n.vis.image_filter == crate::ImageFilter::Nearest;
@@ -110,9 +110,9 @@ impl PaintWebImageCoreExt for RuntimeCore {
             visible_px[3] / ws + doc_y,
         ];
         let mut rounded_clips = Vec::new();
-        let mut parent = self.tree.nodes[i].parent();
+        let mut parent = self.tree.node(i).parent();
         while let Some(p) = parent {
-            let anc = &self.tree.nodes[p];
+            let anc = self.tree.node(p);
             parent = anc.parent();
             if self.paint.inh_mod_of(&self.paint.inh_scratch[p]).turn != 0 {
                 continue;

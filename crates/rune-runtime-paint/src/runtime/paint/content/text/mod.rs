@@ -36,9 +36,9 @@ impl PaintContentTextCoreExt for RuntimeCore {
             cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, rotated, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
-        let (nw, nh) = self.node_size(&self.tree.nodes[i]);
+        let (nw, nh) = self.node_size(self.tree.node(i));
         let (node_id, color, tk, raster, zk, zr) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let color = text_tint(n, text_color, group, press_to, pressed);
             let (zk, zr) = match cover {
                 Some((k, c)) => (k, [r[0] + c[0] * s, r[1] + c[1] * s,
@@ -57,12 +57,12 @@ impl PaintContentTextCoreExt for RuntimeCore {
         if cover.is_none() && scale_motion == ScaleMotion::Live {
             self.paint.scale_frame = Some(AnotherFrame);
         }
-        let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
-        let has_path = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_path);
+        let has_grad = self.tree.node(i).text_spec().is_some_and(TextSpec::has_text_gradient);
+        let has_path = self.tree.node(i).text_spec().is_some_and(TextSpec::has_text_path);
         let mut opening = None;
         let mut rtl_opening = false;
         let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 self.text.set_emit(crate::text::outline::Emit::Atlas);
                 return None;
@@ -82,7 +82,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
             if spec.wrap && n.in_flow() && n.input.is_none() && raw_ins.map(f32::to_bits) == [0u32; 4] && cover.is_none()
                 && b.raw_size != [nw, nh]
                 && let Some(p) = n.parent()
-                && self.tree.nodes[p].vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
+                && self.tree.node(p).vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
                 && !self.motion.reflow_widths.contains_key(&node_id)
             {
                 // Parley aligned the lines at the target width. Translate
@@ -168,12 +168,12 @@ impl PaintContentTextCoreExt for RuntimeCore {
         let direct = self.text.emit() == crate::text::outline::Emit::Outline;
         let (mut clip, mut shown, mut shown_x, mut text_fades) = (outer_clip, outer_shown, outer_shown_x, false);
         let single_scroll = {
-            let keep_unfocused = self.tree.nodes[i]
+            let keep_unfocused = self.tree.node(i)
                 .input
                 .as_ref()
                 .is_some_and(|inp| inp.single_line && !inp.edit.focused)
                 && self.input_shows_selection(i);
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
                 && (laid.single().is_some() || laid.custom().is_some())
             {
@@ -206,7 +206,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
             clip = tc;
             shown = [shown[0].max(tc[1]), shown[1].min(tc[3])];
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
-            text_fades = self.tree.nodes[i].text().is_some_and(|sp| sp.truncate_fade) && overflows;
+            text_fades = self.tree.node(i).text().is_some_and(|sp| sp.truncate_fade) && overflows;
         } else if let Some(tc) = self.truncate_clip(i, (r, r_exact), sc, clip) {
             if tc[2] <= tc[0] || tc[3] <= tc[1] {
                 self.text.set_emit(crate::text::outline::Emit::Atlas);
@@ -232,7 +232,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
             self.paint_block_and_line_fills(&leaf);
             self.paint_text_field(&mut leaf);
             {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                     self.text.set_emit(crate::text::outline::Emit::Atlas);
                     return None;

@@ -308,7 +308,7 @@ pub(super) fn maybe_open_layer(
     info: &CycleLayerOpen,
     seq: rune_motion::Sequence,
 ) {
-    let n = &rt.tree.nodes[info.node];
+    let n = rt.tree.node(info.node);
     let node_id = n.id;
     if !n.a11y.hidden
         || !info.visible
@@ -506,11 +506,10 @@ pub(super) fn maybe_record_leaf(
     info: &LeafCycleInfo,
     seq: rune_motion::Sequence,
 ) {
-    let end = super::super::slide::subtree_end(&rt.tree.nodes, info.node);
-    if end != info.node + 1 {
+    if crate::runtime::paint::helpers::tree_has_child(&rt.tree, info.node) {
         return;
     }
-    let n = &rt.tree.nodes[info.node];
+    let n = rt.tree.node(info.node);
     let node_id = n.id;
     if !info.eligible
         || !n.a11y.hidden
@@ -637,7 +636,7 @@ pub(super) fn maybe_record_leaf(
     cycles.sequences.push(SequenceSlot {
         node: info.node,
         node_id,
-        end,
+        end: info.node + 1,
         base_own: info.base_own,
         pinh_opacity,
         pinh_paint_opacity: info.pinh_paint_opacity,

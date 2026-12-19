@@ -36,10 +36,10 @@ use crate::runtime::rect::intersect;
 #[inline(always)]
 #[doc(hidden)] pub fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
     rt.tree.has_sticky
-        && (rt.tree.nodes[i].sticky.is_some()
+        && (rt.tree.node(i).sticky.is_some()
             || (rt.scroll.sticky_frame.has_below_sticky_x()
                 && rt.scroll.sticky_frame.sticky_x_ancestor_mask(i) != 0)
-            || rt.tree.nodes[i].parent().is_some_and(|p| crate::runtime::scroll::edge::sticky_band_for(&rt.scroll.sticky_bands, p).is_some()))
+            || rt.tree.node(i).parent().is_some_and(|p| crate::runtime::scroll::edge::sticky_band_for(&rt.scroll.sticky_bands, p).is_some()))
 }
 
 /// Bitmask of inherited hit or paint fade-origin edges that changed: bit `e` = edge `e` (0=L, 1=T, 2=R, 3=B).

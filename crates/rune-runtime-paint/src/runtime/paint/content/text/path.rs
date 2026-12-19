@@ -28,7 +28,7 @@ impl PaintContentTextPathCoreExt for RuntimeCore {
         if !cycles_open && (cull_clip[2] <= cull_clip[0] || cull_clip[3] <= cull_clip[1]) {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
             return;
         };

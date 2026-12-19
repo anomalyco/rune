@@ -299,8 +299,8 @@ impl PaintBuildColdCoreExt for RuntimeCore {
         mut pinh: Inh,
         pcold_buf: Option<InhCold>,
     ) {
-        if let Some(a) = self.tree.nodes[i].above.as_ref() {
-            let path = &self.tree.nodes[i].path;
+        if let Some(a) = self.tree.node(i).above.as_ref() {
+            let path = &self.tree.node(i).path;
             let label = if a.rect.is_some() { "<invalid-rect>" } else { a.key.as_str() };
             if self.paint.note_unresolved_anchor(path, label) {
                 eprintln!(
@@ -330,13 +330,13 @@ impl PaintBuildColdCoreExt for RuntimeCore {
         snap_disabled: bool,
         s: f32,
     ) -> [f32; 4] {
-        let n = &self.tree.nodes[node_idx];
+        let n = self.tree.node(node_idx);
         let Some(v) = std::iter::successors(n.parent().filter(|_| n.above.is_none()), |&p| {
-            self.tree.nodes[p]
+            self.tree.node(p)
                 .parent()
-                .filter(|_| self.tree.nodes[p].above.is_none())
+                .filter(|_| self.tree.node(p).above.is_none())
         })
-        .find(|&p| self.tree.nodes[p].scroll.is_some()) else {
+        .find(|&p| self.tree.node(p).scroll.is_some()) else {
             return mask;
         };
         let [dx, dy, dw, dh] = self
@@ -348,13 +348,13 @@ impl PaintBuildColdCoreExt for RuntimeCore {
                 || self.paint.drawn[v],
                 |&(b, _)| [b[0], b[1], b[2] - b[0], b[3] - b[1]],
             );
-        let vr = if snap_disabled || self.tree.nodes[v].vis_flags.no_pixel_snap() {
+        let vr = if snap_disabled || self.tree.node(v).vis_flags.no_pixel_snap() {
             [dx * s, dy * s, (dx + dw) * s, (dy + dh) * s]
         } else {
             let snap_px = |pt: f32| grid(pt, s) * s;
             [snap_px(dx), snap_px(dy), snap_px(dx + dw), snap_px(dy + dh)]
         };
-        let axes = self.tree.nodes[v].scroll_axes;
+        let axes = self.tree.node(v).scroll_axes;
         if axes.x() {
             mask[0] = mask[0].max(vr[0]);
             mask[2] = mask[2].min(vr[2]);
@@ -405,11 +405,11 @@ impl PaintBuildColdCoreExt for RuntimeCore {
             if stop_at == Some(p) {
                 break;
             }
-            parent = self.tree.nodes[p].parent();
+            parent = self.tree.node(p).parent();
         }
         for &p_u32 in chain.iter().rev() {
             let p = p_u32 as usize;
-            let ancestor = &self.tree.nodes[p];
+            let ancestor = self.tree.node(p);
             let k = self.paint.inh_mod_of(&self.paint.inh_scratch[p]).turn;
             if k != 0
                 && ancestor
@@ -517,8 +517,7 @@ impl PaintBuildColdCoreExt for RuntimeCore {
                 glyph_count,
             };
             while let Some(&(owner, start, surface_start)) = inner_sink.layers.last() {
-                if !std::iter::successors(Some(owner), |&p| inner_sink.nodes[p].parent())
-                    .any(|p| p == sticky_node)
+                if !self.tree.contains_descendant(sticky_node, owner)
                 {
                     break;
                 }

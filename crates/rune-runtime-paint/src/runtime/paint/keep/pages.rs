@@ -230,7 +230,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
             && !bridge.fallback_fresh_ids.is_empty()
         {
             for i in 0..n {
-                let is_retried = self.tree.nodes[i]
+                let is_retried = self.tree.node(i)
                     .cold
                     .get()
                     .and_then(|c| c.retained_layer.as_deref())
@@ -238,9 +238,21 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
                         bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == spec.id)
                     });
                 if is_retried {
-                    let end = (keep.end[i] as usize).min(n).max(i + 1);
-                    for f in &mut keep.scan_flags[i..end] {
-                        *f &= !SCAN_CLEAN;
+                    if self.tree.topo_is_synced() {
+                        let root_present = self.tree.is_present(i);
+                        let mut cur = self.tree.walk_preorder_skip(i);
+                        while let Some(j) = cur.next() {
+                            if root_present && self.tree.is_exiting(j) {
+                                cur.skip_subtree(j);
+                                continue;
+                            }
+                            keep.scan_flags[j] &= !SCAN_CLEAN;
+                        }
+                    } else {
+                        let end = (keep.end[i] as usize).min(n).max(i + 1);
+                        for f in &mut keep.scan_flags[i..end] {
+                            *f &= !SCAN_CLEAN;
+                        }
                     }
                     keep.scan_flags[i] |= RETRY_DIRTY;
                     any_dirty = true;
@@ -248,11 +260,11 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
             }
         }
         if any_dirty {
-            for i in (0..n).rev() {
+            let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(&self.tree);
+            while let Some(i) = rev.next(&self.tree) {
                 if (keep.scan_flags[i] & RETRY_DIRTY) != 0 {
                     keep.scan_flags[i] &= !RETRY_DIRTY;
-                    if let Some(p) = self.tree.nodes[i].parent() {
-                        debug_assert!(p < i);
+                    if let Some(p) = self.tree.node(i).parent() {
                         keep.scan_flags[p] = (keep.scan_flags[p] & !SCAN_CLEAN) | RETRY_DIRTY;
                     }
                 }

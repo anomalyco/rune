@@ -45,7 +45,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         let mut ok = painted_ok
             && missed == k.node_missed
             && noted.inst_keep_ok
-            && !(noted.has_outlines && self.text.is_landing_text(self.tree.nodes[i].id.0));
+            && !(noted.has_outlines && self.text.is_landing_text(self.tree.node(i).id.0));
         match node_image {
             NodeImage::Held(held) if noted.img_insts == 1 => k.images.push(held),
             NodeImage::None if noted.img_insts == 0 => {}
@@ -58,11 +58,11 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         let keep_ok = k.recs[i].keep() && ok;
         k.recs[i].set_keep(keep_ok);
         k.recs[i].set_layout_vis(noted.layout_vis);
-        if self.tree.nodes[i].elided.is_some() {
+        if self.tree.node(i).elided.is_some() {
             k.recs[i].set_text_elided(true);
         }
         if !k.cur_virtual_origins.is_empty() && i < k.cur_scene_stamps.len() {
-            k.cur_scene_stamps[i] = buffers::SceneStamp::capture(&self.scene, &self.tree.nodes[i]);
+            k.cur_scene_stamps[i] = buffers::SceneStamp::capture(&self.scene, self.tree.node(i));
         }
     }
 
@@ -117,7 +117,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 !k.subtree_unfit.get(r).copied().unwrap_or(false) || !closed.keep(),
                 "paint keep: subtree_unfit node {r} stayed keepable",
             );
-            if let Some(p) = self.tree.nodes[r].parent() {
+            if let Some(p) = self.tree.node(r).parent() {
                 if !closed.keep() { k.recs[p].set_keep(false); }
                 if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
                 if closed.has_marker() { k.recs[p].set_has_marker(true); }
@@ -176,7 +176,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         } else {
             let open = &mut k.open;
             for i in 0..n {
-                let parent = self.tree.nodes[i].parent();
+                let parent = self.tree.node(i).parent();
                 while let Some(&r) = open.last() && parent.is_none_or(|p| r > p) {
                     k.recs[r].end = i as u32;
                     open.pop();

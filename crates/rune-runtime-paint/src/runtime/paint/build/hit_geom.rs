@@ -20,7 +20,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         {
             return false;
         }
-        if let Some(p) = self.tree.nodes[i].parent()
+        if let Some(p) = self.tree.node(i).parent()
             && !same_f32_4(self.paint.inh_clip_of(&self.paint.inh_scratch[p]), prev.inh_clip_at(p))
         {
             return false;
@@ -31,8 +31,8 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
     fn hover_nodes_geom_changed(&self, prev: &paint_keep::PrevHitGeom<'_>, any_turned: bool) -> bool {
         let n = self.tree.nodes.len();
         let check_interaction = self.tree.has_hover_or_press_visuals || self.tree.has_hover_alone;
-        for i in 0..n {
-            let node = &self.tree.nodes[i];
+        for i in iter_all_slots(&self.tree) {
+            let node = self.tree.node(i);
             if (node.key.is_some() && !node.focus.hover_below)
                 || (check_interaction && node_tracks_interaction(node))
                 || node.vis.cold.get().is_some_and(|c| c.slant != 0.0)
@@ -55,7 +55,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
                 if !self.node_hit_geom_same(prev, i, any_turned) {
                     return true;
                 }
-                cur = self.tree.nodes[i].parent();
+                cur = self.tree.node(i).parent();
             }
         }
         if let Some(scope) = self.kbd.modal_scope.as_ref() {
@@ -68,8 +68,8 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
                 {
                     return true;
                 }
-                for j in 0..n {
-                    let node = &self.tree.nodes[j];
+                for j in iter_all_slots(&self.tree) {
+                    let node = self.tree.node(j);
                     let check_own = layer.own.get(j).copied().unwrap_or(false)
                         && (node.above.is_some()
                             || node.is_portal_surface()
@@ -106,7 +106,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         if hits_same && help_same {
             let slant_moved = self.hit.hits.iter().any(|&(id, _)| {
                 let Some(&i) = self.tree.node_index.get(&id) else { return true };
-                self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.slant != 0.0)
+                self.tree.node(i).vis.cold.get().is_some_and(|c| c.slant != 0.0)
                     && !same_f32_4(self.paint.drawn[i], prev.drawn[i])
             });
             return hit_has_turn || slant_moved || (any_turned && help_has_turn(&self.hit.help_hits));
@@ -118,7 +118,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             if any_turned && (self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0) {
                 return true;
             }
-            if self.tree.nodes[i].window_drag().is_drag() && r[2] > r[0] && r[3] > r[1] {
+            if self.tree.node(i).window_drag().is_drag() && r[2] > r[0] && r[3] > r[1] {
                 has_drag = true;
                 bounds[0] = bounds[0].min(r[0]);
                 bounds[1] = bounds[1].min(r[1]);
@@ -184,7 +184,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             if any_turned && self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 {
                 return true;
             }
-            if self.tree.nodes[i].window_drag().is_drag() {
+            if self.tree.node(i).window_drag().is_drag() {
                 if sp.cur_sid_of(i) != 0 {
                     return true;
                 }
@@ -199,7 +199,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             if any_turned && prev.inh_turn_at(i) != 0 {
                 return true;
             }
-            if self.tree.nodes[i].window_drag().is_drag() {
+            if self.tree.node(i).window_drag().is_drag() {
                 if sp.prev_sid_of(i) != 0 {
                     return true;
                 }
@@ -259,7 +259,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
                         return true;
                     }
                     if let Some(&i) = self.tree.node_index.get(&ida)
-                        && self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.slant != 0.0)
+                        && self.tree.node(i).vis.cold.get().is_some_and(|c| c.slant != 0.0)
                         && !same_f32_4(self.paint.drawn[i], prev.drawn[i])
                     {
                         return true;
@@ -294,7 +294,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         let mut has_drag = false;
         for &(id, r) in &self.hit.hits {
             let Some(&i) = self.tree.node_index.get(&id) else { return true };
-            if !self.tree.nodes[i].window_drag().is_drag() {
+            if !self.tree.node(i).window_drag().is_drag() {
                 continue;
             }
             if moved(self.paint.spatial.cur_sid_of(i)) {

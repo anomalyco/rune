@@ -12,11 +12,11 @@ impl PaintBuildColdStickyCoreExt for RuntimeCore {
         pinh: &Inh,
         pcold_buf: &mut Option<InhCold>,
     ) {
-        let Some(viewport) = viewport.filter(|&v| self.tree.nodes[v].scroll_edges.fade > 0.0)
+        let Some(viewport) = viewport.filter(|&v| self.tree.node(v).scroll_edges.fade > 0.0)
         else {
             return;
         };
-        let Some(parent) = self.tree.nodes[i].parent() else {
+        let Some(parent) = self.tree.node(i).parent() else {
             return;
         };
         let (w0, o0) = self.sticky_fade(parent, viewport, slot, false);
@@ -37,7 +37,7 @@ impl PaintBuildColdStickyCoreExt for RuntimeCore {
         let Some(&v_inh) = self.paint.inh_scratch.get(v) else {
             return (0.0, 0.0, 0.0, None);
         };
-        let vn = &self.tree.nodes[v];
+        let vn = self.tree.node(v);
         let v_cold = self.paint.inh_cold_of(&v_inh);
         let snap_contain_y = v_cold.snap_contain[1];
         let self_contained = vn.vis.cold.get().and_then(|c| c.paint_contain)
@@ -151,7 +151,7 @@ impl PaintBuildColdStickyCoreExt for RuntimeCore {
         let mut kids_fade = 1.0f32;
         let own_off = self
             .scene
-            .get(self.tree.nodes[i].id, prop::OFFSET)
+            .get(self.tree.node(i).id, prop::OFFSET)
             .unwrap_or(rune_motion::Vec2::ZERO);
         let (top, left) = (
             p.rect.y - own_off.y + pinh.dy,

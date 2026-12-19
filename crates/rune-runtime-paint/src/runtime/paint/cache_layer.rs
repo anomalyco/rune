@@ -240,8 +240,8 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             self.paint.cache_paint_scratch.resize(n_nodes, 0);
             // Only cached subtrees read these, so skip everything outside them.
             self.paint.cache_inside_scratch.clear_and_resize(n_nodes);
-            for i in 0..n_nodes {
-                let n = &self.tree.nodes[i];
+            for i in iter_all_slots(&self.tree) {
+                let n = self.tree.node(i);
                 let inside = n.vis_flags.cache() || n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
                 self.paint.cache_inside_scratch.set(i, inside);
             }
@@ -259,9 +259,10 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             });
             let menu_held = self.menu_held_input();
             let store = self.scene.store();
-            for i in (0..n_nodes).rev() {
+            let mut rev = RevAllSlots::new(&self.tree);
+            while let Some(i) = rev.next(&self.tree) {
                 if !self.paint.cache_inside_scratch[i] { continue; }
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let live = store.is_node_animating(n.id)
                     // Sticky, anchored, descendant `clip_in_scroll`, and `backdrop_blur` nodes
                     // depend on live viewport/scroll bounds rather than subtree-local origin.
@@ -369,7 +370,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             let win_focused = self.caret_window_focused();
             for &(idx, a, b) in sel_ranges {
                 if self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
-                    let raw = tagged_hash(CACHE_TAG_SEL, self.tree.nodes[idx].id.0, |sh| (a, b, win_focused).hash(sh));
+                    let raw = tagged_hash(CACHE_TAG_SEL, self.tree.node(idx).id.0, |sh| (a, b, win_focused).hash(sh));
                     fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
                 }
             }
@@ -384,7 +385,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             && self.paint.cache_inside_scratch.get(fi).copied().unwrap_or(false)
         {
             let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();
-            let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.nodes[fi].id.0, |sh| {
+            let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.node(fi).id.0, |sh| {
                 (byte, matches!(aff, crate::text::Affinity::Upstream), blink_armed).hash(sh);
                 sh.write_u32(self.edit.caret_blink.alpha().to_bits());
             });
@@ -392,14 +393,14 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         }
         for &(idx, a, b) in mark_ranges {
             if self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
-                let raw = tagged_hash(CACHE_TAG_MARK, self.tree.nodes[idx].id.0, |sh| (a, b).hash(sh));
+                let raw = tagged_hash(CACHE_TAG_MARK, self.tree.node(idx).id.0, |sh| (a, b).hash(sh));
                 fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
             }
         }
         for (&id, st) in &self.scroll.scrolls {
             let Some(&idx) = self.tree.node_index.get(&id) else { continue };
             if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false)
-                || self.tree.nodes.get(idx).is_none_or(|n| n.id != id)
+                || self.tree.get_node(idx).is_none_or(|n| n.id != id)
             {
                 continue;
             }
@@ -416,7 +417,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
                 continue;
             }
-            let raw = tagged_hash(CACHE_TAG_INPUT_SCROLL, self.tree.nodes[idx].id.0, |sh| sh.write_u32(off.to_bits()));
+            let raw = tagged_hash(CACHE_TAG_INPUT_SCROLL, self.tree.node(idx).id.0, |sh| sh.write_u32(off.to_bits()));
             fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
         }
     }
@@ -426,7 +427,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
     /// output does not depend on the active focus, including focus movement among unrelated nodes.
     #[inline]
     fn focus_paint_mask(&self, i: usize, f: FocusFrame<'_>) -> u8 {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut mask = u8::from(f.default_ring == Some(i));
         if let Some(fc) = n.focus.get() {
             if fc.ring.is_some() {

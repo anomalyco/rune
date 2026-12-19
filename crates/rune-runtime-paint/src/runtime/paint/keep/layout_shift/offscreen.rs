@@ -382,7 +382,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         self.paint.keep.or_insert().open.pop();
         self.paint.keep.or_insert().open_starts.pop();
         for d in 0..len {
-            let (j, n) = (i + d, &self.tree.nodes[i + d]);
+            let (j, n) = (i + d, self.tree.node(i + d));
             let (rect_pt, sr) = if d < cached.len() {
                 (cached[d][0], cached[d][1])
             } else {
@@ -465,11 +465,11 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         }
         let k = self.paint.keep.or_insert();
         for j in (i + 1..end).rev() {
-            if let Some(p) = self.tree.nodes[j].parent() {
+            if let Some(p) = self.tree.node(j).parent() {
                 fold_child_rec(&self.tree.nodes, k, j, p);
             }
         }
-        if let Some(p) = self.tree.nodes[i].parent() {
+        if let Some(p) = self.tree.node(i).parent() {
             fold_child_rec(&self.tree.nodes, k, i, p);
         }
         k.hi = k.hi.max(end);

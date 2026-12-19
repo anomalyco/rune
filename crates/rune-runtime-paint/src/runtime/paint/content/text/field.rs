@@ -22,7 +22,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
     }
 
     fn field_departing(&self, i: usize, now: f64) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         self.motion.flights().iter().any(|f| f.departs(&n.path, n.key.as_deref()) && f.alphas(f.destination, now, self.reduced_motion).0 > 0.0)
     }
 
@@ -142,7 +142,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         &mut self, i: usize, read_only: bool, departing: bool, shown_bytes: Option<(usize, usize)>,
     ) -> Option<(std::rc::Rc<[(usize, usize)]>, Option<usize>, usize, usize)> {
         let (shown_a, shown_b) = shown_bytes?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let inp = n.input.as_ref()?;
         let e = &inp.edit;
         if !inp.spellcheck || e.is_secure() || self.tree.node_is_secure(i) || read_only || e.preedit().is_some() || departing { return None; }
@@ -198,13 +198,13 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         i: usize,
         color: Color,
     ) -> Option<(Color, f32, Option<crate::CaretStyle>)> {
-        if self.edit.text_drag.drop_caret_for(&self.tree.nodes[i].path).is_some() {
-            let inp = self.tree.nodes[i].input.as_ref()?;
+        if self.edit.text_drag.drop_caret_for(&self.tree.node(i).path).is_some() {
+            let inp = self.tree.node(i).input.as_ref()?;
             let c = if inp.caret_inked { inp.caret } else { color };
             return Some((c, 1.0, inp.caret_style));
         }
         let (c, target, allow_blink, style) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let spec = n.text()?;
             match &n.input {
                 Some(inp) => (
@@ -226,7 +226,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         };
         // A launched message can pass through its empty editor. Fade the
         // caret back with the hint, without delaying typing, IME or a drop.
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let c = if n.input.as_ref().is_some_and(|inp| inp.edit.text.is_empty() && !inp.edit.is_composing()) {
             c.alpha(c.a * self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion))
         } else {
@@ -252,7 +252,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             i, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, ins, x0, x1, y0, y1, origin, rest_origin, glide, off, clip, fade, shown, input_caret, ..
         } = *leaf;
         let (node_id, need_placeholder, focused, need_sel_shown, may_spellcheck) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(_), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else {
                 return;
             };
@@ -282,7 +282,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         if need_placeholder {
             let pl_alpha = self.motion.launches().placeholder_alpha(node_id, self.t, self.reduced_motion);
             if pl_alpha > 0.001 {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let (Some(spec), Some(inp)) = (&n.text(), &n.input) else {
                     return;
                 };
@@ -352,7 +352,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         }
         if draw_selection {
             let window_focused = focused && self.caret_window_focused();
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else {
                 return;
             };
@@ -401,7 +401,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             }
         }
         if has_drop_caret {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let Some((byte, side)) = self.edit.text_drag.drop_caret_for(&n.path)
                 && let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input)
             {
@@ -416,11 +416,11 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         // Misspelled words (`El::spellcheck`), but the one the caret is typing.
         if may_spellcheck && !self.tree.node_is_secure(i) && !self.is_node_read_only(i) {
             let shown_bytes = *shown_bytes_cache.get_or_insert_with(|| {
-                let flow = self.tree.nodes[i].text_layout().expect("checked above").view();
+                let flow = self.tree.node(i).text_layout().expect("checked above").view();
                 Self::field_shown_bytes(flow, shown, origin[1], tk)
             });
             if let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, false, false, shown_bytes) {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else { return };
                 let (flow, e) = (laid.view(), &inp.edit);
                 let color = premul(SPELLING, o, srgb);
@@ -451,7 +451,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
     ) {
         let TextLeaf { i, text_start, s, srgb, r, o, tk, gliding, origin: base_origin, clip, fade, text_fades, .. } = *leaf;
         let browse = if sel_ranges.is_empty() { self.caret_browse_collapsed_on(i) } else { None };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         if !spec.selectable || n.input.is_some() {
             return;
@@ -514,7 +514,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         if o <= 0.0 {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
             return;
         };
@@ -576,7 +576,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         {
             let (on_secs, off_secs) = timing.as_secs_pair();
             let node_ok = {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 n.id == target.node
                     && n.input.as_ref().is_some_and(|inp| !inp.edit.is_composing() && inp.edit.anchor == inp.edit.focus)
                     && self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) >= 1.0 - 1e-4
@@ -699,7 +699,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.id != target.node {
             return;
         }

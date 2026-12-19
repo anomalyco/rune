@@ -108,7 +108,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
     video_clock: crate::native_surface::Clock,
     video_signature: &mut u64,
 ) {
-    let Some((surface, _)) = &rt.tree.nodes[i].vis.surface else {
+    let Some((surface, _)) = &rt.tree.node(i).vis.surface else {
         return;
     };
     let Some(surface) = surface.downcast_ref::<crate::NativeSurface>() else {

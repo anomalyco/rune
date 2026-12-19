@@ -169,8 +169,8 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         clip: [f32; 4],
     ) {
         let (has_blocks, has_line_fills, spec_style, rich_style, code_style) = {
-            let Some(spec) = self.tree.nodes[i].text() else { return };
-            if self.tree.nodes[i].text_layout().is_none() {
+            let Some(spec) = self.tree.node(i).text() else { return };
+            if self.tree.node(i).text_layout().is_none() {
                 return;
             }
             let has_blocks = spec.cold.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph);
@@ -190,7 +190,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
             let mut markers: Vec<(f32, f32, usize, Block, u32)> = Vec::new();
             {
                 let (Some(spec), Some(laid)) =
-                    (&self.tree.nodes[i].text(), &self.tree.nodes[i].text_layout())
+                    (&self.tree.node(i).text(), &self.tree.node(i).text_layout())
                 else {
                     return;
                 };
@@ -507,12 +507,12 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         }
         if has_line_fills {
             let (Some(spec), Some(laid)) =
-                (&self.tree.nodes[i].text(), &self.tree.nodes[i].text_layout())
+                (&self.tree.node(i).text(), &self.tree.node(i).text_layout())
             else {
                 return;
             };
             let flow = laid.view();
-            let elided = self.tree.nodes[i].elided;
+            let elided = self.tree.node(i).elided;
             let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
             let drawn = elided.map(|e| e.line_fills(&spec.cold.line_fills));
             let fills = drawn.as_deref().unwrap_or(&spec.cold.line_fills);
@@ -574,7 +574,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         if !self.collect_text_decorations(i, s, color, base_d_origin, rows, link_fx, Some(&mut meta)) {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text() else { return };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let node_time = if reveal.is_some() { self.scene.store().node_time(n.id) } else { 0.0 };
@@ -678,7 +678,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         // Bare inline icons & replacing inline images.
         for idx in 0..self.paint.bare_all_scratch.len() {
             let (pill_idx, at, px) = self.paint.bare_all_scratch[idx];
-            let Some(pill) = self.tree.nodes[i].text().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
+            let Some(pill) = self.tree.node(i).text().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
             let Some(b) = pill.bare.as_deref() else { continue };
             let mut at = [
                 base_rest[0] + (at[0] - base_d_origin[0]) * tk + glide[0],

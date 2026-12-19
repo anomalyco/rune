@@ -71,7 +71,7 @@ fn shift_u32(v: u32, delta: isize) -> u32 {
 
 impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
     fn is_unlifted_shape_leaf(&self, i: usize) -> bool {
-        let Some(n) = self.tree.nodes.get(i) else {
+        let Some(n) = self.tree.get_node(i) else {
             return false;
         };
         if n.vis.paint_order != 0
@@ -88,7 +88,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         }
         let mut cur = n.parent();
         while let Some(p) = cur {
-            let Some(pn) = self.tree.nodes.get(p) else {
+            let Some(pn) = self.tree.get_node(p) else {
                 return false;
             };
             if pn.vis_flags.raise() || self.paint.is_lifted_anchor(p) {
@@ -150,7 +150,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         let mut ok = true;
 
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else {
+            let Some(n) = self.tree.get_node(i) else {
                 ok = false;
                 break;
             };
@@ -585,7 +585,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                                 rec.set_kept_copy(false);
                             }
                         }
-                        cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
+                        cur = self.tree.get_node(idx).and_then(|n| n.parent());
                     }
                     self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
                 } else {
@@ -600,8 +600,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             }
             if let Some(sb) = self
                 .tree
-                .nodes
-                .get(p.node_idx)
+                .get_node(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {

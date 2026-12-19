@@ -62,14 +62,14 @@ impl PaintBuildCoreExt for RuntimeCore {
             if self.paint.paint_rank.is_some() {
                 self.record_paint_rank_cold(n_nodes, i, paint_index);
             }
-            let node_id = self.tree.nodes[i].id;
-            let node_parent = self.tree.nodes[i].parent();
+            let node_id = self.tree.node(i).id;
+            let node_parent = self.tree.node(i).parent();
             // A lifted flight paints outside every ancestor's layer, above the whole window.
             // `El::matched_in_place` keeps the flight in its destination's paint order and layers.
             let is_flight = flying && self.motion.flying.iter().any(|f| f.0 == node_id);
-            let flight_in_place = is_flight && self.tree.nodes[i].vis.flight_in_place && !self.motion.launches().launched(node_id);
+            let flight_in_place = is_flight && self.tree.node(i).vis.flight_in_place && !self.motion.launches().launched(node_id);
             let lift = is_flight && !flight_in_place;
-            let raised = (self.tree.nodes[i].vis_flags.raise() || (tree_order && self.paint.is_lifted_anchor(i))) && !lift;
+            let raised = (self.tree.node(i).vis_flags.raise() || (tree_order && self.paint.is_lifted_anchor(i))) && !lift;
             if lift || raised {
                 self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
                 self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
@@ -82,20 +82,20 @@ impl PaintBuildCoreExt for RuntimeCore {
             { skip_to = paint_index + len; continue; }
             self.keep_open(i, glyph_count);
             let mut pinh = node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
-            if self.tree.nodes[i].hidden() {
+            if self.tree.node(i).hidden() {
                 self.skip_hidden_paint_node(i, pinh);
                 continue;
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if n.material.is_some() { self.paint.has_materials = true; }
             if n.vis.has_surface() { self.paint.fast.or_insert().had_any_surface = true; }
             let next_is_child = if tree_order {
                 self.paint
                     .layer_paint_order
                     .get(paint_index + 1)
-                    .is_some_and(|&j| self.tree.nodes[j as usize].parent() == Some(i))
+                    .is_some_and(|&j| self.tree.node(j as usize).parent() == Some(i))
             } else {
-                i + 1 < n_nodes && self.tree.nodes[i + 1].parent() == Some(i)
+                i + 1 < n_nodes && self.tree.node(i + 1).parent() == Some(i)
             };
             let presented_opt = match node_parent {
                 None => {
@@ -164,7 +164,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 self.apply_sticky_reveal_cold(pr, span, &mut pinh);
             }
             self.apply_row_pose(i, &mut pinh, &mut pcold_buf, s);
-            if self.tree.nodes[i].above.is_some()
+            if self.tree.node(i).above.is_some()
                 && !self.apply_anchored_overlay_cold(i, node_id, parent_cold, &p, &mut pinh, &mut pcold_buf)
             {
                 continue;
@@ -195,7 +195,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 None
             };
             let pmod = *self.paint.inh_mod_of(&pinh);
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let mark = if n.vis.mark != 0 { n.vis.mark } else { pmod.mark };
             let mut own = p.opacity;
             // An actively running presence entrance (not delayed or frozen) takes hits at its
@@ -261,7 +261,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             // once as a layer rather than each primitive taking it over the ones beneath. So
             // does a layer opacity over two paints of the node's own (a label on its fill).
             let cycle_iso = paint_keep::cycle::cycle_isolates(n, loop_held, loop_value);
-            let has_children = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
+            let has_children = next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
             let mut isolate = effective_opacity > 0.001 && (p.blur > 0.0 || dissolve
                 || additive_parent || (paint_own > 0.001 && (paint_own < 1.0 || cycle_iso)
                     && (has_children
@@ -410,7 +410,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 let pc = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));
                 (pc.anchor, pc.anchor_to)
             };
-            layers::record_presence_blur_cohort_node(&mut self.paint.presence_blur_cohort, &self.tree.nodes, &self.scene, self.commit.memo.present_len, cohort_ok, i, raw_edges, cohort_pinh_scale, pc_anchor, pc_anchor_to, clip, vp, s, p.blur);
+            layers::record_presence_blur_cohort_tree(&mut self.paint.presence_blur_cohort, &self.tree, &self.scene, self.commit.memo.present_len, cohort_ok, i, raw_edges, cohort_pinh_scale, pc_anchor, pc_anchor_to, clip, vp, s, p.blur);
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
                 motion_cold::flight_frame_cold(&self.scene, n, &p, own_sc, row_h, dest, Some(self.pointer.flight_rests_mut()))
@@ -630,7 +630,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 self.apply_node_mask_and_row_fade(i, &p, r, sc * s, row_mask, &mut growth_bottom, (&mut clip, &mut fade, &mut fade_origin))
             } else { None };
             let m = filter_margin + 2.0;
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, self.tree.geom(&self.commit.layout).inset(n), screen_r, sc, s);
             let eff_vp = self.paint.retained_leaf_vp_px(node_vp, self.instances.len());
             let mut visible = match node_turn {
@@ -686,12 +686,12 @@ impl PaintBuildCoreExt for RuntimeCore {
             let first_instance = self.instances.len();
             // Native input readiness follows focus, not entrance opacity. An input
             // mounting at opacity zero still needs its IME area in this frame.
-            let input_caret = if self.tree.nodes[i].input.is_some() || self.tree.nodes[i].ime_cursor() {
+            let input_caret = if self.tree.node(i).input.is_some() || self.tree.node(i).ime_cursor() {
                 self.resolve_node_ime_caret_cold(i, r, sc, s, now, gliding, node_turn)
             } else {
                 None
             };
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let paint_visible = clip[2] > clip[0] && clip[3] > clip[1] && if in_cache {
                 motion_cold::in_cache_paint_visible_cold(n, self.tree.geom(&self.commit.layout).inset(n), r, w, h, sc, s, clip, filter_margin, direct_shape_turn)
             } else {

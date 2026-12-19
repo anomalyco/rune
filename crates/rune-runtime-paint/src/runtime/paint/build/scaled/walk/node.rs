@@ -36,7 +36,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             .max(vp[1] - clip[3])
             .max(clip[1] - vp[3]);
         let clipped_cull = empty_clip || clip_gap > 2.0;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let screen_gap = (vp[0] - screen_r[2])
             .max(screen_r[0] - vp[2])
             .max(vp[1] - screen_r[3])
@@ -170,7 +170,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let snap_px = |v: f32| grid(v, s) * s;
         let is_sub_root = subtree_key.is_some();
         let pmod = *self.paint.inh_mod_of(&pinh);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mark = if n.vis.mark != 0 { n.vis.mark } else { pmod.mark };
         let mut own = p.opacity;
         let g_now = group_factor(
@@ -217,7 +217,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
                 || additive_parent
                 || (paint_own > 0.001
                     && paint_own < 1.0
-                    && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
+                    && (next.is_some_and(|j| self.tree.node(j).parent() == Some(i))
                         || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                         || (n.vis.layer_opacity < 1.0 && own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id)) >= 2))));
         let (mut clip, mut fade) = (pinh_clips.1, pcold_in.paint_fade);
@@ -271,7 +271,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             (in_anchor, in_anchor_to)
         };
         let blur = in_blur + p.blur * sc;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
         let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
         let mb_margin = if self.reduced_motion {
@@ -387,7 +387,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let drawn_rect = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
         if pass.write_drawn {
             self.paint.drawn[i] = drawn_rect;
-        } else if self.tree.nodes[i].scroll.is_some() {
+        } else if self.tree.node(i).scroll.is_some() {
             // Preserve `clamp_to_scroll_viewport_cold` parity at non-unit scale ratios by
             // recording only the few scroll viewports in `saved_scroll_drawn`.
             pass.saved_scroll_drawn.push((i, self.paint.drawn[i]));
@@ -403,7 +403,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         } else {
             None
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let scale_ratio = mode.ratio().unwrap_or(1.0);
         let target_s = s * scale_ratio;
         let stroke_user_sc = if screen_units.non_scaling_strokes && sc > 1e-6 * scale_ratio {
@@ -481,7 +481,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && visible;
         let caret = if painted && pass.emit_caret {
             let redacted = self.tree.node_is_secure(i);
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             n.input
                 .as_ref()
                 .filter(|inp| inp.edit.focused && self.can_focus(i) && !self.node_disabled(i))
@@ -505,7 +505,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
                 gliding: false,
                 pos_gliding: false,
                 unscaled,
-                un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2] && !(unscaled && self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.no_offset_snap)),
+                un_snapped_offset: self.tree.node(i).vis.offset != [0.0; 2] && !(unscaled && self.tree.node(i).vis.cold.get().is_some_and(|c| c.no_offset_snap)),
                 turn_index,
                 direct_shape_turn: None,
                 caret,
@@ -537,12 +537,12 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             }
         }
         if let Some(ts) = text_start
-            && self.tree.nodes[i].input.is_none()
-            && self.tree.nodes[i]
+            && self.tree.node(i).input.is_none()
+            && self.tree.node(i)
                 .text()
                 .is_some_and(|spec| spec.truncate_fade || spec.cold.live.is_some())
         {
-            let text_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
+            let text_clip = if self.tree.node(i).collapsing() && !self.tree.node(i).clips_both_axes() {
                 intersect(clip, r)
             } else {
                 clip
@@ -572,7 +572,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         }
 
         border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
             let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));
             let rs = if mode.is_live() {
@@ -594,7 +594,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         if mask >= 0.0 {
             hit_clip[3] = hit_clip[3].min(r[3]);
             let mut r = r;
-            if let Some(g) = self.motion.grows.get(&self.tree.nodes[i].id) { r[3] += g.text_lead() * sc * s; }
+            if let Some(g) = self.motion.grows.get(&self.tree.node(i).id) { r[3] += g.text_lead() * sc * s; }
             let mut next_clip = clip;
             next_clip[3] = next_clip[3].min(r[3]);
             let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i)
@@ -626,7 +626,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             return Ok(Some(skip_end));
         }
 
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut dy = pinh.dy;
         let mut next_rigid = pinh.rigid;
         let paint_contain = match n.vis.cold.get().and_then(|c| c.paint_contain) {

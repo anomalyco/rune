@@ -78,7 +78,7 @@ impl PaintBuildSnapshotTextRedactedCoreExt for RuntimeCore {
         s: f32,
     ) -> Option<MaskedSnapshotLayout> {
         let (mask_text, base_style) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let spec = n.text()?;
             let raw = spec.display_str(n.input.as_deref());
             let mask_text: Arc<str> = if raw.is_empty() {
@@ -90,7 +90,7 @@ impl PaintBuildSnapshotTextRedactedCoreExt for RuntimeCore {
         };
 
         let layout = {
-            let spec = self.tree.nodes[i].text()?;
+            let spec = self.tree.node(i).text()?;
             if mask_text.is_empty() {
                 let mut mask_input = spec.as_text_input_unkeyed(&mask_text, base_style);
                 mask_input.blocks = &[];
@@ -130,7 +130,7 @@ impl PaintBuildSnapshotTextRedactedCoreExt for RuntimeCore {
         s: f32,
         tk: f32,
     ) -> Option<(f32, bool)> {
-        let inp = self.tree.nodes[i].input.as_ref().filter(|inp| inp.single_line)?;
+        let inp = self.tree.node(i).input.as_ref().filter(|inp| inp.single_line)?;
         let flow = crate::text::TextFlow::Single(&masked.layout);
         let keep_unfocused = !inp.edit.focused && self.input_shows_selection(i);
         let raw_scroll = masked_single_line_offset(inp, masked.text.len(), flow, keep_unfocused, s, (x1 - x0) / tk.max(1e-4));
@@ -150,7 +150,7 @@ impl PaintBuildSnapshotTextRedactedCoreExt for RuntimeCore {
         tk: f32,
     ) -> Option<(Option<usize>, Option<usize>, Option<f32>)> {
         let m = self.build_masked_snapshot_layout(i, s)?;
-        let spec = self.tree.nodes[i].text()?;
+        let spec = self.tree.node(i).text()?;
         let flow = crate::text::TextFlow::Single(&m.layout);
         let mask_len = m.text.len();
         let masked_w = crate::runtime::text_width(flow.full_width() * tk);
@@ -178,7 +178,7 @@ impl PaintBuildSnapshotTextRedactedCoreExt for RuntimeCore {
         tk: f32,
         clip: [f32; 4],
     ) -> Option<[f32; 4]> {
-        let spec = self.tree.nodes[i].text()?;
+        let spec = self.tree.node(i).text()?;
         ((spec.truncate || spec.truncate_fade) && masked.layout.full_width() * tk > x1 - x0)
             .then_some([clip[0].max(x0), clip[1], clip[2].min(x1), clip[3]])
     }

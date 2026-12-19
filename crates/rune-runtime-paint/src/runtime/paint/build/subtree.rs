@@ -132,12 +132,67 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
     order
 }
 
+/// [`TreeState`]-backed variant of [`collect_subtree_order`] using `SlotTopo` when synchronized
+/// (preserving present pre-order followed by retained exiting tail slots when `layer_paint_order`
+/// is empty, and falling back to [`collect_subtree_order`] when `topo` is stale).
+pub(super) fn collect_subtree_order_tree(
+    tree: &types::TreeState,
+    layer_paint_order: &[u32],
+    root_idx: usize,
+) -> Vec<usize> {
+    if !tree.topo_is_synced() || root_idx >= tree.nodes.len() {
+        return collect_subtree_order(&tree.nodes, layer_paint_order, root_idx);
+    }
+    let mut order = if layer_paint_order.is_empty() {
+        if tree.is_present(root_idx) {
+            let mut out = Vec::new();
+            let mut cur = tree.walk_preorder_skip(root_idx);
+            while let Some(i) = cur.next() {
+                if tree.is_exiting(i) {
+                    cur.skip_subtree(i);
+                    continue;
+                }
+                out.push(i);
+            }
+            for i in tree.exiting_slots() {
+                if tree.contains_descendant(root_idx, i) {
+                    out.push(i);
+                }
+            }
+            out
+        } else {
+            tree.walk_preorder(root_idx).collect()
+        }
+    } else {
+        let mut in_subtree = vec![false; tree.nodes.len()];
+        let mut inside_count = 0usize;
+        for i in tree.walk_preorder(root_idx) {
+            in_subtree[i] = true;
+            inside_count += 1;
+        }
+        let mut out = Vec::with_capacity(inside_count);
+        for &i_u32 in layer_paint_order {
+            let i = i_u32 as usize;
+            if in_subtree.get(i).copied() == Some(true) {
+                out.push(i);
+            }
+        }
+        out
+    };
+    if let Some(pos) = order.iter().position(|&i| i == root_idx)
+        && pos != 0
+    {
+        order[..=pos].rotate_right(1);
+    }
+    order
+}
+
 /// Computes the isolated parent inheritance for `root_idx`: preserves ancestor scale, screen-unit
 /// scaling flags, hover-group and press state, and layout offsets, while clearing ancestor clips,
 /// fades, blur, brightness, colour-matrix filters, opacity isolation, cache flags, and turns so
 /// the subtree renders cleanly on its own.
 fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, inh::InhMod, InhCold) {
-    let mut pinh = core.tree.nodes[root_idx]
+    let mut pinh = core.tree.node(root_idx)
         .parent()
         .and_then(|pr| core.paint.inh_scratch.get(pr).copied())
         .unwrap_or_else(|| core.root_inh());
@@ -362,7 +417,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
         let Some(root_idx) = self.live_named(None, key) else {
             return Err(no_mounted_element(key));
         };
-        let order = collect_subtree_order(&self.tree.nodes, &self.paint.layer_paint_order, root_idx);
+        let order = collect_subtree_order_tree(&self.tree, &self.paint.layer_paint_order, root_idx);
         if order.is_empty() {
             return Err(no_mounted_element(key));
         }

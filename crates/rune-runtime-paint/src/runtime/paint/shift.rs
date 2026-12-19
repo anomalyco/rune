@@ -248,7 +248,7 @@ impl Default for ShiftRec {
     let r = k.prev[o];
     let sr = k.prev_shift[o];
     let sr_origin = k.prev_origin_of(sr);
-    let cur_parent = rt.tree.nodes[i].parent();
+    let cur_parent = rt.tree.node(i).parent();
     let old_parent = cur_parent.map(|p| k.old[p] as usize);
     let (pinh_clip, pinh_paint_clip) = pinh_clips;
     let (old_outer_clip, old_outer_paint_clip, old_entering_cold) = match old_parent {
@@ -373,7 +373,7 @@ impl Default for ShiftRec {
     let has_scroll_err = raw_scroll_err || deep_scroll_y || origin_rebase_y != 0.0;
     if has_scroll_err
         && (!pcold.in_scroll
-            || rt.tree.nodes[i].scroll.is_some()
+            || rt.tree.node(i).scroll.is_some()
             || !f32_same(old_h.dy, sr_origin[1])
             || !f32_same(old_h.rigid[1], sr_origin[3])
             || (sr.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)
@@ -829,7 +829,7 @@ fn plan_rigid_glide_changed(rt: &RuntimeCore, i: usize, plan: &ShiftPlan) -> boo
         return plan.growth_bottom_base_xor != 0;
     }
     let k = rt.paint.keep.or_init();
-    let old_gb = rt.tree.nodes[i]
+    let old_gb = rt.tree.node(i)
         .parent()
         .and_then(|pr| k.old.get(pr).copied())
         .and_then(|po| k.inh.get(po as usize))

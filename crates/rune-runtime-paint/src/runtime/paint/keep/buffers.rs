@@ -353,7 +353,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
             for &cid in self.motion.stacks.keys() {
                 let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
                 if ci >= n { continue; }
-                let cn = &self.tree.nodes[ci];
+                let cn = self.tree.node(ci);
                 if cn.virtual_list()
                     && cn.growth.is_some()
                     && let Some(v) = self.commit.virtuals.get(cn.path.as_str())
@@ -396,7 +396,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
             let Some(&list_idx) = self.tree.node_index.get(&cid) else { continue };
             if list_idx >= n { continue; }
             let mut list_end = list_idx + 1;
-            while list_end < n && self.tree.nodes[list_end].parent().is_some_and(|p| p >= list_idx) {
+            while list_end < n && self.tree.node(list_end).parent().is_some_and(|p| p >= list_idx) {
                 list_end += 1;
             }
             k.stepped_virtual_origins.push((list_idx as u32, list_end as u32, delta_origin));
@@ -436,7 +436,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
                 if ou >= k.prev.len() || ou >= k.prev_scene_stamps.len() || ou >= k.inh.len() {
                     continue;
                 }
-                let node = &self.tree.nodes[j];
+                let node = self.tree.node(j);
                 if node.virtual_list()
                     || node.vis_flags.no_pixel_snap()
                     || k.inh[ou].snap_off()

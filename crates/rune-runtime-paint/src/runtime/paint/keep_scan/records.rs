@@ -280,29 +280,29 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
             }
             if extra != k.shift[i].bounds {
                 k.shift[i].bounds = extra;
-                let mut cur = self.tree.nodes[i].parent();
+                let mut cur = self.tree.node(i).parent();
                 while let Some(p) = cur {
                     k.shift[p].bounds = shift::union_bounds(k.shift[p].bounds, extra);
-                    cur = self.tree.nodes[p].parent();
+                    cur = self.tree.node(p).parent();
                 }
             }
         }
         if shape_flags.unquantized_tri && i < k.shift.len() {
             k.shift[i].flags &= !shift::SHIFT_VIS;
             k.recs[i].set_layout_vis(false);
-            let mut cur = self.tree.nodes[i].parent();
+            let mut cur = self.tree.node(i).parent();
             while let Some(p) = cur {
                 k.shift[p].flags &= !shift::SHIFT_VIS;
                 k.recs[p].set_layout_vis(false);
-                cur = self.tree.nodes[p].parent();
+                cur = self.tree.node(p).parent();
             }
         }
         if shape_flags.unshiftable && i < k.shift.len() && (k.shift[i].flags & shift::HAS_UNBOXED_SHAPE) == 0 {
             k.shift[i].flags |= shift::HAS_UNBOXED_SHAPE;
-            let mut cur = self.tree.nodes[i].parent();
+            let mut cur = self.tree.node(i).parent();
             while let Some(p) = cur {
                 k.shift[p].flags |= shift::HAS_UNBOXED_SHAPE;
-                cur = self.tree.nodes[p].parent();
+                cur = self.tree.node(p).parent();
             }
         }
     }
@@ -324,9 +324,9 @@ impl PaintKeepScanRecords2CoreExt for RuntimeCore {
         let node_idx = if let Some(idx) = instance_index {
             self.paint.keep.or_init().node_for_instance(&self.tree.nodes, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
-            self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
+            crate::runtime::paint::helpers::iter_all_slots(&self.tree).find(|&i| self.tree.node(i).vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false))?
         } else { return None; };
-        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
+        let label = crate::runtime::commit::path::keyed_scope(&self.tree.node(node_idx).path);
         (!label.is_empty()).then_some(label)
     }
 }
@@ -391,7 +391,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let was_images = was.images(&k.prev_rec_extras);
         if k.images[range(now.images(&k.rec_extras))] != k.prev_images[range(was_images)] { differ.push("held images"); }
         if !differ.is_empty() && !(allow_image_race && self.held_images_raced(was_images, differ)) {
-            let path = self.tree.nodes[r].path.as_str();
+            let path = self.tree.node(r).path.as_str();
             self.paint.keep.or_insert().record_mismatch(shifted, path, differ);
         }
     }

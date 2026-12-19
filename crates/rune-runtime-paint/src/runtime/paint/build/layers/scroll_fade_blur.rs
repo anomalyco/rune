@@ -135,7 +135,7 @@ impl PaintBuildLayersScrollFadeBlurCoreExt for RuntimeCore {
         {
             return 0;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mask = if n.scroll.is_some() || n.scroll_axes.x() {
             crate::runtime::paint::soft_edges::scroll_mixed_fade_overlap_mask(
                 *fade, *fade_origin, next_clip, inner_origin, own,
@@ -301,7 +301,7 @@ impl PaintBuildLayersScrollFadeBlurCoreExt for RuntimeCore {
             inherit_fade(fade, fade_origin, *clip, mask_rect, fea);
         }
         if row_mask >= 0.0 {
-            let row = &self.tree.nodes[i];
+            let row = self.tree.node(i);
             let track = self.motion.grows.get(&row.id);
             let mut r = r;
             if let Some(g) = track { r[3] += g.text_lead() * k; }
@@ -390,11 +390,7 @@ impl PaintBuildLayersScrollFadeBlurCoreExt for RuntimeCore {
     fn close_sfb_exempt_to_parent(&mut self, node_parent: Option<Option<usize>>) {
         while let Some(&(sticky_node, sfb_draw_idx, start, edge_mask)) = self.paint.open_sfb_exempt.last() {
             if let Some(target_parent) = node_parent {
-                let mut parent = target_parent;
-                while let Some(p) = parent && p != sticky_node {
-                    parent = self.tree.nodes[p].parent();
-                }
-                if parent == Some(sticky_node) {
+                if target_parent.is_some_and(|p| self.tree.contains_descendant(sticky_node, p)) {
                     break;
                 }
             }
@@ -440,7 +436,7 @@ impl PaintBuildLayersScrollFadeBlurCoreExt for RuntimeCore {
         if self.instances.get(start).is_none_or(|inst| inst.params[3] != crate::render::LAYER_SCROLL_FADE_BLUR_PARAM) {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let exempt_sibling = (self.tree.has_sticky && (self.sticky_y_of(i).is_some() || self.sticky_x_of(i).is_some()))
             || (self.tree.has_above && n.above.is_some())
             || n.handlers.get().is_some_and(|h| h.modal.is_some())

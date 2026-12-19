@@ -352,7 +352,7 @@ impl<'a> ScaledGuard<'a> {
                 Some(ix) => !ix.inputs.is_empty(),
                 None => (0..order.len()).any(|pos| {
                     let idx = order.at(pos, &core.paint.layer_paint_order);
-                    core.tree.nodes[idx].input.is_some()
+                    core.tree.node(idx).input.is_some()
                 }),
             };
         let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());

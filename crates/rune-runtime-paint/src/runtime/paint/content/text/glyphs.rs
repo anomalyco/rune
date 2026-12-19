@@ -29,7 +29,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
         if base_cull_empty && opening.is_none() {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         let text_str = spec.display_str(n.input.as_deref());
         let flow = laid.view();
@@ -46,7 +46,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 if clips_at(edge) { return true; }
                 let mut parent = Some(p);
                 while let Some(j) = parent {
-                    let a = &self.tree.nodes[j];
+                    let a = self.tree.node(j);
                     if a.vis.growth_card.is_some() {
                         // The outer stream may already be growing past this card.
                         // Its own presented bottom includes the scale and inset.

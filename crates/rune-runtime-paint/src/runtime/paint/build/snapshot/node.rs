@@ -23,7 +23,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         } = node;
         let inv_s = inv_scale(s);
         let srgb = self.paint.srgb_blend;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let o = (o * n.vis.paint_alpha).clamp(0.0, 1.0);
         let key_arc: Option<Arc<str>> = n.key.as_deref().map(Arc::from);
         let node_id = n.id;
@@ -41,8 +41,8 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
 
         // System material diagnostic + fallback tracking (resolve fallback fill matching headless path).
-        let has_material = self.tree.nodes[i].material.is_some();
-        if has_material && effective_opacity * self.tree.nodes[i].vis.paint_alpha > 0.001 {
+        let has_material = self.tree.node(i).material.is_some();
+        if has_material && effective_opacity * self.tree.node(i).vis.paint_alpha > 0.001 {
             self.paint.snapshot_warn("system_material", key_arc.as_deref());
             if cold::material_box_in_view(&self.paint, r, clip, hit_clip, vp, turn_index, false) {
                 self.paint.material_fallbacks.push(node_id);
@@ -50,8 +50,8 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
 
         let stuck_k = self.stuck_shadow_alpha(i);
-        let focus_flat = self.tree.nodes[i].focus.flat_within && self.focus_within(i);
-        let n = &self.tree.nodes[i];
+        let focus_flat = self.tree.node(i).focus.flat_within && self.focus_within(i);
+        let n = self.tree.node(i);
         let stuck_shadows: &[crate::el::Shadow] = match &n.sticky {
             Some(st) if stuck_k > 0.0 => &st.shadows,
             _ => &[],
@@ -125,7 +125,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }) || (!focus_flat && self.motion.retreating_shadows_of(node_id).iter().any(|rs| {
             self.color(node_id, P_SHADOWS[rs.slot as usize], rs.shadow.color).a > 0.0
         }));
-        let slant = self.tree.nodes[i].vis.slant;
+        let slant = self.tree.node(i).vis.slant;
         if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             if has_visible_shadow {
                 rec.warn("shadow", key_arc.as_deref());
@@ -137,13 +137,13 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
 
         // Interaction / focus overlays over fill.
         let mut overlay = [0.0f32; 4];
-        if let Some(c) = self.tree.nodes[i].focus.highlight && self.highlight_visible(i) {
+        if let Some(c) = self.tree.node(i).focus.highlight && self.highlight_visible(i) {
             overlay = over(premul(c, 1.0, srgb), overlay);
         }
-        if let Some(c) = self.tree.nodes[i].focus.fill && self.focus_ring_visible(i) {
+        if let Some(c) = self.tree.node(i).focus.fill && self.focus_ring_visible(i) {
             overlay = over(premul(c, 1.0, srgb), overlay);
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if !focus_flat
             && (n.vis.hover().a > 0.0 || self.scene.store().is_animating(node_id, P_HOVER_C))
             && hov_v > 0.0
@@ -178,14 +178,14 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             }
             let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
             if has_area && has_grad && grad_keep > 0.0005 {
-                let g = self.tree.nodes[i].vis.gradient.as_deref().copied().unwrap_or_default();
+                let g = self.tree.node(i).vis.gradient.as_deref().copied().unwrap_or_default();
                 let top_a = self.color(node_id, P_GRADIENT[0], g[0]).a * o * grad_keep;
                 let bot_a = self.color(node_id, P_GRADIENT[1], g[1]).a * o * grad_keep;
                 if top_a > 0.0005 || bot_a > 0.0005 {
                     self.paint.snapshot_warn("gradient", key_arc.as_deref());
                 }
             }
-            if has_area && grad_keep > 0.0005 && let Some(rg) = &self.tree.nodes[i].vis.radial {
+            if has_area && grad_keep > 0.0005 && let Some(rg) = &self.tree.node(i).vis.radial {
                 let feat = match rg.geometry {
                     crate::el::GradientGeometry::Radial { .. } => "radial_gradient",
                     crate::el::GradientGeometry::Linear { .. } => "linear_gradient",
@@ -194,7 +194,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                 self.paint.snapshot_warn(feat, key_arc.as_deref());
             }
             #[cfg(feature = "media")]
-            if self.tree.nodes[i].vis.has_surface() {
+            if self.tree.node(i).vis.has_surface() {
                 crate::runtime::paint::hooks::snapshot_surface_leaf(
                     self,
                     i,
@@ -247,14 +247,14 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
 
         // Border (per-side widths `[top, right, bottom, left]`, single resolved colour, optional dash).
-        let stroke_user_sc = if self.tree.nodes[i].vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units).non_scaling_strokes && sc > 1e-6 {
+        let stroke_user_sc = if self.tree.node(i).vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units).non_scaling_strokes && sc > 1e-6 {
             1.0
         } else {
             sc
         };
-        let bw_px = pixel_snap::line_width(self.tree.nodes[i].vis.border_width() * s) * stroke_user_sc;
-        let focus_border = self.tree.nodes[i].focus.border.filter(|_| self.focus_ring_visible(i));
-        let n = &self.tree.nodes[i];
+        let bw_px = pixel_snap::line_width(self.tree.node(i).vis.border_width() * s) * stroke_user_sc;
+        let focus_border = self.tree.node(i).focus.border.filter(|_| self.focus_ring_visible(i));
+        let n = self.tree.node(i);
         let resolve_border = |rest| {
             paint_tracks::replace_color(
                 rest,
@@ -318,14 +318,14 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                     dash: border_dash,
                 }));
             }
-            if !effect_emitted && self.tree.nodes[i].vis.effect.is_some() {
+            if !effect_emitted && self.tree.node(i).vis.effect.is_some() {
                 rec.warn("effect", key_arc.as_deref());
             }
         }
 
         // Outline / keyboard focus ring.
         let focus_ring = self.node_focus_ring(i, default_ring);
-        if let Some(ol) = focus_ring.or(self.tree.nodes[i].vis.outline) {
+        if let Some(ol) = focus_ring.or(self.tree.node(i).vis.outline) {
             let c = if focus_ring.is_some() {
                 ol.color
             } else {
@@ -335,7 +335,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             if oc.a > 0.0 && ol.width > 0.0 {
                 let mut ol_shape = shape;
                 if focus_ring.is_some()
-                    && let Some(rr) = self.tree.nodes[i].focus.ring_radius
+                    && let Some(rr) = self.tree.node(i).focus.ring_radius
                 {
                     ol_shape.radii = [rr.max(0.0) * sc; 4];
                 }
@@ -352,7 +352,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
 
         // Leaf content (same order as `paint_content`).
-        let content_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
+        let content_clip = if self.tree.node(i).collapsing() && !self.tree.node(i).clips_both_axes() {
             intersect(clip, r)
         } else {
             clip
@@ -369,7 +369,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             [content_clip[0], content_clip[2]]
         };
 
-        if self.tree.nodes[i].vis.grid.is_some() {
+        if self.tree.node(i).vis.grid.is_some() {
             let grid_s = if sc == 1.0 { s } else { s * sc };
             self.snapshot_grid(i, &key_arc, grid_s, inv_s, r, r_exact, content_clip, o);
         }
@@ -382,7 +382,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             pixel_snap::quantize_px(pinh.rigid[0] * s),
             scroll_pose::quantize_rigid_y(pinh.rigid[1], pc_rigid_err, pc_phase, pc_phase_err, s),
         ];
-        let snap_disabled = pinh.snap_off() || self.tree.nodes[i].vis_flags.no_pixel_snap();
+        let snap_disabled = pinh.snap_off() || self.tree.node(i).vis_flags.no_pixel_snap();
         let moving_to_one = scale_motion == ScaleMotion::Moving
             && scale_lands_at_one
             && (pc_still_0 - 1.0).abs() <= 1e-5;
@@ -415,10 +415,10 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             i, r, exact_off, sc, cover, scale_motion, pc_still_0, moving_to_one, gliding, shown,
         );
 
-        let group = group_lit(&self.scene, &self.tree.nodes[i], self.paint.inh_mod_of(pinh).group);
+        let group = group_lit(&self.scene, self.tree.node(i), self.paint.inh_mod_of(pinh).group);
 
         // Vector Shape -> diagnostic.
-        if self.tree.nodes[i]
+        if self.tree.node(i)
             .vis
             .resolve_shape(shape_size, s, self.paint.passive_shape_mode)
             .is_some()
@@ -427,27 +427,27 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
 
         // Pixels image (resolved directly without populating `ImageAtlas`).
-        if has_area && let Some(pixels) = self.tree.nodes[i].vis.pixels.clone() {
+        if has_area && let Some(pixels) = self.tree.node(i).vis.pixels.clone() {
             self.snapshot_pixels(i, &pixels, r, r_exact, [w, h], sc, snaps, cover.is_some(), o, s, key_arc.as_deref());
         }
 
         // Icon / positioned text / rich text.
-        let text_color = self.tree.nodes[i]
+        let text_color = self.tree.node(i)
             .vis
             .icon
             .as_ref()
             .map(|(_, c)| *c)
-            .or_else(|| self.tree.nodes[i].text().map(|sp| sp.color))
+            .or_else(|| self.tree.node(i).text().map(|sp| sp.color))
             .map(|c| self.color(node_id, P_TEXT, c));
 
-        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
+        if let (Some((ic, _)), Some(tc)) = (self.tree.node(i).vis.icon.clone(), text_color) {
             self.snapshot_leaf_icon(
                 i, &ic, r, r_exact, [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
                 sc, o, snaps, cover.is_some(), scale_motion, group, tc, pressed, press_to, loop_value, s,
             );
-        } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
+        } else if self.tree.node(i).text_spec().is_some_and(|t| t.positioned().is_some()) {
             self.paint.snapshot_warn("positioned_text", key_arc.as_deref());
-        } else if self.tree.nodes[i].text().is_some() && self.tree.nodes[i].text_layout().is_some()
+        } else if self.tree.node(i).text().is_some() && self.tree.node(i).text_layout().is_some()
             && let Some(tc) = text_color
         {
             let link_fx = self.link_fx(i);
@@ -476,14 +476,14 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             self.snapshot_leaf_text(leaf_box, &link_fx, sel_ranges, mark_ranges);
         }
 
-        if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
+        if self.tree.node(i).vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
             self.snapshot_dot_cycle(
                 i, r, [w, h], o, base_opacity, loop_vis, clip, content_clip, inv_s, &key_arc,
                 continuous_already_warned,
             );
         }
 
-        if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
+        if self.tree.node(i).vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
             self.record_web_image(
                 i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index,
             );
@@ -518,7 +518,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             self.paint.fast.or_insert().headless_pixels.push((i, pid, pgen));
         }
         let inv_s = inv_scale(s);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let has_wrap = n.vis.pixels_wrap.is_some();
         let pixels_tint = n.vis.pixels_tint;
         let (rect_px, crop) = if has_wrap {
@@ -594,7 +594,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         let inv_s = inv_scale(s);
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
         let (w_exact, h_exact) = ((r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0));
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let node_id = n.id;
         let color = paint_tracks::press_tint(paint_tracks::group_tint(n, text_color, group), press_to, pressed);
         let has_rot_loop = matches!(
@@ -681,7 +681,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         key: &Option<Arc<str>>,
         continuous_already_warned: bool,
     ) {
-        let Some(spec) = self.tree.nodes[i]
+        let Some(spec) = self.tree.node(i)
             .vis
             .cold
             .get()
@@ -700,7 +700,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (node_id, continuous, mirror_x) = (
             n.id,
             n.vis_flags.continuous_corners(),

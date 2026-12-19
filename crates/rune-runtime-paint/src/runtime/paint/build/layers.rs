@@ -10,6 +10,7 @@ use super::*;
 #[doc(hidden)] pub mod presence_blur;
 #[doc(hidden)] pub mod scroll_fade_blur;
 #[doc(hidden)] pub use presence_blur::record_presence_blur_cohort_node;
+pub(super) use presence_blur::record_presence_blur_cohort_tree;
 #[doc(hidden)] pub use scroll_fade_blur::maybe_isolate_flight_fade_stops;
 
 #[derive(Clone, Copy)]
@@ -170,7 +171,7 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
 impl PaintBuildLayersCoreExt for RuntimeCore {
     #[inline]
     fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
-        if !self.tree.nodes[node_idx].vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
+        if !self.tree.node(node_idx).vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
             return mask;
         }
         self.clamp_to_scroll_viewport_cold(node_idx, mask, snap_disabled, s)
@@ -215,7 +216,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             mixed_mask_fade, layers, active_cache,
         } = node;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let screen_units = n.vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units);
         let is_screen_box = n.vis.screen_box();
         let has_screen_units = screen_units.any() || is_screen_box;
@@ -238,7 +239,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         } else {
             false
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         // A negative clip radius rounds with continuous corners (`render::corner_extent`).
         let mask_r = self.clamp_to_scroll_viewport(i, r, pinh.snap_off() || n.vis_flags.no_pixel_snap(), s);
         let (mw, mh) = ((mask_r[2] - mask_r[0]).max(0.0), (mask_r[3] - mask_r[1]).max(0.0));
@@ -294,7 +295,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             );
         }
         let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pinh, pcold_buf, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let had_outer_round = rounded.is_some();
         if let Some(mask) = own_round { *rounded = Some(mask); }
         if let Some((mask, _)) = *rounded { *clip = intersect(*clip, mask); }
@@ -304,14 +305,14 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             self.open_cutout_layers_cold(i, r, w, h, sc * s, clip, fade, fade_origin, rounded, &mut layer_round, layers);
         }
         if !skip_paint && paint_visible_alpha && clip_non_empty && w > 0.0 && h > 0.0
-            && self.tree.nodes[i].vis.cold.get().is_some_and(|vc| vc.mask.is_some())
+            && self.tree.node(i).vis.cold.get().is_some_and(|vc| vc.mask.is_some())
         {
             self.open_linear_mask_layer_cold(i, [r[0], r[1], w, h], clip, fade, fade_origin, rounded, &mut layer_round, layers);
         }
         if !skip_paint && paint_visible_alpha && clip_non_empty && w > 0.0 && h > 0.0
             && !self.reduced_motion
-            && (self.tree.nodes[i].vis.cold.get().is_some_and(|vc| vc.motion_blur.is_some())
-                || self.tree.nodes[i].cold.get().is_some_and(|c| !c.live.is_empty()))
+            && (self.tree.node(i).vis.cold.get().is_some_and(|vc| vc.motion_blur.is_some())
+                || self.tree.node(i).cold.get().is_some_and(|c| !c.live.is_empty()))
         {
             self.open_motion_blur_layer_cold(i, [r[0], r[1], w, h], sc * s, clip, fade, fade_origin, rounded, &mut layer_round, layers);
         }
@@ -320,7 +321,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         } else {
             (false, false)
         };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let own_blend_mode = n.vis.blend_mode();
         let (iso_layer_filter, iso_layer_mips) = if turned_layer_idx.is_none() {
             (n.vis.layer_filter(), n.vis.layer_mips())
@@ -362,7 +363,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         *isolate |= soft_fade_isolate || text_fade_isolate;
         let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
         let mut effect_emitted = false;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if !own_layer_is_non_opacity
             && let Some(effect) = n.vis.effect
             && effect.backdrop
@@ -412,7 +413,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         let primitive_start = self.instances.len();
         let surface_start = self.surfaces.len();
         // Include native surface geometry, which lives beside the primitive stream.
-        if !skip_paint && self.tree.nodes[i].vis.has_surface() {
+        if !skip_paint && self.tree.node(i).vis.has_surface() {
             for &(_, at, _) in layers.iter() {
                 let b = &mut self.instances[at].rect;
                 let hi = [(b[0] + b[2]).max(r[2].min(clip[2])), (b[1] + b[3]).max(r[3].min(clip[3]))];

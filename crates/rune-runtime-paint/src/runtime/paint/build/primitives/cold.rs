@@ -94,7 +94,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         windows_blur_hole: Option<f32>,
         blur_hole: Option<f32>,
     ) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
             Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
             _ => (0.0, &[]),
@@ -223,7 +223,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         clip: [f32; 4],
         fade: [f32; 4],
     ) -> Instance {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let base_phase = self.scene.get(n.id, P_DASH_PHASE).unwrap_or(n.vis.border_dash_phase);
         let looped_phase = if matches!(
             n.looping.as_ref().map(|l| l.kind),
@@ -263,7 +263,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         clip: [f32; 4],
         fade: [f32; 4],
     ) {
-        let Some(rg) = self.tree.nodes[i].vis.border_linear.as_deref() else {
+        let Some(rg) = self.tree.node(i).vis.border_linear.as_deref() else {
             return;
         };
         let crate::el::GradientGeometry::Linear { angle } = rg.geometry else {
@@ -321,7 +321,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             upright_border, slant_uv, slant, flat, border_a, blur, s, k_px, o, srgb, now,
             clip, fade, fade_origin, loop_value, video_clock, video_signature,
         } = a;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if has_area && fill[3] > 0.0005 && !flat {
             self.instances.push(Instance {
                 rect: [r[0], r[1], w, h],
@@ -506,11 +506,11 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn maybe_record_opacity_cycle_rect_cold(&mut self, a: OpacityCycleRectArgs) -> bool {
-        let n = &self.tree.nodes[a.i];
+        let n = self.tree.node(a.i);
         if let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind)
             && !self.motion.loop_held(n.id, self.reduced_motion)
             && n.a11y.hidden
-            && !a.next.is_some_and(|j| self.tree.nodes[j].parent() == Some(a.i))
+            && !a.next.is_some_and(|j| self.tree.node(j).parent() == Some(a.i))
             && !a.isolate
             && !a.in_cache
             && !a.skip_paint
@@ -596,7 +596,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         clip: [f32; 4],
         fade: [f32; 4],
     ) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let c = if is_focus_ring { ol.color } else { self.color(n.id, P_OUTLINE, ol.color) };
         let ow = pixel_snap::line_width(ol.width * target_s) * stroke_user_sc;
         let g = pixel_snap::line_width(ol.offset * target_s) * stroke_user_sc + ow;
@@ -652,7 +652,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         contain_shift: [f32; 2],
         rigid_shift: [f32; 2],
     ) -> ([f32; 2], Option<[f32; 4]>, Option<[f32; 4]>) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let (pc_still, pc_anchor, pc_anchor_to, pc_snap_off, pc_snap_parent) =
             (pc.still, pc.anchor, pc.anchor_to, pc.snap_offset, pc.snap_parent);
