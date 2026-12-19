@@ -204,6 +204,16 @@ impl LayoutStore {
     }
 
     #[inline]
+    pub fn clear_leaf_hash(&mut self, slot: SlotId) -> u64 {
+        self.leaf_hashes.get_mut(slot.0 as usize).map_or(0, |h| core::mem::replace(h, 0))
+    }
+
+    #[inline]
+    pub fn set_leaf_hash(&mut self, slot: SlotId, hash: u64) {
+        if let Some(h) = self.leaf_hashes.get_mut(slot.0 as usize) { *h = hash; }
+    }
+
+    #[inline]
     pub fn set_style_and_mark_ancestors(
         &mut self,
         id: SlotId,

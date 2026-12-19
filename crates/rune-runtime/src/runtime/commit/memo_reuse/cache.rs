@@ -54,6 +54,7 @@ pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[doc(hidden)] pub remount_old_to_new: Vec<u32>,
     #[doc(hidden)] pub remount_clean_scrollport: Option<CleanScrollport>,
     #[doc(hidden)] pub path_scratch: String,
+    pub(crate) defer_patch_undo: Vec<crate::runtime::commit::flatten::plain_reuse::DeferredTextUndo>,
     live_ids_scratch: HashSet<u64>,
     /// Separate lease on `rune.runtime.memo.live` for reuse map and scratch capacities.
     tables_gauge: procwatch::Lease,
@@ -84,6 +85,7 @@ impl Default for MemoReuseCache {
             remount_old_to_new: Vec::new(),
             remount_clean_scrollport: None,
             path_scratch: String::new(),
+            defer_patch_undo: Vec::new(),
             live_ids_scratch: HashSet::default(),
             tables_gauge: procwatch::Lease::empty(crate::memo::live_gauge()),
             #[cfg(any(test, feature = "test-helpers"))]
@@ -113,6 +115,8 @@ impl MemoReuseCache {
         self.remount_spine = Vec::new();
         self.remount_old_to_new = Vec::new();
         self.path_scratch = String::new();
+        crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo);
+        self.defer_patch_undo = Vec::new();
         self.live_ids_scratch = HashSet::default();
         self.remount_clean_scrollport = None;
         self.sync_tables_gauge();
@@ -144,6 +148,7 @@ impl MemoReuseCache {
             .saturating_add(vec_cap_bytes(&self.remount_spine))
             .saturating_add(vec_cap_bytes(&self.remount_old_to_new))
             .saturating_add(self.path_scratch.capacity())
+            .saturating_add(vec_cap_bytes(&self.defer_patch_undo))
             .saturating_add(set_cap_bytes(&self.live_ids_scratch))
             .saturating_add(vec_cap_bytes(&self.park_staging))
             .saturating_add(self.park_scratch.capacity_bytes())
@@ -267,6 +272,8 @@ impl MemoReuseCache {
         clear_vec(&mut self.split_scratch, 64);
         clear_vec(&mut self.remount_spine, 64);
         clear_vec(&mut self.remount_old_to_new, 64);
+        crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo);
+        shrink_vec(&mut self.defer_patch_undo, 0);
         shrink_vec(&mut self.park_staging, 16);
         self.path_scratch.clear();
         if self.path_scratch.capacity() > 256 {

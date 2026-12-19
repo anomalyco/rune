@@ -15,7 +15,9 @@ use super::*;
 mod defer_patch;
 
 #[doc(hidden)] pub use container::{PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref};
-pub(crate) use defer_patch::DeferTextPatchGuard;
+pub(crate) use defer_patch::{
+    DeferTextPatchGuard, DeferredTextUndo, commit_deferred_text_patches, restore_moved_and_undo,
+};
 use defer_patch::TextMatch;
 
 #[doc(hidden)] pub const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
@@ -764,11 +766,12 @@ fn move_plain_same_slot(
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<(SlotId, bool)> {
     let (matched, patch_mask) = match_plain_same_slot(el, at, t)?;
+    let old_start = matched.oi;
     let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
     if patch_mask != 0 {
         defer_patch::apply_patch_mask(
-            t.nodes, new_start, patch_mask, t.scale.to_bits(), t.memo_ctx.foreground,
-            |k| el.children[k].text.clone(),
+            t.nodes, t.taffy, old_start, new_start, root_taffy, patch_mask, t.scale.to_bits(),
+            t.memo_ctx.foreground, |k| el.children[k].text.clone(),
         );
     }
     Some((root_taffy, false))
@@ -784,11 +787,12 @@ pub(super) fn try_reuse_plain_same_slot_owned(
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<(SlotId, bool)> {
     let (matched, patch_mask) = match_plain_same_slot(el, at, t)?;
+    let old_start = matched.oi;
     let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
     if patch_mask != 0 {
         defer_patch::apply_patch_mask(
-            t.nodes, new_start, patch_mask, t.scale.to_bits(), t.memo_ctx.foreground,
-            |k| el.children[k].text.take(),
+            t.nodes, t.taffy, old_start, new_start, root_taffy, patch_mask, t.scale.to_bits(),
+            t.memo_ctx.foreground, |k| el.children[k].text.take(),
         );
     }
     Some((root_taffy, false))
