@@ -55,6 +55,7 @@ const MAX_CHECKED_SIBLINGS: usize = 256;
     builder: RetainedBuilderFn,
     #[doc(hidden)] pub child: Option<El>,
     region_reads: crate::memo::RetainedRegionReads,
+    prev_keyboard_shift: Option<crate::KeyboardShift>,
     #[doc(hidden)] pub expected_focused_input: Option<String>,
     #[doc(hidden)] pub windowed_virtuals: Vec<String>,
     #[cfg(debug_assertions)]
@@ -187,6 +188,7 @@ impl Measurement<'_> {
                         || child_cx.reduced_motion != base_reduced_motion
                         || child_cx.time_scale.to_bits() != base_time_scale.to_bits()
                         || child_cx.defaults != base_defaults
+                        || region_replayed.keyboard_shift != plan.prev_keyboard_shift
                         || child_cx.titlebar != base_titlebar
                         || child_cx.caption_color.is_some()
                         || child_cx.wm_state_read.get()
@@ -210,6 +212,7 @@ impl Measurement<'_> {
                         clock_generation: child_cx.clock_generation_read.get(),
                         keyboard_inset: child_cx.keyboard_inset_read.get(),
                         wall_wake: child_cx.wall_wake.get(),
+                        keyboard_shift: None,
                     }
                     .merge(region_replayed);
                     extra_edr_read |= child_cx.edr_headroom_read.get();

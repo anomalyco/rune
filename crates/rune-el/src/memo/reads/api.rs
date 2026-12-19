@@ -29,6 +29,18 @@ use crate::runtime::layout_read::{encode_user_key, scoped_key, size, window_key}
     record(|| Read::KeyboardInset);
 }
 
+/// Records a `Cx::keyboard_shift` policy call on the active memo scope and innermost recording
+/// frame (if any) so reused memos replay it in last-call-wins order.
+#[doc(hidden)] pub fn record_keyboard_shift(policy: crate::KeyboardShift) {
+    SCOPES.with_borrow_mut(|scopes| {
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return };
+        s.replayed.keyboard_shift = Some(policy);
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::KeyboardShift(policy)], &[], &[], &[]);
+        }
+    });
+}
+
 /// Records a `Cx::unoccluded_viewport_size` read for the memo building, if any.
 #[doc(hidden)] pub fn read_unoccluded_viewport_size(size: (f32, f32)) {
     record(|| Read::UnoccludedViewportSize(size));

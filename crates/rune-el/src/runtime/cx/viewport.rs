@@ -196,6 +196,7 @@ impl CxCore {
     #[inline]
     #[doc(hidden)] pub fn keyboard_shift(&mut self, policy: KeyboardShift) {
         self.defaults.keyboard_shift = policy;
+        crate::memo::record_keyboard_shift(policy);
     }
 
     #[inline]

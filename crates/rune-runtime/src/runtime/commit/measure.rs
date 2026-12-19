@@ -626,6 +626,7 @@ impl Measurement<'_> {
             self.time_scale = cx.time_scale;
             self.zoom = cx.zoom;
             self.defaults = cx.defaults;
+            if let Some(policy) = replayed.keyboard_shift { self.defaults.keyboard_shift = policy; }
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;

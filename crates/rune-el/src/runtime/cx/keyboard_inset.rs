@@ -34,8 +34,11 @@ pub enum KeyboardCurve {
 /// Per-commit policy for Rune's automatic whole-canvas shift on mobile web when a software
 /// keyboard overlays the visual viewport (such as iOS Safari and Android Chrome `resizes-visual`).
 ///
-/// Pass to [`Cx::keyboard_shift`](crate::Cx::keyboard_shift). Ignored on native platforms,
-/// embedded/page canvases, and browsers that shrink the layout viewport (`resizes-content`).
+/// Pass to [`Cx::keyboard_shift`](crate::Cx::keyboard_shift). When called multiple times in a
+/// commit, the last call wins (including `Auto` overriding an earlier `Enabled` or `Disabled`),
+/// and calls inside a `memo` or `region` replay in call order on cache hits. Ignored on native
+/// platforms, embedded/page canvases, and browsers that shrink the layout viewport
+/// (`resizes-content`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum KeyboardShift {
     /// Default: keep automatic canvas shift enabled unless this commit reads

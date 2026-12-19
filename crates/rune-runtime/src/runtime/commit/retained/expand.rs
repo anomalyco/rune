@@ -144,7 +144,7 @@ impl Measurement<'_> {
             let state = self.app.states_ref();
             let cues = self.keyboard_cues;
             let menubar = self.has_native_menubar;
-            let ((mut child, child_cx), region_replayed) =
+            let ((mut child, mut child_cx), region_replayed) =
                 crate::memo::in_retained_region_reads(spec.id, || {
                     crate::runtime::with_provided(spec.provided.as_ref(), || {
                         input::focus::access_keys::with_keyboard_cues(cues, || {
@@ -160,8 +160,13 @@ impl Measurement<'_> {
                 clock_generation: child_cx.clock_generation_read.get(),
                 keyboard_inset: child_cx.keyboard_inset_read.get(),
                 wall_wake: child_cx.wall_wake.get(),
+                keyboard_shift: None,
             }
             .merge(region_replayed);
+            if let Some(policy) = region_reads.keyboard_shift {
+                child_cx.defaults.keyboard_shift = policy;
+                crate::memo::record_keyboard_shift(policy);
+            }
             child_cx.window_size_read.set(cx::WindowSizeRead::NONE);
             child_cx.window_focused_read.set(false);
             child_cx.clock_generation_read.set(false);

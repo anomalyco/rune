@@ -248,8 +248,11 @@ impl<S> Cx<S> {
     /// `RetainedRegion`). Pass [`crate::KeyboardShift::Enabled`] to keep automatic shifting active
     /// while inspecting those metrics, or [`crate::KeyboardShift::Disabled`] to suppress it (and
     /// keep iOS Safari scroll-drift realignment active) without reading them. Set it on every
-    /// commit that wants a non-default policy; omitting it returns to `Auto`. Ignored on native
-    /// platforms, embedded/page canvases, and `resizes-content` browsers.
+    /// commit that wants a non-default policy; omitting it returns to `Auto`. When called more
+    /// than once in a commit, the last call wins (including an explicit `Auto` overriding an
+    /// earlier `Enabled` or `Disabled`), and calls inside a `memo` or `region` replay in call
+    /// order on cache hits. Ignored on native platforms, embedded/page canvases, and
+    /// `resizes-content` browsers.
     #[inline(always)]
     pub fn keyboard_shift(&mut self, policy: crate::KeyboardShift) {
         self.core.keyboard_shift(policy);
