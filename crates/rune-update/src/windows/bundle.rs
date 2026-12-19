@@ -3,20 +3,14 @@
 //! probing.
 
 use std::io::Read as _;
-use std::os::windows::{
-    fs::{MetadataExt as _, OpenOptionsExt as _},
-    io::AsRawHandle as _,
-};
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use crate::crypto::{DigestProvider, ShaDigestProvider, hash_reader_sha256};
 use rune_win32::Win32::{
     Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-    Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx,
-    },
+    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
     System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
 };
 
@@ -273,42 +267,10 @@ pub(crate) fn file_id_128_of(path: &Path) -> Option<String> {
     file_id_128(path)
 }
 
-#[allow(unsafe_code)]
 fn file_id_128(path: &Path) -> Option<String> {
-    #[cfg(any(test, feature = "test-hooks"))]
-    if crate::fault::check_site(&crate::fault::FaultSite::Custom(
-        FAULT_WIN_DISABLE_FILE_ID_INFO.to_owned(),
-    ))
-    .is_some()
-    {
-        return None;
-    }
-
-    let f = fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
-    // SAFETY: `f` is a valid open handle and `FILE_ID_INFO` matches `FileIdInfo`.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            f.as_raw_handle(),
-            FileIdInfo,
-            info.as_mut_ptr().cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    // SAFETY: `GetFileInformationByHandleEx` succeeded and initialized `info`.
-    let info = unsafe { info.assume_init() };
-    if info.FileId.Identifier == [0u8; 16] {
-        return None;
-    }
-    let hex = crate::model::encode_hex(&info.FileId.Identifier);
-    Some(format!("{:016x}:{hex}", info.VolumeSerialNumber))
+    let info = super::stamp::query_file_id(path)?;
+    let hex = crate::model::encode_hex(&info.identifier);
+    Some(format!("{:016x}:{hex}", info.volume_serial))
 }
 
 /// Handle-bound SHA-256 hash of a regular non-reparse file (`FILE_FLAG_OPEN_REPARSE_POINT`).

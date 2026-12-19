@@ -249,7 +249,7 @@ pub fn run_apply_args_with_digest(
                     }
                 }
                 let dll = effective_cfg.companion_dll.as_deref();
-                let expected = match bundle::identify_with(
+                let mut expected = match super::stamp::identify_for_swap_with(
                     &args.staged,
                     &args.exe,
                     dll,
@@ -268,24 +268,41 @@ pub fn run_apply_args_with_digest(
                     }
                 };
                 log.line("staged build identified");
-                let prior_id =
-                    bundle::identify_with(&args.root, &args.exe, dll, digest_provider).ok();
-                match publish_with_retry_for(
+                let mut prior_id =
+                    super::stamp::identify_for_swap_with(&args.root, &args.exe, dll, digest_provider)
+                        .ok();
+                // `Mode::InPlace` moves child entries into the existing pinned `root` (keeping
+                // `root`'s directory `FileIdInfo` and updating each moved file's `ChangeTime`),
+                // so upgrade stamp-only identities to full SHA-256 right before entering the rare
+                // `InPlace` fallback—only while each untouched directory still matches its stamp.
+                let publish_res = publish_with_retry_for_inner(
                     &args.root,
                     &args.staged,
                     &old_dir,
                     Some(&args.exe),
                     dll,
                     &log,
-                ) {
+                    &mut || {
+                        if expected.is_stamp()
+                            && expected.matches(&args.staged, &args.exe, dll, digest_provider)
+                            && let Ok(full) =
+                                bundle::identify_with(&args.staged, &args.exe, dll, digest_provider)
+                        {
+                            expected = super::stamp::SwapId::Full(full);
+                        }
+                        if prior_id.as_ref().is_some_and(|id| {
+                            id.is_stamp()
+                                && id.matches(&args.root, &args.exe, dll, digest_provider)
+                        }) && let Ok(full) =
+                            bundle::identify_with(&args.root, &args.exe, dll, digest_provider)
+                        {
+                            prior_id = Some(super::stamp::SwapId::Full(full));
+                        }
+                    },
+                );
+                match publish_res {
                     Ok(mode) => {
-                        if !bundle::matches_id_with(
-                            &args.root,
-                            &args.exe,
-                            dll,
-                            &expected,
-                            digest_provider,
-                        ) {
+                        if !expected.matches(&args.root, &args.exe, dll, digest_provider) {
                             let rec = recovery::recover_post_publish_mismatch_with(
                                 args,
                                 &old_dir,
@@ -494,7 +511,7 @@ pub fn publish_with_retry(
     publish_with_retry_for(root, staged, old, None, None, log).map_err(|(e, s)| (e.io, s))
 }
 
-/// Retries publish with per-operation KTM TxF latching (`os_has_txf_driver`) and automatic
+/// Retries publish with per-operation KTM TxF latching on `tx_not_supported` and automatic
 /// `Mode::InPlace` fallback at `attempt == QUICK_TRIES` when `MoveOldAside` is blocked by a
 /// directory-hold Win32 error while `root` remains intact (`PublishFailure::Unchanged`).
 pub fn publish_with_retry_for(
@@ -505,7 +522,19 @@ pub fn publish_with_retry_for(
     companion_dll: Option<&str>,
     log: &ApplyLog,
 ) -> Result<Mode, (PublishError, PublishFailure)> {
-    let mut try_txf = plain::os_has_txf_driver();
+    publish_with_retry_for_inner(root, staged, old, exe_name, companion_dll, log, &mut || {})
+}
+
+fn publish_with_retry_for_inner(
+    root: &Path,
+    staged: &Path,
+    old: &Path,
+    exe_name: Option<&str>,
+    companion_dll: Option<&str>,
+    log: &ApplyLog,
+    on_inplace: &mut dyn FnMut(),
+) -> Result<Mode, (PublishError, PublishFailure)> {
+    let mut try_txf = true;
     let mut use_inplace = false;
     let mut last: Option<(PublishError, PublishFailure)> = None;
 
@@ -536,6 +565,7 @@ pub fn publish_with_retry_for(
             && root.exists()
             && is_dir_hold_error(&prev_err.io)
         {
+            on_inplace();
             use_inplace = true;
             log.line("whole-dir rename blocked after quick retries; switching to in-place fallback");
         }

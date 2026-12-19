@@ -14,9 +14,10 @@ use crate::handoff::windows::{PublishFailure, post_publish_mismatch_outcome};
 use crate::store::UpdateStore;
 
 use super::receipt::ApplyLog;
+use super::stamp::SwapId;
+use super::supervisor::SupervisorConfig;
 #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
 use super::supervisor::TEST_UNINSTALL_KEY_ENV;
-use super::supervisor::SupervisorConfig;
 use super::{beside, bundle, plain, receipt, sweep};
 
 pub(super) fn finalize_cleanup(
@@ -136,11 +137,12 @@ pub(crate) fn recover_post_publish_mismatch(
     store: Option<&dyn UpdateStore>,
     log: &ApplyLog,
 ) -> PostPublishMismatchRecovery {
+    let prior = prior_id.cloned().map(SwapId::Full);
     recover_post_publish_mismatch_with(
         args,
         old_dir,
         companion_dll,
-        prior_id,
+        prior.as_ref(),
         store,
         &ShaDigestProvider,
         log,
@@ -151,7 +153,7 @@ pub(crate) fn recover_post_publish_mismatch_with(
     args: &WindowsApplyArgs,
     old_dir: &Path,
     companion_dll: Option<&str>,
-    prior_id: Option<&bundle::BundleId>,
+    prior_id: Option<&SwapId>,
     store: Option<&dyn UpdateStore>,
     digest: &dyn DigestProvider,
     log: &ApplyLog,
@@ -160,12 +162,23 @@ pub(crate) fn recover_post_publish_mismatch_with(
 
     let base = "staged bundle could not be confirmed at install path";
     log.line(base);
+    let mut upgraded_prior: Option<SwapId> = None;
     let (rollback_ok, detail) = if old_dir.join(&args.exe).is_file() {
         log.line(&format!(
             "rolling back {} after post-publish identity mismatch",
             args.version
         ));
-        match rollback_published(
+        let mut on_inplace = || {
+            if upgraded_prior.is_none()
+                && prior_id.is_some_and(|id| {
+                    id.is_stamp() && id.matches(old_dir, &args.exe, companion_dll, digest)
+                })
+                && let Ok(full) = bundle::identify_with(old_dir, &args.exe, companion_dll, digest)
+            {
+                upgraded_prior = Some(SwapId::Full(full));
+            }
+        };
+        match rollback_published_inner(
             &args.root,
             old_dir,
             &args.staged,
@@ -174,6 +187,7 @@ pub(crate) fn recover_post_publish_mismatch_with(
             false,
             store,
             log,
+            &mut on_inplace,
         ) {
             Ok(()) => (true, None),
             Err(err) => (false, Some(format!("rollback failed: {err}"))),
@@ -190,10 +204,10 @@ pub(crate) fn recover_post_publish_mismatch_with(
         (false, Some(m))
     };
 
+    let effective_prior = upgraded_prior.as_ref().or(prior_id);
     let restored_ok = rollback_ok
-        && prior_id.is_some_and(|id| {
-            bundle::matches_id_with(&args.root, &args.exe, companion_dll, id, digest)
-        });
+        && effective_prior
+            .is_some_and(|id| id.matches(&args.root, &args.exe, companion_dll, digest));
     let outcome = post_publish_mismatch_outcome(args.relaunch, rollback_ok, restored_ok);
     let detail = if rollback_ok && !restored_ok {
         Some("restored bundle failed prior identity verification".to_owned())
@@ -241,11 +255,39 @@ pub(super) fn rollback_published(
     store: Option<&dyn UpdateStore>,
     log: &ApplyLog,
 ) -> Result<(), String> {
+    rollback_published_inner(
+        root,
+        old_dir,
+        failed_stage,
+        exe_name,
+        companion_dll,
+        prefer_inplace,
+        store,
+        log,
+        &mut || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_published_inner(
+    root: &Path,
+    old_dir: &Path,
+    failed_stage: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    prefer_inplace: bool,
+    store: Option<&dyn UpdateStore>,
+    log: &ApplyLog,
+    on_inplace: &mut dyn FnMut(),
+) -> Result<(), String> {
     let discard = beside(root, &format!("failed-{}", std::process::id()));
-    let mut try_txf = plain::os_has_txf_driver();
+    let mut try_txf = true;
     for attempt in 0..32u32 {
         let allow_inplace = prefer_inplace || attempt >= 4;
         let res = if root.exists() {
+            if allow_inplace {
+                on_inplace();
+            }
             plain::publish_ext(
                 root,
                 old_dir,

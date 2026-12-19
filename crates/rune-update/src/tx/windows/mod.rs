@@ -5,7 +5,7 @@
 //! commits both directory renames atomically so `live_path` is never absent.
 //!
 //! Runtime fallback (`SwapMode::Plain`): on ReFS / exFAT / FAT32 / TxF-disabled volumes (or
-//! Windows 11 Build 26300+ where `txf.sys` is absent), drives
+//! Windows builds where KTM / TxF returns a `tx_not_supported` error), drives
 //! [`crate::handoff::windows::step_plain_swap`] (`MoveOldAside` -> `PlaceNew`, rolling back via
 //! `RestoreOld` on failure).
 //!
@@ -22,7 +22,6 @@ use std::os::windows::{
     io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
 };
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, io, ptr};
 
@@ -66,7 +65,6 @@ pub const FAULT_SWAP_THREE_STEP_PLACE_NEW: &str = "swap_three_step_place_new";
 pub const FAULT_WIN_TXF_PHASE_FAIL: &str = "win_txf_phase_fail";
 
 static TX_SEQ: AtomicU64 = AtomicU64::new(1);
-static TXF_DRIVER_PRESENT: OnceLock<bool> = OnceLock::new();
 
 /// Active swap strategy chosen for a Windows directory publish or retirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,37 +84,14 @@ impl SwapMode {
     }
 }
 
-/// Returns `true` when `%SystemRoot%\System32\drivers\txf.sys` is present on this OS build.
+/// Returns `true` so callers attempt KTM TxF and latch off per operation on explicit
+/// [`tx_not_supported`] errors.
 ///
-/// Cached once per process so OS builds without TxF (such as Windows 11 Build 26300+) issue zero
-/// KTM probes. Bypassed when a `FAULT_WIN_TXF_UNSUPPORTED` rule is active in the current fault
-/// plan so fault-injection tests deterministically exercise the KTM unsupported path without
-/// poisoning process-global state.
+/// TxF is built into `ntfs.sys` and `ktmw32.dll` rather than a standalone `txf.sys` driver file
+/// (absent even on Windows 11 Build 26300 where `CreateTransaction`, `MoveFileTransactedW`,
+/// and `CommitTransaction` succeed).
 pub fn os_has_txf_driver() -> bool {
-    #[cfg(any(test, feature = "test-hooks"))]
-    if has_txf_fault_rule() {
-        return true;
-    }
-    *TXF_DRIVER_PRESENT.get_or_init(probe_txf_driver)
-}
-
-fn probe_txf_driver() -> bool {
-    let sys_root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    fs::symlink_metadata(sys_root.join(r"System32\drivers\txf.sys")).is_ok()
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-fn has_txf_fault_rule() -> bool {
-    let Some(plan) = crate::fault::current_plan() else {
-        return false;
-    };
-    plan.action_for(&crate::fault::FaultSite::Custom(
-        FAULT_WIN_TXF_UNSUPPORTED.to_owned(),
-    ))
-    .is_some()
+    true
 }
 
 pub(crate) fn wide(p: &Path) -> Vec<u16> {
@@ -352,9 +327,6 @@ pub fn publish_dir(
     stage: &Path,
     previous: &Path,
 ) -> Result<SwapMode, (io::Error, PublishFailure)> {
-    if !os_has_txf_driver() {
-        return publish_plain_with_status(root, stage, previous).map(|()| SwapMode::Plain);
-    }
     let tx = match Transaction::begin() {
         Ok(tx) => tx,
         Err(e) if tx_not_supported(&e) => {
@@ -399,9 +371,6 @@ fn retire_dir_txf_once(old: &Path, guard_exe: Option<&str>) -> Result<SwapMode, 
 /// Retires `old` inside a KTM transaction, falling back to plain handle-bound deletion on
 /// volumes without TxF support (never falling back after an ambiguous `CommitTransaction`).
 pub fn retire_dir(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
-    if !os_has_txf_driver() {
-        return unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain);
-    }
     match retire_dir_txf_once(old, guard_exe) {
         Ok(mode) => Ok(mode),
         Err((_, true)) => unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain),
@@ -469,7 +438,7 @@ fn restore_previous_retrying(previous: &Path, root: &Path) -> io::Result<()> {
 /// Retires `old`, treating `NotFound` as success, latching off KTM after the first unsupported
 /// probe within this call, and retrying brief sharing/lock holds.
 pub fn retire_dir_retrying(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
-    let mut try_txf = os_has_txf_driver();
+    let mut try_txf = true;
     let op = || {
         let res = if try_txf {
             match retire_dir_txf_once(old, guard_exe) {
@@ -524,14 +493,6 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                 ))
             })?
             .label()
-    } else if !os_has_txf_driver() {
-        fs::rename(staged_path, live_path).map_err(|err| {
-            UpdateError::handoff(format!(
-                "Windows fresh bundle placement into {} failed: {err}",
-                live_path.display()
-            ))
-        })?;
-        SwapMode::Plain.label()
     } else {
         match Transaction::begin() {
             Ok(tx) => {

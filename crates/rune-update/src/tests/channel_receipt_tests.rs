@@ -374,6 +374,7 @@ fn windows_cross_channel_staged_receipt_rejected() {
         dir: ready_dir,
         had_companion_dll: false,
         channel: Some("dev".to_owned()),
+        verified_stamp: None,
     });
     let err = plat
         .hand_off_child(true)

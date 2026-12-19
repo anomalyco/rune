@@ -23,17 +23,13 @@ use super::{SEQ, beside, bundle, receipt};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-/// Publishes `stage` into `root` (moving `root` aside to `previous`), preferring KTM TxF when
-/// available on this OS and falling back to [`publish_plain`] on explicit `tx_not_supported`
-/// errors.
+/// Publishes `stage` into `root` (moving `root` aside to `previous`), preferring KTM TxF and
+/// falling back to [`publish_plain`] on explicit `tx_not_supported` errors.
 pub fn publish(
     root: &Path,
     stage: &Path,
     previous: &Path,
 ) -> Result<Mode, (io::Error, PublishFailure)> {
-    if !os_has_txf_driver() {
-        return publish_plain(root, stage, previous).map(|()| Mode::Plain);
-    }
     match txf::publish_transacted(root, stage, previous) {
         Ok(mode) => Ok(mode),
         Err(TransactedError::Unsupported(_)) => {
@@ -107,11 +103,8 @@ pub fn publish_ext(
     }
 }
 
-/// Retires `old` via KTM TxF (when available) with plain handle-bound fallback.
+/// Retires `old` via KTM TxF, falling back to plain handle-bound deletion on `tx_not_supported`.
 pub fn retire(old: &Path, guard_exe: Option<&str>) -> io::Result<Mode> {
-    if !os_has_txf_driver() {
-        return unlink_node(None, old, guard_exe).map(|()| Mode::Plain);
-    }
     match txf::retire_transacted(old, guard_exe) {
         Ok(mode) => Ok(mode),
         Err(TransactedError::Unsupported(_)) => {

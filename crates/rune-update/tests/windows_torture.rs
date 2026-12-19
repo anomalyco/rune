@@ -218,7 +218,7 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     stamp_single_mode(&root.join(exe_name), "my-app", "1.0.0", "happy");
     assert_eq!(run_version(&root.join(exe_name)), "my-app 1.0.0 (dev)");
 
-    // (a) BundleTx direct lock + KTM TxF swap + rollback (or plain-fallback without txf.sys).
+    // (a) BundleTx direct lock + KTM TxF swap + rollback (or plain-fallback when unsupported).
     let expected_mode = if os_has_txf_driver() { "transacted" } else { "plain-fallback" };
     let tx_stage = stage_probe_dir(&root, "ready-tx-0", exe_name, "1.1.0", "happy");
     let mut tx = BundleTx::new(&root);
