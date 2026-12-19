@@ -4,37 +4,119 @@
 use super::super::*;
 use super::SurfaceRenderer;
 
+#[derive(Default)]
+pub(super) struct SampledSurfaceLog {
+    active: Vec<SampledSurfaceFrame>,
+    committed: Vec<SampledSurfaceFrame>,
+}
+
+/// Appends `sample` to `out` unless an identical `(surface_id, frame_id)` entry is already present.
+#[inline]
+pub(super) fn push_dedup_sampled_surface(
+    sample: SampledSurfaceFrame,
+    out: &mut Vec<SampledSurfaceFrame>,
+) {
+    if !out.contains(&sample) {
+        out.push(sample);
+    }
+}
+
 /// Replaces `out` with deduplicated `(surface_id, frame_id)` records from `samples`, preserving
 /// first-seen order without allocating when `samples` is empty.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn collect_dedup_sampled_surfaces(
     samples: impl IntoIterator<Item = SampledSurfaceFrame>,
     out: &mut Vec<SampledSurfaceFrame>,
 ) {
     out.clear();
     for sample in samples {
-        if !out.contains(&sample) {
-            out.push(sample);
-        }
+        push_dedup_sampled_surface(sample, out);
     }
 }
 
 impl SurfaceRenderer {
+    /// Enables or disables recording visible `(surface_id, frame_id)` draws for the upcoming
+    /// frame, clearing any previously recorded or uncommitted samples when enabling or turning off.
+    pub fn set_collect_sampled_surfaces(&self, enabled: bool) {
+        if !enabled
+            && !self
+                .collect_samples
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        self.collect_samples
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        let mut log = self
+            .sampled_surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        log.active.clear();
+        log.committed.clear();
+    }
+
+    #[inline]
+    pub(super) fn record_sampled_surface(&self, index: usize) {
+        if !self
+            .collect_samples
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let p = &self.draws[index];
+        if !p.visible.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let sample = SampledSurfaceFrame {
+            surface_id: p.surface_id,
+            frame_id: p.imported.frame.id,
+        };
+        let mut log = self
+            .sampled_surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        push_dedup_sampled_surface(sample, &mut log.active);
+    }
+
+    /// Commits the active frame's recorded samples as the latest snapshot and clears the active
+    /// buffer for the next frame while keeping its allocation capacity.
+    #[inline]
+    pub(super) fn commit_sampled_surfaces(&self) {
+        if !self
+            .collect_samples
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut log = self
+            .sampled_surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(&mut log.committed, &mut log.active);
+        log.active.clear();
+    }
+
     /// Replaces `out` with the deduplicated `(surface_id, frame_id)` pairs actually encoded by
-    /// draw calls on this renderer since the last [`Self::prepare`], in first-drawn order.
+    /// visible draw calls on the most recently submitted frame, in first-drawn order across any
+    /// intermediate [`Self::prepare`] calls.
     ///
-    /// Leaves `out` empty without allocating when no surface draws were encoded, and does not
+    /// Leaves `out` empty without allocating when no surface draws were recorded, and does not
     /// enable [`NativeSurface::set_observer`] GPU timestamp queries.
     pub fn collect_sampled_surfaces(&self, out: &mut Vec<SampledSurfaceFrame>) {
-        collect_dedup_sampled_surfaces(
-            self.draws
-                .iter()
-                .filter(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed))
-                .map(|p| SampledSurfaceFrame {
-                    surface_id: p.surface.id(),
-                    frame_id: p.imported.frame.id,
-                }),
-            out,
-        );
+        out.clear();
+        if !self
+            .collect_samples
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let log = self
+            .sampled_surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !log.committed.is_empty() {
+            out.extend_from_slice(&log.committed);
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -43,6 +125,7 @@ impl SurfaceRenderer {
         queue: &rune_gpu::Queue,
         encoder: rune_gpu::CommandEncoder,
     ) -> rune_gpu::SubmissionIndex {
+        self.commit_sampled_surfaces();
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }
@@ -86,6 +169,7 @@ impl SurfaceRenderer {
         queue: &rune_gpu::Queue,
         encoder: rune_gpu::CommandEncoder,
     ) -> rune_gpu::SubmissionIndex {
+        self.commit_sampled_surfaces();
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }

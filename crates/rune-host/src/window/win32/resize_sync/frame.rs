@@ -197,6 +197,7 @@ fn run_drag_frame_inner<S: DragSeam>(
 
     {
         let _up = StageGuard::enter(FrameStage::Upload);
+        crate::frame::encoded::begin_sampled_surfaces(&consumers.frame_reports, renderer);
         let rt = consumers.app.rt_mut();
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, _rt| {
             renderer.set_punched_surfaces(Vec::new());

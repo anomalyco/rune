@@ -567,3 +567,42 @@ fn sampled_surfaces_correlate_with_present_feedback_and_preserve_missing_timesta
         vec![(s1, Some(t(16))), (s2, None), (s9, Some(t(32)))]
     );
 }
+
+#[test]
+fn merge_sampled_surfaces_accumulates_deduplicated_shutter_subframes() {
+    use std::num::NonZeroU64;
+
+    let sid = |n| crate::NativeSurfaceId::from_non_zero(NonZeroU64::new(n).unwrap());
+    let a = crate::SampledSurfaceFrame { surface_id: sid(1), frame_id: 10 };
+    let b = crate::SampledSurfaceFrame { surface_id: sid(2), frame_id: 20 };
+    let c = crate::SampledSurfaceFrame { surface_id: sid(1), frame_id: 11 };
+
+    let mut unobserved = FrameReports::new(None, Some("shutter"));
+    let mut called = false;
+    unobserved.merge_sampled_surfaces(|out| {
+        called = true;
+        out.push(a);
+    });
+    assert!(!called);
+
+    let (log, hook) = logging();
+    let mut reports = FrameReports::new(Some(hook), Some("shutter"));
+    let t0 = crate::time::now();
+    let saved = reports.begin_attempt(None);
+    reports.merge_sampled_surfaces(|out| out.push(a));
+    reports.merge_sampled_surfaces(|out| out.extend([b, a]));
+    reports.merge_sampled_surfaces(|_| {});
+    reports.merge_sampled_surfaces(|out| out.extend([c, b]));
+    let s0 = reports.drawn(Some(t0 + Duration::from_millis(16)), None, t0, 1.0).unwrap();
+    reports.end_attempt(saved);
+
+    // Next averaged frame starts empty after the burst finishes reporting.
+    let saved = reports.begin_attempt(None);
+    reports.merge_sampled_surfaces(|out| out.push(c));
+    let s1 = reports.drawn(Some(t0 + Duration::from_millis(32)), None, t0, 1.0).unwrap();
+    reports.end_attempt(saved);
+
+    let entries = log.borrow();
+    assert_eq!(entries[s0 as usize].sampled_surfaces(), &[a, b, c]);
+    assert_eq!(entries[s1 as usize].sampled_surfaces(), &[c]);
+}

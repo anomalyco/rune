@@ -249,6 +249,10 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
         self.inner.draw_isolated(pass, index, format, blend);
     }
 
+    fn set_collect_sampled_surfaces(&self, enabled: bool) {
+        self.inner.set_collect_sampled_surfaces(enabled);
+    }
+
     fn collect_sampled_surfaces(
         &self,
         out: &mut Vec<rune_core::hosted_surface::SampledSurfaceFrame>,

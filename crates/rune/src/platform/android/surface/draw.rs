@@ -608,6 +608,7 @@ impl FrameHost for PageDraw<'_> {
         info: &mut StepInfo,
     ) -> RenderPrep<PreparedPageFrame> {
         let _upload = StageGuard::enter(FrameStage::Upload);
+        crate::frame::encoded::begin_sampled_surfaces(self.frame_reports, self.renderer);
         let obs_seq = self.frame_reports.obs_fast_path_target().map(|(_, seq)| seq);
         let has_compositor = self.page.has_compositor();
         RenderPrep::Ready(self.surface.prepare_draw(

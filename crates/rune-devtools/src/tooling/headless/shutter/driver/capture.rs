@@ -244,6 +244,7 @@ use super::{HeadlessLoop, HostedWindow, OutputSink, ShutteredFrameCtx};
                 None => {
                     {
                         let _upload = StageGuard::enter(FrameStage::Upload);
+                        crate::frame::encoded::begin_sampled_surfaces(&state.reports, &mut g.renderer);
                         prepare_gpu_resources(&mut g.renderer, &g.gpu, win.app.rt_mut(), (wp, hp), false);
                     }
                     let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
@@ -355,7 +356,7 @@ use super::{HeadlessLoop, HostedWindow, OutputSink, ShutteredFrameCtx};
             }
             let submission = g.renderer.submit(&g.gpu.queue, encoder);
             g.in_flight.push(submission);
-            encoded_stamp = crate::frame::encoded::stamp_encoded(&mut state.reports, &g.renderer);
+            encoded_stamp = crate::frame::encoded::stamp_encoded_merged(&mut state.reports, &g.renderer);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         crate::tooling::headless::run_pool::note_headless_raster_frame();

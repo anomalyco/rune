@@ -303,6 +303,24 @@ impl FrameReports {
         }
     }
 
+    /// Appends deduplicated sampled native-surface frames in first-seen order onto any already
+    /// latched for the current `Drawn` frame when an encoded-frame hook or active gated
+    /// observation consumer is subscribed.
+    #[inline]
+    pub fn merge_sampled_surfaces(&mut self, collect: impl FnOnce(&mut Vec<SampledSurfaceFrame>)) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            let mut batch = Vec::new();
+            collect(&mut batch);
+            for sample in batch {
+                if !r.pending_sampled_surfaces.contains(&sample) {
+                    r.pending_sampled_surfaces.push(sample);
+                }
+            }
+        }
+    }
+
     /// Returns `Some((gate_epoch, next_seq))` strictly when a gated `FrameObservation` consumer is
     /// registered and active for the current frame attempt. Returns `None` when disabled or when
     /// only `on_frame_encoded` is registered, avoiding per-frame counter snapshots.
@@ -470,7 +488,7 @@ impl FrameReports {
             .map(|_| rune_core::time::now())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub fn wanted(&self) -> bool {
         self.0.as_deref().is_some_and(Reporter::wanted)
     }

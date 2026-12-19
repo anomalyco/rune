@@ -237,6 +237,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         let (wp, hp) = (s.wp, s.hp);
         let encoder = {
             let g = s.gpu.as_mut().unwrap();
+            crate::frame::encoded::begin_sampled_surfaces(&s.reports, &mut g.renderer);
             prepare_gpu_resources(&mut g.renderer, &g.gpu, self.app.rt_mut(), (wp, hp), false);
             g.gpu.device.create_command_encoder(&Default::default())
         };

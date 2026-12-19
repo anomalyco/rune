@@ -417,6 +417,17 @@ pub(crate) fn barrier_wait_kind(backend: rune_gpu::Backend, has_timeout: bool) -
     }
 }
 
+/// Whether a submitted GPU handover frame is the clean flip frame whose sampled native surfaces
+/// belong to this `FrameEncoded` (rather than a hidden probe or a flip deferred to CPU fallback).
+#[inline]
+pub(crate) const fn handover_gpu_flip_samples_presented(
+    flipping: bool,
+    checking_gpu: bool,
+    cpu_drawn: bool,
+) -> bool {
+    flipping && !checking_gpu && !cpu_drawn
+}
+
 #[cfg(test)]
 #[path = "handover_machine_tests.rs"]
 mod tests;

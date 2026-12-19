@@ -23,7 +23,16 @@ impl NativeSurfaceId {
     #[must_use]
     pub fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self::next_from(&NEXT)
+    }
+
+    #[inline]
+    fn next_from(counter: &AtomicU64) -> Self {
+        let id = counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if cur < u64::MAX { Some(cur + 1) } else { None }
+            })
+            .expect("native surface id counter exhausted");
         Self(NonZeroU64::new(id).expect("native surface id counter exhausted"))
     }
 
@@ -162,3 +171,27 @@ const _: () = {
     assert!(std::mem::size_of::<Option<NativeSurfaceId>>() == 8);
     assert!(std::mem::size_of::<SampledSurfaceFrame>() == 16);
 };
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_surface_id_exhaustion_panics_without_wrapping_or_reusing() {
+        use super::{AtomicU64, NativeSurfaceId, Ordering};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(NativeSurfaceId::next_from(&counter).get(), u64::MAX - 1);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+
+        for _ in 0..2 {
+            let panicked = catch_unwind(AssertUnwindSafe(|| NativeSurfaceId::next_from(&counter)));
+            assert!(panicked.is_err(), "u64::MAX exhaustion must panic");
+            assert_eq!(
+                counter.load(Ordering::Relaxed),
+                u64::MAX,
+                "exhausted counter must not be modified or wrap to 0/1"
+            );
+        }
+    }
+}

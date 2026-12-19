@@ -692,3 +692,18 @@ fn barrier_wait_kind_arms_timer_for_webgpu_timeout_and_polls_webgl2() {
     assert_eq!(barrier_wait_kind(rune_gpu::Backend::Gl, true), BarrierWaitKind::DevicePoll);
     assert_eq!(barrier_wait_kind(rune_gpu::Backend::Gl, false), BarrierWaitKind::DevicePoll);
 }
+
+#[test]
+fn handover_gpu_flip_samples_presented_only_on_clean_flip() {
+    for flipping in [false, true] {
+        for checking_gpu in [false, true] {
+            for cpu_drawn in [false, true] {
+                assert_eq!(
+                    handover_gpu_flip_samples_presented(flipping, checking_gpu, cpu_drawn),
+                    flipping && !checking_gpu && !cpu_drawn,
+                    "flipping={flipping} checking_gpu={checking_gpu} cpu_drawn={cpu_drawn}"
+                );
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, bgra_ramp, draw, pixel, render};
 use super::super::*;
-use super::frame::{UNIFORM_BYTES, UniformCache, color_uniform};
+use super::frame::{UNIFORM_BYTES, UniformCache, color_uniform, surface_draw_visible};
 use super::TIMING_SLOTS;
 
 fn solid_bgra(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
@@ -753,6 +753,16 @@ fn collect_sampled_surfaces_tracks_drawn_latched_frames_without_timestamp_querie
         renderer.submit(&gpu.queue, encoder);
     };
 
+    // Sampling stays off and allocation-free until `set_collect_sampled_surfaces(true)`.
+    let disabled = NativeSurface::new();
+    disabled.push_bytes(solid_bgra(4, 4, [5, 5, 5, 255]), 7).unwrap();
+    encode_and_submit(&mut renderer, &[draw(&disabled, [0.0, 0.0, 8.0, 8.0])], 1, &|| {});
+    renderer.collect_sampled_surfaces(&mut out);
+    assert!(out.is_empty());
+    assert_eq!(out.capacity(), 0);
+
+    renderer.set_collect_sampled_surfaces(true);
+
     // Frameless surface and zero-sized rect produce no sampled entries and zero allocation.
     let empty = NativeSurface::new();
     let zero = NativeSurface::new();
@@ -794,6 +804,128 @@ fn collect_sampled_surfaces_tracks_drawn_latched_frames_without_timestamp_querie
 
     // Next draw with no surfaces clears the collected slice.
     encode_and_submit(&mut renderer, &[], 0, &|| {});
+    renderer.collect_sampled_surfaces(&mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn surface_draw_visible_checks_rect_clip_and_viewport_intersection() {
+    let vp = [0.0, 0.0, 16.0, 16.0];
+    let full = [-1e6, -1e6, 1e6, 1e6];
+    assert!(surface_draw_visible([0.0, 0.0, 8.0, 8.0], full, vp));
+    assert!(surface_draw_visible([15.5, 0.0, 8.0, 8.0], full, vp));
+    assert!(surface_draw_visible([-4.0, -4.0, 8.0, 8.0], full, vp));
+    assert!(surface_draw_visible([20.0, 20.0, 4.0, 4.0], full, [18.0, 18.0, 8.0, 8.0]));
+    // Offscreen or zero-area touching edges.
+    assert!(!surface_draw_visible([16.0, 0.0, 8.0, 8.0], full, vp));
+    assert!(!surface_draw_visible([24.0, 0.0, 8.0, 8.0], full, vp));
+    assert!(!surface_draw_visible([-8.0, 0.0, 8.0, 8.0], full, vp));
+    assert!(!surface_draw_visible([0.0, 16.0, 8.0, 8.0], full, vp));
+    assert!(!surface_draw_visible([0.0, 0.0, 0.0, 8.0], full, vp));
+    assert!(!surface_draw_visible([0.0, 0.0, 8.0, 8.0], full, [0.0, 0.0, 0.0, 16.0]));
+    // Disjoint/empty clip and empty triple intersection (rect ∩ vp and rect ∩ clip non-empty).
+    assert!(!surface_draw_visible([0.0, 0.0, 8.0, 8.0], [8.0, 0.0, 16.0, 8.0], vp));
+    assert!(!surface_draw_visible([0.0, 0.0, 8.0, 8.0], [4.0, 2.0, 4.0, 6.0], vp));
+    assert!(!surface_draw_visible([0.0, 0.0, 24.0, 8.0], [16.0, 0.0, 24.0, 8.0], vp));
+    assert!(!surface_draw_visible([f32::NAN, 0.0, 8.0, 8.0], full, vp));
+    assert!(!surface_draw_visible([0.0, 0.0, 8.0, 8.0], [0.0, 0.0, f32::INFINITY, 8.0], vp));
+}
+
+#[test]
+fn collect_sampled_surfaces_skips_offscreen_and_preserves_multi_prepare_order() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_collect_sampled_surfaces(true);
+    let target = Offscreen::new(&gpu.device, 16, 16);
+    let mut out = Vec::new();
+    let make = |id: u64| {
+        let s = NativeSurface::new();
+        s.push_bytes(solid_bgra(4, 4, [1, 2, 3, 255]), id).unwrap();
+        s
+    };
+    let s1 = make(1);
+    let s2 = make(2);
+    let s3 = make(3);
+    let draw_indices = |r: &SurfaceRenderer, enc: &mut rune_gpu::CommandEncoder, ids: &[usize]| {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        for &i in ids {
+            r.draw(&mut pass, i);
+        }
+    };
+
+    // Offscreen and clipped-away draws produce no samples; `target()` updates visibility.
+    let mut clipped = draw(&s2, [0.0, 0.0, 8.0, 8.0]);
+    clipped.clip = [10.0, 0.0, 16.0, 8.0];
+    let mut clipped_outside_vp = draw(&s3, [0.0, 0.0, 24.0, 8.0]);
+    clipped_outside_vp.clip = [16.0, 0.0, 24.0, 8.0];
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&s1, [20.0, 0.0, 8.0, 8.0]), clipped, clipped_outside_vp],
+        (16, 16),
+    );
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    draw_indices(&renderer, &mut enc, &[0, 1, 2]);
+    renderer.submit(&gpu.queue, enc);
+    renderer.collect_sampled_surfaces(&mut out);
+    assert!(out.is_empty(), "offscreen/clipped draws must not record samples: {out:?}");
+    renderer.target(&gpu.queue, 0, [16.0, 0.0, 16.0, 16.0]);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    draw_indices(&renderer, &mut enc, &[0]);
+    renderer.submit(&gpu.queue, enc);
+    renderer.collect_sampled_surfaces(&mut out);
+    assert_eq!(out, vec![SampledSurfaceFrame { surface_id: s1.id(), frame_id: 1 }]);
+
+    // Reverse draw order plus intermediate re-prepare (e.g. scaled pass) and trailing empty prepare
+    // keep all earlier visible samples in first-drawn order until submit.
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&s1, [0.0, 0.0, 8.0, 8.0]), draw(&s2, [0.0, 0.0, 8.0, 8.0])],
+        (16, 16),
+    );
+    draw_indices(&renderer, &mut enc, &[1, 0]);
+    renderer.prepare(&gpu.device, &gpu.queue, &[draw(&s3, [0.0, 0.0, 8.0, 8.0])], (16, 16));
+    draw_indices(&renderer, &mut enc, &[0]);
+    s1.push_bytes(solid_bgra(4, 4, [9, 9, 9, 255]), 11).unwrap();
+    renderer.prepare(&gpu.device, &gpu.queue, &[draw(&s1, [0.0, 0.0, 8.0, 8.0])], (16, 16));
+    draw_indices(&renderer, &mut enc, &[0]);
+    renderer.prepare(&gpu.device, &gpu.queue, &[], (16, 16));
+    renderer.submit(&gpu.queue, enc);
+    renderer.collect_sampled_surfaces(&mut out);
+    assert_eq!(
+        out,
+        vec![
+            SampledSurfaceFrame { surface_id: s2.id(), frame_id: 2 },
+            SampledSurfaceFrame { surface_id: s1.id(), frame_id: 1 },
+            SampledSurfaceFrame { surface_id: s3.id(), frame_id: 3 },
+            SampledSurfaceFrame { surface_id: s1.id(), frame_id: 11 },
+        ]
+    );
+
+    // Aborted (unsubmitted) draw is discarded when the next frame starts, and turning off clears.
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.prepare(&gpu.device, &gpu.queue, &[draw(&s3, [0.0, 0.0, 8.0, 8.0])], (16, 16));
+    draw_indices(&renderer, &mut enc, &[0]);
+    drop(enc);
+    renderer.set_collect_sampled_surfaces(true);
+    let enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.submit(&gpu.queue, enc);
+    renderer.collect_sampled_surfaces(&mut out);
+    assert!(out.is_empty());
+    renderer.set_collect_sampled_surfaces(false);
     renderer.collect_sampled_surfaces(&mut out);
     assert!(out.is_empty());
 }

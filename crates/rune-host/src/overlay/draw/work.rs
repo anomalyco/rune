@@ -209,6 +209,7 @@ use crate::frame::host_step::{
     });
     let size = (live.config.width, live.config.height);
     let images_changed = overlay.app.rt().images.pages.iter().any(|p| p.dirty.is_some());
+    renderer.core.set_collect_sampled_surfaces(!overlay.prewarm && overlay.core.frame_reports.wanted());
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);

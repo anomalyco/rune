@@ -285,6 +285,7 @@ use super::resolve_stepper_capture_plan;
     #[doc(hidden)] pub time_s: f64,
     #[doc(hidden)] pub encode_start: crate::time::Instant,
     #[doc(hidden)] pub upload_ms: f64,
+    #[doc(hidden)] pub merge_sampled_surfaces: bool,
 }
 
 #[doc(hidden)] pub struct SubmitOut {
@@ -344,7 +345,11 @@ use super::resolve_stepper_capture_plan;
     }
     let submit_ms = sanitize_ms(submit_start.elapsed().as_secs_f64() * 1000.0);
     let encode_ms = sanitize_ms(args.upload_ms + args.encode_start.elapsed().as_secs_f64() * 1000.0);
-    let encoded_stamp = crate::frame::encoded::stamp_encoded(reports, renderer);
+    let encoded_stamp = if args.merge_sampled_surfaces {
+        crate::frame::encoded::stamp_encoded_merged(reports, renderer)
+    } else {
+        crate::frame::encoded::stamp_encoded(reports, renderer)
+    };
 
     let gpu_sink_err = if let Some(gf) = args.acquired
         && let Some(driver) = gpu_sink.as_mut()
