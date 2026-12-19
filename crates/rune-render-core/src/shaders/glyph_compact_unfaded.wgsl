@@ -30,7 +30,7 @@ struct CompactStyleBlock {
 struct SpatialNode {
     offset: vec2<f32>,
     opacity: f32,
-    meta: u32,
+    sp_meta: u32,
     clip: vec4<f32>,
     fade: vec4<u32>,
 };

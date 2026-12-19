@@ -29,7 +29,7 @@ struct CompactStyleBlock {
 struct SpatialNode {
     offset: vec2<f32>,
     opacity: f32,
-    meta: u32,
+    sp_meta: u32,
     clip: vec4<f32>,
     fade: vec4<u32>,
 };
@@ -137,7 +137,7 @@ fn eval_spatial(sid: u32, screen_win: vec2<f32>) -> vec3<f32> {
     }
     for (var depth = 0u; depth < 4u; depth = depth + 1u) {
         let sn = spatial.nodes[cur];
-        if ((sn.meta & 3u) != 0u || (sn.fade.x | sn.fade.y | sn.fade.z | sn.fade.w) != 0u) {
+        if ((sn.sp_meta & 3u) != 0u || (sn.fade.x | sn.fade.y | sn.fade.z | sn.fade.w) != 0u) {
             spatial_a *= clip_alpha_stops(screen_win, sn.clip, sn.fade, g.flags.zw);
         } else if (sn.clip.z > sn.clip.x && sn.clip.w > sn.clip.y) {
             let hard = vec4<f32>(screen_win - sn.clip.xy, sn.clip.zw - screen_win);
@@ -151,7 +151,7 @@ fn eval_spatial(sid: u32, screen_win: vec2<f32>) -> vec3<f32> {
         if (!(spatial_a > 0.0)) {
             return vec3<f32>(sp_off, 0.0);
         }
-        let parent = (sn.meta >> 8u) & 0xFFu;
+        let parent = (sn.sp_meta >> 8u) & 0xFFu;
         if (parent == 0u) {
             break;
         }
