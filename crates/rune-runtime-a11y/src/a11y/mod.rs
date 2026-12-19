@@ -125,6 +125,7 @@ pub(crate) fn paced_bounds_mode(
             || t.stamp.as_ref().is_some_and(|last| {
                 last.live_layout != cur.live_layout
                     || last.exiting_len != cur.exiting_len
+                    || last.presence_gen != cur.presence_gen
                     || last.viewport != cur.viewport
             })
     });

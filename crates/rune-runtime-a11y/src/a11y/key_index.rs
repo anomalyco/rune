@@ -3,29 +3,23 @@
 //!
 //! Without an index, each relation climbs enclosing ancestors and scans `(s + 1..nodes.len())`
 //! with a per-node ancestor walk (`O(N^2)` on trees where many controls declare relations).
-//! [`Relations`] builds [`KeyIndex`] at most once per tree walk/build pass, and skips building
-//! it altogether when no node in the pass declares a relation. Each scoped lookup binary-searches
-//! the matching key bucket inside `(s + 1..ends[s])` while skipping the already-checked child
-//! scope so no candidate is tested twice across ancestor climbs (`O(depth * log M)`).
+//! [`Relations`] builds [`KeyIndexCache`] at most once per matching tree/presence stamp, and skips
+//! building it altogether when no node in the pass declares a relation. Each scoped lookup
+//! binary-searches the matching CSR key bucket inside `(s + 1..ends[s])` while skipping the
+//! already-checked child scope so no candidate is tested twice across ancestor climbs
+//! (`O(depth * log M)`).
 
-use std::cell::{OnceCell, RefCell};
-
-use rune_core::fx::FxHashMap;
+#[cfg(any(test, feature = "test-helpers"))]
+use std::cell::Cell;
+use std::cell::{OnceCell, RefCell, RefMut};
 
 use super::node::{self, A11yModalMask};
 use super::text;
-use super::tree::hash_str;
 use crate::runtime::semantic::SemanticView;
 
-/// `selector` and each suffix of it after a `/`: the literal `Node::key` values that
-/// [`crate::flight::selects`] can match for `selector`.
-fn tails(selector: &str) -> impl Iterator<Item = &str> {
-    std::iter::once(selector).chain(
-        selector
-            .match_indices('/')
-            .map(|(at, _)| &selector[at + 1..]),
-    )
-}
+mod cache;
+
+#[doc(hidden)] pub use cache::KeyIndexCache;
 
 /// Niche-packed `u32` node index or count (`val + 1`, covering `0..u32::MAX as usize`) so
 /// `Option<NodeIx>` occupies 4 bytes instead of 16 bytes on 64-bit targets.
@@ -55,7 +49,7 @@ impl NodeIx {
 /// Pre-resolved targets for one node's keyed relations (`labelled_by`, `described_by`,
 /// `controls`, `owns`, `active_descendant`, and owned portals), cached on `A11yTree` for
 /// scrollers and sticky nodes so `scrolled_only` rebuilds stay O(1) without constructing a
-/// full `KeyIndex`.
+/// full [`KeyIndexCache`].
 #[derive(Clone, Default)]
 #[doc(hidden)] pub struct ResolvedRels {
     portal_owned: Box<[u32]>,
@@ -80,9 +74,11 @@ impl ResolvedRels {
 
 /// Shared lazy relation lookup context for one accessibility walk/build pass.
 #[doc(hidden)] pub struct Relations<'a> {
-    index: OnceCell<KeyIndex>,
+    index: RefCell<KeyIndexCache>,
     modal_mask: ModalMaskSource<'a>,
     precomputed: Option<&'a crate::runtime::HashMap<usize, ResolvedRels>>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    built: Cell<bool>,
 }
 
 enum ModalMaskSource<'a> {
@@ -93,41 +89,62 @@ enum ModalMaskSource<'a> {
 }
 
 impl<'a> Relations<'a> {
-    /// Context reusing an already-computed modal visibility mask for both `walk::walk` and
-    /// `walk::build`.
+    /// Context reusing an already-computed modal visibility mask with a fresh [`KeyIndexCache`].
     #[inline]
     #[doc(hidden)] pub fn with_modal_mask(modal_mask: Option<&'a A11yModalMask>) -> Self {
+        Self::with_modal_mask_and_cache(modal_mask, KeyIndexCache::default())
+    }
+
+    /// Context reusing an already-computed modal visibility mask and a persistent
+    /// [`KeyIndexCache`] (retrieve it after the pass via [`Self::into_cache`]).
+    #[inline]
+    #[doc(hidden)] pub fn with_modal_mask_and_cache(
+        modal_mask: Option<&'a A11yModalMask>,
+        cache: KeyIndexCache,
+    ) -> Self {
         Self {
-            index: OnceCell::new(),
+            index: RefCell::new(cache),
             modal_mask: ModalMaskSource::Known(modal_mask),
             precomputed: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            built: Cell::new(false),
         }
     }
 
-    /// Context that computes neither [`KeyIndex`] nor [`A11yModalMask`] unless a relation is
+    /// Returns the owned [`KeyIndexCache`] so its buffers and built tables persist across updates.
+    #[inline]
+    #[doc(hidden)] pub fn into_cache(self) -> KeyIndexCache {
+        self.index.into_inner()
+    }
+
+    /// Context that computes neither [`KeyIndexCache`] nor [`A11yModalMask`] unless a relation is
     /// actually queried.
     #[inline]
     #[doc(hidden)] pub fn lazy() -> Self {
         Self {
-            index: OnceCell::new(),
+            index: RefCell::new(KeyIndexCache::default()),
             modal_mask: ModalMaskSource::Lazy(OnceCell::new()),
             precomputed: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            built: Cell::new(false),
         }
     }
 
     /// Context backed by pre-resolved relation targets cached from the last walk, keeping
-    /// `scrolled_only` sticky/scroller rebuilds O(1) without constructing a `KeyIndex`.
+    /// `scrolled_only` sticky/scroller rebuilds O(1) without constructing a [`KeyIndexCache`].
     #[inline]
     #[doc(hidden)] pub fn precomputed(map: &'a crate::runtime::HashMap<usize, ResolvedRels>) -> Self {
         Self {
-            index: OnceCell::new(),
+            index: RefCell::new(KeyIndexCache::default()),
             modal_mask: ModalMaskSource::Lazy(OnceCell::new()),
             precomputed: Some(map),
+            #[cfg(any(test, feature = "test-helpers"))]
+            built: Cell::new(false),
         }
     }
 
     /// Resolves and snapshots any keyed or portal relations declared on node `i`, returning
-    /// `None` when the node declares no relations (avoiding `KeyIndex` construction).
+    /// `None` when the node declares no relations (avoiding [`KeyIndexCache`] construction).
     #[doc(hidden)] pub fn resolve_node(
         view: SemanticView<'_>,
         i: usize,
@@ -185,8 +202,16 @@ impl<'a> Relations<'a> {
     }
 
     #[inline]
-    fn get_index(&self, view: SemanticView<'_>) -> &KeyIndex {
-        self.index.get_or_init(|| KeyIndex::build(view))
+    fn get_index(&self, view: SemanticView<'_>) -> RefMut<'_, KeyIndexCache> {
+        let mut index = self.index.borrow_mut();
+        let rebuilt = index.ensure(view);
+        #[cfg(any(test, feature = "test-helpers"))]
+        if rebuilt {
+            self.built.set(true);
+        }
+        #[cfg(not(any(test, feature = "test-helpers")))]
+        let _ = rebuilt;
+        index
     }
 
     fn in_tree(&self, view: SemanticView<'_>, j: usize) -> bool {
@@ -293,14 +318,17 @@ impl<'a> Relations<'a> {
             }
             return None;
         }
-        let index = self.get_index(view);
+        let mut index = self.get_index(view);
         let nodes = view.nodes();
         let mut scope = nodes[i].parent();
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
-            let end = index.ends[s];
-            if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| j != i) {
-                return Some(j);
+            let end = index.ends[s] as usize;
+            if s + 1 < end {
+                index.prepare_selector(view, key);
+                if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| j != i) {
+                    return Some(j);
+                }
             }
             skip = Some((s + 1, end));
             scope = nodes[s].parent();
@@ -325,11 +353,15 @@ impl<'a> Relations<'a> {
                 .and_then(|r| r.active_descendant)
                 .map(NodeIx::get);
         }
-        let index = self.get_index(view);
-        let end = index.ends[i];
-        index
-            .first_named_in(view, key, i + 1, end, None, |_| true)
-            .or_else(|| index.live_named(view, key))
+        let mut index = self.get_index(view);
+        let end = index.ends[i] as usize;
+        if i + 1 < end {
+            index.prepare_selector(view, key);
+            if let Some(j) = index.first_named_in(view, key, i + 1, end, None, |_| true) {
+                return Some(j);
+            }
+        }
+        index.live_named(view, key)
     }
 
     /// Indexed equivalent of [`node::related_target`]: nearest scope starting at `i`'s own subtree
@@ -355,16 +387,19 @@ impl<'a> Relations<'a> {
             }
             return None;
         }
-        let index = self.get_index(view);
+        let mut index = self.get_index(view);
         let nodes = view.nodes();
         let mut scope = Some(i);
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
-            let end = index.ends[s];
-            if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| {
-                j != i && self.in_tree(view, j)
-            }) {
-                return Some(j);
+            let end = index.ends[s] as usize;
+            if s + 1 < end {
+                index.prepare_selector(view, key);
+                if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| {
+                    j != i && self.in_tree(view, j)
+                }) {
+                    return Some(j);
+                }
             }
             skip = Some((s + 1, end));
             scope = nodes[s].parent();
@@ -374,207 +409,9 @@ impl<'a> Relations<'a> {
             .filter(|&j| j != i && self.in_tree(view, j))
     }
 
+    /// Whether this pass built (or rebuilt) the underlying [`KeyIndexCache`].
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn is_built(&self) -> bool {
-        self.index.get().is_some()
-    }
-}
-
-/// Pre-order subtree end offsets and key/path hash buckets for non-exiting nodes.
-struct KeyIndex {
-    /// For each node `s`, exclusive end of its contiguous pre-order subtree over the present
-    /// live tree. Stops at the first trailing node whose parent was already closed on the
-    /// pre-order stack (such as an exiting tail whose `parent` points back into an earlier
-    /// branch), relying on trailing non-contiguous nodes being exiting and therefore excluded
-    /// from `by_key` and `by_path`.
-    ends: Vec<usize>,
-    /// True when node `i` or any of its ancestors is absent from the live scene.
-    unmounted: Vec<bool>,
-    /// `hash_str(key)` -> ascending non-exiting node indices holding a key with that hash.
-    by_key: FxHashMap<u64, Vec<usize>>,
-    /// Lazily populated `hash_str(path)` -> ascending non-exiting node indices, built only when
-    /// a selector can match an unkeyed/escaped/multi-segment full `Node::path`.
-    by_path: OnceCell<FxHashMap<u64, Vec<usize>>>,
-    /// Memoized fallback answers from `SemanticView::live_named(key)` for slash selectors
-    /// containing an unkeyed (`#n`), escaped (`#!...`), or empty segment.
-    slash_live: RefCell<FxHashMap<String, Option<usize>>>,
-}
-
-impl KeyIndex {
-    fn build(view: SemanticView<'_>) -> Self {
-        let nodes = view.nodes();
-        let n_nodes = nodes.len();
-        let mut ends: Vec<usize> = (1..=n_nodes).collect();
-        let mut open: Vec<usize> = Vec::new();
-        let has_exiting = view.has_exiting();
-        let mut exiting = if has_exiting {
-            vec![false; n_nodes]
-        } else {
-            Vec::new()
-        };
-        let mut unmounted = vec![false; n_nodes];
-        let mut by_key: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
-        for (i, n) in nodes.iter().enumerate() {
-            let is_exit =
-                has_exiting && (view.is_exiting(n.id) || n.parent().is_some_and(|p| exiting[p]));
-            if is_exit {
-                exiting[i] = true;
-            }
-            if !view.scene_contains(n.id) || n.parent().is_some_and(|p| unmounted[p]) {
-                unmounted[i] = true;
-            }
-            while open.last().is_some_and(|&a| Some(a) != n.parent()) {
-                if let Some(done) = open.pop() {
-                    ends[done] = i;
-                }
-            }
-            // Trailing nodes whose `parent` was already closed (exiting subtrees appended after
-            // `present_len`) drain `open` above so `ends[]` stops at the tail boundary; leaving
-            // them unopened prevents stretching live sibling spans.
-            if n.parent().is_none() || open.last() == n.parent().as_ref() {
-                open.push(i);
-            }
-            if !is_exit && let Some(key) = n.key.as_deref() {
-                by_key.entry(hash_str(key)).or_default().push(i);
-            }
-        }
-        for done in open {
-            ends[done] = n_nodes;
-        }
-        Self {
-            ends,
-            unmounted,
-            by_key,
-            by_path: OnceCell::new(),
-            slash_live: RefCell::new(FxHashMap::default()),
-        }
-    }
-
-    fn build_paths(view: SemanticView<'_>) -> FxHashMap<u64, Vec<usize>> {
-        let nodes = view.nodes();
-        let has_exiting = view.has_exiting();
-        let mut exiting = if has_exiting {
-            vec![false; nodes.len()]
-        } else {
-            Vec::new()
-        };
-        let mut by_path: FxHashMap<u64, Vec<usize>> =
-            FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
-        for (i, n) in nodes.iter().enumerate() {
-            if has_exiting && (view.is_exiting(n.id) || n.parent().is_some_and(|p| exiting[p])) {
-                exiting[i] = true;
-                continue;
-            }
-            by_path.entry(hash_str(&n.path)).or_default().push(i);
-        }
-        by_path
-    }
-
-    /// Smallest non-exiting index `j` in `start..end` (excluding `skip`, when `Some`) such that
-    /// `nodes[j].named(selector)` and `pred(j)`.
-    fn first_named_in(
-        &self,
-        view: SemanticView<'_>,
-        selector: &str,
-        start: usize,
-        end: usize,
-        skip: Option<(usize, usize)>,
-        mut pred: impl FnMut(usize) -> bool,
-    ) -> Option<usize> {
-        if start >= end {
-            return None;
-        }
-        let nodes = view.nodes();
-        // Every path produced by `element_path::node_path` either contains `/`, starts with `#`
-        // (unkeyed `#n` or escaped `#!...`), or equals the node's own unescaped `key` (already
-        // indexed in `by_key`).
-        if !selector.is_empty() && !selector.contains('/') && !selector.starts_with('#') {
-            let slice = self.by_key.get(&hash_str(selector))?;
-            return first_in_slice(slice, start, end, skip, |j| {
-                nodes[j].named(selector) && pred(j)
-            });
-        }
-        let mut best: Option<usize> = None;
-        for tail in tails(selector) {
-            let Some(slice) = self.by_key.get(&hash_str(tail)) else {
-                continue;
-            };
-            let limit = best.unwrap_or(end);
-            if let Some(j) = first_in_slice(slice, start, limit, skip, |j| {
-                nodes[j].named(selector) && pred(j)
-            }) {
-                best = Some(j);
-            }
-        }
-        let by_path = self.by_path.get_or_init(|| Self::build_paths(view));
-        if let Some(slice) = by_path.get(&hash_str(selector)) {
-            let limit = best.unwrap_or(end);
-            if let Some(j) = first_in_slice(slice, start, limit, skip, |j| {
-                nodes[j].named(selector) && pred(j)
-            }) {
-                best = Some(j);
-            }
-        }
-        best
-    }
-
-    /// Indexed equivalent of `view.live_named(key)`.
-    fn live_named(&self, view: SemanticView<'_>, key: &str) -> Option<usize> {
-        if key.is_empty() {
-            return None;
-        }
-        // Slash selectors with an unkeyed (`#n`), escaped (`#!...`), or empty segment can match
-        // via `n.path.strip_suffix(key)` even when `n.named(key)` is false; delegate and cache.
-        let needs_slow = key.contains('/')
-            && key
-                .split('/')
-                .any(|seg| seg.is_empty() || seg.starts_with('#'));
-        if needs_slow {
-            if let Some(&cached) = self.slash_live.borrow().get(key) {
-                return cached;
-            }
-            let found = view.live_named(key);
-            self.slash_live.borrow_mut().insert(key.to_owned(), found);
-            return found;
-        }
-        self.first_named_in(view, key, 0, view.nodes().len(), None, |j| {
-            !self.unmounted[j]
-        })
-    }
-}
-
-/// First element `j` in ascending `slice` within `start..end` (excluding `skip`) satisfying `pred`.
-fn first_in_slice(
-    slice: &[usize],
-    start: usize,
-    end: usize,
-    skip: Option<(usize, usize)>,
-    mut pred: impl FnMut(usize) -> bool,
-) -> Option<usize> {
-    if start >= end || slice.is_empty() {
-        return None;
-    }
-    let scan = |lo: usize, hi: usize, pred: &mut dyn FnMut(usize) -> bool| -> Option<usize> {
-        if lo >= hi {
-            return None;
-        }
-        let pos = slice.partition_point(|&j| j < lo);
-        for &j in &slice[pos..] {
-            if j >= hi {
-                break;
-            }
-            if pred(j) {
-                return Some(j);
-            }
-        }
-        None
-    };
-    if let Some((sk0, sk1)) = skip
-        && sk0 < end
-        && sk1 > start
-    {
-        scan(start, sk0.min(end), &mut pred).or_else(|| scan(sk1.max(start), end, &mut pred))
-    } else {
-        scan(start, end, &mut pred)
+        self.built.get()
     }
 }

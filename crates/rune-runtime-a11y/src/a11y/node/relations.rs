@@ -21,6 +21,19 @@ fn find_in_scope(nodes: &[Node], scope: usize, mut pred: impl FnMut(usize) -> bo
     (scope + 1..nodes.len()).take_while(inside).find(|&j| pred(j))
 }
 
+/// Whether node `j` or any of its ancestors is absent from the live scene (for example after a
+/// direct `Scene::unmount` before `prune_exited` compacts `nodes`).
+fn subtree_unmounted(view: SemanticView<'_>, mut j: usize) -> bool {
+    let nodes = view.nodes();
+    for _ in 0..nodes.len() {
+        let Some(node) = nodes.get(j) else { return false };
+        if !view.scene_contains(node.id) { return true; }
+        let Some(parent) = node.parent() else { return false };
+        j = parent;
+    }
+    false
+}
+
 /// The element node `i`'s `El::active_descendant` names, if it is in the tree.
 #[doc(hidden)] pub fn active_descendant(view: SemanticView<'_>, i: usize) -> Option<usize> {
     let nodes = view.nodes();
@@ -28,8 +41,10 @@ fn find_in_scope(nodes: &[Node], scope: usize, mut pred: impl FnMut(usize) -> bo
         return text::caret_active_descendant(view, i);
     };
     // Its own rows first: a row id may also key something elsewhere.
-    find_in_scope(nodes, i, |j| nodes[j].named(key) && !view.subtree_exiting(j))
-        .or_else(|| view.live_named(key))
+    find_in_scope(nodes, i, |j| {
+        nodes[j].named(key) && !view.subtree_exiting(j) && !subtree_unmounted(view, j)
+    })
+    .or_else(|| view.live_named(key))
 }
 
 /// The live, accessible element node `i`'s `El::controls` or `El::owns` names: nearest
@@ -180,7 +195,13 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
     let nodes = view.nodes();
     let mut scope = nodes[i].parent();
     while let Some(s) = scope {
-        if let Some(j) = find_in_scope(nodes, s, |j| j != i && nodes[j].named(key) && !nodes[j].hidden() && !view.subtree_exiting(j)) {
+        if let Some(j) = find_in_scope(nodes, s, |j| {
+            j != i
+                && nodes[j].named(key)
+                && !nodes[j].hidden()
+                && !view.subtree_exiting(j)
+                && !subtree_unmounted(view, j)
+        }) {
             return Some(j);
         }
         scope = nodes[s].parent();
