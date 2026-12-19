@@ -116,11 +116,11 @@ impl PaintRetainedCoverageCoreExt for RuntimeCore {
         };
         let overscan_vp = v.overscan_vp().clamp(0.0, POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP);
         let cur = v.mounted_row_range();
-        let rows = v.row_count();
+        let logical_rows = v.logical_row_count();
         let pad = v.pad_start_f64();
         let top = v.top;
         let mounted_lo = (cur.start > 0).then(|| (top + pad + v.row_end(cur.start)) as f32);
-        let mounted_hi = (cur.end < rows).then(|| (top + pad + v.prefix(cur.end)) as f32);
+        let mounted_hi = (cur.end < logical_rows).then(|| (top + pad + v.prefix(cur.end)) as f32);
         Some((overscan_vp, mounted_lo, mounted_hi))
     }
 
@@ -519,7 +519,7 @@ impl PaintRetainedCoverageCoreExt for RuntimeCore {
                             + (prev_end - v.layout_origin).max(0.0)) as f32;
                         note_spacer(&mut tracker, [span_x0, start_y, span_x1, mounted_y]);
                     }
-                    if cur.end < rows && v.after_f64 > 0.0 {
+                    if cur.end < v.logical_row_count() && v.after_f64 > 0.0 {
                         let mounted_end_y = (base_ly
                             + f64::from(v.pad_top)
                             + (v.prefix(cur.end.min(rows)) - v.layout_origin).max(0.0)) as f32;

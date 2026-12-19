@@ -489,6 +489,48 @@ impl RuntimeCore {
         self.move_selection_in_host(app, host, mov, true, pending::Scope::ActiveSelection, one)
     }
 
+    fn hydrate_caret_host_virtuals(&mut self, app: &dyn crate::runtime::ViewDriver, host: usize, mov: CaretMove) {
+        let focus_end = self.selection_holder_end().and_then(|h| self.focus_holder_end(h));
+        let focus_virt = focus_end.and_then(|e| self.virtual_end_of(e, 0));
+        let focus_node = match focus_end {
+            Some(EndRef::Mounted(fi)) => Some(fi),
+            _ => None,
+        };
+        for (ln, lp) in self.host_virtual_lists(host) {
+            let Some(v) = self.commit.virtuals.get(&lp) else { continue };
+            if !v.has_unhydrated_prefix() {
+                continue;
+            }
+            let target = match mov {
+                CaretMove::DocEnd => usize::MAX,
+                CaretMove::PageDown => {
+                    let off = match focus_virt.as_ref() {
+                        Some(ve) if ve.list_path == lp && ve.row_index < v.keys.len() => v.item_offset(ve.row_index),
+                        _ => 0.0,
+                    };
+                    v.prefix_hydration_target(off)
+                }
+                CaretMove::Right | CaretMove::WordRight | CaretMove::Down | CaretMove::ParagraphDown => {
+                    match focus_virt.as_ref() {
+                        Some(ve) if ve.list_path == lp && ve.row_index.saturating_add(2) >= v.keys.len() => {
+                            ve.row_index.saturating_add(4)
+                        }
+                        _ => continue,
+                    }
+                }
+                CaretMove::Left | CaretMove::WordLeft | CaretMove::Up | CaretMove::ParagraphUp => {
+                    if focus_node.is_some_and(|fi| fi > self.tree.subtree_end(ln)) {
+                        usize::MAX
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            self.hydrate_virtual_prefix_to(app, &lp, target);
+        }
+    }
+
     fn move_selection_in_host(
         &mut self,
         app: &mut dyn AppDriver,
@@ -503,6 +545,9 @@ impl RuntimeCore {
         let texts = self.caret_browsing_texts(host);
         if texts.is_empty() && self.host_virtual_lists(host).is_empty() {
             return false;
+        }
+        if self.has_unhydrated_virtual_prefix() {
+            self.hydrate_caret_host_virtuals(app, host, mov);
         }
 
         // If the selection's focus itself scrolled offscreen (e.g. via mouse wheel), drive a

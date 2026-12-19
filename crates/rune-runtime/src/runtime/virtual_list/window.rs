@@ -501,28 +501,68 @@ impl RuntimeCore {
             .any(crate::el::virtual_list::VirtualList::has_unhydrated_prefix)
     }
 
-    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
-    /// keyed scroll requests (`scroll_key_to`, `scroll_key_center_at`) that may target rows beyond
-    /// the initial prefix.
+    /// Extends a single virtual list's unhydrated prefix to at least `target_items` in place.
+    #[doc(hidden)] pub fn hydrate_virtual_prefix_to(
+        &mut self,
+        app: &dyn crate::runtime::ViewDriver,
+        list_path: &str,
+        target_items: usize,
+    ) {
+        let Some(v) = self.commit.virtuals.get_mut(list_path) else {
+            return;
+        };
+        if !v.has_unhydrated_prefix() || target_items <= v.keys.len() {
+            return;
+        }
+        let renamed = v.ensure_prefix_hydrated_to(target_items, app.states_ref());
+        let count = v.keys.len();
+        self.commit
+            .key_diagnostics
+            .record_virtual_duplicates(list_path, count, &renamed);
+        self.commit.sync_virtuals_gauge();
+    }
+
+    /// Hydrates all live virtual lists with an unhydrated prefix to their full key tables in place.
+    #[doc(hidden)] pub fn hydrate_all_virtual_prefixes(&mut self, app: &dyn crate::runtime::ViewDriver) {
+        let mut hydrated = false;
+        for (path, v) in &mut self.commit.virtuals {
+            if !v.has_unhydrated_prefix() {
+                continue;
+            }
+            let renamed = v.ensure_all_keys_hydrated(app.states_ref());
+            let count = v.keys.len();
+            self.commit
+                .key_diagnostics
+                .record_virtual_duplicates(path, count, &renamed);
+            hydrated = true;
+        }
+        if hydrated {
+            self.commit.sync_virtuals_gauge();
+        }
+    }
+
+    /// Hydrates prefix-bootstrapped virtual lists only when a keyed scroll request
+    /// (`scroll_key_to`, `scroll_key_center_at`, `scroll_to_anchor`) misses the loaded prefix.
     #[doc(hidden)] pub fn hydrate_virtual_prefixes_for_offsets(
         &mut self,
         app: &mut dyn AppDriver,
         requests: &[crate::runtime::scroll::offset::ScrollRequest],
     ) {
-        if self.has_unhydrated_virtual_prefix()
-            && requests
-                .iter()
-                .any(|r| r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None)
-        {
-            let mut hydrate_tx = Tx { commit: Commit::Instant, ..Tx::default() };
-            hydrate_tx.cold_mut().scroll_offsets.extend_from_slice(requests);
-            self.commit_virtual_scroll(app, &hydrate_tx);
+        if !self.has_unhydrated_virtual_prefix() {
+            return;
+        }
+        let needs_hydrate = requests.iter().any(|r| {
+            r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None
+                && r.y.unwrap_or(0.0).is_finite()
+                && self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor).is_none()
+        });
+        if needs_hydrate {
+            self.hydrate_all_virtual_prefixes(app);
         }
     }
 
-    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
-    /// a `scroll_into_view` / `scroll_center` reveal whose target is not yet mounted or present in
-    /// the initial prefix key subset.
+    /// Hydrates prefix-bootstrapped virtual lists only when a `scroll_into_view` /
+    /// `scroll_center` reveal target is not yet mounted or present in the loaded prefix.
     #[doc(hidden)] pub fn hydrate_virtual_prefixes_for_reveal(
         &mut self,
         app: &mut dyn AppDriver,
@@ -537,18 +577,12 @@ impl RuntimeCore {
         {
             return;
         }
-        let mut hydrate_tx = Tx { commit: Commit::Instant, ..Tx::default() };
-        hydrate_tx.cold_mut().scroll_to.push(r.clone());
-        self.commit_virtual_scroll(app, &hydrate_tx);
+        self.hydrate_all_virtual_prefixes(app);
     }
 
     /// Whether an index-built list should schedule a follow-up `VIRTUAL_FILL` frame:
-    /// an unhydrated Frame-0 prefix always wakes Frame 1 to finish key hydration (even on
-    /// `VirtualFill::Lazy`); once hydrated, `Lazy` only wakes when its viewport is uncovered.
+    /// `VirtualFill::Lazy` only wakes when its viewport is uncovered.
     fn wants_fill_frame(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
-        if v.has_unhydrated_prefix() {
-            return self.wants_window_raw(path, v);
-        }
         if v.fill_mode() == crate::el::VirtualFill::Lazy {
             self.viewport_uncovered(path, v)
         } else {
@@ -588,7 +622,7 @@ impl RuntimeCore {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
             let col_need = self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
-            unfilled += v.unfilled(offset, pinned).max(usize::from(v.has_unhydrated_prefix() || col_need));
+            unfilled += v.unfilled(offset, pinned).max(usize::from(col_need));
         }
         unfilled
     }

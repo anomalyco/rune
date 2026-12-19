@@ -376,7 +376,7 @@ impl RuntimeCore {
         let (o0, o1) = (self.tree_order(EndRef::Mounted(i0)), self.tree_order(EndRef::Mounted(i1)));
         let (first_ord, last_ord) = if o0 <= o1 { (o0, o1) } else { (o1, o0) };
         self.commit.virtuals.iter().any(|(list_path, v)| {
-            if v.keys.is_empty() || (v.range.start == 0 && v.range.end >= v.keys.len() && !v.is_col_windowed()) {
+            if v.logical_item_count() == 0 || (v.range.start == 0 && v.range.end >= v.logical_item_count() && !v.is_col_windowed()) {
                 return false;
             }
             let Some(ln) = self.selection_live(list_path) else { return false };
@@ -479,7 +479,7 @@ impl RuntimeCore {
         self.commit.virtuals.iter().any(|(list_path, v)| {
             if !v.selection.skip_eager_selection
                 || v.keys.is_empty()
-                || (v.range.start == 0 && v.range.end >= v.keys.len() && !v.is_col_windowed())
+                || (v.range.start == 0 && v.range.end >= v.logical_item_count() && !v.is_col_windowed())
             {
                 return false;
             }

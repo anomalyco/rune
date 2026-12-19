@@ -543,7 +543,7 @@ impl RuntimeCore {
             let vp_end = self.tree.path_ids.get(v.scroll_path.as_str())
                 .and_then(|id| self.tree.node_index.get(id))
                 .map_or(0.0, |&s_idx| f64::from(self.scroll_end_inset_y(s_idx)));
-            let end = v.top + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom) + vp_end;
+            let end = v.top + v.extent() + vp_end;
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let (path, top, height, viewport, laid_top, laid_h, laid_end) = geometry?;

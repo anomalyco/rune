@@ -332,7 +332,6 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         if (self.commit.virtual_fill.is_active()
             && ((!v.indexed && self.virtual_window_changed())
                 || (!v.has_deferred_overscan_fill() && self.wants_window(list_path, v))))
-            || v.has_unhydrated_prefix()
             || v.has_stale_extents()
             || v.is_restored_pending()
             || self.has_unsettled_entering_rows(list_path, v)
@@ -430,8 +429,14 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             block_cert!();
         }
 
-        let (rows, cur, pad, vp, max_list_offset) =
-            (v.row_count(), v.mounted_row_range(), v.pad_start_f64(), f64::from(v.viewport), v.camera_max_offset());
+        let (rows, logical_rows, cur, pad, vp, max_list_offset) = (
+            v.row_count(),
+            v.logical_row_count(),
+            v.mounted_row_range(),
+            v.pad_start_f64(),
+            f64::from(v.viewport),
+            v.camera_max_offset(),
+        );
         let has_vis_obs = self.tree.nodes[list_idx].handlers.get().is_some_and(|h| h.on_visible_rows.is_some());
         // `observed_visible_*` compares row indices against `0..total_rows`, whereas `virtual_grid`
         // reports item ranges (`0..keys.len()`); fail closed only when a grid attaches `on_visible_rows`.
@@ -457,7 +462,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
                     let lim = pad + v.prefix(e - 1) + VISIBLE_BOUND_GUARD_PT;
                     if min_cl + vp > lim { lim } else { block_cert!() }
                 } else { f64::NEG_INFINITY };
-                let bot_max_incl = if e < rows { (pad + v.prefix(e) - VISIBLE_BOUND_GUARD_PT).max(max_cl + vp) } else { f64::INFINITY };
+                let bot_max_incl = if e < logical_rows { (pad + v.prefix(e) - VISIBLE_BOUND_GUARD_PT).max(max_cl + vp) } else { f64::INFINITY };
                 (s, e, off_min, off_max_excl, bot_min_excl, bot_max_incl)
             } else {
                 (0, 0, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY)
@@ -480,7 +485,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             keys_gen: v.keys_gen(),
             layout_gen: v.layout_gen(),
             extents_gen: v.extents_gen(),
-            total_rows: rows,
+            total_rows: logical_rows,
             mounted_start: cur.start,
             mounted_end: cur.end,
             content_origin: cap.base_bounds.origin(),
@@ -591,7 +596,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         if v.keys_gen() != cert.keys_gen
             || v.layout_gen() != cert.layout_gen
             || v.extents_gen() != cert.extents_gen
-            || v.row_count() != cert.total_rows
+            || v.logical_row_count() != cert.total_rows
             || v.mounted_row_range() != (cert.mounted_start..cert.mounted_end)
             || v.pinned_headers.as_slice() != cert.pinned_headers()
             || v.top.to_bits() != cert.list_top_pt.to_bits()
@@ -701,10 +706,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         let Some(armed_v) = self.commit.virtuals.get(armed_path) else {
             return false;
         };
-        if !armed_v.indexed
-            || !armed_v.has_deferred_overscan_fill()
-            || armed_v.has_unhydrated_prefix()
-        {
+        if !armed_v.indexed || !armed_v.has_deferred_overscan_fill() {
             return false;
         }
         self.commit.virtuals.iter().all(|(path, v)| {

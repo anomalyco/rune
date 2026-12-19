@@ -693,6 +693,17 @@ impl ExtentBuilder {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn push_default_run(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if !self.runs.is_empty() {
+            push_coalesced(&mut self.runs, Run::default_run(count));
+        }
+        self.len = checked_count_add(self.len, count);
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn finish(self, default_extent: f64, gap: f64) -> RowExtentIndex {
         if self.runs.is_empty() {
             RowExtentIndex::with_gap(self.len, default_extent, gap)

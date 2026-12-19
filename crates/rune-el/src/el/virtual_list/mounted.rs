@@ -374,7 +374,7 @@ impl VirtualList {
                 matches!(budget, SelectBudget::UnpinnedFirst(_) | SelectBudget::LazyStationary(_)) && !instant_unpinned_first;
             let in_fill = pinned || unpinned_first_deferred || scroll_filling;
             let has_more = start > full_start || end < full_end;
-            let can_expand = start < end && (start > 0 || (!pinned && end < self.row_count()));
+            let can_expand = start < end && (start > 0 || (!pinned && end < self.logical_row_count()));
             self.overscan_fill = if in_fill && has_more {
                 OverscanFill::Deferred { pinned }
             } else if can_expand

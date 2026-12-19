@@ -1,5 +1,7 @@
 //! Selects the virtual row window and applies the scroll adjustment that keeps its anchor.
 
+mod prefix;
+
 use super::scroll_ctx::{exact_need_for_virtual, warn_virtual_once};
 use super::*;
 
@@ -277,106 +279,56 @@ impl Measurement<'_> {
             || tx.cold().is_some_and(|c| c.scrolls());
         let prev_prefix_total = v.prefix_bootstrap.as_ref().map(|p| p.total_items);
         let prev_append_probes = v.prefix_bootstrap.as_ref().and_then(|p| p.append_probes.clone());
-        let frame0_prefix_cap = source.and_then(|rows| {
-            let allow_pass = self.pass.spreads_rows()
-                || (matches!(self.pass, Pass::Retry { n: ..=4 })
-                    && !v.keys.is_empty()
-                    && v.keys.len() < rows.count
-                    && v.grid_cols == target_grid_cols
-                    && !v.viewport_uncovered(offset, pinned));
-            let eligible = self.commits == 0
-                && self.committing
-                && allow_pass
-                && !restored
-                && v.shown.is_empty()
-                && !pinned
-                && !held
-                && offset == 0.0
-                && raw_scroll_offset == 0.0
-                && !force_all
-                && !eager_fill
-                && (v.keep_mounted_up_to == 0 || !v.keeps_all_mounted_for(rows.count))
-                && !is_rtl
-                && !scroll_ctx.resize_proportion
-                && !has_pending_scroll_request
-                && (!v.no_anchor || v.fill_mode() == crate::el::VirtualFill::Lazy)
-                && el.cold.virtual_row_heights.is_none()
-                && el.cold.virtual_row_estimates.is_none()
-                && v.sticky_headers.is_none()
-                && target_full_rows.is_none()
-                && self.focused.is_none()
-                && v.selection.pins.rows().is_empty()
-                && el.cold.focus.selected_row.is_none();
-            if !eligible {
-                return None;
+        let selected_row = el.cold.focus.selected_row.as_ref().and_then(|s| s.as_deref());
+        let (frame0_prefix_cap, keep_prefix_target) = match source {
+            Some(rows) => {
+                let ctx = prefix::PrefixContext {
+                    commits: self.commits,
+                    committing: self.committing,
+                    state_unchanged: self.state_unchanged,
+                    pass: self.pass,
+                    focused: self.focused,
+                    path,
+                    el,
+                    v,
+                    rows,
+                    estimate,
+                    offset,
+                    raw_scroll_offset,
+                    target_grid_cols,
+                    has_target_full_rows: target_full_rows.is_some(),
+                    restored,
+                    pinned,
+                    held,
+                    force_all,
+                    eager_fill,
+                    is_rtl,
+                    resize_proportion: scroll_ctx.resize_proportion,
+                    has_pending_scroll_request,
+                    prev_prefix_total,
+                    version,
+                    prev_version,
+                    selected_row,
+                };
+                let f0 = prefix::frame0_prefix_cap(&ctx);
+                let keep = prefix::keep_prefix_target(&ctx, f0.is_some());
+                (f0, keep)
             }
-            let cap = crate::el::virtual_rows::frame0_prefix_cap(
-                rows.count,
-                v.viewport,
-                v.overscan_vp(),
-                estimate,
-                v.gap_val(),
-                target_grid_cols,
-            )?;
-            if !self.pass.spreads_rows() {
-                return (cap <= v.keys.len()).then_some(v.keys.len());
-            }
-            Some(cap)
-        });
-        let versioned_prefix_target = source.and_then(|rows| {
-            let total = prev_prefix_total?;
-            let keep_eligible = frame0_prefix_cap.is_none()
-                && !self.state_unchanged
-                && !restored
-                && version.is_some()
-                && version == prev_version
-                && total == rows.count
-                && !v.keys.is_empty()
-                && v.keys.len() < rows.count
-                && v.grid_cols == target_grid_cols
-                && !pinned
-                && !held
-                && !force_all
-                && !eager_fill
-                && (v.keep_mounted_up_to == 0 || !v.keeps_all_mounted_for(rows.count))
-                && !is_rtl
-                && !scroll_ctx.resize_proportion
-                && !has_pending_scroll_request
-                && (!v.no_anchor || v.fill_mode() == crate::el::VirtualFill::Lazy)
-                && el.cold.virtual_row_heights.is_none()
-                && el.cold.virtual_row_estimates.is_none()
-                && v.sticky_headers.is_none()
-                && target_full_rows.is_none()
-                && self.focused.is_none()
-                && v.selection.pins.rows().is_empty()
-                && el.cold.focus.selected_row.is_none();
-            if !keep_eligible {
-                return None;
-            }
-            let stride = (f64::from(estimate) + f64::from(v.gap_val())).max(1.0);
-            let covered = f64::from(v.pad_start()) + v.prefix(v.row_count());
-            let want_end = offset.max(0.0)
-                + f64::from(v.viewport) * (1.0 + f64::from(v.overscan_vp().max(0.0)));
-            let extra_rows = if want_end > covered {
-                ((want_end - covered) / stride).ceil() as usize + 2
-            } else {
-                0
-            };
-            let cols = target_grid_cols.max(1);
-            let needed = v.row_count().saturating_add(extra_rows).saturating_mul(cols);
-            let target = v.keys.len().max(needed);
-            (target < rows.count).then_some(target)
-        });
+            None => (None, None),
+        };
+        let prefix_target = frame0_prefix_cap.or(keep_prefix_target);
+        let keys_trusted = (!restored
+            && (self.state_unchanged
+                || (frame0_prefix_cap.is_some() && !self.pass.trusts_estimates())))
+            || (version.is_some() && version == prev_version);
         let mut probed_prefix: Option<usize> = None;
         let same = match source {
             Some(rows) => {
-                let target_count = frame0_prefix_cap.or(versioned_prefix_target).unwrap_or(rows.count);
+                let target_count = prefix_target.unwrap_or(rows.count);
                 let logical_matches = prev_prefix_total.is_none_or(|total| total == rows.count);
                 if target_count != v.keys.len() || !logical_matches {
                     false
-                } else if (!restored && self.state_unchanged)
-                    || (version.is_some() && version == prev_version)
-                {
+                } else if keys_trusted {
                     true
                 } else {
                     let prefix = rows.common_prefix_len(state, &v.keys).min(target_count);
@@ -396,30 +348,33 @@ impl Measurement<'_> {
         let prev_len = v.logical_item_count();
         let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
         let prefix_extended = source
-            .filter(|_| !same && frame0_prefix_cap.is_none())
+            .filter(|rows| !same && !v.keys.is_empty() && v.has_unhydrated_prefix() && prev_prefix_total == Some(rows.count))
             .and_then(|rows| {
-                let target = versioned_prefix_target?;
-                if target <= v.keys.len() {
+                let target = if keys_trusted {
+                    prefix_target.filter(|&t| t > v.keys.len())?
+                } else if frame0_prefix_cap.is_none()
+                    && !restored
+                    && !force_all
+                    && !self.state_unchanged
+                    && version.is_none()
+                    && v.keys.len() < rows.count
+                    && v.grid_cols == target_grid_cols
+                    && v.grid_full_rows == target_full_rows
+                {
+                    let matched = probed_prefix.unwrap_or_else(|| rows.common_prefix_len(state, &v.keys));
+                    if matched != v.keys.len() {
+                        return None;
+                    }
+                    rows.count
+                } else {
                     return None;
-                }
+                };
                 if let Some(undo) = self.splice_undo.as_mut() {
                     undo.promote_full(path, v);
                 }
-                let extra = rows.collect_keys_range(state, v.keys.len()..target);
-                let anchor = v.extend_prefix_keys(extra, self.commits, anchor_offset)?;
-                let grid_cols = v.grid_cols;
-                let row_count = v.row_count();
-                let gap_val = v.gap_val();
-                if let Some(pb) = v.prefix_bootstrap.as_mut() {
-                    let full_rows = if grid_cols > 0 {
-                        pb.total_items.div_ceil(grid_cols)
-                    } else {
-                        pb.total_items
-                    };
-                    let tail_rows = full_rows.saturating_sub(row_count);
-                    pb.tail_extent =
-                        (tail_rows as f64) * (f64::from(estimate) + f64::from(gap_val));
-                }
+                let anchor = prefix::prefix_anchor(v, anchor_offset);
+                let renamed = v.extend_prefix_to_with_source(target, rows, state);
+                self.key_diagnostics.record_virtual_duplicates(path, v.keys.len(), &renamed);
                 Some(anchor)
             });
         let had_prefix_extended = prefix_extended.is_some();
@@ -587,20 +542,10 @@ impl Measurement<'_> {
                 },
             );
             if !renamed.is_empty() {
-                let sibling_count = v.keys.len();
-                let duplicates: Vec<_> = renamed.iter().map(|(_, key)| {
-                    let message = format!("duplicate virtual row key {key:?} under {path:?}; give rows unique keys");
-                    crate::input::key_diagnostics::DuplicateKey {
-                        key: key.clone(),
-                        parent_path: path.to_owned(),
-                        sibling_count,
-                        message,
-                    }
-                }).collect();
                 if source.is_none() && !had_unkeyed {
                     renamed_children = renamed.iter().map(|(i, _)| (*i, v.keys[*i].as_str().to_owned())).collect();
                 }
-                self.key_diagnostics.record_duplicates(duplicates);
+                self.key_diagnostics.record_virtual_duplicates(path, v.keys.len(), &renamed);
             }
             if had_unkeyed {
                 renamed_children = el.children.iter().enumerate()
@@ -664,8 +609,22 @@ impl Measurement<'_> {
             },
         );
         let prefix_bootstrapped = (frame0_prefix_cap.is_some()
-            || (versioned_prefix_target.is_some() && (same || had_prefix_extended)))
+            || (keep_prefix_target.is_some() && (same || had_prefix_extended)))
+            && !force_all
             && source.is_some_and(|rows| v.keys.len() < rows.count);
+        v.prefix_bootstrap = if prefix_bootstrapped && let Some(rows) = source {
+            Some(prefix::build_prefix_bootstrap(
+                v,
+                rows,
+                state,
+                estimate,
+                el.cold.virtual_rows_append_only,
+                prev_prefix_total,
+                prev_append_probes,
+            ))
+        } else {
+            None
+        };
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
             self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
@@ -732,18 +691,7 @@ impl Measurement<'_> {
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
-        // Preserve the true logical item count while `needs_window` / `select_with` evaluate
-        // `keeps_all_mounted()` during prefix bootstrap, keeping `tail_extent == 0.0` until
-        // `after_f64` accounting runs below so `camera_max_offset()` stays unchanged.
-        v.prefix_bootstrap = if v.keep_mounted_up_to != 0 && prefix_bootstrapped && !force_all {
-            source.map(|rows| crate::el::virtual_list::PrefixBootstrap {
-                total_items: rows.count,
-                tail_extent: 0.0,
-                append_probes: None,
-            })
-        } else {
-            None
-        };
+
         let col_geom_changed = grid_spec.is_some()
             && (prev_col_ok != v.grid_col_window_ok
                 || col_sx_changed
@@ -784,55 +732,7 @@ impl Measurement<'_> {
         } else {
             v.reset_col_window();
         }
-        if v.keep_mounted_up_to != 0 {
-            v.prefix_bootstrap = None;
-        }
-        if prefix_bootstrapped && !force_all && let Some(rows) = source {
-            let full_rows = if v.grid_cols > 0 {
-                rows.count.div_ceil(v.grid_cols)
-            } else {
-                rows.count
-            };
-            let tail_rows = full_rows.saturating_sub(v.row_count());
-            if tail_rows > 0 {
-                let tail_extent =
-                    (tail_rows as f64) * (f64::from(estimate) + f64::from(v.gap_val()));
-                let append_probes = if el.cold.virtual_rows_append_only {
-                    prev_append_probes
-                        .filter(|_| prev_prefix_total == Some(rows.count))
-                        .or_else(|| {
-                            let mid = rows.count / 2;
-                            let last = rows.count - 1;
-                            let mid_key = v
-                                .keys
-                                .get(mid)
-                                .cloned()
-                                .or_else(|| rows.collect_keys_range(state, mid..mid + 1).pop())?;
-                            let last_key = v
-                                .keys
-                                .get(last)
-                                .cloned()
-                                .or_else(|| rows.collect_keys_range(state, last..last + 1).pop())?;
-                            Some(Box::new([(mid, mid_key), (last, last_key)]))
-                        })
-                } else {
-                    None
-                };
-                v.prefix_bootstrap = Some(crate::el::virtual_list::PrefixBootstrap {
-                    total_items: rows.count,
-                    tail_extent,
-                    append_probes,
-                });
-                v.after_f64 += tail_extent;
-                v.after = v.after_f64 as f32;
-                (v.layout_origin, v.tail_omitted) = v.rebase_omissions();
-                if self.committing {
-                    v.set_overscan_fill(crate::el::virtual_list::OverscanFill::Deferred {
-                        pinned: false,
-                    });
-                }
-            }
-        }
+
         if held || !can_anchor {
             v.anchor = None;
             v.anchor_offset = None;

@@ -383,6 +383,7 @@ impl RuntimeCore {
                 c.commit == commit && c.nodes_gen == nodes_gen_before && c.node_count == node_count
             });
             let (m, text) = self.reused_measurement(app, false);
+            let state_unchanged = m.state_unchanged;
             let relayout_out = m.relayout(
                 text,
                 &prev_above_fit,
@@ -406,6 +407,7 @@ impl RuntimeCore {
                 None => {
                     self.commit.reuse.pending_relayout_scan = None;
                     self.commit.reuse.layout_scan = None;
+                    if state_unchanged { self.commit.set_state_unchanged(true); }
                     self.refresh_layout_seen();
                     self.measure(app, tx)
                 }
@@ -416,34 +418,11 @@ impl RuntimeCore {
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
-                let build_boundary_env = |this: &mut RuntimeCore, inject_bump: bool| {
-                    let _ = inject_bump;
-                    commit::remount::RemountBoundaryEnv {
-                        selection_paths: this.remount_selection_paths(&selection),
-                        has_focus_or_ime_pending: this.kbd.focus_request.is_some()
-                            || this.kbd.pending_virtual_focus.is_some()
-                            || this.edit.caret_follow
-                            || this.edit.caret_follow_check.is_some()
-                            || this.edit.app_ime_owner.is_some(),
-                        has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
-                        above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
-                        has_active_live_sizes: this.frame.live_size_springs
-                            || !this.frame.live_size_patches.is_empty(),
-                        spine_motion_scrolls: this.remount_spine_motion_scrolls(),
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        force_full_solve: this.commit.reuse.force_full_remount_solve,
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        inject_mid_pass_epoch_bump: if inject_bump {
-                            std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump)
-                        } else {
-                            false
-                        },
-                    }
-                };
                 let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
                 let can_retry = !full_virtual_window;
-                let boundary_env = build_boundary_env(this, true);
+                let boundary_env = spans::remount_boundary_env(this, &selection, true);
                 let (m, text) = this.reused_measurement(app, true);
+                let mut state_unchanged = m.state_unchanged;
                 let outcome = match m.remount_virtuals_pass(
                     text,
                     boundary_env,
@@ -452,18 +431,29 @@ impl RuntimeCore {
                     false,
                 ) {
                     commit::remount::RemountOutcome::Retry if can_retry => {
-                        let retry_env = build_boundary_env(this, false);
+                        if state_unchanged { this.commit.set_state_unchanged(true); }
+                        let retry_env = spans::remount_boundary_env(this, &selection, false);
                         let (m, text) = this.reused_measurement(app, true);
+                        state_unchanged = m.state_unchanged;
                         m.remount_virtuals_pass(text, retry_env, true, false, true)
                     }
                     other => other,
                 };
                 match outcome {
                     commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
-                    commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
-                    commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }
+                    commit::remount::RemountOutcome::Retry => {
+                        if state_unchanged { this.commit.set_state_unchanged(true); }
+                        this.refresh_layout_seen();
+                        this.measure_retry(app, tx)
+                    }
+                    commit::remount::RemountOutcome::Fallback => {
+                        if state_unchanged { this.commit.set_state_unchanged(true); }
+                        this.refresh_layout_seen();
+                        this.measure(app, tx)
+                    }
                     commit::remount::RemountOutcome::FallbackBlocked(path, blocker) => {
                         blocker.warn_virtual_fallback(this.commit.watch.cause, &path);
+                        if state_unchanged { this.commit.set_state_unchanged(true); }
                         this.refresh_layout_seen();
                         this.measure(app, tx)
                     }

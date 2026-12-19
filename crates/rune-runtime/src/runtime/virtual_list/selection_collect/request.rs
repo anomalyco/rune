@@ -75,6 +75,14 @@ impl RuntimeCore {
             .collect();
 
         for list_path in lists {
+            if self
+                .commit
+                .virtuals
+                .get(&list_path)
+                .is_some_and(|v| v.has_unhydrated_prefix())
+            {
+                self.hydrate_virtual_prefix_to(app, &list_path, usize::MAX);
+            }
             let Some(v) = self.commit.virtuals.get(&list_path) else { continue };
             let count = v.keys.len();
             let mut candidate_rows: Vec<usize> = (0..count)

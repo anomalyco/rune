@@ -258,7 +258,7 @@ fn control_words(
         if roles::table_container(resolved_role)
             && n.a11y.more.as_ref().and_then(|m| m.row_count).is_none()
         {
-            print = mix(print, list.keys.len() as u64 + 1);
+            print = mix(print, list.logical_item_count() as u64 + 1);
         }
     }
     let virtual_pos = is_set_item

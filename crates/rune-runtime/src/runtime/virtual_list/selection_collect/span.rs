@@ -24,10 +24,26 @@ impl RuntimeCore {
                     .commit
                     .virtuals
                     .get(self.tree.nodes[j].path.as_str())
-                    .is_some_and(|v| !v.keys.is_empty() && !v.selection.scope.inert)
+                    .is_some_and(|v| v.logical_item_count() > 0 && !v.selection.scope.inert)
         });
         if !has_virtual {
             return None;
+        }
+        if self.has_unhydrated_virtual_prefix() {
+            let unhydrated: Vec<String> = (root..=root_end)
+                .filter(|&j| !self.subtree_exiting(j) && self.selection_allowed(j))
+                .filter_map(|j| {
+                    let p = self.tree.nodes[j].path.as_str();
+                    self.commit
+                        .virtuals
+                        .get(p)
+                        .is_some_and(|v| !v.selection.scope.inert && v.has_unhydrated_prefix())
+                        .then(|| p.to_owned())
+                })
+                .collect();
+            for lp in unhydrated {
+                self.hydrate_virtual_prefix_to(app, &lp, usize::MAX);
+            }
         }
         let g_path = if self.tree.nodes[root].selection_group() {
             Some(self.tree.nodes[root].path.to_string())

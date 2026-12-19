@@ -128,18 +128,6 @@ impl VirtualList {
         self.append_row_keys(new.into_iter().map(RowKey::from).collect(), commit, offset)
     }
 
-    /// Extends a Frame-0 prefix-bootstrapped list's contiguous key prefix without flagging
-    /// `append_only_fast`. Returns `None` without mutating `self` if any key duplicates.
-    #[doc(hidden)] pub fn extend_prefix_keys(
-        &mut self,
-        new: Vec<RowKey>,
-        fallback_commit: u64,
-        offset: Option<f64>,
-    ) -> Option<Option<(RowKey, f64)>> {
-        let prefix_born = self.born.front().copied().unwrap_or(fallback_commit);
-        self.append_row_keys_inner(new, prefix_born, offset, false)
-    }
-
     /// Appends `new` rows after the current ones in O(`new.len()`), keeping every existing row's
     /// index, measured height and birth commit. Returns `None`, changing nothing, when any new
     /// key duplicates an existing row or another new key (the caller then falls back to

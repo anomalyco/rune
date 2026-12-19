@@ -64,7 +64,7 @@ impl RuntimeCore {
         let (vl, list_path) = self.group_virtual_list(g, items)?;
         let (len, row_labels, cur_row) = {
             let v = self.commit.virtuals.get(&list_path)?;
-            let len = v.keys.len();
+            let len = v.logical_item_count();
             if len == 0 {
                 return None;
             }
@@ -141,6 +141,16 @@ impl RuntimeCore {
                         );
                         return Some(true);
                     }
+                }
+                if down
+                    && let Some(need) = self
+                        .commit
+                        .virtuals
+                        .get(&list_path)
+                        .filter(|v| v.has_unhydrated_prefix() && row < v.keys.len())
+                        .map(|v| v.prefix_hydration_target(v.item_offset(row)))
+                {
+                    self.hydrate_virtual_prefix_to(app, &list_path, need);
                 }
                 let target = self
                     .commit
@@ -369,7 +379,8 @@ impl RuntimeCore {
     /// Logical target row index for `PageDown` (`down == true`) or `PageUp` across the full
     /// `0..len` virtual list, matching [`Self::page_item`]'s viewport-span semantics in O(log N).
     fn page_virtual_row(&self, v: &VirtualList, cur_row: usize, down: bool) -> usize {
-        let len = v.keys.len();
+        let len = v.logical_item_count();
+        let hydrated = v.keys.len();
         if len <= 1 {
             return 0;
         }
@@ -392,7 +403,7 @@ impl RuntimeCore {
             while cand > cur_row && v.item_offset(cand) + v.item_extent_f64(cand) > limit {
                 cand -= 1;
             }
-            while cand + 1 < len && v.item_offset(cand + 1) + v.item_extent_f64(cand + 1) <= limit {
+            while cand + 1 < hydrated && v.item_offset(cand + 1) + v.item_extent_f64(cand + 1) <= limit {
                 cand += 1;
             }
             if cand <= cur_row {
@@ -542,9 +553,17 @@ impl RuntimeCore {
     ) -> bool {
         let mut cur = start_row;
         for _ in 0..MAX_SKIP_ROWS {
+            if self
+                .commit
+                .virtuals
+                .get(list_path)
+                .is_some_and(|v| v.has_unhydrated_prefix() && cur >= v.keys.len())
+            {
+                self.hydrate_virtual_prefix_to(app, list_path, cur.saturating_add(1));
+            }
             let Some((len, row_key, mounted)) = self.commit.virtuals.get(list_path).and_then(|v| {
                 let key = v.keys.get(cur)?.as_str().to_owned();
-                Some((v.keys.len(), key, v.is_mounted(cur)))
+                Some((v.logical_item_count(), key, v.is_mounted(cur)))
             }) else {
                 break;
             };
@@ -652,7 +671,7 @@ impl RuntimeCore {
             let Some(v) = self.commit.virtuals.get(list_path) else {
                 return false;
             };
-            let len = v.keys.len();
+            let len = v.logical_item_count();
             let state = app.states_ref();
             let mut out = Vec::new();
             for k in 0..len {
