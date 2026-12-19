@@ -356,7 +356,7 @@ impl CommitState {
     #[doc(hidden)] pub fn trim_unused(&mut self, now_s: f64) {
         self.flush_dead_built_ids();
         let expired = self.memo.trim_unused(now_s);
-        self.memo_reuse.trim_unused(now_s, &self.memo, expired);
+        self.memo_reuse.trim_unused(now_s, &self.memo, expired, Some(&mut self.layout));
         self.retained.trim_unused();
         self.recent_virtuals.trim_unused(now_s);
         self.layout_seen.trim_unused(now_s);
@@ -373,7 +373,7 @@ impl CommitState {
     #[doc(hidden)] pub fn trim_after_view_close(&mut self) {
         self.flush_dead_built_ids();
         let flushed = self.memo.flush_cold_after_view_close();
-        self.memo_reuse.rest(&self.memo, flushed);
+        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout));
         self.retained.trim_unused();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
@@ -386,7 +386,7 @@ impl CommitState {
     #[doc(hidden)] pub fn rest(&mut self) {
         self.flush_dead_built_ids();
         let flushed = self.memo.rest();
-        self.memo_reuse.rest(&self.memo, flushed);
+        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout));
         self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
@@ -515,20 +515,20 @@ impl CommitState {
     #[inline]
     fn flush_dead_built_ids(&mut self) {
         if !self.memo.dead_built_ids().is_empty() {
-            self.memo_reuse.evict_built_ids(self.memo.dead_built_ids());
+            self.memo_reuse.evict_built_ids(self.memo.dead_built_ids(), Some(&mut self.layout));
             self.memo.clear_dead_built_ids();
         }
     }
     #[inline]
     fn keep_memo_since(&mut self, since: u64, now_s: f64) {
         self.flush_dead_built_ids();
-        if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo); }
+        if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo, Some(&mut self.layout)); }
         self.memo_reuse.sync_tables_gauge();
     }
     #[inline]
     #[doc(hidden)] pub fn clear_memo(&mut self) {
         self.memo.clear();
-        self.memo_reuse.clear();
+        self.memo_reuse.clear(Some(&mut self.layout));
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
         for v in self.virtuals.values_mut() {
@@ -540,7 +540,7 @@ impl CommitState {
     #[inline] #[doc(hidden)] pub fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() || self.memo_reuse.has_pixels() }
     #[inline] #[doc(hidden)] pub fn evict_memo_prefix(&mut self, prefix: &str) {
         self.flush_dead_built_ids();
-        if self.memo.evict_prefix(prefix) { self.memo_reuse.prune_after_prefix_evict(&self.memo); }
+        if self.memo.evict_prefix(prefix) { self.memo_reuse.prune_after_prefix_evict(&self.memo, Some(&mut self.layout)); }
     }
     #[cfg(any(test, feature = "test-helpers"))] #[inline] #[doc(hidden)] pub fn memo_builds(&self) -> usize { self.memo.builds }
     #[cfg(any(test, feature = "test-helpers"))] #[inline] #[doc(hidden)] pub fn memo_len(&self) -> usize { self.memo.len() }
@@ -673,11 +673,11 @@ impl RuntimeCore {
         self.commit.recent_virtuals.stamp_pending(cold_now_s);
         self.commit.layout_seen.stamp_pending_cold(cold_now_s);
         if self.commit.layout.needs_compact() {
-            let nodes = &mut self.tree.nodes;
-            self.commit.layout.trim(false, None, |me, slot| {
+            let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
+            self.commit.layout.trim_with_parked(false, None, |me, slot| {
                 debug_assert!((me as usize) < nodes.len());
                 if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; }
-            });
+            }, |table| memo_reuse.remap_parked_slots(table));
         }
         self.track_focused_rows();
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) {

@@ -206,7 +206,7 @@ impl Measurement<'_> {
     #[inline]
     #[doc(hidden)] pub fn restore_memo(&mut self, mut memo: crate::memo::MemoCache) {
         if !memo.dead_built_ids().is_empty() {
-            self.memo_reuse.evict_built_ids(memo.dead_built_ids());
+            self.memo_reuse.evict_built_ids(memo.dead_built_ids(), Some(&mut *self.layout));
             memo.clear_dead_built_ids();
         }
         *self.memo = memo;
@@ -282,6 +282,7 @@ impl CommitState {
             pending.clear();
             self.memo_reuse.pending_scratch = pending;
         }
+        self.memo_reuse.parked.rollback_spliced(measured.owns_layout.then_some(&mut measured.layout));
         measured.memo_reused.clear();
         self.memo_reuse.reused_scratch = measured.memo_reused;
         self.memo_reuse.sync_tables_gauge();

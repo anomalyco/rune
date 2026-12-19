@@ -1,11 +1,11 @@
 //! Bounded LRU cache of detached flattened subtrees ([`ParkedSubtrees`]) owned by [`MemoReuseCache`].
 //!
-//! Outgoing Taffy slots are retired normally in `LayoutEngine::finish_flatten` so
-//! `CommitState::layout.live_count() == present_len` (zero parked Taffy nodes retained) holds at
-//! every commit boundary. Before `finish_flatten` clears unvisited slots, eligible unmounted spans
-//! are snapshotted into immutable `Arc<ParkedFlatCore>` records (preserving `NodeId`s and warm
-//! `CompactCache` / `box_rect` / `inset` snapshots without pinning `Rc<BrokenParagraph>`) and spliced
-//! linearly back into `nodes`, `tables`, and `taffy` on a warm switch back to the same tab.
+//! Eligible unmounted spans keep their `LayoutStore` slots (styles, caches, resolved boxes, and
+//! child slices) resident as detached `PARKED` slots across `LayoutEngine::finish_flatten` while
+//! `CommitState::layout.live_count() == present_len` holds at every commit boundary. On warm return
+//! `unpark_slots` re-attaches those slots directly without re-inserting keys, cloning styles, or
+//! copying child slices; eviction, `rest()`, `release_hidden()`, and `clear()` release the detached
+//! slots back to `LayoutStore::free`.
 
 #![forbid(unsafe_code)]
 
@@ -26,7 +26,7 @@ use super::*;
 #[doc(hidden)] pub use data::{
     MAX_PARKED_BYTES, MAX_PARKED_NODES, MAX_PARKED_SUBTREES, MIN_PARK_LEN, PARKED_TAFFY_SENTINEL,
 };
-use data::{NestedFlat, ParkedAt, ParkedFlatCore, ParkedLayoutSnap};
+use data::{NestedFlat, ParkedAt, ParkedFlatCore};
 
 /// Bounded oldest-first LRU deck of parked flattened subtrees (newest at back) owned by
 /// [`MemoReuseCache`], reporting its Rust-heap bytes into `rune.runtime.memo.cold`.
@@ -222,6 +222,7 @@ impl ParkedSubtrees {
     #[inline]
     #[doc(hidden)] pub fn accounted_bytes(&self) -> usize {
         self.total_bytes
+            .saturating_add(self.total_nodes.saturating_mul(size_of::<SlotId>()))
             .saturating_add(self.live_core_bytes)
             .saturating_add(Self::deck_bytes_for_cap(self.entries.capacity()))
             .saturating_add(self.index_table_bytes())
@@ -240,39 +241,33 @@ impl ParkedSubtrees {
 
     #[inline]
     fn remove_parked_ids(&mut self, core: &ParkedFlatCore) {
-        for n in core.nodes.iter() {
-            if n.id != NodeId(0)
-                && let std::collections::hash_map::Entry::Occupied(mut occ) =
-                    self.parked_ids.entry(n.id)
-            {
-                let count = occ.get_mut();
-                if *count <= 1 { occ.remove(); } else { *count -= 1; }
-            }
-        }
+        remove_parked_ids_from(&mut self.parked_ids, core);
     }
 
     #[inline]
-    fn pop_oldest(&mut self) -> Option<ParkedFlatSubtree> {
+    fn pop_oldest(&mut self, taffy: &mut LayoutEngine) -> Option<ParkedFlatSubtree> {
         let evicted = self.entries.pop_front()?;
         self.head_seq = self.head_seq.wrapping_add(1);
         self.entry_index.remove(&evicted.core.key);
         self.total_nodes = self.total_nodes.saturating_sub(evicted.core.nodes.len());
         self.total_bytes = self.total_bytes.saturating_sub(evicted.core.estimated_bytes);
         self.remove_parked_ids(&evicted.core);
+        taffy.release_parked_slots(evicted.id_slot_pairs());
         Some(evicted)
     }
 
     #[inline]
-    fn pop_newest(&mut self) -> Option<ParkedFlatSubtree> {
+    fn pop_newest(&mut self, taffy: &mut LayoutEngine) -> Option<ParkedFlatSubtree> {
         let evicted = self.entries.pop_back()?;
         self.entry_index.remove(&evicted.core.key);
         self.total_nodes = self.total_nodes.saturating_sub(evicted.core.nodes.len());
         self.total_bytes = self.total_bytes.saturating_sub(evicted.core.estimated_bytes);
         self.remove_parked_ids(&evicted.core);
+        taffy.release_parked_slots(evicted.id_slot_pairs());
         Some(evicted)
     }
 
-    fn remove_by_key(&mut self, key: ParkedKey) {
+    fn remove_by_key(&mut self, key: ParkedKey, taffy: &mut LayoutEngine) {
         let Some(seq) = self.entry_index.remove(&key) else {
             return;
         };
@@ -283,6 +278,7 @@ impl ParkedSubtrees {
                 self.total_nodes = self.total_nodes.saturating_sub(old.core.nodes.len());
                 self.total_bytes = self.total_bytes.saturating_sub(old.core.estimated_bytes);
                 self.remove_parked_ids(&old.core);
+                taffy.release_parked_slots(old.id_slot_pairs());
             }
             return;
         }
@@ -290,11 +286,47 @@ impl ParkedSubtrees {
             self.total_nodes = self.total_nodes.saturating_sub(old.core.nodes.len());
             self.total_bytes = self.total_bytes.saturating_sub(old.core.estimated_bytes);
             self.remove_parked_ids(&old.core);
+            taffy.release_parked_slots(old.id_slot_pairs());
             for i in pos..self.entries.len() {
                 let k = self.entries[i].core.key;
                 self.entry_index.insert(k, self.head_seq.wrapping_add(i as u64));
             }
         }
+    }
+
+    fn retain_entries(
+        &mut self,
+        mut layout: Option<&mut LayoutEngine>,
+        mut keep: impl FnMut(&mut ParkedFlatSubtree, Option<&LayoutEngine>) -> bool,
+    ) {
+        let len = self.entries.len();
+        if len == 0 {
+            return;
+        }
+        let (mut kept_nodes, mut kept_bytes, mut dropped_any) = (0usize, 0usize, false);
+        for _ in 0..len {
+            let mut entry = self.entries.pop_front().expect("len entries");
+            if keep(&mut entry, layout.as_deref()) {
+                kept_nodes += entry.core.nodes.len();
+                kept_bytes = kept_bytes.saturating_add(entry.core.estimated_bytes);
+                self.entries.push_back(entry);
+            } else {
+                dropped_any = true;
+                remove_parked_ids_from(&mut self.parked_ids, &entry.core);
+                debug_assert!(
+                    layout.is_some(),
+                    "ParkedSubtrees evicted parked slots without LayoutEngine"
+                );
+                if let Some(taffy) = layout.as_deref_mut() {
+                    taffy.release_parked_slots(entry.id_slot_pairs());
+                }
+            }
+        }
+        if dropped_any {
+            self.rebuild_entry_index();
+        }
+        self.total_nodes = kept_nodes;
+        self.total_bytes = kept_bytes;
     }
 
     fn rebuild_entry_index(&mut self) {
@@ -357,18 +389,24 @@ impl ParkedSubtrees {
     /// Inserts `entry` at the back of the LRU deck, evicting oldest entries to enforce
     /// `MAX_PARKED_SUBTREES`, `MAX_PARKED_NODES`, and `MAX_PARKED_BYTES` (including deque and
     /// index backing capacity so `lease_bytes()` never exceeds `MAX_PARKED_BYTES`).
-    #[doc(hidden)] pub fn park(&mut self, entry: ParkedFlatSubtree) {
+    #[doc(hidden)] pub fn park(&mut self, entry: ParkedFlatSubtree, taffy: &mut LayoutEngine) {
         let len = entry.core.nodes.len();
         let entry_bytes = entry.core.estimated_bytes;
+        let slots_bytes = len.saturating_mul(size_of::<SlotId>());
         let max_bytes = self.byte_budget();
         if !(MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&len)
-            || entry_bytes.saturating_add(Self::deck_bytes_for_cap(1)) > max_bytes
+            || entry_bytes
+                .saturating_add(slots_bytes)
+                .saturating_add(Self::deck_bytes_for_cap(1))
+                > max_bytes
         {
+            taffy.release_staged_park_slots(entry.id_slot_pairs());
             return;
         }
-        self.remove_by_key(entry.core.key);
+        self.remove_by_key(entry.core.key, taffy);
         let projected_for = |this: &Self, next_len: usize| -> usize {
             this.total_bytes
+                .saturating_add(this.total_nodes.saturating_add(len).saturating_mul(size_of::<SlotId>()))
                 .saturating_add(this.live_core_bytes)
                 .saturating_add(entry_bytes)
                 .saturating_add(this.projected_deck_bytes(next_len))
@@ -384,10 +422,11 @@ impl ParkedSubtrees {
                 || self.total_nodes.saturating_add(len) > MAX_PARKED_NODES
                 || projected_for(self, self.entries.len() + 1) > max_bytes)
         {
-            self.pop_oldest();
+            self.pop_oldest(taffy);
         }
         if self.entries.is_empty()
             && entry_bytes
+                .saturating_add(slots_bytes)
                 .saturating_add(self.projected_deck_bytes(1))
                 .saturating_add(self.projected_index_table_bytes(1))
                 .saturating_add(self.ids_table_bytes())
@@ -397,6 +436,7 @@ impl ParkedSubtrees {
             self.entry_index.shrink_to_fit();
             self.parked_ids.shrink_to_fit();
         }
+        taffy.commit_staged_park_slots(&entry.slots);
         let key = entry.core.key;
         let seq = self.head_seq.wrapping_add(self.entries.len() as u64);
         self.total_nodes = self.total_nodes.saturating_add(len);
@@ -408,14 +448,14 @@ impl ParkedSubtrees {
             self.clear_live_cores();
         }
         while self.entries.len() > 1 && self.accounted_bytes() > max_bytes {
-            self.pop_oldest();
+            self.pop_oldest(taffy);
         }
         if self.accounted_bytes() > max_bytes {
             self.entries.shrink_to_fit();
             self.shrink_aux_tables();
         }
         if self.accounted_bytes() > max_bytes {
-            self.pop_newest();
+            self.pop_newest(taffy);
             self.entries.shrink_to_fit();
             self.shrink_aux_tables();
         }
@@ -435,44 +475,26 @@ impl ParkedSubtrees {
         }
     }
 
-    /// Expires parked subtrees aged `>= max_age_s` at `now_s`, drops live-core reuse handles, and
-    /// shrinks slack deck and index capacity.
-    #[doc(hidden)] pub fn trim_unused(&mut self, now_s: f64, max_age_s: f64) {
+    /// Expires parked subtrees aged `>= max_age_s` at `now_s`, drops live-core reuse handles,
+    /// releases evicted `PARKED` slots, and shrinks slack deck and index capacity.
+    #[doc(hidden)] pub fn trim_unused(
+        &mut self,
+        now_s: f64,
+        max_age_s: f64,
+        layout: Option<&mut LayoutEngine>,
+    ) {
         if !self.live_cores.is_empty() {
             self.clear_live_cores();
         }
         if now_s.is_finite() && !self.entries.is_empty() {
-            let (mut kept_nodes, mut kept_bytes) = (0usize, 0usize);
-            let mut expired = Vec::new();
-            self.entries.retain_mut(|e| match e.parked_at {
+            self.retain_entries(layout, |e, _| match e.parked_at {
                 ParkedAt::Pending => {
                     e.parked_at = ParkedAt::At(now_s);
-                    kept_nodes += e.core.nodes.len();
-                    kept_bytes = kept_bytes.saturating_add(e.core.estimated_bytes);
                     true
                 }
-                ParkedAt::Unstamped => {
-                    kept_nodes += e.core.nodes.len();
-                    kept_bytes = kept_bytes.saturating_add(e.core.estimated_bytes);
-                    true
-                }
-                ParkedAt::At(t) => {
-                    if crate::memo::MemoCache::cold_aged(t, now_s, max_age_s) {
-                        expired.push(Arc::clone(&e.core));
-                        false
-                    } else {
-                        kept_nodes += e.core.nodes.len();
-                        kept_bytes = kept_bytes.saturating_add(e.core.estimated_bytes);
-                        true
-                    }
-                }
+                ParkedAt::Unstamped => true,
+                ParkedAt::At(t) => !crate::memo::MemoCache::cold_aged(t, now_s, max_age_s),
             });
-            if !expired.is_empty() {
-                for core in expired { self.remove_parked_ids(&core); }
-                self.rebuild_entry_index();
-            }
-            self.total_nodes = kept_nodes;
-            self.total_bytes = kept_bytes;
         }
         if self.entries.is_empty() {
             if self.entries.capacity() > 0 { self.entries.shrink_to_fit(); }
@@ -484,29 +506,17 @@ impl ParkedSubtrees {
         self.sync_lease();
     }
 
-    /// Drops parked subtrees whose owning `Built::id` is no longer kept by `MemoCache`.
-    #[doc(hidden)] pub fn retain_built_ids(&mut self, keep: impl Fn(u64) -> bool) {
+    /// Drops parked subtrees whose owning `Built::id` is no longer kept by `MemoCache`, releasing
+    /// their resident `PARKED` slots.
+    #[doc(hidden)] pub fn retain_built_ids(
+        &mut self,
+        keep: impl Fn(u64) -> bool,
+        layout: Option<&mut LayoutEngine>,
+    ) {
         if self.entries.is_empty() && self.live_cores.is_empty() {
             return;
         }
-        let (mut kept_nodes, mut kept_bytes) = (0usize, 0usize);
-        let mut dropped = Vec::new();
-        self.entries.retain(|e| {
-            let ok = e.core.key.built_id().is_none_or(&keep);
-            if ok {
-                kept_nodes += e.core.nodes.len();
-                kept_bytes = kept_bytes.saturating_add(e.core.estimated_bytes);
-            } else {
-                dropped.push(Arc::clone(&e.core));
-            }
-            ok
-        });
-        if !dropped.is_empty() {
-            for core in dropped { self.remove_parked_ids(&core); }
-            self.rebuild_entry_index();
-        }
-        self.total_nodes = kept_nodes;
-        self.total_bytes = kept_bytes;
+        self.retain_entries(layout, |e, _| e.core.key.built_id().is_none_or(&keep));
         let mut kept_live_bytes = 0usize;
         self.live_cores.retain(|key, core| {
             let ok = key.built_id().is_none_or(&keep);
@@ -518,16 +528,62 @@ impl ParkedSubtrees {
         self.sync_lease();
     }
 
+    /// Evicts any parked entry whose resident `PARKED` slots were partially or wholly adopted or
+    /// displaced by a normal rebuild or rekey, releasing any remaining `PARKED` slots it held.
+    #[doc(hidden)] pub fn evict_invalid_slots(&mut self, taffy: &mut LayoutEngine) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let prev_len = self.entries.len();
+        self.retain_entries(Some(taffy), |entry, layout| {
+            layout.is_some_and(|t| entry.all_slots_parked_in(t))
+        });
+        if self.entries.len() != prev_len {
+            self.shrink_aux_tables();
+            self.sync_lease();
+        }
+    }
+
+    /// Returns any slots unparked during a discarded committing flatten pass back to `PARKED` so a
+    /// same-commit retry can warm-splice them again.
+    #[doc(hidden)] pub fn rollback_spliced(&mut self, taffy: Option<&mut LayoutEngine>) {
+        let mut spliced = self.spliced_this_commit.borrow_mut();
+        if spliced.is_empty() {
+            return;
+        }
+        if let Some(taffy) = taffy {
+            for key in spliced.drain(..) {
+                if let Some(&seq) = self.entry_index.get(&key)
+                    && let Some(entry) = self.entries.get(seq.wrapping_sub(self.head_seq) as usize)
+                {
+                    taffy.repark_slots(entry.id_slot_root_triples());
+                }
+            }
+        } else {
+            spliced.clear();
+        }
+    }
+
+    /// Updates every parked entry's `SlotId`s after `LayoutStore` slot compaction.
+    #[inline]
+    #[doc(hidden)] pub fn remap_slots(&mut self, remap_table: &[u32]) {
+        for entry in &mut self.entries {
+            entry.remap_slots(remap_table);
+        }
+    }
+
     /// Removes cold entries that just became live in `flattened`/`flattened_lists`/
     /// `flattened_siblings`, promoting into `live_cores` ONLY keys actually spliced cleanly this
-    /// rebuild (never after a rejected splice or fresh rebuild), and evicting any existing
-    /// `live_core` whose key was rebuilt/re-flattened (e.g. a same-size edit) or non-rebuild.
+    /// rebuild (never after a rejected splice or fresh rebuild), releasing `PARKED` slots for
+    /// non-spliced entries, and evicting any existing `live_core` whose key was rebuilt/re-flattened
+    /// (e.g. a same-size edit) or non-rebuild.
     #[doc(hidden)] pub fn remove_live(
         &mut self,
         is_rebuild: bool,
         flattened: &HashMap<u64, FlattenedMemo>,
         lists: &HashMap<u64, FlattenedMemo>,
         siblings: &HashMap<SiblingSpanKey, FlattenedMemo>,
+        taffy: &mut LayoutEngine,
     ) {
         let spliced: Vec<ParkedKey> = self.spliced_this_commit.borrow_mut().drain(..).collect();
         let pending = std::mem::take(&mut self.pending_targets);
@@ -556,33 +612,39 @@ impl ParkedSubtrees {
             }
         }
         if !self.entries.is_empty() {
-            let (mut kept_nodes, mut kept_bytes) = (0usize, 0usize);
+            let (mut kept_nodes, mut kept_bytes, mut dropped_any) = (0usize, 0usize, false);
             let mut became_live = Vec::new();
-            self.entries.retain(|e| {
-                let live = is_live(e.core.key);
-                if live {
-                    became_live.push(Arc::clone(&e.core));
+            let len = self.entries.len();
+            for _ in 0..len {
+                let entry = self.entries.pop_front().expect("len entries");
+                let key = entry.core.key;
+                let was_spliced = spliced.contains(&key);
+                if is_live(key) || was_spliced {
+                    dropped_any = true;
+                    remove_parked_ids_from(&mut self.parked_ids, &entry.core);
+                    if !was_spliced {
+                        taffy.release_parked_slots(entry.id_slot_pairs());
+                    } else if is_rebuild {
+                        became_live.push(entry.core);
+                    }
                 } else {
-                    kept_nodes += e.core.nodes.len();
-                    kept_bytes = kept_bytes.saturating_add(e.core.estimated_bytes);
+                    kept_nodes += entry.core.nodes.len();
+                    kept_bytes = kept_bytes.saturating_add(entry.core.estimated_bytes);
+                    self.entries.push_back(entry);
                 }
-                !live
-            });
+            }
             self.total_nodes = kept_nodes;
             self.total_bytes = kept_bytes;
-            if !became_live.is_empty() {
+            if dropped_any {
                 self.rebuild_entry_index();
             }
             let max_bytes = self.byte_budget();
             for core in became_live {
-                self.remove_parked_ids(&core);
                 let key = core.key;
-                if !is_rebuild || !spliced.contains(&key) {
-                    continue;
-                }
                 let bytes = core.estimated_bytes;
                 let projected = self
                     .total_bytes
+                    .saturating_add(self.total_nodes.saturating_mul(size_of::<SlotId>()))
                     .saturating_add(self.live_core_bytes)
                     .saturating_add(bytes)
                     .saturating_add(Self::deck_bytes_for_cap(self.entries.capacity()))
@@ -609,8 +671,20 @@ impl ParkedSubtrees {
         self.sync_lease();
     }
 
-    /// Drops all parked subtrees and live reuse cores and releases backing storage immediately.
-    #[doc(hidden)] pub fn clear(&mut self) {
+    /// Drops all parked subtrees and live reuse cores, releasing their `PARKED` slots and backing
+    /// storage immediately.
+    #[doc(hidden)] pub fn clear(&mut self, mut layout: Option<&mut LayoutEngine>) {
+        if !self.entries.is_empty() {
+            debug_assert!(
+                layout.is_some(),
+                "ParkedSubtrees::clear dropped parked slots without LayoutEngine"
+            );
+            if let Some(taffy) = layout.as_deref_mut() {
+                for entry in self.entries.drain(..) {
+                    taffy.release_parked_slots(entry.id_slot_pairs());
+                }
+            }
+        }
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.entry_index.clear();
@@ -655,11 +729,23 @@ impl ParkedSubtrees {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn set_max_bytes_for_test(&mut self, limit: Option<usize>) { self.max_bytes_override = limit; }
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn all_taffy_sentinels(&self) -> bool {
-        self.entries.iter().all(|e| e.core.nodes.iter().all(|n| n.taffy == PARKED_TAFFY_SENTINEL))
+    #[doc(hidden)] pub fn all_slots_parked_in(&self, taffy: &LayoutEngine) -> bool {
+        self.entries.iter().all(|e| e.all_slots_parked_in(taffy))
     }
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn retained_text_layout_count(&self) -> usize {
         self.entries.iter().flat_map(|e| e.core.nodes.iter()).filter(|n| n.text_layout().is_some()).count()
+    }
+}
+
+#[inline]
+fn remove_parked_ids_from(parked_ids: &mut HashMap<NodeId, u32>, core: &ParkedFlatCore) {
+    for n in core.nodes.iter() {
+        if n.id != NodeId(0)
+            && let std::collections::hash_map::Entry::Occupied(mut occ) = parked_ids.entry(n.id)
+        {
+            let count = occ.get_mut();
+            if *count <= 1 { occ.remove(); } else { *count -= 1; }
+        }
     }
 }

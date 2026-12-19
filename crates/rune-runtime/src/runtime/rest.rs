@@ -354,11 +354,11 @@ impl RuntimeCore {
         // commits occurred in the last 30 s window, drop `spare_nodes`'s backing buffer too.
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids_if_needed();
+        let now_s = self.now_clock();
+        self.commit.trim_unused(now_s);
         if drop_spare {
             self.compact_layout_at_rest();
         }
-        let now_s = self.now_clock();
-        self.commit.trim_unused(now_s);
         self.tree.rest(drop_spare, Some(&self.commit.memo));
         self.evict_offscreen_text(paint_state::TRIM_EVICT_VIEWPORTS, std::time::Duration::MAX);
         self.text.trim_unused();
@@ -481,20 +481,26 @@ impl RuntimeCore {
 
     fn compact_layout_at_rest(&mut self) {
         if self.commit.layout.needs_compact_at_rest() {
-            let nodes = &mut self.tree.nodes;
-            self.commit.layout.trim(true, None, |me, slot| {
-                debug_assert!((me as usize) < nodes.len());
-                if let Some(n) = nodes.get_mut(me as usize) {
-                    n.taffy = slot;
-                }
-            });
+            let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
+            self.commit.layout.trim_with_parked(
+                true,
+                None,
+                |me, slot| {
+                    debug_assert!((me as usize) < nodes.len());
+                    if let Some(n) = nodes.get_mut(me as usize) {
+                        n.taffy = slot;
+                    }
+                },
+                |table| memo_reuse.remap_parked_slots(table),
+            );
+            self.commit.sync_layout_gauge();
         }
     }
 
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
-        self.compact_layout_at_rest();
         self.commit.rest();
+        self.compact_layout_at_rest();
         self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));

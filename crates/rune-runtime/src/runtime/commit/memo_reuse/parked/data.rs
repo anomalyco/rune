@@ -129,26 +129,12 @@ impl ParkedVirtualMeta {
     }
 }
 
-/// Warm Taffy layout snapshot captured alongside a [`ParkedFlatCore`].
-/// Holds zero `Rc<BrokenParagraph>` references and zero Taffy overflow slab handles so
-/// `TextSystem::trim_unused` and `LayoutStore::finish_flatten` are never pinned.
-#[doc(hidden)] pub struct ParkedLayoutSnap {
-    #[doc(hidden)] pub slots: Box<[rune_layout::ParkedSlotLayout]>,
-    #[doc(hidden)] pub locals: Box<[MRect]>,
-}
-
-impl ParkedLayoutSnap {
-    #[inline]
-    #[doc(hidden)] pub fn estimated_bytes(&self) -> usize {
-        self.slots
-            .len()
-            .saturating_mul(size_of::<rune_layout::ParkedSlotLayout>())
-            .saturating_add(self.locals.len().saturating_mul(size_of::<MRect>()))
-    }
-}
-
 /// Immutable detached payload of a parked flattened subtree, shared via `Arc` across clean
 /// mount/unmount cycles so repeat tab departures avoid re-cloning nodes and re-estimating bytes.
+///
+/// Layout styles, caches, resolved boxes, and child slices stay resident in `LayoutStore` as
+/// detached `PARKED` slots referenced by [`ParkedFlatSubtree::slots`] (never inside this shared
+/// core, so `live_cores` never alias or pin parked `LayoutStore` slots).
 #[doc(hidden)] pub struct ParkedFlatCore {
     #[doc(hidden)] pub key: ParkedKey,
     #[doc(hidden)] pub root_id: NodeId,
@@ -159,11 +145,6 @@ impl ParkedLayoutSnap {
     #[doc(hidden)] pub has_pixel_aspect: bool,
     #[doc(hidden)] pub has_pixels: bool,
     #[doc(hidden)] pub nodes: Box<[Node]>,
-    #[doc(hidden)] pub styles: Box<[CompactStyle]>,
-    #[doc(hidden)] pub layout_snap: Option<ParkedLayoutSnap>,
-    #[doc(hidden)] pub measures: Box<[(u32, u64)]>,
-    #[doc(hidden)] pub child_ends: Box<[u32]>,
-    #[doc(hidden)] pub children: Box<[u32]>,
     #[doc(hidden)] pub motions: Box<[(u32, Spring)]>,
     #[doc(hidden)] pub hover_withins: Box<[(u32, (Anim, Anim))]>,
     #[doc(hidden)] pub langs: Box<[(u32, crate::text::Language)]>,
@@ -173,24 +154,69 @@ impl ParkedLayoutSnap {
 }
 
 /// Cold parked entry in [`super::ParkedSubtrees`] (or staged in `MemoReuseCache::park_staging`),
-/// sharing its immutable payload via [`Arc<ParkedFlatCore>`].
-#[derive(Clone)]
+/// sharing its immutable `Node` payload via [`Arc<ParkedFlatCore>`] while uniquely owning the
+/// resident `PARKED` / `PARKED_STAGED` `LayoutStore` [`SlotId`]s in `slots`.
 #[doc(hidden)] pub struct ParkedFlatSubtree {
     #[doc(hidden)] pub root_id: NodeId,
     #[doc(hidden)] pub core: Arc<ParkedFlatCore>,
+    #[doc(hidden)] pub slots: Box<[SlotId]>,
     #[doc(hidden)] pub parked_at: ParkedAt,
     #[doc(hidden)] pub path_ids_resident: bool,
 }
 
 impl ParkedFlatSubtree {
     #[inline]
-    #[doc(hidden)] pub fn new_pending(core: Arc<ParkedFlatCore>) -> Self {
+    #[doc(hidden)] pub fn new_pending(core: Arc<ParkedFlatCore>, slots: Box<[SlotId]>) -> Self {
+        debug_assert_eq!(core.nodes.len(), slots.len());
         let root_id = core.root_id;
-        Self { root_id, core, parked_at: ParkedAt::Pending, path_ids_resident: true }
+        Self { root_id, core, slots, parked_at: ParkedAt::Pending, path_ids_resident: true }
     }
 
     #[inline]
     #[doc(hidden)] pub fn built_id(&self) -> Option<u64> {
         self.core.key.built_id()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn id_slot_pairs(&self) -> impl Iterator<Item = (u64, SlotId)> + '_ {
+        self.core
+            .nodes
+            .iter()
+            .zip(self.slots.iter().copied())
+            .map(|(n, slot)| (n.id.0, slot))
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn id_slot_root_triples(
+        &self,
+    ) -> impl Iterator<Item = (u64, SlotId, bool)> + '_ {
+        self.core
+            .nodes
+            .iter()
+            .zip(self.slots.iter().copied())
+            .map(|(n, slot)| (n.id.0, slot, n.parent().is_none()))
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn all_slots_parked_in(&self, taffy: &LayoutEngine) -> bool {
+        self.core.nodes.len() == self.slots.len()
+            && self.id_slot_pairs().all(|(id, slot)| taffy.is_slot_parked(id, slot))
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn all_slots_staged_in(&self, taffy: &LayoutEngine) -> bool {
+        self.core.nodes.len() == self.slots.len()
+            && self.id_slot_pairs().all(|(id, slot)| taffy.is_slot_staged_parked(id, slot))
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn remap_slots(&mut self, remap_table: &[u32]) {
+        for slot in self.slots.iter_mut() {
+            if let Some(&new_s) = remap_table.get(slot.0 as usize)
+                && new_s != u32::MAX
+            {
+                *slot = SlotId(new_s);
+            }
+        }
     }
 }

@@ -111,10 +111,13 @@ impl RuntimeCore {
         // `retire_removed_nodes` starts new exit transitions.
         if !self.commit.memo_reuse.park_staging.is_empty() {
             let scene = &self.scene;
-            self.commit
-                .memo_reuse
-                .park_staging
-                .retain(|p| !matches!(scene.phase(p.root_id), Some(PresencePhase::Exiting { .. })));
+            self.commit.memo_reuse.park_staging.retain(|p| {
+                let keep = !matches!(scene.phase(p.root_id), Some(PresencePhase::Exiting { .. }));
+                if !keep {
+                    taffy.release_staged_park_slots(p.id_slot_pairs());
+                }
+                keep
+            });
         }
         // Removed nodes stay mounted in `Scene` until their exit transition settles at opacity 0.
         let present_len = nodes.len();
@@ -450,9 +453,11 @@ impl RuntimeCore {
             frozen_texts,
         );
         let park_now_s = self.memo_cold_clock();
-        self.commit
-            .memo_reuse
-            .commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s);
+        self.commit.memo_reuse.commit_parked(
+            kind == relayout::CommitKind::Rebuild,
+            park_now_s,
+            &mut taffy,
+        );
         if retained::retained_region_active() && (self.commit.retained.is_active() || kind == relayout::CommitKind::Retained) {
             let env_stamp = self.retained_env_stamp();
             let present_nodes = &self.tree.nodes[..present_len];
@@ -561,7 +566,10 @@ impl RuntimeCore {
             instant,
             self.reduced_motion,
         );
-        taffy.compact_if_sparse(|me, slot| self.tree.nodes[me as usize].taffy = slot);
+        taffy.compact_if_sparse_with_parked(
+            |me, slot| self.tree.nodes[me as usize].taffy = slot,
+            |table| self.commit.memo_reuse.remap_parked_slots(table),
+        );
         #[cfg(debug_assertions)]
         let viewport_resized =
             !first && self.commit.reuse.window_size != self.cx_window_size();

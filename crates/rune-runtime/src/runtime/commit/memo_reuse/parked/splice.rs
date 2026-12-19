@@ -29,58 +29,39 @@ fn validate_parked_ids(
     ctx: &MemoFlattenCtx<'_>,
 ) -> Option<bool> {
     let core = &parked.core;
+    if core.nodes.is_empty() || core.nodes.len() != parked.slots.len() {
+        return None;
+    }
     let fast_ids = parked.path_ids_resident
         && core.nodes[0].id != NodeId(0)
         && ctx.path_ids.get(core.nodes[0].path.as_str()).copied() == Some(core.nodes[0].id);
     if fast_ids {
-        for pnode in core.nodes.iter() {
-            if pnode.id == NodeId(0) || taffy.is_used_this_commit(pnode.id.0) {
+        for (pnode, &slot) in core.nodes.iter().zip(parked.slots.iter()) {
+            if pnode.id == NodeId(0) || !taffy.is_slot_parked(pnode.id.0, slot) {
                 return None;
             }
         }
         Some(true)
     } else {
-        for pnode in core.nodes.iter() {
-            if let Some(&id) = ctx.path_ids.get(pnode.path.as_str())
-                && taffy.is_used_this_commit(id.0)
-            {
+        for (pnode, &slot) in core.nodes.iter().zip(parked.slots.iter()) {
+            if pnode.id == NodeId(0) || !taffy.is_slot_parked(pnode.id.0, slot) {
                 return None;
+            }
+            match ctx.path_ids.get(pnode.path.as_str()).copied() {
+                Some(id) if id == pnode.id => {}
+                Some(_) => return None,
+                None if ctx.old_node_index.contains_key(&pnode.id) => return None,
+                None => {}
             }
         }
         Some(false)
     }
 }
 
-fn splice_taffy_nodes(
-    core: &ParkedFlatCore,
-    new_start: usize,
-    use_warm: bool,
-    taffy: &mut LayoutEngine,
-    nodes: &mut [Node],
-) {
-    let len = core.nodes.len();
-    let warm_slots = use_warm
-        .then(|| core.layout_snap.as_ref().map(|s| s.slots.as_ref()))
-        .flatten();
-    let _ = taffy.splice_parked_subtree(
-        &mut nodes[new_start..new_start + len],
-        new_start as u32,
-        &core.styles,
-        &core.measures,
-        &core.child_ends,
-        &core.children,
-        warm_slots,
-        |n| n.id.0,
-        |n| n.taffy,
-        |n, slot| n.taffy = slot,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn splice_parked_nodes(
     parked: &ParkedFlatSubtree,
     fast_ids: bool,
-    use_warm_layout: bool,
     parent: Option<usize>,
     root_vm: impl Fn(usize) -> bool,
     taffy: &mut LayoutEngine,
@@ -93,35 +74,30 @@ fn splice_parked_nodes(
     crate::runtime::types::reserve_quarter_octave(nodes, len);
 
     let mut root_idx = 0usize;
-    for pnode in core.nodes.iter() {
-        let (path, id) = if fast_ids {
+    for (pnode, &slot) in core.nodes.iter().zip(parked.slots.iter()) {
+        let path = if fast_ids {
             debug_assert_eq!(
                 ctx.path_ids.get(pnode.path.as_str()).copied(),
                 Some(pnode.id),
                 "fast parked splice requires resident path_ids mapping"
             );
-            (pnode.path.clone(), pnode.id)
+            pnode.path.clone()
         } else {
             match ctx.path_ids.get_key_value(pnode.path.as_str()) {
-                Some((existing, &id)) => (existing.clone(), id),
-                None if pnode.id != NodeId(0)
-                    && !taffy.is_used_this_commit(pnode.id.0)
-                    && !ctx.old_node_index.contains_key(&pnode.id) =>
-                {
-                    ctx.path_ids.insert(pnode.path.clone(), pnode.id);
-                    (pnode.path.clone(), pnode.id)
+                Some((existing, &id)) => {
+                    debug_assert_eq!(id, pnode.id);
+                    existing.clone()
                 }
                 None => {
-                    let id = NodeId(*ctx.next_id);
-                    *ctx.next_id += 1;
-                    ctx.path_ids.insert(pnode.path.clone(), id);
-                    (pnode.path.clone(), id)
+                    ctx.path_ids.insert(pnode.path.clone(), pnode.id);
+                    pnode.path.clone()
                 }
             }
         };
         let mut n = pnode.clone();
-        n.id = id;
+        n.id = pnode.id;
         n.path = path;
+        n.taffy = slot;
         n.epoch = crate::runtime::paint::state::next_epoch();
         n.flags.set(types::NodeFlags::REBUILT, true);
         n.flags.set(types::NodeFlags::REPAINTED, true);
@@ -151,7 +127,7 @@ fn splice_parked_nodes(
         ctx.tables.set_node_lang(&mut nodes[new_start + k as usize], Some(lang));
     }
 
-    splice_taffy_nodes(core, new_start, use_warm_layout, taffy, nodes);
+    taffy.unpark_slots(&parked.slots, new_start as u32);
 
     ctx.pending.push(PendingFlat {
         target: core.key.flat_target(),
@@ -191,7 +167,7 @@ fn splice_parked_nodes(
     let (deck, text_epoch) = ctx.parked?;
     let has_virtual = el.flags.has(crate::el::ElFlags::HAS_VIRTUAL) || built.children.has_virtual;
     if parent.is_none()
-        || (has_virtual && !ctx.committing)
+        || !ctx.committing
         || built.has_retained
         || built.has_portal
         || built.has_overlay_target
@@ -214,18 +190,18 @@ fn splice_parked_nodes(
             el.key.as_deref(),
             index,
         )
-        || sx_expect.is_some_and(|exp| !exp.matches(&core.styles[0]))
         || !pixel_aspects_match(core)
     {
         return None;
     }
     let fast_ids = validate_parked_ids(parked, taffy, ctx)?;
-    let use_warm_layout = core.scale_bits == inherited.scale_bits && core.text_epoch == text_epoch;
+    if sx_expect.is_some_and(|exp| !exp.matches(taffy.style(parked.slots[0]))) {
+        return None;
+    }
     let root_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
     let new_start = splice_parked_nodes(
         parked,
         fast_ids,
-        use_warm_layout,
         parent,
         |_| root_vm,
         taffy,
@@ -272,18 +248,18 @@ fn splice_parked_nodes(
             el.key.as_deref(),
             index,
         )
-        || sx_expect.is_some_and(|exp| !exp.matches(&core.styles[0]))
         || !pixel_aspects_match(core)
     {
         return None;
     }
     let fast_ids = validate_parked_ids(parked, taffy, ctx)?;
-    let use_warm_layout = core.scale_bits == inherited.scale_bits && core.text_epoch == text_epoch;
+    if sx_expect.is_some_and(|exp| !exp.matches(taffy.style(parked.slots[0]))) {
+        return None;
+    }
     let root_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
     let new_start = splice_parked_nodes(
         parked,
         fast_ids,
-        use_warm_layout,
         parent,
         |_| root_vm,
         taffy,
@@ -313,7 +289,7 @@ fn splice_parked_nodes(
     let Some((deck, text_epoch)) = ctx.parked else {
         return false;
     };
-    if children_slice.is_empty() || ctx.frozen_texts.is_some_and(|m| !m.is_empty()) {
+    if !ctx.committing || children_slice.is_empty() || ctx.frozen_texts.is_some_and(|m| !m.is_empty()) {
         return false;
     }
     let Some(parked) = deck.get(ParkedKey::Sibling(key)) else {
@@ -353,11 +329,9 @@ fn splice_parked_nodes(
     if found_roots != children_slice.len() {
         return false;
     }
-    let use_warm_layout = core.scale_bits == inherited.scale_bits && core.text_epoch == text_epoch;
     let new_start = splice_parked_nodes(
         parked,
         fast_ids,
-        use_warm_layout,
         Some(parent),
         |r| {
             children_slice[r]

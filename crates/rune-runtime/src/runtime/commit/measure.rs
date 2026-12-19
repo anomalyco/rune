@@ -335,7 +335,7 @@ impl Measurement<'_> {
         payload: Box<dyn std::any::Any + Send>,
     ) {
         *self.memo = emptied;
-        *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+        self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
         self.abandon_build_staging();
         let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
         let context = panic_recovery::format_panic_context(self.window_key.as_deref(), element_context);
@@ -401,7 +401,7 @@ impl Measurement<'_> {
                 let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
                 drop(loc_guard);
                 drop(memo);
-                *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+                self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
                 self.abandon_build_staging();
                 let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
                 let report = self.panic.note_view_panic(
@@ -419,7 +419,7 @@ impl Measurement<'_> {
         flatten::plain_reuse::restore_moved_and_undo(self.nodes, &mut nodes, &reused, self.departing_glides, &mut self.memo_reuse.defer_patch_undo, &mut taffy);
         nodes.clear();
         *self.spare_nodes = nodes;
-        reused.clear(); self.parked_scroll_seed = None;
+        reused.clear(); self.parked_scroll_seed = None; self.memo_reuse.parked.rollback_spliced(self.committing.then_some(&mut taffy));
         self.memo_reuse.pending_scratch = pending;
         self.memo_reuse.reused_scratch = reused;
         self.return_layout(taffy);
@@ -453,7 +453,7 @@ impl Measurement<'_> {
                 return (root, cx, memo);
             }
             drop(memo);
-            *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+            self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
             self.abandon_build_staging();
             cx = fresh_cx(self);
             memo = self.enter_memo(fallback_emptied, &cx);
@@ -590,7 +590,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
-                        *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+                        self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
                         self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
@@ -679,7 +679,7 @@ impl Measurement<'_> {
                     committed: &self.memo_reuse.flattened,
                     committed_lists: &self.memo_reuse.flattened_lists,
                     committed_siblings: Some(&self.memo_reuse.flattened_siblings),
-                    parked: Some((&self.memo_reuse.parked, self.text_epoch)),
+                    parked: self.committing.then_some((&self.memo_reuse.parked, self.text_epoch)),
                     retained: Some(&*self.retained),
                     pending,
                     reused,
