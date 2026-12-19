@@ -130,7 +130,7 @@ impl GestureOwners {
     /// Distinct bits for currently held named mouse buttons (Primary..Forward), for
     /// `PointerEvent::pressing` and `El::on_any_press` chord suppression.
     buttons_down: u8,
-    #[doc(hidden)] pub hovered: Option<String>,
+    #[doc(hidden)] pub hovered: Option<NodePath>,
     /// Elements with `on_hover_change` that the pointer is inside.
     #[doc(hidden)] pub hover_within: Vec<String>,
     /// Hover waiting out layout motion under a still pointer.
@@ -145,7 +145,7 @@ impl GestureOwners {
     /// Elements with `hover_delays`: which heard the enter, and which wait out a delay.
     #[doc(hidden)] pub hover_delays: crate::runtime::hover_delay::HoverDelays,
     /// `on_hover_change` handlers of elements that left the tree, owed their queued leave.
-    hover_gone: Vec<(String, crate::el::WindowFocusFn)>,
+    hover_gone: Vec<(NodePath, crate::el::WindowFocusFn)>,
     /// Currently hovered link reported to a text node's `on_link_hover` handler.
     #[doc(hidden)] pub link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
@@ -564,7 +564,7 @@ impl PointerState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn push_hover_gone(&mut self, path: String, f: crate::el::WindowFocusFn) {
+    #[doc(hidden)] pub fn push_hover_gone(&mut self, path: NodePath, f: crate::el::WindowFocusFn) {
         self.hover_gone.push((path, f));
     }
 

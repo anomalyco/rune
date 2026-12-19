@@ -34,6 +34,11 @@ impl RuntimeCore {
     /// (window points, x y w h); it draws at `d.alpha`, scaled by `d.scale` about the middle
     /// of the edge that faces its box.
     #[doc(hidden)] pub fn draw_tooltip(&mut self, d: &Drawn) -> [f32; 4] {
+        self.draw_tooltip_pose(d, d.alpha, d.scale)
+    }
+
+    /// Like [`Self::draw_tooltip`], overriding `d.alpha` and `d.scale` without cloning `d`.
+    #[doc(hidden)] pub fn draw_tooltip_pose(&mut self, d: &Drawn, alpha: f32, scale: f32) -> [f32; 4] {
         let e = d.anchor;
         debug_assert!(e[2] > e[0] || e[3] > e[1], "draw_tooltip called with empty anchor rect {e:?}");
         let s = self.env.scale;
@@ -117,7 +122,7 @@ impl RuntimeCore {
         let y = y.clamp(margin, (vh - h - margin).max(margin));
         let full = [x * s, y * s, w * s, h * s].map(|v| v.round());
         // Scales about the middle of the edge facing the element (Kobalte's transform origin).
-        let (k, alpha) = (d.scale, d.alpha);
+        let k = scale;
         let pivot = if x >= e[2] {
             [full[0], ((e[1] + e[3]) * 0.5 * s).clamp(full[1], full[1] + full[3])]
         } else if x + w <= e[0] {

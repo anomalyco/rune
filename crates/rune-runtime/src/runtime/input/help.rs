@@ -144,10 +144,12 @@ fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
+type RectScratch = rune_core::SmallVec<[f32; 4], 8>;
+
 /// Appends `a` minus `b` (x0 y0 x1 y1), as up to four rects, into `out`: the bands above and
 /// below `b`, then the pieces left and right of it.
 #[inline]
-fn subtract_into(a: [f32; 4], b: [f32; 4], out: &mut Vec<[f32; 4]>) {
+fn subtract_into(a: [f32; 4], b: [f32; 4], out: &mut RectScratch) {
     if !overlaps(a, b) {
         out.push(a);
         return;
@@ -168,9 +170,9 @@ fn subtract_into(a: [f32; 4], b: [f32; 4], out: &mut Vec<[f32; 4]>) {
 /// `a` minus `b` (x0 y0 x1 y1), as up to four rects: the bands above and below `b`, then the
 /// pieces left and right of it.
 #[doc(hidden)] pub fn subtract(a: [f32; 4], b: [f32; 4]) -> Vec<[f32; 4]> {
-    let mut out = Vec::new();
+    let mut out = RectScratch::new();
     subtract_into(a, b, &mut out);
-    out
+    out.into_vec()
 }
 
 impl capture::PointerState {
@@ -604,8 +606,8 @@ impl RuntimeCore {
         h: usize,
         r: [f32; 4],
         seq: usize,
-        parts: &mut Vec<[f32; 4]>,
-        scratch: &mut Vec<[f32; 4]>,
+        parts: &mut RectScratch,
+        scratch: &mut RectScratch,
     ) {
         parts.clear();
         parts.push(self.hit_screen_rect(self.tree.nodes[h].id, r));
@@ -635,14 +637,19 @@ impl RuntimeCore {
             // panic leaves `self.pointer.help.regions` cleanly empty.
             let mut regions = std::mem::take(&mut self.pointer.help.regions);
             regions.clear();
-            let (mut parts, mut scratch) = (Vec::new(), Vec::new());
+            let (mut parts, mut scratch) = (RectScratch::new(), RectScratch::new());
             for &(id, r, seq, link) in self.hit.help_hits() {
                 let Some(&i) = self.tree.node_index.get(&id) else { continue };
                 let Some(text) = self.help_text(i, link) else { continue };
                 if self.subtree_exiting(i) || !self.allowed(i) { continue; }
                 let words = crate::el::help_words(text);
                 self.unoccluded(i, r, seq, &mut parts, &mut scratch);
-                regions.extend(parts.iter().map(|&p| (p, words.clone().into_owned())));
+                if let Some((&last, rest)) = parts.split_last() {
+                    for &p in rest {
+                        regions.push((p, (*words).to_owned()));
+                    }
+                    regions.push((last, words.into_owned()));
+                }
             }
             self.pointer.help.regions = regions;
             self.pointer.help.tip = None;
@@ -662,7 +669,7 @@ impl RuntimeCore {
         let delays = self.help_delays(under, over_link, &look);
         let fade_out = look.fade[1] > 0.0 && !self.reduced_motion;
         self.pointer.step_help(Event::Frame { over, now: self.clock }, delays, self.clock, fade_out);
-        self.pointer.help.tip = None;
+        let prev_tip = self.pointer.help.tip.take();
         let motion = !self.reduced_motion;
         // The closed tooltip fades out first, under the next one.
         if let Some((d, at)) = self.pointer.help.leaving.take() {
@@ -670,15 +677,24 @@ impl RuntimeCore {
             if t < 1.0 {
                 let e = rune_motion::Easing::EASE_IN.eval(t);
                 let scale = d.scale + (look.fade_scale - d.scale) * e;
-                self.draw_tooltip(&Drawn { alpha: d.alpha * (1.0 - e), scale, ..d.clone() });
+                self.draw_tooltip_pose(&d, d.alpha * (1.0 - e), scale);
                 self.pointer.help.leaving = Some((d, at));
             }
         }
-        self.pointer.help.drawn = None;
+        let prev_drawn = self.pointer.help.drawn.take();
         if let Tip::Open { target, since } = &self.pointer.help.state {
             let (link, since) = (target.link, *since);
             let node = under.or_else(|| self.hover_live(&target.path));
-            if let Some(i) = node && let Some(text) = self.help_text(i, link).map(str::to_owned) {
+            let resolved = node.and_then(|i| {
+                let raw = self.help_text(i, link)?;
+                let mut text = prev_drawn.map(|d| d.text).unwrap_or_default();
+                if text != raw {
+                    text.clear();
+                    text.push_str(raw);
+                }
+                Some((i, text))
+            });
+            if let Some((i, text)) = resolved {
                 let e = self.drawn_box(i);
                 let kind = decode_help(link);
                 let anchor = match kind {
@@ -709,7 +725,18 @@ impl RuntimeCore {
                     let [x, y, w, h] = self.draw_tooltip(&d);
                     self.pointer.help.fade_in_unsettled =
                         motion && (t < 1.0 || (d.scale - 1.0).abs() > 1e-4);
-                    self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));
+                    let words = crate::el::help_words(&d.text);
+                    let tip_text = match prev_tip {
+                        Some((mut buf, _)) => {
+                            if buf != *words {
+                                buf.clear();
+                                buf.push_str(&words);
+                            }
+                            buf
+                        }
+                        None => words.into_owned(),
+                    };
+                    self.pointer.help.tip = Some((tip_text, [x, y, w, h]));
                     self.pointer.help.drawn = Some(d);
                 }
             }

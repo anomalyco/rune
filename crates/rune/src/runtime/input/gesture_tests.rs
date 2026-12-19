@@ -194,3 +194,48 @@ fn drag_direction_follows_inherited_layout_direction() {
     rt.frame(0.0);
     assert_eq!(rt.state, vec![crate::Direction::Rtl; 3]);
 }
+
+#[test]
+fn queue_any_press_preserves_reverse_order_inline_and_spilled() {
+    struct AnyPressState {
+        count: usize,
+        log: Vec<usize>,
+    }
+
+    fn view(s: &AnyPressState, _: &mut crate::Cx<AnyPressState>) -> El {
+        col().size(200.0, 200.0).children((0..s.count).map(|i| {
+            el().key(format!("obs-{i}"))
+                .size(10.0, 10.0)
+                .on_any_press(move |st: &mut AnyPressState, _, _, _| st.log.push(i))
+        }))
+    }
+
+    for count in [3usize, 12usize] {
+        let mut rt = Runtime::new(
+            AnyPressState {
+                count,
+                log: Vec::new(),
+            },
+            view,
+            (200.0, 200.0),
+            Env::default(),
+        );
+        let expected: Vec<usize> = (0..count).rev().collect();
+        rt.frame(0.0);
+        assert!(rt.tree.fresh_input_indices().is_some());
+        rt.pointer_down(5.0, 5.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.log, expected, "count={count} indexed");
+        rt.pointer_up(5.0, 5.0);
+        rt.frame(0.0);
+
+        rt.state.log.clear();
+        rt.tree.input_indices.forget();
+        assert!(rt.tree.fresh_input_indices().is_none());
+        rt.pointer_down(5.0, 5.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.log, expected, "count={count} fallback scan");
+        rt.pointer_up(5.0, 5.0);
+        rt.frame(0.0);
+    }
+}
