@@ -301,6 +301,11 @@ impl<K, V> SmallLru<K, V> {
     }
 
     #[inline]
+    #[inline]
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub(super) fn take_dirty(&mut self) -> bool {
         if self.dirty {
             self.dirty = false;
@@ -429,7 +434,7 @@ impl Shaper {
             .map(|(k, v, _)| {
                 k.heap_bytes()
                     + match v {
-                        AsciiTableState::Ready(t) => t.heap_bytes(),
+                        AsciiTableState::Ready(t, seed) => t.heap_bytes() + seed.as_deref().map_or(0, super::super::ascii_table::PunctSeed::heap_bytes),
                         AsciiTableState::Cold(_) | AsciiTableState::Ineligible => 0,
                     }
             })

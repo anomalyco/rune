@@ -654,3 +654,44 @@ fn try_layout_plain_ascii_admits_ui_punct_and_matches_full_pipeline() {
         );
     }
 }
+
+#[test]
+fn deferred_punct_matches_eager_build() {
+    let font = FontRef::from_index(INTER_VAR, 0).expect("InterVariable");
+    let data = ShaperData::new(&font);
+    let inst = ShaperInstance::from_variations(
+        &font,
+        [
+            FontVariation { tag: Tag::new(*b"opsz"), value: 13.0 },
+            FontVariation { tag: Tag::new(*b"wght"), value: 440.0 },
+        ],
+    );
+    let shaper = data.shaper(&font).instance(Some(&inst)).build();
+    let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &[])
+        .expect("plan");
+    let (eager, buf) = AsciiShapeTable::build(INTER_VAR, 0, &shaper, &plan, None, &[], UnicodeBuffer::new());
+    let eager = eager.expect("eager table");
+    let (deferred, mut buf) =
+        AsciiShapeTable::build_deferred(INTER_VAR, 0, &shaper, &plan, None, &[], false, buf);
+    let (deferred, seed) = deferred.expect("deferred table");
+    let seed = seed.expect("deferred seed");
+    assert!(!deferred.is_punct_initialized(), "deferred table must skip punct audit until requested");
+    assert_eq!(deferred.punct_eligible_mask(), 0);
+    assert!(seed.heap_bytes() >= std::mem::size_of_val(&*seed));
+
+    deferred.ensure_punct(&font, &shaper, &plan, None, &[], &seed, &mut buf);
+    assert!(deferred.is_punct_initialized());
+    assert_eq!(deferred.punct_eligible_mask(), eager.punct_eligible_mask());
+    assert_eq!(deferred.heap_bytes(), eager.heap_bytes());
+    let sample = "Ran 1 command · Read 2 files — done…";
+    let mask = crate::engine::ascii_table::scan_run_ascii(sample.as_bytes(), false, true)
+        .expect("ui punct mask");
+    assert_eq!(
+        deferred.can_shape_or_punct(sample.as_bytes(), mask, false, true, true),
+        eager.can_shape_or_punct(sample.as_bytes(), mask, false, true, true),
+    );
+    for slot in 0..PUNCT_CHARS.len() {
+        assert_eq!(deferred.punct_glyph_id(slot), eager.punct_glyph_id(slot));
+        assert_eq!(deferred.punct_base_x_advance(slot), eager.punct_base_x_advance(slot));
+    }
+}

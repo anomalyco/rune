@@ -23,6 +23,7 @@ mod punct_tests;
 mod tests;
 
 use std::num::NonZeroU64;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_font::audit::{Gdef, Gpos, Gsub};
@@ -36,8 +37,8 @@ pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub(crate) use punct::{
-    PUNCT_CHARS, decode_ui_punct_at, punct_tok, scan_plain_ascii_or_ui_punct, scan_punct_bits,
-    scan_run_ascii,
+    PUNCT_CHARS, PUNCT_VIRTUAL_MASK, PunctSeed, decode_ui_punct_at, punct_tok,
+    scan_plain_ascii_or_ui_punct, scan_punct_bits, scan_run_ascii,
 };
 pub use segment::SegmentPlan;
 
@@ -157,7 +158,7 @@ pub struct AsciiShapeTable {
     kern_offsets: [u16; ASCII_COUNT + 1],
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
-    punct: Option<Box<punct::UiPunctTable>>,
+    punct: OnceLock<Option<Box<punct::UiPunctTable>>>,
     normalized_coords: Box<[F2Dot14]>,
     pub(crate) segment_guard: u8,
     pub(crate) segment_pad: u8,
@@ -239,7 +240,7 @@ impl AsciiShapeTable {
         if (used_mask & punct::PUNCT_VIRTUAL_MASK) == 0 {
             self.can_shape(bytes, used_mask, text_is_plain_ascii, whole_text)
         } else {
-            self.punct.as_deref().is_some_and(|p| {
+            self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
                 punct::can_shape_with_punct(self, p, bytes, used_mask, text_is_ascii_or_ui_punct, whole_text)
             })
         }
@@ -248,24 +249,30 @@ impl AsciiShapeTable {
     #[cfg(test)]
     #[inline]
     pub(crate) fn punct_eligible_mask(&self) -> u16 {
-        self.punct.as_deref().map_or(0, |p| p.eligible_mask)
+        self.punct.get().and_then(Option::as_deref).map_or(0, |p| p.eligible_mask)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_punct_initialized(&self) -> bool {
+        self.punct.get().is_some()
     }
 
     #[inline]
     pub(crate) fn punct_glyph_id(&self, slot: usize) -> u16 {
-        self.punct.as_deref().expect("verified UI punctuation table").glyph_id(slot)
+        self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").glyph_id(slot)
     }
 
     #[inline]
     pub(crate) fn punct_base_x_advance(&self, slot: usize) -> i32 {
-        self.punct.as_deref().expect("verified UI punctuation table").base_x_advance(slot)
+        self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").base_x_advance(slot)
     }
 
     #[inline]
     pub(crate) fn has_kerning_for_or_punct(&self, used_mask: u128) -> bool {
         self.has_kerning_for(used_mask)
             || ((used_mask & punct::PUNCT_VIRTUAL_MASK) != 0
-                && self.punct.as_deref().is_some_and(|p| p.has_kerning_for(used_mask)))
+                && self.punct.get().and_then(Option::as_deref).is_some_and(|p| p.has_kerning_for(used_mask)))
     }
 
     #[inline]
@@ -273,7 +280,7 @@ impl AsciiShapeTable {
         if t1 >= ASCII_START && t2 >= ASCII_START {
             self.pair_delta(t1, t2)
         } else if t1 >= punct::PUNCT_BIT_BASE && t2 >= punct::PUNCT_BIT_BASE {
-            self.punct.as_deref().map_or(0, |p| p.pair_delta(t1, t2))
+            self.punct.get().and_then(Option::as_deref).map_or(0, |p| p.pair_delta(t1, t2))
         } else {
             0
         }
@@ -366,7 +373,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_right)
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
-            + self.punct.as_deref().map_or(0, punct::UiPunctTable::heap_bytes)
+            + self.punct.get().and_then(Option::as_deref).map_or(0, punct::UiPunctTable::heap_bytes)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
             + self.advance_bounds.as_deref().map_or(0, AdvanceBounds::heap_bytes)
     }
@@ -437,7 +444,7 @@ impl AsciiShapeTable {
             kern_offsets,
             kern_right: kern_right.into_boxed_slice(),
             kern_delta: kern_delta.into_boxed_slice(),
-            punct: None,
+            punct: OnceLock::new(),
             normalized_coords: self.normalized_coords.clone(),
             segment_guard: self.segment_guard,
             segment_pad: self.segment_pad,
@@ -463,7 +470,8 @@ impl AsciiShapeTable {
         self
     }
 
-    /// Probes all 97 ASCII slots through `rune-font` and audits OpenType tables fail-closed.
+    /// Probes all 97 ASCII slots through `rune-font` and audits OpenType tables fail-closed,
+    /// eagerly auditing the optional UI-punctuation extension table as well.
     pub fn build(
         font_data: &[u8],
         font_index: u32,
@@ -480,12 +488,102 @@ impl AsciiShapeTable {
             shaper_plan,
             language,
             features,
+            true,
+            &mut buffer,
+        )
+        .map(|(t, _)| t);
+        (built, buffer)
+    }
+
+    /// Probes all 97 ASCII slots and audits OpenType tables, deferring the optional UI-punctuation
+    /// audit until the first run containing UI punctuation when `include_punct` is `false`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn build_deferred(
+        font_data: &[u8],
+        font_index: u32,
+        harf_shaper: &Shaper<'_>,
+        shaper_plan: &ShapePlan,
+        language: Option<&Language>,
+        features: &[Feature],
+        include_punct: bool,
+        mut buffer: UnicodeBuffer,
+    ) -> (Option<(Box<Self>, Option<Box<PunctSeed>>)>, UnicodeBuffer) {
+        let built = build_inner(
+            font_data,
+            font_index,
+            harf_shaper,
+            shaper_plan,
+            language,
+            features,
+            include_punct,
             &mut buffer,
         );
         (built, buffer)
     }
+
+    /// Populates the deferred UI-punctuation table at most once from `seed`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_punct(
+        &self,
+        font: &FontRef<'_>,
+        harf_shaper: &Shaper<'_>,
+        shaper_plan: &ShapePlan,
+        language: Option<&Language>,
+        features: &[Feature],
+        seed: &PunctSeed,
+        buffer: &mut UnicodeBuffer,
+    ) {
+        if self.punct.get().is_some() {
+            return;
+        }
+        let built = (|| {
+            let gdef = Gdef::from_font(font).ok()?;
+            let mark_cd = gdef.and_then(|g| g.glyph_class_def());
+            let item_var_store = gdef.and_then(|g| g.item_var_store());
+            let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
+            let gsub = Gsub::from_font(font).ok()?;
+            let gpos = Gpos::from_font(font).ok()?;
+            let gpos_var = build_gpos_var(font, item_var_store, harf_shaper.coords());
+            let reachable = seed.unpack_reachable();
+            let ascii_view = punct::AsciiAuditView {
+                gsub_active: &seed.gsub_active,
+                gpos_active: &seed.gpos_active,
+                has_legacy_kern_active: seed.has_legacy_kern_active,
+                eligible: self.eligible_mask,
+                slot_gid: &seed.slot_gid,
+                base_x_advance: &self.base_x_advance,
+                reachable: &reachable,
+            };
+            punct::build(
+                font, harf_shaper, shaper_plan, language, features, gsub.as_ref(), gpos.as_ref(),
+                gpos_var, &ascii_view, &is_mark, buffer,
+            )
+        })();
+        drop(self.punct.set(built));
+    }
 }
 
+fn build_gpos_var<'a>(
+    font: &FontRef<'a>,
+    item_var_store: Option<rune_font::ItemVariationStore<'a>>,
+    coords: &'a [F2Dot14],
+) -> audit::GposVar<'a> {
+    let has_nonzero_coords = coords.iter().any(|c| c.to_raw() != 0);
+    // Without a valid `HVAR`, `rune-font` writes unrounded `gvar` phantom-point `f32` advances
+    // (matching `TableView::has_gvar_outlines`), which the singleton probe rounds.
+    let unrounded_gvar_adv = has_nonzero_coords
+        && font.table_record(tags::GVAR).is_some()
+        && font.table_record(tags::GLYF).is_some()
+        && font.table_record(tags::LOCA).is_some()
+        && !font.hvar().is_ok_and(|t| t.is_some());
+    audit::GposVar {
+        has_nonzero_coords,
+        ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
+        coords,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_inner(
     font_data: &[u8],
     font_index: u32,
@@ -493,8 +591,9 @@ fn build_inner(
     shaper_plan: &ShapePlan,
     language: Option<&Language>,
     features: &[Feature],
+    include_punct: bool,
     buffer: &mut UnicodeBuffer,
-) -> Option<Box<AsciiShapeTable>> {
+) -> Option<(Box<AsciiShapeTable>, Option<Box<PunctSeed>>)> {
     if features.iter().any(|f| !f.is_global()) {
         return None;
     }
@@ -589,18 +688,7 @@ fn build_inner(
         return None;
     }
 
-    // Without a valid `HVAR`, `rune-font` writes unrounded `gvar` phantom-point `f32` advances
-    // (matching `TableView::has_gvar_outlines`), which the singleton probe rounds.
-    let unrounded_gvar_adv = has_nonzero_coords
-        && font.table_record(tags::GVAR).is_some()
-        && font.table_record(tags::GLYF).is_some()
-        && font.table_record(tags::LOCA).is_some()
-        && !font.hvar().is_ok_and(|t| t.is_some());
-    let gpos_var = audit::GposVar {
-        has_nonzero_coords,
-        ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
-        coords,
-    };
+    let gpos_var = build_gpos_var(&font, item_var_store, coords);
     let gpos = Gpos::from_font(&font).ok()?;
     let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos_ref) = gpos.as_ref() {
         audit::audit_gpos(
@@ -626,19 +714,23 @@ fn build_inner(
     if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
-    let ascii_view = punct::AsciiAuditView {
-        gsub_active: &st.gsub_active,
-        gpos_active: &st.gpos_active,
-        has_legacy_kern_active,
-        eligible: st.eligible,
-        slot_gid: &slot_gid,
-        base_x_advance: &base_x_advance,
-        reachable: &reachable,
-    };
-    let punct = punct::build(
-        &font, harf_shaper, shaper_plan, language, features, gsub.as_ref(), gpos.as_ref(),
-        gpos_var, &ascii_view, &is_mark, buffer,
-    );
+    let punct = OnceLock::new();
+    if include_punct {
+        let ascii_view = punct::AsciiAuditView {
+            gsub_active: &st.gsub_active,
+            gpos_active: &st.gpos_active,
+            has_legacy_kern_active,
+            eligible: st.eligible,
+            slot_gid: &slot_gid,
+            base_x_advance: &base_x_advance,
+            reachable: &reachable,
+        };
+        let built = punct::build(
+            &font, harf_shaper, shaper_plan, language, features, gsub.as_ref(), gpos.as_ref(),
+            gpos_var, &ascii_view, &is_mark, buffer,
+        );
+        drop(punct.set(built));
+    }
 
     let mut pair_first_mask = 0_u128;
     let mut pair_second_mask = 0_u128;
@@ -672,6 +764,15 @@ fn build_inner(
         &is_mark,
     )
     .map(Box::new);
+    let punct_seed = (!include_punct).then(|| {
+        Box::new(PunctSeed::from_parts(
+            std::mem::take(&mut st.gsub_active),
+            std::mem::take(&mut st.gpos_active),
+            has_legacy_kern_active,
+            slot_gid,
+            &reachable,
+        ))
+    });
     let context_rules = ContextRuleSet::from_audited(st.context_rules, st.eligible);
     let (ctx_anchor_mask, ctx_adj_union_mask) = context_rules
         .as_deref()
@@ -718,7 +819,7 @@ fn build_inner(
         if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
     };
 
-    Some(Box::new(AsciiShapeTable {
+    Some((Box::new(AsciiShapeTable {
         id: next_table_id(),
         eligible_mask: st.eligible,
         non_ascii_context_unsafe_mask: st.ctx_unsafe & st.eligible,
@@ -741,7 +842,7 @@ fn build_inner(
         normalized_coords: coords.to_vec().into_boxed_slice(),
         segment_guard,
         segment_pad,
-    }))
+    }), punct_seed))
 }
 
 /// Minimum element count before reusable ASCII text buffers reserve extra edit headroom.

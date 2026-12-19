@@ -36,7 +36,7 @@ pub(super) const PUNCT_BIT_BASE: u8 = 0x10;
 /// Low-10-bit mask covering every [`PUNCT_CHARS`] slot.
 pub(super) const PUNCT_ALL_MASK: u16 = (1_u16 << PUNCT_COUNT) - 1;
 /// `u128` mask covering every virtual UI punctuation token (`0x10..=0x19`).
-pub(super) const PUNCT_VIRTUAL_MASK: u128 = (PUNCT_ALL_MASK as u128) << PUNCT_BIT_BASE;
+pub(crate) const PUNCT_VIRTUAL_MASK: u128 = (PUNCT_ALL_MASK as u128) << PUNCT_BIT_BASE;
 pub(super) const ALL_AUDITED_AND_PUNCT_MASK: u128 = ALL_AUDITED_MASK | PUNCT_VIRTUAL_MASK;
 pub(super) const PRINTABLE_AND_PUNCT_MASK: u128 = PRINTABLE_MASK | PUNCT_VIRTUAL_MASK;
 const COMBINED_ROWS: usize = ASCII_COUNT + PUNCT_COUNT;
@@ -462,6 +462,61 @@ pub(super) struct AsciiAuditView<'a> {
     pub slot_gid: &'a [GlyphId; TOTAL_SLOTS],
     pub base_x_advance: &'a [i32; ASCII_COUNT],
     pub reachable: &'a [Vec<GlyphId>],
+}
+
+/// Compact ASCII audit state retained until the first UI-punctuation run triggers [`build`].
+pub(crate) struct PunctSeed {
+    pub(super) gsub_active: Box<[u16]>,
+    pub(super) gpos_active: Box<[u16]>,
+    pub(super) has_legacy_kern_active: bool,
+    pub(super) slot_gid: [GlyphId; TOTAL_SLOTS],
+    reachable_offsets: [u32; TOTAL_SLOTS + 1],
+    reachable_gids: Box<[GlyphId]>,
+}
+
+impl PunctSeed {
+    pub(super) fn from_parts(
+        gsub_active: Vec<u16>,
+        gpos_active: Vec<u16>,
+        has_legacy_kern_active: bool,
+        slot_gid: [GlyphId; TOTAL_SLOTS],
+        reachable: &[Vec<GlyphId>],
+    ) -> Self {
+        let total: usize = reachable.iter().map(Vec::len).sum();
+        let mut offsets = [0_u32; TOTAL_SLOTS + 1];
+        let mut gids = Vec::with_capacity(total);
+        for (slot, list) in reachable.iter().enumerate().take(TOTAL_SLOTS) {
+            offsets[slot] = gids.len() as u32;
+            gids.extend_from_slice(list);
+        }
+        offsets[TOTAL_SLOTS] = gids.len() as u32;
+        Self {
+            gsub_active: gsub_active.into_boxed_slice(),
+            gpos_active: gpos_active.into_boxed_slice(),
+            has_legacy_kern_active,
+            slot_gid,
+            reachable_offsets: offsets,
+            reachable_gids: gids.into_boxed_slice(),
+        }
+    }
+
+    pub(super) fn unpack_reachable(&self) -> Vec<Vec<GlyphId>> {
+        let mut out = Vec::with_capacity(TOTAL_SLOTS);
+        for slot in 0..TOTAL_SLOTS {
+            let lo = self.reachable_offsets[slot] as usize;
+            let hi = self.reachable_offsets[slot + 1] as usize;
+            out.push(self.reachable_gids[lo..hi].to_vec());
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + std::mem::size_of_val(&*self.gsub_active)
+            + std::mem::size_of_val(&*self.gpos_active)
+            + std::mem::size_of_val(&*self.reachable_gids)
+    }
 }
 
 /// Probes [`PUNCT_CHARS`] through `rune-font` and audits `GSUB`, `GPOS`, and legacy `kern` tables
