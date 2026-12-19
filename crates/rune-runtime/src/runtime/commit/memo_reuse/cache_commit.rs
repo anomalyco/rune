@@ -124,6 +124,7 @@ impl MemoReuseCache {
         // already ordered) turns lookup into O(log R) binary search instead of an O(N * R) scan.
         #[cfg(any(test, feature = "test-helpers"))]
         {
+            self.last_reused_spans = reused.len();
             self.last_reused_nodes = reused
                 .iter()
                 .map(|s| {

@@ -97,6 +97,10 @@ pub enum LayerContentSig {
         cache: Option<(u64, u64)>,
         content_size: [u32; 2],
     },
+    /// Active `Disposition::Tiled` backing keyed by its `El::cache` node ID, distinct from every
+    /// `Cached` target identity and across distinct overlapping tiled nodes without hashing child
+    /// instances.
+    Tiled { node: u64 },
 }
 
 /// How an active non-in-place [`LayerHazard`] interacts with retained partial-damage rectangles.

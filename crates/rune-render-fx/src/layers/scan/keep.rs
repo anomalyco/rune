@@ -503,6 +503,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                 .as_ref()
                 .is_some_and(element_shader::Cache::checking)
             || layers.has_pending_cache_renders()
+            || layers.tiled.has_deferred_resize()
             || !layers.plan_guard.is_some_and(|g| {
                 let expected =
                     self.layer_plan_guard_with_lost(instance_len, viewport, staging.lost());

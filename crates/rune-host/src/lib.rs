@@ -219,7 +219,7 @@ pub(crate) use frame::after_presented::PresentedOutcome;
 pub(crate) use frame::capture::{CaptureError, FramePixels, LinearFramePixels};
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
+pub(crate) use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip, NativeSurfaceId, SampledSurfaceFrame};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use frame::presented::FramePresented;

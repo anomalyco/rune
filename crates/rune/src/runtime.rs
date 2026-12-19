@@ -954,6 +954,8 @@ pub mod commit {
         pub use rune_runtime::runtime::commit::retained::*;
         #[allow(unused_imports)]
         use std::rc::Rc;
+        #[path = "commit/retained/coalesce_tests.rs"]
+        mod coalesce_tests;
         #[path = "commit/retained/latch_tests.rs"]
         mod latch_tests;
         #[path = "commit/retained/scroll_splice_tests.rs"]

@@ -175,6 +175,42 @@ impl Renderer {
             }
         }
     }
+    /// Enables or disables recording visible `(surface_id, frame_id)` draws for the upcoming
+    /// frame, clearing any previously recorded or uncommitted samples.
+    #[inline]
+    pub fn set_collect_sampled_surfaces(&mut self, enabled: bool) {
+        #[cfg(feature = "media")]
+        {
+            self.uploads.collect_sampled_surfaces = enabled;
+            if let Some(s) = &self.surfaces {
+                s.set_collect_sampled_surfaces(enabled);
+            }
+        }
+        #[cfg(not(feature = "media"))]
+        let _ = enabled;
+    }
+
+    /// Replaces `out` with the deduplicated `(surface_id, frame_id)` pairs actually encoded by
+    /// visible `El::native_surface` draws on the most recently submitted frame, in first-drawn
+    /// order across any intermediate surface preparations.
+    ///
+    /// Callers should invoke this only when an encoded-frame hook or active gated observation
+    /// consumer is subscribed.
+    #[inline]
+    pub fn collect_sampled_surfaces(
+        &self,
+        out: &mut Vec<rune_core::hosted_surface::SampledSurfaceFrame>,
+    ) {
+        #[cfg(feature = "media")]
+        if let Some(s) = &self.surfaces {
+            s.collect_sampled_surfaces(out);
+        } else {
+            out.clear();
+        }
+        #[cfg(not(feature = "media"))]
+        out.clear();
+    }
+
     #[inline]
     pub(crate) fn has_active_surfaces(&self) -> bool {
         #[cfg(feature = "media")]
@@ -362,6 +398,7 @@ impl Renderer {
                 }
                 surfaces.set_srgb_blend(self.srgb_blend);
                 surfaces.set_staging(self.uploads.staging(device, queue));
+                surfaces.set_collect_sampled_surfaces(self.uploads.collect_sampled_surfaces);
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
                     let mut compiled = u64::from(surfaces.add_format(device, self.format));

@@ -96,6 +96,8 @@ pub mod render {
 #[doc(hidden)]
 pub mod tooling {
     pub mod perf_warn {
+        #[cfg(debug_assertions)]
+        pub use crate::hooks::text_align_ignored;
         pub use crate::hooks::{
             live_text_ignored, reveal_selected_on_virtual_rows, text_wrap_ignored,
             memo_id_reused, memo_key_replaced, virtual_rows_append_broken,
@@ -246,8 +248,8 @@ pub use el::{
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
     TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
-    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
-    anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
+    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelForward, WheelHandler,
+    anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
     icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
     rule, secret_edit_access, secret_edit_access_opt, secret_input, spacer, text, text_input,

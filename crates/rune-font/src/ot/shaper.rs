@@ -9,6 +9,7 @@ use crate::error::FontError;
 use crate::hvar::Hvar;
 use crate::kern::Kern;
 use crate::metrics::Hmtx;
+#[cfg(feature = "aat")]
 use crate::ot::aat::{
     Ankr, Feat, Kerx, Morx, TAG_ANKR, TAG_FEAT, TAG_KERX, TAG_MORX, TAG_TRAK, Trak,
 };
@@ -33,10 +34,15 @@ pub struct ShaperData {
     pub(crate) gpos: Option<(u32, u32)>,
     pub(crate) hvar: Option<(u32, u32)>,
     pub(crate) kern: Option<(u32, u32)>,
+    #[cfg(feature = "aat")]
     pub(crate) morx: Option<(u32, u32)>,
+    #[cfg(feature = "aat")]
     pub(crate) feat: Option<(u32, u32)>,
+    #[cfg(feature = "aat")]
     pub(crate) kerx: Option<(u32, u32)>,
+    #[cfg(feature = "aat")]
     pub(crate) ankr: Option<(u32, u32)>,
+    #[cfg(feature = "aat")]
     pub(crate) trak: Option<(u32, u32)>,
     pub(crate) num_h_metrics: u16,
     pub(crate) num_glyphs: u16,
@@ -63,26 +69,31 @@ impl ShaperData {
         let gpos = valid(tags::GPOS, font.gpos().is_ok_and(|t| t.is_some()));
         let hvar = valid(tags::HVAR, font.hvar().is_ok_and(|t| t.is_some()));
         let kern = valid(tags::KERN, font.kern().is_ok_and(|t| t.is_some()));
+        #[cfg(feature = "aat")]
         let morx = valid(
             TAG_MORX,
             font.table_data(TAG_MORX)
                 .is_some_and(|d| Morx::parse(d).is_ok()),
         );
+        #[cfg(feature = "aat")]
         let feat = valid(
             TAG_FEAT,
             font.table_data(TAG_FEAT)
                 .is_some_and(|d| Feat::parse(d).is_ok()),
         );
+        #[cfg(feature = "aat")]
         let kerx = valid(
             TAG_KERX,
             font.table_data(TAG_KERX)
                 .is_some_and(|d| Kerx::parse(d).is_ok()),
         );
+        #[cfg(feature = "aat")]
         let ankr = valid(
             TAG_ANKR,
             font.table_data(TAG_ANKR)
                 .is_some_and(|d| Ankr::parse(d).is_ok()),
         );
+        #[cfg(feature = "aat")]
         let trak = valid(
             TAG_TRAK,
             font.table_data(TAG_TRAK)
@@ -109,10 +120,15 @@ impl ShaperData {
             gpos,
             hvar,
             kern,
+            #[cfg(feature = "aat")]
             morx,
+            #[cfg(feature = "aat")]
             feat,
+            #[cfg(feature = "aat")]
             kerx,
+            #[cfg(feature = "aat")]
             ankr,
+            #[cfg(feature = "aat")]
             trak,
             num_h_metrics,
             num_glyphs,
@@ -138,22 +154,43 @@ impl ShaperData {
         self.units_per_em
     }
 
-    /// Returns `true` when a valid `morx` table was found.
+    /// Returns `true` when a valid `morx` table was found (always `false` without `aat`).
     #[inline]
     pub const fn has_morx(&self) -> bool {
-        self.morx.is_some()
+        #[cfg(feature = "aat")]
+        {
+            self.morx.is_some()
+        }
+        #[cfg(not(feature = "aat"))]
+        {
+            false
+        }
     }
 
-    /// Returns `true` when a valid `kerx` table was found.
+    /// Returns `true` when a valid `kerx` table was found (always `false` without `aat`).
     #[inline]
     pub const fn has_kerx(&self) -> bool {
-        self.kerx.is_some()
+        #[cfg(feature = "aat")]
+        {
+            self.kerx.is_some()
+        }
+        #[cfg(not(feature = "aat"))]
+        {
+            false
+        }
     }
 
-    /// Returns `true` when a valid `trak` table was found.
+    /// Returns `true` when a valid `trak` table was found (always `false` without `aat`).
     #[inline]
     pub const fn has_trak(&self) -> bool {
-        self.trak.is_some()
+        #[cfg(feature = "aat")]
+        {
+            self.trak.is_some()
+        }
+        #[cfg(not(feature = "aat"))]
+        {
+            false
+        }
     }
 
     /// Returns `true` when a valid `GSUB` table was found.
@@ -224,30 +261,35 @@ impl ShaperData {
             .and_then(|d| Kern::parse(d).ok())
     }
 
+    #[cfg(feature = "aat")]
     #[inline]
     pub(crate) fn morx<'a>(&self, font: &FontRef<'a>) -> Option<Morx<'a>> {
         self.slice(font, self.morx)
             .and_then(|d| Morx::parse(d).ok())
     }
 
+    #[cfg(feature = "aat")]
     #[inline]
     pub(crate) fn feat<'a>(&self, font: &FontRef<'a>) -> Option<Feat<'a>> {
         self.slice(font, self.feat)
             .and_then(|d| Feat::parse(d).ok())
     }
 
+    #[cfg(feature = "aat")]
     #[inline]
     pub(crate) fn kerx<'a>(&self, font: &FontRef<'a>) -> Option<Kerx<'a>> {
         self.slice(font, self.kerx)
             .and_then(|d| Kerx::parse(d).ok())
     }
 
+    #[cfg(feature = "aat")]
     #[inline]
     pub(crate) fn ankr<'a>(&self, font: &FontRef<'a>) -> Option<Ankr<'a>> {
         self.slice(font, self.ankr)
             .and_then(|d| Ankr::parse(d).ok())
     }
 
+    #[cfg(feature = "aat")]
     #[inline]
     pub(crate) fn trak<'a>(&self, font: &FontRef<'a>) -> Option<Trak<'a>> {
         self.slice(font, self.trak)
@@ -552,6 +594,7 @@ impl<'a> TableView<'a> {
         self.data
             .map_or_else(|| self.font.kern(), |d| Ok(d.kern(&self.font)))
     }
+    #[cfg(feature = "aat")]
     #[inline]
     pub fn morx(self) -> Option<Morx<'a>> {
         self.data.map_or_else(
@@ -563,6 +606,7 @@ impl<'a> TableView<'a> {
             |d| d.morx(&self.font),
         )
     }
+    #[cfg(feature = "aat")]
     #[inline]
     pub fn feat(self) -> Option<Feat<'a>> {
         self.data.map_or_else(
@@ -574,6 +618,7 @@ impl<'a> TableView<'a> {
             |d| d.feat(&self.font),
         )
     }
+    #[cfg(feature = "aat")]
     #[inline]
     pub fn kerx(self) -> Option<Kerx<'a>> {
         self.data.map_or_else(
@@ -585,6 +630,7 @@ impl<'a> TableView<'a> {
             |d| d.kerx(&self.font),
         )
     }
+    #[cfg(feature = "aat")]
     #[inline]
     pub fn ankr(self) -> Option<Ankr<'a>> {
         self.data.map_or_else(
@@ -596,6 +642,7 @@ impl<'a> TableView<'a> {
             |d| d.ankr(&self.font),
         )
     }
+    #[cfg(feature = "aat")]
     #[inline]
     pub fn trak(self) -> Option<Trak<'a>> {
         self.data.map_or_else(
@@ -614,6 +661,7 @@ impl<'a> TableView<'a> {
             ShaperData::has_gpos,
         )
     }
+    #[cfg(feature = "aat")]
     #[inline]
     pub fn has_trak(self) -> bool {
         self.data.map_or_else(

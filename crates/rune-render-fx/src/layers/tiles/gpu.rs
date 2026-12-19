@@ -11,6 +11,7 @@ use std::ops::Range;
 
 use super::super::plan::{Disposition, Layer, Planned, bucket_of, is_scissor_clip, rect_of};
 use super::super::{Layers, LayersFxSlotExt as _, MAX_RETAINED_TARGETS, Target, slab};
+use super::resize::{layer_can_inline_on_resize, layer_is_plain_tileable};
 use super::{
     ActiveTile, ActiveTiledLayer, MAX_VISIBLE_TILES_PER_LAYER, ResidentTileEntry, RetainedTile,
     RetainedTileInfo, TileAdmission, TileGrid, TileKey, TilePlacement, TiledCandidate,
@@ -117,19 +118,6 @@ fn take_exact_bucket(pool: &mut Vec<Target>, bucket: [u32; 2]) -> Option<Target>
         target_is_reusable(t) && t.texture.width() == bucket[0] && t.texture.height() == bucket[1]
     })?;
     Some(pool.swap_remove(pos))
-}
-
-pub(super) fn layer_is_plain_tileable(l: &Layer) -> bool {
-    l.blur == 0.0
-        && l.shader.is_none()
-        && l.mask.is_none()
-        && l.motion_blur.is_none()
-        && l.scroll_fade_blur.is_none()
-        && l.drop_shadow.is_none()
-        && l.turn.is_none()
-        && !l.free
-        && l.blend == Blend::SourceOver
-        && l.blend_mode.is_normal()
 }
 
 pub(super) fn has_scroll_fade_blur_ancestor(mut parent: Option<usize>, plan: &[Layer]) -> bool {
@@ -251,6 +239,7 @@ impl Layers {
     ))]
     pub fn clear_tiled_cache_tags(&mut self, spare_cap: u64, max_targets: usize) {
         self.tiled.by_layer.clear();
+        self.tiled.clear_resize_flight();
         for layer in std::mem::take(&mut self.tiled.active) {
             for tile in layer.tiles {
                 if target_is_reusable(&tile.target) {
@@ -269,7 +258,7 @@ impl Layers {
 impl LayersTilesGpuFxExt for crate::Renderer {
     /// Selects oversized `El::cache` layers eligible for tiled backing this frame.
     /// Zero allocations on the common path when no layer exceeds `max_dim`.
-    fn plan_tiled_layers(&self, isolate: bool, max_dim: u32, bpp: u64) -> TiledFramePlan {
+    fn plan_tiled_layers(&mut self, isolate: bool, max_dim: u32, bpp: u64) -> TiledFramePlan {
         let mut out = TiledFramePlan::default();
         if !isolate {
             return out;
@@ -277,7 +266,13 @@ impl LayersTilesGpuFxExt for crate::Renderer {
         let Some(tile_size) = TileGrid::effective_tile_size(max_dim) else {
             return out;
         };
-        let Some(fx) = self.layers.fx.layers_ref() else {
+        let budget = self.layers.cache_budget;
+        let effects = &self.effects;
+        #[cfg(feature = "media")]
+        let surfaces = self.surfaces.as_deref();
+        #[cfg(not(feature = "media"))]
+        let surfaces = None;
+        let Some(fx) = self.layers.fx.layers_mut() else {
             return out;
         };
         let has_oversized = fx.plan.iter().any(|l| {
@@ -290,7 +285,6 @@ impl LayersTilesGpuFxExt for crate::Renderer {
         if !has_oversized {
             return out;
         }
-        let budget = self.layers.cache_budget;
         // Reserve capacity for resident monolithic hits first so existing onscreen caches never thrash.
         let mut used_bytes = 0u64;
         let mut used_count = 0usize;
@@ -338,17 +332,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
             let grid = if layer_is_plain_tileable(l)
                 && !has_tiled_ancestor(l.parent, &fx.plan, &out.accepted)
                 && !has_scroll_fade_blur_ancestor(l.parent, &fx.plan)
-                && scope_is_tileable(
-                    index,
-                    &fx.plan,
-                    &self.effects,
-                    {
-                        #[cfg(feature = "media")]
-                        { self.surfaces.as_deref() }
-                        #[cfg(not(feature = "media"))]
-                        { None }
-                    },
-                ) {
+                && scope_is_tileable(index, &fx.plan, effects, surfaces) {
                 TileGrid::compute(l.edges, l.vis, tile_size)
             } else {
                 None
@@ -360,6 +344,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
             let has_contents = l.begin + 1 < l.end;
             let rem_bytes = budget.saturating_sub(used_bytes);
             let rem_targets = MAX_RETAINED_TARGETS.saturating_sub(used_count);
+            let allow_inline = has_contents && layer_can_inline_on_resize(l, &fx.plan);
             match evaluate_tile_admission(
                 node,
                 sig,
@@ -370,6 +355,13 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                 rem_bytes,
                 rem_targets,
             ) {
+                TileAdmission::Admit { .. }
+                    if fx.tiled.resize.should_inline(node, grid.layer_size, allow_inline) =>
+                {
+                    if retained_info.iter().any(|r| r.key.node == node) {
+                        out.rejected_nodes.push(node);
+                    }
+                }
                 TileAdmission::Admit {
                     bytes,
                     target_count,
@@ -773,7 +765,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersTilesGpuFxExt {
-    fn plan_tiled_layers(&self, p0: bool, p1: u32, p2: u64) -> TiledFramePlan;
+    fn plan_tiled_layers(&mut self, p0: bool, p1: u32, p2: u64) -> TiledFramePlan;
     fn commit_tiled_layers(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: &[Instance], p3: TiledFramePlan, p4: u64);
     fn rebind_tiled_composites(&mut self, p0: &rune_gpu::Device);
     fn record_tiled_layer_reads(&self, p0: &mut rune_gpu::CommandEncoder);
