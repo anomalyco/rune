@@ -317,6 +317,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return;
         }
         self.paint.spatial.flatten(s);
+        crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
         #[cfg(any(test, feature = "test-helpers"))]
         { self.paint.spatial.full_builds = self.paint.spatial.full_builds.saturating_add(1); }
         let stamp_ok = !build_changed && !self.paint.is_snapshot() && !self.paint.is_masked_snapshot_pass()

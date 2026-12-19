@@ -14,6 +14,7 @@ use rune_staging::Staging;
 use super::*;
 
 pub mod block_hash;
+pub mod chunks;
 mod compressed;
 mod head_control;
 pub mod hooks;
@@ -38,6 +39,8 @@ pub use block_hash::{
     Baseline, DiffOutcome, diff_shadow_with, diff_with_hashes, diff_with_shadow,
     diff_with_shadow_from, same, write_patched_slots,
 };
+#[doc(hidden)]
+pub use chunks::DrawChunkRef;
 #[doc(hidden)]
 pub use compressed::{BlockGpuTexture, BlockImageState};
 pub use compressed::ImageSlotTexture;
@@ -554,115 +557,21 @@ impl Renderer {
         allow_lcd_frame: bool,
         register_hooks: bool,
     ) -> bool {
-        self.uploads.bump_prepare_seq();
-        let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
-        if !arming_pose {
-            self.disarm_pose();
-        }
-        // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
-        if self.pinned.is_none() && !self.pinned_building.is_building() {
-            self.start_pinned(device);
-        }
-        self.take_pinned();
-        self.poll_effect_warm();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.maybe_drop_startup_shader_modules(device);
-        #[cfg(feature = "frame-profile")]
-        super::report_pinned();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel)
-            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0;
-        let _ = self.submit_pending_fills_synchronized();
-        #[cfg(not(target_arch = "wasm32"))]
-        let host_lost = self.is_host_lost_or_terminal_failed();
-        #[cfg(target_arch = "wasm32")]
-        let host_lost = false;
-        let staging = self.uploads.staging(device, queue);
-        let staging_lost = staging.lost() != self.uploads.lost.0;
-        if staging_lost {
-            self.uploads.lost.0 = staging.lost();
-            self.clear_damage_verified_prefix();
-            self.resend_uploads(atlas);
-        }
-        let atlas_work = rune_present::timing::stage::active()
-            && ((0..atlas.page_count()).any(|p| atlas.page_needs_upload(p))
-                || atlas.has_pending_fills()
-                || atlas.page_rows(0) > self.atlas.height()
-                || self.atlas_pages.len() != atlas.overflow_page_count()
-                || self
-                    .atlas_pages
-                    .iter()
-                    .enumerate()
-                    .any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
-                || self.outlines_need_upload(atlas.outlines(), staging_lost));
-        let mut glyph_atlas_stage = if atlas_work {
-            StageGuard::enter(FrameStage::GlyphAtlas)
-        } else {
-            StageGuard::default()
-        };
-        let atlas_structural_gen_before = self.layers.atlas_structural_gen;
-        let bindings_before = self.layers.binding_generation();
-        let prev_atlas_clock = self.uploads.atlas_clock;
-        let atlas_reset = self.uploads.atlas_resets != atlas.resets();
-        if atlas_reset {
-            self.uploads.atlas_resets = atlas.resets();
-            self.uploads.atlas_external_rows.clear();
-        }
-        // Flush CPU-only masks (`COVERAGE_LCD_BGR`), or all Windfoil masks when `cpu_atlas_fills`
-        // is `true`, before page uploads; retain CPU outlines whenever T2T growth copy is off.
-        flush_pre_upload_fills(atlas, self.cpu_atlas_fills);
-        if !self.allow_atlas_t2t_copy { atlas.ensure_cpu_outlines(); }
-        let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
-            self.adopt_windfoil_for_atlas(device, atlas);
-        let pages::GlyphPageSync {
-            atlas_mutated,
-            atlas_overwrote,
-            glyph_dropped_or_replaced,
-            atlas_changed,
-            existing_atlas_changed,
-            pre_pages,
-        } = self.sync_glyph_atlas_pages(
-            device,
-            &staging,
-            atlas,
+        self.uploads.deactivate_chunks();
+        let pages::PreparePreamble {
+            staging,
             staging_lost,
-            retain_cpu,
-            allow_lcd_frame,
-            atlas_mutated,
-            glyph_dropped_or_replaced,
+            unsubmitted_flush,
+            host_lost,
+            atlas_reset,
             atlas_changed,
-        );
-        self.sync_atlas_used_rows(atlas);
-        if !retain_cpu {
-            atlas.release_cpu_pages();
+            atlas_rebound,
+            atlas_structural_gen_before,
+            bindings_before,
+        } = self.prepare_atlas_preamble(device, queue, atlas, retain_cpu, arming_pose, allow_lcd_frame);
+        if atlas_reset {
+            self.uploads.invalidate_chunk_arena();
         }
-        if glyph_dropped_or_replaced {
-            self.layers.prune_stale_glyph_bindings();
-        }
-        let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated = !self.cpu_atlas_fills
-            && atlas.has_pending_fills()
-            && crate::outlines::fill_atlas_hooked(self, device, queue, &staging, atlas);
-        self.sync_atlas_page_epochs(atlas, &pre_pages);
-        // Sample `atlas.global_clock()` strictly AFTER uploads/fills complete so real evictions
-        // trip `atlas_evicted` while pure overflow-page appends keep existing glyph pages intact.
-        let atlas_clock_after = atlas.global_clock();
-        let atlas_evicted = atlas_clock_after != prev_atlas_clock;
-        if atlas_evicted {
-            self.uploads.atlas_clock = atlas_clock_after;
-        }
-        let atlas_rebound = atlas_reset
-            || atlas_evicted
-            || existing_atlas_changed
-            || glyph_dropped_or_replaced
-            || atlas_overwrote
-            || self.layers.binding_generation() != bindings_before;
-        if atlas_rebound {
-            self.layers.bump_atlas_structural_gen();
-        } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
-            self.layers.bump_atlas_content_gen();
-        }
-        Self::release_cpu_outlines(atlas, retain_cpu || self.retains_cpu_outlines());
-        glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
             if unsubmitted_flush { self.rotate_compact_glyphs(); }

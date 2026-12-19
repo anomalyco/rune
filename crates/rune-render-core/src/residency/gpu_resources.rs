@@ -85,6 +85,9 @@ impl Renderer {
 
         let ib = out.kind_mut(GpuResourceKind::InstanceBuffers);
         ib.add(self.instances.buffer().size(), 1);
+        if let Some((alloc, _)) = self.uploads.chunk_buffer_residency() {
+            ib.add(alloc, 1);
+        }
         if let Some(cg) = self.compact_glyphs.active() {
             let (vb_alloc, _, _, _) = cg.buffer_residency();
             ib.add(vb_alloc, 1);

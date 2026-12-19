@@ -854,10 +854,10 @@ impl PaintKeep {
     #[doc(hidden)] pub fn bank_frame_bytes(&self) -> usize { self.bank.frame_bytes() }
     #[doc(hidden)] pub fn last_swapped_from_bank(&self) -> bool { self.swapped_from_bank }
 }
-
 mod bank;
 #[doc(hidden)] pub mod buffers;
 #[doc(hidden)] pub use buffers::PrevHitGeom;
+#[doc(hidden)] pub mod chunks;
 #[doc(hidden)] pub mod close;
 #[doc(hidden)] pub mod copy;
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]

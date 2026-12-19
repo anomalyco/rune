@@ -53,6 +53,23 @@ impl RuntimeCore {
         self.paint.spatial.nodes()
     }
 
+    /// Ordered contiguous content-local draw chunks (`&[]` when disabled, inactive, ineligible, or
+    /// invalidated by an in-place mutation after the last full `build()`).
+    #[inline]
+    #[doc(hidden)] pub fn draw_chunks(&self) -> &[crate::runtime::paint::spatial::DrawChunk] {
+        if !self.paint.spatial.is_chunks_valid_for(self.instances_digest_key()) {
+            return &[];
+        }
+        self.paint.spatial.draw_chunks()
+    }
+
+    /// Whether the latest spatial frame contained `Kind::Layer`, `Kind::LayerEnd`,
+    /// `Kind::BackdropBlur`, or `Kind::Effect`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_layer_effects_in_chunks(&self) -> bool {
+        self.paint.spatial.has_layer_effects_in_chunks
+    }
+
     /// Per-instance `El::mark` values aligned with [`Self::instances`] when `track_marks` is set.
     #[inline(always)]
     #[doc(hidden)] pub fn marks(&self) -> &[u32] {
@@ -106,6 +123,20 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
         self.core().spatial_nodes()
+    }
+
+    /// Ordered contiguous content-local draw chunks (`&[]` when disabled, inactive, ineligible, or
+    /// invalidated by an in-place mutation after the last full `build()`).
+    #[inline]
+    #[doc(hidden)] pub fn draw_chunks(&self) -> &[crate::runtime::paint::spatial::DrawChunk] {
+        self.core().draw_chunks()
+    }
+
+    /// Whether the latest spatial frame contained `Kind::Layer`, `Kind::LayerEnd`,
+    /// `Kind::BackdropBlur`, or `Kind::Effect`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_layer_effects_in_chunks(&self) -> bool {
+        self.core().has_layer_effects_in_chunks()
     }
 
     /// Per-instance `El::mark` values aligned with [`Self::instances`] (`Runtime::marks`).

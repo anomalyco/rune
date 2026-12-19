@@ -612,6 +612,42 @@ pub use self::unfocused::{
     prepare_default_ui_for_upload_inner(gpu, renderer, rt, size, upload_paint, true)
 }
 
+/// Prepares default UI uploads through persistent GPU chunk slices when `rt` produced an eligible
+/// spatial chunk stream (no layers, effects, backdrop blurs, native surfaces, or post-build
+/// in-place patches), falling back to flat `prepare_ui` otherwise.
+#[inline]
+fn prepare_ui_or_chunks(
+    renderer: &mut crate::render::Renderer,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    rt: &mut crate::runtime::RuntimeCore,
+    size: (u32, u32),
+) {
+    let stamp = rt.instances_digest_key();
+    let use_chunks = rt.surfaces.is_empty()
+        && !rt.has_layer_effects_in_chunks()
+        && rt.paint.spatial.is_chunks_valid_for(stamp)
+        && !rt.paint.spatial.nodes().is_empty();
+    if use_chunks {
+        let instances = &rt.instances;
+        let spatial_nodes = rt.paint.spatial.nodes();
+        let chunks = rt.paint.spatial.draw_chunks();
+        let refs: rune_core::SmallVec<crate::render::DrawChunkRef<'_>, 16> = chunks
+            .iter()
+            .map(|c| crate::render::DrawChunkRef {
+                chunk_id: c.chunk_id,
+                revision: c.revision,
+                spatial_id: c.spatial_id,
+                instances: &instances[c.range.clone()],
+            })
+            .collect();
+        renderer.prepare_chunks(device, queue, &mut rt.text.atlas, spatial_nodes, &refs, size);
+    } else {
+        renderer.set_spatial_nodes(rt.spatial_nodes());
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
+    }
+}
 fn prepare_default_ui_for_upload_inner(
     gpu: &crate::render::Gpu,
     renderer: &mut crate::render::Renderer,
@@ -621,7 +657,6 @@ fn prepare_default_ui_for_upload_inner(
     sync_effects: bool,
 ) -> bool {
     renderer.set_fade_stops(rt.fade_stops());
-    renderer.set_spatial_nodes(rt.spatial_nodes());
     if sync_effects {
         crate::frame::host_step::sync_effect_slices(renderer, rt);
     }
@@ -631,8 +666,7 @@ fn prepare_default_ui_for_upload_inner(
         rt.text.atlas.resets(),
         rt.text.atlas.resident_caches.len(),
     );
-    let paint = rt.paint_buffers_mut();
-    renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
+    prepare_ui_or_chunks(renderer, &gpu.device, &gpu.queue, rt, size);
     let invalidated = rt.text.atlas.clock() != before.0
         || rt.text.atlas.outlines.generation() != before.1
         || rt.text.atlas.resets() != before.2

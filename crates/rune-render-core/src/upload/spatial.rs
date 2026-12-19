@@ -345,15 +345,12 @@ impl Renderer {
             .spatial
             .get_or_insert_with(|| Box::new(SpatialUploadState::new()));
         let changed = sp.update(nodes);
-        if let Some(staging) = self.uploads.staging.as_ref() {
-            let bytes = sp.flush(staging, &self.spatial_buf);
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                self.uploads.spatial_write_bytes += bytes as u64;
-            }
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            let _ = bytes;
-        }
+        let written = self
+            .uploads
+            .staging
+            .as_ref()
+            .map_or(0, |staging| sp.flush(staging, &self.spatial_buf));
+        self.uploads.record_spatial_bytes(written as u64);
         if changed {
             self.disarm_damage();
         }
@@ -363,17 +360,14 @@ impl Renderer {
     }
 
     pub(crate) fn flush_spatial_if_needed(&mut self, staging: &Staging) {
-        if let Some(sp) = self.uploads.spatial.as_deref_mut()
-            && sp.has_dirty()
-        {
-            let bytes = sp.flush(staging, &self.spatial_buf);
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                self.uploads.spatial_write_bytes += bytes as u64;
+        let written = self.uploads.spatial.as_deref_mut().map_or(0, |sp| {
+            if sp.has_dirty() {
+                sp.flush(staging, &self.spatial_buf)
+            } else {
+                0
             }
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            let _ = bytes;
-        }
+        });
+        self.uploads.record_spatial_bytes(written as u64);
     }
 }
 

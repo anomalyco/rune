@@ -407,6 +407,9 @@ impl Renderer {
             .saturating_mul(std::mem::size_of::<super::Instance>() as u64)
             .min(inst_alloc);
         ib.add_pinned(inst_alloc, inst_used, 1);
+        if let Some((alloc, used)) = self.uploads.chunk_buffer_residency() {
+            ib.add_pinned(alloc, used, 1);
+        }
         ib.add_pinned(self.globals.size(), self.globals.size(), 1);
         ib.add_pinned(self.spatial_buf.size(), self.spatial_buf.size(), 1);
         if let Some(cq) = self.clear_quad.get() {
