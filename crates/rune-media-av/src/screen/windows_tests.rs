@@ -3,14 +3,15 @@
 #![forbid(unsafe_code)]
 
 use super::windows::{
-    EX_STYLE_APPWINDOW, EX_STYLE_TOOLWINDOW, MAX_CAPTURE_DIM, MONITORINFOF_PRIMARY, ParsedSourceId,
-    WindowCandidate, app_name_from_image_path, bgra_to_opaque_rgba, clamped_frame_crop,
-    decode_utf16_nul, downscale_bgra_to_opaque_rgba, format_display_id, format_display_title,
-    format_window_id, is_access_denied_hresult, is_desktop_class_name, is_device_lost_hresult,
-    is_unsupported_hresult, min_frame_interval_nanos, parse_source_id, rect_dimensions,
-    should_include_window, thumbnail_dimensions,
+    EX_STYLE_APPWINDOW, EX_STYLE_TOOLWINDOW, MAX_CAPTURE_DIM, MAX_RECREATE_FAILURES,
+    MONITORINFOF_PRIMARY, ParsedSourceId, WindowCandidate, allows_shared_texture,
+    app_name_from_image_path, bgra_to_opaque_rgba, clamped_frame_crop, decode_utf16_nul,
+    downscale_bgra_to_opaque_rgba, format_display_id, format_display_title, format_window_id,
+    is_access_denied_hresult, is_desktop_class_name, is_device_lost_hresult,
+    is_unsupported_hresult, min_frame_interval_nanos, parse_source_id, record_recreate_failure,
+    rect_dimensions, should_include_window, thumbnail_dimensions, validate_capture_config,
 };
-use super::{MAX_THUMBNAIL_SIDE, ScreenListOptions};
+use super::{MAX_THUMBNAIL_SIDE, ScreenCaptureConfig, ScreenCaptureError, ScreenListOptions};
 
 fn base_candidate() -> WindowCandidate<'static> {
     WindowCandidate {
@@ -337,4 +338,69 @@ fn windows_wgc_crop_pacing_and_hresult_classification() {
     assert!(is_device_lost_hresult(0x887A_0005_u32 as i32));
     assert!(is_device_lost_hresult(0x887A_0007_u32 as i32));
     assert!(!is_device_lost_hresult(0x8000_4005_u32 as i32));
+}
+
+#[test]
+fn windows_display_capture_rejects_exclude_window_numbers() {
+    let display_dev = ParsedSourceId::DisplayDevice(r"\\.\DISPLAY1".to_owned());
+    let display_handle = ParsedSourceId::DisplayHandle(0x10001);
+    let window = ParsedSourceId::Window(42);
+
+    let default_cfg = ScreenCaptureConfig::new();
+    assert_eq!(validate_capture_config(&display_dev, &default_cfg), Ok(()));
+    assert_eq!(
+        validate_capture_config(&display_handle, &default_cfg),
+        Ok(())
+    );
+    assert_eq!(validate_capture_config(&window, &default_cfg), Ok(()));
+
+    let with_excluded = ScreenCaptureConfig::new().exclude_window_numbers([42, 99]);
+    assert!(matches!(
+        validate_capture_config(&display_dev, &with_excluded),
+        Err(ScreenCaptureError::Unsupported(_))
+    ));
+    assert!(matches!(
+        validate_capture_config(&display_handle, &with_excluded),
+        Err(ScreenCaptureError::Unsupported(_))
+    ));
+    assert_eq!(validate_capture_config(&window, &with_excluded), Ok(()));
+
+    let with_zero = ScreenCaptureConfig::new().exclude_window_number(0);
+    assert!(matches!(
+        validate_capture_config(&display_dev, &with_zero),
+        Err(ScreenCaptureError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn windows_shared_texture_requires_matching_adapter_luid() {
+    assert!(allows_shared_texture(Some((1, 2)), Some((1, 2))));
+    assert!(allows_shared_texture(
+        Some((-1, u32::MAX)),
+        Some((-1, u32::MAX))
+    ));
+    assert!(!allows_shared_texture(Some((1, 2)), Some((1, 3))));
+    assert!(!allows_shared_texture(Some((1, 2)), Some((3, 2))));
+    assert!(!allows_shared_texture(Some((1, 2)), None));
+    assert!(!allows_shared_texture(None, Some((1, 2))));
+    assert!(!allows_shared_texture(None, None));
+}
+
+#[test]
+fn windows_recreate_failure_counter_is_bounded() {
+    let mut failures = 0;
+    for expected in 1..MAX_RECREATE_FAILURES {
+        assert!(!record_recreate_failure(&mut failures));
+        assert_eq!(failures, expected);
+    }
+    assert!(record_recreate_failure(&mut failures));
+    assert_eq!(failures, MAX_RECREATE_FAILURES);
+
+    failures = 0;
+    assert!(!record_recreate_failure(&mut failures));
+    assert_eq!(failures, 1);
+
+    failures = u32::MAX;
+    assert!(record_recreate_failure(&mut failures));
+    assert_eq!(failures, u32::MAX);
 }

@@ -16,18 +16,23 @@
 //!   [`ScreenCaptureError::Unsupported`](super::ScreenCaptureError::Unsupported) prior to Windows
 //!   10 1903). Frames publish GPU-only through
 //!   [`D3d11FrameBridge`](crate::native_surface::windows::D3d11FrameBridge) into
-//!   [`NativeSurface::push_shared`](crate::NativeSurface::push_shared), falling back to a staging
-//!   BGRA copy via [`NativeSurface::push_bytes`](crate::NativeSurface::push_bytes) when shared
-//!   fences are unavailable.
-//! - **Self-exclusion note:** `IGraphicsCaptureItemInterop::CreateForMonitor` does not accept a
+//!   [`NativeSurface::push_shared`](crate::NativeSurface::push_shared) when the capture device
+//!   matches Rune's known presenting adapter LUID, falling back to a staging BGRA copy via
+//!   [`NativeSurface::push_bytes`](crate::NativeSurface::push_bytes) when the adapter LUID is
+//!   unknown or mismatched, or when shared fences are unavailable.
+//! - **Exclusion note:** `IGraphicsCaptureItemInterop::CreateForMonitor` does not accept a
 //!   window exclusion list. To exclude this application's own windows from Windows display
 //!   captures (honoring `ScreenCaptureConfig::exclude_self`), callers must call
 //!   `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` on each of their own windows.
+//!   Display captures with a non-empty `ScreenCaptureConfig::exclude_window_numbers` fail closed
+//!   with [`ScreenCaptureError::Unsupported`].
 //! - `ScreenCaptureConfig::show_cursor` toggles `IGraphicsCaptureSession2::IsCursorCaptureEnabled`
 //!   when supported (Windows 10 2004+), degrading to a no-op on Windows 10 1903.
 //!   `IsBorderRequired` is left at the Windows default.
 
-use super::{ScreenListOptions, clean_string, fit_thumbnail_size};
+use super::{
+    ScreenCaptureConfig, ScreenCaptureError, ScreenListOptions, clean_string, fit_thumbnail_size,
+};
 
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod d3d11;
@@ -366,6 +371,51 @@ pub(in crate::screen) const fn is_device_lost_hresult(hr: i32) -> bool {
         hr,
         HR_DXGI_ERROR_DEVICE_REMOVED | HR_DXGI_ERROR_DEVICE_RESET
     )
+}
+
+/// Maximum consecutive transient `Direct3D11CaptureFramePool::Recreate` failures tolerated before
+/// failing the capture session instead of leaving frames permanently cropped.
+pub(in crate::screen) const MAX_RECREATE_FAILURES: u32 = 3;
+
+/// Validates that `config` can be enforced for the parsed Windows capture target.
+///
+/// `IGraphicsCaptureItemInterop::CreateForMonitor` cannot exclude individual windows, so display
+/// captures fail closed with [`ScreenCaptureError::Unsupported`] when `exclude_window_numbers` is
+/// non-empty instead of silently leaking excluded windows.
+pub(in crate::screen) fn validate_capture_config(
+    parsed: &ParsedSourceId,
+    config: &ScreenCaptureConfig,
+) -> Result<(), ScreenCaptureError> {
+    let is_display = matches!(
+        parsed,
+        ParsedSourceId::DisplayDevice(_) | ParsedSourceId::DisplayHandle(_)
+    );
+    if is_display && !config.exclude_window_numbers.is_empty() {
+        return Err(ScreenCaptureError::Unsupported(
+            "excluding windows via exclude_window_numbers is not supported for Windows display capture"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` only when both Rune's presenting adapter LUID and the capture device's actual
+/// adapter LUID are known and equal, making cross-API shared-texture delivery safe.
+pub(in crate::screen) const fn allows_shared_texture(
+    expected_luid: Option<(i32, u32)>,
+    actual_luid: Option<(i32, u32)>,
+) -> bool {
+    match (expected_luid, actual_luid) {
+        (Some((eh, el)), Some((ah, al))) => eh == ah && el == al,
+        _ => false,
+    }
+}
+
+/// Increments `consecutive_failures` (saturating) and returns `true` once it reaches
+/// [`MAX_RECREATE_FAILURES`].
+pub(in crate::screen) const fn record_recreate_failure(consecutive_failures: &mut u32) -> bool {
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    *consecutive_failures >= MAX_RECREATE_FAILURES
 }
 
 /// Decodes a UTF-16 slice up to its first NUL code unit.

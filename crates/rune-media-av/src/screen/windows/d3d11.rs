@@ -147,10 +147,19 @@ pub(super) enum FrameSink {
 }
 
 impl FrameSink {
-    pub(super) fn new(device: &ID3D11Device) -> Self {
+    pub(super) fn new(device: &ID3D11Device, allow_shared: bool) -> Self {
+        if !allow_shared {
+            return Self::Staging(StagingReader::new());
+        }
         match D3d11FrameBridge::new(device) {
             Ok(bridge) => Self::Shared(bridge),
             Err(_) => Self::Staging(StagingReader::new()),
+        }
+    }
+
+    pub(super) fn switch_to_staging(&mut self) {
+        if matches!(self, Self::Shared(_)) {
+            *self = Self::Staging(StagingReader::new());
         }
     }
 
@@ -253,25 +262,44 @@ fn create_default_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), 
     Err(map_wgc_error("create D3D11 capture device", last_err))
 }
 
-/// Creates a D3D11 capture device pinned to Rune's presenting adapter LUID when known, or on the
-/// default hardware/WARP adapter otherwise.
-pub(super) fn create_capture_d3d11()
--> Result<(ID3D11Device, ID3D11DeviceContext, bool, u64), ScreenCaptureError> {
+/// Newly created D3D11 capture device along with its expected/actual presenting adapter LUIDs.
+pub(super) struct CaptureDevice {
+    pub(super) device: ID3D11Device,
+    pub(super) context: ID3D11DeviceContext,
+    pub(super) expected_luid: Option<(i32, u32)>,
+    pub(super) actual_luid: Option<(i32, u32)>,
+    pub(super) generation: u64,
+}
+
+/// Creates a D3D11 capture device pinned to Rune's presenting adapter LUID when known, or falls
+/// back to the default hardware/WARP adapter with `actual_luid: None` (forcing CPU staging) when
+/// the LUID is unknown, stale, or fails device creation.
+pub(super) fn create_capture_d3d11() -> Result<CaptureDevice, ScreenCaptureError> {
     let generation = device_generation();
-    if let Some((high, low)) = adapter_luid() {
+    let expected_luid = adapter_luid();
+    if let Some((high, low)) = expected_luid {
         let luid = LUID {
             LowPart: low,
             HighPart: high,
         };
-        let d3d11 = rune_gpu::d3d11_interop::create_d3d11_device_for_luid(luid, false, true)
-            .map_err(|msg| ScreenCaptureError::Backend(format!("create D3D11 device: {msg}")))?;
-        let context = d3d11
-            .context
-            .cast::<ID3D11DeviceContext>()
-            .map_err(|hr| map_wgc_error("query ID3D11DeviceContext", hr))?;
-        Ok((d3d11.device, context, true, generation))
-    } else {
-        let (device, context) = create_default_d3d11_device()?;
-        Ok((device, context, false, generation))
+        if let Ok(d3d11) = rune_gpu::d3d11_interop::create_d3d11_device_for_luid(luid, false, true)
+            && let Ok(context) = d3d11.context.cast::<ID3D11DeviceContext>()
+        {
+            return Ok(CaptureDevice {
+                device: d3d11.device,
+                context,
+                expected_luid,
+                actual_luid: Some((d3d11.luid.HighPart, d3d11.luid.LowPart)),
+                generation,
+            });
+        }
     }
+    let (device, context) = create_default_d3d11_device()?;
+    Ok(CaptureDevice {
+        device,
+        context,
+        expected_luid,
+        actual_luid: None,
+        generation,
+    })
 }

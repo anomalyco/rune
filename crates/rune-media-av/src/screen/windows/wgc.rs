@@ -11,7 +11,7 @@
 use super::super::{
     ActiveBackend, CaptureState, ScreenCaptureConfig, ScreenCaptureError, ScreenTarget,
 };
-use super::d3d11::{FrameSink, create_capture_d3d11, device_is_removed};
+use super::d3d11::{CaptureDevice, FrameSink, create_capture_d3d11, device_is_removed};
 use super::enumerate::{find_monitor, find_window};
 use super::winrt::{
     self, AgileTypedEventHandler, EventRegistrationToken, IDirect3D11CaptureFrame,
@@ -19,12 +19,13 @@ use super::winrt::{
     IID_HANDLER_FRAME_ARRIVED, IID_HANDLER_ITEM_CLOSED, SizeInt32,
 };
 use super::{
-    MAX_CAPTURE_DIM, ParsedSourceId, clamped_frame_crop, is_access_denied_hresult,
-    is_device_lost_hresult, is_unsupported_hresult, min_frame_interval_nanos, parse_source_id,
+    MAX_CAPTURE_DIM, ParsedSourceId, allows_shared_texture, clamped_frame_crop,
+    is_access_denied_hresult, is_device_lost_hresult, is_unsupported_hresult,
+    min_frame_interval_nanos, parse_source_id, record_recreate_failure, validate_capture_config,
 };
 use crate::audio::wasapi::OwnedEvent;
 use crate::native_surface::NativeSurface;
-use crate::native_surface::windows::device_generation;
+use crate::native_surface::windows::{adapter_luid, device_generation};
 use crate::win_com::{ComPtr, DxWrapper, HResult, hr_message};
 use rune_core::com::IUnknown;
 use rune_gpu::win_com::{
@@ -129,8 +130,9 @@ struct ActiveCapture {
     context: ID3D11DeviceContext,
     device: ID3D11Device,
     pool_size: SizeInt32,
-    pinned_to_adapter: bool,
+    pinned_luid: Option<(i32, u32)>,
     initial_gen: u64,
+    recreate_failures: u32,
     frame_id: u64,
 }
 
@@ -213,8 +215,16 @@ fn setup_capture(
             "Windows Graphics Capture is not supported on this system".into(),
         ));
     }
-    let (device, context, pinned_to_adapter, initial_gen) = create_capture_d3d11()?;
-    let sink = FrameSink::new(&device);
+    let CaptureDevice {
+        device,
+        context,
+        expected_luid,
+        actual_luid,
+        generation: initial_gen,
+    } = create_capture_d3d11()?;
+    let allow_shared = allows_shared_texture(expected_luid, actual_luid);
+    let pinned_luid = actual_luid.filter(|_| allow_shared);
+    let sink = FrameSink::new(&device, allow_shared);
     let dxgi_device: IDXGIDevice = device
         .cast()
         .map_err(|hr| map_wgc_error("query IDXGIDevice", hr))?;
@@ -301,8 +311,9 @@ fn setup_capture(
         context,
         device,
         pool_size,
-        pinned_to_adapter,
+        pinned_luid,
         initial_gen,
+        recreate_failures: 0,
         frame_id: 1,
     })
 }
@@ -365,7 +376,10 @@ impl ActiveCapture {
                     FRAME_POOL_BUFFERS,
                     next_size,
                 ) {
-                    Ok(()) => self.pool_size = next_size,
+                    Ok(()) => {
+                        self.pool_size = next_size;
+                        self.recreate_failures = 0;
+                    }
                     Err(hr)
                         if hr.0 == winrt::RO_E_CLOSED
                             || is_device_lost_hresult(hr.0)
@@ -373,8 +387,14 @@ impl ActiveCapture {
                     {
                         return Err(map_runtime_hr("recreate capture frame pool", hr));
                     }
-                    Err(_) => {}
+                    Err(hr) => {
+                        if record_recreate_failure(&mut self.recreate_failures) {
+                            return Err(map_runtime_hr("recreate capture frame pool", hr));
+                        }
+                    }
                 }
+            } else {
+                self.recreate_failures = 0;
             }
         }
         Ok(pushed)
@@ -423,18 +443,25 @@ fn run_worker(
             );
             break;
         }
-        if capture.pinned_to_adapter
-            && device_generation() != capture.initial_gen
-            && device_is_removed(&capture.device)
-        {
-            fail_if_open(
-                &notify,
-                &state,
-                ScreenCaptureError::Backend(
-                    "graphics device was lost during screen capture".into(),
-                ),
-            );
-            break;
+        if let Some(pinned_luid) = capture.pinned_luid {
+            let current_gen = device_generation();
+            if current_gen != capture.initial_gen {
+                if device_is_removed(&capture.device) {
+                    fail_if_open(
+                        &notify,
+                        &state,
+                        ScreenCaptureError::Backend(
+                            "graphics device was lost during screen capture".into(),
+                        ),
+                    );
+                    break;
+                }
+                capture.initial_gen = current_gen;
+                if !allows_shared_texture(adapter_luid(), Some(pinned_luid)) {
+                    capture.sink.switch_to_staging();
+                    capture.pinned_luid = None;
+                }
+            }
         }
         if notify.frame_arrived.swap(false, Ordering::AcqRel)
             && let Err(err) = capture.drain_frames()
@@ -493,6 +520,7 @@ pub(in crate::screen) fn start(
         }
     };
     let parsed = parse_source_id(&source_id).ok_or_else(|| not_found(&source_id))?;
+    validate_capture_config(&parsed, config)?;
     let wake_event = OwnedEvent::create(false, false).map_err(|hr| {
         ScreenCaptureError::Backend(format!("create capture event: {}", hr_message(hr)))
     })?;

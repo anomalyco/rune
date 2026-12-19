@@ -33,7 +33,8 @@
 //!   BGRA fallback). Because `IGraphicsCaptureItemInterop::CreateForMonitor` does not accept a
 //!   window exclusion list, excluding this app's own windows on Windows display capture requires
 //!   callers to call `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` on their own
-//!   windows.
+//!   windows, and passing a non-empty [`ScreenCaptureConfig::exclude_window_numbers`] for a
+//!   Windows display target fails closed with [`ScreenCaptureError::Unsupported`].
 //! - **Linux / iOS / Android / disabled features:** [`MediaPermission::Restricted`],
 //!   empty source list, and [`ScreenCaptureError::Unsupported`] (the Linux Wayland portal/PipeWire
 //!   backend follows in a separate PR).
@@ -384,7 +385,9 @@ impl ScreenCapture {
     /// picker, [`is_active`](Self::is_active) becomes `false` and [`last_error`](Self::last_error)
     /// holds the cause. On Windows, `exclude_self` for display captures requires callers to call
     /// `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` on their own windows because
-    /// `IGraphicsCaptureItemInterop::CreateForMonitor` does not take an exclusion list.
+    /// `IGraphicsCaptureItemInterop::CreateForMonitor` does not take an exclusion list, and a
+    /// non-empty [`ScreenCaptureConfig::exclude_window_numbers`] on a display target fails closed
+    /// with [`ScreenCaptureError::Unsupported`] rather than silently capturing excluded windows.
     pub fn start(
         target: ScreenTarget,
         config: ScreenCaptureConfig,

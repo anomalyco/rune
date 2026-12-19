@@ -285,7 +285,7 @@ fn capture_thumbnail(source_id: &str, max_size: u32) -> Option<Pixels> {
     }
 }
 
-pub(super) fn thumbnail(source_id: &str, max_size: u32, callback: ThumbnailCallback) {
+pub(in crate::screen) fn thumbnail(source_id: &str, max_size: u32, callback: ThumbnailCallback) {
     let owned_id = source_id.to_owned();
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(callback)));
     let worker_slot = std::sync::Arc::clone(&slot);

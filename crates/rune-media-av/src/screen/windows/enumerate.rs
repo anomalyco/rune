@@ -396,7 +396,7 @@ fn collect_sources(options: &ScreenListOptions) -> Vec<ScreenSourceInfo> {
     normalize_sources(out, Some(options))
 }
 
-pub(super) fn list(options: ScreenListOptions, callback: ListCallback) {
+pub(in crate::screen) fn list(options: ScreenListOptions, callback: ListCallback) {
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(callback)));
     let worker_slot = std::sync::Arc::clone(&slot);
     let spawned = std::thread::Builder::new()
