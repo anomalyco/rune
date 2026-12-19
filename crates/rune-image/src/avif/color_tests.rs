@@ -1,11 +1,13 @@
 use crate::ColorGamut;
-use crate::color_info::{PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, pq_inv_eotf};
+use crate::color_info::{
+    DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, pq_inv_eotf,
+};
 
 use super::color::{
     CICP_CP_BT709, CICP_CP_BT2020, CICP_CP_DISPLAY_P3, CICP_TC_BT601, CICP_TC_BT709,
     CICP_TC_BT2020_10, CICP_TC_BT2020_12, CICP_TC_HLG, CICP_TC_LINEAR, CICP_TC_PQ, CICP_TC_SRGB,
     CICP_UNSPECIFIED, ColorAction, ColorTransform, NclxColor, TransferKind,
-    parse_av1_seq_hdr_color, resolve_cicp, tone_map_edr_to_sdr,
+    parse_av1_seq_hdr_color, resolve_cicp, tone_map_edr_to_sdr, tone_map_edr_to_sdr_at_peak,
 };
 
 struct BitWriter {
@@ -359,25 +361,19 @@ fn cicp_routing_uses_cicp_gamut_and_preserves_srgb_fast_path() {
         full_range: full,
     };
 
-    // sRGB and unspecified stay on the zero-extra-work fast path.
+    // sRGB (13) and unspecified (2) stay on the zero-extra-work fast path.
     assert_eq!(
         make(CICP_CP_BT709, CICP_TC_SRGB, 6, true).action(),
         ColorAction::SrgbFastPath
     );
     assert_eq!(
-        make(CICP_CP_BT709, CICP_TC_BT709, 1, false).action(),
+        make(CICP_CP_BT709, CICP_UNSPECIFIED, 6, true).action(),
         ColorAction::SrgbFastPath
     );
     assert_eq!(NclxColor::UNSPECIFIED.action(), ColorAction::SrgbFastPath);
 
-    // Display P3 and BT.2020 SDR transfers route to PreserveGamut (matching `icc::cicp_gamut`).
-    for tc in [
-        CICP_TC_SRGB,
-        CICP_TC_BT709,
-        CICP_TC_BT601,
-        CICP_TC_BT2020_10,
-        CICP_TC_BT2020_12,
-    ] {
+    // Display P3 and BT.2020 with sRGB (13) or unspecified (2) transfer route to PreserveGamut.
+    for tc in [CICP_TC_SRGB, CICP_UNSPECIFIED] {
         assert_eq!(
             make(CICP_CP_DISPLAY_P3, tc, 6, false).action(),
             ColorAction::PreserveGamut(ColorGamut::DisplayP3),
@@ -388,6 +384,29 @@ fn cicp_routing_uses_cicp_gamut_and_preserves_srgb_fast_path() {
             ColorAction::PreserveGamut(ColorGamut::Bt2020),
             "BT.2020 tc={tc}"
         );
+    }
+
+    // BT.709/BT.601/BT.2020-10/BT.2020-12 (1/6/14/15) normalize transfer to sRGB while keeping
+    // the SDR primaries as the output ColorGamut.
+    for tc in [
+        CICP_TC_BT709,
+        CICP_TC_BT601,
+        CICP_TC_BT2020_10,
+        CICP_TC_BT2020_12,
+    ] {
+        for (cp, gamut) in [
+            (CICP_CP_BT709, ColorGamut::Srgb),
+            (CICP_CP_DISPLAY_P3, ColorGamut::DisplayP3),
+            (CICP_CP_BT2020, ColorGamut::Bt2020),
+        ] {
+            let n = make(cp, tc, 1, false);
+            assert_eq!(n.sdr_gamut(), None, "cp={cp} tc={tc}");
+            let ColorAction::Transform(tf) = n.action() else {
+                panic!("expected Transform for cp={cp} tc={tc}");
+            };
+            assert_eq!(tf, ColorTransform::new(gamut, TransferKind::Bt709));
+            assert_eq!(tf.output_gamut(), gamut, "cp={cp} tc={tc}");
+        }
     }
     assert!(
         make(CICP_CP_DISPLAY_P3, CICP_TC_SRGB, 6, true).is_preserved_srgb_transfer_wide_gamut()
@@ -467,8 +486,52 @@ fn apply_rgba8_preserves_sdr_wide_gamut_and_srgb_pixels() {
 }
 
 #[test]
+fn bt709_transfer_normalizes_to_srgb_and_preserves_gamut() {
+    let tf = ColorTransform::new(ColorGamut::Srgb, TransferKind::Bt709);
+    // BT.709 0.5 -> linear ~0.2596 -> sRGB ~139 (not raw 128).
+    assert_eq!(tf.map_rgb_to_srgb_u8([0.5; 3]), [139, 139, 139]);
+    for (sig, want) in [(0.0f32, 0u8), (0.05, 27), (0.081, 36), (0.25, 79), (0.5, 139), (0.75, 198), (1.0, 255)] {
+        assert_eq!(tf.map_mono_to_srgb_u8(sig), want, "bt709 sig={sig}");
+    }
+    for (cp, tc, want_gamut) in [
+        (CICP_CP_BT709, CICP_TC_BT709, ColorGamut::Srgb),
+        (CICP_CP_BT709, CICP_TC_BT601, ColorGamut::Srgb),
+        (CICP_CP_DISPLAY_P3, CICP_TC_BT709, ColorGamut::DisplayP3),
+        (CICP_CP_BT2020, CICP_TC_BT2020_10, ColorGamut::Bt2020),
+        (CICP_CP_BT2020, CICP_TC_BT2020_12, ColorGamut::Bt2020),
+    ] {
+        let n = NclxColor { color_primaries: cp, transfer_characteristics: tc, matrix_coefficients: 1, full_range: false };
+        let mut px = [127u8, 128, 0, 200];
+        assert_eq!(n.apply_rgba8(&mut px), want_gamut, "cp={cp} tc={tc}");
+        assert_eq!(px, [139, 140, 0, 200], "cp={cp} tc={tc}");
+    }
+}
+
+#[test]
+fn premultiplied_float_transform_unpremultiplies_before_encoding() {
+    let linear = ColorTransform::new(ColorGamut::Srgb, TransferKind::Linear);
+    assert_eq!(linear.map_premul_f32_to_rgba8([0.25; 3], 0.5), [188, 188, 188, 128]);
+    assert_eq!(linear.map_premul_mono_with_alpha_u8(0.25, 0.5, 128), [188, 188, 188, 128]);
+    for bad_a in [0.0f32, -0.5, f32::NAN, 0.001] {
+        assert_eq!(linear.map_premul_f32_to_rgba8([0.5; 3], bad_a), [0, 0, 0, 0], "alpha={bad_a}");
+    }
+    assert_eq!(linear.map_premul_mono_with_alpha_u8(0.5, 0.0, 0), [0, 0, 0, 0]);
+    assert_eq!(linear.map_premul_f32_to_rgba8([0.8, -0.2, f32::NAN], 0.25), [255, 0, 0, 64]);
+    for transfer in [TransferKind::Pq, TransferKind::Hlg, TransferKind::Bt709] {
+        let tf = ColorTransform::new(ColorGamut::Srgb, transfer);
+        let [r, g, b] = tf.map_rgb_to_srgb_u8([0.5; 3]);
+        assert_eq!(tf.map_premul_f32_to_rgba8([0.25; 3], 0.5), [r, g, b, 128], "{transfer:?}");
+    }
+}
+
+#[test]
 fn pq_and_hlg_tone_mapping_is_monotonic_accurate_and_clamps_non_finite() {
-    for transfer in [TransferKind::Pq, TransferKind::Hlg, TransferKind::Linear] {
+    for transfer in [
+        TransferKind::Bt709,
+        TransferKind::Pq,
+        TransferKind::Hlg,
+        TransferKind::Linear,
+    ] {
         for gamut in [ColorGamut::Srgb, ColorGamut::DisplayP3, ColorGamut::Bt2020] {
             let tf = ColorTransform::new(gamut, transfer);
             let mut prev = 0u8;
@@ -517,9 +580,40 @@ fn pq_and_hlg_tone_mapping_is_monotonic_accurate_and_clamps_non_finite() {
         "expected PQ 203 nits ({mapped_203}) >> raw ({raw_203})"
     );
 
+    // Concrete BT.2390 (1000 cd/m² peak) reference luminance anchors for PQ and HLG.
+    for (nits, want, tol) in [
+        (0.0f32, 0u8, 0u8), (1.0, 15, 1), (10.0, 63, 1), (50.0, 136, 1), (100.0, 186, 1),
+        (203.0, 229, 1), (500.0, 253, 1), (1000.0, 255, 0), (4000.0, 255, 0), (10_000.0, 255, 0),
+    ] {
+        let got = pq_tf.map_mono_to_srgb_u8(pq_inv_eotf(nits / PQ_PEAK_NITS));
+        assert!(got.abs_diff(want) <= tol, "PQ {nits} nits: got {got}, want {want}");
+    }
+
     // 75% HLG matches PQ 203 cd/m² diffuse white under the BT.2100 1000 cd/m² OOTF.
     let hlg_tf = ColorTransform::new(ColorGamut::Bt2020, TransferKind::Hlg);
     assert!(hlg_tf.map_mono_to_srgb_u8(0.75).abs_diff(mapped_203) <= 2);
+    for (sig, want, tol) in [(0.0f32, 0u8, 0u8), (0.25, 61, 1), (0.5, 137, 1), (0.75, 229, 1), (0.9, 253, 1), (1.0, 255, 0)] {
+        let got = hlg_tf.map_mono_to_srgb_u8(sig);
+        assert!(got.abs_diff(want) <= tol, "HLG {sig}: got {got}, want {want}");
+    }
+
+    // Equal-peak (content_peak == SDR_REFERENCE_WHITE_NITS, ks == 1.0) avoids division by zero,
+    // passes [0, 1] EDR through unattenuated, and clamps > 1.0 to 1.0.
+    for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+        let eq = tone_map_edr_to_sdr_at_peak([v; 3], SDR_REFERENCE_WHITE_NITS);
+        assert!((eq[0] - v).abs() < 1e-4, "equal-peak {v}: {eq:?}");
+        assert_eq!(eq, tone_map_edr_to_sdr_at_peak([v; 3], 100.0));
+    }
+    for v in [2.0f32, 10.0, f32::INFINITY] {
+        assert_eq!(tone_map_edr_to_sdr_at_peak([v; 3], SDR_REFERENCE_WHITE_NITS), [1.0; 3], "v={v}");
+    }
+    assert_eq!(tone_map_edr_to_sdr_at_peak([2.0, 10.0, f32::INFINITY], SDR_REFERENCE_WHITE_NITS), [0.0, 0.0, 1.0]);
+    assert_eq!(tone_map_edr_to_sdr_at_peak([-1.0, f32::NAN, 0.0], SDR_REFERENCE_WHITE_NITS), [0.0; 3]);
+    let default_ref = tone_map_edr_to_sdr_at_peak([2.0; 3], DEFAULT_HDR_PEAK_NITS);
+    for bad_peak in [0.0f32, -50.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(tone_map_edr_to_sdr_at_peak([2.0; 3], bad_peak), default_ref, "peak={bad_peak}");
+    }
+    assert_eq!(tone_map_edr_to_sdr_at_peak([2.0; 3], 20_000.0), tone_map_edr_to_sdr_at_peak([2.0; 3], PQ_PEAK_NITS));
 
     // 10-bit PQ codes 393 and 395 both round to 8-bit 98, yet remain distinct before quantization.
     assert_eq!((393u32 * 255 + 511) / 1023, (395u32 * 255 + 511) / 1023);
@@ -647,6 +741,40 @@ fn nclx_colr_box_parsing_handles_valid_truncated_and_non_nclx() {
             "bad={bad:?}"
         );
     }
+
+    // Valid 64-bit largesize colr box parses; zero-sized nested, truncated, < 16, or oversized
+    // largesize colr boxes are rejected cleanly.
+    let build_raw_colr = |raw_colr: &[u8]| -> Vec<u8> {
+        let bx = |k: &[u8; 4], b: &[u8]| [((8 + b.len()) as u32).to_be_bytes().as_slice(), k, b].concat();
+        let fb = |k: &[u8; 4], v: u8, b: &[u8]| bx(k, &[[v, 0, 0, 0].as_slice(), b].concat());
+        let ftyp = bx(b"ftyp", b"avif\0\0\0\0mif1avif");
+        let av1 = super::tests::seq_hdr_reduced(16, 16, false, false);
+        let infe = fb(b"infe", 2, &[&[0u8, 1, 0, 0][..], b"av01", &[0]].concat());
+        let ipco = bx(b"ipco", &[fb(b"ispe", 0, &[0, 0, 0, 16, 0, 0, 0, 16]).as_slice(), raw_colr].concat());
+        let ipma = fb(b"ipma", 0, &[0, 0, 0, 2, 0, 1, 1, 1, 0, 1, 1, 2]);
+        let iloc = |off: u32| fb(b"iloc", 0, &[[0x44, 0, 0, 1, 0, 1, 0, 0, 0, 1].as_slice(), &off.to_be_bytes(), &(av1.len() as u32).to_be_bytes()].concat());
+        let mut body = [fb(b"pitm", 0, &[0, 1]), fb(b"iinf", 0, &[[0u8, 1].as_slice(), &infe].concat()), bx(b"iprp", &[ipco, ipma].concat()), iloc(0)].concat();
+        let off = (ftyp.len() + 12 + body.len() + 8) as u32;
+        let n = body.len() - iloc(0).len();
+        body.truncate(n);
+        body.extend_from_slice(&iloc(off));
+        [ftyp, fb(b"meta", 0, &body), bx(b"mdat", &av1)].concat()
+    };
+    let large = |sz: u64, body: &[u8]| [1u32.to_be_bytes().as_slice(), b"colr", &sz.to_be_bytes(), body].concat();
+    assert_eq!(parse_and_validate_avif(&build_raw_colr(&large((16 + p3_nclx.len()) as u64, &p3_nclx))).unwrap().nclx().map(|n| n.color_primaries), Some(12));
+    let extra = [p3_nclx.as_slice(), &[0]].concat();
+    for bad_box in [
+        [0u32.to_be_bytes().as_slice(), b"colr", &p3_nclx].concat(),
+        [1u32.to_be_bytes().as_slice(), b"colr", &[0, 0, 0, 0]].concat(),
+        large(0, &[]),
+        large(15, &[]),
+        large(16, &[]),
+        large((16 + p3_nclx.len() + 1) as u64, &p3_nclx),
+        large((16 + extra.len()) as u64, &extra),
+        large(u64::MAX, &p3_nclx),
+    ] {
+        assert!(parse_and_validate_avif(&build_raw_colr(&bad_box)).is_err(), "bad_box len={}", bad_box.len());
+    }
 }
 
 #[cfg(all(
@@ -709,13 +837,66 @@ fn avif_nclx_tags_wide_gamut_converts_srgb_and_tonemaps_pq_end_to_end() {
         "nclx sRGB",
     );
 
-    // BT.2020 PQ nclx tone-maps to SDR sRGB instead of leaving raw PQ code values intact.
+    // BT.2020 PQ nclx tone-maps through our explicit BT.2390 reference instead of leaving raw PQ
+    // code values intact (envelope accounts for pre-quantization YCbCr rounding in `base_pixels`).
     let pq_avif = inject_colr_into_hello_avif(&untagged, b"nclx", &[0, 9, 0, 16, 0, 6, 0x80]);
     assert_eq!(crate::decode(&pq_avif).unwrap().gamut, ColorGamut::Srgb);
     let (_, _, pq_pixels) = super::rgba(&pq_avif).unwrap();
     assert_eq!(pq_pixels.len(), base_pixels.len());
     assert!(pq_pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
-    assert_ne!(pq_pixels, base_pixels);
+    let pq_tf = ColorTransform::new(ColorGamut::Bt2020, TransferKind::Pq);
+    let eps: f32 = if cfg!(target_vendor = "apple") { 2.0 } else { 1.0 };
+    let mut max_diff = 0u8;
+    let mut sum_base_luma = 0u64;
+    let mut sum_pq_luma = 0u64;
+    for (idx, (bpx, ppx)) in base_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(pq_pixels.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let mut lo = [255u8; 3];
+        let mut hi = [0u8; 3];
+        for dr in [-eps, eps] {
+            for dg in [-eps, eps] {
+                for db in [-eps, eps] {
+                    let mapped = pq_tf.map_rgb_to_srgb_u8([
+                        (f32::from(bpx[0]) + dr) / 255.0,
+                        (f32::from(bpx[1]) + dg) / 255.0,
+                        (f32::from(bpx[2]) + db) / 255.0,
+                    ]);
+                    for c in 0..3 {
+                        lo[c] = lo[c].min(mapped[c]);
+                        hi[c] = hi[c].max(mapped[c]);
+                    }
+                }
+            }
+        }
+        for c in 0..3 {
+            let min_c = lo[c].saturating_sub(1);
+            let max_c = hi[c].saturating_add(1);
+            assert!(
+                ppx[c] >= min_c && ppx[c] <= max_c,
+                "nclx BT.2020 PQ pixel {idx} ch {c}: got {}, want {min_c}..={max_c} (base {bpx:?})",
+                ppx[c]
+            );
+            max_diff = max_diff.max(ppx[c].abs_diff(bpx[c]));
+        }
+        let luma = |px: &[u8; 4]| {
+            u64::from(px[0]) * 2126 + u64::from(px[1]) * 7152 + u64::from(px[2]) * 722
+        };
+        sum_base_luma += luma(bpx);
+        sum_pq_luma += luma(ppx);
+    }
+    assert!(max_diff >= 16, "expected concrete PQ shift, max_diff={max_diff}");
+    assert_ne!(sum_pq_luma, sum_base_luma);
+
+    // Display P3 + BT.709 (1) normalizes transfer to sRGB while preserving Display P3 gamut.
+    let p3_709 = inject_colr_into_hello_avif(&untagged, b"nclx", &[0, 12, 0, 1, 0, 6, 0x80]);
+    assert_eq!(crate::decode(&p3_709).unwrap().gamut, ColorGamut::DisplayP3);
+    let (_, _, p3_709_srgb) = super::rgba(&p3_709).unwrap();
+    assert_ne!(p3_709_srgb, p3_srgb);
 
     // Embedded ICC takes precedence over `colr` `nclx` (MIAF/AVIF precedence).
     #[cfg(feature = "icc")]

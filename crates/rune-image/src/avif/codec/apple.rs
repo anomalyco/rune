@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
-use super::super::color::NclxColor;
+use super::super::color::{ColorTransform, NclxColor};
 use super::super::limits::too_large;
 use super::super::{checked_rgba_bytes_with, unpremultiply_row};
 use super::{DecodedAvif, codec_unavailable, invalid};
@@ -23,6 +23,10 @@ use rune_objc::{
 
 /// `kCGImageAlphaPremultipliedLast` (`1`) | `kCGBitmapByteOrder32Big` (`4 << 12`) -> `[R, G, B, A]`.
 const BITMAP_INFO_RGBA8_PREMUL: u32 = 1 | (4 << 12);
+/// `kCGImageAlphaPremultipliedLast` (`1`) | `kCGBitmapFloatComponents` (`1 << 8`) |
+/// `kCGBitmapByteOrder32Host` (`4 << 12` big-endian, `2 << 12` little-endian) -> `[f32; 4]`.
+const BITMAP_INFO_RGBAF32_PREMUL: u32 =
+    1 | (1 << 8) | if cfg!(target_endian = "big") { 4 << 12 } else { 2 << 12 };
 /// `kCGBlendModeCopy` from `CoreGraphics/CGContext.h`.
 const K_CG_BLEND_MODE_COPY: i32 = 17;
 /// `CGImageAlphaInfo` opaque variants from `CoreGraphics/CGImage.h`.
@@ -158,29 +162,43 @@ struct CgContext(NonNull<c_void>);
 
 impl CgContext {
     /// # Safety
-    /// `data` must point to at least `height * bytes_per_row` writable, unaliased bytes for the
-    /// entire lifetime of the returned `CgContext`.
-    unsafe fn bitmap_rgba8(
+    /// `data` must point to at least `height * bytes_per_row` writable, unaliased bytes (aligned
+    /// to `bits_per_component / 8`) for the entire lifetime of the returned `CgContext`.
+    unsafe fn bitmap(
         data: *mut c_void,
         width: usize,
         height: usize,
+        bits_per_component: usize,
         bytes_per_row: usize,
         space: &CgColorSpace,
+        bitmap_info: u32,
     ) -> Option<Self> {
-        // SAFETY: Caller guarantees `data` backs `height * bytes_per_row` writable bytes for the
-        // context's lifetime, and `space` is a live `CGColorSpaceRef`.
+        // SAFETY: Caller guarantees `data` backs `height * bytes_per_row` writable, properly
+        // aligned bytes for the context's lifetime, and `space` is a live `CGColorSpaceRef`.
         let raw = unsafe {
             CGBitmapContextCreate(
                 data,
                 width,
                 height,
-                8,
+                bits_per_component,
                 bytes_per_row,
                 space.as_ptr(),
-                BITMAP_INFO_RGBA8_PREMUL,
+                bitmap_info,
             )
         };
         NonNull::new(raw.cast_mut()).map(Self)
+    }
+
+    fn draw_image(&self, width: usize, height: usize, image: &CgImage) {
+        let rect = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width as CGFloat, height as CGFloat),
+        );
+        // SAFETY: `self.0` is a live `CGBitmapContext` and `image` is a live `CGImageRef`.
+        unsafe {
+            CGContextSetBlendMode(self.as_ptr(), K_CG_BLEND_MODE_COPY);
+            CGContextDrawImage(self.as_ptr(), rect, image.as_ptr());
+        }
     }
 
     fn as_ptr(&self) -> *const c_void {
@@ -240,13 +258,16 @@ fn cf_u32(dict: &CFDictionary, key: *const CFString) -> Option<u32> {
 ///
 /// `CGImageSourceCreateImageAtIndex` returns raw un-oriented coded pixels, so
 /// `orientation_applied` is always `false` and the caller applies `irot`/`imir` in `ipma` order.
-/// When `retag_raw_rgb` is `true` (embedded ICC or preserved sRGB-transfer Display P3/BT.2020),
-/// 3-component RGB images are re-tagged as sRGB so ColorSync leaves raw code values intact for
-/// `avif::decode_rgba_inner` to classify or convert once.
+/// When `retag_raw_rgb` is `true` (embedded ICC, preserved sRGB-transfer Display P3/BT.2020, or
+/// an explicit `transform` for PQ/HLG/linear/BT.709), 3-component RGB images are re-tagged as
+/// sRGB so ColorSync leaves raw code values intact. When `transform` is `Some`, samples are drawn
+/// into a 32-bit float RGBA context (when within `limits.max_alloc()`), unpremultiplied in float,
+/// and passed through the shared `ColorTransform` before 8-bit quantization.
 pub(super) fn decode_avif(
     bytes: &[u8],
     limits: ImageLimits,
     retag_raw_rgb: bool,
+    transform: Option<ColorTransform>,
 ) -> Result<DecodedAvif, ImageError> {
     if bytes.is_empty() {
         return Err(invalid("empty AVIF input"));
@@ -370,6 +391,30 @@ pub(super) fn decode_avif(
         K_CG_IMAGE_ALPHA_NONE | K_CG_IMAGE_ALPHA_NONE_SKIP_LAST | K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST
     );
 
+    if !color_applied
+        && let Some(tf) = transform
+        && let Some(pixels) = try_draw_transformed_f32(
+            &draw_image,
+            width as usize,
+            height as usize,
+            byte_len,
+            limits,
+            &color_space,
+            has_alpha,
+            tf,
+        )
+    {
+        return Ok(DecodedAvif {
+            width,
+            height,
+            pixels,
+            color_applied: true,
+            orientation_applied: false,
+            gamut: tf.output_gamut(),
+            cicp: NclxColor::UNSPECIFIED,
+        });
+    }
+
     let mut pixels = Vec::new();
     pixels
         .try_reserve_exact(byte_len)
@@ -379,24 +424,18 @@ pub(super) fn decode_avif(
         // SAFETY: `pixels` has exact length `height * bytes_per_row`, stays exclusively owned and
         // unaccessed while `ctx` lives, and `ctx` drops at the end of this block.
         let ctx = unsafe {
-            CgContext::bitmap_rgba8(
+            CgContext::bitmap(
                 pixels.as_mut_ptr().cast::<c_void>(),
                 width as usize,
                 height as usize,
+                8,
                 bytes_per_row,
                 &color_space,
+                BITMAP_INFO_RGBA8_PREMUL,
             )
         }
         .ok_or_else(|| invalid("CoreGraphics failed to create RGBA8 bitmap context"))?;
-        let rect = CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(width as CGFloat, height as CGFloat),
-        );
-        // SAFETY: `ctx` is a live `CGBitmapContext` and `draw_image` is a live `CGImageRef`.
-        unsafe {
-            CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
-            CGContextDrawImage(ctx.as_ptr(), rect, draw_image.as_ptr());
-        }
+        ctx.draw_image(width as usize, height as usize, &draw_image);
     }
 
     if has_alpha {
@@ -413,4 +452,63 @@ pub(super) fn decode_avif(
         gamut: ColorGamut::Srgb,
         cicp: NclxColor::UNSPECIFIED,
     })
+}
+
+fn try_draw_transformed_f32(
+    draw_image: &CgImage,
+    width: usize,
+    height: usize,
+    byte_len: usize,
+    limits: ImageLimits,
+    color_space: &CgColorSpace,
+    has_alpha: bool,
+    transform: ColorTransform,
+) -> Option<Vec<u8>> {
+    let bytes_per_row = width.checked_mul(16)?;
+    let f32_len = byte_len;
+    let f32_bytes = f32_len.checked_mul(4)?;
+    if f32_bytes > isize::MAX as usize
+        || f32_bytes
+            .checked_add(byte_len)
+            .is_none_or(|n| (n as u64) > limits.max_alloc())
+    {
+        return None;
+    }
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(f32_len).ok()?;
+    samples.resize(f32_len, 0.0f32);
+    {
+        // SAFETY: `samples` holds `f32_len == height * bytes_per_row / 4` initialized `f32`
+        // elements (4-byte aligned), stays exclusively owned while `ctx` lives, and `ctx` drops
+        // at the end of this block.
+        let ctx = unsafe {
+            CgContext::bitmap(
+                samples.as_mut_ptr().cast::<c_void>(),
+                width,
+                height,
+                32,
+                bytes_per_row,
+                color_space,
+                BITMAP_INFO_RGBAF32_PREMUL,
+            )
+        }?;
+        ctx.draw_image(width, height, draw_image);
+    }
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(byte_len).ok()?;
+    pixels.resize(byte_len, 0);
+    for (src, dst) in samples
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(pixels.as_chunks_mut::<4>().0)
+    {
+        *dst = if has_alpha {
+            transform.map_premul_f32_to_rgba8([src[0], src[1], src[2]], src[3])
+        } else {
+            let [r, g, b] = transform.map_rgb_to_srgb_u8([src[0], src[1], src[2]]);
+            [r, g, b, 255]
+        };
+    }
+    Some(pixels)
 }

@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use super::super::color::{ColorAction, NclxColor, parse_av1_seq_hdr_color, resolve_cicp};
 use super::super::limits::too_large;
-use super::convert::{apply_alpha, picture_to_rgba};
+use super::convert::{apply_alpha, extract_alpha, picture_to_rgba};
 use super::dynlib::DynLib;
 use super::picture::{picture_color, seq_hdr};
 use super::{BackendError, DecodedAvif, avif_err, invalid};
@@ -354,6 +354,17 @@ pub(super) fn decode_avif(
     let lib = load().map_err(BackendError::Unavailable)?;
     let mut decoder = Dav1dDecoder::open(lib, frame_size_limit).map_err(BackendError::Fatal)?;
     let container_nclx = avif.nclx().map(NclxColor::from_parsed);
+    let mut alpha_buf = if avif.premultiplied_alpha
+        && !has_icc
+        && let Some(alpha_av1) = avif.alpha_item.take()
+    {
+        let alpha = decoder
+            .decode_still(&alpha_av1)
+            .map_err(BackendError::Fatal)?;
+        Some(extract_alpha(alpha, limits).map_err(BackendError::Fatal)?)
+    } else {
+        None
+    };
     let primary_av1 = std::mem::take(&mut avif.primary_item);
     let primary = decoder
         .decode_still(&primary_av1)
@@ -368,14 +379,25 @@ pub(super) fn decode_avif(
         match effective.action() {
             ColorAction::SrgbFastPath => (None, ColorGamut::Srgb, true),
             ColorAction::PreserveGamut(gamut) => (None, gamut, true),
-            ColorAction::Transform(tf) => (Some(tf), ColorGamut::Srgb, true),
+            ColorAction::Transform(tf) => (Some(tf), tf.output_gamut(), true),
         }
     };
-    let (width, height, mut pixels) = picture_to_rgba(primary, limits, cicp_override, transform)
-        .map_err(BackendError::Fatal)?;
+    let premul_alpha = if transform.is_some() {
+        alpha_buf.take()
+    } else {
+        None
+    };
+    let (width, height, mut pixels) =
+        picture_to_rgba(primary, limits, cicp_override, transform, premul_alpha.as_ref())
+            .map_err(BackendError::Fatal)?;
+    drop(premul_alpha);
     drop(primary_av1);
 
-    if let Some(alpha_av1) = avif.alpha_item.take() {
+    if let Some(alpha) = alpha_buf {
+        alpha
+            .apply(width, height, &mut pixels, color_mc)
+            .map_err(BackendError::Fatal)?;
+    } else if let Some(alpha_av1) = avif.alpha_item.take() {
         let alpha = decoder
             .decode_still(&alpha_av1)
             .map_err(BackendError::Fatal)?;
@@ -411,7 +433,7 @@ pub(super) fn decode_av1_frame_with_limit(
     let pic = decoder
         .decode_still(av1_bytes)
         .map_err(BackendError::Fatal)?;
-    picture_to_rgba(pic, limits, None, None).map_err(BackendError::Fatal)
+    picture_to_rgba(pic, limits, None, None, None).map_err(BackendError::Fatal)
 }
 
 struct Dav1dDecoder {

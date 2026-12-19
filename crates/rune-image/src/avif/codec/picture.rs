@@ -76,7 +76,8 @@ pub(super) fn matrix_from_cicp(mc: u16) -> Result<Matrix, ImageError> {
             Ok(Matrix::Standard(StandardMatrix::Bt601))
         }
         DAV1D_MC_SMPTE240 => Ok(Matrix::Standard(StandardMatrix::Smpte240)),
-        DAV1D_MC_BT2020_NCL | DAV1D_MC_BT2020_CL => Ok(Matrix::Standard(StandardMatrix::Bt2020)),
+        DAV1D_MC_BT2020_NCL => Ok(Matrix::Standard(StandardMatrix::Bt2020)),
+        DAV1D_MC_BT2020_CL => Err(invalid("unsupported BT.2020 constant-luminance matrix")),
         _ => Err(invalid("unsupported matrix coefficients")),
     }
 }

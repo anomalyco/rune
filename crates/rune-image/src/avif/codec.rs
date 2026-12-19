@@ -11,6 +11,8 @@
 //! buffers.
 #![deny(unsafe_code)]
 
+#[cfg(target_vendor = "apple")]
+use super::color::ColorAction;
 use super::color::{NclxColor, parse_av1_seq_hdr_color, resolve_cicp};
 use super::limits::too_large;
 use crate::{ColorGamut, ImageError, ImageLimits};
@@ -133,8 +135,17 @@ pub(super) fn decode_avif(
     #[cfg(target_vendor = "apple")]
     {
         let _ = (frame_size_limit, avif);
-        let retag_raw_rgb = has_icc || cicp.is_preserved_srgb_transfer_wide_gamut();
-        let mut decoded = apple::decode_avif(bytes, limits, retag_raw_rgb)?;
+        let transform = if has_icc {
+            None
+        } else {
+            match cicp.action() {
+                ColorAction::Transform(tf) => Some(tf),
+                ColorAction::SrgbFastPath | ColorAction::PreserveGamut(_) => None,
+            }
+        };
+        let retag_raw_rgb =
+            has_icc || transform.is_some() || cicp.is_preserved_srgb_transfer_wide_gamut();
+        let mut decoded = apple::decode_avif(bytes, limits, retag_raw_rgb, transform)?;
         decoded.cicp = cicp;
         Ok(decoded)
     }

@@ -84,19 +84,20 @@ impl NclxColor {
         }
     }
 
-    /// Maps SDR gamma-encoded primaries and transfer to a [`ColorGamut`] via `icc::cicp_gamut`.
+    /// Maps sRGB-transfer (or unspecified-transfer) primaries to a [`ColorGamut`] via
+    /// `icc::cicp_gamut` when stored samples can be preserved without transfer normalization.
     ///
     /// Expects decoded full-range RGB (after YCbCr conversion), so `matrix = 0` and
     /// `full_range = true` are passed to `icc::cicp_gamut`, matching HEIF `nclx` handling.
+    /// BT.709/BT.601/BT.2020 transfers (`1`/`6`/`14`/`15`) return `None` here so [`Self::action`]
+    /// normalizes them to the sRGB transfer required by [`ColorGamut`].
     #[inline]
     pub(super) fn sdr_gamut(self) -> Option<ColorGamut> {
         let primaries = u8::try_from(self.color_primaries).ok()?;
-        let transfer = match self.transfer_characteristics {
-            CICP_TC_BT709 | CICP_TC_BT601 | CICP_TC_BT2020_10 | CICP_TC_BT2020_12 => 1u8,
-            CICP_TC_SRGB | CICP_UNSPECIFIED => 13u8,
-            _ => return None,
-        };
-        crate::icc::cicp_gamut(primaries, transfer, 0, true)
+        match self.transfer_characteristics {
+            CICP_TC_SRGB | CICP_UNSPECIFIED => crate::icc::cicp_gamut(primaries, 13, 0, true),
+            _ => None,
+        }
     }
 
     /// Returns `true` when this descriptor names the exact sRGB transfer (`13`) with a wide gamut
@@ -118,6 +119,9 @@ impl NclxColor {
             CICP_TC_PQ => Some(TransferKind::Pq),
             CICP_TC_HLG => Some(TransferKind::Hlg),
             CICP_TC_LINEAR => Some(TransferKind::Linear),
+            CICP_TC_BT709 | CICP_TC_BT601 | CICP_TC_BT2020_10 | CICP_TC_BT2020_12 => {
+                Some(TransferKind::Bt709)
+            }
             _ => None,
         };
         if let Some(transfer) = transfer {
@@ -145,7 +149,7 @@ impl NclxColor {
             ColorAction::PreserveGamut(gamut) => gamut,
             ColorAction::Transform(tf) => {
                 tf.apply_rgba8_in_place(rgba);
-                ColorGamut::Srgb
+                tf.output_gamut()
             }
         }
     }
@@ -156,15 +160,17 @@ impl NclxColor {
 pub(super) enum ColorAction {
     /// Keep the existing integer sRGB RGBA8 path with zero extra per-pixel work.
     SrgbFastPath,
-    /// Keep gamma-encoded RGBA8 bytes and tag them with their wide [`ColorGamut`].
+    /// Keep sRGB-transfer RGBA8 bytes and tag them with their wide [`ColorGamut`].
     PreserveGamut(ColorGamut),
-    /// Decode transfer, tone-map HDR (PQ/HLG) to SDR, and convert primaries to sRGB in float.
+    /// Evaluate transfer (normalizing BT.709-family transfers to sRGB while preserving SDR
+    /// primaries, or tone-mapping HDR/linear to SDR sRGB) in float before 8-bit quantization.
     Transform(ColorTransform),
 }
 
 /// Non-sRGB transfer function requiring floating-point evaluation before 8-bit quantization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TransferKind {
+    Bt709,
     Linear,
     Pq,
     Hlg,
@@ -208,6 +214,12 @@ struct Bt2390Sdr {
 }
 
 impl Bt2390Sdr {
+    const UNUSED: Self = Self {
+        src_max_pq: 0.0,
+        max_lum: 1.0,
+        ks: 1.0,
+    };
+
     fn new(content_peak_nits: f32) -> Self {
         let peak = if content_peak_nits.is_finite() && content_peak_nits > 0.0 {
             content_peak_nits.clamp(SDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS)
@@ -285,16 +297,30 @@ impl ColorTransform {
         Self {
             primaries,
             transfer,
-            tonemap: Bt2390Sdr::new(DEFAULT_HDR_PEAK_NITS),
+            tonemap: match transfer {
+                TransferKind::Pq | TransferKind::Hlg => Bt2390Sdr::new(DEFAULT_HDR_PEAK_NITS),
+                TransferKind::Bt709 | TransferKind::Linear => Bt2390Sdr::UNUSED,
+            },
         }
     }
 
-    /// Maps normalized non-linear (or linear) RGB channels in `[0, 1]` to SDR sRGB `u8` triples.
-    /// Non-finite and out-of-range inputs are clamped safely (`NaN` / `-Inf` -> `0`, `+Inf` -> `1`).
+    /// Resulting [`ColorGamut`] of the sRGB-transfer RGBA8 output produced by this transform.
+    #[inline]
+    pub(super) const fn output_gamut(self) -> ColorGamut {
+        match self.transfer {
+            TransferKind::Bt709 => self.primaries,
+            TransferKind::Linear | TransferKind::Pq | TransferKind::Hlg => ColorGamut::Srgb,
+        }
+    }
+
+    /// Maps normalized non-linear (or linear) RGB channels in `[0, 1]` to sRGB-transfer `u8`
+    /// triples (in [`Self::output_gamut`]). Non-finite and out-of-range inputs are clamped safely
+    /// (`NaN` / `-Inf` -> `0`, `+Inf` -> `1`).
     #[inline]
     pub(super) fn map_rgb_to_srgb_u8(self, rgb: [f32; 3]) -> [u8; 3] {
         let clamped = rgb.map(clamp_unit);
         let mapped = match self.transfer {
+            TransferKind::Bt709 => return clamped.map(bt709_to_srgb_u8),
             TransferKind::Linear => clamped,
             TransferKind::Pq => self.tonemap.map_rgb_edr(clamped.map(pq_to_linear_edr)),
             TransferKind::Hlg => self
@@ -307,6 +333,81 @@ impl ColorTransform {
             ColorGamut::Bt2020 => rune_core::color::linear_bt2020_to_srgb(mapped),
         };
         srgb_lin.map(linear_to_srgb_u8)
+    }
+
+    /// Unpremultiplies a premultiplied normalized RGB triple with floating-point `alpha` in
+    /// `[0, 1]` before evaluating this transform, zeroing RGB when `alpha` rounds to `0` and
+    /// clamping out-of-range or non-finite values.
+    #[cfg(any(test, target_vendor = "apple"))]
+    #[inline]
+    pub(super) fn map_premul_f32_to_rgba8(self, rgb: [f32; 3], alpha: f32) -> [u8; 4] {
+        let a = clamp_unit(alpha);
+        let a_u8 = (a * 255.0).round() as u8;
+        self.map_premul_with_alpha_u8(rgb, a, a_u8)
+    }
+
+    /// Unpremultiplies a premultiplied normalized RGB triple by `alpha` (`[0, 1]`) with a
+    /// pre-rounded 8-bit `alpha_u8` before evaluating this transform.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                feature = "avif",
+                any(target_vendor = "apple", unix, windows),
+                not(target_arch = "arm")
+            )
+        )),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(super) fn map_premul_with_alpha_u8(
+        self,
+        rgb: [f32; 3],
+        alpha: f32,
+        alpha_u8: u8,
+    ) -> [u8; 4] {
+        if alpha <= 0.0 || alpha.is_nan() || alpha_u8 == 0 {
+            return [0, 0, 0, 0];
+        }
+        let straight = if alpha < 1.0 {
+            rgb.map(|c| clamp_unit(c / alpha))
+        } else {
+            rgb
+        };
+        let [r, g, b] = self.map_rgb_to_srgb_u8(straight);
+        [r, g, b, alpha_u8]
+    }
+
+    /// Unpremultiplies a premultiplied normalized monochrome sample by `alpha` (`[0, 1]`) with a
+    /// pre-rounded 8-bit `alpha_u8` before evaluating this transform.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                feature = "avif",
+                any(unix, windows),
+                not(any(target_vendor = "apple", target_arch = "arm"))
+            )
+        )),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(super) fn map_premul_mono_with_alpha_u8(
+        self,
+        luma: f32,
+        alpha: f32,
+        alpha_u8: u8,
+    ) -> [u8; 4] {
+        if alpha <= 0.0 || alpha.is_nan() || alpha_u8 == 0 {
+            return [0, 0, 0, 0];
+        }
+        let straight = if alpha < 1.0 {
+            clamp_unit(luma / alpha)
+        } else {
+            luma
+        };
+        let g = self.map_mono_to_srgb_u8(straight);
+        [g, g, g, alpha_u8]
     }
 
     /// Maps a single normalized achromatic sample in `[0, 1]` to an SDR sRGB `u8` value.
@@ -325,6 +426,7 @@ impl ColorTransform {
     pub(super) fn map_mono_to_srgb_u8(self, luma: f32) -> u8 {
         let x = clamp_unit(luma);
         let mapped = match self.transfer {
+            TransferKind::Bt709 => return bt709_to_srgb_u8(x),
             TransferKind::Linear => x,
             TransferKind::Pq => self.tonemap.map_edr(pq_to_linear_edr(x)),
             TransferKind::Hlg => {
@@ -360,7 +462,14 @@ impl ColorTransform {
 /// [`DEFAULT_HDR_PEAK_NITS`], exposed for unit testing non-finite clamping and hue preservation.
 #[cfg(test)]
 pub(super) fn tone_map_edr_to_sdr(rgb_edr: [f32; 3]) -> [f32; 3] {
-    Bt2390Sdr::new(DEFAULT_HDR_PEAK_NITS).map_rgb_edr(rgb_edr)
+    tone_map_edr_to_sdr_at_peak(rgb_edr, DEFAULT_HDR_PEAK_NITS)
+}
+
+/// Applies the ITU-R BT.2390 SDR tone map to linear EDR RGB (`1.0 == 203 cd/m²`) at
+/// `content_peak_nits`, exposed for unit testing equal-peak and peak-clamping boundaries.
+#[cfg(test)]
+pub(super) fn tone_map_edr_to_sdr_at_peak(rgb_edr: [f32; 3], content_peak_nits: f32) -> [f32; 3] {
+    Bt2390Sdr::new(content_peak_nits).map_rgb_edr(rgb_edr)
 }
 
 #[inline]
@@ -406,6 +515,23 @@ fn hlg_to_linear_edr_rgb(rgb: [f32; 3], gamut: ColorGamut) -> [f32; 3] {
     }
     let gain = ys.powf(0.2) * HLG_PEAK_SCALE;
     [scene[0] * gain, scene[1] * gain, scene[2] * gain]
+}
+
+/// ITU-R BT.709 / BT.601 / BT.2020 inverse OETF (H.273 transfers 1, 6, 14, 15), matching
+/// `rune-media-surface`'s reference BT.709 decoder.
+#[inline]
+fn bt709_inv_oetf(e: f32) -> f32 {
+    let x = clamp_unit(e);
+    if x < 0.081 {
+        x / 4.5
+    } else {
+        ((x + 0.099) / 1.099).powf(1.0 / 0.45)
+    }
+}
+
+#[inline]
+fn bt709_to_srgb_u8(e: f32) -> u8 {
+    linear_to_srgb_u8(bt709_inv_oetf(e))
 }
 
 #[inline]
