@@ -166,7 +166,7 @@ impl ScheduledDraw {
 }
 
 /// Compact precomputed union bounding box for one maximal contiguous hoist-group run
-/// (24 B/run), used only when `Uploads::baseline` is `Baseline::Hashes` (zero shadow copy).
+/// (24 B/run), shared across both `Baseline::Shadow` and `Baseline::Hashes`.
 #[derive(Clone, Copy, Debug)]
 pub struct RunBound {
     pub start: u32,
@@ -290,29 +290,41 @@ pub fn boxes_strictly_disjoint(a: [f32; 4], b: [f32; 4]) -> bool {
     a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]
 }
 
-/// Populates `out` with one [`RunBound`] per maximal contiguous `Rect`/`Glyph` hoist group.
-pub fn build_run_bounds(kinds: &[RunKind], instances: &[Instance], out: &mut Vec<RunBound>) {
-    out.clear();
-    let n = kinds.len().min(instances.len());
-    let mut i = 0;
-    while i < n {
+#[inline]
+fn scan_hoist_group(
+    kinds: &[RunKind],
+    instances: &[Instance],
+    i: &mut usize,
+    group: u8,
+    mut acc: [f32; 4],
+    mut valid: bool,
+) -> ([f32; 4], bool) {
+    while *i < kinds.len() && hoist_group(kinds[*i]) == Some(group) {
+        if valid {
+            if let Some(b) = hoist_instance_bounds(&instances[*i]) {
+                acc = union_boxes(acc, b);
+            } else {
+                valid = false;
+            }
+        }
+        *i += 1;
+    }
+    (acc, valid)
+}
+
+fn build_run_bounds_tail(
+    kinds: &[RunKind],
+    instances: &[Instance],
+    mut i: usize,
+    out: &mut Vec<RunBound>,
+) {
+    while i < kinds.len() {
         let Some(g) = hoist_group(kinds[i]) else {
             i += 1;
             continue;
         };
         let start = i;
-        let mut acc = [0.0f32; 4];
-        let mut valid = true;
-        while i < n && hoist_group(kinds[i]) == Some(g) {
-            if valid {
-                if let Some(b) = hoist_instance_bounds(&instances[i]) {
-                    acc = union_boxes(acc, b);
-                } else {
-                    valid = false;
-                }
-            }
-            i += 1;
-        }
+        let (acc, valid) = scan_hoist_group(kinds, instances, &mut i, g, [0.0f32; 4], true);
         out.push(RunBound {
             start: start as u32,
             end: i as u32,
@@ -321,9 +333,67 @@ pub fn build_run_bounds(kinds: &[RunKind], instances: &[Instance], out: &mut Vec
     }
 }
 
-/// Read-only bounding-box provider for draw-time hoisting: reads exact `Instance`s directly when
-/// `Baseline::Shadow` is live (`0 B` extra memory), or falls back to compact [`RunBound`]s on
-/// `Baseline::Hashes`.
+/// Populates `out` with one [`RunBound`] per maximal contiguous `Rect`/`Glyph` hoist group.
+pub fn build_run_bounds(kinds: &[RunKind], instances: &[Instance], out: &mut Vec<RunBound>) {
+    out.clear();
+    let n = kinds.len().min(instances.len());
+    build_run_bounds_tail(&kinds[..n], &instances[..n], 0, out);
+}
+
+/// Incrementally updates `out` from `first_changed..kinds.len().min(instances.len())`, reusing
+/// maximal [`RunBound`]s covering the unchanged prefix `[0..first_changed)` when `out` matches
+/// `prev_len` prior instances. Falls back to [`build_run_bounds`] when `first_changed == 0` or
+/// bounds cannot be reconciled, and produces the exact same output as [`build_run_bounds`].
+pub fn build_run_bounds_from(
+    kinds: &[RunKind],
+    instances: &[Instance],
+    first_changed: usize,
+    prev_len: usize,
+    out: &mut Vec<RunBound>,
+) {
+    let n = kinds.len().min(instances.len());
+    let Ok(fc) = u32::try_from(first_changed) else {
+        build_run_bounds(kinds, instances, out);
+        return;
+    };
+    if first_changed == 0
+        || first_changed > prev_len
+        || first_changed > n
+        || out.last().is_some_and(|rb| rb.end as usize > prev_len)
+    {
+        build_run_bounds(kinds, instances, out);
+        return;
+    }
+    let (kinds, instances) = (&kinds[..n], &instances[..n]);
+    let keep = out.partition_point(|rb| rb.end <= fc);
+    let mut i = match out.get(keep) {
+        Some(rb) if rb.start < fc => rb.start as usize,
+        _ => first_changed,
+    };
+    out.truncate(keep);
+    if i < n
+        && let Some(prev) = out.last_mut()
+        && prev.end as usize == i
+        && let Some(g) = hoist_group(kinds[i])
+        && hoist_group(kinds[i - 1]) == Some(g)
+    {
+        let (acc, valid) = scan_hoist_group(
+            kinds,
+            instances,
+            &mut i,
+            g,
+            prev.bounds,
+            !prev.bounds[0].is_nan(),
+        );
+        prev.end = i as u32;
+        prev.bounds = if valid { acc } else { [f32::NAN; 4] };
+    }
+    build_run_bounds_tail(kinds, instances, i, out);
+}
+
+/// Read-only bounding-box provider for draw-time hoisting: prefers compact precomputed
+/// [`RunBound`]s whenever valid for the current instances (both `Baseline::Shadow` and
+/// `Baseline::Hashes`), falling back to exact shadow `Instance`s when [`RunBound`]s are absent.
 #[derive(Clone, Copy)]
 pub enum BoundsSource<'a> {
     Instances(&'a [Instance]),
