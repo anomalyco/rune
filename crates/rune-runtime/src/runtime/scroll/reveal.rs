@@ -230,7 +230,7 @@ impl RuntimeCore {
                 }
             }
         }
-        self.reveal_row_x(app, scope, key, highlight, instant || glide);
+        self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual);
     }
 
     /// Cancels any active long-jump glide reveal and companion `sticky::Reveal` targeting `id`.
@@ -476,7 +476,7 @@ impl RuntimeCore {
             }
             if self.scroll.requests.glide_reveal_is_idle() {
                 if !g.estimated {
-                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true);
+                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true, None);
                 }
                 if g.stick && !self.viewport_growing(g.s_idx) {
                     let mut pinned_now = false;

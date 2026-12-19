@@ -226,6 +226,7 @@ impl RuntimeCore {
 
     /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
     /// (within `scope`, when given) just far enough to show it, leaving its `El::scroll_margin`.
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn reveal_row_x(
         &mut self,
         app: &mut dyn AppDriver,
@@ -233,11 +234,15 @@ impl RuntimeCore {
         key: &str,
         highlight: Option<&str>,
         instant: bool,
+        exact_virtual: Option<(&str, &str)>,
     ) {
         for pass in 0..4 {
             let mut estimated = false;
-            let geometry = self
-                .resolve_reveal_target(scope, key, highlight)
+            let geometry = exact_virtual
+                .map_or_else(
+                    || self.resolve_reveal_target(scope, key, highlight),
+                    |_| self.live(key).map(|i| (i, self.tree.nodes[i].target, true)),
+                )
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
                     let v = std::iter::successors(self.tree.nodes[i].parent(), |&p| {
@@ -260,7 +265,7 @@ impl RuntimeCore {
                     ))
                 })
                 .or_else(|| {
-                    let (list, index) = self.resolve_virtual_row(scope, key)?;
+                    let (list, index) = exact_virtual.map_or_else(|| self.resolve_virtual_row(scope, key), |(lp, rk)| self.commit.virtuals.get(lp).and_then(|v| v.index_of(rk).map(|i| (v, i))))?;
                     if list.horizontal {
                         let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
                         let v = *self.tree.node_index.get(&id)?;

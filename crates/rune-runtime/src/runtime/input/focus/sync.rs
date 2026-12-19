@@ -520,7 +520,7 @@ impl RuntimeCore {
         for item in [cb, space_cb, link_cb].into_iter().flatten() {
             let (dirty, cb_shared, mut cb_tx) = item;
             changed |= dirty;
-            if dirty || cb_tx.frame_work() { self.kbd.focus_cb_dirty = true; }
+            self.kbd.focus_cb_dirty = true;
             if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
         }
