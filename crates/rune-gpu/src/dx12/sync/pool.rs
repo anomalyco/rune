@@ -54,7 +54,7 @@ pub(crate) fn trim_all_pools() {
         out
     };
     for sync in live {
-        sync.cmd_pool.trim();
+        sync.trim_unused();
     }
 }
 

@@ -527,3 +527,30 @@ fn reset_device_loss_sets_removed_flag_and_fails_fast() {
         assert_eq!(queue.sync.cmd_pool.test_counters(), counters_before);
     }
 }
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[test]
+fn trim_unused_and_global_hooks_trim_recycled_upload_slabs() {
+    let _test_guard = lock_warp_pool_tests();
+    let (_instance, device, _queue) = open_warp_device();
+    let ring = &device.sync.upload_ring;
+    let raw = &device.raw;
+
+    for serial in 1..=3u64 {
+        drop(ring.alloc_upload_slice(raw, 64, 16).expect("alloc upload slab"));
+        ring.seal_active_serial(serial);
+    }
+    ring.retire_up_to(2);
+    let st = ring.stats();
+    assert_eq!((st.in_flight_slabs, st.recycled_slabs), (1, 2));
+
+    device.trim_unused();
+    let st = ring.stats();
+    assert_eq!((st.in_flight_slabs, st.recycled_slabs), (1, 1));
+
+    ring.retire_up_to(3);
+    assert_eq!(ring.stats().recycled_slabs, 2);
+
+    super::pool::trim_all_pools();
+    assert_eq!(ring.stats().recycled_slabs, 1);
+}

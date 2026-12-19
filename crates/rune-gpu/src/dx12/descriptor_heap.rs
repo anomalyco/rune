@@ -1,5 +1,5 @@
 //! D3D12 descriptor heap management:
-//! - Shader-visible `GeneralHeap` (`1,000,000` CBV/SRV/UAV descriptors) with coalescing range free-list
+//! - Shader-visible `GeneralHeap` (up to `65,536` CBV/SRV/UAV descriptors) with coalescing range free-list
 //! - Clamped shader-visible `SamplerHeap` (`2,048` deduplicated, refcounted descriptors)
 //! - `Weak` cache of shared immutable `SamplerIndexBuffer`s for per-bind-group sampler indirection
 //! - Chunked CPU-only `CpuPool`s (RTV, DSV, CBV/SRV/UAV staging) with trailing empty-heap pop
@@ -22,8 +22,21 @@ use crate::types;
 
 /// D3D12 Tier 1-3 baseline ceiling for shader-visible sampler heaps (`2048` unique samplers).
 pub const SAMPLER_HEAP_CAPACITY: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
-/// Shader-visible CBV/SRV/UAV heap capacity (`1,000,000` descriptors, Tier 1-3 safe).
-pub const GENERAL_HEAP_CAPACITY: u32 = 1_000_000;
+/// Maximum shader-visible CBV/SRV/UAV heap capacity (`65_536` descriptors, 2 MiB at 32 B/slot).
+/// `Dx12Adapter::request_device` sizes each heap from `required_limits.max_non_sampler_bindings`
+/// clamped to `1..=GENERAL_HEAP_CAPACITY` (so callers requesting `32_768` allocate a 1 MiB heap).
+/// Note: each bind group with one or more samplers also consumes `+1` hidden SRV slot for its
+/// `SamplerIndexBuffer` indirection table.
+pub const GENERAL_HEAP_CAPACITY: u32 = 65_536;
+
+/// Returns DX12 limits with `max_non_sampler_bindings` clamped to `1..=GENERAL_HEAP_CAPACITY`
+/// (each bind group containing samplers also consumes `+1` hidden `SamplerIndexBuffer` SRV slot).
+pub(crate) fn device_limits(requested_non_sampler_bindings: u32) -> types::Limits {
+    types::Limits {
+        max_non_sampler_bindings: requested_non_sampler_bindings.clamp(1, GENERAL_HEAP_CAPACITY),
+        ..types::Limits::default()
+    }
+}
 const CPU_HEAP_STAGE_RETAIN_CAPACITY: usize = 64;
 
 /// A single CPU descriptor handle allocated from a [`CpuPool`], carrying its owning chunk index.
@@ -158,7 +171,7 @@ impl RangeFreeList {
     }
 }
 
-/// Shader-visible `CBV_SRV_UAV` heap (`1,000,000` descriptors).
+/// Shader-visible `CBV_SRV_UAV` heap (up to [`GENERAL_HEAP_CAPACITY`] descriptors).
 pub struct GeneralHeap {
     pub raw: ID3D12DescriptorHeap,
     pub ty: D3D12_DESCRIPTOR_HEAP_TYPE,
@@ -628,9 +641,10 @@ pub struct DescriptorHeaps {
 }
 
 impl DescriptorHeaps {
-    pub(crate) fn new(device: &ID3D12Device) -> Result<Self, Dx12Error> {
+    pub(crate) fn new(device: &ID3D12Device, general_capacity: u32) -> Result<Self, Dx12Error> {
+        let general_capacity = general_capacity.clamp(1, GENERAL_HEAP_CAPACITY);
         Ok(Self {
-            general: GeneralHeap::new(device, GENERAL_HEAP_CAPACITY)?,
+            general: GeneralHeap::new(device, general_capacity)?,
             samplers: SamplerHeap::new(device)?,
             rtv: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
             dsv: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 32),

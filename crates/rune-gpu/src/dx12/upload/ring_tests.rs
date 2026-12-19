@@ -824,3 +824,74 @@ fn upload_ring_batches_copy_dest_barriers_and_reuses_staged_vec() {
     assert_eq!(ring.last_barrier_batch_for_test(), (0, 0));
     assert_eq!(ring.staged_buf_for_test(), (cap1, ptr1));
 }
+
+#[test]
+fn upload_ring_trim_keeps_one_warm_slab_and_preserves_in_flight() {
+    use super::UploadRing;
+    use super::ring::{MAX_RECYCLED_SLABS, TRIM_RETAIN_SLABS, UPLOAD_SLAB_SIZE};
+    use crate::dx12::Dx12Instance;
+    use crate::types::{DeviceDescriptor, InstanceFlags, RequestAdapterOptions};
+
+    assert_eq!(UPLOAD_SLAB_SIZE, 2 * 1024 * 1024);
+    assert_eq!(MAX_RECYCLED_SLABS, 2);
+    assert_eq!(TRIM_RETAIN_SLABS, 1);
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_upload_ring_trim"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let ring = UploadRing::new();
+    let raw = &device.raw;
+
+    ring.trim();
+    assert_eq!(ring.stats().recycled_slabs, 0);
+
+    // Seal 4 pooled slabs; retiring 1..=3 caps recycled slabs at 2 while serial 4 stays in flight.
+    for serial in 1..=4u64 {
+        drop(ring.alloc_upload_slice(raw, 64, 16).expect("alloc pooled slab"));
+        ring.seal_active_serial(serial);
+    }
+    ring.retire_up_to(3);
+    let s = ring.stats();
+    assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (0, 1, MAX_RECYCLED_SLABS));
+
+    // trim() keeps 1 warm slab, never drops the in-flight slab, and is idempotent.
+    ring.trim();
+    let s = ring.stats();
+    assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (0, 1, TRIM_RETAIN_SLABS));
+    ring.trim();
+    assert_eq!(ring.stats().recycled_slabs, TRIM_RETAIN_SLABS);
+
+    // Retiring serial 4 refills recycled to 2; an oversized transient slice stays active (does not
+    // consume a recycled slab), survives trim(), and drops immediately when retired.
+    ring.retire_up_to(4);
+    let pinned = ring
+        .alloc_upload_slice(raw, UPLOAD_SLAB_SIZE / 2 + 256, 256)
+        .expect("alloc oversized transient slab");
+    assert_eq!((ring.stats().active_slabs, ring.stats().recycled_slabs), (1, MAX_RECYCLED_SLABS));
+    ring.trim();
+    let s = ring.stats();
+    assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (1, 0, TRIM_RETAIN_SLABS));
+    drop(pinned);
+    ring.seal_active_serial(5);
+    ring.retire_up_to(5);
+    let s = ring.stats();
+    assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (0, 0, TRIM_RETAIN_SLABS));
+
+    // An allocation at exact `UPLOAD_SLAB_SIZE / 2` (1 MiB) stays pooled and reuses the warm slab.
+    let half = ring.alloc_upload_slice(raw, UPLOAD_SLAB_SIZE / 2, 256).expect("alloc half-slab");
+    assert_eq!((ring.stats().active_slabs, ring.stats().recycled_slabs), (1, 0));
+    drop(half);
+    ring.seal_active_serial(6);
+    ring.retire_up_to(6);
+    assert_eq!(ring.stats().recycled_slabs, TRIM_RETAIN_SLABS);
+}

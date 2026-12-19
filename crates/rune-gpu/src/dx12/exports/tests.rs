@@ -912,13 +912,13 @@ fn dx12_upload_ring_retains_capacity_and_fifo_order() {
         let (ac, ic, act, inf) = ring.queue_state_for_test();
         assert!((ac, ic) == (active_cap, in_flight_cap) && act.is_empty() && inf.is_empty());
     }
-    assert_eq!((ring.stats().recycled_slabs, ring.stats().total_map_calls), (3, 3));
+    assert_eq!((ring.stats().recycled_slabs, ring.stats().total_map_calls), (2, 3));
 
     drop(ring.alloc_upload_slice(raw, 2 * 1024 * 1024 + 256, 256).expect("transient slab"));
     ring.seal_active_serial(11);
     ring.retire_up_to(11);
     let (ac_t, ic_t, _, _) = ring.queue_state_for_test();
-    assert_eq!((ac_t, ic_t, ring.stats().recycled_slabs), (active_cap, in_flight_cap, 3));
+    assert_eq!((ac_t, ic_t, ring.stats().recycled_slabs), (active_cap, in_flight_cap, 2));
 
     drop(ring.alloc_upload_slice(raw, 64, 16).expect("unsealed slab"));
     ring.retire_up_to(u64::MAX);

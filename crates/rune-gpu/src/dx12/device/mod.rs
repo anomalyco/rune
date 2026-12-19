@@ -24,7 +24,7 @@ pub(crate) use loader::{Dx12Counters, Dx12Live};
 use loader::{decode_adapter_name, query_allow_tearing, query_driver_version};
 use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 use crate::dx12::command::{Dx12CommandEncoder, Dx12QuerySet};
-use crate::dx12::descriptor_heap::{DescriptorHeapStats, DescriptorHeaps};
+use crate::dx12::descriptor_heap::{DescriptorHeapStats, DescriptorHeaps, device_limits};
 use crate::dx12::pipeline::{
     Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupLayout, Dx12ComputePipeline,
     Dx12ComputePipelineDescriptor, Dx12PipelineCache, Dx12PipelineLayout,
@@ -266,7 +266,7 @@ impl Dx12Adapter {
 
     #[must_use]
     pub fn limits(&self) -> types::Limits {
-        types::Limits::default()
+        device_limits(u32::MAX)
     }
 
     #[must_use]
@@ -354,7 +354,8 @@ impl Dx12Adapter {
             .map_err(|e| Dx12Error::from_win("CreateCommandQueue", &e))?;
 
         let removed = Arc::new(AtomicBool::new(false));
-        let heaps = Arc::new(DescriptorHeaps::new(&raw)?);
+        let limits = device_limits(desc.required_limits.max_non_sampler_bindings);
+        let heaps = Arc::new(DescriptorHeaps::new(&raw, limits.max_non_sampler_bindings)?);
         let allocator = Dx12MemoryAllocator::new(placed_suballoc_safe);
         let upload_ring = UploadRing::new();
         let sync = Arc::new(Dx12SyncState::new(
@@ -414,7 +415,7 @@ impl Dx12Adapter {
             is_uma,
             info,
             features,
-            limits: types::Limits::default(),
+            limits,
             lib: Arc::clone(&self.lib),
             heaps,
             allocator,
@@ -427,7 +428,6 @@ impl Dx12Adapter {
         Ok((device, queue))
     }
 }
-
 
 /// Concrete zero-vtable DX12 GPU device.
 #[derive(Clone)]
@@ -498,8 +498,8 @@ impl Dx12Device {
         self.error_hub.destroy();
     }
 
-    /// Drops idle pooled command allocators and closed command lists without touching in-flight
-    /// GPU submissions.
+    /// Drops idle pooled command allocators, closed command lists, and excess recycled upload slabs
+    /// without touching in-flight GPU submissions.
     pub fn trim_unused(&self) {
         self.sync.trim_unused();
     }

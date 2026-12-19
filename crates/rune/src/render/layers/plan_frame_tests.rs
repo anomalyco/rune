@@ -488,18 +488,17 @@ fn in_place_rejects_active_element_shader_layers() {
 }
 
 /// High-layer-count headroom regression test: a 1,280-layer burst (25% above the 1,024-layer
-/// burst, ~12,800 non-sampler descriptors on Windfoil across `base` + `composite` bind groups)
-/// prepares, draws, and submits cleanly without descriptor-heap exhaustion or device loss under
-/// the `16_384` `MAX_VIEWS` cap (especially on Windows D3D12's static shader-visible heap).
+/// burst; 20,480 slots on Windfoil / 17,920 on Classic, 14–16 slots/target with DX12's
+/// `sampler_index_buffer` SRV) prepares, draws, and submits cleanly under `MAX_VIEWS` (`32_768`).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn high_layer_count_burst_fits_within_16384_descriptor_limit_with_headroom() {
+fn high_layer_count_burst_fits_within_32768_descriptor_limit_with_headroom() {
     const LAYERS: usize = 1_280;
     let Some(gpu) = Gpu::test_headless() else { return };
     let limit = gpu.device.limits().max_non_sampler_bindings;
     assert!(
         limit <= super::super::device::MAX_VIEWS,
-        "device must enforce MAX_VIEWS (16_384), got {limit}",
+        "device must enforce MAX_VIEWS (32_768), got {limit}",
     );
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
@@ -669,7 +668,7 @@ fn cached_target_count_cap_prevents_descriptor_exhaustion() {
 
     // 2,048 distinct 32x32 El::cache scopes (64x64 bucket = 16 KiB @ 4 B/px = 32 MiB raw total).
     // Without MAX_RETAINED_TARGETS = 1,024 this would allocate 2,048 targets and blow past
-    // D3D12's MAX_VIEWS = 16,384 descriptor heap limit.
+    // D3D12's MAX_VIEWS = 32,768 descriptor heap limit (14–16 slots/target).
     let count = 2048u64;
     let scene: Vec<Instance> = (0..count)
         .flat_map(|id| {
