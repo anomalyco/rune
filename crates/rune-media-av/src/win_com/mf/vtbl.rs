@@ -16,7 +16,10 @@ pub(crate) struct IMFAttributesVtbl {
         unsafe extern "system" fn(this: *mut c_void, key: *const Guid, value: *mut u32) -> HResult,
     pub GetUINT64:
         unsafe extern "system" fn(this: *mut c_void, key: *const Guid, value: *mut u64) -> HResult,
-    pub _pad_9_12: [usize; 4],
+    pub _pad_9: usize,
+    pub GetGUID:
+        unsafe extern "system" fn(this: *mut c_void, key: *const Guid, value: *mut Guid) -> HResult,
+    pub _pad_11_12: [usize; 2],
     pub GetAllocatedString: unsafe extern "system" fn(
         this: *mut c_void,
         key: *const Guid,
@@ -34,7 +37,9 @@ pub(crate) struct IMFAttributesVtbl {
     pub _pad_16_20: [usize; 5],
     pub SetUINT32:
         unsafe extern "system" fn(this: *mut c_void, key: *const Guid, value: u32) -> HResult,
-    pub _pad_22_23: [usize; 2],
+    pub SetUINT64:
+        unsafe extern "system" fn(this: *mut c_void, key: *const Guid, value: u64) -> HResult,
+    pub _pad_23: usize,
     pub SetGUID: unsafe extern "system" fn(
         this: *mut c_void,
         key: *const Guid,
@@ -52,7 +57,12 @@ pub(crate) struct IMFAttributesVtbl {
 #[repr(C)]
 pub(crate) struct IMFActivateVtbl {
     pub base: IMFAttributesVtbl,
-    pub _pad_33_35: [usize; 3],
+    pub ActivateObject: unsafe extern "system" fn(
+        this: *mut c_void,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HResult,
+    pub _pad_34_35: [usize; 2],
 }
 
 #[repr(C)]
@@ -359,10 +369,13 @@ const _: () = {
     assert!(size_of::<IMFAttributesVtbl>() == 33 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, GetUINT32) == 7 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, GetUINT64) == 8 * PTR);
+    assert!(offset_of!(IMFAttributesVtbl, GetGUID) == 10 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, GetAllocatedString) == 13 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, GetBlob) == 15 * PTR);
     assert!(size_of::<IMFActivateVtbl>() == 36 * PTR);
+    assert!(offset_of!(IMFActivateVtbl, ActivateObject) == 33 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, SetUINT32) == 21 * PTR);
+    assert!(offset_of!(IMFAttributesVtbl, SetUINT64) == 22 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, SetGUID) == 24 * PTR);
     assert!(offset_of!(IMFAttributesVtbl, SetUnknown) == 27 * PTR);
     assert!(size_of::<IMFMediaEventGeneratorVtbl>() == 7 * PTR);

@@ -16,12 +16,16 @@
 //!   `navigator.mediaDevices.getUserMedia({ video })` capture through a detached `<video>` element
 //!   (`requestVideoFrameCallback` with timer fallback) and `Camera::web_media_stream()` for WebRTC
 //!   forwarding. Accessed through `js_sys::Reflect` with no extra `web-sys` features.
-//! - **Windows (`windows-media`):** Media Foundation `MFEnumDeviceSources` enumeration loaded
-//!   dynamically from System32 (`mfplat.dll` / `mf.dll`). Live capture returns
-//!   [`CameraError::Unsupported`] pending the Windows/Linux capture backend.
+//! - **Windows (`windows-media`):** Media Foundation `MFEnumDeviceSources` enumeration and
+//!   `IMFSourceReader` live capture loaded dynamically from System32 (`mfplat.dll` / `mf.dll` /
+//!   `mfreadwrite.dll`) on a dedicated MTA worker thread, delivering `NV12` / `BGRA8` GPU frames
+//!   through `IMFDXGIDeviceManager` + `D3d11FrameBridge` when the presenting adapter LUID matches,
+//!   or unpacking `NV12` / `YUY2` / `RGB32` / `ARGB32` on the CPU.
 //! - **Linux:** `/sys/class/video4linux/video*` enumeration verified via V4L2 `VIDIOC_QUERYCAP`
-//!   (`V4L2_CAP_VIDEO_CAPTURE`), skipping metadata-only nodes such as `/dev/video1`. Live capture
-//!   returns [`CameraError::Unsupported`] pending the Windows/Linux capture backend.
+//!   (`V4L2_CAP_VIDEO_CAPTURE`), skipping metadata-only nodes such as `/dev/video1`, plus live
+//!   capture via runtime-loaded (`dlopen`) GStreamer 1.0 (`v4l2src`, falling back to `pipewiresrc`
+//!   when no device ID is requested and no V4L2 capture node exists) pushing `memory:DMABuf` frames
+//!   into [`NativeSurface`] with a pooled CPU `NV12` / `BGRA` / `RGBA` fallback.
 //! - **Other targets / disabled features:** [`MediaPermission::Restricted`], an empty device list,
 //!   and [`CameraError::Unsupported`].
 //!
@@ -51,6 +55,8 @@ mod fake;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux;
+#[cfg(test)]
+mod native_tests;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -86,7 +92,11 @@ mod unsupported;
     allow(dead_code)
 )]
 mod web;
-#[cfg(all(target_os = "windows", feature = "windows-media"))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "windows-media")),
+    allow(dead_code)
+)]
 mod windows;
 
 #[cfg(target_os = "linux")]
@@ -174,6 +184,10 @@ enum ActiveBackend {
         all(target_os = "ios", feature = "ios-media")
     ))]
     Apple(#[allow(dead_code)] apple::AppleSession),
+    #[cfg(all(target_os = "windows", feature = "windows-media"))]
+    Windows(#[allow(dead_code)] windows::WindowsSession),
+    #[cfg(target_os = "linux")]
+    Linux(#[allow(dead_code)] linux::LinuxSession),
     #[cfg(all(
         target_arch = "wasm32",
         target_os = "unknown",
@@ -273,9 +287,29 @@ fn start_platform(
     web::start(config, surface, state).map(ActiveBackend::Web)
 }
 
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+fn start_platform(
+    config: &CameraConfig,
+    surface: &NativeSurface,
+    state: Arc<CaptureState>,
+) -> Result<ActiveBackend, CameraError> {
+    windows::start(config, surface, state).map(ActiveBackend::Windows)
+}
+
+#[cfg(target_os = "linux")]
+fn start_platform(
+    config: &CameraConfig,
+    surface: &NativeSurface,
+    state: Arc<CaptureState>,
+) -> Result<ActiveBackend, CameraError> {
+    linux::start(config, surface, state).map(ActiveBackend::Linux)
+}
+
 #[cfg(not(any(
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "ios", feature = "ios-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
     all(
         target_arch = "wasm32",
         target_os = "unknown",
@@ -414,7 +448,11 @@ impl Camera {
     ///
     /// On Apple platforms, strictly checks `NSCameraUsageDescription` and requires
     /// [`MediaPermission::Granted`] before configuring `AVCaptureSession` and dispatching
-    /// `startRunning` onto a dedicated serial queue. On web, invokes `getUserMedia` synchronously
+    /// `startRunning` onto a dedicated serial queue. On Windows (`windows-media`), activates the
+    /// matching Media Foundation video device and streams from a dedicated MTA `IMFSourceReader`
+    /// worker thread. On Linux, captures through runtime-loaded GStreamer 1.0 (`v4l2src`, falling
+    /// back to `pipewiresrc` when no device ID is requested and no V4L2 capture node exists) on a
+    /// dedicated worker thread. On web, invokes `getUserMedia` synchronously
     /// while returning the handle whose [`surface`](Self::surface) receives frames once resolved.
     /// If asynchronous setup or playback later fails, [`is_stopped`](Self::is_stopped) becomes
     /// `true` and [`last_error`](Self::last_error) holds the cause.

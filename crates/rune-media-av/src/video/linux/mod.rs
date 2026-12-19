@@ -31,25 +31,25 @@
 //! unsound in GLib/GObject.
 
 #[cfg(target_os = "linux")]
-mod abi;
+pub(crate) mod abi;
 mod audio_sink;
 #[cfg(test)]
 mod autoplug_tests;
-mod caps;
+pub(crate) mod caps;
 #[cfg(test)]
 mod dmabuf_tests;
 #[cfg(target_os = "linux")]
-mod ffi;
+pub(crate) mod ffi;
 mod gpu;
-mod lifecycle;
+pub(crate) mod lifecycle;
 #[cfg(test)]
 mod pause_tests;
 #[cfg(target_os = "linux")]
 mod pipeline;
-mod pool;
+pub(crate) mod pool;
 #[cfg(test)]
 mod pool_tests;
-mod state;
+pub(crate) mod state;
 #[cfg(target_os = "linux")]
 mod still;
 #[cfg(test)]

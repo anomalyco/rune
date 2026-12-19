@@ -14,7 +14,8 @@ use vtbl::*;
 use rune_win32::core::{PCWSTR, PWSTR};
 
 use crate::win_com::{
-    ComArg, ComResult, ComUnknown, DxWrapper, Guid, HResult, PropVariant, pwstr_to_string_and_free,
+    ComArg, ComInterface, ComResult, ComUnknown, DxWrapper, Guid, HResult, PropVariant,
+    pwstr_to_string_and_free,
 };
 
 media_interface!(pub(crate) struct IMFAttributes, vtbl = IMFAttributesVtbl, iid = 0x2cd2d921_c447_44a7_a13c_4adabfc247e3);
@@ -65,6 +66,15 @@ impl IMFAttributes {
 }
 
 impl IMFActivate {
+    pub(crate) unsafe fn ActivateObject<T: DxWrapper>(&self) -> ComResult<T> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: `self` is a live `IMFActivate`; `T::IID` identifies the requested interface.
+        unsafe { (self.vtbl().ActivateObject)(self.as_raw(), &<T as ComInterface>::IID, &mut raw) }
+            .ok()?;
+        // SAFETY: On success `ActivateObject` transfers one owned `T` COM pointer into `raw`.
+        unsafe { T::from_raw_opt(raw) }.ok_or(HResult::E_POINTER)
+    }
+
     pub(crate) unsafe fn GetAllocatedString(&self, key: &Guid) -> ComResult<String> {
         let mut raw: PWSTR = ptr::null_mut();
         let mut len: u32 = 0;
@@ -101,6 +111,12 @@ impl IMFMediaType {
         Ok(out)
     }
 
+    pub(crate) unsafe fn GetGUID(&self, key: &Guid) -> ComResult<Guid> {
+        let mut out = Guid::default();
+        unsafe { (self.vtbl().base.GetGUID)(self.as_raw(), key, &mut out) }.ok()?;
+        Ok(out)
+    }
+
     pub(crate) unsafe fn GetBlob(
         &self,
         key: &Guid,
@@ -115,6 +131,10 @@ impl IMFMediaType {
 
     pub(crate) unsafe fn SetUINT32(&self, key: &Guid, value: u32) -> ComResult<()> {
         unsafe { (self.vtbl().base.SetUINT32)(self.as_raw(), key, value) }.ok()
+    }
+
+    pub(crate) unsafe fn SetUINT64(&self, key: &Guid, value: u64) -> ComResult<()> {
+        unsafe { (self.vtbl().base.SetUINT64)(self.as_raw(), key, value) }.ok()
     }
 
     pub(crate) unsafe fn SetGUID(&self, key: &Guid, value: &Guid) -> ComResult<()> {

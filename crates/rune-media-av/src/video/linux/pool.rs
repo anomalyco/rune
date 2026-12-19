@@ -140,7 +140,7 @@ fn alloc_plane(size: usize) -> Vec<u8> {
 /// cleared with an incremented generation whenever frame resolution or format changes or playback
 /// transitions to zero-copy external frames ([`Self::on_external_frame`]) so stale in-flight
 /// buffers are discarded outside the pool lock when dropped.
-pub(super) struct PlaneBufferPool {
+pub(crate) struct PlaneBufferPool {
     inner: Arc<Mutex<PoolInner>>,
     /// Tracks whether the pool has an active CPU-frame generation or retained buffers (updated
     /// only while holding `inner`), letting steady-state dmabuf playback skip locking in
@@ -155,7 +155,7 @@ impl Drop for PlaneBufferPool {
 }
 
 impl PlaneBufferPool {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_limits(MAX_POOLED_PLANES, MAX_POOLED_BYTES)
     }
 
@@ -244,7 +244,7 @@ impl PlaneBufferPool {
 
     /// Drops all currently idle pooled plane buffers outside the pool lock and prevents in-flight
     /// frames from repopulating the pool when they drop (called on pipeline stop, park, and drop).
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         let drained = {
             let mut inner = lock(&self.inner);
             inner.closed = true;
@@ -297,7 +297,7 @@ impl PlaneBufferPool {
 /// Owned [`ByteFrame`] whose plane buffers automatically return to their originating
 /// [`PlaneBufferPool`] on drop unless ownership transfers to [`NativeSurface`] via
 /// [`Self::push_to`].
-pub(super) struct PooledByteFrame {
+pub(crate) struct PooledByteFrame {
     frame: Option<ByteFrame>,
     recycler: Option<Arc<dyn PlaneRecycler>>,
 }
@@ -309,7 +309,7 @@ impl PooledByteFrame {
 
     /// Publishes this frame into `surface`, transferring its plane recycler onto the surface's
     /// `Frame` so the buffers return only after the last consumer drops.
-    pub(super) fn push_to(mut self, surface: &NativeSurface, frame_id: u64) -> Result<(), String> {
+    pub(crate) fn push_to(mut self, surface: &NativeSurface, frame_id: u64) -> Result<(), String> {
         let frame = self.frame.take().expect("PooledByteFrame consumed twice");
         let recycler = self.recycler.take().expect("PooledByteFrame consumed twice");
         surface.push_bytes_with_recycler(frame, frame_id, recycler)
