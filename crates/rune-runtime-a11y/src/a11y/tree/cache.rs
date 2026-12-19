@@ -715,7 +715,12 @@ impl WalkCache {
         }
         self.content_stack.clear();
         if view.topo_is_synced() {
-            if let Some(root) = view.root_slot().filter(|&r| !self.content_clean[r]) {
+            let primary = view.root_slot();
+            let roots = primary.into_iter().chain(
+                view.exiting_slots().filter(|&e| primary != Some(e) && view.node(e).parent().is_none()),
+            );
+            for root in roots {
+                if self.content_clean[root] { continue; }
                 self.content_stack.push((root, false));
                 while let Some((u, ready)) = self.content_stack.pop() {
                     if !ready {

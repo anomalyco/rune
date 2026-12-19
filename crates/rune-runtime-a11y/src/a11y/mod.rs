@@ -78,7 +78,9 @@ pub(crate) fn has_present_child(view: crate::runtime::semantic::SemanticView<'_>
         let root_present = view.is_present(i);
         view.children(i).any(|c| !(root_present && view.is_slot_exiting(c)))
     } else {
-        view.get_node(i + 1).is_some_and(|c| c.parent() == Some(i))
+        i.checked_add(1)
+            .and_then(|next| view.get_node(next))
+            .is_some_and(|c| c.parent() == Some(i))
     }
 }
 
@@ -102,13 +104,14 @@ pub(crate) fn for_each_preorder_all(
 }
 
 /// Stackless reverse pre-order walk of `root`'s subtree, skipping retained exiting tail subtrees
-/// when `root` is present.
+/// when `root` is present. Caller must ensure `view.topo_is_synced()` holds.
 #[allow(dead_code)]
 pub(crate) fn for_each_rev_preorder(
     view: crate::runtime::semantic::SemanticView<'_>,
     root: usize,
     mut visit: impl FnMut(usize),
 ) {
+    debug_assert!(view.topo_is_synced(), "for_each_rev_preorder requires synced SlotTopo");
     if view.get_node(root).is_none() {
         return;
     }

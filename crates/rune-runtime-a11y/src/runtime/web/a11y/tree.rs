@@ -353,7 +353,17 @@ impl WebA11yTreeHelpers for RuntimeCore {
         let presentational = matches!(n.role(), "none" | "presentation");
         let live = effective_live(n);
         let live_role = roles::default_live(n.role()).and_then(|_| roles::container_aria(n.role()));
-        let text_aria = (n.text().is_some() && !super::helpers::core_has_present_child(self, i))
+        let text_aria = (n.text().is_some()
+            && (end <= i.saturating_add(1)
+                || (self.tree.topo_is_synced() && {
+                    let rp = self.tree.is_present(i);
+                    !self.tree.children(i).any(|c| {
+                        !(rp && self.tree.is_exiting(c)) && c < end && {
+                            let cid = self.tree.node(c).id;
+                            !self.is_exiting(cid) && self.scene.contains(cid)
+                        }
+                    })
+                })))
             .then(|| {
                 roles::container_aria(n.role())
                     .or_else(|| (n.role() == "blockquote").then_some("blockquote"))
@@ -490,15 +500,22 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     && (nj.handlers.on_press.is_some() || nj.role() == "button" || roles::web_control_role(nj.role()).is_some())
             };
             if self.tree.topo_is_synced() {
-                let rp = self.tree.is_present(i);
-                let mut cur = self.tree.walk_preorder_skip(i);
-                cur.next();
-                let mut found = false;
-                while let Some(j) = cur.next() {
-                    if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
-                    if is_ctrl(j) { found = true; break; }
+                if end <= i.saturating_add(1) {
+                    false
+                } else {
+                    let rp = self.tree.is_present(i);
+                    let mut cur = self.tree.walk_preorder_skip(i);
+                    cur.next();
+                    let mut found = false;
+                    while let Some(j) = cur.next() {
+                        if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
+                        if j >= end { break; }
+                        let jid = self.tree.node(j).id;
+                        if self.is_exiting(jid) || !self.scene.contains(jid) { cur.skip_subtree(j); continue; }
+                        if is_ctrl(j) { found = true; break; }
+                    }
+                    found
                 }
-                found
             } else {
                 (i + 1..end).any(is_ctrl)
             }

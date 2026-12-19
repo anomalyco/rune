@@ -139,7 +139,9 @@ pub(crate) fn core_has_present_child(core: &RuntimeCore, i: usize) -> bool {
         let rp = core.tree.is_present(i);
         core.tree.children(i).any(|c| !(rp && core.tree.is_exiting(c)))
     } else {
-        core.tree.get_node(i + 1).is_some_and(|c| c.parent() == Some(i))
+        i.checked_add(1)
+            .and_then(|next| core.tree.get_node(next))
+            .is_some_and(|c| c.parent() == Some(i))
     }
 }
 
@@ -165,11 +167,10 @@ pub(crate) fn core_for_each_preorder_all(core: &RuntimeCore, mut visit: impl FnM
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn core_preorder_subtree_end(core: &RuntimeCore, root: usize) -> usize {
-    if core.tree.topo_is_synced() {
-        let rp = core.tree.is_present(root);
+    if core.tree.topo_is_synced() && core.tree.is_present(root) {
         match core.tree.subtree_skip_next(root) {
-            Some(next) if !(rp && core.tree.is_exiting(next)) => return next,
-            None if !rp || core.tree.exiting_slots().is_empty() => return core.tree.nodes.len(),
+            Some(next) if next > root && !core.tree.is_exiting(next) => return next,
+            None if core.tree.exiting_slots().is_empty() => return core.tree.nodes.len(),
             _ => {}
         }
     }
@@ -328,7 +329,21 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
             let rp = self.tree.is_present(root);
             let mut cur = self.tree.walk_preorder_skip(root);
             while let Some(j) = cur.next() {
-                if (rp && self.tree.is_exiting(j)) || !visit(j, &mut out) {
+                if rp && self.tree.is_exiting(j) {
+                    cur.skip_subtree(j);
+                    continue;
+                }
+                if j >= end {
+                    break;
+                }
+                if j != root {
+                    let id = self.tree.node(j).id;
+                    if self.is_exiting(id) || !self.scene.contains(id) {
+                        cur.skip_subtree(j);
+                        continue;
+                    }
+                }
+                if !visit(j, &mut out) {
                     cur.skip_subtree(j);
                 }
             }
