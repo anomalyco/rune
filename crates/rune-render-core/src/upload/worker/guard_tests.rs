@@ -197,3 +197,66 @@ fn register_eager_rolls_back_active_worker_on_panic() {
     assert_eq!(*shutdown_keys.lock().unwrap(), vec![55]);
     assert!(matches!(*pending.state.lock().unwrap(), PendingState::Closed));
 }
+
+#[test]
+fn pending_deque_preserves_fifo_across_eviction_drop_and_wraparound() {
+    let reg: DeferredRegistry<TrackedHandle, u64> = DeferredRegistry::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    // Wave 1: drain 8 entries to advance the VecDeque head index.
+    let wave1: Vec<_> = (1..=8u64)
+        .map(|k| new_waiting(k, TrackedHandle { drops: Arc::clone(&drops) }))
+        .collect();
+    for g in &wave1 {
+        reg.push_pending(g);
+    }
+    let mut seen1 = Vec::new();
+    let (_, any1) = reg.activate_all(
+        |key, _| {
+            seen1.push(key);
+            Some((key, Vec::<()>::new(), Some(key)))
+        },
+        |_| true,
+        |_| {},
+    );
+    assert!(any1);
+    assert_eq!(seen1, (1..=8u64).collect::<Vec<_>>());
+    assert!(!reg.has_pending());
+
+    // Wave 2: exercise wrap-around with a dropped weak guard, a duplicate key evicted once, and a
+    // late enqueue from `publish` (after `pg.state` is released, respecting lock order).
+    let g10 = new_waiting(10, TrackedHandle { drops: Arc::clone(&drops) });
+    let g_dead = new_waiting(20, TrackedHandle { drops: Arc::clone(&drops) });
+    let g30_first = new_waiting(30, TrackedHandle { drops: Arc::clone(&drops) });
+    let g30_second = new_waiting(30, TrackedHandle { drops: Arc::clone(&drops) });
+    let g40 = new_waiting(40, TrackedHandle { drops: Arc::clone(&drops) });
+    let g50 = new_waiting(50, TrackedHandle { drops: Arc::clone(&drops) });
+    for g in [&g10, &g_dead, &g30_first, &g30_second, &g40] {
+        reg.push_pending(g);
+    }
+    drop(g_dead);
+    reg.evict_pending_by_key(30);
+    assert!(matches!(*g30_first.state.lock().unwrap(), PendingState::Closed));
+    assert!(matches!(*g30_second.state.lock().unwrap(), PendingState::Waiting(_)));
+
+    let mut seen2 = Vec::new();
+    let mut pushed_late = false;
+    let (_, any2) = reg.activate_all(
+        |key, _| {
+            seen2.push(key);
+            Some((key, Vec::<()>::new(), Some(key)))
+        },
+        |_| {
+            if !pushed_late {
+                pushed_late = true;
+                reg.push_pending(&g50);
+            }
+            true
+        },
+        |_| {},
+    );
+    assert!(any2);
+    assert_eq!(seen2, vec![10, 30, 40, 50]);
+    assert!(!reg.has_pending());
+    assert_eq!(drops.load(Ordering::Acquire), 14);
+}

@@ -603,3 +603,98 @@ fn smart_invert_flag_in_color_uniform_and_video_shader() {
         "pre-inverted video pixel: {px_inv:?}",
     );
 }
+
+#[test]
+fn surface_damage_tracker_matches_inline_and_spilled_prev_lists() {
+    let make_draw = |key: usize, draw_index: usize, before_instance: u32, revision: u64, x: u32| {
+        let rect = [x as f32, 0.0, 10.0, 10.0];
+        let clip = [0.0, 0.0, 1000.0, 100.0];
+        super::damage::TrackedSurfaceDraw {
+            key,
+            draw_index,
+            before_instance,
+            enclosing_scope: 0,
+            in_plain_scope: true,
+            revision,
+            frame_id: revision,
+            geom: super::damage::SurfaceGeomStamp {
+                place: SurfacePlace::CENTRED,
+                filter: ImageFilter::Linear,
+                fit: SurfaceFit::Fit,
+                rect: rect.map(f32::to_bits),
+                radii: [0.0f32; 4].map(f32::to_bits),
+                clip: clip.map(f32::to_bits),
+                fade: [0; 4],
+                opacity: 1.0f32.to_bits(),
+                upright_size: [10, 10],
+                crop_bits: [0.0f32, 0.0, 10.0, 10.0].map(f32::to_bits),
+                orient: Orient::UP,
+                mirrored: false,
+                format_tag: 0,
+                color: ColorInfo::default(),
+                hdr_peak_bits: u32::MAX,
+                punch: false,
+            },
+            rect,
+            clip,
+            image_rect: [0.0, 0.0, 10.0, 10.0],
+            coded_size: [10, 10],
+            biplanar: false,
+            is_full_crop: true,
+            exact: true,
+            screen_bounds: Some([x, 0, x + 10, 10]),
+            byte_delta: None,
+        }
+    };
+
+    let mut tracker = super::damage::SurfaceDamageTracker::default();
+    assert!(tracker.update(Vec::new(), false, 1.0, (1000, 100)));
+    tracker.mark_committed();
+
+    // Exactly at the inline capacity (16).
+    let inline_draws: Vec<_> =
+        (0..16).map(|i| make_draw(i, i, (i + 1) as u32, 1, (i * 12) as u32)).collect();
+    assert!(!tracker.update(inline_draws.clone(), false, 1.0, (1000, 100)));
+    tracker.mark_committed();
+    assert!(tracker.update(inline_draws, false, 1.0, (1000, 100)));
+    assert!(tracker.active_rects().is_empty());
+    assert!(tracker.removed_rects().is_empty());
+    assert!(tracker.changed_befores().is_empty());
+
+    // Spilled past 16 (20 committed draws), including duplicate key 77 at indices 3 and 18.
+    let make_spilled = |rev_a: u64, rev_b: u64| -> Vec<_> {
+        (0..20)
+            .map(|i| {
+                let key = if i == 3 || i == 18 { 77 } else { 100 + i };
+                let rev = if i == 3 {
+                    rev_a
+                } else if i == 18 {
+                    rev_b
+                } else {
+                    1
+                };
+                make_draw(key, i, (i + 1) as u32, rev, (i * 12) as u32)
+            })
+            .collect()
+    };
+    tracker.mark_committed();
+    assert!(!tracker.update(make_spilled(1, 1), false, 1.0, (1000, 100)));
+    tracker.mark_committed();
+    assert!(tracker.update(make_spilled(1, 1), false, 1.0, (1000, 100)));
+
+    // Only the second duplicate entry (index 18, before_instance 19) bumped its revision.
+    assert!(!tracker.update(make_spilled(1, 2), false, 1.0, (1000, 100)));
+    assert_eq!(tracker.changed_befores(), &[19]);
+    assert_eq!(tracker.active_rects(), &[[216, 0, 226, 10]]);
+    assert!(tracker.removed_rects().is_empty());
+    assert!(!tracker.force_whole());
+
+    // Dropping index 18 forces fallback scan matching for index 19 and removes only index 18.
+    let mut trimmed = make_spilled(1, 1);
+    trimmed.remove(18);
+    assert!(!tracker.update(trimmed, false, 1.0, (1000, 100)));
+    assert_eq!(tracker.changed_befores(), &[19]);
+    assert!(tracker.active_rects().is_empty());
+    assert_eq!(tracker.removed_rects(), &[[216, 0, 226, 10]]);
+    assert!(!tracker.force_whole());
+}

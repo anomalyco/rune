@@ -159,9 +159,10 @@ impl Renderer {
         if flushed_fallback {
             let seq = self.layers.encode_tracker.alloc_seq();
             self.uploads.globals_fallback_sync.on_record(seq);
-            self.layers.encode_tracker.record_encoder(
+            self.layers.encode_tracker.record_encoder_one(
                 encoder,
-                vec![(std::sync::Arc::clone(&self.uploads.globals_fallback_sync), seq)],
+                std::sync::Arc::clone(&self.uploads.globals_fallback_sync),
+                seq,
             );
         }
         self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
