@@ -554,7 +554,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
         // only the mounted viewport slice.
         let mut cur = self.tree.node(i).parent();
         while let Some(p) = cur {
-            if self.semantic_view().contains_virtual(self.tree.node(p).path) {
+            if self.semantic_view().contains_virtual(&self.tree.node(p).path) {
                 return None;
             }
             if p == container.node {

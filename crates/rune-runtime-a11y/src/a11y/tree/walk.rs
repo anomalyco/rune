@@ -210,7 +210,7 @@ fn control_words(
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)
-            || crate::runtime::is_elided_inline_child(nodes, view.geom(), i))
+            || crate::runtime::is_elided_inline_child(view.nodes(), view.geom(), i))
     {
         w.flags.set(WalkFlags::GONE);
     }
