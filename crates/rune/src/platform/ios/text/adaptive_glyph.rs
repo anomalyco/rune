@@ -9,6 +9,7 @@
 use std::ops::Range;
 
 use crate::AdaptiveGlyph;
+use crate::edit::TextEdit;
 use crate::runtime::KeyboardEdit;
 
 use super::doc::{DocKind, TextDoc};
@@ -97,7 +98,9 @@ pub(crate) fn map_replacement_ns_range(
 /// [`MAX_ADAPTIVE_GLYPH_BYTES`], and `replacement_u16` (when `Some`) maps to valid UTF-16 scalar
 /// boundaries. If an IME composition is active on `doc`, commits it first via
 /// [`TextDoc::unmark_text`] so `TextEdit::text` matches the full-field UTF-8 byte offsets in
-/// [`AdaptiveGlyph::replacement_range`] without incrementing `composition_gen`.
+/// [`AdaptiveGlyph::replacement_range`] without incrementing `composition_gen`, and attaches the
+/// expected shadow window `(base_start, len, TextEdit::hash_bytes(text))` whenever
+/// `replacement_range` is `Some` so dispatch drops stale offsets if the committed field diverges.
 pub(crate) fn prepare_adaptive_glyph_edits(
     doc: &mut TextDoc,
     content_identifier: String,
@@ -116,13 +119,24 @@ pub(crate) fn prepare_adaptive_glyph_edits(
             ResolvedReplacement::Invalid => return Vec::new(),
         },
     };
+    let expected_window = replacement_range.as_ref().map(|_| {
+        let text = doc.text();
+        (
+            doc.base_start(),
+            text.len(),
+            TextEdit::hash_bytes(text.as_bytes()),
+        )
+    });
     let mut edits = doc.unmark_text();
-    edits.push(KeyboardEdit::AdaptiveGlyph(Box::new(AdaptiveGlyph {
-        content_identifier,
-        content_description,
-        image_bytes,
-        replacement_range,
-    })));
+    edits.push(KeyboardEdit::AdaptiveGlyph {
+        glyph: Box::new(AdaptiveGlyph {
+            content_identifier,
+            content_description,
+            image_bytes,
+            replacement_range,
+        }),
+        expected_window,
+    });
     edits
 }
 

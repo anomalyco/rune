@@ -44,6 +44,17 @@ fn sample_glyph(
     }
 }
 
+fn glyph_edit(glyph: AdaptiveGlyph, expected_window: Option<(usize, usize, u64)>) -> KeyboardEdit {
+    KeyboardEdit::AdaptiveGlyph {
+        glyph: Box::new(glyph),
+        expected_window,
+    }
+}
+
+fn window_of(offset: usize, text: &str) -> Option<(usize, usize, u64)> {
+    Some((offset, text.len(), TextEdit::hash_bytes(text.as_bytes())))
+}
+
 #[test]
 fn adaptive_glyph_cap_and_debug_summary() {
     assert_eq!(AdaptiveGlyph::MAX_IMAGE_BYTES, 16 * 1024 * 1024);
@@ -285,11 +296,7 @@ fn prepare_edits_validates_kind_cap_range_and_composition() {
             vec![1, 2, 3],
             None
         ),
-        vec![KeyboardEdit::AdaptiveGlyph(Box::new(sample_glyph(
-            "g1",
-            vec![1, 2, 3],
-            None
-        )))]
+        vec![glyph_edit(sample_glyph("g1", vec![1, 2, 3], None), None)]
     );
     assert_eq!(
         prepare_adaptive_glyph_edits(
@@ -299,11 +306,10 @@ fn prepare_edits_validates_kind_cap_range_and_composition() {
             vec![4],
             Some((1, 3))
         ),
-        vec![KeyboardEdit::AdaptiveGlyph(Box::new(sample_glyph(
-            "g2",
-            vec![4],
-            Some(1..5)
-        )))]
+        vec![glyph_edit(
+            sample_glyph("g2", vec![4], Some(1..5)),
+            window_of(0, "a😀b")
+        )]
     );
 
     // Active composition: invalid split surrogate leaves composition intact; valid range commits first.
@@ -331,7 +337,10 @@ fn prepare_edits_validates_kind_cap_range_and_composition() {
         edits,
         vec![
             KeyboardEdit::FinishComposition,
-            KeyboardEdit::AdaptiveGlyph(Box::new(sample_glyph("g4", vec![7], Some(6..9)))),
+            glyph_edit(
+                sample_glyph("g4", vec![7], Some(6..9)),
+                window_of(0, "a😀bに"),
+            ),
         ]
     );
 }
@@ -340,6 +349,7 @@ struct GlyphForm {
     plain: TextEdit,
     rich: TextEdit,
     enable_glyph: bool,
+    max_len: Option<usize>,
     wrap_secure: bool,
     pw_before: TextEdit,
     pw_after: TextEdit,
@@ -354,6 +364,9 @@ fn glyph_view(s: &GlyphForm, _: &mut Cx<GlyphForm>) -> El {
         .key("rich")
         .size(260.0, 40.0)
         .on_edit(|st: &mut GlyphForm| &mut st.rich);
+    if let Some(limit) = s.max_len {
+        rich_field = rich_field.max_len(limit);
+    }
     if s.enable_glyph {
         rich_field = rich_field.on_adaptive_glyph(|st: &mut GlyphForm, glyph, _| {
             if let Some(range) = &glyph.replacement_range
@@ -429,6 +442,7 @@ fn new_runtime() -> Runtime<GlyphForm> {
             plain: TextEdit::new("plain"),
             rich: TextEdit::new("hi there").rich(),
             enable_glyph: true,
+            max_len: None,
             wrap_secure: false,
             pw_before: TextEdit::default(),
             pw_after: TextEdit::default(),
@@ -544,10 +558,8 @@ fn runtime_session_supports_delivery_toggle_composition_and_secure_guards() {
 
     // 3. Runtime-level byte-cap defense rejects oversized glyph even if queued directly.
     let huge = sample_glyph("huge", vec![0u8; MAX_ADAPTIVE_GLYPH_BYTES + 1], None);
-    rt.core_mut().queue_keyboard_edit(
-        rich_target.clone(),
-        KeyboardEdit::AdaptiveGlyph(Box::new(huge)),
-    );
+    rt.core_mut()
+        .queue_keyboard_edit(rich_target.clone(), glyph_edit(huge, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.received.len(), 1);
 
@@ -626,7 +638,7 @@ fn runtime_session_supports_delivery_toggle_composition_and_secure_guards() {
     let cur_target = sec_active.target.clone();
     rt.core_mut().queue_keyboard_edit(
         cur_target,
-        KeyboardEdit::AdaptiveGlyph(Box::new(sample_glyph("blocked", vec![1], None))),
+        glyph_edit(sample_glyph("blocked", vec![1], None), None),
     );
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.received.len(), 1);
@@ -647,7 +659,7 @@ fn runtime_session_supports_delivery_toggle_composition_and_secure_guards() {
         assert!(!active.traits.supports_adaptive_image_glyph);
         rt.core_mut().queue_keyboard_edit(
             active.target.clone(),
-            KeyboardEdit::AdaptiveGlyph(Box::new(sample_glyph("blocked", vec![1], None))),
+            glyph_edit(sample_glyph("blocked", vec![1], None), None),
         );
         rt.frame(1.0 / 60.0);
     }
@@ -656,10 +668,190 @@ fn runtime_session_supports_delivery_toggle_composition_and_secure_guards() {
     // 8. Stale `rich_target` after focus changed is rejected.
     rt.core_mut().queue_keyboard_edit(
         rich_target,
-        KeyboardEdit::AdaptiveGlyph(Box::new(sample_glyph("stale", vec![1], None))),
+        glyph_edit(sample_glyph("stale", vec![1], None), None),
     );
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.received.len(), 1);
+}
+
+#[test]
+fn stale_replacement_range_dropped_when_commit_or_text_diverges() {
+    let mut rt = new_runtime();
+    let mut mgr = SessionManager::default();
+    tap(&mut rt, 1, "rich", 0.0);
+    let _ = mgr.sync(sample_runtime(rt.core_mut()));
+
+    let reset = |rt: &mut Runtime<GlyphForm>,
+                 mgr: &mut SessionManager,
+                 text: &str,
+                 caret: usize,
+                 max_len: Option<usize>| {
+        rt.update(|s, _| {
+            let mut ed = TextEdit::new(text).rich();
+            ed.set_selection(caret, caret);
+            s.rich = ed;
+            s.max_len = max_len;
+            s.received.clear();
+        });
+        rt.frame(1.0 / 60.0);
+        let _ = mgr.sync(sample_runtime(rt.core_mut()));
+        mgr.active().unwrap().id
+    };
+
+    // 1. max_len(2) rejects marked "x" at 1..2 in "ab"; stale 1..2 must not overwrite "b".
+    let id = reset(&mut rt, &mut mgr, "ab", 1, Some(2));
+    let mark = mgr.mutate(id, |d| d.set_marked_text("x", (1, 0))).unwrap();
+    for edit in mark.edits {
+        rt.core_mut().queue_keyboard_edit(mark.target.clone(), edit);
+    }
+    rt.frame(1.0 / 60.0);
+    let _ = mgr.sync(sample_runtime(rt.core_mut()));
+    assert_eq!(mgr.active().unwrap().doc.text(), "axb");
+    assert!(rt.state.rich.is_composing());
+    assert_eq!(rt.state.rich.text, "ab");
+
+    let dropped = mgr
+        .mutate(id, |d| {
+            prepare_adaptive_glyph_edits(
+                d,
+                "gen-drop".into(),
+                "cat".into(),
+                vec![1, 2],
+                Some((1, 2)),
+            )
+        })
+        .unwrap();
+    for edit in dropped.edits {
+        rt.core_mut()
+            .queue_keyboard_edit(dropped.target.clone(), edit);
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.received.is_empty());
+    assert_eq!(rt.state.rich.text, "ab");
+    assert!(!rt.state.rich.is_composing());
+
+    // 2. Accepted composition ("ab" + marked "x" -> "axb") delivers replacement_range 1..2.
+    let id = reset(&mut rt, &mut mgr, "ab", 1, None);
+    let mark = mgr.mutate(id, |d| d.set_marked_text("x", (1, 0))).unwrap();
+    for edit in mark.edits {
+        rt.core_mut().queue_keyboard_edit(mark.target.clone(), edit);
+    }
+    rt.frame(1.0 / 60.0);
+    let _ = mgr.sync(sample_runtime(rt.core_mut()));
+    let accepted = mgr
+        .mutate(id, |d| {
+            prepare_adaptive_glyph_edits(d, "gen-ok".into(), "cat".into(), vec![3, 4], Some((1, 2)))
+        })
+        .unwrap();
+    for edit in accepted.edits {
+        rt.core_mut()
+            .queue_keyboard_edit(accepted.target.clone(), edit);
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.received.len(), 1);
+    assert_eq!(rt.state.received[0].content_identifier, "gen-ok");
+    assert_eq!(rt.state.received[0].replacement_range, Some(1..2));
+    assert_eq!(rt.state.rich.text, "acatb");
+    assert!(!rt.state.rich.is_composing());
+
+    // 3. No replacement_range (None) is still delivered cleanly after composition (accepted or cut).
+    for (limit, glyph_id) in [(Some(2), "gen-none-cut"), (None, "gen-none-ok")] {
+        let id = reset(&mut rt, &mut mgr, "ab", 1, limit);
+        let mark = mgr.mutate(id, |d| d.set_marked_text("x", (1, 0))).unwrap();
+        for edit in mark.edits {
+            rt.core_mut().queue_keyboard_edit(mark.target.clone(), edit);
+        }
+        rt.frame(1.0 / 60.0);
+        let _ = mgr.sync(sample_runtime(rt.core_mut()));
+        let none_range = mgr
+            .mutate(id, |d| {
+                prepare_adaptive_glyph_edits(d, glyph_id.into(), "cat".into(), vec![5], None)
+            })
+            .unwrap();
+        for edit in none_range.edits {
+            rt.core_mut()
+                .queue_keyboard_edit(none_range.target.clone(), edit);
+        }
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.received.len(), 1, "{glyph_id}");
+        assert_eq!(rt.state.received[0].content_identifier, glyph_id);
+        assert_eq!(rt.state.received[0].replacement_range, None);
+        assert!(!rt.state.rich.is_composing());
+    }
+
+    // 4. Same-length text divergence ("axb" -> "ayb") is rejected by window hash mismatch.
+    let id = reset(&mut rt, &mut mgr, "axb", 1, None);
+    let same_len = mgr
+        .mutate(id, |d| {
+            prepare_adaptive_glyph_edits(
+                d,
+                "gen-same-len".into(),
+                "cat".into(),
+                vec![6],
+                Some((1, 2)),
+            )
+        })
+        .unwrap();
+    for edit in same_len.edits {
+        rt.core_mut()
+            .queue_keyboard_edit(same_len.target.clone(), edit);
+    }
+    rt.update(|s, _| s.rich = TextEdit::new("ayb").rich());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.received.is_empty());
+    assert_eq!(rt.state.rich.text, "ayb");
+
+    // 5. Windowed multi-line field matches at base_start; out-of-window / mid-char ranges drop.
+    let id = reset(&mut rt, &mut mgr, "first\nab\nlast", 7, None);
+    let active = mgr.active().unwrap();
+    assert_eq!(active.doc.base_start(), 6);
+    let target = active.target.clone();
+    let mark = mgr.mutate(id, |d| d.set_marked_text("x", (1, 0))).unwrap();
+    for edit in mark.edits {
+        rt.core_mut().queue_keyboard_edit(mark.target.clone(), edit);
+    }
+    rt.frame(1.0 / 60.0);
+    let _ = mgr.sync(sample_runtime(rt.core_mut()));
+    let win_ok = mgr
+        .mutate(id, |d| {
+            prepare_adaptive_glyph_edits(d, "gen-win".into(), "cat".into(), vec![7], Some((1, 2)))
+        })
+        .unwrap();
+    for edit in win_ok.edits {
+        rt.core_mut()
+            .queue_keyboard_edit(win_ok.target.clone(), edit);
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.received.len(), 1);
+    assert_eq!(rt.state.received[0].replacement_range, Some(7..8));
+    assert_eq!(rt.state.rich.text, "first\nacatb\nlast");
+
+    rt.update(|s, _| s.received.clear());
+    rt.core_mut().queue_keyboard_edit(
+        target.clone(),
+        glyph_edit(
+            sample_glyph("gen-oow", vec![8], Some(0..1)),
+            window_of(6, "acatb"),
+        ),
+    );
+    rt.core_mut().queue_keyboard_edit(
+        target,
+        glyph_edit(
+            sample_glyph("gen-ovf", vec![8], Some(0..0)),
+            Some((usize::MAX, 1, 0)),
+        ),
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.received.is_empty());
+
+    let _ = reset(&mut rt, &mut mgr, "a😀b", 0, None);
+    let target = mgr.active().unwrap().target.clone();
+    rt.core_mut().queue_keyboard_edit(
+        target,
+        glyph_edit(sample_glyph("gen-utf8", vec![9], Some(1..2)), None),
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.received.is_empty());
 }
 
 #[test]

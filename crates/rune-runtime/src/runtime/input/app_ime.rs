@@ -37,7 +37,16 @@ use super::*;
     FinishComposition,
     /// An inline adaptive image glyph (such as an iOS 18.0+ Genmoji) delivered to the focused
     /// field's `El::on_adaptive_glyph` callback. Boxed to keep `KeyboardEdit` and `Action` small.
-    AdaptiveGlyph(Box<crate::AdaptiveGlyph>),
+    ///
+    /// When `expected_window` is `Some((offset, len, hash))`, dispatch verifies that the live
+    /// `TextEdit::text` slice at `offset..offset + len` still exists on UTF-8 char boundaries with
+    /// matching `TextEdit::hash_bytes` (and covers any `replacement_range`) before invoking the
+    /// callback, dropping stale offsets if a queued edit or composition commit was rejected or
+    /// transformed (for example by `El::max_len`).
+    AdaptiveGlyph {
+        glyph: Box<crate::AdaptiveGlyph>,
+        expected_window: Option<(usize, usize, u64)>,
+    },
 }
 
 /// What the app's editor was last told the input method shows.
@@ -117,6 +126,35 @@ impl Drop for AppComposition {
 /// An `El::ime_cursor` element's drawn rect, device pixels, as the window's IME area in points.
 #[doc(hidden)] pub fn area(r: [f32; 4], s: f32) -> [f32; 4] {
     [r[0] / s, r[1] / s, (r[2] - r[0]) / s, (r[3] - r[1]) / s]
+}
+
+fn adaptive_glyph_matches_edit(
+    edit: &crate::edit::TextEdit,
+    replacement_range: Option<&std::ops::Range<usize>>,
+    expected_window: Option<(usize, usize, u64)>,
+) -> bool {
+    if let Some(range) = replacement_range
+        && (edit.is_composing() || edit.text.get(range.clone()).is_none())
+    {
+        return false;
+    }
+    if let Some((offset, len, hash)) = expected_window {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        let Some(window) = edit.text.get(offset..end) else {
+            return false;
+        };
+        if crate::edit::TextEdit::hash_bytes(window.as_bytes()) != hash {
+            return false;
+        }
+        if let Some(range) = replacement_range
+            && (range.start < offset || range.end > end)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl RuntimeCore {
@@ -439,7 +477,10 @@ impl RuntimeCore {
                     false
                 }
             },
-            KeyboardEdit::AdaptiveGlyph(glyph) => match target {
+            KeyboardEdit::AdaptiveGlyph {
+                glyph,
+                expected_window,
+            } => match target {
                 KeyboardTarget::Field { .. } => {
                     if self.focused_input_read_only()
                         || self.focused_ime_is_secure()
@@ -448,13 +489,23 @@ impl RuntimeCore {
                     {
                         return false;
                     }
-                    let Some(hook) = self
+                    let Some((hook, access)) = self
                         .focused_input()
                         .filter(|i| i.accepts_adaptive_glyph())
-                        .and_then(|i| i.adaptive_glyph.clone())
+                        .and_then(|i| i.adaptive_glyph.clone().zip(i.access.clone()))
                     else {
                         return false;
                     };
+                    if access(app.states()).is_none_or(|edit| {
+                        edit.is_secure()
+                            || !adaptive_glyph_matches_edit(
+                                edit,
+                                glyph.replacement_range.as_ref(),
+                                expected_window,
+                            )
+                    }) {
+                        return false;
+                    }
                     self.edit.pending_period_space = None;
                     let payload = *glyph;
                     let mut delivered = false;
