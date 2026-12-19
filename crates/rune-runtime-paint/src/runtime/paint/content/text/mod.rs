@@ -36,10 +36,10 @@ impl PaintContentTextCoreExt for RuntimeCore {
             cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, rotated, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
+        let (nw, nh) = self.node_size(&self.tree.nodes[i]);
         let (node_id, color, tk, raster, zk, zr) = {
             let n = &self.tree.nodes[i];
             let color = text_tint(n, text_color, group, press_to, pressed);
-            let (nw, nh) = self.node_size(n);
             let (zk, zr) = match cover {
                 Some((k, c)) => (k, [r[0] + c[0] * s, r[1] + c[1] * s,
                     r[0] + (c[0] + nw * k) * s, r[1] + (c[1] + nh * k) * s]),

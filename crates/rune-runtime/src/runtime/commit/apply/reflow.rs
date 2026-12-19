@@ -46,7 +46,7 @@ impl RuntimeCore {
             }
             row = p;
         }
-        let aligned = |i| above(nodes, i).filter(|&j| same_span(&nodes[j], &nodes[i]));
+        let aligned = |i| above(nodes, geom, i).filter(|&j| same_span(nodes, geom, &nodes[j], &nodes[i]));
         let mut source = aligned(row)?;
         // A full-width rule can sit between adjacent rows.
         if source + 1 == row && !nodes[source].has_text() { source = aligned(source)?; }

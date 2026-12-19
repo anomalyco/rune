@@ -579,7 +579,7 @@ impl Measurement<'_> {
                         }
                     }
                 }
-                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, self.prev_geom(self.layout), v, plan, hb) {
+                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), v, plan, hb) {
                     remount_uniform_grid = Some((self.nodes[plan.old_list_idx].id, self.commits, hb));
                 }
                 v.reanchor_if_excluded();

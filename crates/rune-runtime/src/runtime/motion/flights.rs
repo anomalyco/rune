@@ -354,6 +354,7 @@ impl tracks::MotionState {
     #[doc(hidden)] pub fn capture_launch(
         &mut self,
         tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
         paint: &paint_state::PaintState,
         scale: f32,
         viewport: (f32, f32),

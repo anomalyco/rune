@@ -13,7 +13,7 @@ fn box_to_rect(b: &BoxLayout) -> MRect {
 #[inline]
 fn lookup_hidden_box(hidden: &[(NodeId, BoxLayout)], id: NodeId) -> BoxLayout {
     hidden
-        .binary_search_by_key(&id.0, |&(k, _)| k)
+        .binary_search_by_key(&id.0, |&(k, _)| k.0)
         .map_or(BoxLayout::ZERO, |i| hidden[i].1)
 }
 

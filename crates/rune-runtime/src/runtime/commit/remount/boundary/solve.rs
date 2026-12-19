@@ -207,7 +207,6 @@ fn place_interior_node(
 /// `box_layout` or `NodeTables` inset updates and collecting `(span_start, span_end, has_text)`
 /// clean reused text spans in the same single walk so scrollport text layout skips them in O(1).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn place_interior_subtree(
     taffy: &LayoutEngine,
     old_nodes: &[Node],

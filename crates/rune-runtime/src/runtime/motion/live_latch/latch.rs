@@ -261,6 +261,7 @@ impl timer_wake::FrameState {
             if !needs_mut {
                 continue;
             }
+            let node_size = types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes).size(node);
             let Some(ex) = node.cold.extra_mut() else { continue };
             let Some(cold) = ex.cold.get_mut_if_some() else { continue };
             let Some(rare) = cold.rare.get_mut_if_some() else { continue };
@@ -512,13 +513,13 @@ impl timer_wake::FrameState {
                             if bound.is_auto_open()
                                 && matches!(op, LatchOp::Snap(b) if sanitize(f32::decode(b)).is_none())
                             {
-                                let nh = types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes).h(node); if let Some(h) = sanitize(nh) {
+                                if let Some(h) = sanitize(node_size.1) {
                                     scene.snap(node.id, prop, h);
                                 }
                                 want_collapse = Some(false);
                                 continue;
                             }
-                            let (nw, nh) = types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes).size(node); let fallback = scene.get(node.id, prop).unwrap_or(if is_height { nh } else { nw });
+                            let (nw, nh) = node_size; let fallback = scene.get(node.id, prop).unwrap_or(if is_height { nh } else { nw });
                             let valid = match op {
                                 LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } => sanitize(f32::decode(b)).is_some(),
                                 LatchOp::Pulse { active: a, rest: r, .. } => sanitize(f32::decode(a)).is_some() && sanitize(f32::decode(r)).is_some(),

@@ -167,7 +167,7 @@ impl MotionState {
     #[doc(hidden)] pub fn sync_loops(
         &mut self,
         nodes: &[Node],
-        geom: types::NodeGeom<'_>,
+        _geom: types::NodeGeom<'_>,
         node_index: &NodeIndex,
         matched_or_loop: &[usize],
         present_len: usize,

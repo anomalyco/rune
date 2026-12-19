@@ -139,6 +139,7 @@ pub mod window {
                 _: &mut Grows,
                 _: &mut Scene,
                 _: &[Node],
+                _: crate::runtime::types::NodeGeom<'_>,
                 _: &NodeIndex,
                 _: &mut Scrolls,
             ) -> bool {

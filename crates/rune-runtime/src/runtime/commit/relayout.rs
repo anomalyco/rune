@@ -673,7 +673,7 @@ thread_local! {
     LAY_OUT_TEXT_CALLS.with(|c| c.replace(0))
 }
 
-fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, w: f32, scale: f32, live: bool) {
+fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, _tables: &types::NodeTables, geom: types::NodeGeom<'_>, w: f32, scale: f32, live: bool) {
     #[cfg(any(test, feature = "test-helpers"))]
     LAY_OUT_TEXT_CALLS.with(|c| c.set(c.get() + 1));
     n.clear_tabular_layout();

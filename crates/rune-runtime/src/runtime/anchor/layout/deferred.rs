@@ -1,7 +1,7 @@
 //! Deferred anchored-overlay placement and `DEFERRED_OFFSCREEN` reused-span fast placement.
 
 use super::{
-    LayoutEngine, MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_index,
+    LayoutEngine, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_index,
     anchor_position, anchor_position_finite, boundary_index, clean_viewport_bounds,
     clear_resolved_anchor, in_subtree, inherited_zoom, propagate_placed_subtree_with,
     rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap, zoomed_rect,
