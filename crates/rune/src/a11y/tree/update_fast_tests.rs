@@ -420,7 +420,7 @@ fn range_value_only_falls_back_on_combined_mutations_reparent_remount_and_delaye
     mirror.apply(u_focus);
     mirror.assert_matches_full(&rt, "focus + range");
     assert_eq!(mirror.focus, Some(btn_b_id));
-    assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(0.6));
+    assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(f64::from(0.6_f32)));
 
     // Combined live_range_value + commit falls back and keeps parity.
     progress.set(0.7);
@@ -431,7 +431,7 @@ fn range_value_only_falls_back_on_combined_mutations_reparent_remount_and_delaye
     mirror.apply(u_commit);
     mirror.assert_matches_full(&rt, "commit + range");
     assert_eq!(mirror.by_key("bar").unwrap().1.label(), Some("Done"));
-    assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(0.7));
+    assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(f64::from(0.7_f32)));
 
     // Reparenting falls back cleanly.
     rt.update(|s, _| s.wrapped = true);
@@ -441,7 +441,7 @@ fn range_value_only_falls_back_on_combined_mutations_reparent_remount_and_delaye
     assert!(!last_range_value_only());
     mirror.apply(u_reparent);
     mirror.assert_matches_full(&rt, "reparent + range");
-    assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(0.8));
+    assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(f64::from(0.8_f32)));
 
     // Unmount and same-key remount fall back, then subsequent isolated updates reuse the fast path.
     rt.update(|s, _| s.show_bar = false);
@@ -467,7 +467,7 @@ fn range_value_only_falls_back_on_combined_mutations_reparent_remount_and_delaye
     assert_eq!(rt.core().a11y_last_walk_stats().nodes_visited, 0);
     mirror.apply(u_fast);
     mirror.assert_matches_full(&rt, "post-remount fast range");
-    assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(0.95));
+    assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(f64::from(0.95_f32)));
 
     // Delayed batch worker receives the final value when batches queue and intermediate updates coalesce.
     struct SyncTarget;
@@ -555,6 +555,7 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
         a11y_hidden_bar: LiveValue<f32>,
         inert_bar: LiveValue<f32>,
         secure_bar: LiveValue<f32>,
+        inherited_secure_bar: LiveValue<f32>,
         live_bar: LiveValue<f32>,
         nested_bar: LiveValue<f32>,
     }
@@ -607,6 +608,19 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
                 .size(80.0, 8.0),
         )
         .child(
+            col().key("secure-ancestor")
+                .size(80.0, 8.0)
+                .secure()
+                .child(
+                    el().key("inherited-secure-bar")
+                        .role("progressbar")
+                        .label("InheritedSecure")
+                        .range_value(0.0, 0.0, 1.0)
+                        .live_range_value(&s.inherited_secure_bar)
+                        .size(80.0, 8.0),
+                ),
+        )
+        .child(
             el().key("live-bar")
                 .role("progressbar")
                 .label("Live")
@@ -632,6 +646,7 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
     let a11y_hidden_bar = LiveValue::new(0.0_f32);
     let inert_bar = LiveValue::new(0.0_f32);
     let secure_bar = LiveValue::new(0.0_f32);
+    let inherited_secure_bar = LiveValue::new(0.0_f32);
     let live_bar = LiveValue::new(0.0_f32);
     let nested_bar = LiveValue::new(0.0_f32);
     let mut rt = Runtime::new(
@@ -641,6 +656,7 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
             a11y_hidden_bar: a11y_hidden_bar.clone(),
             inert_bar: inert_bar.clone(),
             secure_bar: secure_bar.clone(),
+            inherited_secure_bar: inherited_secure_bar.clone(),
             live_bar: live_bar.clone(),
             nested_bar: nested_bar.clone(),
         },
@@ -662,6 +678,38 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
     assert_eq!(rt.core().a11y_last_walk_stats().nodes_visited, 0);
     mirror.apply(u_cap);
     mirror.assert_matches_full(&rt, "at-capacity range batch");
+
+    // 17 (MAX_DIRTY_RANGE_NODES + 1) sequential updates to one ID deduplicate without overflowing.
+    let dedup_final = (MAX_DIRTY_RANGE_NODES + 1) as f32 / 32.0;
+    for step in 1..=MAX_DIRTY_RANGE_NODES + 1 {
+        bars[0].set(step as f32 / 32.0);
+        rt.frame(DT);
+    }
+    assert_eq!(rt.core().frame.live.dirty_ranges().len(), 1);
+    assert!(!rt.core().frame.live.dirty_range_overflow());
+    let u_dedup = link.service(&mut rt, "Window").expect("deduplicated range batch");
+    assert!(last_range_value_only());
+    assert_eq!(u_dedup.nodes.len(), 1);
+    assert_eq!(u_dedup.nodes[0].1.author_id(), Some("b-0"));
+    assert_eq!(rt.core().a11y_last_walk_stats().nodes_visited, 0);
+    assert!(rt.core().frame.live.dirty_ranges().is_empty());
+    assert!(!rt.core().frame.live.dirty_range_overflow());
+    mirror.apply(u_dedup);
+    mirror.assert_matches_full(&rt, "deduplicated range batch");
+    assert_eq!(mirror.by_key("b-0").unwrap().1.numeric_value(), Some(f64::from(dedup_final)));
+
+    // Inherited `.secure()` ancestor falls back off `RangeValueOnly` without leaking into the tree.
+    inherited_secure_bar.set(0.625);
+    rt.frame(DT);
+    if let Some(u) = link.service(&mut rt, "Window") {
+        assert!(!u.nodes.iter().any(|(_, n)| n.numeric_value() == Some(0.625)));
+        mirror.apply(u);
+    }
+    assert!(!last_range_value_only());
+    assert!(rt.core().frame.live.dirty_ranges().is_empty());
+    assert!(mirror.by_key("inherited-secure-bar").is_none());
+    assert!(mirror.nodes.values().all(|n| n.numeric_value() != Some(0.625)));
+    mirror.assert_matches_full(&rt, "inherited secure range");
 
     // Exceeding MAX_DIRTY_RANGE_NODES overflows cleanly to the full/incremental path.
     for b in &bars {
