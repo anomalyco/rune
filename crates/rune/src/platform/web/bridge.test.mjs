@@ -16457,3 +16457,127 @@ test('forwardPointerToCanvas and forwardWheelToCanvas unconditionally pin own of
         else delete globalThis.WheelEvent;
     }
 });
+
+test('scheduleA11y, scheduleA11yIdle, and scheduleTouchHoldConfirm cancel pre-install handles on the original clock after a mid-flight swap', () => {
+    const { events, h } = setup();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+
+    const makeClock = (startId) => {
+        let nextId = startId;
+        const timers = new Map();
+        const idle = new Map();
+        const rafs = new Map();
+        const cleared = { timer: [], idle: [], raf: [] };
+        return {
+            timers,
+            idle,
+            rafs,
+            cleared,
+            install() {
+                globalThis.setTimeout = (fn) => { const id = nextId++; timers.set(id, fn); return id; };
+                globalThis.clearTimeout = (id) => { cleared.timer.push(id); timers.delete(id); };
+                Object.defineProperty(globalThis, 'requestIdleCallback', {
+                    value: (fn) => { const id = nextId++; idle.set(id, fn); return id; },
+                    configurable: true,
+                    writable: true,
+                });
+                Object.defineProperty(globalThis, 'cancelIdleCallback', {
+                    value: (id) => { cleared.idle.push(id); idle.delete(id); },
+                    configurable: true,
+                    writable: true,
+                });
+                Object.defineProperty(globalThis, 'requestAnimationFrame', {
+                    value: (fn) => { const id = nextId++; rafs.set(id, fn); return id; },
+                    configurable: true,
+                    writable: true,
+                });
+                Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+                    value: (id) => { cleared.raf.push(id); rafs.delete(id); },
+                    configurable: true,
+                    writable: true,
+                });
+            },
+        };
+    };
+
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true, writable: true });
+    try {
+        const nativeClock = makeClock(1);
+        const fakeClock = makeClock(1_000_000_000_001);
+        nativeClock.install();
+
+        // 1. scheduleA11yIdle + stale callback protection across clock swap.
+        bridge.scheduleA11yIdle(h, 1, 100);
+        const [preIdleTimerId] = nativeClock.timers.keys();
+        const [preIdleId] = nativeClock.idle.keys();
+        const staleDue = nativeClock.idle.get(preIdleId);
+
+        fakeClock.install();
+        bridge.scheduleA11yIdle(h, 2, 100);
+        assert.deepEqual(nativeClock.cleared.timer, [preIdleTimerId]);
+        assert.deepEqual(nativeClock.cleared.idle, [preIdleId]);
+        assert.deepEqual(fakeClock.cleared.timer, []);
+        assert.deepEqual(fakeClock.cleared.idle, []);
+
+        // A late pre-install callback must be ignored and must not clear the post-install schedule.
+        staleDue();
+        assert.equal(events.length, 0);
+        assert.equal(fakeClock.timers.size, 1);
+        assert.equal(fakeClock.idle.size, 1);
+        const [postIdleTimerId] = fakeClock.timers.keys();
+        const [postIdleId] = fakeClock.idle.keys();
+        assert.ok(postIdleTimerId >= 1_000_000_000_001);
+        assert.ok(postIdleId >= 1_000_000_000_001);
+
+        // 2. scheduleA11y replaces post-install idle on fake clock, then pre-install swap cancels on native clock.
+        nativeClock.install();
+        bridge.scheduleA11y(h, 3, 150);
+        assert.deepEqual(fakeClock.cleared.timer, [postIdleTimerId]);
+        assert.deepEqual(fakeClock.cleared.idle, [postIdleId]);
+        const [preSettleId] = [...nativeClock.timers.keys()].slice(-1);
+        const staleSettle = nativeClock.timers.get(preSettleId);
+
+        fakeClock.install();
+        bridge.scheduleA11y(h, 4, 150);
+        assert.equal(nativeClock.cleared.timer.at(-1), preSettleId);
+        staleSettle();
+        assert.equal(events.length, 0);
+        const [postSettleId] = fakeClock.timers.keys();
+        fakeClock.timers.get(postSettleId)();
+        assert.deepEqual(events.pop(), { kind: 'a11y_settle', attempt: 4 });
+
+        // 3. scheduleTouchHoldConfirm cancels pre-install rAF on native clock and post-install rAF on fake clock.
+        nativeClock.install();
+        bridge.scheduleTouchHoldConfirm(h, 10);
+        const [preRafId] = nativeClock.rafs.keys();
+
+        fakeClock.install();
+        bridge.scheduleTouchHoldConfirm(h, 11);
+        assert.deepEqual(nativeClock.cleared.raf, [preRafId]);
+        assert.deepEqual(fakeClock.cleared.raf, []);
+        const [postRafId] = fakeClock.rafs.keys();
+        assert.ok(postRafId >= 1_000_000_000_001);
+        bridge.cancelTouchHoldConfirm(h);
+        assert.deepEqual(fakeClock.cleared.raf, [postRafId]);
+    } finally {
+        bridge.destroy(h);
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+        if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+        else delete globalThis.scheduler;
+    }
+});

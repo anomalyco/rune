@@ -2,7 +2,6 @@
 //! demand-driven rAF and its device-pixel-content-box ResizeObserver (with DPR fallback).
 use crate::platform::web::app::WebAppExt as _;
 use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
-use wasm_bindgen::JsCast;
 use rune_window::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::web::{EventLoopExtWebSys, WindowExtWebSys}, window::{Window, WindowId}};
 use crate::{app::SharedCore, time::Instant};
@@ -684,13 +683,13 @@ fn after(delay: Duration, f: impl FnOnce() + 'static) {
             f();
         }
     });
-    if let Ok(timer_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-        callback.unchecked_ref(),
+    if let Some(timer) = rune_core::time::web_timers::set_timeout(
+        window.as_ref(),
+        &callback,
         delay.as_millis().min(i32::MAX as u128) as i32,
     ) {
-        let cleanup_win = window.clone();
         *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
-            cleanup_win.clear_timeout_with_handle(timer_id);
+            let _ = timer.cancel();
         }));
     }
 }
@@ -724,14 +723,13 @@ async fn sleep_turn(delay: Duration) {
                 done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }
         });
-        match window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms) {
-            Ok(timer_id) => {
-                let cleanup_win = window.clone();
+        match rune_core::time::web_timers::set_timeout(window.as_ref(), &callback, ms) {
+            Some(timer) => {
                 *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
-                    cleanup_win.clear_timeout_with_handle(timer_id);
+                    let _ = timer.cancel();
                 }));
             }
-            Err(_) => {
+            None => {
                 resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }
         }

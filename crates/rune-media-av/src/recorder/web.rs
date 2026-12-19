@@ -81,7 +81,7 @@ pub(super) fn compute_time_domain_rms_peak(samples: &[f32]) -> (f64, f64) {
 mod dom {
     use super::session::{
         RetiredClosures, STOP_TIMEOUT_MS, StopDisposition, TIMESLICE_MS, WebSessionInner,
-        assemble_blob_url, call_method0, clear_recorder_handlers, clear_track_ended,
+        assemble_blob_url, call_method0, cancel_meter, clear_recorder_handlers, clear_track_ended,
         get_media_devices, get_media_recorder_ctor, is_mime_supported, js_error_name_and_message,
         recorder_state_str, retire_later, start_analyser_meter, stop_tracks,
     };
@@ -89,7 +89,8 @@ mod dom {
     use crate::recorder::control::{StopOutcome, StoppedDevice};
     use crate::recorder::{MicPermission, Options, RecorderError, Shared};
     use rune_core::machine::Attempt;
-    use std::cell::RefCell;
+    use rune_core::time::web_timers;
+    use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
@@ -229,16 +230,21 @@ mod dom {
 
                     if let Some(window) = web_sys::window() {
                         let timeout_state = Rc::downgrade(inner);
+                        let active = Rc::new(Cell::new(true));
+                        let cb_active = Rc::clone(&active);
                         let on_timeout = Closure::<dyn FnMut()>::new(move || {
-                            if let Some(inner) = timeout_state.upgrade() {
+                            if cb_active.replace(false)
+                                && let Some(inner) = timeout_state.upgrade()
+                            {
                                 complete_pending_stop(&inner, true);
                             }
                         });
-                        if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            on_timeout.as_ref().unchecked_ref(),
+                        if let Some(timer) = web_timers::set_timeout(
+                            window.as_ref(),
+                            on_timeout.as_ref(),
                             STOP_TIMEOUT_MS,
                         ) {
-                            guard.stop_timeout = Some(id);
+                            guard.stop_timeout = Some((timer, active));
                             guard.on_stop_timeout = Some(on_timeout);
                         }
                     }
@@ -640,9 +646,7 @@ mod dom {
             if !start_ok {
                 clear_recorder_handlers(&recorder);
                 clear_track_ended(&stream);
-                if let Some(id) = meter_interval {
-                    window.clear_interval_with_handle(id);
-                }
+                cancel_meter(meter_interval, on_meter_tick);
                 if let Some(ctx) = audio_ctx {
                     call_method0(&ctx, "close");
                 }
@@ -659,9 +663,7 @@ mod dom {
                     drop(guard);
                     clear_recorder_handlers(&recorder);
                     clear_track_ended(&stream);
-                    if let Some(id) = meter_interval {
-                        window.clear_interval_with_handle(id);
-                    }
+                    cancel_meter(meter_interval, on_meter_tick);
                     if let Some(ctx) = audio_ctx {
                         call_method0(&ctx, "close");
                     }

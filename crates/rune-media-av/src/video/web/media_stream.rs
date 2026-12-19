@@ -10,6 +10,7 @@ use super::state::{
     LIVE_LIVENESS_POLL, StreamProbe, StreamTrackSnapshot, evaluate_stream_ended,
     validate_initial_stream_tracks, validate_media_stream_probe,
 };
+use rune_core::time::web_timers::{self, WebTimerCancel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, TryLockError, Weak};
@@ -143,7 +144,7 @@ pub(super) struct LiveStreamBinding {
     watched_tracks: Rc<RefCell<Vec<JsValue>>>,
     inactive: Rc<Cell<bool>>,
     detached: Rc<Cell<bool>>,
-    liveness_poll: Option<(i32, Closure<dyn FnMut()>)>,
+    liveness_poll: Option<(WebTimerCancel, Rc<Cell<bool>>, Closure<dyn FnMut()>)>,
 }
 
 impl LiveStreamBinding {
@@ -234,8 +235,10 @@ impl LiveStreamBinding {
         let stream_ref = self.stream.clone();
         let inactive_ref = Rc::clone(&self.inactive);
         let detached_ref = Rc::clone(&self.detached);
+        let active = Rc::new(Cell::new(true));
+        let cb_active = Rc::clone(&active);
         let cb = Closure::<dyn FnMut()>::new(move || {
-            if detached_ref.get() {
+            if !cb_active.get() || detached_ref.get() {
                 return;
             }
             if !evaluate_stream_ended(
@@ -250,19 +253,15 @@ impl LiveStreamBinding {
             }
         });
         let interval_ms = LIVE_LIVENESS_POLL.as_millis() as i32;
-        if let Ok(id) = window.set_interval_with_callback_and_timeout_and_arguments_0(
-            cb.as_ref().unchecked_ref(),
-            interval_ms,
-        ) {
-            self.liveness_poll = Some((id, cb));
+        if let Some(handle) = web_timers::set_interval(window.as_ref(), cb.as_ref(), interval_ms) {
+            self.liveness_poll = Some((handle, active, cb));
         }
     }
 
     fn cancel_liveness_poll(&mut self) {
-        if let Some((id, _cb)) = self.liveness_poll.take()
-            && let Some(window) = web_sys::window()
-        {
-            window.clear_interval_with_handle(id);
+        if let Some((handle, active, cb)) = self.liveness_poll.take() {
+            active.set(false);
+            web_timers::drop_or_disarm_closure(handle.cancel(), cb);
         }
     }
 }

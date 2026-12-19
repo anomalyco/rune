@@ -15,6 +15,7 @@ use super::state::{
 #[cfg(feature = "web-video")]
 use super::tracks;
 use crate::lock::lock;
+use rune_core::time::web_timers::{self, WebTimerCancel};
 use std::cell::Cell;
 #[cfg(feature = "web-video")]
 use std::cell::RefCell;
@@ -77,7 +78,7 @@ pub(super) struct WebElement {
     on_pip: Option<Closure<dyn FnMut(web_sys::Event)>>,
     #[cfg(feature = "web-video")]
     pub(super) dom_tracks: Vec<tracks::DomTrack>,
-    load_timeout: Option<(i32, Closure<dyn FnMut()>)>,
+    load_timeout: Option<(WebTimerCancel, Rc<Cell<bool>>, Closure<dyn FnMut()>)>,
     #[cfg(feature = "web-video")]
     rvfc_cb: Option<Closure<dyn FnMut(f64, JsValue)>>,
     #[cfg(feature = "web-video")]
@@ -295,18 +296,21 @@ impl WebElement {
         // A stalled load may emit no more events, and audio has no surface to pull it.
         let load_timeout = web_sys::window().and_then(|window| {
             let weak = Arc::downgrade(shared);
+            let active = Rc::new(Cell::new(true));
+            let cb_active = Rc::clone(&active);
             let timeout = Closure::once(move || {
-                if let Some(shared) = weak.upgrade() {
+                if cb_active.replace(false)
+                    && let Some(shared) = weak.upgrade()
+                {
                     drive(&shared);
                 }
             });
-            let id = window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(
-                    timeout.as_ref().unchecked_ref(),
-                    LOAD_PATIENCE.as_millis() as i32 + 1,
-                )
-                .ok()?;
-            Some((id, timeout))
+            let handle = web_timers::set_timeout(
+                window.as_ref(),
+                timeout.as_ref(),
+                LOAD_PATIENCE.as_millis() as i32 + 1,
+            )?;
+            Some((handle, active, timeout))
         });
 
         Ok(Self {
@@ -432,10 +436,9 @@ impl WebElement {
     }
 
     pub(super) fn cancel_load_timeout(&mut self) {
-        if let Some((id, _callback)) = self.load_timeout.take()
-            && let Some(window) = web_sys::window()
-        {
-            window.clear_timeout_with_handle(id);
+        if let Some((handle, active, callback)) = self.load_timeout.take() {
+            let cancelled = !active.replace(false) || handle.cancel();
+            web_timers::drop_or_disarm_closure(cancelled, callback);
         }
     }
 

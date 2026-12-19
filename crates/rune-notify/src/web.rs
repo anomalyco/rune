@@ -9,8 +9,10 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
+use rune_core::time::web_timers::{self, WebTimerCancel};
 use rune_core::web_promise::{JsFuture, spawn_local};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -24,12 +26,12 @@ struct WebNotificationHandle {
     instance: JsValue,
     detached: bool,
     object_urls: Vec<String>,
-    expiry_timer_id: Option<JsValue>,
-    // Held alive until `detach` clears `onclick`/`onclose`/`onerror` and `clearTimeout`.
+    expiry_timer: Option<(WebTimerCancel, Rc<Cell<bool>>)>,
+    // Held alive until `detach` clears `onclick`/`onclose`/`onerror` and cancels the expiry timer.
     _on_click: Closure<dyn FnMut(JsValue)>,
     _on_close: Closure<dyn FnMut(JsValue)>,
     _on_error: Closure<dyn FnMut(JsValue)>,
-    _on_expire: Option<Closure<dyn FnMut()>>,
+    on_expire: Option<Closure<dyn FnMut()>>,
 }
 
 impl WebNotificationHandle {
@@ -38,8 +40,12 @@ impl WebNotificationHandle {
             return;
         }
         self.detached = true;
-        if let Some(timer_id) = self.expiry_timer_id.take() {
-            clear_timeout(&timer_id);
+        if let Some((timer, active)) = self.expiry_timer.take()
+            && active.replace(false)
+            && !timer.cancel()
+            && let Some(cb) = self.on_expire.take()
+        {
+            web_timers::drop_or_disarm_closure(false, cb);
         }
         for url in self.object_urls.drain(..) {
             revoke_blob_url(&url);
@@ -183,26 +189,6 @@ fn revoke_blob_url(url: &str) {
     }
 }
 
-fn schedule_timeout(cb: &Closure<dyn FnMut()>, ms: u32) -> Option<JsValue> {
-    let global = js_sys::global();
-    let set_timeout = Reflect::get(&global, &JsValue::from_str("setTimeout"))
-        .ok()?
-        .dyn_into::<Function>()
-        .ok()?;
-    set_timeout
-        .call2(&global, cb.as_ref(), &JsValue::from_f64(f64::from(ms)))
-        .ok()
-}
-
-fn clear_timeout(id: &JsValue) {
-    let global = js_sys::global();
-    if let Ok(clear_fn) = Reflect::get(&global, &JsValue::from_str("clearTimeout"))
-        .and_then(JsCast::dyn_into::<Function>)
-    {
-        clear_fn.call1(&global, id).ok();
-    }
-}
-
 fn build_options(
     opts: &WebNotificationOptions<'_>,
     icon_url: Option<&str>,
@@ -341,14 +327,21 @@ pub(super) fn post(n: &Notification) -> bool {
     Reflect::set(&instance, &JsValue::from_str("onclose"), on_close.as_ref()).ok();
     Reflect::set(&instance, &JsValue::from_str("onerror"), on_error.as_ref()).ok();
 
-    let (expiry_timer_id, on_expire) =
+    let (expiry_timer, on_expire) =
         if let Some(ms) = web_format::expiry_timeout_ms(n.expires_after) {
+            let active = Rc::new(Cell::new(true));
+            let cb_active = Rc::clone(&active);
             let cb = Closure::<dyn FnMut()>::new(move || {
+                if !cb_active.replace(false) {
+                    return;
+                }
                 let _guard = CallbackGuard::enter();
                 retire_seq(seq, true);
             });
-            match schedule_timeout(&cb, ms) {
-                Some(id) => (Some(id), Some(cb)),
+            let global = js_sys::global();
+            let delay_ms = ms.min(i32::MAX as u32) as i32;
+            match web_timers::set_timeout(global.as_ref(), cb.as_ref(), delay_ms) {
+                Some(timer) => (Some((timer, active)), Some(cb)),
                 None => (None, None),
             }
         } else {
@@ -359,11 +352,11 @@ pub(super) fn post(n: &Notification) -> bool {
         instance,
         detached: false,
         object_urls,
-        expiry_timer_id,
+        expiry_timer,
         _on_click: on_click,
         _on_close: on_close,
         _on_error: on_error,
-        _on_expire: on_expire,
+        on_expire,
     };
 
     let tag = opts.tag.map(str::to_owned);

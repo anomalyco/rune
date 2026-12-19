@@ -17,10 +17,11 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
-use rune_core::web_promise::JsFuture;
+use rune_core::{time::web_timers::{self, WebTimerCancel}, web_promise::JsFuture};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
@@ -141,46 +142,35 @@ impl Drop for GuestBuf<'_> {
 }
 
 struct FetchTimeoutGuard {
-    window: Window,
-    timer_id: Option<i32>,
+    active: Rc<Cell<bool>>,
+    timer: Option<WebTimerCancel>,
     controller: AbortController,
-    _on_timeout: Closure<dyn FnMut()>,
+    on_timeout: Option<Closure<dyn FnMut()>>,
 }
 
 impl FetchTimeoutGuard {
     fn new(window: &Window, timeout_ms: i32) -> Option<Self> {
         let controller = AbortController::new().ok()?;
-        let abort_ctrl = controller.clone();
-        let on_timeout = Closure::<dyn FnMut()>::new(move || {
-            abort_ctrl.abort();
+        let active = Rc::new(Cell::new(true));
+        let (cb_active, abort_ctrl) = (Rc::clone(&active), controller.clone());
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if cb_active.replace(false) { abort_ctrl.abort(); }
         });
-        let timer_id = on_timeout.as_ref().dyn_ref::<Function>().and_then(|cb| {
-            window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(cb, timeout_ms)
-                .ok()
-        });
-        Some(Self {
-            window: window.clone(),
-            timer_id,
-            controller,
-            _on_timeout: on_timeout,
-        })
+        let timer = web_timers::set_timeout(window.as_ref(), cb.as_ref(), timeout_ms);
+        let on_timeout = timer.is_some().then_some(cb);
+        Some(Self { active, timer, controller, on_timeout })
     }
 
-    fn signal(&self) -> AbortSignal {
-        self.controller.signal()
-    }
+    fn signal(&self) -> AbortSignal { self.controller.signal() }
 
-    fn abort(&self) {
-        self.controller.abort();
-    }
+    fn abort(&self) { self.controller.abort(); }
 }
 
 impl Drop for FetchTimeoutGuard {
     fn drop(&mut self) {
-        if let Some(id) = self.timer_id.take() {
-            self.window.clear_timeout_with_handle(id);
-        }
+        let was_active = self.active.replace(false);
+        let cancelled = self.timer.take().is_none_or(|t| !was_active || t.cancel());
+        if let Some(cb) = self.on_timeout.take() { web_timers::drop_or_disarm_closure(cancelled, cb); }
     }
 }
 

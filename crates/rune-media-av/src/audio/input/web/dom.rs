@@ -2,7 +2,7 @@
 
 use super::super::{AudioInputDevice, AudioInputError, AudioInputStream, SharedInput};
 use super::{
-    AckGuard, PcmConverter, RESUME_TIMEOUT_MS, ResumeState, WORKLET_PROCESSOR_JS,
+    AckGuard, PcmConverter, WORKLET_PROCESSOR_JS,
     WORKLET_PROCESSOR_NAME, classify_web_input_error, dropped_output_samples,
     parse_web_input_devices,
 };
@@ -33,8 +33,8 @@ fn retire_later(retired: RetiredClosures) {
 }
 
 #[derive(Default)]
-struct WebInputInner {
-    stopped: bool,
+pub(super) struct WebInputInner {
+    pub(super) stopped: bool,
     stream: Option<JsValue>,
     audio_ctx: Option<JsValue>,
     source_node: Option<JsValue>,
@@ -43,7 +43,7 @@ struct WebInputInner {
     on_message: Option<Closure<dyn FnMut(JsValue)>>,
     on_error: Option<Closure<dyn FnMut(JsValue)>>,
     on_track_ended: Option<Closure<dyn FnMut(JsValue)>>,
-    abort_resume: Option<js_sys::Function>,
+    pub(super) abort_resume: Option<js_sys::Function>,
 }
 
 impl WebInputInner {
@@ -117,7 +117,7 @@ impl Drop for PlatformHandle {
     }
 }
 
-fn js_error_name_and_message(err: &JsValue) -> (String, String) {
+pub(super) fn js_error_name_and_message(err: &JsValue) -> (String, String) {
     let name = js_sys::Reflect::get(err, &JsValue::from_str("name"))
         .ok()
         .and_then(|v| v.as_string())
@@ -151,7 +151,7 @@ fn call_method2(obj: &JsValue, name: &str, a0: &JsValue, a1: &JsValue) -> Option
         .ok()
 }
 
-fn make_js_error(name: &str, message: &str) -> JsValue {
+pub(super) fn make_js_error(name: &str, message: &str) -> JsValue {
     let err = js_sys::Object::new();
     set_prop(err.as_ref(), "name", &JsValue::from_str(name));
     set_prop(err.as_ref(), "message", &JsValue::from_str(message));
@@ -169,85 +169,6 @@ fn post_worklet_ack(port: &JsValue, pcm_buf: Option<&JsValue>) {
         }
     }
     call_method1(port, "postMessage", &JsValue::from_str("ack"));
-}
-
-struct ResumeTimerGuard {
-    window: web_sys::Window,
-    inner: std::rc::Weak<RefCell<WebInputInner>>,
-    id: Option<i32>,
-    closure: Option<Closure<dyn FnMut()>>,
-}
-
-impl Drop for ResumeTimerGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() { self.window.clear_timeout_with_handle(id); }
-        if let Some(cell) = self.inner.upgrade() && let Ok(mut g) = cell.try_borrow_mut() { g.abort_resume = None; }
-        if let Some(cb) = self.closure.take() { spawn_local(async move { drop(cb); }); }
-    }
-}
-
-/// Marks `promise` as handled using a single process-wide no-op JS closure (no per-call leak and
-/// no `eval` / `new Function`) without altering `promise`'s own settlement for callers.
-fn suppress_unhandled_rejection(promise: &js_sys::Promise) {
-    thread_local! {
-        static NOOP: Closure<dyn FnMut(JsValue)> = Closure::<dyn FnMut(JsValue)>::new(|_: JsValue| {});
-    }
-    NOOP.with(|noop| drop(promise.then2(noop, noop)));
-}
-
-async fn await_resume_with_timeout(
-    window: &web_sys::Window,
-    inner: &Rc<RefCell<WebInputInner>>,
-    resume_promise: js_sys::Promise,
-) -> Result<(), AudioInputError> {
-    // Attach before checking cancellation or scheduling the timer so an early return never leaves
-    // `AudioContext.resume()` as an unhandled rejection.
-    suppress_unhandled_rejection(&resume_promise);
-    if inner.borrow().stopped {
-        return Err(AudioInputError::OpenFailed("audio input stopped during startup".into()));
-    }
-    let state = Rc::new(std::cell::Cell::new(ResumeState::Pending));
-    let (mut timer_id, mut timeout_cb, mut schedule_failed) = (None, None, false);
-    let timeout_promise = js_sys::Promise::new(&mut |_resolve, reject| {
-        inner.borrow_mut().abort_resume = Some(reject.clone());
-        let st = Rc::clone(&state);
-        let cb = Closure::<dyn FnMut()>::new(move || {
-            let mut s = st.get();
-            if s.settle(ResumeState::TimedOut) {
-                st.set(s);
-                let err = make_js_error("TimeoutError", &format!("after {RESUME_TIMEOUT_MS} ms"));
-                let _ = reject.call1(&JsValue::UNDEFINED, &err);
-            }
-        });
-        match window.set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), RESUME_TIMEOUT_MS) {
-            Ok(id) => { timer_id = Some(id); timeout_cb = Some(cb); }
-            Err(_) => schedule_failed = true,
-        }
-    });
-    let guard = ResumeTimerGuard { window: window.clone(), inner: Rc::downgrade(inner), id: timer_id, closure: timeout_cb };
-    if schedule_failed {
-        let mut s = state.get();
-        s.settle(ResumeState::ScheduleFailed);
-        state.set(s);
-        return Err(AudioInputError::OpenFailed("couldn't schedule AudioContext.resume timeout".into()));
-    }
-    let pair = js_sys::Array::of2(&resume_promise, &timeout_promise);
-    let raced = JsFuture::from(js_sys::Promise::race(pair.as_ref())).await;
-    drop(guard);
-    match raced {
-        Ok(_) => {
-            let mut s = state.get();
-            let next = if inner.try_borrow().is_ok_and(|g| g.stopped) { ResumeState::Cancelled } else { ResumeState::Resolved };
-            s.settle(next);
-            if s.needs_teardown() { Err(AudioInputError::OpenFailed("audio input stopped during startup".into())) } else { Ok(()) }
-        }
-        Err(e) => {
-            let (name, msg) = js_error_name_and_message(&e);
-            let mut s = state.get();
-            s.settle(match name.as_str() { "TimeoutError" => ResumeState::TimedOut, "AbortError" => ResumeState::Cancelled, _ => ResumeState::Rejected });
-            Err(classify_web_input_error(&name, &msg, "resume"))
-        }
-    }
 }
 
 fn get_media_devices() -> Result<(web_sys::Window, JsValue), AudioInputError> {
@@ -820,7 +741,7 @@ pub(crate) fn open_stream_async(
                 fail_with(&inner, AudioInputError::OpenFailed("couldn't resume suspended AudioContext".into()), callback);
                 return;
             };
-            if let Err(err) = await_resume_with_timeout(&window, &inner, promise).await {
+            if let Err(err) = super::resume::await_resume_with_timeout(&window, &inner, promise).await {
                 fail_with(&inner, err, callback);
                 return;
             }

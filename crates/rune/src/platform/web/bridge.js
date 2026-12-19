@@ -6361,14 +6361,23 @@ export function syncTouchHandles(h, visible, sx, sy0, sy1, sVis, ex, ey0, ey1, e
     }
 }
 
+function cancelCaptured(id, cancelFn) {
+    if (id != null && typeof cancelFn === 'function') cancelFn.call(globalThis, id);
+}
+
 export function cancelTouchHoldConfirm(h) {
     const pending = h.touchHoldConfirm;
     if (!pending) return;
     h.touchHoldConfirm = null;
     pending.cancelled = true;
-    if (pending.raf && typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(pending.raf);
+    const { raf, cancelRaf, timer, cancelTimer } = pending;
+    pending.raf = null;
+    pending.cancelRaf = null;
+    pending.timer = null;
+    pending.cancelTimer = null;
+    cancelCaptured(raf, cancelRaf);
     if (pending.controller) pending.controller.abort();
-    if (pending.timer) clearTimeout(pending.timer);
+    cancelCaptured(timer, cancelTimer);
 }
 
 // Waits two animation frames and a trailing user-visible macrotask (re-yielding up to 2 turns if
@@ -6380,13 +6389,14 @@ export function cancelTouchHoldConfirm(h) {
 export function scheduleTouchHoldConfirm(h, attempt) {
     cancelTouchHoldConfirm(h);
     if (h.disposed) return;
-    const token = { cancelled: false, raf: 0, controller: null, timer: 0 };
+    const token = { cancelled: false, raf: null, cancelRaf: null, controller: null, timer: null, cancelTimer: null };
     h.touchHoldConfirm = token;
     let yields = 0;
     const isCancelled = () => token.cancelled || h.disposed || h.touchHoldConfirm !== token;
     const run = () => {
         token.controller = null;
-        token.timer = 0;
+        token.timer = null;
+        token.cancelTimer = null;
         if (isCancelled()) return;
         if (yields < 2 && globalThis.navigator?.scheduling?.isInputPending?.({ includeContinuous: true })) {
             yields += 1;
@@ -6404,34 +6414,53 @@ export function scheduleTouchHoldConfirm(h, attempt) {
             const opts = controller ? { priority: 'user-visible', signal: controller.signal } : { priority: 'user-visible' };
             Promise.resolve(globalThis.scheduler.postTask(run, opts)).catch(() => {});
         } else {
-            token.timer = setTimeout(run, 0);
+            const setFn = globalThis.setTimeout;
+            const cancelFn = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+            let fired = false;
+            const id = setFn.call(globalThis, () => { fired = true; run(); }, 0);
+            if (isCancelled()) cancelCaptured(id, cancelFn);
+            else if (!fired) { token.cancelTimer = cancelFn; token.timer = id; }
         }
     };
-    if (typeof globalThis.requestAnimationFrame === 'function') {
-        token.raf = globalThis.requestAnimationFrame(() => {
-            token.raf = 0;
+    const armRaf = (cb) => {
+        const rafFn = globalThis.requestAnimationFrame;
+        if (typeof rafFn !== 'function') return false;
+        const cancelFn = typeof globalThis.cancelAnimationFrame === 'function' ? globalThis.cancelAnimationFrame : null;
+        let fired = false;
+        const id = rafFn.call(globalThis, () => { fired = true; cb(); });
+        if (isCancelled()) cancelCaptured(id, cancelFn);
+        else if (!fired) { token.cancelRaf = cancelFn; token.raf = id; }
+        return true;
+    };
+    if (!armRaf(() => {
+        token.raf = null;
+        token.cancelRaf = null;
+        if (isCancelled()) return;
+        if (!armRaf(() => {
+            token.raf = null;
+            token.cancelRaf = null;
             if (isCancelled()) return;
-            token.raf = globalThis.requestAnimationFrame(() => {
-                token.raf = 0;
-                if (isCancelled()) return;
-                scheduleTask();
-            });
-        });
-    } else {
+            scheduleTask();
+        })) {
+            scheduleTask();
+        }
+    })) {
         scheduleTask();
     }
 }
 
 // Cancels any pending post-scroll settle timer or post-frame idle mirror flush.
 export function cancelA11y(h) {
-    if (h.a11yTimer) {
-        clearTimeout(h.a11yTimer);
-        h.a11yTimer = 0;
+    const timer = h.a11yTimer;
+    if (timer) {
+        h.a11yTimer = null;
+        cancelCaptured(timer.id, timer.cancel);
     }
-    if (h.a11yIdle) {
-        if (h.a11yIdle.idleId && globalThis.cancelIdleCallback) cancelIdleCallback(h.a11yIdle.idleId);
-        if (h.a11yIdle.timerId) clearTimeout(h.a11yIdle.timerId);
+    const idle = h.a11yIdle;
+    if (idle) {
         h.a11yIdle = null;
+        cancelCaptured(idle.idleId, idle.cancelIdle);
+        cancelCaptured(idle.timerId, idle.cancelTimer);
     }
 }
 
@@ -6445,12 +6474,13 @@ const A11Y_IDLE_BACKSTOP_GRACE_MS = 50;
 // to a bounded `setTimeout` at `>= timeoutMs` (at least 250 ms).
 export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLBACK_MS) {
     cancelA11y(h);
+    const entry = { idleId: null, cancelIdle: null, timerId: null, cancelTimer: null };
+    h.a11yIdle = entry;
     const due = () => {
-        const cur = h.a11yIdle;
-        if (!cur) return;
+        if (h.a11yIdle !== entry) return;
         h.a11yIdle = null;
-        if (cur.idleId && globalThis.cancelIdleCallback) cancelIdleCallback(cur.idleId);
-        if (cur.timerId) clearTimeout(cur.timerId);
+        cancelCaptured(entry.idleId, entry.cancelIdle);
+        cancelCaptured(entry.timerId, entry.cancelTimer);
         if (!h.disposed) {
             if (h.sendFast) h.sendFast(FAST_A11Y_IDLE, attempt >>> 0, 0, 0);
             else h.send({ kind: 'a11y_idle', attempt });
@@ -6459,27 +6489,49 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLB
     const idleTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
         ? timeoutMs
         : A11Y_IDLE_MIN_FALLBACK_MS;
-    if (globalThis.requestIdleCallback) {
+    const ricFn = typeof globalThis.requestIdleCallback === 'function' ? globalThis.requestIdleCallback : null;
+    if (ricFn) {
         const backstopMs = Math.max(idleTimeoutMs + A11Y_IDLE_BACKSTOP_GRACE_MS, A11Y_IDLE_MIN_FALLBACK_MS);
-        const timerId = setTimeout(due, backstopMs);
-        const idleId = requestIdleCallback(due, { timeout: idleTimeoutMs });
-        h.a11yIdle = { idleId, timerId };
+        const setFn = globalThis.setTimeout;
+        const cancelTimer = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+        const timerId = setFn.call(globalThis, due, backstopMs);
+        if (h.a11yIdle !== entry) { cancelCaptured(timerId, cancelTimer); return; }
+        entry.timerId = timerId;
+        entry.cancelTimer = cancelTimer;
+        const cancelIdle = typeof globalThis.cancelIdleCallback === 'function' ? globalThis.cancelIdleCallback : null;
+        const idleId = ricFn.call(globalThis, due, { timeout: idleTimeoutMs });
+        if (h.a11yIdle !== entry) { cancelCaptured(idleId, cancelIdle); return; }
+        entry.idleId = idleId;
+        entry.cancelIdle = cancelIdle;
     } else {
         const fallbackMs = Math.max(idleTimeoutMs, A11Y_IDLE_MIN_FALLBACK_MS);
-        h.a11yIdle = { idleId: 0, timerId: setTimeout(due, fallbackMs) };
+        const setFn = globalThis.setTimeout;
+        const cancelTimer = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+        const timerId = setFn.call(globalThis, due, fallbackMs);
+        if (h.a11yIdle !== entry) { cancelCaptured(timerId, cancelTimer); return; }
+        entry.timerId = timerId;
+        entry.cancelTimer = cancelTimer;
     }
 }
 
 // Arms or resets the post-scroll settle timer so mirror updates wait until scrolling rests.
 export function scheduleA11y(h, attempt = 0, delayMs = 150) {
     cancelA11y(h);
-    h.a11yTimer = setTimeout(() => {
-        h.a11yTimer = 0;
+    const entry = { id: null, cancel: null };
+    h.a11yTimer = entry;
+    const setFn = globalThis.setTimeout;
+    const cancelFn = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+    const id = setFn.call(globalThis, () => {
+        if (h.a11yTimer !== entry) return;
+        h.a11yTimer = null;
         if (!h.disposed) {
             if (h.sendFast) h.sendFast(FAST_A11Y_SETTLE, attempt >>> 0, 0, 0);
             else h.send({ kind: 'a11y_settle', attempt });
         }
     }, delayMs);
+    if (h.a11yTimer !== entry) { cancelCaptured(id, cancelFn); return; }
+    entry.id = id;
+    entry.cancel = cancelFn;
 }
 
 // A page's height and whether a Rune control has the keyboard (scroll keys are the page's
