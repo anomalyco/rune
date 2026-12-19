@@ -1824,6 +1824,7 @@ dependencies = [
  "rune-markdown",
  "rune-mermaid",
  "rune-motion",
+ "rune-sha",
  "rune-svg",
  "rune-theme-opencode",
  "rune-unicode",

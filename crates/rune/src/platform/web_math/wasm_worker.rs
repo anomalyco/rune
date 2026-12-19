@@ -302,6 +302,12 @@ pub struct WasmWorkerConfig {
     pub request_deadline_ms: u32,
     pub max_backoff_ms: u32,
     pub exports: WasmWorkerExports,
+    /// Optional expected 32-byte BLAKE3 digest verified before compiling or instantiating the
+    /// `.wasm` module.
+    pub blake3: Option<[u8; 32]>,
+    /// Optional exact byte length required for the `.wasm` module before compiling or
+    /// instantiating.
+    pub expected_size: Option<usize>,
 }
 
 impl Default for WasmWorkerConfig {
@@ -316,6 +322,8 @@ impl Default for WasmWorkerConfig {
             request_deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
             max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
             exports: WasmWorkerExports::default(),
+            blake3: None,
+            expected_size: None,
         }
     }
 }
@@ -330,11 +338,27 @@ impl WasmWorkerConfig {
     pub fn with_request_deadline_ms(mut self, ms: u32) -> Self { self.request_deadline_ms = ms; self }
     pub fn with_max_backoff_ms(mut self, ms: u32) -> Self { self.max_backoff_ms = ms; self }
     pub fn with_exports(mut self, exports: WasmWorkerExports) -> Self { self.exports = exports; self }
+    /// Pins the expected 32-byte BLAKE3 digest verified with `rune_core::blake3` before instantiation.
+    pub fn blake3(mut self, digest: [u8; 32]) -> Self { self.blake3 = Some(digest); self }
+    /// Pins the exact byte length required for the `.wasm` module before instantiation.
+    pub fn expected_size(mut self, bytes: usize) -> Self { self.expected_size = Some(bytes); self }
+
+    /// Returns `true` when either a BLAKE3 digest or exact byte length pin is configured.
+    pub(crate) fn has_integrity_pin(&self) -> bool {
+        self.blake3.is_some() || self.expected_size.is_some()
+    }
 
     /// Validates all caps, deadlines, and export identifiers.
     pub fn validate(&self) -> Result<(), WasmWorkerError> {
         if self.max_wasm_bytes < MIN_WASM_BYTES || self.max_wasm_bytes > u32::MAX as usize {
             return Err(WasmWorkerError::InvalidConfig("max_wasm_bytes out of valid range"));
+        }
+        if let Some(expected) = self.expected_size
+            && (expected < MIN_WASM_BYTES || expected > self.max_wasm_bytes)
+        {
+            return Err(WasmWorkerError::InvalidConfig(
+                "expected_size must be between MIN_WASM_BYTES and max_wasm_bytes",
+            ));
         }
         if self.max_input_bytes == 0 || self.max_input_bytes > u32::MAX as usize {
             return Err(WasmWorkerError::InvalidConfig("max_input_bytes out of valid range"));
@@ -364,6 +388,7 @@ pub enum WasmWorkerError {
     InvalidConfig(&'static str),
     InvalidModule(&'static str),
     FetchFailed,
+    Integrity,
     InputTooLarge { len: usize, max: usize },
     OutputTooLarge { len: usize, max: usize },
     QueueFull { capacity: usize },
@@ -383,6 +408,7 @@ impl fmt::Display for WasmWorkerError {
             Self::InvalidConfig(msg) => write!(f, "invalid wasm worker config: {msg}"),
             Self::InvalidModule(msg) => write!(f, "invalid wasm module: {msg}"),
             Self::FetchFailed => f.write_str("failed to fetch wasm module"),
+            Self::Integrity => f.write_str("wasm module integrity verification failed"),
             Self::InputTooLarge { len, max } => write!(f, "request input {len} B exceeds max cap {max} B"),
             Self::OutputTooLarge { len, max } => write!(f, "worker output {len} B exceeds max cap {max} B"),
             Self::QueueFull { capacity } => write!(f, "wasm worker request queue is full (capacity {capacity})"),
@@ -426,6 +452,47 @@ pub fn validate_wasm_bytes(bytes: &[u8], max_wasm_bytes: usize) -> Result<(), Wa
         return Err(WasmWorkerError::InvalidModule("wasm payload missing \\0asm magic"));
     }
     Ok(())
+}
+
+/// Validates a `.wasm` payload against `config.max_wasm_bytes`, optional
+/// `config.expected_size`, optional `config.blake3` digest (constant-time comparison via
+/// [`rune_core::blake3::Hash`]), and the `\0asm` magic header.
+///
+/// Callers that omit both `expected_size` and `blake3` get the same checks as
+/// [`validate_wasm_bytes`].
+pub fn verify_wasm_bytes(bytes: &[u8], config: &WasmWorkerConfig) -> Result<(), WasmWorkerError> {
+    if bytes.len() > config.max_wasm_bytes {
+        return Err(WasmWorkerError::InvalidModule("wasm payload exceeds max_wasm_bytes"));
+    }
+    if let Some(expected) = config.expected_size
+        && bytes.len() != expected
+    {
+        return Err(WasmWorkerError::Integrity);
+    }
+    if let Some(expected) = config.blake3 {
+        let actual = rune_core::blake3::hash(bytes);
+        if actual != rune_core::blake3::Hash::from_bytes(expected) {
+            return Err(WasmWorkerError::Integrity);
+        }
+    }
+    validate_wasm_bytes(bytes, config.max_wasm_bytes)
+}
+
+/// Classifies the outcome of a browser `.wasm` URL fetch (`None` for transport, HTTP, HTML-MIME,
+/// timeout, or `max_wasm_bytes` cap failures; `Some(bytes)` for a bounded payload).
+///
+/// Pinned configs (`blake3` or `expected_size` set) preserve [`verify_wasm_bytes`] errors so
+/// truncated or bad-magic payloads report [`WasmWorkerError::Integrity`]. Unpinned configs keep
+/// [`WasmWorkerError::FetchFailed`] for any rejected fetched payload.
+pub(crate) fn classify_fetched_wasm(
+    bytes: Option<&[u8]>,
+    config: &WasmWorkerConfig,
+) -> Result<(), WasmWorkerError> {
+    let Some(bytes) = bytes else {
+        return Err(WasmWorkerError::FetchFailed);
+    };
+    let check = verify_wasm_bytes(bytes, config);
+    if config.has_integrity_pin() { check } else { check.map_err(|_| WasmWorkerError::FetchFailed) }
 }
 
 /// Normalizes and validates a `.wasm` module URL, rejecting empty strings, control characters,
