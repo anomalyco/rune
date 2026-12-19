@@ -287,6 +287,7 @@ fn partial_drag_selection_at_inline_box_boundary_preserves_shortcut_text() {
         (360.0, 120.0),
         Env::new(true, 2.0),
     );
+    rt.set_text_drag_and_drop(false);
     rt.frame(0.0);
     let els = rt.elements();
     let chip = els.iter().find(|e| e.key.as_deref() == Some("sc0")).expect("sc0").rect;

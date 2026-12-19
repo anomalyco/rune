@@ -712,7 +712,8 @@ fn non_streaming_stream_key_reuses_chunk_index_memos_on_append() {
     rt.frame(1.0 / 60.0);
     assert_eq!(memo_lookups(), 3, "64 settled blocks coalesce into 2 leaf memos plus 1 trailing block");
     assert_eq!(block_builds(), 1, "only the modified trailing block should rebuild");
-    assert!(rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref() == Some("VK_TAIL: start more")));
+    // Bidi identifier isolation wraps `VK_TAIL` (underscore) in LRI/PDI (`\u{2066}`/`\u{2069}`).
+    assert!(rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.replace(['\u{2066}', '\u{2069}'], "") == "VK_TAIL: start more")));
 
     // Unchanged rebuild hits all 3 memos with zero block rebuilds.
     reset_block_builds();
