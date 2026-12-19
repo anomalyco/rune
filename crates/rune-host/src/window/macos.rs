@@ -28,23 +28,24 @@ use crate::window::CpuFirst;
     mode.macos_opens_on_cpu_lazy(policy, false, has_metal_device)
 }
 
-/// Whether a resolved macOS `CpuFirst` mode defers Intel GPUs on `macOS >= 26` to `CpuPainter`.
+/// Whether a resolved macOS `CpuFirst` mode defers Intel GPUs on `macOS >= 13` to `CpuPainter`
+/// (`macOS < 13` stays unchanged).
 ///
 /// Only `CpuFirst::Auto` applies the fallback: `CpuFirst::Gpu` (`RUNE_CPU_FIRST=gpu` /
 /// `prefer-gpu`) and `CpuFirst::Off` (`RUNE_CPU_FIRST=off` / `0`) stay on Metal, while
 /// `CpuFirst::Only` opens on `CpuPainter` unconditionally without probing Metal.
-#[doc(hidden)] pub const fn defers_intel_on_macos_26(mode: CpuFirst) -> bool {
+#[doc(hidden)] pub const fn defers_intel_macos(mode: CpuFirst) -> bool {
     matches!(mode, CpuFirst::Auto)
 }
 
-/// Runs `f` with the resolved macOS 26+ Intel GPU deferral policy for `mode` active during native
-/// Metal adapter selection on the current thread (only `CpuFirst::Auto` defers Intel).
+/// Runs `f` with the resolved `macOS >= 13` Intel GPU deferral policy for `mode` active during
+/// native Metal adapter selection on the current thread (only `CpuFirst::Auto` defers Intel).
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub fn with_intel_deferral<R>(mode: CpuFirst, f: impl FnOnce() -> R) -> R {
-    let defer = defers_intel_on_macos_26(mode);
+    let defer = defers_intel_macos(mode);
     #[cfg(feature = "metal-backend")]
     {
-        crate::gpu::metal::with_defer_intel_on_macos_26(defer, f)
+        crate::gpu::metal::with_defer_intel_macos(defer, f)
     }
     #[cfg(not(feature = "metal-backend"))]
     {

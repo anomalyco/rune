@@ -194,12 +194,12 @@ unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::Surface
 }
 
 #[cfg(not(feature = "metal-backend"))]
-fn has_raw_metal_device(defer_intel_macos26: bool) -> bool {
+fn has_raw_metal_device(defer_intel_macos: bool) -> bool {
     use rune_objc::foundation::NSProcessInfo;
     use rune_objc::metal::{MTLDevice, MTLGPUFamily, copy_all_devices, create_system_default_device};
 
     let arr = copy_all_devices();
-    if !defer_intel_macos26 {
+    if !defer_intel_macos {
         return !arr.is_empty() || create_system_default_device().is_some();
     }
     let major = u32::try_from(
@@ -230,13 +230,13 @@ fn has_raw_metal_device(defer_intel_macos26: bool) -> bool {
     })
 }
 
-fn has_metal_device_with(defer_intel_macos26: bool) -> bool {
+fn has_metal_device_with(defer_intel_macos: bool) -> bool {
     if crate::gpu::backend::unavailable_reason().is_some() {
         return false;
     }
     #[cfg(feature = "metal-backend")]
     {
-        if defer_intel_macos26 {
+        if defer_intel_macos {
             crate::gpu::metal::has_auto_shared_event_device()
         } else {
             crate::gpu::metal::has_shared_event_device()
@@ -244,7 +244,7 @@ fn has_metal_device_with(defer_intel_macos26: bool) -> bool {
     }
     #[cfg(not(feature = "metal-backend"))]
     {
-        has_raw_metal_device(defer_intel_macos26)
+        has_raw_metal_device(defer_intel_macos)
     }
 }
 
@@ -259,11 +259,12 @@ fn has_metal_device_with(defer_intel_macos26: bool) -> bool {
 
 /// Whether this Mac exposes at least one Metal device eligible for the resolved `CpuFirst` `mode`.
 ///
-/// Under `CpuFirst::Auto`, Intel GPUs on `macOS >= 26` are excluded so Intel-only Macs fall back
+/// Under `CpuFirst::Auto`, Intel GPUs on `macOS >= 13` are excluded so Intel-only Macs fall back
 /// to `CpuPainter` while dual-GPU Macs with a non-Intel Metal GPU (such as AMD Radeon Pro) keep
-/// using Metal. `CpuFirst::Gpu` (`prefer-gpu`) and other modes match [`has_metal_device`].
+/// using Metal (`macOS < 13` stays unchanged). `CpuFirst::Gpu` (`prefer-gpu`) and other modes
+/// match [`has_metal_device`].
 #[doc(hidden)] pub fn has_metal_device_for(mode: crate::CpuFirst) -> bool {
-    has_metal_device_with(crate::window::macos::defers_intel_on_macos_26(mode))
+    has_metal_device_with(crate::window::macos::defers_intel_macos(mode))
 }
 
 /// Updates `CALayer.contentsGravity` on `layer` to match `anchor`, accounting for flipped

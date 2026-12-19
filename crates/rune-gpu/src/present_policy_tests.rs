@@ -679,20 +679,20 @@ fn nvidia_kepler_nvk_matches_only_kepler_on_mesa_nvk_vulkan() {
 }
 
 #[test]
-fn macos_intel_cpu_fallback_matches_only_intel_on_macos_26_plus() {
-    assert_eq!(MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR, 26);
+fn macos_intel_cpu_fallback_matches_only_intel_on_macos_13_plus() {
+    assert_eq!(MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR, 13);
 
-    // macOS < 26 (including Sequoia 15 and unknown 0) stays on Metal for Intel GPUs.
-    for major in [0, 14, 15, 25] {
+    // macOS < 13 (including Monterey 12 and unknown 0) stays on Metal for Intel GPUs.
+    for major in [0, 10, 11, 12] {
         for has_metal3 in [false, true] {
             assert!(!should_prefer_cpu_for_macos_gpu(major, "Intel Iris Plus Graphics", false, has_metal3));
             assert!(!should_prefer_cpu_for_macos_gpu(major, "Intel(R) UHD Graphics 630", false, has_metal3));
         }
     }
 
-    // macOS >= 26 Intel GPUs (Ice Lake Iris Plus, UHD 630, and legacy Intel HD/Iris) defer to CPU
+    // macOS >= 13 Intel GPUs (Ice Lake Iris Plus, UHD 630, and legacy Intel HD/Iris) defer to CPU
     // regardless of Metal 3 support (Ice Lake and UHD 630 report MTLGPUFamily::Metal3).
-    for major in [26, 27] {
+    for major in [13, 14, 15, 26, 27] {
         for name in [
             "Intel Iris Plus Graphics",
             "Intel(R) Iris(TM) Plus Graphics",
@@ -712,25 +712,27 @@ fn macos_intel_cpu_fallback_matches_only_intel_on_macos_26_plus() {
     }
 
     // AMD Radeon Pro (Metal 3 and legacy Polaris/Metal 2), Apple Silicon, paravirtual, and
-    // non-Intel names remain on Metal on macOS >= 26.
-    for has_metal3 in [false, true] {
-        for name in [
-            "AMD Radeon Pro 5300M",
-            "AMD Radeon Pro 5500M",
-            "AMD Radeon Pro 560X",
-            "AMD Radeon RX 580",
-            "Apple Paravirtual device",
-            "Scintilla Graphics",
-            "",
-        ] {
-            assert!(
-                !should_prefer_cpu_for_macos_gpu(26, name, false, has_metal3),
-                "must stay on Metal for {name:?} (metal3={has_metal3})",
-            );
+    // non-Intel names remain on Metal on macOS >= 13.
+    for major in [13, 14, 15, 26] {
+        for has_metal3 in [false, true] {
+            for name in [
+                "AMD Radeon Pro 5300M",
+                "AMD Radeon Pro 5500M",
+                "AMD Radeon Pro 560X",
+                "AMD Radeon RX 580",
+                "Apple Paravirtual device",
+                "Scintilla Graphics",
+                "",
+            ] {
+                assert!(
+                    !should_prefer_cpu_for_macos_gpu(major, name, false, has_metal3),
+                    "must stay on Metal on macOS {major} for {name:?} (metal3={has_metal3})",
+                );
+            }
+            assert!(!should_prefer_cpu_for_macos_gpu(major, "Apple M1", true, has_metal3));
+            assert!(!should_prefer_cpu_for_macos_gpu(major, "Apple M4 Max", true, has_metal3));
+            assert!(!should_prefer_cpu_for_macos_gpu(major, "Intel Iris Plus Graphics", true, has_metal3));
         }
-        assert!(!should_prefer_cpu_for_macos_gpu(26, "Apple M1", true, has_metal3));
-        assert!(!should_prefer_cpu_for_macos_gpu(26, "Apple M4 Max", true, has_metal3));
-        assert!(!should_prefer_cpu_for_macos_gpu(26, "Intel Iris Plus Graphics", true, has_metal3));
     }
 }
 
@@ -744,12 +746,12 @@ fn pick_preferred_macos_metal_index_skips_deferred_intel_when_healthy_gpu_exists
         assert_eq!(pick_preferred_macos_metal_index(&[(true, false)], true, defer_intel), Some(0));
         assert_eq!(pick_preferred_macos_metal_index(&[(true, false)], false, defer_intel), Some(0));
 
-        // Dual-GPU MacBookPro16,1 on macOS 15: both healthy, honors power preference.
+        // Dual-GPU MacBookPro16,1 on macOS 12 (< 13): both healthy, honors power preference.
         let healthy_dual = [(true, false), (false, false)];
         assert_eq!(pick_preferred_macos_metal_index(&healthy_dual, true, defer_intel), Some(0));
         assert_eq!(pick_preferred_macos_metal_index(&healthy_dual, false, defer_intel), Some(1));
 
-        // Intel-only on macOS 26 (reached via CpuFirst::Off / prefer-gpu): falls back to the only GPU.
+        // Intel-only on macOS >= 13 (reached via CpuFirst::Off / prefer-gpu): falls back to the only GPU.
         assert_eq!(pick_preferred_macos_metal_index(&[(true, true)], true, defer_intel), Some(0));
         assert_eq!(pick_preferred_macos_metal_index(&[(true, true)], false, defer_intel), Some(0));
 
@@ -758,7 +760,7 @@ fn pick_preferred_macos_metal_index_skips_deferred_intel_when_healthy_gpu_exists
         assert_eq!(pick_preferred_macos_metal_index(&[(false, true), (true, true)], false, defer_intel), Some(0));
     }
 
-    // Dual-GPU MacBookPro16,1 on macOS 26 (Intel UHD 630 + AMD Radeon Pro):
+    // Dual-GPU MacBookPro16,1 on macOS >= 13 (Intel UHD 630 + AMD Radeon Pro):
     // defer_intel = true (CpuFirst::Auto) picks AMD even for low-power requests;
     // defer_intel = false (explicit opt-out) honors low-power Intel regardless of device order.
     let deferred_dual = [(true, true), (false, false)];
