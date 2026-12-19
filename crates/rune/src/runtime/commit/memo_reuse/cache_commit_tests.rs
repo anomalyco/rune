@@ -575,3 +575,254 @@ fn matched_crop_alignment_is_part_of_same_visual() {
         &centered.vis,
     ));
 }
+
+#[test]
+fn rebuild_reused_span_preserves_geometry_across_reuse_and_discard_rollback() {
+    use crate::memo;
+
+    struct State {
+        use_memo: bool,
+        header_h: f32,
+        tick: u32,
+    }
+    fn build_card() -> El {
+        col()
+            .w(240.0)
+            .padding(8.0)
+            .gap(4.0)
+            .child(text("Header").key("hdr"))
+            .child(
+                col()
+                    .key("inner")
+                    .w_full()
+                    .padding(6.0)
+                    .gap(2.0)
+                    .child(text("Body copy inside padded memo").key("body"))
+                    .child(text("Footer").key("ftr")),
+            )
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let card = if s.use_memo { memo("card", 0u32, build_card) } else { build_card().key("card") };
+        // Keyed plain memo directly before a keyed plain non-memo sibling exercises coalescing
+        // a zeroed plain-reused slot onto a preserved moved memo span.
+        let plain_memo = if s.use_memo {
+            memo("plain-memo", 0u32, || el().size(40.0, 20.0))
+        } else {
+            el().key("plain-memo").size(40.0, 20.0)
+        };
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .gap(4.0)
+            .child(el().key("spacer").w_full().h(s.header_h))
+            .child(card)
+            .child(
+                row()
+                    .key("plain-row")
+                    .gap(4.0)
+                    .child(plain_memo)
+                    .child(el().key("plain-sib").size(40.0, 20.0)),
+            )
+            .child(text(format!("tick {}", s.tick)).key("tick"))
+    }
+
+    let snap = |rt: &Runtime<State>, key: &str| {
+        let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key);
+        let n = &rt.tree.nodes[idx];
+        (idx, n.parent(), n.local, n.target, rt.tree.tables.node_inset(n))
+    };
+
+    let init = |use_memo| State { use_memo, header_h: 20.0, tick: 0 };
+    let mut rt = Runtime::new(init(true), view, (320.0, 240.0), Env::new(true, 1.0));
+    let mut ref_rt = Runtime::new(init(false), view, (320.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    settle(&mut ref_rt);
+    assert_parity(&rt, &ref_rt, "init");
+
+    let card0 = snap(&rt, "card");
+    let inner0 = snap(&rt, "inner");
+    let body0 = snap(&rt, "body");
+    assert_ne!(card0.4, [0.0; 4], "card must carry non-zero padding inset");
+    assert_ne!(inner0.4, [0.0; 4], "inner must carry non-zero padding inset");
+    let builds0 = rt.commit.memo_builds();
+
+    // 1. Steady rebuild moves `card` intact while its `moved_stub`s retain parent/local/target/inset,
+    //    and `discard_measured` restores the original nodes and kept text layouts.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+    });
+    let tx = rt.transaction();
+    let measured = rt.measure(&tx);
+    assert!(
+        measured.memo_reused.iter().any(|s| s.same_path && s.moved && s.len >= 5),
+        "card memo must reuse as a moved same_path span: {:?}",
+        measured.memo_reused.iter().map(|s| (s.len, s.same_path, s.moved)).collect::<Vec<_>>()
+    );
+    for (label, orig) in [("card", card0), ("inner", inner0), ("body", body0)] {
+        let stub = &rt.tree.nodes[orig.0];
+        assert!(stub.is_moved_stub(), "{label} must leave a moved_stub while measured");
+        assert_eq!(
+            (stub.parent(), stub.local, stub.target, rt.tree.tables.node_inset(stub)),
+            (orig.1, orig.2, orig.3, orig.4),
+            "{label} moved_stub must retain original parent/local/target/inset"
+        );
+    }
+    rt.core_mut().discard_measured(measured);
+    assert!(rt.tree.nodes.iter().all(|n| !n.is_moved_stub()));
+    assert_eq!(snap(&rt, "card"), card0);
+    assert_eq!(snap(&rt, "inner"), inner0);
+    assert_eq!(snap(&rt, "body"), body0);
+    assert!(
+        rt.tree.nodes[body0.0].text_layout().is_some(),
+        "discard_measured rollback must keep text_layout when preserved box matches stub"
+    );
+
+    // 2. Committed steady rebuild matches fresh reference (including coalesced plain sibling).
+    for r in [&mut rt, &mut ref_rt] {
+        r.update(|s, tx| {
+            tx.instant();
+            s.tick = 2;
+        });
+        settle_step(r);
+    }
+    assert_eq!(rt.commit.memo_builds(), builds0, "memo must remain reused");
+    assert_parity(&rt, &ref_rt, "steady-rebuild");
+
+    // 3. Shifting the reused memo root downward overwrites preserved pre-pass coordinates.
+    for r in [&mut rt, &mut ref_rt] {
+        r.update(|s, tx| {
+            tx.instant();
+            s.header_h = 48.0;
+        });
+        settle_step(r);
+    }
+    assert_ne!(snap(&rt, "body").3[1], body0.3[1], "shifted body target.y must update");
+    assert_parity(&rt, &ref_rt, "shifted-rebuild");
+}
+
+#[test]
+fn rebuild_text_epoch_skip_fails_closed_on_epoch_bump_and_parked_stale_epoch() {
+    use crate::memo;
+
+    struct State {
+        use_memo: bool,
+        active_tab: usize,
+        tick: u32,
+    }
+    fn build_tab(tab: usize) -> El {
+        col()
+            .w_full()
+            .padding(4.0)
+            .gap(2.0)
+            .children((0..4).map(|i| text(format!("tab {tab} row {i}")).key(format!("r-{i}"))))
+    }
+    fn build_live() -> El {
+        col().w(260.0).padding(4.0).child(text("Persistent reused text").key("live-txt"))
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let live_card =
+            if s.use_memo { memo("live-card", 0u32, build_live) } else { build_live().key("live-card") };
+        let tab = s.active_tab;
+        let tab_key = format!("tab-{tab}");
+        let panel = if s.use_memo {
+            memo(tab_key, tab, || build_tab(tab))
+        } else {
+            build_tab(tab).key(tab_key)
+        };
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .gap(4.0)
+            .child(text(format!("tick {}", s.tick)).key("tick"))
+            .child(live_card)
+            .child(panel)
+    }
+
+    let init = |use_memo| State { use_memo, active_tab: 0, tick: 0 };
+    let mut rt = Runtime::new(init(true), view, (320.0, 240.0), Env::new(true, 1.0));
+    let mut ref_rt = Runtime::new(init(false), view, (320.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    settle(&mut ref_rt);
+    let epoch0 = rt.text.text_epoch();
+    assert_eq!(rt.commit.memo_reuse.committed_text_epoch, epoch0);
+
+    // Steady rebuild and same-epoch parked-subtree splice share `committed_text_epoch`.
+    for (tab, tick, label) in [
+        (0, 1, "steady"),
+        (1, 2, "park-tab-0"),
+        (0, 3, "splice-tab-0"),
+        (1, 4, "repark-tab-0"),
+    ] {
+        for r in [&mut rt, &mut ref_rt] {
+            r.update(|s, tx| {
+                tx.instant();
+                s.active_tab = tab;
+                s.tick = tick;
+            });
+            settle_step(r);
+        }
+        assert_parity(&rt, &ref_rt, label);
+    }
+    let splices_before_bump = rt.commit.memo_reuse.parked.splice_count();
+    assert!(splices_before_bump >= 1, "tab-0 must have spliced at matching epoch");
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
+
+    // Bump `text_epoch` while `tab-0` is parked and advance `commit.text_epoch` (as an in-place
+    // `live_size` / `materialize` bump does) without advancing `memo_reuse.committed_text_epoch`.
+    rt.core_mut().text.invalidate_measurements();
+    ref_rt.core_mut().text.invalidate_measurements();
+    let bumped = rt.text.text_epoch();
+    assert_ne!(bumped, epoch0);
+    rt.core_mut().commit.text_epoch = bumped;
+    assert_eq!(rt.commit.memo_reuse.committed_text_epoch, epoch0);
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active_tab = 0;
+        s.tick = 5;
+    });
+    let tx = rt.transaction();
+    let measured = rt.measure(&tx);
+    assert!(
+        measured.memo_reused.iter().any(|s| s.same_path && s.moved),
+        "live-card must still be reused on the post-bump rebuild"
+    );
+    rt.apply(measured, &tx);
+    settle_step(&mut rt);
+
+    ref_rt.update(|s, tx| {
+        tx.instant();
+        s.active_tab = 0;
+        s.tick = 5;
+    });
+    settle_step(&mut ref_rt);
+
+    assert_eq!(
+        rt.commit.memo_reuse.parked.splice_count(),
+        splices_before_bump,
+        "stale parked tab-0 must not splice after text_epoch bump"
+    );
+    assert_eq!(rt.commit.memo_reuse.committed_text_epoch, bumped);
+    assert!(
+        rt.tree
+            .nodes
+            .iter()
+            .filter(|n| !n.deferred_offscreen() && n.has_text())
+            .all(|n| n.text_epoch() == bumped),
+        "every live non-deferred text node (including reused live-card) must refresh to bumped epoch"
+    );
+    assert_parity(&rt, &ref_rt, "after-epoch-bump");
+
+    // Subsequent steady rebuild runs at the updated `committed_text_epoch`.
+    for r in [&mut rt, &mut ref_rt] {
+        r.update(|s, tx| {
+            tx.instant();
+            s.tick = 6;
+        });
+        settle_step(r);
+    }
+    assert_parity(&rt, &ref_rt, "steady-after-epoch-bump");
+}
