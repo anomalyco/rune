@@ -499,10 +499,10 @@ fn focus_follows_override_order_and_size_invariants() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     }
     assert!(
-        std::mem::size_of::<El>() <= 160 && std::mem::size_of::<Node>() <= 120,
+        std::mem::size_of::<El>() <= 160 && std::mem::size_of::<Node>() <= 104,
         "El ({}) and Node ({}) must stay within 64-bit size budgets",
         std::mem::size_of::<El>(),
         std::mem::size_of::<Node>(),

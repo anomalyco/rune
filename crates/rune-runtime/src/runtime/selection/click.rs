@@ -443,7 +443,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (n.target, x, y) };
+        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {

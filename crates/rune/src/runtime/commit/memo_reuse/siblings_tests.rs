@@ -34,7 +34,7 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(ma.node_local(idx), fb.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(
-            a.target, b.target,
+            ma.node_target(idx), fb.node_target(idx),
             "{step}: node[{idx}] target ({})",
             a.path
         );
@@ -151,7 +151,6 @@ fn stub_node(id: u64) -> Node {
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),
-        target: [0.0; 4],
         taffy: SlotId(0),
         epoch: 0,
         flags,
@@ -169,7 +168,7 @@ fn hot_struct_sizes_stay_locked() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert!(std::mem::size_of::<Node>() <= 120);
+    assert!(std::mem::size_of::<Node>() <= 104);
 }
 
 #[test]

@@ -6,8 +6,8 @@ use crate::runtime::layout_seed;
 impl types::TreeState {
     /// Node `i`'s unscrolled layout rect, under its own and its ancestors' static `El::scale`,
     /// `El::origin` and `El::rotate`.
-    #[doc(hidden)] pub fn static_layout(&self, i: usize) -> [f32; 4] {
-        let t = self.nodes[i].target;
+    #[doc(hidden)] pub fn static_layout(&self, geom: types::NodeGeom<'_>, i: usize) -> [f32; 4] {
+        let t = geom.target(&self.nodes, i);
         let (k, turn) = std::iter::successors(Some(i), |&p| self.nodes[p].parent())
             .fold((1.0_f32, 0.0_f32), |(k, a), p| {
                 let [ox, oy] = self.nodes[p].vis.origin.unwrap_or([0.5, 0.5]);
@@ -36,7 +36,7 @@ fn placed_in(
 ) -> [f32; 4] {
     let unscrolled;
     let scrolls = if scrolled { scrolls } else { unscrolled = HashMap::default(); &unscrolled };
-    let t = nodes[i].target;
+    let t = geom.target(nodes, i);
     let [mut sx, mut sy] = if scrolled {
         let [mut dx, mut dy] = scrolled_delta_f64(nodes, scrolls, virtuals, i);
         if has_sticky {
@@ -57,10 +57,11 @@ fn placed_in(
             let b = anchor::boundary_index(nodes, anc);
             let win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { inset_win };
             let bounds = if a.rect.is_some() { anchor::anchor_bounds_zoomed(nodes, geom, scrolls, virtuals, b, viewport, win) } else { anchor::anchor_bounds(nodes, geom, scrolls, virtuals, b, viewport, win) };
-            let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
+            let ant = geom.target(nodes, anc);
+            let (w, h) = (ant[2] - ant[0], ant[3] - ant[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
-            sx += f64::from(ax - nodes[anc].target[0]);
-            sy += f64::from(ay - nodes[anc].target[1]);
+            sx += f64::from(ax - ant[0]);
+            sy += f64::from(ay - ant[1]);
         }
     }
     // Layout's own size, not the edges' difference, which rounds differently where it sits.
@@ -130,7 +131,7 @@ impl RuntimeCore {
         }
         let (i, [x0, y0, x1, y1]) = self.highlight_target_with(nodes, index, scope, key)?;
         let node_rect = self.placed(nodes, i, scrolled);
-        let t = nodes[i].target;
+        let t = self.geom().target(nodes, i);
         Some([node_rect[0] + (x0 - t[0]), node_rect[1] + (y0 - t[1]), x1 - x0, y1 - y0])
     }
 
@@ -391,14 +392,15 @@ impl RuntimeCore {
         }
         let mut settled = false;
         for _ in 0..PASSES {
-            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
+            let full = measured.in_place_retained.is_none();
+            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); }
             let moved = self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), false);
-            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
+            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); }
             if !moved { settled = true; break; }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
             measured = without_layout_fallback(|| self.measure(app, tx));
         }
-        if !settled { std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); }
+        if !settled { let full = measured.in_place_retained.is_none(); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } }
         self.commit
             .layout_seen
             .finish_settle(self.viewport, self.env.scale);

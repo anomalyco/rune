@@ -180,7 +180,6 @@ use super::*;
             } else {
                 old_p.map(|p| new_start + (p - flat.start))
             });
-            n.target = [0.0; 4];
             n.geom_flags = types::NodeGeomFlags::ZERO;
             n
         } else {

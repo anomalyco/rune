@@ -48,6 +48,7 @@ type VL = VirtualList;
 
     pub fn at_in_tree(
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: usize,
         _: usize,
         _: Option<&MotionState>,
@@ -61,6 +62,7 @@ type VL = VirtualList;
 
     pub fn locate_in_tree(
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: usize,
         _: usize,
         _: Option<&MotionState>,
@@ -74,6 +76,7 @@ type VL = VirtualList;
 
     pub fn has_unsettled_enclosing_growth_for_cert(
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: usize,
         _: usize,
         _: &MotionState,
@@ -381,6 +384,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn live_tail(
         &self,
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: types::NodeGeom<'_>,
         _: usize,
         _: &Tx,

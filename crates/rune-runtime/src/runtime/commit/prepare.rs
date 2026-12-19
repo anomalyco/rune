@@ -163,6 +163,8 @@ impl RuntimeCore {
             node_index: &mut node_index,
             path_ids: &mut path_ids,
             tables: &mut tables,
+            prev_origins: &mut [],
+            next_origins: Vec::new(),
             prev_overrides: &prev_overrides,
             exiting_boxes: &exiting_boxes,
             hidden_boxes: &[],

@@ -80,7 +80,7 @@ fn col_major_translate_3d(tx: f32, ty: f32, tz: f32) -> [f32; 16] {
 fn size_invariants_preserved_with_3d_transforms() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert_eq!(std::mem::size_of::<Visual>(), 32, "Visual must remain strictly 32 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");

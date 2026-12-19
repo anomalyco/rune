@@ -56,7 +56,7 @@ impl Measurement<'_> {
         let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.nodes[i].hidden());
         let extent = match prev_scroll {
             Some(i) if !self.nodes[i].hidden() => {
-                let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes);
+                let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins);
                 let (old, root_old) = if horizontal {
                     (g.w(&self.nodes[i]), g.w(&self.nodes[0]))
                 } else {
@@ -159,8 +159,8 @@ impl Measurement<'_> {
             v.grid_fixed_cols = gs.cols;
             let avail_w = if !self.pass.trusts_estimates() && let Some(w) = v.grid_measured_width {
                 w
-            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden() && types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).w(&self.nodes[li]) > 0.0 {
-                types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).w(&self.nodes[li])
+            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden() && types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).w(&self.nodes[li]) > 0.0 {
+                types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).w(&self.nodes[li])
             } else if el_bound_w.is_finite() {
                 el_bound_w
             } else if scroll_bound_w.is_finite() {
@@ -189,7 +189,7 @@ impl Measurement<'_> {
                         && !self.nodes[li].hidden()
                         && !self.nodes[sxi].hidden()
                     {
-                        v.grid_left = f64::from(self.nodes[li].target[0] - self.nodes[sxi].target[0]).max(0.0);
+                        v.grid_left = f64::from(self.prev_origins[li][0] - self.prev_origins[sxi][0]).max(0.0);
                     } else if list.is_none() {
                         v.grid_left = 0.0;
                     }
@@ -251,7 +251,7 @@ impl Measurement<'_> {
         let prior_list_extent = v.extent();
         let (mut offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
+            self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
             tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
         let top_known = list.is_some() || !self.pass.trusts_estimates();
@@ -571,7 +571,7 @@ impl Measurement<'_> {
             undo.promote_full(path, v);
         }
         v.set_estimate(estimate);
-        let committed_cross = list.map(|li| { let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes); if horizontal { g.h(&self.nodes[li]) } else { g.w(&self.nodes[li]) } });
+        let committed_cross = list.map(|li| { let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins); if horizontal { g.h(&self.nodes[li]) } else { g.w(&self.nodes[li]) } });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
         let allow_skip = !restored && (self.state_unchanged || !self.pass.trusts_estimates());
         let exact_need = exact_need_for_virtual(v, path, scroll_path, tx, self.scroll_requests);
@@ -627,7 +627,7 @@ impl Measurement<'_> {
         };
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
+            self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
             tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
         let v = self.virtuals.get_mut(path).expect("inserted above");
@@ -644,8 +644,8 @@ impl Measurement<'_> {
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
             && let Some(new_scroll) = self.resize_proportions.predict(resize_proportion::PredictInput {
                 committing: self.committing, hold_windows: self.hold_windows, trusts_estimates: self.pass.trusts_estimates(),
-                viewport: self.viewport, root_old_size: self.nodes.first().map(|r| types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).size(r)),
-                old_list_h: list.map(|li| types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).h(&self.nodes[li])), scroll_id, scroll_ctx, list_path: path,
+                viewport: self.viewport, root_old_size: self.nodes.first().map(|r| types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).size(r)),
+                old_list_h: list.map(|li| types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).h(&self.nodes[li])), scroll_id, scroll_ctx, list_path: path,
                 heights_changed, held, owned, tx, touch_scroll: *self.touch_scroll, nodes: self.nodes,
             }, v, self.scrolls)
         {

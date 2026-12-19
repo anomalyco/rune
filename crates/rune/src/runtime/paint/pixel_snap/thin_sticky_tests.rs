@@ -290,8 +290,8 @@ fn non_flush_sticky_header_pins_monotonically_with_nonzero_snap_phase() {
     rt.frame(0.0);
     let sc_idx = node_idx(&rt, "scroll");
     let hdr_idx = node_idx(&rt, "sticky-hdr");
-    assert_eq!(rt.core().tree.nodes[sc_idx].target[1], 10.375);
-    assert_eq!(rt.core().tree.nodes[hdr_idx].target[1], 110.625);
+    assert_eq!(rt.core().node_target(sc_idx)[1], 10.375);
+    assert_eq!(rt.core().node_target(hdr_idx)[1], 110.625);
 
     let sc_id = rt.core().tree.nodes[sc_idx].id;
     let prev_phase = rt

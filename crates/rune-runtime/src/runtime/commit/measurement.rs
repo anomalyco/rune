@@ -109,6 +109,8 @@ use super::*;
     #[doc(hidden)] pub node_index: &'a mut NodeIndex,
     #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
+    #[doc(hidden)] pub prev_origins: &'a mut [[f32; 2]],
+    #[doc(hidden)] pub next_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub prev_overrides: &'a HashMap<NodeId, MRect>,
     #[doc(hidden)] pub exiting_boxes: &'a HashMap<NodeId, rune_layout::BoxLayout>,
     #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
@@ -259,6 +261,7 @@ impl CommitState {
     #[doc(hidden)] pub fn discard_measured(
         &mut self,
         old_nodes: &mut [Node],
+        old_origins: &mut [[f32; 2]],
         prev_overrides: &HashMap<NodeId, MRect>,
         exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
         hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
@@ -271,6 +274,7 @@ impl CommitState {
         if let Some(mut patch) = measured.in_place_retained.take() {
             retained::restore_in_place_patch(
                 old_nodes,
+                old_origins,
                 prev_overrides,
                 &measured.local_overrides,
                 exiting_boxes,

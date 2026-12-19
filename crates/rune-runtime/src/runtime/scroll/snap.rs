@@ -110,16 +110,17 @@ impl RuntimeCore {
             cur = self.tree.nodes[p].parent();
         }
         let (vspec, cspec) = (self.snap_spec(v)?, self.snap_spec(j)?);
-        let (vn, cn) = (&self.tree.nodes[v], &self.tree.nodes[j]);
+        let vn = &self.tree.nodes[v];
+        let (vt, ct) = (self.node_target(v), self.node_target(j));
         let pad = vspec.effective_padding(vn.scroll_edges.margin);
-        let port = axis_snapport(vn.target, pad, vn.flow(), h);
+        let port = axis_snapport(vt, pad, vn.flow(), h);
         let v_origin = self.virtual_layout_origin_between(j, v);
         if let Some((cx, _)) = cross_state {
-            let cport = axis_snapport(vn.target, pad, vn.flow(), !h);
-            let carea = axis_snap_area_shifted(vn.target, cn.target, cspec.margin, vn.flow(), !h, v_origin);
+            let cport = axis_snapport(vt, pad, vn.flow(), !h);
+            let carea = axis_snap_area_shifted(vt, ct, cspec.margin, vn.flow(), !h, v_origin);
             if !cross_overlaps(cport, cx, carea) { return None; }
         }
-        let area = axis_snap_area_shifted(vn.target, cn.target, cspec.margin, vn.flow(), h, v_origin);
+        let area = axis_snap_area_shifted(vt, ct, cspec.margin, vn.flow(), h, v_origin);
         let (offset, _) = snap_target_offset(port, area, cspec.align(h), max, intended, true)?;
         Some(SnapHit { id: node_id, offset })
     }
@@ -138,10 +139,11 @@ impl RuntimeCore {
         if !vspec.snap_type.snaps(h) { return None; }
         let max = clamp_max(max);
         let vn = &self.tree.nodes[v];
+        let vt = self.node_target(v);
         let pad = vspec.effective_padding(vn.scroll_edges.margin);
-        let port = axis_snapport(vn.target, pad, vn.flow(), h);
+        let port = axis_snapport(vt, pad, vn.flow(), h);
         let threshold = proximity_threshold(vspec.snap_type, port);
-        let cross_port = cross_state.map(|_| axis_snapport(vn.target, pad, vn.flow(), !h));
+        let cross_port = cross_state.map(|_| axis_snapport(vt, pad, vn.flow(), !h));
         let mandatory = vspec.snap_type.is_mandatory();
         let (intended, dir_filter) = match strategy {
             SnapStrategy::Nearest { intended } => (clean_intended(intended, max), None),
@@ -159,7 +161,7 @@ impl RuntimeCore {
             let v_origin = self.virtual_layout_origin_between(j, v);
             let cross = match (cross_state, cross_port) {
                 (Some((cx, cmax)), Some(cport)) => {
-                    let carea = axis_snap_area_shifted(vn.target, cn.target, cspec.margin, vn.flow(), !h, v_origin);
+                    let carea = axis_snap_area_shifted(vt, self.node_target(j), cspec.margin, vn.flow(), !h, v_origin);
                     if !cross_overlaps(cport, cx, carea) { return; }
                     if vspec.snap_type.snaps(!h)
                         && let Some((co, _)) = snap_target_offset(cport, carea, cspec.align(!h), cmax, cx, mandatory)
@@ -171,7 +173,7 @@ impl RuntimeCore {
                 }
                 _ => 0.0,
             };
-            let area = axis_snap_area_shifted(vn.target, cn.target, cspec.margin, vn.flow(), h, v_origin);
+            let area = axis_snap_area_shifted(vt, self.node_target(j), cspec.margin, vn.flow(), h, v_origin);
             let Some((offset, cov)) = snap_target_offset(port, area, align, max, intended, mandatory) else { return };
             let hit = SnapHit { id: cn.id, offset };
             let dist = (offset - intended).abs();

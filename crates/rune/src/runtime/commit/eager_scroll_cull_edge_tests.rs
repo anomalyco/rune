@@ -236,8 +236,8 @@ fn fractional_horizontal_margin_mx_matches_taffy_zero_ulp() {
     for i in 0..200 {
         let k = format!("row-{i}");
         assert_eq!(
-            node_by_key(&culled, &k).target.map(f32::to_bits),
-            node_by_key(&reference, &k).target.map(f32::to_bits),
+            culled.node_target(culled.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
+            reference.node_target(reference.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
             "row {i} horizontal target with mx(0.1) must be 0-ULP bit-identical"
         );
     }

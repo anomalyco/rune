@@ -272,8 +272,8 @@ fn predictive_back_respects_live_only_reentrancy_and_keeps_el_node_sizes_packed(
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 B on 64-bit");
-        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120,
-            "Node must remain <= 120 bytes on 64-bit",
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104,
+            "Node must remain <= 104 bytes on 64-bit",
         );
     }
 

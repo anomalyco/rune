@@ -906,7 +906,7 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
     rt.frame(0.0);
     let rect_of = |key: &str| {
         let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key);
-        rt.tree.nodes[idx].target
+        rt.node_target(idx)
     };
     let r_plain = rect_of("plain");
     let r_tiled = rect_of("tiled");

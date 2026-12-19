@@ -566,13 +566,13 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 let inline_candidate = plain_text && !caret_browsable && flow_group.is_none();
                 if inline_candidate
                     && let Some(prev) = state.inline.filter(|l| l.item + 1 == sink.len() && l.parent == n.parent())
-                    && let Some(gap) = prev.gap(n.target, spec.style, spec.case(), selectable, node_flow, eff_lang)
+                    && let Some(gap) = prev.gap(self.node_target(i), spec.style, spec.case(), selectable, node_flow, eff_lang)
                     && sink.last_item().is_some_and(is_mergeable_text)
                 {
                     if let Some(item) = sink.last_item_mut() {
                         join_inline(item, text_rect, runs, gap > spec.style.size * 0.15);
                     }
-                    state.inline = Some(Inline { right: n.target[2], ..prev });
+                    state.inline = Some(Inline { right: self.node_target(i)[2], ..prev });
                     sink.note_inline_write();
                     sink.note_merged();
                     return i + 1;
@@ -613,11 +613,13 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = if plain_text { flow_group } else { None };
                 sink.note_flow_write();
-                state.inline = inline_candidate.then(|| Inline {
-                    parent: n.parent(), item: sink.len() - 1, right: n.target[2],
-                    top: n.target[1], bottom: n.target[3], style: spec.style,
+                state.inline = inline_candidate.then(|| {
+                    let nt = self.node_target(i);
+                    Inline {
+                    parent: n.parent(), item: sink.len() - 1, right: nt[2],
+                    top: nt[1], bottom: nt[3], style: spec.style,
                     case: spec.case(), selectable, flow: node_flow, lang: eff_lang,
-                });
+                }});
                 sink.note_inline_write();
                 if inline_candidate { sink.note_inline_candidate(); }
                 return i + 1;

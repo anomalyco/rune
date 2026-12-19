@@ -398,7 +398,7 @@ pub(super) fn try_prepare_range_value_only(
                 || n.hidden()
                 || n.vis.opacity <= 0.01
                 || view.is_exiting(node_id)
-                || crate::runtime::is_elided_inline_child(nodes, i)
+                || crate::runtime::is_elided_inline_child(nodes, view.geom(), i)
                 || n.is_secure()
                 || view.node_is_secure(i)
                 || n.inert()

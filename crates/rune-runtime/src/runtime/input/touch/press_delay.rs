@@ -155,7 +155,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let id = n.id;
         let tracks_press = n.vis.tracks_press();
-        let press_scale = n.press_scale_opt();
+        let press_scale = n.press_scale_opt(self.node_target(i));
         let press_offset = n.handlers.get().and_then(|h| h.press_offset);
         let snap_reduced = n.press_snap_reduced();
         let mut flashed = false;

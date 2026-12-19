@@ -377,13 +377,13 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                     // Flush-top header captured at `scroll_y == 0`: guard against negatively
                     // margined non-sticky siblings overlapping `[0, h_bot)` where full paint
                     // wouldn't clip until `shift > 0`.
-                    let h_bot = n.target[3];
+                    let h_bot = self.node_target(h)[3];
                     let mut sib = h + 1;
                     while sib < self.tree.nodes.len() {
                         let sn = &self.tree.nodes[sib];
                         match sn.parent() {
                             Some(pr) if pr == viewport_idx => {
-                                if !sn.hidden() && sn.sticky.is_none() && sn.target[1] < h_bot - 1e-3 {
+                                if !sn.hidden() && sn.sticky.is_none() && self.node_target(sib)[1] < h_bot - 1e-3 {
                                     return ScrollFadeCapture::INVALID;
                                 }
                                 sib = self.tree.subtree_end(sib) + 1;
@@ -420,7 +420,7 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
             && p.transform.rotate == 0.0
             && !crate::runtime::turn::has_presented_3d(&self.scene, n)
             && !n.vis.has_layer_affine()
-            && crate::runtime::turn::presented_press_scale_xy(&self.scene, n).is_none()
+            && crate::runtime::turn::presented_press_scale_xy(&self.scene, n, self.node_target(h)).is_none()
             && (im.scale - 1.0).abs() <= 1e-5
         {
             let mut rigid = inh.rigid;

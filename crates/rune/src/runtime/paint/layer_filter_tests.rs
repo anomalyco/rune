@@ -28,7 +28,7 @@ fn hot_struct_sizes_and_defaults_preserved() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(size_of::<El>(), 160, "El must remain strictly 160 bytes");
-        assert!(size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
         assert_eq!(size_of::<Visual>(), 32, "Visual must remain strictly 32 bytes");
         assert!(size_of::<VisualCold>() <= 128, "VisualCold must remain <= 128 bytes");
         assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");

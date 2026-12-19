@@ -98,10 +98,11 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
         let vp_path = &nodes[si].path;
         super::children(nodes, si)
             .map(|c| {
+                let ct = geom.target(nodes, c);
                 if horizontal {
-                    f64::from(nodes[c].target[0] + geom.w(&nodes[c]))
+                    f64::from(ct[0] + geom.w(&nodes[c]))
                 } else {
-                    f64::from(nodes[c].target[1] + geom.h(&nodes[c]))
+                    f64::from(ct[1] + geom.h(&nodes[c]))
                         + virtual_omitted_under_in(nodes, virtuals, c, vp_path)
                 }
             })
@@ -160,11 +161,8 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
                     - f64::from(vp))
                 .max(0.0)
             } else {
-                let (c_pos, s_pos) = if horizontal {
-                    (n.target[0], nodes[scroll_idx].target[0])
-                } else {
-                    (n.target[1], nodes[scroll_idx].target[1])
-                };
+                let (nt, st) = (geom.target(nodes, j), geom.target(nodes, scroll_idx));
+                let (c_pos, s_pos) = if horizontal { (nt[0], st[0]) } else { (nt[1], st[1]) };
                 let origin_above = if horizontal {
                     0.0
                 } else {

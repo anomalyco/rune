@@ -198,13 +198,8 @@ fn empty_remount_updates_anchored_overlay_after_scroll_with_exact_parity() {
     while rt_cand.frame(DT) | rt_ref.frame(DT) {}
 
     let tip_y = |rt: &Runtime<App>| {
-        rt.core()
-            .tree
-            .nodes
-            .iter()
-            .find(|n| n.key.as_deref() == Some("tip"))
-            .unwrap()
-            .target[1]
+        let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("tip")).unwrap();
+        rt.core().node_target(i)[1]
     };
     let y0 = tip_y(&rt_cand);
 

@@ -176,7 +176,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
     ) -> Option<pose::FlightDest> {
         let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
         let root_dy = self.root_y_offset();
-        let target_y = self.commit.flight_target_y(&self.tree.nodes, i);
+        let target_y = self.commit.flight_target_y(&self.tree.nodes, self.tree.geom(&self.commit.layout), i);
         let dest = self.motion.flight_inh(
             &self.tree.nodes,
             &mut self.paint,

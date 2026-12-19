@@ -30,7 +30,7 @@ impl RuntimeCore {
     /// Only a virtual list already showing its tail, in the same viewport, can grow it for a
     /// live arrival. If its viewport changes height too (a tray closing under it), landing
     /// both together avoids first moving by the tray's height and then back by the row's.
-    #[doc(hidden)] pub fn live_tail(&self, nodes: &[Node], geom: types::NodeGeom<'_>, i: usize, tx: &Tx, stack: &mut Stack) -> Option<std::ops::Range<usize>> {
+    #[doc(hidden)] pub fn live_tail(&self, nodes: &[Node], geom: types::NodeGeom<'_>, old_geom: types::NodeGeom<'_>, i: usize, tx: &Tx, stack: &mut Stack) -> Option<std::ops::Range<usize>> {
         let node = &nodes[i];
         if !matches!(tx.commit, Commit::Animate | Commit::Unprompted) || node.instant_changes() || !tx.growth_asked().iter().any(|(key, _)| node.named(key)) { return None; }
         let list = self.commit.virtuals.get(node.path.as_str())?;
@@ -39,14 +39,15 @@ impl RuntimeCore {
         // The list's own tail is the viewport's tail only if nothing extends below it.
         // A toolbar *after* the list may cover even its last overscanned rows.
         let parent = node.parent()?;
-        if nodes[parent].id != scroll || nodes[i + 1..].iter().take_while(|n| n.parent() >= Some(parent))
-            .any(|n| n.parent() == Some(parent) && n.target[3] > node.target[3]) { return None; }
+        let node_bot = geom.target(nodes, i)[3];
+        if nodes[parent].id != scroll || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(parent))
+            .any(|j| nodes[j].parent() == Some(parent) && geom.target(nodes, j)[3] > node_bot) { return None; }
         let range = list.visible_range(0.0, true);
         if (stack.viewport_height - list.viewport).abs() >= 1.0 / 64.0
             && let Some((_, row, room)) = tx.tail_rooms_asked().iter().rfind(|(key, _, _)| node.named(key))
         {
             if !range.contains(&list.index_of(row)?) { return None; }
-            stack.handoff = self.tree.tail_handoff(&self.scene, &self.motion.grows, nodes, geom, i, parent, row, room)?;
+            stack.handoff = self.tree.tail_handoff(&self.scene, &self.motion.grows, nodes, geom, old_geom, i, parent, row, room)?;
         }
         Some(range)
     }

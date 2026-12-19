@@ -58,10 +58,10 @@ impl Rise {
             })
         {
             preceding = Some(nodes[j].id);
-            room = ((nodes[j].target[0] - nodes[i].target[2]) / -across + 1.0).clamp(0.25, 1.0);
+            room = ((geom.target(nodes, j)[0] - geom.target(nodes, i)[2]) / -across + 1.0).clamp(0.25, 1.0);
         }
         let viewport = viewport.map(|v| nodes[v].id);
-        Some(Self { top, across, end_x: nodes[i].target[0], clearance, viewport, delay, room, preceding, resumed_at: 0.0, previous: None, last: None })
+        Some(Self { top, across, end_x: geom.target(nodes, i)[0], clearance, viewport, delay, room, preceding, resumed_at: 0.0, previous: None, last: None })
     }
 
     fn sample(&self, time: f64, scroll: &crate::runtime::scroll::requests::ScrollTables, u: f32, scale: f32, straight: f32, destination: f32, bottom: f32, after: Option<f32>) -> Sample {

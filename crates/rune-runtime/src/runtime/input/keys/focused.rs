@@ -48,7 +48,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn focused_layout(&mut self) -> Option<TextLayout> {
         let path = self.kbd.focus.path()?;
         let s = self.env.scale;
-        let n = self.node(path)?;
+        let i = self.node_index(path)?; let n = &self.tree.nodes[i];
         // The field shows its edit's display text: the layout it drew is that text's. A secret
         // draws its mask, so the keys move through a layout of what it holds.
         if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
@@ -56,7 +56,7 @@ impl RuntimeCore {
         }
         let allow_custom = !n.has_unmasked_secret();
         let ins = self.node_inset(n);
-        let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
+        let nt = self.node_target(i); let (mut spec, w) = (n.text().cloned()?, nt[2] - nt[0] - ins[0] - ins[2]);
         let inp = n.input.as_ref()?;
         let is_masked = inp.edit.is_masked();
         spec.replace_content(inp.edit.display().0.into());

@@ -324,7 +324,7 @@ fn check_node_pose(rt: &RuntimeCore, ctx: &RecordCtx, j: usize, snap_boxes: &mut
     if p.phase != rune_motion::Phase::Present || p.blur != 0.0 || !p.mask.is_none()
         || p.transform.rotate != 0.0 || (p.transform.scale.x - 1.0).abs() > 1e-5
         || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.opacity < 1.0
-        || has_presented_3d(&rt.scene, m) || presented_press_scale_xy(&rt.scene, m).is_some()
+        || has_presented_3d(&rt.scene, m) || presented_press_scale_xy(&rt.scene, m, rt.tree.geom(&rt.commit.layout).target(&rt.tree.nodes, j)).is_some()
         || pose::size_frac(&rt.scene, m) != [None, None] { return None; }
     let h = rt.paint.inh_scratch[j];
     if h.snap_off() || h.dx != ctx.pinh.dx || h.dy != ctx.pinh.dy || h.rigid != ctx.pinh.rigid { return None; }
@@ -421,7 +421,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
                 if cp.phase != rune_motion::Phase::Present || cp.blur != 0.0 || !cp.mask.is_none()
                     || cp.transform.rotate != 0.0 || (cp.transform.scale.x - 1.0).abs() > 1e-5
                     || (cp.transform.scale.y - 1.0).abs() > 1e-5
-                    || has_presented_3d(&rt.scene, cm) || presented_press_scale_xy(&rt.scene, cm).is_some()
+                    || has_presented_3d(&rt.scene, cm) || presented_press_scale_xy(&rt.scene, cm, rt.tree.geom(&rt.commit.layout).target(&rt.tree.nodes, c_idx)).is_some()
                     || pose::size_frac(&rt.scene, cm) != [None, None] { return None; }
                 let (pc0, pc1) = rt.paint.inh_clips_of(&rt.paint.inh_scratch[cm.parent()?]);
                 if intersect(pc0, pc1).map(f32::to_bits) != ctx.cache_vis_clip.map(f32::to_bits) { return None; }

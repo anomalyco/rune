@@ -128,8 +128,8 @@ fn assert_nodes_bit_exact(
             a.path.as_str(),
         );
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            a_core.node_target(i).map(f32::to_bits),
+            b_core.node_target(i).map(f32::to_bits),
             "{label}: target {i} ({:?})",
             a.path.as_str(),
         );

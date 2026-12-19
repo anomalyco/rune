@@ -578,6 +578,7 @@ fn subtree_has_escaping_fixed(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     start: usize,
     end: usize,
 ) {
@@ -590,8 +591,8 @@ fn subtree_has_escaping_fixed(
             l.x = types::NodeGeom::with_overrides(taffy, overrides).w(&nodes[p]) - l.x - l.w;
         }
         types::set_placed_geom(overrides, &mut nodes[i], rtl_parent);
-        let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-        nodes[i].target = [px + l.x, py + l.y, px + l.x + l.w, py + l.y + l.h];
+        let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| origins[p]);
+        origins[i] = [px + l.x, py + l.y];
     }
 }
 

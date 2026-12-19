@@ -213,10 +213,9 @@ impl Measurement<'_> {
         let root_id = nodes[0].taffy;
         let mut skipped_solve = false;
         let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_skip_solve {
-            self.next_overrides.clear();
+            self.next_overrides.clear(); self.next_origins.clear(); self.next_origins.extend_from_slice(&self.prev_origins[..nodes.len().min(self.prev_origins.len())]); self.next_origins.resize(nodes.len(), [0.0; 2]);
             for (old, n) in self.nodes.iter().zip(nodes.iter_mut()) {
                 types::copy_geom_from(&mut self.next_overrides, self.prev_overrides, n, old);
-                n.target = old.target;
             }
             let mut text_visited = 0usize;
             let mut span_idx = 0usize;
@@ -265,7 +264,7 @@ impl Measurement<'_> {
         self.memo_reuse.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, &layout, false, None) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides); self.next_origins.clear();
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -291,7 +290,7 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
-            nodes, local_overrides: self.next_overrides,
+            nodes, root_origins: self.next_origins, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -579,7 +578,7 @@ impl Measurement<'_> {
                         }
                     }
                 }
-                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), v, plan, hb) {
+                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), v, plan, hb) {
                     remount_uniform_grid = Some((self.nodes[plan.old_list_idx].id, self.commits, hb));
                 }
                 v.reanchor_if_excluded();
@@ -734,7 +733,7 @@ impl Measurement<'_> {
             {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides); self.next_origins.clear();
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -766,7 +765,7 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
-            nodes, local_overrides: self.next_overrides,
+            nodes, root_origins: self.next_origins, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,

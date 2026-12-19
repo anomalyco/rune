@@ -9,6 +9,10 @@ fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Option<&'a crat
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
 }
 
+fn target_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<[f32; 4]> {
+    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).map(|i| rt.node_target(i))
+}
+
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let n = node_by_key(rt, key).expect("scroll viewport");
     rt.scroll.scrolls.get(&n.id).map_or(0.0, |s| s.offset)
@@ -29,9 +33,11 @@ fn mounted_rows<S: 'static>(rt: &Runtime<S>, prefix: &str) -> Vec<(String, f32, 
         .tree
         .nodes
         .iter()
-        .filter_map(|n| {
+        .enumerate()
+        .filter_map(|(i, n)| {
             let k = n.key.as_deref()?;
-            k.starts_with(prefix).then(|| (k.to_owned(), n.target[1], n.target[1] + rt.geom().h(n)))
+            let y = rt.node_target(i)[1];
+            k.starts_with(prefix).then(|| (k.to_owned(), y, y + rt.geom().h(n)))
         })
         .collect();
     rows.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -47,7 +53,7 @@ fn assert_viewport_covered<S: 'static>(
     gap: f32,
 ) {
     let vp = node_by_key(rt, scroll_key).expect("scroll viewport");
-    let vp_top = vp.target[1];
+    let vp_top = target_by_key(rt, scroll_key).unwrap()[1];
     let vp_h = rt.geom().h(vp);
     let off = scroll_offset(rt, scroll_key) as f32;
     let view_lo = vp_top + off;
@@ -490,7 +496,8 @@ fn explicit_scroll_requests_win_while_other_viewports_and_scroll_x_do_not_suppre
     rt.frame(1.0 / 60.0);
     let s5 = node_by_key(&rt, "s5").expect("s5 mounted after scroll_into_view");
     let off = scroll_offset(&rt, "deck") as f32;
-    assert!(s5.target[1] >= off - 0.5 && s5.target[1] + rt.geom().h(s5) <= off + 600.5, "s5 visible");
+    let s5_y = target_by_key(&rt, "s5").unwrap()[1];
+    assert!(s5_y >= off - 0.5 && s5_y + rt.geom().h(s5) <= off + 600.5, "s5 visible");
 
     // Move back to 50%, then same-frame Tx::scroll_to_bottom_instant wins.
     let max_1000 = scroll_max(&rt, "deck");
@@ -831,8 +838,8 @@ fn yields_to_keep_on_screen_active_glide_and_ignores_non_resize_zoom() {
         false
     });
     rt.frame(1.0 / 60.0);
-    let s24 = node_by_key(&rt, "s24").expect("s24 mounted");
-    let screen_y = s24.target[1] - scroll_offset(&rt, "scroll") as f32;
+    let s24 = target_by_key(&rt, "s24").expect("s24 mounted");
+    let screen_y = s24[1] - scroll_offset(&rt, "scroll") as f32;
     assert!((screen_y - (-100.0)).abs() < 1.5, "keep_on_screen must hold s24 at -100, got {screen_y}");
 
     // 4. Active programmatic glide started before resize is not hijacked (on no_scroll_anchor).

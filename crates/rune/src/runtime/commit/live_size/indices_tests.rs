@@ -57,8 +57,8 @@ fn assert_live_size_parity<S: 'static>(rt_idx: &Runtime<S>, rt_full: &Runtime<S>
     for i in 0..idx_present {
         let (a, b) = (&rt_idx.core().tree.nodes[i], &rt_full.core().tree.nodes[i]);
         assert_eq!(
-            (&a.key, rt_idx.core().node_local_of(a), a.target, rt_idx.core().node_inset(a), a.text_epoch()),
-            (&b.key, rt_full.core().node_local_of(b), b.target, rt_full.core().node_inset(b), b.text_epoch()),
+            (&a.key, rt_idx.core().node_local_of(a), rt_idx.core().node_target(i), rt_idx.core().node_inset(a), a.text_epoch()),
+            (&b.key, rt_full.core().node_local_of(b), rt_full.core().node_target(i), rt_full.core().node_inset(b), b.text_epoch()),
             "{label}: node {i} ({:?})",
             a.key
         );
@@ -561,8 +561,8 @@ fn assert_bitwise_geometry_and_index<S: 'static>(
             na.key
         );
         assert_eq!(
-            na.target.map(f32::to_bits),
-            nb.target.map(f32::to_bits),
+            ca.node_target(i).map(f32::to_bits),
+            cb.node_target(i).map(f32::to_bits),
             "{label}: target bits at node {i} ({:?})",
             na.key
         );

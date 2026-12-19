@@ -523,7 +523,7 @@ pub(super) fn maybe_record_leaf(
         || n.vis.paint_alpha != 1.0
         || n.vis.slant != 0.0
         || n.vis.has_layer_affine()
-        || presented_press_scale_xy(&rt.scene, n).is_some()
+        || presented_press_scale_xy(&rt.scene, n, rt.tree.geom(&rt.commit.layout).target(&rt.tree.nodes, info.node)).is_some()
         || has_presented_3d(&rt.scene, n)
         || !n.vis.shadows.is_empty()
         || rt.motion.has_retreating_shadows(node_id)

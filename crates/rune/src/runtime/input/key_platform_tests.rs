@@ -39,7 +39,7 @@ fn default_key_platform_and_size_budgets() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay 160 bytes");
-        assert!(std::mem::size_of::<Node>() <= 120, "Node must stay <= 120 bytes");
+        assert!(std::mem::size_of::<Node>() <= 104, "Node must stay <= 104 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,

@@ -198,20 +198,19 @@ impl RuntimeCore {
     /// Layout overflow of scroll viewport `i` using Taffy `target` extents rather than presented
     /// `GrowTrack` heights (negative while content fits).
     #[doc(hidden)] pub fn scroll_layout_overflow(&self, i: usize) -> f64 {
-        let view = self.tree.nodes[i].target;
+        let view = self.node_target(i);
         let vp_path = &self.tree.nodes[i].path;
         let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
             .map(|c| {
-                let n = &self.tree.nodes[c];
                 let extra = if any_corr {
                     virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
                 } else {
                     0.0
                 };
-                f64::from(n.target[3] - view[1]) + extra + end_pad
+                f64::from(self.node_target(c)[3] - view[1]) + extra + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -220,14 +219,13 @@ impl RuntimeCore {
 
     /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
     #[doc(hidden)] pub fn scroll_overflow(&self, i: usize) -> f64 {
-        let view = self.tree.nodes[i].target;
+        let view = self.node_target(i);
         let vp_path = &self.tree.nodes[i].path;
         let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
             .map(|c| {
-                let n = &self.tree.nodes[c];
                 let ext = self.stack_extent(c).unwrap_or_else(|| {
                     let extra = if any_corr {
                         virtual_omitted_under_in(
@@ -245,7 +243,7 @@ impl RuntimeCore {
                         crate::runtime::commit::apply::compute_nested_growth_deficit(
                             &self.tree.nodes,
                             self.commit.memo.present_len,
-                            &self.commit.layout,
+                            self.geom(),
                             &self.commit.virtuals,
                             &self.motion,
                             |nid| self.is_exiting(nid),
@@ -253,9 +251,10 @@ impl RuntimeCore {
                         )
                         .0
                     };
-                    (f64::from(n.target[3] - n.target[1]) + extra - nested_deficit).max(0.0)
+                    let nt = self.node_target(c);
+                    (f64::from(nt[3] - nt[1]) + extra - nested_deficit).max(0.0)
                 });
-                f64::from(n.target[1] - view[1]) + ext + end_pad
+                f64::from(self.node_target(c)[1] - view[1]) + ext + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);

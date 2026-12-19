@@ -227,7 +227,7 @@ impl tracks::MotionState {
                 let p_rect = from_p.map_or_else(|| old_geom.local(&tree.nodes, from_i), |p| p.rect);
                 let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
                     * if from_node.scale_track() { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
-                    * super::tracks::interaction_scale(scene, from_node);
+                    * super::tracks::interaction_scale(scene, from_node, old_geom.target(&tree.nodes, from_i));
                 let delta = super::tracks::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
                 let travel = scene.store().sample(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
                 let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
@@ -482,10 +482,10 @@ impl tracks::MotionState {
                 }
             };
             // Its first text, or its own top-left.
-            let t = nodes[i].target;
+            let t = new_geom.target(nodes, i);
             let rel = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
                 let (Some(spec), Some(laid)) = (&nodes[j].text(), &nodes[j].text_layout()) else { return None };
-                let r = nodes[j].target;
+                let r = new_geom.target(nodes, j);
                 let (_, origin) = text_extent(new_geom.inset(&nodes[j]), spec, laid.view(), [r[0], r[1], r[2] - r[0], r[3] - r[1]], scale);
                 Some([origin[0] - t[0], origin[1] - t[1]])
             }).unwrap_or([0.0; 2]);
@@ -522,7 +522,7 @@ impl tracks::MotionState {
             let start = MRect::new(at(0), at(1), w, h);
             let spring = tx.motion.map_or(crate::tok::motion::REFLOW, MotionSource::spring);
             scene.launch(to, start, LayoutAnim::new(spring).screen());
-            let rise = super::launches::Rise::new(from_adj[1] - rel[1] * k, start.x - t[0], commit.flight_target_y(nodes, i) - start.y, clearance, nodes, new_geom, i);
+            let rise = super::launches::Rise::new(from_adj[1] - rel[1] * k, start.x - t[0], commit.flight_target_y(nodes, new_geom, i) - start.y, clearance, nodes, new_geom, i);
             // A rising launch passes over scrolling text. Keep its backing
             // solid from takeoff so the moving words never mix with it.
             let fill = nodes[i].vis.fill;
@@ -590,7 +590,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let s = self.env.scale;
         if self.motion.launches().flying(n.id) {
-            let target_y = self.commit.flight_target_y(&self.tree.nodes, i);
+            let target_y = self.commit.flight_target_y(&self.tree.nodes, self.tree.geom(&self.commit.layout), i);
             let dest_top = n
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))

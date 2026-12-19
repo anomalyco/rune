@@ -252,7 +252,7 @@ fn parallel_horizontal_container_caps_nested_deficit_by_tallest_sibling() {
     let (deficit, moving, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
         rt.core().commit.memo.present_len,
-        &rt.commit.layout,
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -410,7 +410,7 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
     let (deficit_before, moving_before, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
         rt.core().commit.memo.present_len,
-        &rt.commit.layout,
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -447,7 +447,7 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
     let (deficit_after, moving_after, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
         present_len,
-        &rt.commit.layout,
+        rt.geom(),
         &rt.commit.virtuals,
         &rt.motion,
         |nid| rt.core().is_exiting(nid),
@@ -573,13 +573,13 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
     assert!(!nested::node_stacks_vertically(&rt.commit.layout, h_node), "retired row() must preserve horizontal axis");
 
     let (v_def, v_mv, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
     );
     let (h_def, h_mv, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
     );
     let (outer_def, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), outer_row_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), outer_row_idx,
     );
     assert!(v_mv && (v_def - 100.0).abs() <= 1e-3, "retired col() must sum 60+40=100, not horizontal max 60, got {v_def}");
     assert!(h_mv && h_def.abs() <= 1e-3, "retired row() must cap parallel deficit at 0, got {h_def}");
@@ -640,10 +640,10 @@ fn nested_growth_deficit_exact_after_rest_trim_and_release_hidden_zero_capacity(
     let measure = |rt: &Runtime<State>| {
         let present = rt.core().commit.memo.present_len;
         let v = nested::compute_nested_growth_deficit(
-            &rt.tree.nodes, present, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
+            &rt.tree.nodes, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
         ).0;
         let h = nested::compute_nested_growth_deficit(
-            &rt.tree.nodes, present, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
+            &rt.tree.nodes, present, rt.geom(), &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
         ).0;
         (v, h)
     };
@@ -739,17 +739,17 @@ fn live_root_nested_growth_deficit_ignores_retired_tail_nodes() {
     // Even with `is_exiting = |_| false`, live-root clamping to `present_len` must exclude the
     // retired tail (`+80 pt`) and report only the live child stack (`+30 pt`).
     let (live_only, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
     );
     assert!((live_only - 30.0).abs() <= 1e-3, "live root must ignore retired tail nodes, got {live_only}");
 
     let (unclamped, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, rt.tree.nodes.len(), &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+        &rt.tree.nodes, rt.tree.nodes.len(), rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
     );
     assert!((unclamped - 110.0).abs() <= 1e-3, "unclamped control must see retired tail under live-wrap, got {unclamped}");
 
     let (retired_own, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, retired_stack_idx,
+        &rt.tree.nodes, present_len, rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, retired_stack_idx,
     );
     assert!((retired_own - 80.0).abs() <= 1e-3, "retired root must still scan its own retired subtree, got {retired_own}");
 }

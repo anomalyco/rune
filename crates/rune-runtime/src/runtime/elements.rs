@@ -351,7 +351,7 @@ impl RuntimeCore {
                                 None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
                             },
                             rect,
-                            target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
+                            target: { let t = self.node_target(i); [t[0], t[1], t[2] - t[0], t[3] - t[1]] },
                             opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
                             layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
                             scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },

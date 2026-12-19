@@ -423,13 +423,14 @@ impl RuntimeCore {
 
             above_fit_styles.clear();
             let may_have_fit_above = !use_indices || scratch.has_fit_above;
-            let (refit_above, mut next_overrides) = {
+            let (refit_above, mut next_overrides, mut next_origins) = {
                 let mut m = self.light_measurement(app, content_sizing, content_limits);
                 m.next_overrides = std::mem::take(&mut scratch.next_overrides);
+                m.next_origins = std::mem::take(&mut scratch.next_origins);
                 let placed_fit = m.place_in_place(&taffy, nodes, preserve_node_index, &mut scratch.place);
                 debug_assert!(!use_indices || placed_fit == scratch.has_fit_above);
                 let _ = placed_fit;
-                (may_have_fit_above && m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles), m.next_overrides)
+                (may_have_fit_above && m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles), m.next_overrides, m.next_origins)
             };
             if refit_above {
                 indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &scratch.trailing_sizes, &mut scratch.released_text, reuse_text);
@@ -441,8 +442,10 @@ impl RuntimeCore {
                 }
                 let mut m = self.light_measurement(app, content_sizing, content_limits);
                 m.next_overrides = next_overrides;
+                m.next_origins = next_origins;
                 let _ = m.place_in_place(&taffy, nodes, preserve_node_index, &mut scratch.place);
                 next_overrides = m.next_overrides;
+                next_origins = m.next_origins;
             }
 
             // Re-insert any retained exiting nodes past `present_len` only when `node_index` was rebuilt.
@@ -462,7 +465,7 @@ impl RuntimeCore {
             let allow_fast_text = attempt == 0 && prev_reused && !scratch.prev_had_zero_inline();
             any_kept = indices::relayout_text_nodes(
                 &mut taffy, &mut self.text, nodes, &self.tree.tables,
-                &self.tree.local_overrides, &mut next_overrides, &scratch.prev,
+                &self.tree.local_overrides, &mut next_overrides, &mut next_origins, &scratch.prev,
                 use_indices.then_some(scratch.text_nodes.as_slice()),
                 allow_fast_text, scratch.has_inline,
                 reuse_text.then_some(&mut scratch.released_text), cur_epoch, scale,
@@ -474,6 +477,9 @@ impl RuntimeCore {
 
             let mut old_overrides = std::mem::replace(&mut self.tree.local_overrides, next_overrides);
             old_overrides.clear(); scratch.next_overrides = old_overrides;
+            if self.tree.root_origins.len() < present_len { self.tree.root_origins.resize(present_len, [0.0; 2]); }
+            self.tree.root_origins[..present_len].copy_from_slice(&next_origins[..present_len]);
+            scratch.next_origins = next_origins;
             if self.text.text_epoch() == text_epoch || attempt == 1 { break; }
             text_epoch = self.text.text_epoch();
             if let Some(orig) = &orig_root_style {
@@ -499,8 +505,10 @@ impl RuntimeCore {
         if has_virtual_lists || has_virtual_items {
             self.tree.node_index.clear_solve_meta();
             let cur_ov = std::mem::take(&mut self.tree.local_overrides);
-            let (retry, moved, cur_ov) = { let mut m = self.light_measurement(app, content_sizing, content_limits); m.next_overrides = cur_ov; (has_virtual_lists && m.measure_virtuals(&all_nodes[..present_len], &taffy, false, None), m.windows_move(&all_nodes[..present_len], &taffy), m.next_overrides) };
+            let cur_orig = std::mem::take(&mut self.tree.root_origins);
+            let (retry, moved, cur_ov, cur_orig) = { let mut m = self.light_measurement(app, content_sizing, content_limits); m.next_overrides = cur_ov; m.next_origins = cur_orig; (has_virtual_lists && m.measure_virtuals(&all_nodes[..present_len], &taffy, false, None), m.windows_move(&all_nodes[..present_len], &taffy), m.next_overrides, m.next_origins) };
             self.tree.local_overrides = cur_ov;
+            self.tree.root_origins = cur_orig;
             if retry || moved { needs_virtual_commit = true; }
         }
 
@@ -510,8 +518,10 @@ impl RuntimeCore {
             for (&cid, stack) in &mut self.motion.stacks {
                 let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
                 if ci >= present_len { continue; }
-                let ctop = all_nodes[ci].target[1];
-                let width = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides).w(&all_nodes[ci]);
+                let sg = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides).with_origins(&self.tree.root_origins);
+                let ct = sg.target(&all_nodes, ci);
+                let ctop = ct[1];
+                let width = sg.w(&all_nodes[ci]);
                 let resized = (width - stack.width).abs() > 0.01;
                 stack.width = width;
                 stack.gap = crate::el::virtual_list::gap_y(taffy.style(all_nodes[ci].taffy));
@@ -534,13 +544,14 @@ impl RuntimeCore {
                             needs_margins = true;
                             break;
                         }
+                        let jt = sg.target(&all_nodes, j);
                         if let Some(y1) = prev_y1
-                            && ((all_nodes[j].target[1] - y1) - stack.gap).abs() > 1e-4_f32
+                            && ((jt[1] - y1) - stack.gap).abs() > 1e-4_f32
                         {
                             needs_margins = true;
                             break;
                         }
-                        prev_y1 = Some(all_nodes[j].target[3]);
+                        prev_y1 = Some(jt[3]);
                     }
                 }
                 if !needs_margins {
@@ -553,8 +564,9 @@ impl RuntimeCore {
                         if first_row.is_none() { first_row = Some(j); }
                         last_row = Some(j);
                         let id = all_nodes[j].id;
-                        let h = all_nodes[j].target[3] - all_nodes[j].target[1];
-                        stack.tops.insert(id, all_nodes[j].target[1] - ctop);
+                        let jt = sg.target(&all_nodes, j);
+                        let h = jt[3] - jt[1];
+                        stack.tops.insert(id, jt[1] - ctop);
                         if let Some(g) = self.motion.grows.get_mut(&id)
                             && !g.shut()
                             && (h - g.target).abs() > 1e-4
@@ -568,10 +580,10 @@ impl RuntimeCore {
                             }
                         }
                     }
-                    let pad_top = first_row.map_or(stack.pad_top, |j| all_nodes[j].target[1] - ctop);
+                    let pad_top = first_row.map_or(stack.pad_top, |j| sg.target(&all_nodes, j)[1] - ctop);
                     stack.pad_bottom = last_row.map_or(
-                        all_nodes[ci].target[3] - ctop - pad_top,
-                        |j| all_nodes[ci].target[3] - all_nodes[j].target[3],
+                        ct[3] - ctop - pad_top,
+                        |j| ct[3] - sg.target(&all_nodes, j)[3],
                     );
                     stack.pad_top = pad_top;
                     continue;
@@ -585,15 +597,16 @@ impl RuntimeCore {
                 }
                 let (pad_top, pad_bottom) = apply::resolve_stack_margins(
                     ci, &scratch.rows, &all_nodes[..present_len],
-                    &taffy, types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides),
+                    &taffy, sg,
                     stack.gap, stack.pad_top, true, &mut scratch.resolved,
                 );
                 stack.pad_top = pad_top;
                 stack.pad_bottom = pad_bottom;
                 for (k, &j) in scratch.rows.iter().enumerate() {
                     let id = all_nodes[j].id;
-                    let h = all_nodes[j].target[3] - all_nodes[j].target[1];
-                    stack.tops.insert(id, all_nodes[j].target[1] - ctop);
+                    let jt = sg.target(&all_nodes, j);
+                    let h = jt[3] - jt[1];
+                    stack.tops.insert(id, jt[1] - ctop);
                     let mut snapped = false;
                     if let Some(g) = self.motion.grows.get_mut(&id)
                         && !g.shut()
@@ -641,7 +654,7 @@ impl RuntimeCore {
         }
 
         let use_indices = scratch.can_use_indices_for_gen(&all_nodes[..present_len], commit_gen, nodes_gen);
-        let final_geom = types::NodeGeom::curr(&taffy, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes);
+        let final_geom = types::NodeGeom::curr(&taffy, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes, &self.tree.root_origins);
         // Land bottom-follow slack before the frame-sync pass updates `scratch.prev` in place.
         indices::land_moved_scroll_slack(&all_nodes[..present_len], final_geom, &scratch.prev, use_indices.then_some(scratch.scroll_nodes.as_slice()), &mut self.scroll.scrolls, viewport);
 

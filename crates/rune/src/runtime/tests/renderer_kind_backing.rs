@@ -320,6 +320,6 @@ fn render_tier_adapter_classification_and_abi_invariants() {
 
     // Core layout size invariants remain pinned.
     assert_eq!(std::mem::size_of::<El>(), 160);
-    assert!(std::mem::size_of::<Node>() <= 120);
+    assert!(std::mem::size_of::<Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

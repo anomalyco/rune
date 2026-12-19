@@ -114,10 +114,10 @@ fn keyed_plain_reuse_resyncs_cursor_after_head_churn_and_swap() {
     let mut fresh = Runtime::new(S { items: fresh_items }, view, (400.0, 800.0), Env::new(true, 1.0));
     fresh.frame(0.0);
     assert_eq!(rt.core().tree.nodes.len(), fresh.core().tree.nodes.len());
-    for (a, b) in rt.core().tree.nodes.iter().zip(fresh.core().tree.nodes.iter()) {
+    for (idx, (a, b)) in rt.core().tree.nodes.iter().zip(fresh.core().tree.nodes.iter()).enumerate() {
         assert_eq!(a.path, b.path);
         assert_eq!(rt.core().node_local_of(a), fresh.core().node_local_of(b), "local mismatch at {}", a.path);
-        assert_eq!(a.target, b.target, "target mismatch at {}", a.path);
+        assert_eq!(rt.core().node_target(idx), fresh.core().node_target(idx), "target mismatch at {}", a.path);
     }
 }
 #[test]
@@ -231,8 +231,8 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
         assert_eq!(la.w.to_bits(), lb.w.to_bits(), "{label}: local.w at {}", na.path);
         assert_eq!(la.h.to_bits(), lb.h.to_bits(), "{label}: local.h at {}", na.path);
         assert_eq!(
-            na.target.map(f32::to_bits),
-            nb.target.map(f32::to_bits),
+            a.node_target(idx).map(f32::to_bits),
+            b.node_target(idx).map(f32::to_bits),
             "{label}: target at {}",
             na.path
         );
@@ -376,7 +376,7 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
     fresh.frame(1.0 / 60.0);
     assert_plain_parity(&rt, &fresh, "shared-handlers-coalesced");
 
-    let b0_rect = rt.core().tree.nodes[b0_idx].target;
+    let b0_rect = rt.core().node_target(b0_idx);
     rt.pointer_move(b0_rect[0] + 10.0, b0_rect[1] + 10.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.hover_count, 1, "reused on_hover handler must fire");
@@ -575,7 +575,7 @@ fn small_container_with_nested_and_memo_child_coalesces_and_rolls_back() {
     assert_eq!(plain_slot_reuse_hits(), 4);
 
     let click_bare_card = |rt: &mut Runtime<S>| {
-        let r = rt.core().tree.nodes[card_idx].target;
+        let r = rt.core().node_target(card_idx);
         rt.pointer_move(r[2] - 12.0, r[3] - 12.0);
         rt.frame(1.0 / 60.0);
         rt.pointer_down(r[2] - 12.0, r[3] - 12.0);
@@ -754,7 +754,7 @@ fn deferred_offscreen_dirty_text_patches_in_place_and_matches_fresh_on_scroll() 
     assert_eq!(m80_l.y.to_bits(), r80_l.y.to_bits());
     assert_eq!(m80_l.w.to_bits(), r80_l.w.to_bits());
     assert_eq!(m80_l.h.to_bits(), r80_l.h.to_bits());
-    assert_eq!(m80_vis.target.map(f32::to_bits), r80_vis.target.map(f32::to_bits));
+    assert_eq!(rt.node_target(rt.tree.nodes.iter().position(|n| std::ptr::eq(n, m80_vis)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.nodes.iter().position(|n| std::ptr::eq(n, r80_vis)).unwrap()).map(f32::to_bits));
     assert_instances_parity(&rt, &reference, "scrolled-to-row-80-vs-ref");
 
     // Compare settled output against a brand-new Runtime built directly at the final state.
@@ -929,7 +929,7 @@ fn deferred_offscreen_text_patch_aba_clears_leaf_hash() {
     let (m_a, r_a) = (find_node_by_key(&rt, "meta-2"), find_node_by_key(&reference, "meta-2"));
     assert_eq!(rt.geom().w(m_a).to_bits(), a_w.to_bits());
     assert_eq!(rt.geom().w(m_a).to_bits(), reference.geom().w(r_a).to_bits());
-    assert_eq!(m_a.target.map(f32::to_bits), r_a.target.map(f32::to_bits));
+    assert_eq!(rt.node_target(rt.tree.nodes.iter().position(|n| std::ptr::eq(n, m_a)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.nodes.iter().position(|n| std::ptr::eq(n, r_a)).unwrap()).map(f32::to_bits));
     assert_eq!(rt.core().commit.layout.measure_hash(id.0), a_hash);
     assert_instances_parity(&rt, &reference, "aba-visible-A");
 }

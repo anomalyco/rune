@@ -292,8 +292,8 @@ fn scroll_carries(s: &ScrollState, now: f64) -> bool {
     s.glide().is_some() || s.x.carried() || s.hold_at(now) || s.slack.moving() || scroll_hand_carries(s, now)
 }
 
-#[doc(hidden)] pub fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id: NodeId, changed: &mut bool) -> bool {
-    let p = n.press_scale_opt();
+#[doc(hidden)] pub fn retain_active_track(scene: &mut Scene, n: &Node, target: [f32; 4], exiting: bool, id: NodeId, changed: &mut bool) -> bool {
+    let p = n.press_scale_opt(target);
     let (ps, ps_y, po) = (p.is_some(), p.is_some_and(|[x, y]| x != y), n.handlers.get().is_some_and(|h| h.press_offset.is_some()));
     let (gm, hs, gs) = n.vis.cold.get().map_or((false, false, false), |c| {
         (c.group_motion.is_some(), c.hover_scale.is_some(), c.group_scale.is_some())
@@ -694,8 +694,8 @@ impl RuntimeCore {
         let Some(c) = child else { return true };
         let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
             || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
-            || (crate::runtime::motion::tracks::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
-            || presented_press_scale_xy(&self.scene, n).is_some()
+            || (crate::runtime::motion::tracks::interaction_scale(&self.scene, n, self.node_target(k)) - 1.0).abs() > 1e-5
+            || presented_press_scale_xy(&self.scene, n, self.node_target(k)).is_some()
             || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }
         let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };

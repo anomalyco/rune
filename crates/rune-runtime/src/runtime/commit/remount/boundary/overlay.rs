@@ -160,6 +160,7 @@ fn validate_empty_exterior_overlay_target(
     }
     let old_box = taffy.box_layout(n.taffy);
     let n_local = geom.local(nodes, old_idx);
+    let n_target = geom.target(nodes, old_idx);
     let n_inset = geom.inset(n);
     let geom_finite = old_box.x.is_finite()
         && old_box.y.is_finite()
@@ -170,7 +171,7 @@ fn validate_empty_exterior_overlay_target(
         && n_local.y.is_finite()
         && n_local.w.is_finite()
         && n_local.h.is_finite()
-        && n.target.iter().all(|v| v.is_finite())
+        && n_target.iter().all(|v| v.is_finite())
         && n_inset.iter().all(|v| v.is_finite());
     if !geom_finite {
         return Err(RemountBoundaryBlocker::SizingOrEpoch);
@@ -187,7 +188,7 @@ fn validate_empty_exterior_overlay_target(
         target: target.clone(),
         old_box,
         old_local: n_local,
-        old_target: n.target,
+        old_target: n_target,
         old_inset: n_inset,
     })
 }
@@ -455,7 +456,7 @@ fn validate_empty_exterior_overlay_target(
             || !is_oof_fixed_overlay_target_style(st, parent_st)
             || !super::solve::box_layout_bit_exact(taffy.box_layout(n.taffy), entry.old_box)
             || !mrect_bit_exact(geom.local(nodes, new_idx), entry.old_local)
-            || n.target.map(f32::to_bits) != entry.old_target.map(f32::to_bits)
+            || geom.target(nodes, new_idx).map(f32::to_bits) != entry.old_target.map(f32::to_bits)
             || geom.inset(n).map(f32::to_bits) != entry.old_inset.map(f32::to_bits)
         {
             return Err(RemountBoundaryBlocker::PostCheck);

@@ -60,7 +60,7 @@ impl Measurement<'_> {
         let park_env = self.committing.then(|| keeps::park_env(self));
         let virtuals = &mut *self.virtuals;
         let mut ctx = MeasureVirtualCtx {
-            nodes, geom: types::NodeGeom::with_overrides(taffy, &self.next_overrides), pin_bottom, tx, park_env, path_ids: self.path_ids, node_index: self.node_index,
+            nodes, geom: types::NodeGeom::with_overrides(taffy, &self.next_overrides).with_origins(&self.next_origins), pin_bottom, tx, park_env, path_ids: self.path_ids, node_index: self.node_index,
             splice_undo: &mut self.splice_undo, scroll_requests: self.scroll_requests, scrolls: self.scrolls,
             resize_proportions: self.resize_proportions, touch_scroll: self.touch_scroll, pass: self.pass,
             committing: self.committing, motion: self.motion, commits: self.commits, reduced_motion: self.reduced_motion,
@@ -620,9 +620,9 @@ fn measure_one_virtual(
     let scroll = &nodes[si];
     let Some(scroll_spec) = scroll.scroll else { return retry };
     let (vp_ext, c_pos, s_pos, c_ext) = if horizontal {
-        (ctx.geom.w(scroll), nodes[ci].target[0], scroll.target[0], ctx.geom.w(&nodes[ci]))
+        (ctx.geom.w(scroll), ctx.geom.origin(ci)[0], ctx.geom.origin(si)[0], ctx.geom.w(&nodes[ci]))
     } else {
-        (ctx.geom.h(scroll), nodes[ci].target[1], scroll.target[1], ctx.geom.h(&nodes[ci]))
+        (ctx.geom.h(scroll), ctx.geom.origin(ci)[1], ctx.geom.origin(si)[1], ctx.geom.h(&nodes[ci]))
     };
     let origin_above = if horizontal { 0.0 } else { virtual_layout_origin_between_in(nodes, virtuals, ci, Some(si)) };
     let top = (f64::from(c_pos - s_pos) + origin_above).max(0.0);

@@ -29,13 +29,14 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             la,
             lb,
         );
+        let (ta, tb) = (rt_iso.node_target(i), rt_full.node_target(i));
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            ta.map(f32::to_bits),
+            tb.map(f32::to_bits),
             "{label}: target rect mismatch at node {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.target,
-            b.target,
+            ta,
+            tb,
         );
         let (a_ins, b_ins) = (rt_iso.core().node_inset(a), rt_full.core().node_inset(b));
         assert_eq!(

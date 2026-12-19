@@ -111,7 +111,7 @@ impl RuntimeCore {
         } else {
             self.live_named(scope, key)?
         };
-        Some((row, self.tree.nodes[row].target, true))
+        Some((row, self.node_target(row), true))
     }
 
     #[inline]

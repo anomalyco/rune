@@ -646,7 +646,7 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
     fn node_prunes_a11y_own(&self, k: usize, n: &Node) -> bool {
         n.inert() || n.hidden() || n.vis.opacity <= 0.01 || n.a11y.hidden || n.role() == "list-marker"
             || (n.is_secure() && n.input.is_none())
-            || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, k)
+            || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.geom(), k)
     }
 
     #[inline]

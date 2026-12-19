@@ -232,7 +232,7 @@ impl RuntimeCore {
         let Some(h) = n.handlers.get() else {
             return rect;
         };
-        let press_xy = presented_press_scale_xy(&self.scene, n);
+        let press_xy = presented_press_scale_xy(&self.scene, n, self.node_target(i));
         let has_off = h.press_offset.is_some();
         if press_xy.is_none() && !has_off {
             return rect;

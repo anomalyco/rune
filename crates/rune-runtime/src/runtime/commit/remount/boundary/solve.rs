@@ -185,6 +185,7 @@ fn place_interior_node(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     i: usize,
 ) {
     let mut l = taffy.box_layout(nodes[i].taffy);
@@ -195,12 +196,8 @@ fn place_interior_node(
         l.x = types::NodeGeom::with_overrides(taffy, overrides).w(&nodes[p]) - l.x - l.w;
     }
     types::set_placed_geom(overrides, &mut nodes[i], rtl_parent);
-    let (px, py) = nodes[i]
-        .parent()
-        .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-    let x = px + l.x;
-    let y = py + l.y;
-    nodes[i].target = [x, y, x + l.w, y + l.h];
+    let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| origins[p]);
+    origins[i] = [px + l.x, py + l.y];
 }
 
 /// Places `(start + 1)..end`, copying clean reused interior spans verbatim without per-node
@@ -214,6 +211,8 @@ fn place_interior_subtree(
     prev_overrides: &HashMap<NodeId, MRect>,
     old_geom: types::NodeGeom<'_>,
     next_overrides: &mut HashMap<NodeId, MRect>,
+    old_origins: &[[f32; 2]],
+    next_origins: &mut [[f32; 2]],
     reused: &[memo_reuse::ReusedSpan],
     start: usize,
     end: usize,
@@ -226,7 +225,7 @@ fn place_interior_subtree(
     let mut placed_count = 0usize;
     let mut i = start + 1;
     while i < end {
-        place_interior_node(taffy, nodes, next_overrides, i);
+        place_interior_node(taffy, nodes, next_overrides, next_origins, i);
         placed_count += 1;
         while span_idx < reused.len()
             && reused[span_idx].new_start + reused[span_idx].len <= i
@@ -247,7 +246,7 @@ fn place_interior_subtree(
                 .is_some_and(text_layout::needs_inline_placement)
         {
             let old_root = &old_nodes[span.old_start];
-            let new_g = types::NodeGeom::with_overrides(taffy, next_overrides);
+            let new_g = types::NodeGeom::with_overrides(taffy, next_overrides).with_origins(next_origins);
             let (nw, nh) = new_g.size(&nodes[i]);
             let (ow, oh) = old_geom.size(old_root);
             let root_sized_same = nodes[i].id != NodeId(0)
@@ -258,7 +257,7 @@ fn place_interior_subtree(
                 && types::inset_bits_eq(new_g.inset(&nodes[i]), old_geom.inset(old_root));
             if root_sized_same {
                 let same_target =
-                    nodes[i].target.map(f32::to_bits) == old_root.target.map(f32::to_bits);
+                    new_g.target(nodes, i).map(f32::to_bits) == old_geom.target(old_nodes, span.old_start).map(f32::to_bits);
                 let root_parent_inline = nodes[i].parent().is_some_and(|p| {
                     nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement)
                 });
@@ -292,12 +291,10 @@ fn place_interior_subtree(
                     let p = parent.unwrap();
                     types::copy_geom_from(next_overrides, prev_overrides, &mut nodes[ni], old);
                     if same_target {
-                        nodes[ni].target = old.target;
+                        next_origins[ni] = old_origins[oi];
                     } else {
                         let ol = old_geom.local(old_nodes, oi);
-                        let x = nodes[p].target[0] + ol.x;
-                        let y = nodes[p].target[1] + ol.y;
-                        nodes[ni].target = [x, y, x + ol.w, y + ol.h];
+                        next_origins[ni] = [next_origins[p][0] + ol.x, next_origins[p][1] + ol.y];
                     }
                     if interior_text_clean
                         && let Some((te, sb)) = text_check
@@ -317,11 +314,11 @@ fn place_interior_subtree(
                             ),
                             "remount interior reused span local mismatch at node {ni}"
                         );
-                        let ex = nodes[p].target[0] + expected.x;
-                        let ey = nodes[p].target[1] + expected.y;
+                        let ex = next_origins[p][0] + expected.x;
+                        let ey = next_origins[p][1] + expected.y;
                         let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
                         debug_assert_eq!(
-                            nodes[ni].target.map(f32::to_bits),
+                            types::NodeGeom::with_overrides(taffy, next_overrides).with_origins(next_origins).target(nodes, ni).map(f32::to_bits),
                             expected_target.map(f32::to_bits),
                             "remount interior reused span target mismatch at node {ni}"
                         );
@@ -581,21 +578,24 @@ impl Measurement<'_> {
         }
 
         self.next_overrides.clear();
+        self.next_origins.clear();
+        self.next_origins.resize(nodes.len(), [0.0; 2]);
         for span in reused {
             let span_end = span.new_start + span.len;
             if span_end <= new_scroll_idx + 1 || span.new_start >= new_scroll_end {
+                self.next_origins[span.new_start..span_end]
+                    .copy_from_slice(&self.prev_origins[span.old_start..span.old_start + span.len]);
                 for k in 0..span.len {
                     let old = &self.nodes[span.old_start + k];
                     let n = &mut nodes[span.new_start + k];
                     types::copy_geom_from(&mut self.next_overrides, self.prev_overrides, n, old);
-                    n.target = old.target;
                 }
             }
         }
         let text_check = (text.text_epoch() == start_text_epoch
             && self.reflow_widths.is_none_or(|m| m.is_empty()))
             .then_some((start_text_epoch, scale.to_bits()));
-        let old_geom = types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes);
+        let old_geom = types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins);
         let (placed_count, clean_text_spans) = place_interior_subtree(
             taffy,
             self.nodes,
@@ -603,6 +603,8 @@ impl Measurement<'_> {
             self.prev_overrides,
             old_geom,
             &mut self.next_overrides,
+            self.prev_origins,
+            &mut self.next_origins,
             reused,
             new_scroll_idx,
             new_scroll_end,

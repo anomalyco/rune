@@ -218,7 +218,7 @@ impl RuntimeCore {
         let (rect, ux, uy) = if valid {
             self.unturned_box_and_point(i, x, y)
         } else {
-            (n.target, x, y)
+            (self.node_target(i), x, y)
         };
         if !ux.is_finite() || !uy.is_finite() {
             return None;

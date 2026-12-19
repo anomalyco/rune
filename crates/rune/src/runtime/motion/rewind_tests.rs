@@ -375,6 +375,7 @@ fn prune_exited_attributes_work_to_apply_frame_stage_only_when_nodes_exist() {
 
     let mut rt = Runtime::new(true, view, (200.0, 120.0), Env::new(true, 1.0));
     let saved_nodes = std::mem::take(&mut rt.tree.nodes);
+    let saved_origins = std::mem::take(&mut rt.tree.root_origins);
     {
         let _scope = obs.scope_stages(Some(1));
         rt.prune_exited();
@@ -385,6 +386,7 @@ fn prune_exited_attributes_work_to_apply_frame_stage_only_when_nodes_exist() {
         *events.borrow()
     );
     rt.tree.nodes = saved_nodes;
+    rt.tree.root_origins = saved_origins;
 
     rt.frame(0.0);
     let fading_id = rt

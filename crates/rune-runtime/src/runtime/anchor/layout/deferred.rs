@@ -167,12 +167,8 @@ impl Measurement<'_> {
             let id = n.id;
             debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
             let p = nodes[ni].parent().expect("can_copy requires Some(parent)");
-            let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
-            let target = [px, py, px, py];
             crate::runtime::types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
-            if nodes[ni].target.map(f32::to_bits) != target.map(f32::to_bits) {
-                nodes[ni].target = target;
-            }
+            self.next_origins[ni] = self.next_origins[p];
             if !reuse_index {
                 self.node_index.insert(id, ni);
             }
@@ -244,8 +240,8 @@ impl Measurement<'_> {
                     )),
                     None => a.explicit_target(),
                 }) else {
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
-                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
+                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
                     progressed = true;
                     continue;
                 };
@@ -272,8 +268,8 @@ impl Measurement<'_> {
                 };
                 let (w, h) = self.curr_geom(taffy).size(&nodes[i]);
                 if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
-                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
+                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
                     progressed = true;
                     continue;
                 }
@@ -287,8 +283,8 @@ impl Measurement<'_> {
                 let Some((x, y, mut side, mut align)) =
                     anchor_position_finite(a_base, target, (w, h), bounds)
                 else {
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
-                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
+                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
                     progressed = true;
                     continue;
                 };
@@ -325,17 +321,15 @@ impl Measurement<'_> {
                         }
                     }
                 }
-                let (px, py) = nodes[i]
-                    .parent()
-                    .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                let _ = store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, (x, y), (px, py), (w, h), (side, align));
-                propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
+                let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
+                let _ = store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i], (x, y), (px, py), (w, h), (side, align));
+                propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
                 progressed = true;
             }
             if !progressed {
                 for (i, _, _) in next {
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
-                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
+                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
                 }
                 break;
             }

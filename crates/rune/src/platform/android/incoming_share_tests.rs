@@ -467,5 +467,5 @@ fn sanitize_shared_uri_and_mime_enforce_bounds() {
 #[test]
 fn el_and_node_64bit_sizes_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
 }

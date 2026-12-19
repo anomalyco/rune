@@ -178,7 +178,6 @@ impl Node {
             copy.set_group_fade(false);
             copy.set_virtual_mount(virtual_mount);
             copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-            copy.target = [0.0; 4];
             copy.geom_flags = types::NodeGeomFlags::ZERO;
             copy.clear_run_layout();
             copy
@@ -193,7 +192,6 @@ impl Node {
             n.set_group_fade(false);
             n.set_virtual_mount(virtual_mount);
             n.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-            n.target = [0.0; 4];
             n.geom_flags = types::NodeGeomFlags::ZERO;
             n
         };
@@ -283,7 +281,6 @@ impl EmitCtx<'_> {
         n.set_group_fade(false);
         n.set_virtual_mount(virtual_mount);
         n.set_parent(old_parent.map(|p| self.old_to_new[p] as usize));
-        n.target = [0.0; 4];
         n.geom_flags = types::NodeGeomFlags::ZERO;
         let info = (new_idx, n.id, n.taffy, self.tables.node_motion(&n), n.in_row());
         self.nodes.push(n);

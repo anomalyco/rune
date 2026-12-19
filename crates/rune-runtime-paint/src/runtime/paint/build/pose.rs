@@ -174,8 +174,8 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
 /// Returns `(current, target, animating)` for node `n`'s composed element-state scales
 /// (`press_scale` × `hover_scale` × `group_scale`), skipping all store lookups when none are set.
 #[inline]
-#[doc(hidden)] pub fn interaction_scales(scene: &Scene, n: &Node) -> (f32, f32, bool) {
-    let has_press = has_uniform_press_scale(scene, n);
+#[doc(hidden)] pub fn interaction_scales(scene: &Scene, n: &Node, target: [f32; 4]) -> (f32, f32, bool) {
+    let has_press = has_uniform_press_scale(scene, n, target);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });

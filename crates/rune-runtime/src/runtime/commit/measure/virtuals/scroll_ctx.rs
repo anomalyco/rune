@@ -517,7 +517,7 @@ pub(super) fn update_grid_x_measured(
     }
     let (prev_vp_w, prev_left) = (v.grid_viewport_w, v.grid_left);
     let new_vp_w = geom.w(sn);
-    let new_left = f64::from(nodes[ci].target[0] - sn.target[0]).max(0.0);
+    let new_left = f64::from(geom.target(nodes, ci)[0] - geom.target(nodes, sxi)[0]).max(0.0);
     v.grid_viewport_w = new_vp_w;
     v.grid_left = new_left;
     let raw_x = if sn.scroll_axes.x() {

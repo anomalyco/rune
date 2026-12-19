@@ -221,7 +221,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         {
             pr.geom_hash
         } else {
-            let elided = crate::runtime::commit::inline::is_elided_inline_child(nodes, i);
+            let elided = crate::runtime::commit::inline::is_elided_inline_child(nodes, self.geom(), i);
             #[cfg(any(test, feature = "test-helpers"))] { stats.geom_hashes += 1; }
             self.web_node_geom_hash(i, n, env.is_page, page_select, is_exiting, in_scene, elided)
         };
@@ -328,7 +328,7 @@ impl WebA11yTreeCacheEvalHelpers for RuntimeCore {
         let positioned = n.text_spec().and_then(crate::el::TextSpec::positioned);
         (tl_addr, waiting, positioned.map_or(0, |p| p.id()), n.text_epoch(), n.elided.map(|e| (e.head, e.tail, e.ellipsis_len))).hash(&mut h);
         let (w, h_dim) = self.node_size(n);
-        ([w.to_bits(), h_dim.to_bits()], n.target.map(f32::to_bits), self.node_inset(n).map(f32::to_bits)).hash(&mut h);
+        ([w.to_bits(), h_dim.to_bits()], self.node_target(i).map(f32::to_bits), self.node_inset(n).map(f32::to_bits)).hash(&mut h);
         if positioned.is_some() { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h); }
         let text_cut = n.help_cut && n.text_cut(self.geom(), self.env.scale);
         let bits = u8::from(is_page && selectable) | (u8::from(is_exiting) << 1) | (u8::from(in_scene) << 2)

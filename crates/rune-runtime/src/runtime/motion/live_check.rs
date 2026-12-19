@@ -68,7 +68,8 @@ impl RuntimeCore {
         if !nodes.iter().any(|n| n.above.is_some()) {
             return None;
         }
-        let mut rects: Vec<[f32; 4]> = nodes.iter().map(|n| n.target).collect();
+        let g = self.geom();
+        let mut rects: Vec<[f32; 4]> = (0..nodes.len()).map(|i| g.target(nodes, i)).collect();
         let mut modes = vec![TargetMode::Exact; nodes.len()];
         let inset_win = self.anchor_window_bounds(false);
         let mut deferred: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
@@ -322,7 +323,7 @@ impl RuntimeCore {
                 let input_text = n.text_spec()
                     .filter(|t| t.is_input_plain_content() && !t.redacted)
                     .and_then(|_| n.input.as_deref().map(|i| i.edit.text.clone()));
-                let rect = targets.as_ref().map_or(n.target, |(rects, _)| rects[i]);
+                let rect = targets.as_ref().map_or_else(|| self.node_target(i), |(rects, _)| rects[i]);
                 let size = if n.deferred_offscreen() || rect == [0.0; 4] {
                     [0.0, 0.0]
                 } else {
@@ -380,7 +381,7 @@ impl RuntimeCore {
 fn propagate_live_check_subtree(nodes: &[Node], geom: types::NodeGeom<'_>, rects: &mut [[f32; 4]], root: usize) {
     let mut c = root + 1;
     while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= root) {
-        if nodes[c].above.is_some() || is_elided_inline_child(nodes, c) {
+        if nodes[c].above.is_some() || is_elided_inline_child(nodes, geom, c) {
             let skip = c;
             c += 1;
             while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= skip) {
@@ -432,7 +433,7 @@ fn set_live_check_anchor_target(
     mode: TargetMode,
 ) {
     rects[root] = placed;
-    if bits(&placed) != bits(&nodes[root].target) {
+    if bits(&placed) != bits(&geom.target(nodes, root)) {
         propagate_live_check_subtree(nodes, geom, rects, root);
     }
     if mode != TargetMode::Exact {

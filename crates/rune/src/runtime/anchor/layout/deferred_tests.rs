@@ -82,12 +82,13 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
             "width resize step {step} must execute copy_deferred_span_children fast path"
         );
 
-        for (cn, un) in culled
+        for (i, (cn, un)) in culled
             .core()
             .tree
             .nodes
             .iter()
             .zip(unculled.core().tree.nodes.iter())
+            .enumerate()
         {
             assert_eq!(cn.path, un.path);
             if cn.deferred_offscreen() {
@@ -97,11 +98,11 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
                     "deferred offscreen leaf {} must not materialize text layout",
                     cn.path
                 );
-                let p = &culled.core().tree.nodes[cn.parent().unwrap()];
-                assert_eq!(cn.target, [p.target[0], p.target[1], p.target[0], p.target[1]]);
+                let pt = culled.node_target(cn.parent().unwrap());
+                assert_eq!(culled.node_target(i), [pt[0], pt[1], pt[0], pt[1]]);
             } else {
                 assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un), "local mismatch at {}", cn.path);
-                assert_eq!(cn.target, un.target, "target mismatch at {}", cn.path);
+                assert_eq!(culled.node_target(i), unculled.node_target(i), "target mismatch at {}", cn.path);
             }
         }
     }
@@ -121,20 +122,21 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
     });
     culled.frame(3.0 / 60.0);
     unculled.frame(3.0 / 60.0);
-    for (cn, un) in culled
+    for (i, (cn, un)) in culled
         .core()
         .tree
         .nodes
         .iter()
         .zip(unculled.core().tree.nodes.iter())
+        .enumerate()
     {
         if cn.deferred_offscreen() {
             assert_eq!(culled.node_local_of(cn), MRect::ZERO);
-            let p = &culled.core().tree.nodes[cn.parent().unwrap()];
-            assert_eq!(cn.target, [p.target[0], p.target[1], p.target[0], p.target[1]]);
+            let pt = culled.node_target(cn.parent().unwrap());
+            assert_eq!(culled.node_target(i), [pt[0], pt[1], pt[0], pt[1]]);
         } else {
             assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un), "shifted local mismatch at {}", cn.path);
-            assert_eq!(cn.target, un.target, "shifted target mismatch at {}", cn.path);
+            assert_eq!(culled.node_target(i), unculled.node_target(i), "shifted target mismatch at {}", cn.path);
         }
     }
 
@@ -180,7 +182,7 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
         let un = &unculled.core().tree.nodes[r80_u_idx + offset];
         assert!(!cn.deferred_offscreen());
         assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un), "materialized local mismatch at {}", cn.path);
-        assert_eq!(cn.target, un.target, "materialized target mismatch at {}", cn.path);
+        assert_eq!(culled.node_target(r80_idx + offset), unculled.node_target(r80_u_idx + offset), "materialized target mismatch at {}", cn.path);
         assert_eq!(cn.text_layout().is_some(), un.text_layout().is_some());
     }
 }
@@ -220,19 +222,20 @@ fn relayout_width_resize_skips_deferred_rows_and_scroll_materializes_exact_width
         culled.frame(step as f64 / 60.0);
         unculled.frame(step as f64 / 60.0);
 
-        for (cn, un) in culled
+        for (i, (cn, un)) in culled
             .core()
             .tree
             .nodes
             .iter()
             .zip(unculled.core().tree.nodes.iter())
+            .enumerate()
         {
             if cn.deferred_offscreen() {
                 assert_eq!(culled.node_local_of(cn), MRect::ZERO);
                 assert!(cn.text_layout().is_none());
             } else {
                 assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un), "relayout step {step} local mismatch at {}", cn.path);
-                assert_eq!(cn.target, un.target, "relayout step {step} target mismatch at {}", cn.path);
+                assert_eq!(culled.node_target(i), unculled.node_target(i), "relayout step {step} target mismatch at {}", cn.path);
             }
         }
     }
@@ -262,7 +265,7 @@ fn relayout_width_resize_skips_deferred_rows_and_scroll_materializes_exact_width
         let un = &unculled.core().tree.nodes[r80_u + off];
         assert!(!cn.deferred_offscreen());
         assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un));
-        assert_eq!(cn.target, un.target);
+        assert_eq!(culled.node_target(r80_c + off), unculled.node_target(r80_u + off));
         assert_eq!(cn.text_layout().is_some(), un.text_layout().is_some());
     }
 }
@@ -325,7 +328,7 @@ fn deferred_offscreen_text_skips_shape_key_and_keys_on_materialize() {
     assert!(!meta_c.deferred_offscreen());
     assert_eq!(meta_c.text_spec().unwrap().shape(), meta_u.text_spec().unwrap().shape());
     assert_eq!(culled.node_local_of(meta_c), unculled.node_local_of(meta_u));
-    assert_eq!(meta_c.target, meta_u.target);
+    assert_eq!(culled.node_target(r80_c + 2), unculled.node_target(r80_u + 2));
 }
 #[test]
 fn ancestor_memo_span_wakeup_lands_exact_scene_width_after_resize() {
@@ -511,19 +514,20 @@ fn isolated_splice_shifting_list_with_equal_node_count_keeps_relayout_sound() {
     unculled.frame(2.0 / 60.0);
 
     assert_eq!(culled.core().tree.nodes.len(), unculled.core().tree.nodes.len());
-    for (cn, un) in culled
+    for (i, (cn, un)) in culled
         .core()
         .tree
         .nodes
         .iter()
         .zip(unculled.core().tree.nodes.iter())
+        .enumerate()
     {
         assert_eq!(cn.path, un.path);
         if cn.deferred_offscreen() {
             assert_eq!(culled.node_local_of(cn), MRect::ZERO);
         } else {
             assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un), "local mismatch at {}", cn.path);
-            assert_eq!(cn.target, un.target, "target mismatch at {}", cn.path);
+            assert_eq!(culled.node_target(i), unculled.node_target(i), "target mismatch at {}", cn.path);
         }
     }
 }
@@ -536,10 +540,12 @@ fn node_idx(nodes: &[Node], key: &str) -> usize {
 }
 
 fn resolved_anchor_of(n: &Node) -> Option<(Side, Align)> {
-    n.cold
-        .get()
-        .and_then(|c| c.rare.get())
-        .and_then(|r| r.resolved_anchor)
+    n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.resolved_anchor)
+}
+fn set_target_rect(nodes: &mut [Node], taffy: &crate::runtime::LayoutEngine, ov: &mut crate::runtime::HashMap<crate::runtime::NodeId, MRect>, orig: &mut [[f32; 2]], i: usize, r: [f32; 4]) {
+    let l = crate::runtime::types::NodeGeom::with_overrides(taffy, ov).local(nodes, i);
+    orig[i] = [r[0], r[1]];
+    crate::runtime::types::set_local_override(ov, &mut nodes[i], MRect::new(l.x, l.y, r[2] - r[0], r[3] - r[1]));
 }
 
 #[test]
@@ -620,90 +626,81 @@ fn suppressed_and_cyclic_deferred_overlays_and_nested_anchors_propagate_subtrees
 
     // 1. `nested` resolves on pass 1 while `outer` waits on `mid`; when `outer` lands on pass 2,
     //    `nested` keeps its target/subtree and resyncs `local` while `outer-child` moves with `outer`.
-    assert_eq!(base[outer_i].target, [310.0, 252.0, 430.0, 332.0]);
+    assert_eq!(rt.node_target(outer_i), [310.0, 252.0, 430.0, 332.0]);
     assert_eq!(rt.node_local(outer_i), MRect::new(260.0, 192.0, 120.0, 80.0));
     assert_eq!(resolved_anchor_of(&base[outer_i]), Some((Side::Bottom, Align::Start)));
-    assert_eq!(base[nested_i].target, [184.0, 100.0, 224.0, 120.0]);
+    assert_eq!(rt.node_target(nested_i), [184.0, 100.0, 224.0, 120.0]);
     assert_eq!(rt.node_local(nested_i), MRect::new(-126.0, -152.0, 40.0, 20.0));
-    assert_eq!(base[nested_child_i].target, [187.0, 104.0, 197.0, 112.0]);
+    assert_eq!(rt.node_target(nested_child_i), [187.0, 104.0, 197.0, 112.0]);
     assert_eq!(resolved_anchor_of(&base[nested_i]), Some((Side::Right, Align::Start)));
-    assert_eq!(base[outer_child_i].target, [320.0, 267.0, 340.0, 277.0]);
-
-    // 2. Overflowing `store_resolved_anchor` clears `overflow-pop` and propagates to its child.
-    assert_eq!(base[overflow_i].target, [0.0; 4]);
+    assert_eq!(rt.node_target(outer_child_i), [320.0, 267.0, 340.0, 277.0]);
+    assert_eq!(rt.node_target(overflow_i), [0.0; 4]);
     assert_eq!(rt.node_local(overflow_i), MRect::new(0.0, 0.0, 10.0, 10.0));
     assert_eq!(resolved_anchor_of(&base[overflow_i]), None);
-    assert_eq!(base[overflow_child_i].target, [7.0, 9.0, 19.0, 15.0]);
-
-    // 3. Cyclic deferred overlays clear and propagate to non-`above` descendants while resyncing
-    //    any already-resolved nested `above` overlay's `local` offset to the cleared `[0, 0]` origin.
-    assert_eq!(base[cyc_a_i].target, [0.0; 4]);
+    assert_eq!(rt.node_target(overflow_child_i), [7.0, 9.0, 19.0, 15.0]);
+    assert_eq!(rt.node_target(cyc_a_i), [0.0; 4]);
     assert_eq!(rt.node_local(cyc_a_i), MRect::new(0.0, 0.0, 80.0, 40.0));
     assert_eq!(resolved_anchor_of(&base[cyc_a_i]), None);
-    assert_eq!(base[cyc_a_trig_i].target, [6.0, 8.0, 20.0, 18.0]);
-    assert_eq!(base[cyc_nested_i].target, [184.0, 100.0, 224.0, 120.0]);
+    assert_eq!(rt.node_target(cyc_a_trig_i), [6.0, 8.0, 20.0, 18.0]);
+    assert_eq!(rt.node_target(cyc_nested_i), [184.0, 100.0, 224.0, 120.0]);
     assert_eq!(rt.node_local(cyc_nested_i), MRect::new(184.0, 100.0, 40.0, 20.0));
-    assert_eq!(base[cyc_nested_child_i].target, [186.0, 103.0, 194.0, 109.0]);
+    assert_eq!(rt.node_target(cyc_nested_child_i), [186.0, 103.0, 194.0, 109.0]);
     assert_eq!(resolved_anchor_of(&base[cyc_nested_i]), Some((Side::Right, Align::Start)));
-    assert_eq!(base[cyc_b_i].target, [0.0; 4]);
+    assert_eq!(rt.node_target(cyc_b_i), [0.0; 4]);
     assert_eq!(rt.node_local(cyc_b_i), MRect::new(0.0, 0.0, 80.0, 40.0));
     assert_eq!(resolved_anchor_of(&base[cyc_b_i]), None);
-    assert_eq!(base[cyc_b_trig_i].target, [11.0, 13.0, 27.0, 25.0]);
-
-    let base_ov = rt.core().tree.local_overrides.clone();
+    assert_eq!(rt.node_target(cyc_b_trig_i), [11.0, 13.0, 27.0, 25.0]);
+    let (base_ov, base_orig) = (rt.core().tree.local_overrides.clone(), rt.core().tree.root_origins.clone());
     // 4. Direct deferred suppression paths: invalid explicit rect, non-finite target, and non-finite size.
     {
         let (core, app) = rt.split_mut();
         let (mut m, _text) = core.measurement(&app, false);
         let taffy = std::mem::replace(m.layout, crate::runtime::LayoutEngine::with_capacity(0));
-
         let mut bad_rect = base.clone();
-        m.next_overrides = base_ov.clone();
-        bad_rect[outer_i].cold_mut().rare_mut().above.as_mut().unwrap().rect =
-            Some([f32::NAN, 0.0, 10.0, 10.0]);
+        (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
+        bad_rect[outer_i].cold_mut().rare_mut().above.as_mut().unwrap().rect = Some([f32::NAN, 0.0, 10.0, 10.0]);
         m.place_deferred(&taffy, &mut bad_rect, &mut vec![(outer_i, None, None)]);
-        assert_eq!(bad_rect[outer_i].target, [0.0; 4]);
-        assert_eq!(m.curr_geom(&taffy).local(&bad_rect, outer_i), MRect::new(0.0, 0.0, 120.0, 80.0));
+        let g = m.curr_geom(&taffy);
+        assert_eq!(g.target(&bad_rect, outer_i), [0.0; 4]);
+        assert_eq!(g.local(&bad_rect, outer_i), MRect::new(0.0, 0.0, 120.0, 80.0));
         assert_eq!(resolved_anchor_of(&bad_rect[outer_i]), None);
-        assert_eq!(bad_rect[outer_child_i].target, [10.0, 15.0, 30.0, 25.0]);
-        assert_eq!(bad_rect[nested_i].target, [184.0, 100.0, 224.0, 120.0]);
-        assert_eq!(m.curr_geom(&taffy).local(&bad_rect, nested_i), MRect::new(184.0, 100.0, 40.0, 20.0));
-        assert_eq!(bad_rect[nested_child_i].target, [187.0, 104.0, 197.0, 112.0]);
-
+        assert_eq!(g.target(&bad_rect, outer_child_i), [10.0, 15.0, 30.0, 25.0]);
+        assert_eq!(g.target(&bad_rect, nested_i), [184.0, 100.0, 224.0, 120.0]);
+        assert_eq!(g.local(&bad_rect, nested_i), MRect::new(184.0, 100.0, 40.0, 20.0));
+        assert_eq!(g.target(&bad_rect, nested_child_i), [187.0, 104.0, 197.0, 112.0]);
         let mut bad_target = base.clone();
-        m.next_overrides = base_ov.clone();
-        bad_target[late_i].target[0] = f32::NAN;
+        (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
+        m.next_origins[late_i][0] = f32::NAN;
         m.place_deferred(&taffy, &mut bad_target, &mut vec![(outer_i, Some(late_i), None)]);
-        assert_eq!(bad_target[outer_i].target, [0.0; 4]);
-        assert_eq!(m.curr_geom(&taffy).local(&bad_target, outer_i), MRect::new(0.0, 0.0, 120.0, 80.0));
-        assert_eq!(bad_target[outer_child_i].target, [10.0, 15.0, 30.0, 25.0]);
-        assert_eq!(m.curr_geom(&taffy).local(&bad_target, nested_i), MRect::new(184.0, 100.0, 40.0, 20.0));
-
+        let g = m.curr_geom(&taffy);
+        assert_eq!(g.target(&bad_target, outer_i), [0.0; 4]);
+        assert_eq!(g.local(&bad_target, outer_i), MRect::new(0.0, 0.0, 120.0, 80.0));
+        assert_eq!(g.target(&bad_target, outer_child_i), [10.0, 15.0, 30.0, 25.0]);
+        assert_eq!(g.local(&bad_target, nested_i), MRect::new(184.0, 100.0, 40.0, 20.0));
         let mut bad_size = base.clone();
-        m.next_overrides = base_ov.clone();
+        (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
         let ol = m.curr_geom(&taffy).local(&bad_size, outer_i);
         crate::runtime::types::set_local_override(&mut m.next_overrides, &mut bad_size[outer_i], MRect::new(ol.x, ol.y, f32::INFINITY, ol.h));
         m.place_deferred(&taffy, &mut bad_size, &mut vec![(outer_i, Some(late_i), None)]);
-        assert_eq!(bad_size[outer_i].target, [0.0; 4]);
-        assert_eq!(m.curr_geom(&taffy).local(&bad_size, outer_i), MRect::new(0.0, 0.0, 0.0, 80.0));
-        assert_eq!(bad_size[outer_child_i].target, [10.0, 15.0, 30.0, 25.0]);
-        assert_eq!(m.curr_geom(&taffy).local(&bad_size, nested_i), MRect::new(184.0, 100.0, 40.0, 20.0));
+        let g = m.curr_geom(&taffy);
+        assert_eq!(g.target(&bad_size, outer_i), [0.0; 4]);
+        assert_eq!(g.local(&bad_size, outer_i), MRect::new(0.0, 0.0, 0.0, 80.0));
+        assert_eq!(g.target(&bad_size, outer_child_i), [10.0, 15.0, 30.0, 25.0]);
+        assert_eq!(g.local(&bad_size, nested_i), MRect::new(184.0, 100.0, 40.0, 20.0));
         *m.layout = taffy;
     }
-
-    // 5. Non-finite resynced `lx`/`ly` on a resolved nested `above` overlay clears it and
-    //    propagates into its subtree while still updating following siblings of the outer overlay.
-    let mut lx_overflow = base.clone();
-    let mut lx_ov = base_ov;
-    lx_overflow[outer_i].target = [-2e38, 10.0, -2e38, 90.0];
-    lx_overflow[nested_i].target = [2e38, 100.0, 2e38, 120.0];
-    lx_overflow[nested_child_i].target = [999.0, 999.0, 1009.0, 1007.0];
-    propagate_placed_subtree(&mut lx_overflow, &rt.core().commit.layout, &mut lx_ov, outer_i);
+    // 5. Non-finite resynced `lx`/`ly` on a resolved nested `above` overlay clears it and propagates.
+    let (mut lx_overflow, mut lx_ov, mut lx_orig) = (base.clone(), base_ov, base_orig);
+    lx_orig[outer_i] = [-2e38, 10.0];
+    lx_orig[nested_i] = [2e38, 100.0];
+    lx_orig[nested_child_i] = [999.0, 999.0];
+    propagate_placed_subtree(&mut lx_overflow, &rt.core().commit.layout, &mut lx_ov, &mut lx_orig, outer_i);
+    let lxg = crate::runtime::types::NodeGeom::with_overrides(&rt.core().commit.layout, &lx_ov).with_origins(&lx_orig);
     assert_eq!(resolved_anchor_of(&lx_overflow[nested_i]), None);
-    assert_eq!(lx_overflow[nested_i].target, [0.0; 4]);
-    assert_eq!(crate::runtime::types::NodeGeom::with_overrides(&rt.core().commit.layout, &lx_ov).local(&lx_overflow, nested_i), MRect::new(0.0, 0.0, 40.0, 20.0));
-    assert_eq!(lx_overflow[nested_child_i].target, [3.0, 4.0, 13.0, 12.0]);
-    assert_eq!(lx_overflow[outer_child_i].target, [-2e38, 25.0, -2e38, 35.0]);
+    assert_eq!(lxg.target(&lx_overflow, nested_i), [0.0; 4]);
+    assert_eq!(lxg.local(&lx_overflow, nested_i), MRect::new(0.0, 0.0, 40.0, 20.0));
+    assert_eq!(lxg.target(&lx_overflow, nested_child_i), [3.0, 4.0, 13.0, 12.0]);
+    assert_eq!(lxg.target(&lx_overflow, outer_child_i), [-2e38, 25.0, -2e38, 35.0]);
 }
 
 #[test]
@@ -758,109 +755,94 @@ fn place_span_y_preserves_nested_anchored_overlays_and_guards_non_finite_targets
     let base_span_l = rt.node_local(span_i);
     let base_nested_l = rt.node_local(nested_i);
     assert_eq!(base_span_l, MRect::new(20.0, 180.0, 100.0, 50.0));
-    assert_eq!(base[span_i].target, [35.0, 205.0, 135.0, 255.0]);
-    assert_eq!(base[span_child_i].target, [41.0, 213.0, 61.0, 225.0]);
-    assert_eq!(base[nested_i].target, [315.0, 89.0, 355.0, 109.0]);
+    let (base_span_t, base_sc_t, base_nested_t) = (rt.node_target(span_i), rt.node_target(span_child_i), rt.node_target(nested_i));
+    assert_eq!(base_span_t, [35.0, 205.0, 135.0, 255.0]);
+    assert_eq!(base_sc_t, [41.0, 213.0, 61.0, 225.0]);
+    assert_eq!(base_nested_t, [315.0, 89.0, 355.0, 109.0]);
     assert_eq!(base_nested_l, MRect::new(280.0, -116.0, 40.0, 20.0));
-    assert_eq!(base[nested_child_i].target, [319.0, 94.0, 329.0, 102.0]);
+    assert_eq!(rt.node_target(nested_child_i), [319.0, 94.0, 329.0, 102.0]);
     assert_eq!(resolved_anchor_of(&base[nested_i]), Some((Side::Bottom, Align::Start)));
     assert_eq!(rt.node_local(unresolved_i), MRect::new(0.0, 0.0, 30.0, 16.0));
-    assert_eq!(base[unresolved_i].target, [0.0; 4]);
-    assert_eq!(base[unresolved_child_i].target, [2.0, 3.0, 10.0, 9.0]);
+    assert_eq!(rt.node_target(unresolved_i), [0.0; 4]);
+    assert_eq!(rt.node_target(unresolved_child_i), [2.0, 3.0, 10.0, 9.0]);
     assert_eq!(resolved_anchor_of(&base[unresolved_i]), None);
-
-    let base_ov = rt.core().tree.local_overrides.clone();
+    let (base_ov, base_orig) = (rt.core().tree.local_overrides.clone(), rt.core().tree.root_origins.clone());
     let (core, app) = rt.split_mut();
     let (mut m, _text) = core.measurement(&app, false);
     let taffy = std::mem::replace(m.layout, crate::runtime::LayoutEngine::with_capacity(0));
-
     // 2. Non-finite `py`/`y0`/`y1` or overflowing `h`/`ly` leave `span` and its subtree untouched.
     for (py, y0, y1) in [
-        (f32::NAN, 205.0, 255.0),
-        (f32::INFINITY, 205.0, 255.0),
-        (25.0, f32::NAN, 255.0),
-        (25.0, f32::NEG_INFINITY, 255.0),
-        (25.0, 205.0, f32::NAN),
-        (25.0, 205.0, f32::INFINITY),
-        (0.0, -2e38, 2e38),
-        (-2e38, 2e38, 2e38),
-        (2e38, -2e38, -2e38),
+        (f32::NAN, 205.0, 255.0), (f32::INFINITY, 205.0, 255.0), (25.0, f32::NAN, 255.0),
+        (25.0, f32::NEG_INFINITY, 255.0), (25.0, 205.0, f32::NAN), (25.0, 205.0, f32::INFINITY),
+        (0.0, -2e38, 2e38), (-2e38, 2e38, 2e38), (2e38, -2e38, -2e38),
     ] {
         let mut nodes = base.clone();
-        m.next_overrides = base_ov.clone();
-        nodes[host_i].target[1] = py;
-        nodes[body_i].target[1] = y0;
-        nodes[body_i].target[3] = y1;
+        (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
+        m.next_origins[host_i][1] = py;
+        let bl = m.curr_geom(&taffy).local(&nodes, body_i);
+        m.next_origins[body_i][1] = y0;
+        crate::runtime::types::set_local_override(&mut m.next_overrides, &mut nodes[body_i], MRect::new(bl.x, bl.y, bl.w, y1 - y0));
         m.place_span_y(&taffy, &mut nodes, span_i);
-        assert_eq!(rect_bits(m.curr_geom(&taffy).local(&nodes, span_i)), rect_bits(base_span_l), "py={py} y0={y0} y1={y1}");
-        assert_eq!(nodes[span_i].target.map(f32::to_bits), base[span_i].target.map(f32::to_bits), "py={py} y0={y0} y1={y1}");
-        assert_eq!(nodes[span_child_i].target.map(f32::to_bits), base[span_child_i].target.map(f32::to_bits));
-        assert_eq!(rect_bits(m.curr_geom(&taffy).local(&nodes, nested_i)), rect_bits(base_nested_l));
-        assert_eq!(nodes[nested_i].target.map(f32::to_bits), base[nested_i].target.map(f32::to_bits));
+        let g = m.curr_geom(&taffy);
+        assert_eq!(rect_bits(g.local(&nodes, span_i)), rect_bits(base_span_l), "py={py} y0={y0} y1={y1}");
+        assert_eq!(g.target(&nodes, span_i).map(f32::to_bits), base_span_t.map(f32::to_bits), "py={py} y0={y0} y1={y1}");
+        assert_eq!(g.target(&nodes, span_child_i).map(f32::to_bits), base_sc_t.map(f32::to_bits));
+        assert_eq!(rect_bits(g.local(&nodes, nested_i)), rect_bits(base_nested_l));
+        assert_eq!(g.target(&nodes, nested_i).map(f32::to_bits), base_nested_t.map(f32::to_bits));
     }
-
     // 3. Fractional moves recompute from parent origin to 0 ULP, and NaN/huge prior `y0` recover cleanly.
     let mut frac = base.clone();
-    m.next_overrides = base_ov.clone();
-    frac[span_i].target[1] = 10.0;
+    (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
+    m.next_origins[span_i][1] = 10.0;
     let scl = m.curr_geom(&taffy).local(&frac, span_child_i);
     crate::runtime::types::set_local_override(&mut m.next_overrides, &mut frac[span_child_i], MRect::new(scl.x, 1.0, scl.w, 10.0));
-    frac[span_child_i].target = [999.0; 4];
-    frac[host_i].target[1] = 0.0;
-    frac[body_i].target[1] = 60.1_f32;
-    frac[body_i].target[3] = 100.1_f32;
+    (m.next_origins[span_child_i], m.next_origins[host_i][1]) = ([999.0; 2], 0.0);
+    let bl = m.curr_geom(&taffy).local(&frac, body_i);
+    m.next_origins[body_i][1] = 60.1_f32;
+    crate::runtime::types::set_local_override(&mut m.next_overrides, &mut frac[body_i], MRect::new(bl.x, bl.y, bl.w, 100.1_f32 - 60.1_f32));
     m.place_span_y(&taffy, &mut frac, span_i);
-    let expected_y = 60.1_f32 + 1.0_f32;
-    assert_eq!(frac[span_child_i].target[1].to_bits(), expected_y.to_bits());
-    assert_eq!(frac[span_child_i].target[3].to_bits(), (expected_y + 10.0_f32).to_bits());
-
+    let (expected_y, sct) = (60.1_f32 + 1.0_f32, m.curr_geom(&taffy).target(&frac, span_child_i));
+    assert_eq!(sct[1].to_bits(), expected_y.to_bits());
+    assert_eq!(sct[3].to_bits(), (expected_y + 10.0_f32).to_bits());
     let mut from_nan = base.clone();
-    m.next_overrides = base_ov.clone();
-    from_nan[span_i].target[1] = f32::NAN;
-    from_nan[span_child_i].target = [f32::NAN; 4];
+    (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
+    (m.next_origins[span_i][1], m.next_origins[span_child_i]) = (f32::NAN, [f32::NAN; 2]);
     m.place_span_y(&taffy, &mut from_nan, span_i);
-    assert_eq!(from_nan[span_i].target, [35.0, 205.0, 135.0, 255.0]);
-    assert_eq!(from_nan[span_child_i].target, [41.0, 213.0, 61.0, 225.0]);
-
+    assert_eq!(m.curr_geom(&taffy).target(&from_nan, span_i), [35.0, 205.0, 135.0, 255.0]);
+    assert_eq!(m.curr_geom(&taffy).target(&from_nan, span_child_i), [41.0, 213.0, 61.0, 225.0]);
     // 4. Huge finite jump where `ly` overflows clears the resolved nested overlay and propagates into it.
     let mut ly_overflow = base.clone();
-    m.next_overrides = base_ov.clone();
-    ly_overflow[span_i].target[1] = -2e38;
-    ly_overflow[host_i].target[1] = 2e38;
-    ly_overflow[body_i].target[1] = 2e38;
-    ly_overflow[body_i].target[3] = 2e38;
-    ly_overflow[nested_i].target = [315.0, -2e38, 355.0, -2e38];
-    ly_overflow[nested_child_i].target = [777.0; 4];
-    ly_overflow[span_child_i].target = [0.0; 4];
+    (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
+    (m.next_origins[span_i][1], m.next_origins[host_i][1], m.next_origins[body_i][1]) = (-2e38, 2e38, 2e38);
+    (m.next_origins[nested_i], m.next_origins[nested_child_i], m.next_origins[span_child_i]) = ([315.0, -2e38], [777.0; 2], [0.0; 2]);
     m.place_span_y(&taffy, &mut ly_overflow, span_i);
+    let g = m.curr_geom(&taffy);
     assert_eq!(resolved_anchor_of(&ly_overflow[nested_i]), None);
-    assert_eq!(ly_overflow[nested_i].target, [0.0; 4]);
-    assert_eq!(m.curr_geom(&taffy).local(&ly_overflow, nested_i), MRect::new(0.0, 0.0, 40.0, 20.0));
-    assert_eq!(ly_overflow[nested_child_i].target, [4.0, 5.0, 14.0, 13.0]);
-    assert_eq!(ly_overflow[span_child_i].target, [41.0, 2e38, 61.0, 2e38]);
-
+    assert_eq!(g.target(&ly_overflow, nested_i), [0.0; 4]);
+    assert_eq!(g.local(&ly_overflow, nested_i), MRect::new(0.0, 0.0, 40.0, 20.0));
+    assert_eq!(g.target(&ly_overflow, nested_child_i), [4.0, 5.0, 14.0, 13.0]);
+    assert_eq!(g.target(&ly_overflow, span_child_i), [41.0, 2e38, 61.0, 2e38]);
     // 5. Same-bit `y0` skips propagation; `0.0` -> `-0.0` propagates bit-exact origin to deferred children.
     let mut same_y = base.clone();
-    m.next_overrides = base_ov.clone();
-    same_y[body_i].target[3] = 260.0;
-    same_y[span_child_i].target = [1.0, 2.0, 3.0, 4.0];
+    (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
+    let bl = m.curr_geom(&taffy).local(&same_y, body_i);
+    crate::runtime::types::set_local_override(&mut m.next_overrides, &mut same_y[body_i], MRect::new(bl.x, bl.y, bl.w, 260.0 - base_orig[body_i][1]));
+    set_target_rect(&mut same_y, &taffy, &mut m.next_overrides, &mut m.next_origins, span_child_i, [1.0, 2.0, 3.0, 4.0]);
     m.place_span_y(&taffy, &mut same_y, span_i);
-    assert_eq!(m.curr_geom(&taffy).h(&same_y[span_i]), 55.0);
-    assert_eq!(same_y[span_i].target[3], 260.0);
-    assert_eq!(same_y[span_child_i].target, [1.0, 2.0, 3.0, 4.0]);
-
+    let g = m.curr_geom(&taffy);
+    assert_eq!((g.h(&same_y[span_i]), g.target(&same_y, span_i)[3]), (55.0, 260.0));
+    assert_eq!(g.target(&same_y, span_child_i), [1.0, 2.0, 3.0, 4.0]);
     let mut neg_zero = base.clone();
-    m.next_overrides = base_ov;
-    neg_zero[span_i].target[1] = 0.0_f32;
-    neg_zero[host_i].target[1] = 0.0_f32;
-    neg_zero[body_i].target[1] = -0.0_f32;
-    neg_zero[body_i].target[3] = -0.0_f32;
+    (m.next_overrides, m.next_origins) = (base_ov, base_orig);
+    (m.next_origins[span_i][1], m.next_origins[host_i][1], m.next_origins[body_i][1]) = (0.0_f32, 0.0_f32, -0.0_f32);
+    let bl = m.curr_geom(&taffy).local(&neg_zero, body_i);
+    crate::runtime::types::set_local_override(&mut m.next_overrides, &mut neg_zero[body_i], MRect::new(bl.x, bl.y, bl.w, 0.0_f32));
     neg_zero[span_child_i].set_deferred_offscreen(true);
-    neg_zero[span_child_i].target = [0.0; 4];
+    m.next_origins[span_child_i] = [0.0; 2];
     m.place_span_y(&taffy, &mut neg_zero, span_i);
+    let nzt = m.curr_geom(&taffy).target(&neg_zero, span_child_i);
     *m.layout = taffy;
-    assert_eq!(neg_zero[span_child_i].target[1].to_bits(), (-0.0_f32).to_bits());
-    assert_eq!(neg_zero[span_child_i].target[3].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!((nzt[1].to_bits(), nzt[3].to_bits()), ((-0.0_f32).to_bits(), (-0.0_f32).to_bits()));
 }
 
 #[test]
@@ -952,66 +934,58 @@ fn span_y_of_re_resolves_affected_nested_and_detached_overlays() {
     // 1. After deferred placement, `span_y_of` shifts `span` to y=500..540. Nested trigger and
     //    boundary overlays flip, detached (early and transitive late) overlays re-target, and
     //    independent overlays plus cycles bounded by `span` stay untouched/suppressed.
-    assert_eq!(base[nested_trig_i].target, [40.0, 446.0, 90.0, 506.0]);
+    assert_eq!(rt.node_target(nested_trig_i), [40.0, 446.0, 90.0, 506.0]);
     assert_eq!(rt.node_local(nested_trig_i), MRect::new(10.0, -54.0, 50.0, 60.0));
-    assert_eq!(base[nested_trig_child_i].target, [44.0, 451.0, 54.0, 459.0]);
+    assert_eq!(rt.node_target(nested_trig_child_i), [44.0, 451.0, 54.0, 459.0]);
     assert_eq!(resolved_anchor_of(&base[nested_trig_i]), Some((Side::Top, Align::Start)));
-    assert_eq!(base[nested_bound_i].target, [100.0, 539.0, 130.0, 569.0]);
+    assert_eq!(rt.node_target(nested_bound_i), [100.0, 539.0, 130.0, 569.0]);
     assert_eq!(rt.node_local(nested_bound_i), MRect::new(70.0, 39.0, 30.0, 30.0));
-    assert_eq!(base[nested_bound_child_i].target, [101.0, 541.0, 109.0, 547.0]);
+    assert_eq!(rt.node_target(nested_bound_child_i), [101.0, 541.0, 109.0, 547.0]);
     assert_eq!(resolved_anchor_of(&base[nested_bound_i]), Some((Side::Bottom, Align::Start)));
-    assert_eq!(base[early_det_i].target, [40.0, 446.0, 90.0, 506.0]);
+    assert_eq!(rt.node_target(early_det_i), [40.0, 446.0, 90.0, 506.0]);
     assert_eq!(rt.node_local(early_det_i), MRect::new(20.0, 436.0, 50.0, 60.0));
-    assert_eq!(base[early_det_child_i].target, [42.0, 449.0, 52.0, 457.0]);
+    assert_eq!(rt.node_target(early_det_child_i), [42.0, 449.0, 52.0, 457.0]);
     assert_eq!(resolved_anchor_of(&base[early_det_i]), Some((Side::Top, Align::Start)));
-    assert_eq!(base[late_det_i].target, [58.0, 451.0, 88.0, 471.0]);
+    assert_eq!(rt.node_target(late_det_i), [58.0, 451.0, 88.0, 471.0]);
     assert_eq!(rt.node_local(late_det_i), MRect::new(38.0, 441.0, 30.0, 20.0));
-    assert_eq!(base[span_det_i].target, [30.0, 544.0, 60.0, 574.0]);
-    assert_eq!(base[indep_i].target, [400.0, 64.0, 440.0, 84.0]);
+    assert_eq!(rt.node_target(span_det_i), [30.0, 544.0, 60.0, 574.0]);
+    assert_eq!(rt.node_target(indep_i), [400.0, 64.0, 440.0, 84.0]);
     assert_eq!(rt.node_local(indep_i), MRect::new(370.0, -436.0, 40.0, 20.0));
-    assert_eq!(base[indep_child_i].target, [403.0, 68.0, 413.0, 76.0]);
-    assert_eq!(base[indep_follower_i].target, [417.0, 68.0, 441.0, 84.0]);
-    assert_eq!((base[cyc_a_i].target, resolved_anchor_of(&base[cyc_a_i])), ([0.0; 4], None));
-    assert_eq!((base[cyc_b_i].target, resolved_anchor_of(&base[cyc_b_i])), ([0.0; 4], None));
-
-    let base_ov = rt.core().tree.local_overrides.clone();
+    assert_eq!(rt.node_target(indep_child_i), [403.0, 68.0, 413.0, 76.0]);
+    assert_eq!(rt.node_target(indep_follower_i), [417.0, 68.0, 441.0, 84.0]);
+    assert_eq!((rt.node_target(cyc_a_i), resolved_anchor_of(&base[cyc_a_i])), ([0.0; 4], None));
+    assert_eq!((rt.node_target(cyc_b_i), resolved_anchor_of(&base[cyc_b_i])), ([0.0; 4], None));
+    let (base_ov, base_orig) = (rt.core().tree.local_overrides.clone(), rt.core().tree.root_origins.clone());
     let (core, app) = rt.split_mut();
     let (mut m, _text) = core.measurement(&app, false);
     let taffy = std::mem::replace(m.layout, crate::runtime::LayoutEngine::with_capacity(0));
     let sentinel = [11.0, 22.0, 33.0, 44.0];
-
-    // 2. Height-only `span_y_of` update re-resolves overlays anchored to `span` (flipping `span-det`)
-    //    without touching an overlay anchored inside the unmoved nested `indep` overlay.
+    // 2. Height-only `span_y_of` update re-resolves overlays anchored to `span`.
     let mut tall = base.clone();
-    m.next_overrides = base_ov.clone();
-    tall[body_i].target[3] = 570.0;
-    tall[indep_follower_i].target = sentinel;
+    (m.next_overrides, m.next_origins) = (base_ov.clone(), base_orig.clone());
+    let bl = m.curr_geom(&taffy).local(&tall, body_i);
+    crate::runtime::types::set_local_override(&mut m.next_overrides, &mut tall[body_i], MRect::new(bl.x, bl.y, bl.w, 570.0 - base_orig[body_i][1]));
+    set_target_rect(&mut tall, &taffy, &mut m.next_overrides, &mut m.next_origins, indep_follower_i, sentinel);
     m.place_span_y(&taffy, &mut tall, span_i);
-    assert_eq!(tall[span_det_i].target, [30.0, 466.0, 60.0, 496.0]);
-    assert_eq!(m.curr_geom(&taffy).local(&tall, span_det_i), MRect::new(10.0, 456.0, 30.0, 30.0));
-    assert_eq!(resolved_anchor_of(&tall[span_det_i]), Some((Side::Top, Align::Start)));
-    assert_eq!(tall[indep_follower_i].target, sentinel);
-
-    // 3. Shifting `span` back up flips nested/detached overlays back and keeps `indep-follower`
-    //    untouched while resyncing `indep.local`.
+    let g = m.curr_geom(&taffy);
+    assert_eq!((g.target(&tall, span_det_i), g.local(&tall, span_det_i)), ([30.0, 466.0, 60.0, 496.0], MRect::new(10.0, 456.0, 30.0, 30.0)));
+    assert_eq!((resolved_anchor_of(&tall[span_det_i]), g.target(&tall, indep_follower_i)), (Some((Side::Top, Align::Start)), sentinel));
+    // 3. Shifting `span` back up flips nested/detached overlays back and resyncs `indep.local`.
     let mut up = base.clone();
-    m.next_overrides = base_ov;
-    up[body_i].target = [520.0, 100.0, 600.0, 140.0];
-    up[indep_follower_i].target = sentinel;
+    (m.next_overrides, m.next_origins) = (base_ov, base_orig);
+    set_target_rect(&mut up, &taffy, &mut m.next_overrides, &mut m.next_origins, body_i, [520.0, 100.0, 600.0, 140.0]);
+    set_target_rect(&mut up, &taffy, &mut m.next_overrides, &mut m.next_origins, indep_follower_i, sentinel);
     m.place_span_y(&taffy, &mut up, span_i);
-    assert_eq!(up[nested_trig_i].target, [40.0, 134.0, 90.0, 194.0]);
-    assert_eq!(m.curr_geom(&taffy).local(&up, nested_trig_i), MRect::new(10.0, 34.0, 50.0, 60.0));
+    let g = m.curr_geom(&taffy);
+    assert_eq!(g.target(&up, nested_trig_i), [40.0, 134.0, 90.0, 194.0]);
+    assert_eq!(g.local(&up, nested_trig_i), MRect::new(10.0, 34.0, 50.0, 60.0));
     assert_eq!(resolved_anchor_of(&up[nested_trig_i]), Some((Side::Bottom, Align::Start)));
-    assert_eq!(up[nested_bound_i].target, [100.0, 481.0, 130.0, 511.0]);
-    assert_eq!(up[nested_bound_child_i].target, [101.0, 483.0, 109.0, 489.0]);
+    assert_eq!((g.target(&up, nested_bound_i), g.target(&up, nested_bound_child_i)), ([100.0, 481.0, 130.0, 511.0], [101.0, 483.0, 109.0, 489.0]));
     assert_eq!(resolved_anchor_of(&up[nested_bound_i]), Some((Side::Top, Align::Start)));
-    assert_eq!(up[early_det_i].target, [40.0, 134.0, 90.0, 194.0]);
-    assert_eq!(up[late_det_i].target, [58.0, 139.0, 88.0, 159.0]);
-    assert_eq!(up[span_det_i].target, [30.0, 144.0, 60.0, 174.0]);
-    assert_eq!(up[indep_i].target, [400.0, 64.0, 440.0, 84.0]);
-    assert_eq!(m.curr_geom(&taffy).local(&up, indep_i), MRect::new(370.0, -36.0, 40.0, 20.0));
+    assert_eq!((g.target(&up, early_det_i), g.target(&up, late_det_i), g.target(&up, span_det_i)), ([40.0, 134.0, 90.0, 194.0], [58.0, 139.0, 88.0, 159.0], [30.0, 144.0, 60.0, 174.0]));
+    assert_eq!((g.target(&up, indep_i), g.local(&up, indep_i)), ([400.0, 64.0, 440.0, 84.0], MRect::new(370.0, -36.0, 40.0, 20.0)));
+    assert_eq!(g.target(&up, indep_follower_i), sentinel);
+    assert_eq!((g.target(&up, cyc_a_i), resolved_anchor_of(&up[cyc_a_i])), ([0.0; 4], None));
+    assert_eq!((g.target(&up, cyc_b_i), resolved_anchor_of(&up[cyc_b_i])), ([0.0; 4], None));
     *m.layout = taffy;
-    assert_eq!(up[indep_follower_i].target, sentinel);
-    assert_eq!((up[cyc_a_i].target, resolved_anchor_of(&up[cyc_a_i])), ([0.0; 4], None));
-    assert_eq!((up[cyc_b_i].target, resolved_anchor_of(&up[cyc_b_i])), ([0.0; 4], None));
 }

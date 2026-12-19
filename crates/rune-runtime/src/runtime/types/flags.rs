@@ -224,6 +224,7 @@ impl NodeGeomFlags {
     #[doc(hidden)] pub const EXITING: u8 = 1 << 2;
     #[doc(hidden)] pub const ZERO_BOX: u8 = 1 << 3;
     #[doc(hidden)] pub const HIDDEN_BOX: u8 = 1 << 4;
+    #[doc(hidden)] pub const ZERO_TARGET: u8 = 1 << 5;
     #[doc(hidden)] pub const ZERO: Self = Self(Self::ZERO_BOX);
 
     const NON_RAW_SIZE_MASK: u8 =
@@ -236,6 +237,7 @@ impl NodeGeomFlags {
     #[inline(always)] #[doc(hidden)] pub const fn is_exiting(self) -> bool { self.0 & Self::EXITING != 0 }
     #[inline(always)] #[doc(hidden)] pub const fn is_zero_box(self) -> bool { self.0 & Self::ZERO_BOX != 0 }
     #[inline(always)] #[doc(hidden)] pub const fn is_hidden_box(self) -> bool { self.0 & Self::HIDDEN_BOX != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_zero_target(self) -> bool { self.0 & Self::ZERO_TARGET != 0 }
     #[inline(always)] #[doc(hidden)] pub const fn has_non_raw_size(self) -> bool { self.0 & Self::NON_RAW_SIZE_MASK != 0 }
     #[inline(always)] #[doc(hidden)] pub fn set(&mut self, bit: u8, on: bool) {
         if on { self.0 |= bit; } else { self.0 &= !bit; }

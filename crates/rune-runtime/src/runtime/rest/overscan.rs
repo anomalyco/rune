@@ -23,6 +23,7 @@ impl RuntimeCore {
         let local_overrides = &self.tree.local_overrides;
         let exiting_boxes = &self.tree.exiting_boxes;
         let hidden_boxes = &self.tree.hidden_boxes;
+        let root_origins = &self.tree.root_origins;
         let scrolls = &self.scroll.scrolls;
         let layout = &mut self.commit.layout;
         for entry in self.commit.eager_scroll_cull.viewports_mut() {
@@ -35,7 +36,7 @@ impl RuntimeCore {
             if vp_idx >= present_len || list_idx >= present_len {
                 continue;
             }
-            let vp_h = types::NodeGeom::curr(layout, local_overrides, exiting_boxes, hidden_boxes).h(&nodes[vp_idx]);
+            let vp_h = types::NodeGeom::curr(layout, local_overrides, exiting_boxes, hidden_boxes, root_origins).h(&nodes[vp_idx]);
             if !vp_h.is_finite() || vp_h <= 0.0 {
                 continue;
             }
@@ -68,7 +69,7 @@ impl RuntimeCore {
                 {
                     row_end += 1;
                 }
-                let r_cur = types::NodeGeom::curr(layout, local_overrides, exiting_boxes, hidden_boxes).local(nodes, cur);
+                let r_cur = types::NodeGeom::curr(layout, local_overrides, exiting_boxes, hidden_boxes, root_origins).local(nodes, cur);
                 let (ry, rh) = (r_cur.y, r_cur.h);
                 let in_vis = (ry + rh) >= vis_y0 && ry <= vis_y1;
                 let seen_any = (cur..row_end).any(|i| seen.get(i).copied().unwrap_or(false));

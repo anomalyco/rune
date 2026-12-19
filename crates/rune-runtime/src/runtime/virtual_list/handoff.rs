@@ -28,6 +28,7 @@ impl types::TreeState {
         grows: &HashMap<NodeId, GrowTrack>,
         nodes: &[Node],
         geom: types::NodeGeom<'_>,
+        old_geom: types::NodeGeom<'_>,
         stack: usize,
         viewport: usize,
         row: &str,
@@ -35,18 +36,19 @@ impl types::TreeState {
     ) -> Option<Handoff> {
         let (r, panel) = nodes.iter().enumerate().find(|(_, n)| n.named(room))?;
         let view = &nodes[viewport];
-        let old = |id| self.nodes.iter().find(|n| n.id == id);
-        let (a, b) = (old(view.id)?.target, old(panel.id)?.target);
+        let old = |id| self.nodes.iter().position(|n| n.id == id);
+        let (a, b) = (old_geom.target(&self.nodes, old(view.id)?), old_geom.target(&self.nodes, old(panel.id)?));
+        let (vt, pt) = (geom.target(nodes, viewport), geom.target(nodes, r));
         let close = |x: f32, y: f32| (x - y).abs() < 1.0 / 64.0;
-        if panel.target[1] <= b[1] || !close(a[3], b[1]) || !close(view.target[3], panel.target[1])
-            || !close(panel.target[3], b[3]) || a[..3] != view.target[..3] { return None; }
+        if pt[1] <= b[1] || !close(a[3], b[1]) || !close(vt[3], pt[1])
+            || !close(pt[3], b[3]) || a[..3] != vt[..3] { return None; }
         let row = nodes.iter().find(|n| n.parent() == Some(stack) && n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene.contains(n.id))?;
         let ancestors = |k| std::iter::successors(Some(k), |&j: &usize| nodes[j].parent());
         let mut chain: HashSet<usize> = ancestors(viewport).collect();
         chain.extend(ancestors(r));
         let end = r + 1 + nodes[r+1..].iter().take_while(|n| n.parent() >= Some(r)).count();
         let frames: Box<[_]> = nodes.iter().enumerate().filter(|(k,n)| chain.contains(k) || (r..end).contains(k)
-            || (n.parent() == panel.parent() && old(n.id).is_some_and(|o| o.target == n.target)))
+            || (n.parent() == panel.parent() && old(n.id).is_some_and(|oi| old_geom.target(&self.nodes, oi) == geom.target(nodes, *k))))
             .filter_map(|(_,n)| {
                 if n.has_live_rect() { return None; }
                 let was = scene.get(n.id, prop::FRAME)?;

@@ -59,8 +59,8 @@ fn assert_nodes_bit_exact<S: 'static>(rt_cand: &Runtime<S>, rt_ref: &Runtime<S>,
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            cand_core.node_target(i).map(f32::to_bits),
+            ref_core.node_target(i).map(f32::to_bits),
             "{label}: target mismatch at {i} ({p:?})"
         );
         let ra = a.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.resolved_anchor);
@@ -378,7 +378,7 @@ fn zoomed_and_overflow_suppressed_sibling_fit_popovers_admit_bounded_remounts() 
     let got_h = rt_cand.core().node_local(zoomed_idx).h;
     assert_eq!(got_h.to_bits(), want_h.to_bits(), "zoomed popover must use unzoomed ceiling");
     assert!(got_h * 1.4_f32 <= 464.0_f32, "re-zoomed height must stay <= window bound");
-    assert!(!is_suppressed(&rt_cand.core().tree.nodes[zoomed_idx], &rt_cand.core().tree.nodes, rt_cand.core().geom()));
+    assert!(!is_suppressed(zoomed_idx, &rt_cand.core().tree.nodes, rt_cand.core().geom()));
     assert!(
         rt_cand
             .core()
@@ -390,7 +390,7 @@ fn zoomed_and_overflow_suppressed_sibling_fit_popovers_admit_bounded_remounts() 
         "zoomed popover must be recorded in above_fit_styles"
     );
     assert!(
-        is_suppressed(&rt_cand.core().tree.nodes[overflow_idx], &rt_cand.core().tree.nodes, rt_cand.core().geom()),
+        is_suppressed(overflow_idx, &rt_cand.core().tree.nodes, rt_cand.core().geom()),
         "overflowing anchored_rect_fit popover must be suppressed"
     );
     assert_eq!(

@@ -296,7 +296,7 @@ impl RuntimeCore {
     }
 
     fn node_local_and_size(&self, i: usize, x: f32, y: f32) -> ([f32; 2], [f32; 2]) {
-        let r = self.tree.nodes[i].target;
+        let r = self.node_target(i);
         (self.to_local(i, x, y), [r[2] - r[0], r[3] - r[1]])
     }
 

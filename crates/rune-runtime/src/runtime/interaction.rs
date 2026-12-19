@@ -13,11 +13,11 @@ const PAGE_AREA: f32 = 0.5;
 impl types::TreeState {
     /// The innermost keyed element around node `i`, `i` included, that covers a page's share
     /// of the window.
-    fn page_of(&self, mut i: usize, viewport: (f32, f32)) -> Option<usize> {
+    fn page_of(&self, geom: types::NodeGeom<'_>, mut i: usize, viewport: (f32, f32)) -> Option<usize> {
         let area = (viewport.0 * viewport.1 * PAGE_AREA).max(1.0);
         loop {
             let n = &self.nodes[i];
-            let [x0, y0, x1, y1] = n.target;
+            let [x0, y0, x1, y1] = geom.target(&self.nodes, i);
             if n.key.is_some() && (x1 - x0) * (y1 - y0) >= area { return Some(i); }
             i = n.parent()?;
         }
@@ -108,7 +108,7 @@ impl RuntimeCore {
             _ => return None,
         };
         let at = path.and_then(|p| self.tree.index_of_path(p));
-        let page = at.and_then(|i| self.tree.page_of(i, self.viewport)).map(|i| self.tree.nodes[i].path.as_str());
+        let page = at.and_then(|i| self.tree.page_of(self.geom(), i, self.viewport)).map(|i| self.tree.nodes[i].path.as_str());
         let modal = self.active_modal().map(|i| self.tree.nodes[i].path.as_str());
         self.commit.watch.interaction.note(name, rank, path, page, modal)
         }

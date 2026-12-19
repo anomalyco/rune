@@ -366,6 +366,6 @@ fn unclipped_flights_and_matched_in_place_preserve_existing_clip_semantics() {
 
     assert_eq!(std::mem::size_of::<El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert!(std::mem::size_of::<Node>() <= 120);
+    assert!(std::mem::size_of::<Node>() <= 104);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

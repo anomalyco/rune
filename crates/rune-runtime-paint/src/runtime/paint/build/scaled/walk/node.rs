@@ -60,10 +60,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             && mask < 0.0
             && anchor == anchor_to
             && (own_sc - 1.0).abs() <= 1e-5
-            && (p.rect.x - n.target[0]).abs() < 0.5
-            && (p.rect.y - n.target[1]).abs() < 0.5
-            && (p.rect.x + p.rect.w - n.target[2]).abs() < 0.5
-            && (p.rect.y + p.rect.h - n.target[3]).abs() < 0.5;
+            && { let t = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i); (p.rect.x - t[0]).abs() < 0.5 && (p.rect.y - t[1]).abs() < 0.5 && (p.rect.x + p.rect.w - t[2]).abs() < 0.5 && (p.rect.y + p.rect.h - t[3]).abs() < 0.5 };
         if !clipped_cull && !unclipped_cull {
             return None;
         }
@@ -78,7 +75,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let has_focus = self.kbd.focus.path().is_some();
         let base_bleed = blur * s * 3.0;
         let scale_px = sc * s;
-        let n_target = n.target;
+        let n_target = self.tree.geom(&self.commit.layout).target(nodes, i);
         for j in (i + 1)..end {
             let d = &nodes[j];
             if !pass.all_resting && !self.scene.is_resting(d.id) {
@@ -146,10 +143,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
                     || d.scroll.is_some()
                     || d.scroll_axes.x()
                     || d.vis.offset != [0.0; 2]
-                    || !(d.target[0] >= n_target[0]
-                        && d.target[1] >= n_target[1]
-                        && d.target[2] <= n_target[2]
-                        && d.target[3] <= n_target[3])
+                    || { let dt = self.tree.geom(&self.commit.layout).target(nodes, j); !(dt[0] >= n_target[0] && dt[1] >= n_target[1] && dt[2] <= n_target[2] && dt[3] <= n_target[3]) }
                     || base_bleed + shadow_bleed + text_bleed + 4.0 >= screen_gap
                 {
                     return None;
@@ -230,8 +224,9 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let mut fade_origin = pcold_in.paint_fade_origin;
         let mut rounded = pcold_in.rounded;
 
-        let press_k = pose::interaction_scale(&self.scene, n);
-        let press_xy = presented_press_scale_xy(&self.scene, n);
+        let nt = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i);
+        let press_k = pose::interaction_scale(&self.scene, n, nt);
+        let press_xy = presented_press_scale_xy(&self.scene, n, nt);
         let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
         let press_off = if has_press_offset {
             [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]

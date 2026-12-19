@@ -255,7 +255,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         fnv_mix(&mut h, u64::from(self.viewport.1.to_bits()));
         fnv_mix(&mut h, vp_node.id.0);
         fnv_mix(&mut h, u64::from(vp_node.epoch));
-        for v in vp_node.target {
+        for v in self.node_target(vp_idx) {
             fnv_mix(&mut h, u64::from(v.to_bits()));
         }
         let has_lifted = self.paint.has_lifted_anchors();
@@ -287,7 +287,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         while let Some(a) = anc {
             let an = &self.tree.nodes[a];
             fnv_mix(&mut h, an.id.0);
-            for v in an.target {
+            for v in self.node_target(a) {
                 fnv_mix(&mut h, u64::from(v.to_bits()));
             }
             for v in [
@@ -468,8 +468,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         fnv_mix(&mut h, self.scrollport_scoped_digest(vp_idx, vp_idx));
         let has_lifted = self.paint.has_lifted_anchors();
         let end = self.tree.subtree_end(vp_idx);
-        for (off, n) in self.tree.nodes[(vp_idx + 1)..=end].iter().enumerate() {
-            for v in n.target {
+        for off in 0..(end - vp_idx) {
+            for v in self.node_target(vp_idx + 1 + off) {
                 fnv_mix(&mut h, u64::from(v.to_bits()));
             }
             if has_lifted && self.paint.is_lifted_anchor(vp_idx + 1 + off) {
@@ -482,7 +482,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             .and_then(|c| c.rare.get())
             .is_some_and(|r| r.scroll_chrome.is_some());
         if has_scroll_chrome && let Some(outer_idx) = vp_node.parent() {
-            for v in self.tree.nodes[outer_idx].target {
+            for v in self.node_target(outer_idx) {
                 fnv_mix(&mut h, u64::from(v.to_bits()));
             }
             let n_nodes = self.tree.nodes.len();
@@ -503,7 +503,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                         fnv_mix(&mut h, cn.id.0);
                         fnv_mix(&mut h, u64::from(cn.epoch));
                         fnv_mix(&mut h, u64::from(has_lifted && self.paint.is_lifted_anchor(k)));
-                        for v in cn.target {
+                        for v in self.node_target(k) {
                             fnv_mix(&mut h, u64::from(v.to_bits()));
                         }
                         k += 1;

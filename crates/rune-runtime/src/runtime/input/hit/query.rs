@@ -20,7 +20,7 @@ impl RuntimeCore {
 
     /// Window point (x, y) as node `i`'s handlers see it.
     #[doc(hidden)] pub fn pointer_event(&self, i: usize, x: f32, y: f32) -> PointerEvent {
-        let r = self.tree.nodes[i].target;
+        let r = self.node_target(i);
         let [lx, ly] = self.to_local(i, x, y);
         PointerEvent::from_parts(lx, ly, (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0), x, y, self.pointer.any_button_down(), self.pointer.current_telemetry())
     }

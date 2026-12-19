@@ -555,7 +555,7 @@ fn observer_reports_gate_static_frames_and_shared_hover_reuses_scratch() {
     assert!(rt.state.drawns.len() > drawn_before_spring, "on_drawn_layout fired once spring settled");
 
     // Shared hover reuses hover_hold.shared_hovered scratch and leaves it cleared (0 retained Rc<str>).
-    let shared_a_y = rt.core().tree.nodes.iter().find(|n| n.named("shared-a")).unwrap().target[1] + 5.0;
+    let shared_a_y = rt.core().node_target(rt.core().tree.nodes.iter().position(|n| n.named("shared-a")).unwrap())[1] + 5.0;
     rt.pointer_move(20.0, shared_a_y);
     rt.frame(1.0 / 60.0);
     let cap0 = rt.core().pointer.hover_hold().shared_hovered.capacity();

@@ -48,8 +48,8 @@ fn assert_retained_input_parity<S: 'static>(
             a.path.as_str(),
         );
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            rt_iso.node_target(i).map(f32::to_bits),
+            rt_full.node_target(i).map(f32::to_bits),
             "{label}: target rect at {i} ({:?})",
             a.path.as_str(),
         );

@@ -39,8 +39,8 @@ use perspective::resolve_perspective_turn;
 /// True when node `n`'s press scale uses independent X/Y tracks (`sx != sy` or `P_PRESS_SCALE_Y`
 /// is still settling back to `1.0`).
 #[inline]
-#[doc(hidden)] pub fn press_scale_is_non_uniform(scene: &Scene, n: &Node) -> bool {
-    let Some([sx, sy]) = n.press_scale_opt() else {
+#[doc(hidden)] pub fn press_scale_is_non_uniform(scene: &Scene, n: &Node, target: [f32; 4]) -> bool {
+    let Some([sx, sy]) = n.press_scale_opt(target) else {
         return false;
     };
     if sx != sy {
@@ -55,16 +55,16 @@ use perspective::resolve_perspective_turn;
 /// True when node `n` has an active uniform `El::press_scale` eligible for the zero-layer crisp
 /// `interaction_scale` fast path (not non-uniform `El::press_scale_xy`).
 #[inline]
-#[doc(hidden)] pub fn has_uniform_press_scale(scene: &Scene, n: &Node) -> bool {
+#[doc(hidden)] pub fn has_uniform_press_scale(scene: &Scene, n: &Node, target: [f32; 4]) -> bool {
     n.has_press_scale()
-        && !press_scale_is_non_uniform(scene, n)
+        && !press_scale_is_non_uniform(scene, n, target)
 }
 
 /// Active non-uniform `[px, py]` from `El::press_scale_xy` when away from `[1.0, 1.0]`.
 /// Uniform `El::press_scale` stays on the zero-layer `interaction_scale` fast path (`None` here).
 #[inline]
-#[doc(hidden)] pub fn presented_press_scale_xy(scene: &Scene, n: &Node) -> Option<[f32; 2]> {
-    if !press_scale_is_non_uniform(scene, n) {
+#[doc(hidden)] pub fn presented_press_scale_xy(scene: &Scene, n: &Node, target: [f32; 4]) -> Option<[f32; 2]> {
+    if !press_scale_is_non_uniform(scene, n, target) {
         return None;
     }
     let px = scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0);

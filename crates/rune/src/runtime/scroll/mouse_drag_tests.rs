@@ -63,7 +63,7 @@ fn scroll_drag_pointer_kinds_builders_preserve_always_bounce_and_size_lock() {
     assert_eq!(std::mem::size_of::<ScrollEdges>(), 120);
     assert_eq!(std::mem::size_of::<El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 104);
     assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
 }
 

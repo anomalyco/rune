@@ -27,7 +27,7 @@ impl RuntimeCore {
     /// The currently focused inline link that carries an `El::on_link_focus` handler, if any.
     fn current_link_focus_target(
         &self,
-        old_nodes: Option<&[Node]>,
+        old_nodes: Option<(&[Node], &HashMap<NodeId, MRect>, &[[f32; 2]])>,
     ) -> Option<(usize, usize, String, crate::el::LinkFocusFn, bool)> {
         let path = self.kbd.focus.path()?;
         let k = self.edit.link_focus()?;
@@ -53,17 +53,18 @@ impl RuntimeCore {
     /// First drawn line box `[left, top, width, height]` in window points for focused link `k`
     /// of node `i`, falling back to laid-out target bounds during `sync_requested_focus` before
     /// the newly measured tree has been painted.
-    fn link_focus_rect(&self, i: usize, k: usize, old_nodes: Option<&[Node]>) -> Option<[f32; 4]> {
+    fn link_focus_rect(&self, i: usize, k: usize, old_nodes: Option<(&[Node], &HashMap<NodeId, MRect>, &[[f32; 2]])>) -> Option<[f32; 4]> {
         if self.tree.built
             && let Some(r) = self.link_first_rect(i, k)
         {
             return Some(r);
         }
-        if let Some(old) = old_nodes
+        if let Some((old, old_ov, old_orig)) = old_nodes
             && self.paint.drawn.len() == old.len()
             && let Some(&old_i) = self.tree.node_index.get(&self.tree.nodes[i].id)
             && old.get(old_i).is_some_and(|o| {
-                o.id == self.tree.nodes[i].id && o.target == self.tree.nodes[i].target
+                let og = types::NodeGeom::prev(&self.commit.layout, old_ov, &self.tree.exiting_boxes, &self.tree.hidden_boxes, old_orig);
+                o.id == self.tree.nodes[i].id && og.target(old, old_i) == self.node_target(i)
             })
             && let Some(d) = self.paint.drawn.get(old_i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)
         {
@@ -99,7 +100,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn notify_link_focus_change(
         &mut self,
         app: &mut dyn AppDriver,
-        old_nodes: Option<&[Node]>,
+        old_nodes: Option<(&[Node], &HashMap<NodeId, MRect>, &[[f32; 2]])>,
     ) -> Option<(bool, bool, Tx)> {
         if self.edit.link_focus_reported().is_none()
             && (self.kbd.focus.path().is_none() || self.edit.link_focus().is_none())

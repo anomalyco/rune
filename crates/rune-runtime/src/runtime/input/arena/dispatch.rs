@@ -271,7 +271,7 @@ impl RuntimeCore {
     }
 
     fn arena_node_visible(&self, mut i: usize) -> bool {
-        let r = self.tree.nodes[i].target;
+        let r = self.node_target(i);
         if !(r[2] > r[0] && r[3] > r[1]) {
             return false;
         }

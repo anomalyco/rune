@@ -15,7 +15,7 @@ fn wide_color_depth_builders_default_float16_and_preserve_size_invariants() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120, "Node must remain <= 120 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
     }
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 

@@ -36,11 +36,12 @@ use super::*;
     out: &mut Vec<(f32, f32)>,
 ) -> (f32, f32) {
     out.clear();
-    let ctop = nodes[c].target[1];
+    let ct = geom.target(nodes, c);
+    let ctop = ct[1];
     let c_inset = geom.inset(&nodes[c]);
     if rows.is_empty() {
         let pad_top = if existed { prev_pad_top } else { c_inset[1] };
-        let pad_bottom = nodes[c].target[3] - ctop - pad_top;
+        let pad_bottom = ct[3] - ctop - pad_top;
         return (pad_top, pad_bottom);
     }
     let margin_basis = (geom.w(&nodes[c]) - c_inset[0] - c_inset[2]).max(0.0);
@@ -56,8 +57,9 @@ use super::*;
             any_non_zero = true;
             break;
         }
+        let jt = geom.target(nodes, j);
         if k > 0 {
-            let actual_sep = nodes[j].target[1] - prev_target_bottom;
+            let actual_sep = jt[1] - prev_target_bottom;
             let extra = actual_sep - (prev_bottom + gap + mt);
             if extra.abs() > 1e-4 {
                 any_non_zero = true;
@@ -65,12 +67,12 @@ use super::*;
             }
         }
         prev_bottom = mb;
-        prev_target_bottom = nodes[j].target[3];
+        prev_target_bottom = jt[3];
     }
 
     if !any_non_zero {
-        let pad_top = nodes[rows[0]].target[1] - ctop;
-        let pad_bottom = nodes[c].target[3] - nodes[rows[rows.len() - 1]].target[3];
+        let pad_top = geom.target(nodes, rows[0])[1] - ctop;
+        let pad_bottom = ct[3] - geom.target(nodes, rows[rows.len() - 1])[3];
         return (pad_top, pad_bottom);
     }
 
@@ -81,7 +83,7 @@ use super::*;
         let (mut mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
         let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
         if k > 0 {
-            let actual_sep = nodes[j].target[1] - nodes[rows[k - 1]].target[3];
+            let actual_sep = geom.target(nodes, j)[1] - geom.target(nodes, rows[k - 1])[3];
             let extra = actual_sep - (out[k - 1].1 + gap + mt);
             if extra.abs() > 1e-4 {
                 if prev_mb_auto && !mt_auto {
@@ -97,8 +99,8 @@ use super::*;
 
     let first_mt = out[0].0;
     let last_mb = out[rows.len() - 1].1;
-    let pad_top = (nodes[rows[0]].target[1] - ctop) - first_mt;
-    let pad_bottom = (nodes[c].target[3] - nodes[rows[rows.len() - 1]].target[3]) - last_mb;
+    let pad_top = (geom.target(nodes, rows[0])[1] - ctop) - first_mt;
+    let pad_bottom = (ct[3] - geom.target(nodes, rows[rows.len() - 1])[3]) - last_mb;
     (pad_top, pad_bottom)
 }
 

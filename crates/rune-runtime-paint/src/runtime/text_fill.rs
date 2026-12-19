@@ -220,7 +220,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                         || n.vis.has_layer_affine()
                         || n.vis.slant != 0.0
                         || has_presented_3d(&self.scene, n)
-                        || presented_press_scale_xy(&self.scene, n).is_some()
+                        || presented_press_scale_xy(&self.scene, n, self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i)).is_some()
                         || self.scene.presented(node_id).is_some_and(|pr| {
                             pr.transform.rotate.is_finite() && pr.transform.rotate.abs() > 1e-6
                         })

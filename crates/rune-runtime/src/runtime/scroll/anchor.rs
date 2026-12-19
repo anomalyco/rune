@@ -395,7 +395,7 @@ impl RuntimeCore {
         let found = |scope: Option<&str>, key: &str| {
             self.live_named(scope, key)
                 .map(|i| {
-                    let y0 = self.tree.nodes[i].target[1];
+                    let y0 = self.node_target(i)[1];
                     (i, false, if center { y0 + self.node_h(&self.tree.nodes[i]) * 0.5 } else { y0 })
                 })
                 .or_else(|| {
@@ -415,14 +415,15 @@ impl RuntimeCore {
             let (v, horiz) = self.anchor_viewport_for(i, allow_horiz_virtual && !is_hl)?;
             if horiz {
                 let (n, vn) = (&self.tree.nodes[i], &self.tree.nodes[v]);
+                let (nt, vt) = (self.node_target(i), self.node_target(v));
                 let start = match vn.flow() {
-                    crate::el::Flow::Ltr => n.target[0] - vn.target[0],
-                    crate::el::Flow::Rtl => vn.target[2] - (n.target[0] + self.node_w(n)),
+                    crate::el::Flow::Ltr => nt[0] - vt[0],
+                    crate::el::Flow::Rtl => vt[2] - (nt[0] + self.node_w(n)),
                 };
                 return Some((v, true, (f64::from(start) - at).max(0.0)));
             }
             let origin = self.virtual_layout_origin_between(i, v);
-            let raw = (f64::from(y - self.tree.nodes[v].target[1]) + origin - at).max(0.0);
+            let raw = (f64::from(y - self.node_target(v)[1]) + origin - at).max(0.0);
             let s = f64::from(self.env.scale);
             let s = if s.is_finite() { s.max(1.0) } else { 1.0 };
             let to = if center { (raw * s).round() / s } else { raw };

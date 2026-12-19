@@ -51,7 +51,7 @@ fn clone_visual_node(
     exiting_boxes: &mut HashMap<NodeId, rune_layout::BoxLayout>,
     id: NodeId,
     parent: Option<usize>,
-    (local, target): (MRect, [f32; 4]),
+    local: MRect,
     baked_scale: f32,
 ) -> Node {
     let mut cold = old.cold.clone();
@@ -120,7 +120,7 @@ fn clone_visual_node(
         id, path: old.path.clone(), key: old.key.clone(),
         handlers: Default::default(), cold,
         vis,
-        target, taffy: old.taffy, epoch: old.epoch,
+        taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
         vis_flags: old.vis_flags, layout_flags: old.layout_flags,
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
@@ -255,6 +255,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
 
+        let mut root_origins = vec![[0.0; 2]; nodes.len()];
         let mut local_overrides = HashMap::default();
         let mut node_index = NodeIndex::default();
         node_index.rebuild(nodes.len());
@@ -273,9 +274,8 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             } else {
                 types::set_placed_geom(&mut local_overrides, &mut nodes[i], rtl_parent);
             }
-            let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-            let (x, y) = (px + l.x, py + l.y);
-            nodes[i].target = [x, y, x + l.w, y + l.h];
+            let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| root_origins[p]);
+            root_origins[i] = [px + l.x, py + l.y];
             nodes[i].set_inert(true);
             nodes[i].set_selection_off(true);
         }
@@ -288,13 +288,14 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             if nodes[i].text().is_some_and(|t| {
                 !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()
             }) {
-                inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &tables, &mut local_overrides, i, scale);
+                inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &tables, &mut local_overrides, &mut root_origins, i, scale);
             }
         }
 
-        let size = nodes.first().map_or([0.0, 0.0], |r| [(r.target[2] - r.target[0]).max(0.0), (r.target[3] - r.target[1]).max(0.0)]);
-        let scene = populate_preview_scene(&nodes, types::NodeGeom::with_overrides(&taffy, &local_overrides), None, None);
-        PreparedDragPreview { nodes, tables, layout: taffy, local_overrides, exiting_boxes: HashMap::default(), node_index, scene, baked_stroke_scales: Vec::new(), size, scale, use_grab_offset, opacity: opacity.clamp(0.0, 1.0) }
+        let g = types::NodeGeom::with_overrides(&taffy, &local_overrides).with_origins(&root_origins);
+        let size = if nodes.is_empty() { [0.0, 0.0] } else { let r = g.target(&nodes, 0); [(r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)] };
+        let scene = populate_preview_scene(&nodes, g, None, None);
+        PreparedDragPreview { nodes, tables, layout: taffy, root_origins, local_overrides, exiting_boxes: HashMap::default(), node_index, scene, baked_stroke_scales: Vec::new(), size, scale, use_grab_offset, opacity: opacity.clamp(0.0, 1.0) }
     }
 
     /// Builds a compact system-styled pill `PreparedDragPreview` for `El::drag_preview_label`.
@@ -332,6 +333,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
 
         let mut old_to_new: HashMap<usize, usize> = HashMap::default();
         let mut nodes: Vec<Node> = Vec::with_capacity(live_order.len());
+        let mut root_origins: Vec<[f32; 2]> = Vec::with_capacity(live_order.len());
         let mut old_ids = Vec::with_capacity(live_order.len());
         let mut baked_scales = Vec::with_capacity(live_order.len());
         let mut baked_stroke_scales = Vec::new();
@@ -344,10 +346,10 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             let old = &self.tree.nodes[old_idx];
             let new_parent = if new_idx == 0 { None } else { old.parent().and_then(|p| old_to_new.get(&p).copied()) };
             let drawn = self.paint.drawn.get(old_idx).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0);
-            let rect = drawn.unwrap_or_else(|| [
-                old.target[0], old.target[1],
-                (old.target[2] - old.target[0]).max(0.0), (old.target[3] - old.target[1]).max(0.0),
-            ]);
+            let rect = drawn.unwrap_or_else(|| {
+                let ot = self.node_target(old_idx);
+                [ot[0], ot[1], (ot[2] - ot[0]).max(0.0), (ot[3] - ot[1]).max(0.0)]
+            });
             let baked_scale = drawn
                 .map(|_| self.paint.drawn_scale_at(old_idx))
                 .filter(|&sc| sc.is_finite() && sc > 0.0)
@@ -364,8 +366,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
                 baked_stroke_scales[new_idx] = baked_stroke_scale;
             }
             let (rx, ry) = (rect[0] - root_rect[0], rect[1] - root_rect[1]);
-            let target = [rx, ry, rx + rect[2], ry + rect[3]];
-            let (px, py) = new_parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+            let [px, py] = new_parent.map_or([0.0, 0.0], |p| root_origins[p]);
             let local = MRect::new(rx - px, ry - py, rect[2], rect[3]);
             let id = NodeId(new_idx as u64 + 1);
             old_to_new.insert(old_idx, new_idx);
@@ -373,14 +374,15 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             old_ids.push(old.id);
             baked_scales.push(baked_scale);
             let old_inset = self.node_inset(old);
-            nodes.push(clone_visual_node(old, old_inset, &mut exiting_boxes, id, new_parent, (local, target), baked_scale));
+            nodes.push(clone_visual_node(old, old_inset, &mut exiting_boxes, id, new_parent, local, baked_scale));
+            root_origins.push([rx, ry]);
         }
 
         let layout = LayoutEngine::with_capacity(0);
         let local_overrides = HashMap::default();
-        let scene = populate_preview_scene(&nodes, types::NodeGeom::curr(&layout, &local_overrides, &exiting_boxes, &[]), Some(1.0), Some((&self.scene, &old_ids, &baked_scales)));
+        let scene = populate_preview_scene(&nodes, types::NodeGeom::curr(&layout, &local_overrides, &exiting_boxes, &[], &root_origins), Some(1.0), Some((&self.scene, &old_ids, &baked_scales)));
         Some(PreparedDragPreview {
-            nodes, tables, layout, local_overrides, exiting_boxes, node_index, scene, baked_stroke_scales,
+            nodes, tables, layout, root_origins, local_overrides, exiting_boxes, node_index, scene, baked_stroke_scales,
             size: [root_rect[2], root_rect[3]],
             scale: self.env.scale,
             use_grab_offset: true,
@@ -449,7 +451,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let s = self.env.scale;
         // Cross-window Retina <-> non-Retina drags: re-shape preview text at this window's scale.
         if (prepared.scale - s).abs() > 1e-4 {
-            let geom = types::NodeGeom::curr(&prepared.layout, &prepared.local_overrides, &prepared.exiting_boxes, &[]);
+            let geom = types::NodeGeom::curr(&prepared.layout, &prepared.local_overrides, &prepared.exiting_boxes, &[], &prepared.root_origins);
             for n in &mut prepared.nodes {
                 if n.text().is_some() {
                     let ins = geom.inset(n);
@@ -480,6 +482,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let saved_nodes = std::mem::replace(&mut self.tree.nodes, std::mem::take(&mut prepared.nodes));
         let saved_tables = std::mem::replace(&mut self.tree.tables, std::mem::take(&mut prepared.tables));
         let saved_layout = std::mem::replace(&mut self.commit.layout, std::mem::replace(&mut prepared.layout, LayoutEngine::with_capacity(0)));
+        let saved_origins = std::mem::replace(&mut self.tree.root_origins, std::mem::take(&mut prepared.root_origins));
         let saved_overrides = std::mem::replace(&mut self.tree.local_overrides, std::mem::take(&mut prepared.local_overrides));
         let saved_exiting = std::mem::replace(&mut self.tree.exiting_boxes, std::mem::take(&mut prepared.exiting_boxes));
         let saved_hidden = std::mem::take(&mut self.tree.hidden_boxes);
@@ -544,6 +547,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         self.tree.hidden_boxes = saved_hidden;
         prepared.exiting_boxes = std::mem::replace(&mut self.tree.exiting_boxes, saved_exiting);
         prepared.local_overrides = std::mem::replace(&mut self.tree.local_overrides, saved_overrides);
+        prepared.root_origins = std::mem::replace(&mut self.tree.root_origins, saved_origins);
         prepared.layout = std::mem::replace(&mut self.commit.layout, saved_layout);
         prepared.tables = std::mem::replace(&mut self.tree.tables, saved_tables);
         prepared.nodes = std::mem::replace(&mut self.tree.nodes, saved_nodes);
@@ -576,7 +580,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             };
             let parent_cold = pinh.cold;
             let parent_clip_id = pinh.clip_id;
-            if pinh.anchor_hidden() || super::super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
+            if pinh.anchor_hidden() || super::super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, self.tree.geom(&self.commit.layout), i) {
                 pinh.set_anchor_hidden(true);
                 self.paint.inh_scratch[i] = pinh;
                 continue;

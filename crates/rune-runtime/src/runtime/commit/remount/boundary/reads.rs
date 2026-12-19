@@ -197,9 +197,10 @@ impl BoundaryReads {
             // RuntimeCore::placed(scrolled = false): no ancestor of this non-nested list
             // is anchored or contributes a virtual origin. Use local size, not rounded edge differences.
             let (lw, lh) = geom.size(list);
+            let lt = geom.target(nodes, new_list_idx);
             let rect = [
-                list.target[0] + 0.0,
-                list.target[1] + 0.0,
+                lt[0] + 0.0,
+                lt[1] + 0.0,
                 lw,
                 lh,
             ];

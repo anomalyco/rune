@@ -242,7 +242,6 @@ impl Node {
             handlers: Default::default(),
             cold: NodeColdSlot::NONE,
             vis: Visual::default(),
-            target: old.target,
             taffy: old.taffy,
             epoch: old.epoch,
             flags: NodeFlags::moved_stub(old.flags),
@@ -412,10 +411,10 @@ impl Node {
     /// computed against the node's laid-out target box over static `El::press_scale_xy`.
     /// Rejects non-finite or non-positive dimensions (including `NaN` and `+INFINITY`).
     #[inline]
-    #[doc(hidden)] pub fn press_scale_opt(&self) -> Option<[f32; 2]> {
+    #[doc(hidden)] pub fn press_scale_opt(&self, target: [f32; 4]) -> Option<[f32; 2]> {
         if let Some([dx, dy]) = self.press_visual_extra().and_then(|p| p.press_inset()) {
-            let w = self.target[2] - self.target[0];
-            let h = self.target[3] - self.target[1];
+            let w = target[2] - target[0];
+            let h = target[3] - target[1];
             if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && dx.is_finite() && dy.is_finite() {
                 let rx = 1.0 - (2.0 * dx) / w;
                 let ry = 1.0 - (2.0 * dy) / h;

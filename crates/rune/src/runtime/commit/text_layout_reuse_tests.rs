@@ -44,9 +44,10 @@ fn snapshot_node(nodes: &[Node], n: &Node, geom: crate::runtime::types::NodeGeom
         }
         None => (0, 0, 0, 0),
     };
+    let idx = nodes.iter().position(|x| std::ptr::eq(x, n)).unwrap();
     TextSnapshot {
         local: { let l = geom.local_of(nodes, n); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
-        target: n.target.map(f32::to_bits),
+        target: geom.target(nodes, idx).map(f32::to_bits),
         inset: geom.inset(n).map(f32::to_bits),
         elided: n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)),
         lines,
@@ -532,8 +533,9 @@ fn inline_and_trailing_children_reposition_when_preserved_text_shifts_vertically
 
     let inline_rc = node_by_key(&rt, "with_inline").text_layout().unwrap().single().unwrap().clone();
     let trailing_rc = node_by_key(&rt, "with_trailing").text_layout().unwrap().single().unwrap().clone();
-    let badge_y0 = node_by_key(&rt, "inline_badge").target[1];
-    let trail_y0 = node_by_key(&rt, "trailing_label").target[1];
+    let y_of = |rt: &Runtime<State>, k: &str| rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap())[1];
+    let badge_y0 = y_of(&rt, "inline_badge");
+    let trail_y0 = y_of(&rt, "trailing_label");
 
     let _ = take_lay_out_text_calls();
     rt.update(|s, _| s.header_h = 60.0);
@@ -542,22 +544,22 @@ fn inline_and_trailing_children_reposition_when_preserved_text_shifts_vertically
     assert_eq!(rt.paint_keep_mismatches(), 0);
     assert!(Rc::ptr_eq(node_by_key(&rt, "with_inline").text_layout().unwrap().single().unwrap(), &inline_rc));
     assert!(Rc::ptr_eq(node_by_key(&rt, "with_trailing").text_layout().unwrap().single().unwrap(), &trailing_rc));
-    assert!((node_by_key(&rt, "inline_badge").target[1] - (badge_y0 + 40.0)).abs() < 0.1);
-    assert!((node_by_key(&rt, "trailing_label").target[1] - (trail_y0 + 40.0)).abs() < 0.1);
+    assert!((y_of(&rt, "inline_badge") - (badge_y0 + 40.0)).abs() < 0.1);
+    assert!((y_of(&rt, "trailing_label") - (trail_y0 + 40.0)).abs() < 0.1);
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (440.0, 400.0), env, &keys);
 
     rt.set_viewport((120.0, 400.0), 2.0);
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     let badge_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
-    assert!(super::inline::is_elided_inline_child(&rt.core().tree.nodes, badge_idx));
+    assert!(super::inline::is_elided_inline_child(&rt.core().tree.nodes, rt.core().geom(), badge_idx));
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (120.0, 400.0), env, &keys);
 
     rt.set_viewport((440.0, 400.0), 2.0);
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     let badge_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
-    assert!(!super::inline::is_elided_inline_child(&rt.core().tree.nodes, badge_idx));
+    assert!(!super::inline::is_elided_inline_child(&rt.core().tree.nodes, rt.core().geom(), badge_idx));
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (440.0, 400.0), env, &keys);
 }
 
@@ -640,12 +642,13 @@ fn by_line_paragraphs_and_line_widgets_resize_and_shift_cleanly() {
         rt.set_paint_keep_strict(true);
         rt.frame(0.0);
 
-        let widget_y0 = node_by_key(&rt, "widget_0").target[1];
+        let wy_of = |rt: &Runtime<InputState>| rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("widget_0")).unwrap())[1];
+        let widget_y0 = wy_of(&rt);
 
         rt.update(|s, _| s.header_h = 44.0);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.paint_keep_mismatches(), 0);
-        assert!((node_by_key(&rt, "widget_0").target[1] - (widget_y0 + 32.0)).abs() < 0.1);
+        assert!((wy_of(&rt) - (widget_y0 + 32.0)).abs() < 0.1);
         assert_matches_fresh(&rt, InputState { header_h: 44.0, edit: edit.clone() }, input_view, (480.0, 320.0), env, &keys);
 
         rt.set_viewport((180.0, 320.0), 1.0);

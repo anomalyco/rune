@@ -373,6 +373,7 @@ fn collect_keyed_descendants_large_bfs_falls_back_cleanly() {
     let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
     let core = rt.core_mut();
     core.tree.nodes.swap(leaf, sibling);
+    core.tree.root_origins.swap(leaf, sibling);
     core.tree.nodes[leaf].set_parent(Some(0));
     core.tree.nodes[sibling].set_parent(Some(branch));
     core.paint.drawn.swap(leaf, sibling);

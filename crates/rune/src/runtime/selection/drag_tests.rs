@@ -209,7 +209,7 @@ fn focus_and_select(rt: &mut Runtime<DragForm>, pick: impl FnOnce(&mut DragForm)
 #[cfg(target_pointer_width = "64")]
 fn el_and_node_size_budgets_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 160);
-    assert!(std::mem::size_of::<Node>() <= 120);
+    assert!(std::mem::size_of::<Node>() <= 104);
 }
 
 #[test]

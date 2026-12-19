@@ -34,7 +34,6 @@ fn stub_node(id: u64) -> Node {
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),
-        target: [0.0; 4],
         taffy: SlotId(0),
         epoch: 0,
         flags,
@@ -812,8 +811,8 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
 
     let mut rt = Runtime::new(State { tick: 0 }, view, (320.0, 240.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let badge0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap();
-    let (local0, target0) = (rt.node_local_of(badge0), badge0.target);
+    let bi0 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("badge")).unwrap();
+    let (local0, target0) = (rt.node_local(bi0), rt.node_target(bi0));
     assert!(local0.x > 0.0 && local0.w == 28.0 && local0.h == 14.0, "inline badge placed: {local0:?}");
 
     // Mutate only the sibling below `inline-card`: the memo root keeps bit-identical geometry so
@@ -823,9 +822,9 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo_builds(), builds0, "inline-card memo must be reused");
-    let badge1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap();
-    assert_eq!(rt.node_local_of(badge1), local0);
-    assert_eq!(badge1.target, target0);
+    let bi1 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("badge")).unwrap();
+    assert_eq!(rt.node_local(bi1), local0);
+    assert_eq!(rt.node_target(bi1), target0);
 }
 
 #[test]

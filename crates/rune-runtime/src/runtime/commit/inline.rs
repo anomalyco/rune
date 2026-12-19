@@ -43,9 +43,9 @@ use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
 /// AccessKit, and the web mirror skip the child and its entire subtree while hidden; widening
 /// the text restores it on relayout.
 #[inline]
-#[doc(hidden)] pub fn is_elided_inline_child(nodes: &[Node], i: usize) -> bool {
+#[doc(hidden)] pub fn is_elided_inline_child(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> bool {
     let n = &nodes[i];
-    n.target == [0.0; 4]
+    geom.target(nodes, i) == [0.0; 4]
         && n.parent().is_some_and(|p| {
             nodes[p]
                 .text()
@@ -57,16 +57,18 @@ use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
 /// Lays out and places every inline child and trailing-on-last-line child of text node
 /// `parent_idx` using its laid-out Parley coordinates, and zeroes any inline child whose box was
 /// elided by `truncate` or `max_lines`.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn place_inline_children(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
     tables: &types::NodeTables,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     parent_idx: usize,
     scale: f32,
 ) {
-    place_inline_children_inner(taffy, text, nodes, tables, overrides, parent_idx, scale, None, None);
+    place_inline_children_inner(taffy, text, nodes, tables, overrides, origins, parent_idx, scale, None, None);
 }
 
 /// Like [`place_inline_children`], lazily recording departing `WrapGlide` layouts on re-measured
@@ -78,11 +80,12 @@ use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
     nodes: &mut [Node],
     tables: &types::NodeTables,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     parent_idx: usize,
     scale: f32,
     departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
 ) {
-    place_inline_children_inner(taffy, text, nodes, tables, overrides, parent_idx, scale, None, Some(departing_glides));
+    place_inline_children_inner(taffy, text, nodes, tables, overrides, origins, parent_idx, scale, None, Some(departing_glides));
 }
 
 /// Like [`place_inline_children`], preserving prior layout identity on released child leaves
@@ -94,11 +97,12 @@ use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
     nodes: &mut [Node],
     tables: &types::NodeTables,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     parent_idx: usize,
     scale: f32,
     released: &mut super::text_layout::ReleasedTextMap,
 ) {
-    place_inline_children_inner(taffy, text, nodes, tables, overrides, parent_idx, scale, Some(released), None);
+    place_inline_children_inner(taffy, text, nodes, tables, overrides, origins, parent_idx, scale, Some(released), None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -108,6 +112,7 @@ fn place_inline_children_inner(
     nodes: &mut [Node],
     tables: &types::NodeTables,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     parent_idx: usize,
     scale: f32,
     mut released: Option<&mut super::text_layout::ReleasedTextMap>,
@@ -121,7 +126,7 @@ fn place_inline_children_inner(
         return;
     }
     if has_widgets {
-        place_line_widgets(taffy, text, nodes, tables, overrides, parent_idx, scale, released, departing_glides);
+        place_line_widgets(taffy, text, nodes, tables, overrides, origins, parent_idx, scale, released, departing_glides);
         return;
     }
     let Some(laid) = nodes[parent_idx].text_layout().cloned() else {
@@ -140,7 +145,7 @@ fn place_inline_children_inner(
     let y1 = (ph_p - pins[3]).max(y0);
     let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / scale, flow, 1.0 / scale);
     let oy = text_y(spec, y0, y1, text_height(spec, flow, scale) / scale);
-    let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
+    let parent_target = origins[parent_idx];
 
     let runs: Cow<'_, [InlineBoxRun]> = if has_inline {
         match nodes[parent_idx].elided {
@@ -258,7 +263,7 @@ fn place_inline_children_inner(
             let tx = parent_target[0] + cx;
             let ty = parent_target[1] + cy;
             types::set_local_override(overrides, &mut nodes[child_idx], MRect::new(cx, cy, w, h));
-            nodes[child_idx].target = [tx, ty, tx + w, ty + h];
+            origins[child_idx] = [tx, ty];
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
@@ -268,15 +273,13 @@ fn place_inline_children_inner(
                     dl.x = pw - dl.x - dl.w;
                 }
                 types::set_placed_geom(overrides, &mut nodes[d], rtl_parent);
-                let (px, py) = nodes[d].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                let dx = px + dl.x;
-                let dy = py + dl.y;
-                nodes[d].target = [dx, dy, dx + dl.w, dy + dl.h];
+                let [px, py] = nodes[d].parent().map_or([0.0, 0.0], |p| origins[p]);
+                origins[d] = [px + dl.x, py + dl.y];
             }
         } else {
-            for n in &mut nodes[child_idx..sub_end] {
-                types::set_zero_geom(overrides, n);
-                n.target = [0.0; 4];
+            for d in child_idx..sub_end {
+                types::set_zero_geom(overrides, &mut nodes[d]);
+                origins[d] = [0.0; 2];
             }
         }
     }
@@ -289,6 +292,7 @@ fn place_line_widgets(
     nodes: &mut [Node],
     tables: &types::NodeTables,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     parent_idx: usize,
     scale: f32,
     mut released: Option<&mut super::text_layout::ReleasedTextMap>,
@@ -308,7 +312,7 @@ fn place_line_widgets(
     let y1 = (ph_p - pins[3]).max(y0);
     let content_w = (x1 - x0).max(0.0);
     let oy = text_y(spec, y0, y1, text_height(spec, TextFlow::Paragraphs(&pl), scale) / scale);
-    let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
+    let parent_target = origins[parent_idx];
 
     let mut direct: Vec<(usize, usize)> = Vec::new();
     let mut scan = parent_idx + 1;
@@ -368,7 +372,7 @@ fn place_line_widgets(
             let tx = parent_target[0] + cx;
             let ty = parent_target[1] + cy;
             types::set_local_override(overrides, &mut nodes[child_idx], MRect::new(cx, cy, w, h));
-            nodes[child_idx].target = [tx, ty, tx + w, ty + h];
+            origins[child_idx] = [tx, ty];
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
@@ -378,15 +382,13 @@ fn place_line_widgets(
                     dl.x = pw - dl.x - dl.w;
                 }
                 types::set_placed_geom(overrides, &mut nodes[d], rtl_parent);
-                let (px, py) = nodes[d].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                let dx = px + dl.x;
-                let dy = py + dl.y;
-                nodes[d].target = [dx, dy, dx + dl.w, dy + dl.h];
+                let [px, py] = nodes[d].parent().map_or([0.0, 0.0], |p| origins[p]);
+                origins[d] = [px + dl.x, py + dl.y];
             }
         } else {
-            for n in &mut nodes[child_idx..sub_end] {
-                types::set_zero_geom(overrides, n);
-                n.target = [0.0; 4];
+            for d in child_idx..sub_end {
+                types::set_zero_geom(overrides, &mut nodes[d]);
+                origins[d] = [0.0; 2];
             }
         }
     }
@@ -395,17 +397,19 @@ fn place_line_widgets(
 /// Re-places every inline child of live-updated text node `parent_idx`, refreshes nested text
 /// inside placed children, lands each child subtree's updated frame in `scene`, and bumps their
 /// paint epochs so `PaintKeep` repaints moved or newly shown/hidden inline children on this frame.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn place_inline_children_live(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
     tables: &types::NodeTables,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     scene: &mut Scene,
     parent_idx: usize,
     scale: f32,
 ) {
-    place_inline_children(taffy, text, nodes, tables, overrides, parent_idx, scale);
+    place_inline_children(taffy, text, nodes, tables, overrides, origins, parent_idx, scale);
     let mut sub_end = parent_idx + 1;
     while sub_end < nodes.len() && nodes[sub_end].parent().is_some_and(|p| p >= parent_idx) {
         sub_end += 1;
@@ -420,7 +424,7 @@ fn place_line_widgets(
             let w = (taffy.box_layout(nodes[d].taffy).w - ins[0] - ins[2]).max(0.0);
             super::relayout::lay_out_text(text, &mut nodes[d], tables, types::NodeGeom::with_overrides(taffy, overrides), w, scale);
             if nodes[d].text_spec().is_some_and(super::text_layout::needs_inline_placement) {
-                place_inline_children(taffy, text, nodes, tables, overrides, d, scale);
+                place_inline_children(taffy, text, nodes, tables, overrides, origins, d, scale);
             }
         }
         if scene.contains(nodes[d].id) {

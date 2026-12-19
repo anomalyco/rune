@@ -47,13 +47,14 @@ fn assert_same_tree<S: 'static>(rt_iso: &Runtime<S>, rt_ref: &Runtime<S>, label:
             la,
             lb,
         );
+        let (ta, tb) = (rt_iso.node_target(i), rt_ref.node_target(i));
         assert_eq!(
-            a.target.map(f32::to_bits),
-            b.target.map(f32::to_bits),
+            ta.map(f32::to_bits),
+            tb.map(f32::to_bits),
             "{label}: target mismatch at {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.target,
-            b.target,
+            ta,
+            tb,
         );
         assert_eq!(
             rt_iso.core().node_inset(a).map(f32::to_bits),

@@ -730,7 +730,7 @@ impl RuntimeCore {
             let (hovered, pressed, _) = self.link_states(i);
             let focused = self.edit.link_focus().filter(|_| self.kbd.focus.path() == Some(&n.path));
             let boxes = self.link_boxes(i, self.drawn_box(i));
-            let targets = self.link_boxes_in(&self.tree.nodes, i, n.target, 1.0);
+            let targets = self.link_boxes_in(&self.tree.nodes, i, self.node_target(i), 1.0);
             let union = |k: usize, bs: &[(usize, [f32; 4])]| bs.iter().filter(|(j, _)| *j == k).fold(None, |u: Option<[f32; 4]>, (_, r)| {
                 Some(u.map_or(*r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]))
             });

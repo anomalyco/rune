@@ -121,12 +121,8 @@ impl TextMeasurer for MockGridMeasurer {
 }
 
 fn node_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
-    rt.tree
-        .nodes
-        .iter()
-        .find(|n| n.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("missing node {key}"))
-        .target
+    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node {key}"));
+    rt.node_target(i)
 }
 
 #[test]

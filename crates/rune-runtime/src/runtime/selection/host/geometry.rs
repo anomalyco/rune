@@ -351,7 +351,7 @@ impl RuntimeCore {
             return VirtualSelectionQuery::Missing;
         };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
-        let rect = if valid { self.drawn_box(node) } else { n.target };
+        let rect = if valid { self.drawn_box(node) } else { self.node_target(node) };
         let z = if valid {
             self.paint.drawn_scale.get(node).copied().unwrap_or(1.0).max(1e-4)
         } else {
@@ -512,7 +512,7 @@ impl RuntimeCore {
             }
             let n = &self.tree.nodes[i];
             let Some(spec) = n.text_spec() else { continue };
-            let rect = if valid { self.drawn_box(i) } else { n.target };
+            let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
             let z = if valid {
                 self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
             } else {

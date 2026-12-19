@@ -143,9 +143,10 @@ fn snapshot_text_parity(nodes: &[super::Node], n: &super::Node, geom: crate::run
         }
         None => (0, 0, 0),
     };
+    let idx = nodes.iter().position(|x| std::ptr::eq(x, n)).unwrap();
     TextNodeParity {
         local: { let l = geom.local_of(nodes, n); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
-        target: n.target.map(f32::to_bits),
+        target: geom.target(nodes, idx).map(f32::to_bits),
         inset: geom.inset(n).map(f32::to_bits),
         elided: n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)),
         width,

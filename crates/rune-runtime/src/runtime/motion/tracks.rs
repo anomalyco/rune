@@ -1101,8 +1101,8 @@ impl MotionState {
 /// Product of node `n`'s active element-state scales (`El::press_scale`, `El::hover_scale`, and
 /// `El::group_scale`). Returns `1.0` with zero store lookups when none are set.
 #[inline]
-#[doc(hidden)] pub fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
-    let has_press = has_uniform_press_scale(scene, n);
+#[doc(hidden)] pub fn interaction_scale(scene: &Scene, n: &Node, target: [f32; 4]) -> f32 {
+    let has_press = has_uniform_press_scale(scene, n, target);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });

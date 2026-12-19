@@ -17,7 +17,7 @@ fn size_budgets_preserved() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert!(std::mem::size_of::<Node>() <= 120);
+        assert!(std::mem::size_of::<Node>() <= 104);
     }
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx grew to {}", std::mem::size_of::<Tx>());
 }
