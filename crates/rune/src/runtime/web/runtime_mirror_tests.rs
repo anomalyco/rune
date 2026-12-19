@@ -49,6 +49,7 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
     for (inserted, via_ime) in [("a", false), ("b", false), ("a", true)] {
         rt.update(|s, _| {
             s.edit = crate::TextEdit::new("a".repeat(20_000));
+            s.edit.focused = true;
             s.edit.set_selection(0, 20_000);
         });
         rt.frame(0.0);
@@ -75,6 +76,7 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
     let repeated = "a".repeat(20_000);
     rt.update(|s, _| {
         s.edit = crate::TextEdit::new(repeated.clone());
+        s.edit.focused = true;
         s.edit.set_selection(0, 20_000);
     });
     rt.frame(0.0);
@@ -115,6 +117,7 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
     let total = back.len();
     rt.update(|s, _| {
         s.edit = crate::TextEdit::new(back.clone());
+        s.edit.focused = true;
         s.edit.set_selection(total, 4);
     });
     rt.frame(0.0);

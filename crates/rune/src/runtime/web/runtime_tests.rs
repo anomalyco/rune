@@ -968,7 +968,7 @@ fn clamped_mirror_bounds_large_selection_and_preserves_edit_ime_copy_cut() {
     assert_eq!((&*rt.state.text, rt.state.anchor, rt.state.focus), ("か", 3, 3));
 
     // Backward selection (`anchor > focus` with focus in the middle) expands trailing clamped edge on cut.
-    rt.update(|s, _| { *s = crate::TextEdit::new(format!("HEAD{}TAIL", "b".repeat(8_000))); let n = s.text.len(); s.set_selection(n, 4); });
+    rt.update(|s, _| { *s = crate::TextEdit::new(format!("HEAD{}TAIL", "b".repeat(8_000))); s.focused = true; let n = s.text.len(); s.set_selection(n, 4); });
     let total = rt.state.text.len();
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
@@ -982,7 +982,7 @@ fn clamped_mirror_bounds_large_selection_and_preserves_edit_ime_copy_cut() {
     assert!(!mirror.is_clamped());
 
     // Typing over a backward clamped selection replaces `focus..anchor` and leaves caret at `focus + len`.
-    rt.update(|s, _| { *s = crate::TextEdit::new(format!("HEAD{}TAIL", "c".repeat(8_000))); let n = s.text.len(); s.set_selection(n - 4, 4); });
+    rt.update(|s, _| { *s = crate::TextEdit::new(format!("HEAD{}TAIL", "c".repeat(8_000))); s.focused = true; let n = s.text.len(); s.set_selection(n - 4, 4); });
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert!(mirror.is_clamped());
