@@ -35,6 +35,9 @@ use super::*;
     /// The platform input method itself ended composition (`unmarkText`), committing any open
     /// composition on this target without requesting a session reset.
     FinishComposition,
+    /// An inline adaptive image glyph (such as an iOS 18.0+ Genmoji) delivered to the focused
+    /// field's `El::on_adaptive_glyph` callback. Boxed to keep `KeyboardEdit` and `Action` small.
+    AdaptiveGlyph(Box<crate::AdaptiveGlyph>),
 }
 
 /// What the app's editor was last told the input method shows.
@@ -161,6 +164,19 @@ impl RuntimeCore {
             return Some(crate::WritingTools::None);
         }
         Some(self.focused_input()?.effective_writing_tools())
+    }
+
+    /// Whether the currently focused editable text field accepts inline adaptive image glyphs
+    /// (registers [`El::on_adaptive_glyph`](crate::El::on_adaptive_glyph) and is not read-only,
+    /// disabled, hidden, exiting, or secure directly or via an enclosing
+    /// [`El::secure`](crate::El::secure) subtree).
+    #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub fn focused_editable_accepts_adaptive_glyph(&self) -> bool {
+        if self.focused_editable_input().is_none() || self.focused_ime_is_secure() {
+            return false;
+        }
+        self.focused_input()
+            .is_some_and(crate::el::InputSpec::accepts_adaptive_glyph)
     }
 
     /// Whether a plain Return key inserts a newline in the currently focused editable field.
@@ -422,6 +438,42 @@ impl RuntimeCore {
                     }
                     false
                 }
+            },
+            KeyboardEdit::AdaptiveGlyph(glyph) => match target {
+                KeyboardTarget::Field { .. } => {
+                    if self.focused_input_read_only()
+                        || self.focused_ime_is_secure()
+                        || glyph.image_bytes.is_empty()
+                        || glyph.image_bytes.len() > crate::AdaptiveGlyph::MAX_IMAGE_BYTES
+                    {
+                        return false;
+                    }
+                    let Some(hook) = self
+                        .focused_input()
+                        .filter(|i| i.accepts_adaptive_glyph())
+                        .and_then(|i| i.adaptive_glyph.clone())
+                    else {
+                        return false;
+                    };
+                    self.edit.pending_period_space = None;
+                    let payload = *glyph;
+                    let mut delivered = false;
+                    let _ = self.with_focused_state(
+                        app,
+                        crate::InputCause::ImeCommit,
+                        |mut state, access, tx| {
+                            if access(state.reborrow()).is_none_or(|e| e.is_secure()) {
+                                return EditOutcome::default();
+                            }
+                            hook(state, payload, tx);
+                            delivered = true;
+                            EditOutcome::default()
+                        },
+                        one,
+                    );
+                    delivered
+                }
+                KeyboardTarget::App { .. } => false,
             },
         }
     }

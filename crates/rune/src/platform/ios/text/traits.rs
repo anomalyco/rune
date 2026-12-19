@@ -137,9 +137,25 @@ pub(crate) struct TextTraits {
     pub(crate) autofill: Option<Autofill>,
     pub(crate) writing_tools_behavior: isize,
     pub(crate) allowed_writing_tools_result_options: usize,
+    pub(crate) supports_adaptive_image_glyph: bool,
 }
 
 impl TextTraits {
+    /// Whether inline adaptive image glyphs (such as Genmoji on iOS 18.0+) are enabled for this
+    /// session (never true on secure fields).
+    #[inline]
+    pub(crate) const fn adaptive_image_glyph_enabled(self) -> bool {
+        !self.secure_text_entry && self.supports_adaptive_image_glyph
+    }
+
+    /// Returns a copy of `self` with `supports_adaptive_image_glyph` applied, clamped to `false`
+    /// on secure fields.
+    #[inline]
+    pub(crate) const fn with_adaptive_image_glyph(mut self, enabled: bool) -> Self {
+        self.supports_adaptive_image_glyph = !self.secure_text_entry && enabled;
+        self
+    }
+
     /// Whether Writing Tools is enabled for this session (never true on secure fields).
     #[inline]
     pub(crate) const fn writing_tools_enabled(self) -> bool {
@@ -260,6 +276,7 @@ impl TextTraits {
                 autofill,
                 writing_tools_behavior: UI_WRITING_TOOLS_BEHAVIOR_NONE,
                 allowed_writing_tools_result_options: UI_WRITING_TOOLS_RESULT_DEFAULT,
+                supports_adaptive_image_glyph: false,
             });
         }
 
@@ -354,6 +371,7 @@ impl TextTraits {
             autofill,
             writing_tools_behavior,
             allowed_writing_tools_result_options,
+            supports_adaptive_image_glyph: false,
         })
     }
 
@@ -376,6 +394,7 @@ impl TextTraits {
                 autofill: None,
                 writing_tools_behavior: UI_WRITING_TOOLS_BEHAVIOR_NONE,
                 allowed_writing_tools_result_options: UI_WRITING_TOOLS_RESULT_DEFAULT,
+                supports_adaptive_image_glyph: false,
             },
             ImePurpose::Terminal => Self {
                 keyboard_type: UI_KEYBOARD_TYPE_DEFAULT,
@@ -393,6 +412,7 @@ impl TextTraits {
                 autofill: None,
                 writing_tools_behavior: UI_WRITING_TOOLS_BEHAVIOR_NONE,
                 allowed_writing_tools_result_options: UI_WRITING_TOOLS_RESULT_DEFAULT,
+                supports_adaptive_image_glyph: false,
             },
             ImePurpose::Normal | _ => Self {
                 keyboard_type: UI_KEYBOARD_TYPE_DEFAULT,
@@ -410,6 +430,7 @@ impl TextTraits {
                 autofill: None,
                 writing_tools_behavior: UI_WRITING_TOOLS_BEHAVIOR_DEFAULT,
                 allowed_writing_tools_result_options: UI_WRITING_TOOLS_RESULT_PLAIN_TEXT,
+                supports_adaptive_image_glyph: false,
             },
         }
     }

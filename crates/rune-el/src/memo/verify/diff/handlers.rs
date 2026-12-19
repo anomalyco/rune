@@ -203,6 +203,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.autocapitalize != ib.autocapitalize
         || ia.autocorrect != ib.autocorrect
         || ia.writing_tools != ib.writing_tools
+        || ia.adaptive_glyph.is_some() != ib.adaptive_glyph.is_some()
     {
         return Some(diff(path, "input", None));
     }

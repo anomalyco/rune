@@ -331,6 +331,7 @@ fn finish_exit_slots(
                     input.key = None;
                     input.change = None;
                     input.selection_change = None;
+                    input.adaptive_glyph = None;
                     input.on_pill_press = None;
                     input.on_pill_secondary = None;
                     input.on_input_press = None;

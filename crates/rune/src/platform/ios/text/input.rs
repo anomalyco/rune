@@ -74,6 +74,7 @@ fn rune_text_input_class() -> &'static Class {
             builder.add_ivar::<*mut c_void>(INPUT_BRIDGE_IVAR, c"^v");
             editing::register_methods(builder);
             navigation::register_methods(builder);
+            super::adaptive_glyph::register_methods(builder);
         }
     })
 }
@@ -116,6 +117,14 @@ pub(super) unsafe fn with_bridge<R>(
 pub(super) unsafe fn read_ns_string(raw: *mut AnyObject) -> String {
     // SAFETY: caller guarantees `raw` is null or a live `NSString *`.
     unsafe { read_nsstring_opt(raw) }.unwrap_or_default()
+}
+
+pub(super) unsafe fn read_text_range_for(
+    obj: *mut AnyObject,
+    expected: SessionId,
+) -> Option<(usize, usize)> {
+    // SAFETY: caller guarantees `obj` is null or a live Objective-C object on the main thread.
+    unsafe { positions::read_range_for(obj, expected) }
 }
 
 /// Owns the currently attached hidden `RuneTextInput` subview for one `RuneView`.
@@ -514,6 +523,24 @@ pub(in crate::platform::ios) unsafe fn apply_effects(
                 } else if let Some(mut wt) = old_wt {
                     // SAFETY: main thread teardown of an orphaned coordinator.
                     unsafe { wt.retire_and_stop() };
+                }
+            }
+            SessionEffect::DisableAdaptiveImageGlyph { id } => {
+                let responder = host_cell.try_borrow().ok().and_then(|host| {
+                    host.current
+                        .as_ref()
+                        .filter(|(cur_id, _)| *cur_id == id)
+                        .map(|(_, obj)| Retained::clone(obj))
+                });
+                if let Some(responder) = responder {
+                    // SAFETY: `responder` is a live retained `RuneTextInput` on the main thread.
+                    unsafe {
+                        let _ = with_bridge(responder.as_ptr(), |b| {
+                            let mut traits = b.traits.get();
+                            traits.supports_adaptive_image_glyph = false;
+                            b.traits.set(traits);
+                        });
+                    }
                 }
             }
             SessionEffect::NotifyDocumentChanged { id } => {

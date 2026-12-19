@@ -88,6 +88,9 @@ pub(crate) enum SessionEffect {
     /// Immediately disable Writing Tools on `id` and detach its coordinator without calling
     /// `reloadInputViews` (used when Writing Tools opts out during active composition).
     DisableWritingTools { id: SessionId },
+    /// Immediately disable `supportsAdaptiveImageGlyph` on `id` without calling `reloadInputViews`
+    /// (used when `El::on_adaptive_glyph` is removed during active composition).
+    DisableAdaptiveImageGlyph { id: SessionId },
     /// Notify `id`'s `UITextInputDelegate` that document text or selection changed externally.
     NotifyDocumentChanged { id: SessionId },
 }
@@ -282,6 +285,7 @@ pub(crate) fn sample_runtime_for(
             let writing_tools = rt
                 .focused_editable_writing_tools()
                 .unwrap_or(crate::WritingTools::None);
+            let adaptive_glyph = !secure && rt.focused_editable_accepts_adaptive_glyph();
             let traits = TextTraits::from_field_with_overrides(
                 mode,
                 single_line,
@@ -292,7 +296,10 @@ pub(crate) fn sample_runtime_for(
                 autocapitalize,
                 autocorrect,
             )
-            .map(|t| t.with_writing_tools(mode, writing_tools));
+            .map(|t| {
+                t.with_writing_tools(mode, writing_tools)
+                    .with_adaptive_image_glyph(adaptive_glyph)
+            });
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {
                 None
@@ -548,6 +555,15 @@ impl SessionManager {
                     if cur.doc.kind() == DocKind::PlainField {
                         out.effects
                             .push(SessionEffect::DisableWritingTools { id: cur.id });
+                    }
+                }
+                if cur.traits.adaptive_image_glyph_enabled()
+                    && !next_traits.adaptive_image_glyph_enabled()
+                {
+                    cur.traits.supports_adaptive_image_glyph = false;
+                    if cur.doc.kind() == DocKind::PlainField {
+                        out.effects
+                            .push(SessionEffect::DisableAdaptiveImageGlyph { id: cur.id });
                     }
                 }
                 cur.pending_traits = (next_traits != cur.traits).then_some(next_traits);
