@@ -64,6 +64,7 @@ pub struct Dx12RenderPipeline {
     pub layout: Arc<Dx12PipelineLayout>,
     pub topology: D3D_PRIMITIVE_TOPOLOGY,
     pub vertex_strides: Arc<[u32]>,
+    pub(crate) required_vertex_slots: u32,
 }
 
 impl Dx12RenderPipeline {
@@ -121,11 +122,13 @@ impl Dx12RenderPipeline {
         }
         let mut input_elements = Vec::new();
         let mut vertex_strides = Vec::with_capacity(desc.vertex.buffers.len());
+        let mut required_vertex_slots = 0u32;
         for (slot, opt_buf) in desc.vertex.buffers.iter().enumerate() {
             let Some(vbuf) = opt_buf else {
                 vertex_strides.push(0);
                 continue;
             };
+            required_vertex_slots |= 1u32 << slot;
             let stride = u32::try_from(vbuf.array_stride).map_err(|_| {
                 Dx12Error::InvalidArgument(format!(
                     "vertex buffer slot {slot} array_stride {} exceeds u32::MAX",
@@ -332,6 +335,7 @@ impl Dx12RenderPipeline {
             layout: Arc::new(desc.layout.clone()),
             topology,
             vertex_strides: vertex_strides.into(),
+            required_vertex_slots,
         })
     }
 }

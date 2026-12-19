@@ -132,6 +132,69 @@ pub(crate) fn validate_draw(
     validate_range(call_name, kind.struct_name(), usage, offset, total, buffer_size)
 }
 
+/// Validates an index buffer binding's `BufferUsages::INDEX`, element-size offset alignment
+/// (2 bytes for `Uint16`, 4 bytes for `Uint32`), and slice bounds against `buffer_size`.
+pub(crate) fn validate_index_buffer(
+    call_name: &str,
+    usage: crate::types::BufferUsages,
+    format: crate::types::IndexFormat,
+    offset: crate::types::BufferAddress,
+    size: crate::types::BufferAddress,
+    buffer_size: crate::types::BufferAddress,
+) -> Result<(usize, crate::types::BufferAddress), String> {
+    if !usage.contains(crate::types::BufferUsages::INDEX) {
+        return Err(indirect_err(format_args!("{call_name} buffer is missing BufferUsages::INDEX")));
+    }
+    let stride = u64::from(format.byte_size());
+    if !offset.is_multiple_of(stride) {
+        return Err(indirect_err(format_args!(
+            "{call_name} offset {offset} must be a multiple of {stride} bytes for {format:?}"
+        )));
+    }
+    let end = offset.checked_add(size).ok_or_else(|| {
+        indirect_err(format_args!("{call_name} range {offset} + {size} overflows"))
+    })?;
+    if end > buffer_size {
+        return Err(indirect_err(format_args!(
+            "{call_name} range {offset}..{end} exceeds buffer size {buffer_size}"
+        )));
+    }
+    if usize::try_from(end).is_err() {
+        return Err(indirect_err(format_args!(
+            "{call_name} range {offset}..{end} exceeds platform pointer width"
+        )));
+    }
+    let offset_usize = usize::try_from(offset).map_err(|_| {
+        indirect_err(format_args!("{call_name} offset {offset} exceeds platform pointer width"))
+    })?;
+    Ok((offset_usize, stride))
+}
+
+/// Validates that a bound index buffer slice holds at least one aligned, in-bounds index before
+/// encoding Metal's `drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:`.
+pub(crate) fn validate_indirect_index_slice(
+    call_name: &str,
+    offset: crate::types::BufferAddress,
+    size: crate::types::BufferAddress,
+    stride: crate::types::BufferAddress,
+    buffer_size: crate::types::BufferAddress,
+) -> Result<usize, String> {
+    if stride == 0
+        || !offset.is_multiple_of(stride)
+        || size < stride
+        || offset.checked_add(size).is_none_or(|end| end > buffer_size)
+    {
+        return Err(indirect_err(format_args!(
+            "{call_name}: index buffer slice {offset}..+{size} has no usable {stride}-byte index within buffer size {buffer_size}"
+        )));
+    }
+    usize::try_from(offset).map_err(|_| {
+        indirect_err(format_args!(
+            "{call_name} index buffer offset {offset} exceeds platform pointer width"
+        ))
+    })
+}
+
 #[cfg(test)]
 #[path = "indirect_tests.rs"]
 mod tests;

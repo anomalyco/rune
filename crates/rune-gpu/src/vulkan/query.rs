@@ -620,6 +620,20 @@ fn push_immediates_checked(
     )? else {
         return Ok(());
     };
+    if encoder.pass_binds.needs_push_constants_zero(&pl) {
+        let zeros = [0u8; 256];
+        for range in &pl.push_ranges {
+            let mut pos = range.offset;
+            let end = range.offset.saturating_add(range.size);
+            while pos < end {
+                let chunk = ((end - pos) as usize).min(zeros.len());
+                // SAFETY: `pl.raw()` is live and `pos..pos + chunk` is a 4-byte-aligned subrange of `range`.
+                unsafe { encoder.shared.raw.cmd_push_constants(encoder.active, pl.raw(), range.stage_flags, pos, &zeros[..chunk]) };
+                encoder.record_cmd(1);
+                pos += chunk as u32;
+            }
+        }
+    }
     // SAFETY: `pl.raw()` is live and `data` is bounds-checked and stage-matched against `pl.push_ranges`.
     unsafe { encoder.shared.raw.cmd_push_constants(encoder.active, pl.raw(), stages, offset, data) };
     encoder.pass_binds.note_push_constants(&pl);
@@ -656,6 +670,7 @@ impl VulkanRenderPass<'_> {
     ) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
         validate::validate_indirect_buffer(buffer.usage(), buffer.size(), offset, 20)?;
+        self.encoder.pass_binds.validate_index_buffer()?;
         super::pass_state::flush_graphics(self.encoder)?;
         // SAFETY: `buffer` is bounds-checked and retained in `self.encoder.uses`.
         unsafe {

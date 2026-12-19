@@ -459,7 +459,7 @@ impl WebGpuTexture {
             }
             self.inner.raw.create_view_with_descriptor(&obj)
         };
-        WebGpuTextureView { raw: Rc::new(raw), texture: self.clone() }
+        WebGpuTextureView { raw: Rc::new(raw), texture: self.clone(), format: desc.format.unwrap_or(self.inner.format) }
     }
 
     #[inline] pub fn destroy(&self) { self.inner.raw.destroy(); }
@@ -476,11 +476,12 @@ impl WebGpuTexture {
 }
 
 #[derive(Clone, Debug)]
-pub struct WebGpuTextureView { pub(crate) raw: Rc<GpuTextureView>, texture: WebGpuTexture }
+pub struct WebGpuTextureView { pub(crate) raw: Rc<GpuTextureView>, texture: WebGpuTexture, format: TextureFormat }
 impl PartialEq for WebGpuTextureView { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
 impl Eq for WebGpuTextureView {}
 impl WebGpuTextureView {
     #[inline] pub(crate) fn raw(&self) -> &GpuTextureView { &self.raw }
+    #[inline] pub(crate) fn format(&self) -> TextureFormat { self.format }
     #[inline] #[must_use] pub fn texture(&self) -> &WebGpuTexture { &self.texture }
 }
 

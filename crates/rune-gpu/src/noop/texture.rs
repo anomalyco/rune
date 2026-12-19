@@ -601,6 +601,11 @@ impl Eq for NoopTextureView {}
 
 impl NoopTextureView {
     #[inline]
+    pub(crate) fn format(&self) -> TextureFormat {
+        self._inner._format
+    }
+
+    #[inline]
     #[must_use]
     pub fn texture(&self) -> &NoopTexture {
         &self.texture

@@ -9,14 +9,17 @@ use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use core::ops::{Range, RangeBounds};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use js_sys::{Array, Object, Uint32Array};
 use wasm_bindgen::prelude::*;
 
+use crate::bundle::PassContext;
+use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferAddress, BufferAsyncError, BufferTransition, Color, CommandEncoderDescriptor,
-    DynamicOffset, Extent3d, IndexFormat, Label, LoadOp, MapMode, Operations,
-    StoreOp, TexelCopyBufferInfo, TexelCopyTextureInfo, TextureTransition,
+    BufferAddress, BufferAsyncError, BufferTransition, Color, CommandEncoderDescriptor, DeviceKey,
+    DynamicOffset, Extent3d, IndexFormat, Label, LoadOp, MapMode, Operations, StoreOp,
+    TexelCopyBufferInfo, TexelCopyTextureInfo, TextureTransition,
 };
 
 use super::bindings::{
@@ -149,7 +152,9 @@ impl Drop for WebGpuCommandBuffer {
 /// buffer `.destroy()` tracking.
 pub struct WebGpuCommandEncoder {
     id: NonZeroU64,
+    device_key: DeviceKey,
     raw: GpuCommandEncoder,
+    error_hub: Arc<ErrorHub>,
     pending_maps: RefCell<Vec<PendingBufferMap>>,
     work_done: RefCell<Vec<WorkDoneCallback>>,
     retained_buffers: RetainedList,
@@ -246,10 +251,22 @@ impl WebGpuCommandEncoder {
             }
             self.raw.begin_render_pass(&obj)
         };
+        let context = PassContext::from_attachments(
+            desc.color_attachments.len(),
+            desc.color_attachments.iter().map(|a| a.as_ref().map(|c| (c.view.format(), c.view.texture().sample_count()))),
+            desc.depth_stencil_attachment.as_ref().map(|d| (d.view.format(), d.view.texture().sample_count(), d.depth_ops.is_some(), d.stencil_ops.is_some())),
+            desc.multiview_mask,
+        );
         WebGpuRenderPass {
             raw: Some(raw),
             encoder_id: self.id,
             retained: Some(Rc::clone(&self.retained_buffers)),
+            error_hub: Some(Arc::clone(&self.error_hub)),
+            bundle_target: (self.device_key, context),
+            has_pipeline: false,
+            has_index_buffer: false,
+            bound_bind_groups: 0,
+            bound_vertex_buffers: 0,
             _marker: PhantomData,
         }
     }
@@ -442,6 +459,12 @@ pub struct WebGpuRenderPass<'a> {
     raw: Option<GpuRenderPassEncoder>,
     encoder_id: NonZeroU64,
     retained: Option<RetainedList>,
+    error_hub: Option<Arc<ErrorHub>>,
+    bundle_target: (DeviceKey, PassContext),
+    has_pipeline: bool,
+    has_index_buffer: bool,
+    bound_bind_groups: u32,
+    bound_vertex_buffers: u32,
     _marker: PhantomData<&'a mut WebGpuCommandEncoder>,
 }
 
@@ -453,17 +476,66 @@ impl WebGpuRenderPass<'_> {
         self.raw.as_ref().expect("WebGpuRenderPass already transferred")
     }
 
+    fn check_draw(&self, call_name: &str, indexed: bool) -> bool {
+        if !self.has_pipeline {
+            self.report_bundle_error(format!("{call_name}: no render pipeline bound"));
+            return false;
+        }
+        if indexed && !self.has_index_buffer {
+            self.report_bundle_error(format!("{call_name}: no index buffer bound"));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn bundle_target(&self) -> Option<(DeviceKey, PassContext)> {
+        self.raw.is_some().then_some(self.bundle_target)
+    }
+
+    pub(crate) fn reset_bundle_state(&mut self) {
+        self.has_pipeline = false;
+        self.has_index_buffer = false;
+        let mut bgs = core::mem::take(&mut self.bound_bind_groups);
+        let mut vbs = core::mem::take(&mut self.bound_vertex_buffers);
+        let Some(raw) = self.raw.as_ref() else { return };
+        while bgs != 0 {
+            let slot = bgs.trailing_zeros();
+            bgs &= bgs - 1;
+            raw.set_bind_group(slot, None);
+        }
+        while vbs != 0 {
+            let slot = vbs.trailing_zeros();
+            vbs &= vbs - 1;
+            raw.set_vertex_buffer(slot, None, 0.0, 0.0);
+        }
+    }
+
+    pub(crate) fn report_bundle_error(&self, msg: String) {
+        if let Some(hub) = &self.error_hub {
+            hub.report_validation(msg);
+        }
+    }
+
     /// Transfers ownership into `'static` without cloning or leaking JS handles or `Rc` counts.
     #[must_use] pub fn forget_lifetime(mut self) -> WebGpuRenderPass<'static> {
         WebGpuRenderPass {
             raw: self.raw.take(),
             encoder_id: self.encoder_id,
             retained: self.retained.take(),
+            error_hub: self.error_hub.take(),
+            bundle_target: self.bundle_target,
+            has_pipeline: self.has_pipeline,
+            has_index_buffer: self.has_index_buffer,
+            bound_bind_groups: self.bound_bind_groups,
+            bound_vertex_buffers: self.bound_vertex_buffers,
             _marker: PhantomData,
         }
     }
 
-    pub fn set_pipeline(&mut self, pipeline: &WebGpuRenderPipeline) { self.raw().set_pipeline(pipeline.raw()); }
+    pub fn set_pipeline(&mut self, pipeline: &WebGpuRenderPipeline) {
+        self.has_pipeline = true;
+        self.raw().set_pipeline(pipeline.raw());
+    }
 
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
         let bg_opt = bind_group.into();
@@ -472,6 +544,10 @@ impl WebGpuRenderPass<'_> {
             if !buffers.is_empty() {
                 retain_slice_stamped(self.encoder_id, retained, buffers);
             }
+        }
+        if index < 32 {
+            let bit = 1u32 << index;
+            if bg_opt.is_some() { self.bound_bind_groups |= bit; } else { self.bound_bind_groups &= !bit; }
         }
         set_bind_group_raw(
             RawPass::Render(self.raw()),
@@ -483,6 +559,7 @@ impl WebGpuRenderPass<'_> {
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: WebGpuBufferSlice<'_>) {
         if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buffer_slice.buffer()); }
+        if slot < 32 { self.bound_vertex_buffers |= 1u32 << slot; }
         self.raw().set_vertex_buffer(
             slot, Some(buffer_slice.buffer().raw()), buffer_slice.offset() as f64, buffer_slice.byte_len() as f64,
         );
@@ -490,6 +567,7 @@ impl WebGpuRenderPass<'_> {
 
     pub fn set_index_buffer(&mut self, buffer_slice: WebGpuBufferSlice<'_>, index_format: IndexFormat) {
         if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buffer_slice.buffer()); }
+        self.has_index_buffer = true;
         with_atom(index_format_atom(index_format), |fmt| {
             self.raw().set_index_buffer(
                 buffer_slice.buffer().raw(),
@@ -500,16 +578,24 @@ impl WebGpuRenderPass<'_> {
         });
     }
 
-    pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) { self.raw().draw(vertices.end.saturating_sub(vertices.start), instances.end.saturating_sub(instances.start), vertices.start, instances.start); }
+    pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        if !self.check_draw("RenderPass::draw", false) { return; }
+        self.raw().draw(vertices.end.saturating_sub(vertices.start), instances.end.saturating_sub(instances.start), vertices.start, instances.start);
+    }
 
-    pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) { self.raw().draw_indexed(indices.end.saturating_sub(indices.start), instances.end.saturating_sub(instances.start), indices.start, base_vertex, instances.start); }
+    pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        if !self.check_draw("RenderPass::draw_indexed", true) { return; }
+        self.raw().draw_indexed(indices.end.saturating_sub(indices.start), instances.end.saturating_sub(instances.start), indices.start, base_vertex, instances.start);
+    }
 
     pub fn draw_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress) {
+        if !self.check_draw("RenderPass::draw_indirect", false) { return; }
         if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, indirect_buffer); }
         self.raw().draw_indirect(indirect_buffer.raw(), indirect_offset as f64);
     }
 
     pub fn draw_indexed_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress) {
+        if !self.check_draw("RenderPass::draw_indexed_indirect", true) { return; }
         if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, indirect_buffer); }
         self.raw().draw_indexed_indirect(indirect_buffer.raw(), indirect_offset as f64);
     }
@@ -599,7 +685,9 @@ impl WebGpuDevice {
         let queue = &self.inner.queue.inner;
         WebGpuCommandEncoder {
             id: next_encoder_identity(),
+            device_key: self.key(),
             raw,
+            error_hub: Arc::clone(&self.inner.error_hub),
             pending_maps: RefCell::new(Vec::new()),
             work_done: RefCell::new(Vec::new()),
             retained_buffers: Rc::new(RefCell::new(Some(queue.pop_retained_scratch()))),
