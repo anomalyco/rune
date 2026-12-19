@@ -54,23 +54,14 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
                         .scene
                         .presented(node.id)
                         .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4]));
-            let same_scroll_axis = node.scroll.is_some()
-                && match root_scroll_axes {
-                    Some(axes) => {
-                        (axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y())
-                    }
-                    None => true,
-                };
-            let root_certifiable_fade = j == root_idx
-                && crate::runtime::paint::retained::scroll_fade::is_certifiable_root_scroll_fade(
-                    node,
-                );
             let blocking_scroll_fade = node.scroll_edges.fade != 0.0
-                && !root_certifiable_fade
-                && (j == root_idx
-                    || node.scroll.is_none()
-                    || same_scroll_axis
-                    || node.scroll_edges.fade_style.has_blur());
+                && super::traits::has_blocking_scroll_fade(
+                    self,
+                    root_idx,
+                    j,
+                    root_scroll_axes,
+                    j > root_idx && node.scroll.is_some() && self.inner_scroller_active(node.id),
+                );
             if node.vis.has_surface()
                 || node.vis.slant != 0.0
                 || root_non_rect_clip

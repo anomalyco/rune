@@ -337,13 +337,27 @@ impl PaintRetainedCoreExt for RuntimeCore {
         }
         args.has_rounded_clip = eff_round.is_some();
 
+        let duplicate_id = self.paint.present.as_deref().is_some_and(|b| b.has_captured_id(spec.id));
+        let (close_memo, evicted_close_memo) = if passthrough::has_close_ineligible_memo(self, spec.id) {
+            let memo = self.close_ineligible_memo(spec.id, baked_offset, i);
+            (memo, memo.is_none() && !passthrough::has_close_ineligible_memo(self, spec.id))
+        } else {
+            (None, false)
+        };
+        if let Some((traits, reason)) = close_memo
+            && stationary_scrollport && baked.is_none() && !duplicate_id
+        {
+            let flags = fallback::traits::ensure_close_ineligible_memo_flags(self, spec.id, i);
+            if fallback::traits::can_skip_traits_for_close_memo(self, root_node, &spec, args, flags) {
+                self.ensure_present_bridge_inner(false).frame_captures.push(CapturedLayer::Fallback {
+                    id: spec.id, traits, reason, pose: passthrough::IDENTITY_FALLBACK_POSE, duplicate_id: false,
+                });
+                return;
+            }
+        }
+
         let (subtree_traits, has_pose_blocking_descendants) = self.detect_subtree_traits(i, args);
         let mut detected = spec.traits.union(subtree_traits);
-        let duplicate_id = self
-            .paint
-            .present
-            .as_deref()
-            .is_some_and(|b| b.has_captured_id(spec.id));
         if duplicate_id {
             detected = detected.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
         }
@@ -351,8 +365,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
             .first_unsupported()
             .or_else(|| baked.and_then(|b| b.reason_override));
         if self.try_passthrough_ineligible_scrollport_open(
-            i, &spec, baked_offset, stationary_scrollport, has_pose_blocking_descendants,
-            args.layer_depth, duplicate_id, detected, early_fallback, baked.is_some(),
+            i, &spec, stationary_scrollport, has_pose_blocking_descendants, args.layer_depth,
+            duplicate_id, detected, early_fallback, baked.is_some(), close_memo, evicted_close_memo,
         ) {
             return;
         }

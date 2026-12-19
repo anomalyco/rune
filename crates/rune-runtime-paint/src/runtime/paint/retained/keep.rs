@@ -23,8 +23,7 @@ use crate::runtime::RuntimeCore;
 
 /// `PaintRec::capture_slot` for ordinary base-stream nodes.
 #[doc(hidden)] pub const BASE_CAPTURE_SLOT: u8 = 0;
-/// Temporary `PaintRec::capture_slot` for nodes opened inside an in-progress eligible capture
-/// before `close_open_retained_capture` rebases their ranges.
+/// Temporary `PaintRec::capture_slot` for an in-progress eligible capture before rebasing.
 #[doc(hidden)] pub const ACTIVE_CAPTURE_SLOT: u8 = u8::MAX;
 /// Maximum number of retained layers tracked per frame by compact `u8` slot tags (`1..=254`).
 const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
@@ -44,6 +43,7 @@ const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
     #[doc(hidden)] pub half_span: [f32; 2],
     #[doc(hidden)] pub traits: crate::present::LayerTraits,
     #[doc(hidden)] pub reason: crate::present::FallbackReason,
+    #[doc(hidden)] pub flags: u8,
 }
 
 #[derive(Clone, Copy, Debug)]

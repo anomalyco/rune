@@ -58,6 +58,7 @@ use super::*;
     loops_active: bool,
     /// At least one growth stack is moving, growing, or sliding this frame (`place_growth_rows`).
     #[doc(hidden)] pub has_active_growth: bool,
+    pub(crate) growth_active: bool,
     /// Some node ran on a scaled clock (`El::time_scale`) at the last commit.
     time_scaled: bool,
     /// Motion has a cause (`Tx::unprompted`): a commit no input in this window caused mounts and
@@ -157,6 +158,7 @@ impl MotionState {
             anim_sources: 0,
             loops_active: false,
             has_active_growth: false,
+            growth_active: false,
             time_scaled: false,
             motion_needs_cause: false,
             has_secure_nodes: false,
@@ -649,20 +651,15 @@ impl MotionState {
         // A growth stack whose container left the window (a closed tab) goes, and its rows'
         // tracks with it, so neither holds their paths' ids. One still drawing its exit stays.
         if !self.stacks.is_empty() {
-            let grows = &mut self.grows;
+            let (before, grows) = (self.stacks.len(), &mut self.grows);
             self.stacks.retain(|id, stack| {
                 let keep = node_index.contains_key(id) || scene.contains(*id);
                 if !keep {
-                    for row in stack
-                        .order
-                        .iter()
-                        .filter(|row| !node_index.contains_key(row))
-                    {
-                        grows.remove(row);
-                    }
+                    for row in stack.order.iter().filter(|row| !node_index.contains_key(row)) { grows.remove(row); }
                 }
                 keep
             });
+            if self.stacks.len() != before { self.growth_active = !self.stacks.is_empty(); }
         }
         if !self.ride_dy.is_empty() {
             self.ride_dy.retain(|id, _| node_index.contains_key(id));

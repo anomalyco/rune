@@ -100,6 +100,7 @@ pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) 
             LayerTraits::SUPPORTED_2D,
             FallbackReason::StickyOverlap,
         );
+        super::super::fallback::traits::set_close_ineligible_memo_flags(rt, id, vp_idx);
         rt.record_close_memo_digest(id, memo_env, memo_digest);
         rt.record_chrome_memo_key(id, memo_key);
     }

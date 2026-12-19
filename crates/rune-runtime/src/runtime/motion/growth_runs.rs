@@ -162,6 +162,7 @@ impl tracks::MotionState {
                 if let (Some(_), Some(id)) = (eligible, id) { block.push(*id); }
             }
         }
+        self.mark_growth_active();
     }
 
     /// Steps a stack's blocks before its rows, and returns each active run row (which skips its

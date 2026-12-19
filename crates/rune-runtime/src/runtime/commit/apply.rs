@@ -87,10 +87,8 @@ impl RuntimeCore {
         // re-entering historical rows mount settled and don't replay streaming words.
         let culled_any = !self.commit.virtual_culled.is_empty();
         if culled_any {
-            scan::retire_virtual_culled(
-                &self.commit.virtual_culled, &self.tree.nodes, &self.tree.path_ids,
-                &mut self.scene, &mut self.motion.grows, &mut scratch.culled, tracing.then_some(&mut self.motion.landed),
-            );
+            scan::retire_virtual_culled(&self.commit.virtual_culled, &self.tree.nodes, &self.tree.path_ids, &mut self.scene, &mut self.motion.grows, &mut scratch.culled, tracing.then_some(&mut self.motion.landed));
+            self.motion.mark_growth_active();
         }
         // A path reused by a non-virtual element is no longer a virtual list; drop its stale
         // metadata before `apply` shifts child frames or skips spans against `v.before`.

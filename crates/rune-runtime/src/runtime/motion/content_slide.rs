@@ -129,6 +129,8 @@ impl tracks::MotionState {
         else { return dy };
         let Some(c) = nodes[row].parent() else { return dy };
         let (Some(stack), Some(g)) = (self.stacks.get_mut(&nodes[c].id), self.grows.get(&nodes[row].id)) else { return dy };
-        stack.slides.follow(id, nodes[row].id, g, dy)
+        let rem = stack.slides.follow(id, nodes[row].id, g, dy);
+        self.mark_growth_active();
+        rem
     }
 }

@@ -114,6 +114,7 @@ impl RuntimeCore {
         if cut <= 0.0 {
             return;
         }
+        let mut changed = false;
         for anc in std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent()) {
             if nodes[anc].scroll.is_some() && nodes[anc].scroll_axes.y() {
                 break;
@@ -121,6 +122,7 @@ impl RuntimeCore {
             if let Some(g_anc) = self.motion.grows.get_mut(&nodes[anc].id) {
                 if g_anc.shutting_fold() {
                     g_anc.cut_nested_above(cut);
+                    changed = true;
                 } else if nodes[anc].parent().is_some_and(|p| nodes[p].growth.is_some()) {
                     // Bottom-up `apply_growth_stacks` cuts inner folds before outer stacks run:
                     // subtract the offscreen cut from the enclosing row now so outer delegation
@@ -130,10 +132,12 @@ impl RuntimeCore {
                     if take > 0.0 {
                         g_anc.set_exact_h((g_anc.exact_h() - f64::from(take)).max(0.0));
                         g_anc.target = (f64::from(g_anc.target) - f64::from(take)).max(f64::from(new_h)) as f32;
+                        changed = true;
                     }
                 }
             }
         }
+        if changed { self.motion.mark_growth_active(); }
     }
 
     /// The scroll viewport around growth stack `c` of the commit's `nodes` steps `cut` points
@@ -168,9 +172,11 @@ impl RuntimeCore {
         let travel: f32 = held.iter().filter_map(|(id, _)| self.motion.grows.get(id)).map(|g| g.h - g.target).sum();
         if travel <= 1.0 || slack >= travel { return; }
         let share = 1.0 - slack.max(0.0) / travel;
+        let mut changed = false;
         for (id, _) in held {
-            if let Some(g) = self.motion.grows.get_mut(id) { g.give = Some(share); }
+            if let Some(g) = self.motion.grows.get_mut(id) { g.give = Some(share); changed = true; }
         }
+        if changed { self.motion.mark_growth_active(); }
     }
 
     /// Whether `header_path` belongs to a fold row currently shutting with `give_way`.
@@ -430,6 +436,7 @@ impl RuntimeCore {
         let consumed = if already_lifted { 0.0 } else { (g.target - g.h).max(0.0).min(spare) };
         g.ride_up_within(hdr_shown + below, sweep, spare);
         let lifts = g.has_lift();
+        self.motion.mark_growth_active();
         if lifts
             && !self.motion.fold_headers.contains_key(&nodes[j].id)
             && let Some((h, _)) = leading_hdr

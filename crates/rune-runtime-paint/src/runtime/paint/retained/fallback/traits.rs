@@ -12,6 +12,202 @@ use crate::runtime::paint::retained::virtual_window::{
     has_blocking_viewport_root_observer, has_non_visible_rows_observer,
 };
 
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    static DETECT_SUBTREE_TRAITS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn detect_subtree_traits_calls() -> u64 {
+    DETECT_SUBTREE_TRAITS_CALLS.with(std::cell::Cell::get)
+}
+
+/// Returns `true` when `rt.tree.nodes[j]` carries a `.scroll_edge_fade` / `.scroll_fade` that
+/// cannot be translated or composited on the retained `PoseOnly` fast path: uncertified root
+/// fades, non-scroll nodes, progressive-blur fades, fades inside a non-scroll retained layer, and
+/// actively scrolling same-axis inner scrollers. Stationary blur-free inner scrollers (orthogonal
+/// or same-axis) keep constant content-local fade edges during outer `PoseOnly` scrolling because
+/// wheel/touch targeting them fails with `ScrollChainHandoff`.
+#[inline]
+pub(super) fn has_blocking_scroll_fade(
+    rt: &RuntimeCore,
+    root_idx: usize,
+    j: usize,
+    root_scroll_axes: Option<crate::el::ScrollAxes>,
+    active_inner_scroller: bool,
+) -> bool {
+    let node = &rt.tree.nodes[j];
+    if node.scroll_edges.fade == 0.0 {
+        return false;
+    }
+    if j == root_idx {
+        return !crate::runtime::paint::retained::scroll_fade::is_certifiable_root_scroll_fade(
+            node,
+        );
+    }
+    if node.scroll.is_none() || node.scroll_edges.fade_style.has_blur() {
+        return true;
+    }
+    match root_scroll_axes {
+        Some(axes) => {
+            active_inner_scroller
+                && ((axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y()))
+        }
+        None => true,
+    }
+}
+
+pub(in crate::runtime::paint::retained) const MEMO_FLAG_HAS_INNER_SCROLL_FADE: u8 = 1 << 0;
+pub(in crate::runtime::paint::retained) const MEMO_FLAG_HAS_LIVE_3D: u8 = 1 << 1;
+pub(in crate::runtime::paint::retained) const MEMO_FLAG_UNSCANNED: u8 = 1 << 2;
+
+/// Scans `root_idx`'s subtree for features whose `detect_subtree_traits` outcome can change
+/// without bumping `nodes_gen` or `close_ineligible_memo_env`:
+/// - `MEMO_FLAG_HAS_INNER_SCROLL_FADE`: a blur-free same-axis descendant scrollport with
+///   `scroll_edges.fade != 0.0` (flips from allowed to `NonRectangularClip` once active).
+/// - `MEMO_FLAG_HAS_LIVE_3D`: any node with a `Property::RotateX` / `Property::RotateY` live
+///   binding, an active/delayed `P_ROTATE_X` / `P_ROTATE_Y` track, or `has_presented_3d`.
+pub(in crate::runtime::paint::retained) fn scan_close_ineligible_memo_flags(
+    rt: &RuntimeCore,
+    root_idx: usize,
+) -> u8 {
+    let n_nodes = rt.tree.nodes.len();
+    let Some(root) = rt.tree.nodes.get(root_idx) else {
+        return 0;
+    };
+    let root_scroll_axes = root.scroll.map(|_| root.scroll_axes);
+    let store = rt.scene.store();
+    let active_scene = store.active_len() > 0;
+    let mut flags = 0u8;
+    for j in root_idx..n_nodes {
+        let node = &rt.tree.nodes[j];
+        if j > root_idx && node.parent().is_none_or(|p| p < root_idx) {
+            break;
+        }
+        if (flags & MEMO_FLAG_HAS_INNER_SCROLL_FADE) == 0
+            && j > root_idx
+            && node.scroll.is_some()
+            && node.scroll_edges.fade != 0.0
+            && !node.scroll_edges.fade_style.has_blur()
+            && let Some(axes) = root_scroll_axes
+            && ((axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y()))
+        {
+            flags |= MEMO_FLAG_HAS_INNER_SCROLL_FADE;
+        }
+        if (flags & MEMO_FLAG_HAS_LIVE_3D) == 0 {
+            let has_live_3d = node.cold.get().is_some_and(|c| {
+                c.live.iter().any(|b| {
+                    matches!(
+                        b.property,
+                        crate::live::Property::RotateX | crate::live::Property::RotateY
+                    )
+                })
+            });
+            let has_anim_3d = active_scene
+                && (store.is_animating(node.id, crate::runtime::motion::props::P_ROTATE_X)
+                    || store.is_animating(node.id, crate::runtime::motion::props::P_ROTATE_Y));
+            if has_live_3d || has_anim_3d || crate::runtime::has_presented_3d(&rt.scene, node) {
+                flags |= MEMO_FLAG_HAS_LIVE_3D;
+            }
+        }
+        if flags == (MEMO_FLAG_HAS_INNER_SCROLL_FADE | MEMO_FLAG_HAS_LIVE_3D) {
+            break;
+        }
+    }
+    flags
+}
+
+/// Populates `CloseIneligibleMemo::flags` for `id` by scanning `node_index`'s subtree.
+#[inline]
+pub(in crate::runtime::paint::retained) fn set_close_ineligible_memo_flags(
+    rt: &mut RuntimeCore,
+    id: crate::present::RetainedLayerId,
+    node_index: usize,
+) {
+    let flags = scan_close_ineligible_memo_flags(rt, node_index);
+    for slot in &mut rt.paint.keep.or_insert().retained.close_ineligible {
+        if let Some(m) = slot
+            && m.id == id
+        {
+            m.flags = flags;
+        }
+    }
+}
+
+/// Returns cached `CloseIneligibleMemo::flags` for `id`, scanning `node_index` once if the slot is
+/// still marked `MEMO_FLAG_UNSCANNED` (e.g. after a `nodes_gen` digest refresh or a direct
+/// `record_close_ineligible_memo` call).
+#[inline]
+pub(in crate::runtime::paint::retained) fn ensure_close_ineligible_memo_flags(
+    rt: &mut RuntimeCore,
+    id: crate::present::RetainedLayerId,
+    node_index: usize,
+) -> u8 {
+    let cur = rt
+        .paint
+        .keep
+        .get()
+        .and_then(|k| k.retained.close_ineligible.iter().flatten().find(|m| m.id == id))
+        .map_or(MEMO_FLAG_UNSCANNED, |m| m.flags);
+    if (cur & MEMO_FLAG_UNSCANNED) == 0 {
+        return cur;
+    }
+    let flags = scan_close_ineligible_memo_flags(rt, node_index);
+    for slot in &mut rt.paint.keep.or_insert().retained.close_ineligible {
+        if let Some(m) = slot
+            && m.id == id
+        {
+            m.flags = flags;
+        }
+    }
+    flags
+}
+
+/// Returns `true` when a stationary, non-baked, non-duplicate scrollport's open-time `args`,
+/// `spec`, presenter state, root mask feather, and cached `memo_flags` carry no unsupported trait
+/// that could override a cached `close_ineligible_memo` fallback without bumping `nodes_gen` or
+/// `close_ineligible_memo_env`.
+#[inline]
+pub(in crate::runtime::paint::retained) fn can_skip_traits_for_close_memo(
+    rt: &RuntimeCore,
+    vp_id: NodeId,
+    spec: &crate::present::RetainedLayerSpec,
+    args: RetainedOpenArgs,
+    memo_flags: u8,
+) -> bool {
+    if (memo_flags & (MEMO_FLAG_HAS_LIVE_3D | MEMO_FLAG_UNSCANNED)) != 0
+        || spec.traits.first_unsupported().is_some()
+        || args.blur > 0.0
+        || !args.blur.is_finite()
+        || args.has_rounded_clip
+        || args.fade != [0.0; 4]
+        || args.is_turned
+        || args.in_cache
+        || args.lifted
+        || rt.edit.app_ime_composing()
+        || rt
+            .scene
+            .presented(vp_id)
+            .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4])
+        || !rt.retained_presenter_scroll_idle(spec)
+        || rt
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.fallback_pose_for(spec).scroll_delta != rune_motion::Vec2::ZERO)
+    {
+        return false;
+    }
+    if (memo_flags & MEMO_FLAG_HAS_INNER_SCROLL_FADE) != 0
+        && (rt.pointer.touch_scroll().is_some_and(|t| t.id() != vp_id)
+            || rt.scroll.scrolls.keys().any(|&id| id != vp_id && rt.inner_scroller_active(id)))
+    {
+        return false;
+    }
+    true
+}
+
 impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
     /// Scans the subtree rooted at `root_idx` in a single pass for static/runtime Phase 1
     /// exclusion traits and pose-only-blocking descendants (observers, focused text inputs/carets,
@@ -21,6 +217,8 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
         root_idx: usize,
         args: RetainedOpenArgs,
     ) -> (LayerTraits, bool) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        DETECT_SUBTREE_TRAITS_CALLS.with(|c| c.set(c.get().wrapping_add(1)));
         let mut traits = LayerTraits::SUPPORTED_2D;
         let mut pose_blocked = self.has_anchored_overlay_in_subtree(root_idx);
         let mut clamped_sticky_count = 0usize;
@@ -51,10 +249,12 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
         let app_ime = self.edit.app_ime_composing();
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
+            let node = &self.tree.nodes[j];
+            if j > root_idx && node.parent().is_none_or(|p| p < root_idx) {
                 break;
             }
-            let node = &self.tree.nodes[j];
+            let active_inner_scroller =
+                j > root_idx && node.scroll.is_some() && self.inner_scroller_active(node.id);
             if node.vis.has_surface() {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
             }
@@ -69,26 +269,13 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                         .scene
                         .presented(node.id)
                         .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4]));
-            let same_scroll_axis = node.scroll.is_some()
-                && match root_scroll_axes {
-                    Some(axes) => {
-                        (axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y())
-                    }
-                    None => true,
-                };
-            // Allow orthogonal content-local scroll-edge fades on inner scrollers (e.g. horizontal
-            // `.scroll_x().scroll_edge_fade(...)` Markdown code blocks and tables inside a vertical
-            // retained layer): their horizontal fade edges translate cleanly with vertical `PoseOnly`.
-            let root_certifiable_fade = j == root_idx
-                && crate::runtime::paint::retained::scroll_fade::is_certifiable_root_scroll_fade(
-                    node,
-                );
-            let blocking_scroll_fade = node.scroll_edges.fade != 0.0
-                && !root_certifiable_fade
-                && (j == root_idx
-                    || node.scroll.is_none()
-                    || same_scroll_axis
-                    || node.scroll_edges.fade_style.has_blur());
+            let blocking_scroll_fade = has_blocking_scroll_fade(
+                self,
+                root_idx,
+                j,
+                root_scroll_axes,
+                active_inner_scroller,
+            );
             if root_non_rect_clip || !node.vis.cutouts.is_empty() || blocking_scroll_fade {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
@@ -165,7 +352,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                     }
                 }
             }
-            if j > root_idx && node.scroll.is_some() && self.inner_scroller_active(node.id) {
+            if active_inner_scroller {
                 pose_blocked = true;
             }
             if allowed_vlist_idx.is_some() && j > root_idx && self.is_exiting(node.id) {
@@ -481,7 +668,7 @@ fn inner_scroll_chrome_animating(rt: &RuntimeCore, viewport_idx: usize) -> bool 
     let n_nodes = rt.tree.nodes.len();
     let store = rt.scene.store();
     let mut s = outer_idx + 1;
-    while s < n_nodes && rt.is_descendant_of(s, outer_idx) {
+    while s < n_nodes && rt.tree.nodes[s].parent().is_some_and(|p| p >= outer_idx) {
         let end = (rt.tree.subtree_end(s) + 1).min(n_nodes);
         if matches!(
             rt.tree.nodes[s].key.as_deref(),
