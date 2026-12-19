@@ -24,6 +24,8 @@ pub mod web;
 pub(crate) mod web_history;
 #[path = "platform/web_math/service_worker.rs"]
 pub mod web_sw;
+#[path = "platform/web_math/wasm_worker.rs"]
+pub(crate) mod wasm_worker;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod web_math;
 #[cfg(all(test, not(target_os = "windows")))]

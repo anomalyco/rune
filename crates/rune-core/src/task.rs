@@ -138,7 +138,14 @@ mod web;
 mod queue;
 pub use queue::{Queue, queue};
 mod reply;
-pub use reply::{Reply, ReplyError, spawn_reply};
+pub use reply::{Reply, ReplyError, ReplySender, reply_channel, spawn_reply};
+
+/// Returns `true` when [`spawn`] and [`serve`] run on background OS threads rather than sharing
+/// the UI thread (`true` on native targets, `false` on `wasm32-unknown-unknown`).
+#[inline]
+pub const fn runs_off_thread() -> bool {
+    !cfg!(all(target_arch = "wasm32", target_os = "unknown"))
+}
 
 /// Sets an explicit idle-worker floor for the shared native task pool
 /// (`App::task_pool_keep_threads`), overriding the default policy (up to 2 warm workers that
