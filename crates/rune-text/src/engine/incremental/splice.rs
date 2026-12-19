@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::super::shaped::{
     L1Class, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, LogicalItem, ShapedCluster, ShapedFace,
-    ShapedParagraph, ShapedParagraphBuilder, ShapedRun,
+    ShapedParagraph, ShapedParagraphBuilder, ShapedRare, ShapedRun,
 };
 use super::super::unicode::Whitespace;
 use super::super::FontMetrics;
@@ -403,17 +403,18 @@ pub(super) fn splice_shaped_paragraph(
     let mid_cluster_delta = left_seam as isize - win_left_seam as isize;
     let cluster_delta = total_clusters as isize - old.clusters.len() as isize;
 
+    let old_large_glyph_lens = old.large_cluster_glyph_lens();
     let old_prefix_glyph_end = prefix_glyph_end(
         &old.runs,
         &old.clusters,
-        &old.large_cluster_glyph_lens,
+        old_large_glyph_lens,
         old.glyphs.len(),
         left_seam,
     );
     let old_suffix_glyph_start = suffix_glyph_start(
         &old.runs,
         &old.clusters,
-        &old.large_cluster_glyph_lens,
+        old_large_glyph_lens,
         old.glyphs.len(),
         old_right_seam,
     );
@@ -622,20 +623,21 @@ pub(super) fn splice_shaped_paragraph(
     }
 
     // 5. Splice cluster_style_indices (empty if old had none).
-    let cluster_style_indices: Vec<u32> = if old.cluster_style_indices.is_empty() {
+    let old_csi = old.cluster_style_indices();
+    let cluster_style_indices: Vec<u32> = if old_csi.is_empty() {
         Vec::new()
     } else {
         let mut csi = Vec::with_capacity(total_clusters);
-        csi.extend_from_slice(&old.cluster_style_indices[..left_seam]);
+        csi.extend_from_slice(&old_csi[..left_seam]);
         csi.resize(left_seam + mid_clusters_len, default_style_idx);
-        csi.extend_from_slice(&old.cluster_style_indices[old_right_seam..]);
+        csi.extend_from_slice(&old_csi[old_right_seam..]);
         csi
     };
 
     // 6. Splice sparse sorted tables (`ligature_advances`, `large_cluster_byte_lens`,
     //    `large_cluster_glyph_lens`, `l1_resettable_clusters`).
     let ligature_advances = splice_pair_table(
-        &old.ligature_advances,
+        old.ligature_advances(),
         &win.ligature_advances,
         left_seam as u32,
         old_right_seam as u32,
@@ -645,7 +647,7 @@ pub(super) fn splice_shaped_paragraph(
         cluster_delta,
     )?;
     let large_cluster_byte_lens = splice_pair_table(
-        &old.large_cluster_byte_lens,
+        old.large_cluster_byte_lens(),
         &win.large_cluster_byte_lens,
         left_seam as u32,
         old_right_seam as u32,
@@ -655,7 +657,7 @@ pub(super) fn splice_shaped_paragraph(
         cluster_delta,
     )?;
     let large_cluster_glyph_lens = splice_pair_table(
-        &old.large_cluster_glyph_lens,
+        old_large_glyph_lens,
         &win.large_cluster_glyph_lens,
         left_seam as u32,
         old_right_seam as u32,
@@ -665,7 +667,7 @@ pub(super) fn splice_shaped_paragraph(
         cluster_delta,
     )?;
     let l1_resettable_clusters = splice_l1_table(
-        &old.l1_resettable_clusters,
+        old.l1_resettable_clusters(),
         &win.l1_resettable_clusters,
         left_seam as u32,
         old_right_seam as u32,
@@ -706,16 +708,19 @@ pub(super) fn splice_shaped_paragraph(
         span_flags: old.span_flags.clone(),
         style_span_ids: old.style_span_ids.clone(),
         run_style_indices: emitter.run_style_indices,
-        cluster_style_indices,
-        ligature_advances,
-        large_cluster_byte_lens,
-        large_cluster_glyph_lens,
-        large_run_coords: emitter.large_run_coords,
         para_base_levels: Vec::new(),
-        l1_resettable_clusters,
         isolate_events: Vec::new(),
         inline_boxes: Vec::new(),
         logical_items,
+        rare: ShapedRare {
+            cluster_style_indices,
+            ligature_advances,
+            large_cluster_byte_lens,
+            large_cluster_glyph_lens,
+            large_run_coords: emitter.large_run_coords,
+            l1_resettable_clusters,
+        }
+        .into_non_empty_box(),
     });
 
     Some((shaped, run_delta, cluster_delta, window_has_notdef))

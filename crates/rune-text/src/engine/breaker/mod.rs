@@ -488,7 +488,7 @@ impl<'a> LineSink<'a> {
                 }
                 PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } => {
                     let run = &self.shaped.runs[run_idx as usize];
-                    if !run.has_multi_span() || self.shaped.cluster_style_indices.is_empty() {
+                    if !run.has_multi_span() || self.shaped.cluster_style_indices().is_empty() {
                         let adv = if can_reuse_line_x
                             && intact_atom_boundaries(self.shaped, cluster_start, cluster_end)
                         {

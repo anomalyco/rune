@@ -219,9 +219,8 @@ impl Shaper {
             reset_window_builder(&mut builder, text_len, base_level, quantize);
         }
         self.window_builder = Some(builder);
-        if grew || self.retained_bytes() != self.last_reported_bytes {
-            self.sync_retained_bytes();
-        }
+        let _ = grew;
+        self.sync_retained_bytes();
         if !ok {
             return None;
         }
@@ -405,6 +404,7 @@ impl Shaper {
                 &self.features_scratch,
             )
         }) else {
+            self.sync_retained_bytes();
             return AsciiCert::Rejected;
         };
         let buffer = self.buffer.take().unwrap_or_default();

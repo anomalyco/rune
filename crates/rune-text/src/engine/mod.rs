@@ -43,7 +43,8 @@ pub use views::{
     VisualClusterItem,
 };
 pub use shaped::{
-    Glyph, LogicalItem, ShapedCluster, ShapedFace, ShapedInlineBox, ShapedParagraph, ShapedRun,
+    Glyph, LogicalItem, ShapedCluster, ShapedFace, ShapedInlineBox, ShapedParagraph, ShapedRare,
+    ShapedRun,
 };
 pub use shaper::Shaper;
 pub use spans::{SpanInput, SpanStyleMetrics, StyleRun};

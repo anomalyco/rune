@@ -623,7 +623,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
     );
     let fi_runs: Vec<_> = fi_shaped.runs.iter().map(|r| r.byte_range()).collect();
     assert_eq!(fi_runs, vec![0..1, 1..2]);
-    assert!(fi_shaped.ligature_advances.is_empty());
+    assert!(fi_shaped.ligature_advances().is_empty());
     assert!(fi_shaped.clusters.iter().all(|c| !c.is_ligature_cont()));
     assert_eq!(
         fi_shaped.inline_boxes.iter().map(|b| (b.inline_box.id, b.inline_box.index)).collect::<Vec<_>>(),

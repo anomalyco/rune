@@ -194,7 +194,7 @@ fn single_ltr_run_flags(
         || shaped.logical_items.len() != 1
         || shaped.runs.len() != 1
         || !matches!(shaped.logical_items[0], LogicalItem::TextRun(0))
-        || !shaped.cluster_style_indices.is_empty()
+        || !shaped.cluster_style_indices().is_empty()
     {
         return None;
     }

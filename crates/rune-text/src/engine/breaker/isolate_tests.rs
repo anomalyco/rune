@@ -12,7 +12,7 @@ use super::super::super::analyze::LineBreakConfig;
 use super::super::super::bidi::reorder_visual;
 use super::super::super::shaped::{
     L1Class, LogicalItem, RUN_FLAG_HAS_MULTI_SPAN, ShapedCluster, ShapedFace, ShapedInlineBox,
-    ShapedParagraph, ShapedRun,
+    ShapedParagraph, ShapedRare, ShapedRun,
 };
 use super::super::super::spans::{SPAN_FLAG_TEXT_WRAP, SpanInput, SpanStyleMetrics};
 use super::super::super::unicode::Whitespace;
@@ -548,16 +548,12 @@ fn synthetic_shaped(
         span_flags: vec![SPAN_FLAG_TEXT_WRAP; span_count],
         style_span_ids: (0..span_count as u32).collect(),
         run_style_indices: vec![0; run_count],
-        cluster_style_indices,
-        ligature_advances,
-        large_cluster_byte_lens: Vec::new(),
-        large_cluster_glyph_lens: Vec::new(),
-        large_run_coords: Vec::new(),
         para_base_levels: Vec::new(),
-        l1_resettable_clusters: Vec::new(),
         isolate_events: Vec::new(),
         inline_boxes,
         logical_items,
+        rare: ShapedRare { cluster_style_indices, ligature_advances, ..ShapedRare::default() }
+            .into_non_empty_box(),
     })
 }
 

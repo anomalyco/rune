@@ -95,7 +95,11 @@ impl AsciiFallbackFace {
             return Some(cached);
         }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
-        table.exact_masks(&font_ref, &self.features)
+        let out = table.exact_masks(&font_ref, &self.features);
+        if out.is_some() {
+            crate::engine::shaper::note_ascii_exact_masks_init();
+        }
+        out
     }
 
     pub(super) fn build_latin1(
