@@ -6,8 +6,9 @@ license.workspace = true
 description = "Zero-dependency, pure-Rust #![no_std] FIPS 180-4 SHA-256 and SHA-512, RFC 2104 HMAC, RFC 5869 HKDF, and constant-time equality."
 
 [features]
-default = ["alloc"]
+default = ["alloc", "std"]
 alloc = []
+std = []
 
 [dependencies]
 

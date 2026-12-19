@@ -1,5 +1,7 @@
 //! RFC 2104 HMAC (SHA-256 and SHA-512) and RFC 5869 HKDF extract/expand.
 
+#![forbid(unsafe_code)]
+
 use core::error::Error;
 use core::fmt;
 

@@ -1,9 +1,12 @@
-//! Zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` SHA-2 cryptographic primitives.
+//! Zero-dependency, `#![no_std]` SHA-2 cryptographic primitives.
 //!
 //! # Provided primitives
 //!
 //! - **FIPS 180-4 SHA-256** ([`Sha256`], [`sha256`]): incremental and one-shot 256-bit hashing
-//!   with a 64-byte block size and `u64` bit-length counter.
+//!   with a 64-byte block size and `u64` bit-length counter. Automatically accelerates block
+//!   compression with `x86_64` SHA-NI or `aarch64` SHA2 when statically enabled via target
+//!   features or detected at runtime under the `std` feature, falling back to the portable scalar
+//!   implementation otherwise (including `wasm32` and `core`-only `no_std` builds).
 //! - **FIPS 180-4 SHA-512** ([`Sha512`], [`sha512`]): incremental and one-shot 512-bit hashing
 //!   with a 128-byte block size and `u128` bit-length counter.
 //! - **RFC 2104 HMAC** ([`HmacSha256`], [`HmacSha512`], [`hmac_sha256`], [`hmac_sha512`]): keyed
@@ -16,17 +19,24 @@
 //!   [`hex_lower_64`], [`hex_lower_into`], plus `hex_lower` when the default `alloc` feature is
 //!   enabled).
 //!
-//! Disabling default features (`default-features = false`) drops `alloc` completely for `core`-only
-//! targets. All hasher and HMAC `Debug` implementations redact internal state. Retained
-//! compression state, buffered blocks, and temporary key blocks receive best-effort zeroing on
-//! `reset` and `Drop` via `fill(0)` + `core::hint::black_box` + `compiler_fence` under
-//! `#![forbid(unsafe_code)]`.
+//! Disabling default features (`default-features = false`) drops `alloc` and `std` completely for
+//! `core`-only targets. All hasher and HMAC `Debug` implementations redact internal state.
+//! Retained compression state, buffered blocks, and temporary key blocks receive best-effort
+//! zeroing on `reset` and `Drop` via `fill(0)` + `core::hint::black_box` + `compiler_fence`.
+//!
+//! # Safety
+//!
+//! The crate enforces `#![deny(unsafe_code)]`; `ct`, `hmac`, and `sha512` enforce
+//! `#![forbid(unsafe_code)]`, and the only `unsafe` code is isolated to the optional `x86_64`
+//! SHA-NI and `aarch64` SHA2 block-compression kernels inside `sha256`.
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
 
 mod ct;
 mod hmac;
