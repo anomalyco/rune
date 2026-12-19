@@ -118,14 +118,22 @@ impl RuntimeCore {
         if self.cancel_long_press_drag_with(escaped) { return true; }
         if self.cancel_mouse_scroll_drag().is_some() { return true; }
         if self.edit.text_drag.cancel() {
-            self.edit.input_click.clear();
-            self.drop_press();
+            self.finish_cancelled_text_drag();
             return true;
         }
         if self.cancel_drag_at_with(self.pointer.pos, escaped) { return true; }
         if !self.edit.selectable.phase.dragging() || self.edit.input_click.captured() { return false; }
         self.drop_press();
         true
+    }
+
+    /// Clears input/selection click state and releases any held press after `TextDragState`
+    /// cancels outside `release`, so a later button release cannot fire an ancestor `on_press`.
+    #[inline]
+    #[doc(hidden)] pub fn finish_cancelled_text_drag(&mut self) {
+        self.edit.input_click.clear();
+        self.edit.selectable.presses.clear();
+        self.drop_press();
     }
 
     /// Lets go of the held press without a click: a cancel, a drag-out taking the pointer, a

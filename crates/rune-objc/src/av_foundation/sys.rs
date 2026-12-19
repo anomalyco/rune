@@ -156,6 +156,11 @@ define_objc_type! {
 }
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 define_objc_type! {
+    /// Opaque `AVCaptureDeviceDiscoverySession` instance (macOS 10.15+ / iOS 10.0+).
+    pub struct AVCaptureDeviceDiscoverySession;
+}
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+define_objc_type! {
     /// Opaque `AVAudioRecorder` instance (macOS / iOS).
     pub struct AVAudioRecorder;
 }
@@ -197,6 +202,8 @@ impl_objc_deref!(AVPlayerItem => NSObject);
 impl_objc_deref!(AVPlayerItemOutput => NSObject);
 #[cfg(all(feature = "foundation", any(target_os = "macos", target_os = "ios")))]
 impl_objc_deref!(AVCaptureDevice => NSObject);
+#[cfg(all(feature = "foundation", any(target_os = "macos", target_os = "ios")))]
+impl_objc_deref!(AVCaptureDeviceDiscoverySession => NSObject);
 #[cfg(all(feature = "foundation", any(target_os = "macos", target_os = "ios")))]
 impl_objc_deref!(AVAudioRecorder => NSObject);
 #[cfg(all(feature = "foundation", target_os = "ios"))]

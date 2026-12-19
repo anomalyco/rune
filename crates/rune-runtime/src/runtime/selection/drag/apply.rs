@@ -125,6 +125,26 @@ impl RuntimeCore {
         drop: TextDragDrop,
         tx: &mut Tx,
     ) -> bool {
+        if let Some(plain) = drop.plain_text {
+            if plain.is_empty() {
+                return false;
+            }
+            let Some(ti) = self.node_index(&drop.target_path) else {
+                return false;
+            };
+            if !self.can_drop_text_into_input(ti) {
+                return false;
+            }
+            self.set_focus(app, Some(drop.target_path.clone()), false);
+            self.finish_ime_before_edit(app, tx);
+            let dst = drop.drop_offset;
+            return self.edit_input_at_path(
+                app,
+                &drop.target_path,
+                |target_edit| target_edit.insert_text_at(dst, &plain),
+                tx,
+            );
+        }
         if drop.source_path == drop.target_path {
             if drop.source_read_only {
                 return false;

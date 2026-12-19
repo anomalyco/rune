@@ -1,163 +1,22 @@
-//! Text selection drag-and-drop for `text_input`: dragging selected text within the same field
-//! (move or copy via `Alt` on macOS / `Ctrl` on Windows & Linux), dragging into another editable
-//! text field, handing off to OS `drag_out` (`DragItem::text`) when leaving the window, and
-//! inserting external text drags at the hovered caret offset.
+//! Text selection drag-and-drop for `text_input` and read-only selectable text (`El::selectable` /
+//! `El::selection_group`): dragging selected text within the same editable field (move or copy via
+//! `Alt` on macOS / `Ctrl` on Windows & Linux), dragging into another editable text field,
+//! copy-only dragging of read-only selectable text, handing off to OS `drag_out`
+//! (`DragItem::text`) when leaving the window, and inserting external text drags at the hovered
+//! caret offset.
 
 #![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 
 #[doc(hidden)] pub mod apply;
+mod selectable;
+mod state;
+
+#[doc(hidden)] pub use state::{DropCaret, TextDragDrop, TextDragState};
+use state::{ActiveSource, PendingOsMove, PendingSource, TextDragPhase};
 
 use super::click::{hit, unit_at};
 use super::selectable::Unit;
 use super::*;
-
-/// Live drop-caret location shown over a target `text_input` during an in-window text selection
-/// drag or an external OS text drag.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)] pub struct DropCaret {
-    #[doc(hidden)] pub path: String,
-    #[doc(hidden)] pub byte: usize,
-    #[doc(hidden)] pub side: crate::text::Affinity,
-}
-
-/// Boxed payload for [`Action::TextDrag`]: commits an in-window text selection drop on the next
-/// frame's action pass.
-#[doc(hidden)] pub struct TextDragDrop {
-    #[doc(hidden)] pub source_path: String,
-    #[doc(hidden)] pub target_path: String,
-    #[doc(hidden)] pub source_range: (usize, usize),
-    #[doc(hidden)] pub drop_offset: usize,
-    #[doc(hidden)] pub copy: bool,
-    #[doc(hidden)] pub source_read_only: bool,
-}
-
-/// Source range remembered across an OS `drag_out` handoff from a non-read-only text field so
-/// [`DragOutcome::Moved`](crate::DragOutcome::Moved) removes the moved selection cleanly.
-struct PendingOsMove {
-    #[doc(hidden)] pub path: String,
-    range: (usize, usize),
-    plain: String,
-}
-
-#[derive(Default)]
-enum TextDragPhase {
-    #[default]
-    Idle,
-    /// Primary press landed inside an existing non-empty selection; waiting for pointer travel
-    /// past `threshold` to start dragging, or release to collapse the caret as a plain click.
-    Pending {
-        source_path: String,
-        down: (f32, f32),
-        threshold: f32,
-        direct: bool,
-        read_only: bool,
-        selection: (usize, usize),
-    },
-    /// Active in-window text selection drag past `threshold`.
-    Active {
-        source_path: String,
-        read_only: bool,
-        selection: (usize, usize),
-        target: Option<DropCaret>,
-        outside_attempted: bool,
-    },
-}
-
-/// Per-runtime state for in-window text selection drags and external text-drop carets.
-#[derive(Default)]
-#[doc(hidden)] pub struct TextDragState {
-    phase: TextDragPhase,
-    /// Live drop-caret tracked while an external OS text drag hovers an editable `text_input`.
-    external_caret: Option<DropCaret>,
-    /// Source metadata for an in-flight OS `drag_out` started from a writable text field.
-    pending_os_move: Option<PendingOsMove>,
-}
-
-impl TextDragState {
-    #[inline]
-    #[doc(hidden)] pub fn is_active(&self) -> bool {
-        matches!(self.phase, TextDragPhase::Active { .. })
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn is_engaged(&self) -> bool {
-        !matches!(self.phase, TextDragPhase::Idle)
-    }
-
-    /// The live drop-caret currently displayed (from either an active in-window text selection
-    /// drag or a hovering external OS text drag).
-    #[inline]
-    #[doc(hidden)] pub fn drop_caret(&self) -> Option<&DropCaret> {
-        match &self.phase {
-            TextDragPhase::Active { target, .. } => target.as_ref(),
-            _ => self.external_caret.as_ref(),
-        }
-    }
-
-    /// Returns `(byte, affinity)` if `path` currently shows a live drop-caret.
-    #[inline]
-    #[doc(hidden)] pub fn drop_caret_for(&self, path: &str) -> Option<(usize, crate::text::Affinity)> {
-        let caret = self.drop_caret()?;
-        (caret.path == path).then_some((caret.byte, caret.side))
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn set_external_caret(&mut self, caret: Option<DropCaret>) {
-        self.external_caret = caret;
-    }
-
-    #[inline]
-    fn source_path(&self) -> Option<&str> {
-        match &self.phase {
-            TextDragPhase::Pending { source_path, .. } | TextDragPhase::Active { source_path, .. } => {
-                Some(source_path.as_str())
-            }
-            TextDragPhase::Idle => None,
-        }
-    }
-
-    fn arm(
-        &mut self,
-        source_path: String,
-        down: (f32, f32),
-        threshold: f32,
-        direct: bool,
-        read_only: bool,
-        selection: (usize, usize),
-    ) {
-        self.phase = TextDragPhase::Pending {
-            source_path,
-            down,
-            threshold,
-            direct,
-            read_only,
-            selection,
-        };
-    }
-
-    /// Cancels any pending or active in-window text drag. Returns `true` if one was active or
-    /// pending.
-    #[doc(hidden)] pub fn cancel(&mut self) -> bool {
-        let was = self.is_engaged();
-        self.phase = TextDragPhase::Idle;
-        was
-    }
-
-    /// Cancels any pending or active drag if focus moved away from its source field.
-    #[doc(hidden)] pub fn on_focus_change(&mut self, focused: Option<&str>) {
-        if self.source_path().is_some_and(|p| Some(p) != focused) {
-            self.phase = TextDragPhase::Idle;
-        }
-    }
-
-    fn take_os_move(&mut self, path: &str) -> Option<PendingOsMove> {
-        if self.pending_os_move.as_ref().is_some_and(|p| p.path == path) {
-            self.pending_os_move.take()
-        } else {
-            None
-        }
-    }
-}
 
 impl RuntimeCore {
     /// Whether the platform copy-drag modifier is currently held (`Alt` on macOS, `Ctrl` on
@@ -184,18 +43,23 @@ impl RuntimeCore {
             && !self.is_node_read_only(i)
     }
 
-    /// Whether node `i` is a live, allowed, non-secure `text_input` with selection drag enabled.
+    /// Whether node `i` is a live, allowed, non-secure `text_input` or read-only selectable text
+    /// node with selection drag enabled.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn can_drag_selection_out(&self, i: usize) -> bool {
         if !self.pointer.text_drag_and_drop { return false; }
         let Some(n) = self.tree.nodes.get(i) else { return false };
-        let Some(inp) = n.input.as_deref() else { return false };
-        inp.drag_selection
-            && !self.subtree_exiting(i)
-            && self.allowed(i)
-            && !self.node_disabled(i)
-            && !inp.edit.is_secure()
-            && !self.tree.node_is_secure(i)
+        if self.subtree_exiting(i)
+            || !self.allowed(i)
+            || self.node_disabled(i)
+            || self.tree.node_is_secure(i)
+        {
+            return false;
+        }
+        match n.input.as_deref() {
+            Some(inp) => inp.drag_selection && !inp.edit.is_secure(),
+            None => self.is_selectable(i) && n.text().is_some_and(|t| !t.cold.no_drag_selection),
+        }
     }
 
     /// Returns the non-empty primary selection `(a, b)` of focused non-secure `text_input` node `ji`
@@ -287,15 +151,13 @@ impl RuntimeCore {
     }
 
     /// Resolves the live drop-caret target under window point `(x, y)` for an active in-window
-    /// text selection drag originating from `source_path` / `source_sel`. Returns `None` when
-    /// hovering outside any editable field, over a read-only/disabled field, or back inside
-    /// `source_sel` of `source_path`.
+    /// text selection drag. Returns `None` when hovering outside any editable field, over a
+    /// read-only/disabled field, or back inside `own_input`'s selected range.
     fn text_drag_drop_target_at(
         &mut self,
         x: f32,
         y: f32,
-        source_path: &str,
-        source_sel: (usize, usize),
+        own_input: Option<(&str, (usize, usize))>,
     ) -> Option<DropCaret> {
         let top = self.top_hit(x, y)?;
         let ji = self.textbox_input(top)?;
@@ -304,7 +166,11 @@ impl RuntimeCore {
         }
         let (byte, side) = self.input_drop_caret_at(ji, x, y)?;
         let path = self.tree.nodes[ji].path.as_str();
-        if path == source_path && byte >= source_sel.0 && byte <= source_sel.1 {
+        if let Some((source_path, source_sel)) = own_input
+            && path == source_path
+            && byte >= source_sel.0
+            && byte <= source_sel.1
+        {
             return None;
         }
         Some(DropCaret { path: path.to_owned(), byte, side })
@@ -315,51 +181,140 @@ impl RuntimeCore {
     /// pending for plain-click collapse and active drags never start a new OS drag-out.
     #[doc(hidden)] pub fn step_text_drag_move_impl(
         &mut self,
+        app: &dyn ViewDriver,
         x: f32,
         y: f32,
         allow_start_and_handoff: bool,
     ) {
-        if let TextDragPhase::Pending {
-            source_path,
-            down,
-            threshold,
-            read_only,
-            selection,
-            ..
-        } = &self.edit.text_drag.phase
-        {
-            if !allow_start_and_handoff || !crate::drag_out::past_threshold(*down, (x, y), *threshold) {
+        enum PendingAction {
+            None,
+            Wait,
+            Cancel,
+            StartInput { source_path: String, read_only: bool, selection: (usize, usize) },
+            StartSelectable {
+                source_path: String,
+                down: (f32, f32),
+                revision: u64,
+                on_link: bool,
+                wait_slop: bool,
+            },
+        }
+        let pending = match &self.edit.text_drag.phase {
+            TextDragPhase::Pending { source_path, down, threshold, source } => match source {
+                PendingSource::Input { read_only, selection, .. } => {
+                    if allow_start_and_handoff && crate::drag_out::past_threshold(*down, (x, y), *threshold) {
+                        PendingAction::StartInput {
+                            source_path: source_path.clone(),
+                            read_only: *read_only,
+                            selection: *selection,
+                        }
+                    } else {
+                        PendingAction::Wait
+                    }
+                }
+                PendingSource::Selectable { revision, on_link, wait_slop } => {
+                    if self.edit.selectable.revision != *revision {
+                        PendingAction::Cancel
+                    } else if allow_start_and_handoff && crate::drag_out::past_threshold(*down, (x, y), *threshold) {
+                        PendingAction::StartSelectable {
+                            source_path: source_path.clone(),
+                            down: *down,
+                            revision: *revision,
+                            on_link: *on_link,
+                            wait_slop: *wait_slop,
+                        }
+                    } else {
+                        PendingAction::Wait
+                    }
+                }
+            },
+            _ => PendingAction::None,
+        };
+        match pending {
+            PendingAction::Wait => return,
+            PendingAction::Cancel => {
+                self.edit.text_drag.cancel();
+                self.finish_cancelled_text_drag();
                 return;
             }
-            let (source_path, read_only, selection) = (source_path.clone(), *read_only, *selection);
-            self.edit.input_click.clear_last();
-            self.edit.text_drag.phase = TextDragPhase::Active {
-                source_path,
-                read_only,
-                selection,
-                target: None,
-                outside_attempted: false,
-            };
+            PendingAction::StartInput { source_path, read_only, selection } => {
+                self.edit.input_click.clear_last();
+                self.pointer.long_press.disarm_mouse();
+                self.pointer.scroll_drag.clear_pending();
+                self.edit.text_drag.phase = TextDragPhase::Active {
+                    source_path,
+                    source: ActiveSource::Input { read_only, selection },
+                    target: None,
+                    outside_attempted: false,
+                };
+            }
+            PendingAction::StartSelectable { source_path, down, revision, on_link, wait_slop } => {
+                let valid = self.selectable_drag_source_valid(&source_path, revision);
+                let content = valid
+                    .then(|| self.extract_selectable_drag_content(app, &source_path, revision))
+                    .flatten();
+                let Some((plain, html)) = content else {
+                    self.edit.text_drag.cancel();
+                    if valid {
+                        self.collapse_pending_selectable_drag(&source_path, down, down, on_link, wait_slop);
+                    }
+                    self.finish_cancelled_text_drag();
+                    return;
+                };
+                self.edit.selectable.presses.clear();
+                self.pointer.clear_press_clicks();
+                self.pointer.long_press.disarm_mouse();
+                self.pointer.scroll_drag.clear_pending();
+                if let Some(held) = self.pointer.press.held_mut() {
+                    held.moved = true;
+                }
+                self.edit.text_drag.phase = TextDragPhase::Active {
+                    source_path,
+                    source: ActiveSource::Selectable { revision, plain, html },
+                    target: None,
+                    outside_attempted: false,
+                };
+            }
+            PendingAction::None => {}
         }
 
-        let (source_path, selection, outside_attempted) = match &self.edit.text_drag.phase {
-            TextDragPhase::Active { source_path, selection, outside_attempted, .. } => {
-                (source_path.clone(), *selection, *outside_attempted)
-            }
+        enum ActiveInfo {
+            Input { source_path: String, selection: (usize, usize), outside_attempted: bool },
+            Selectable { source_path: String, revision: u64, outside_attempted: bool },
+        }
+        let active = match &self.edit.text_drag.phase {
+            TextDragPhase::Active { source_path, source, outside_attempted, .. } => match source {
+                ActiveSource::Input { selection, .. } => ActiveInfo::Input {
+                    source_path: source_path.clone(),
+                    selection: *selection,
+                    outside_attempted: *outside_attempted,
+                },
+                ActiveSource::Selectable { revision, .. } => ActiveInfo::Selectable {
+                    source_path: source_path.clone(),
+                    revision: *revision,
+                    outside_attempted: *outside_attempted,
+                },
+            },
             _ => return,
         };
-
-        let source_valid = self.live_index(&source_path).is_some_and(|si| {
-            !self.node_disabled(si)
-                && self.tree.nodes[si]
-                    .input
-                    .as_deref()
-                    .is_some_and(|inp| !inp.edit.is_secure() && !self.tree.node_is_secure(si))
-        });
+        let (source_valid, outside_attempted, own_input) = match &active {
+            ActiveInfo::Input { source_path, selection, outside_attempted } => {
+                let valid = self.live_index(source_path).is_some_and(|si| {
+                    !self.node_disabled(si)
+                        && self.tree.nodes[si]
+                            .input
+                            .as_deref()
+                            .is_some_and(|inp| !inp.edit.is_secure() && !self.tree.node_is_secure(si))
+                });
+                (valid, *outside_attempted, Some((source_path.as_str(), *selection)))
+            }
+            ActiveInfo::Selectable { source_path, revision, outside_attempted } => {
+                (self.selectable_drag_source_valid(source_path, *revision), *outside_attempted, None)
+            }
+        };
         if !source_valid {
             self.edit.text_drag.cancel();
-            self.edit.input_click.clear();
-            self.drop_press();
+            self.finish_cancelled_text_drag();
             return;
         }
 
@@ -373,12 +328,12 @@ impl RuntimeCore {
                 }
             }
             if allow_start_and_handoff && !outside_attempted {
-                self.handoff_text_drag_to_drag_out((x, y));
+                self.handoff_text_drag_to_drag_out_impl((x, y));
             }
             return;
         }
 
-        let next_target = self.text_drag_drop_target_at(x, y, &source_path, selection);
+        let next_target = self.text_drag_drop_target_at(x, y, own_input);
         if let TextDragPhase::Active { target, outside_attempted: attempted, .. } =
             &mut self.edit.text_drag.phase
         {
@@ -387,17 +342,95 @@ impl RuntimeCore {
         }
     }
 
+    fn emit_text_drag_out(
+        &mut self,
+        si: usize,
+        source_path: String,
+        item: crate::DragItem,
+        at: (f32, f32),
+    ) {
+        let n = &self.tree.nodes[si];
+        let node_path = n.path.clone();
+        let bounds = self.offset_xywh_for_presented(
+            si,
+            self.paint
+                .drawn
+                .get(si)
+                .copied()
+                .unwrap_or_else(|| self.target_rect_in_window(si)),
+        );
+        let clip = self.presented_clip_for(
+            si,
+            self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale),
+            false,
+        );
+        let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
+        let rect = [
+            x0,
+            y0,
+            ((bounds[0] + bounds[2]).min(clip[2]) - x0).max(0.0),
+            ((bounds[1] + bounds[3]).min(clip[3]) - y0).max(0.0),
+        ];
+        self.pointer.note_button_up(crate::PointerButton::Primary);
+        self.drop_press();
+        self.pointer_leave();
+        log_event!(self, "text-drag-out {source_path}");
+        self.drop_drag_out_request();
+        self.frame.queue.push(Action::DragStart(node_path));
+        self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart {
+            path: source_path,
+            item,
+            rect,
+            bounds,
+            press: at,
+        });
+    }
+
     /// Hands an active in-window text selection drag off to an OS `drag_out` session carrying
-    /// `DragItem::text(selected_text)` (plus `text/html` for rich fields, and `allow_move` when
-    /// not read-only). Never starts on secure fields or when the host does not support OS drags.
+    /// `DragItem::text(selected_text)` (plus `text/html` when available, and `allow_move` only for
+    /// writable text fields). Never starts on secure fields or when OS drags are unsupported.
     #[doc(hidden)] pub fn handoff_text_drag_to_drag_out_impl(&mut self, at: (f32, f32)) -> bool {
         if !self.pointer.os_drag || !self.pointer.text_drag_and_drop {
             return false;
         }
-        let (source_path, read_only, selection) = match &self.edit.text_drag.phase {
-            TextDragPhase::Active { source_path, read_only, selection, .. } => {
-                (source_path.clone(), *read_only, *selection)
+        let selectable_si = match &self.edit.text_drag.phase {
+            TextDragPhase::Active {
+                source_path,
+                source: ActiveSource::Selectable { revision, plain, .. },
+                ..
+            } => {
+                if plain.is_empty() || !self.selectable_drag_source_valid(source_path, *revision) {
+                    return false;
+                }
+                let Some(si) = self.live_index(source_path) else { return false };
+                Some(si)
             }
+            _ => None,
+        };
+        if let Some(si) = selectable_si {
+            let TextDragPhase::Active {
+                source_path,
+                source: ActiveSource::Selectable { plain, html, .. },
+                ..
+            } = std::mem::take(&mut self.edit.text_drag.phase)
+            else {
+                return false;
+            };
+            let mut item = crate::DragItem::new().text(plain);
+            if let Some(html) = html && !html.is_empty() {
+                item = item.data("text/html", html.into_bytes());
+            }
+            self.edit.text_drag.pending_os_move = None;
+            self.edit.selectable.presses.clear();
+            self.emit_text_drag_out(si, source_path, item, at);
+            return true;
+        }
+        let (source_path, read_only, selection) = match &self.edit.text_drag.phase {
+            TextDragPhase::Active {
+                source_path,
+                source: ActiveSource::Input { read_only, selection },
+                ..
+            } => (source_path.clone(), *read_only, *selection),
             _ => return false,
         };
         let Some(si) = self.live_index(&source_path) else {
@@ -430,29 +463,6 @@ impl RuntimeCore {
         if !read_only {
             item = item.allow_move();
         }
-        let n = &self.tree.nodes[si];
-        let node_path = n.path.clone();
-        let bounds = self.offset_xywh_for_presented(
-            si,
-            self.paint
-                .drawn
-                .get(si)
-                .copied()
-                .unwrap_or_else(|| self.target_rect_in_window(si)),
-        );
-        let clip = self.presented_clip_for(
-            si,
-            self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale),
-            false,
-        );
-        let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
-        let rect = [
-            x0,
-            y0,
-            ((bounds[0] + bounds[2]).min(clip[2]) - x0).max(0.0),
-            ((bounds[1] + bounds[3]).min(clip[3]) - y0).max(0.0),
-        ];
-
         self.edit.text_drag.phase = TextDragPhase::Idle;
         self.edit.text_drag.pending_os_move = (!read_only).then(|| PendingOsMove {
             path: source_path.clone(),
@@ -460,19 +470,7 @@ impl RuntimeCore {
             plain,
         });
         self.edit.input_click.clear();
-        self.pointer.note_button_up(crate::PointerButton::Primary);
-        self.drop_press();
-        self.pointer_leave();
-        log_event!(self, "text-drag-out {source_path}");
-        self.drop_drag_out_request();
-        self.frame.queue.push(Action::DragStart(node_path));
-        self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart {
-            path: source_path,
-            item,
-            rect,
-            bounds,
-            press: at,
-        });
+        self.emit_text_drag_out(si, source_path, item, at);
         true
     }
 
@@ -482,46 +480,108 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn finish_text_drag_on_release_impl(&mut self, x: f32, y: f32) -> bool {
         match std::mem::take(&mut self.edit.text_drag.phase) {
             TextDragPhase::Idle => false,
-            TextDragPhase::Pending { source_path, direct, .. } => {
-                let mods = self.kbd.held_mods;
-                self.edit.caret_blink.activity();
-                self.edit.input_click.push_down_step(source_path.clone(), 1, mods, direct, false);
-                self.frame.queue.push(Action::Focus(source_path, x, y));
-                true
-            }
-            TextDragPhase::Active { source_path, read_only, selection, target, .. } => {
-                let copy = read_only || self.text_drag_copy_modifier();
-                let resolved = if self.in_viewport(x, y) {
-                    self.text_drag_drop_target_at(x, y, &source_path, selection).or(target)
-                } else {
-                    None
-                };
-                if let Some(drop_caret) = resolved {
-                    self.frame.queue.push(Action::TextDrag(Box::new(TextDragDrop {
-                        source_path,
-                        target_path: drop_caret.path,
-                        source_range: selection,
-                        drop_offset: drop_caret.byte,
-                        copy,
-                        source_read_only: read_only,
-                    })));
-                } else if self.in_viewport(x, y)
-                    && self.has_explicit_text_drop_at(x, y)
-                    && let Some(si) = self.live_index(&source_path)
-                    && let Some(inp) = self.tree.nodes[si].input.as_deref()
-                    && !inp.edit.is_secure()
-                    && !self.tree.node_is_secure(si)
-                {
-                    let plain = match &inp.pill_copy_text {
-                        Some(f) => inp.edit.selected_with_pills(|id| f(id)),
-                        None => inp.edit.selected().to_owned(),
-                    };
-                    if !plain.is_empty() {
-                        self.drop_text(plain, Some((x, y)));
-                    }
+            TextDragPhase::Pending { source_path, down, source, .. } => match source {
+                PendingSource::Input { direct, .. } => {
+                    let mods = self.kbd.held_mods;
+                    self.edit.caret_blink.activity();
+                    self.edit.input_click.push_down_step(source_path.clone(), 1, mods, direct, false);
+                    self.frame.queue.push(Action::Focus(source_path, x, y));
+                    true
                 }
-                true
-            }
+                PendingSource::Selectable { revision, on_link, wait_slop } => {
+                    if self.edit.selectable.revision == revision
+                        && matches!(
+                            self.edit.selectable.phase,
+                            super::selectable::phase::Phase::Placed(_)
+                                | super::selectable::phase::Phase::Keyboard(_)
+                        )
+                    {
+                        self.collapse_pending_selectable_drag(
+                            &source_path,
+                            down,
+                            (x, y),
+                            on_link,
+                            wait_slop,
+                        );
+                    } else {
+                        self.finish_cancelled_text_drag();
+                    }
+                    true
+                }
+            },
+            TextDragPhase::Active { source_path, source, target, .. } => match source {
+                ActiveSource::Input { read_only, selection } => {
+                    let copy = read_only || self.text_drag_copy_modifier();
+                    let resolved = if self.in_viewport(x, y) {
+                        self.text_drag_drop_target_at(x, y, Some((&source_path, selection))).or(target)
+                    } else {
+                        None
+                    };
+                    if let Some(drop_caret) = resolved {
+                        self.frame.queue.push(Action::TextDrag(Box::new(TextDragDrop {
+                            source_path,
+                            target_path: drop_caret.path,
+                            source_range: selection,
+                            drop_offset: drop_caret.byte,
+                            copy,
+                            source_read_only: read_only,
+                            plain_text: None,
+                        })));
+                    } else if self.in_viewport(x, y)
+                        && self.has_explicit_text_drop_at(x, y)
+                        && let Some(si) = self.live_index(&source_path)
+                        && let Some(inp) = self.tree.nodes[si].input.as_deref()
+                        && !inp.edit.is_secure()
+                        && !self.tree.node_is_secure(si)
+                    {
+                        let plain = match &inp.pill_copy_text {
+                            Some(f) => inp.edit.selected_with_pills(|id| f(id)),
+                            None => inp.edit.selected().to_owned(),
+                        };
+                        if !plain.is_empty() {
+                            self.drop_text(plain, Some((x, y)));
+                        }
+                    }
+                    true
+                }
+                ActiveSource::Selectable { revision, plain, .. } => {
+                    if !plain.is_empty()
+                        && self.in_viewport(x, y)
+                        && self.selectable_drag_source_valid(&source_path, revision)
+                    {
+                        let resolved = self.text_drag_drop_target_at(x, y, None).or(target);
+                        if let Some(drop_caret) = resolved {
+                            self.frame.queue.push(Action::TextDrag(Box::new(TextDragDrop {
+                                source_path,
+                                target_path: drop_caret.path,
+                                source_range: (0, 0),
+                                drop_offset: drop_caret.byte,
+                                copy: true,
+                                source_read_only: true,
+                                plain_text: Some(plain),
+                            })));
+                        } else if self.has_explicit_text_drop_at(x, y) {
+                            self.drop_text(plain, Some((x, y)));
+                        }
+                    }
+                    true
+                }
+            },
+        }
+    }
+
+    fn active_text_drag_cursor(&self) -> Option<crate::el::Cursor> {
+        let TextDragPhase::Active { source, target, .. } = &self.edit.text_drag.phase else {
+            return None;
+        };
+        let read_only = match source {
+            ActiveSource::Input { read_only, .. } => *read_only,
+            ActiveSource::Selectable { .. } => true,
+        };
+        if target.is_some() && (read_only || self.text_drag_copy_modifier()) {
+            Some(crate::el::Cursor::Copy)
+        } else {
+            Some(crate::el::Cursor::Default)
         }
     }
 
@@ -533,11 +593,8 @@ impl RuntimeCore {
         x: f32,
         y: f32,
     ) -> Option<crate::el::Cursor> {
-        if let TextDragPhase::Active { read_only, target, .. } = &self.edit.text_drag.phase {
-            if target.is_some() && (*read_only || self.text_drag_copy_modifier()) {
-                return Some(crate::el::Cursor::Copy);
-            }
-            return Some(crate::el::Cursor::Default);
+        if let Some(c) = self.active_text_drag_cursor() {
+            return Some(c);
         }
         if !self.edit.input_click.captured()
             && !self.kbd.held_mods.shift
@@ -545,6 +602,23 @@ impl RuntimeCore {
             && self.point_in_input_selection(i, x, y).is_some()
         {
             return Some(crate::el::Cursor::Default);
+        }
+        None
+    }
+
+    /// Cursor shape override for an active read-only text selection drag or when hovering over a
+    /// draggable non-empty selection in `El::selectable` node `i`.
+    #[doc(hidden)] pub fn selectable_selection_drag_cursor(
+        &self,
+        i: usize,
+        x: f32,
+        y: f32,
+    ) -> Option<crate::el::Cursor> {
+        if self.edit.text_drag.is_active_selectable() {
+            return self.active_text_drag_cursor();
+        }
+        if !self.edit.text_drag.is_engaged() {
+            return self.selectable_hover_drag_cursor(i, x, y);
         }
         None
     }

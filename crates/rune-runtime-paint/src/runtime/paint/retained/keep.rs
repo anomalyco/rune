@@ -574,11 +574,10 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
     ) -> bool {
         let (i, o, end) = span;
         let (any_seen, bounds, cull, shift_px) = geom;
-        let Some(slot) = self.paint.keep.or_init().retained.prev_slots.get((r.capture_slot() - 1) as usize) else {
-            return false;
-        };
+        let Some(slot) = self.paint.keep.or_init().retained.prev_slots.get((r.capture_slot() - 1) as usize) else { return false };
         let Some(bridge) = self.paint.present.as_deref() else { return false };
         let Some(cap) = bridge.open_capture.as_ref() else { return false };
+        if self.blocks_retained_keep_for_sticky_ancestor(cap, i) { return false; }
         let Some(content) = bridge
             .contents
             .get(slot.content_idx)

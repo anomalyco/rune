@@ -23,6 +23,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
     ) -> (LayerTraits, bool) {
         let mut traits = LayerTraits::SUPPORTED_2D;
         let mut pose_blocked = self.has_anchored_overlay_in_subtree(root_idx);
+        let mut clamped_sticky_count = 0usize;
         if args.blur > 0.0 {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
         }
@@ -275,7 +276,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                     if !self.is_phase_a_sticky_top_candidate(root_idx, j) {
                         traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
                     } else if !node.hidden() {
-                        let phase_ok = self.scroll.scrolls.get(&self.tree.nodes[root_idx].id).is_some_and(|st| {
+                        let phase = self.scroll.scrolls.get(&self.tree.nodes[root_idx].id).map(|st| {
                             let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
                                 self.env.scale
                             } else {
@@ -284,21 +285,30 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                             let exact_f64 = st.offset + f64::from(st.slack.height());
                             let (preview_drawn_y, _) =
                                 st.drawn.draw(exact_f64, st.offset, st.pinned(), scale);
-                            matches!(
-                                self.sticky_top_phase_for_node(
-                                    root_idx,
-                                    j,
-                                    st.offset,
-                                    Some(preview_drawn_y),
-                                ),
-                                Ok(
-                                    crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { .. }
-                                        | crate::runtime::scroll::sticky::StickyTopPhase::Pushed { .. }
-                                )
+                            self.sticky_top_phase_for_node(
+                                root_idx,
+                                j,
+                                st.offset,
+                                Some(preview_drawn_y),
                             )
                         });
-                        if !phase_ok {
-                            pose_blocked = true;
+                        match phase {
+                            Some(Ok(
+                                crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { .. }
+                                    | crate::runtime::scroll::sticky::StickyTopPhase::Pushed { .. },
+                            )) => {}
+                            Some(Ok(
+                                crate::runtime::scroll::sticky::StickyTopPhase::Clamped { .. },
+                            )) => {
+                                clamped_sticky_count += 1;
+                                if clamped_sticky_count > crate::present::POSE_MAX_STATIONARY_SPANS
+                                    || args.isolate
+                                    || self.tree.nodes[root_idx].vis_flags.cache()
+                                {
+                                    pose_blocked = true;
+                                }
+                            }
+                            _ => pose_blocked = true,
                         }
                     }
                 }

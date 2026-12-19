@@ -59,7 +59,7 @@ use crate::window::surface::{PresentedSurface, QuietOrigin, resting_app_runtime_
 #[doc(hidden)] pub fn presented_surface(win: &Win, corners: f32) -> PresentedSurface {
     PresentedSurface {
         swap: win.swap_generation(),
-        has_alpha: win.alpha.is_some(),
+        has_alpha: win.has_offscreen_pass(),
         corners,
     }
 }
@@ -399,9 +399,7 @@ impl WindowFrame<'_> {
         };
         #[cfg(not(target_os = "macos"))]
         let next_tick = l.next_tick(now);
-        if self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
-            && crate::window::is_wide_color_config(&l.config)
-        {
+        if self.window_needs_reblend() {
             return false;
         }
         quiet_frame_unchanged_with(

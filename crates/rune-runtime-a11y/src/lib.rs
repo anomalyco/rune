@@ -143,23 +143,60 @@ pub use runtime::web::ext as web_ext;
 
 #[cfg(any(feature = "a11y-tree", test))]
 mod a11y_bootstrap {
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "accessibility",
+        feature = "headless",
+        feature = "devtools",
+        feature = "tooling",
+        any(test, feature = "test-helpers"),
+    ))]
     use rune_motion::NodeId;
     use rune_runtime::runtime::hooks::grid::{
         GridA11yHooks, register_grid_a11y, register_grid_a11y_bootstrap,
     };
     use rune_runtime::runtime::semantic::SemanticView;
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "accessibility",
+        feature = "headless",
+        feature = "devtools",
+        feature = "tooling",
+        any(test, feature = "test-helpers"),
+    ))]
     use rune_runtime::runtime::semantic::hooks::{
-        A11yHooks, A11yNodeId, ANNOUNCER, DEFAULT_A11Y, ROOT, TOOLTIP, covered, register_a11y,
-        register_a11y_bootstrap, split_id,
+        A11yNodeId, ANNOUNCER, ROOT, TOOLTIP, covered, split_id,
+    };
+    use rune_runtime::runtime::semantic::hooks::{
+        A11yHooks, DEFAULT_A11Y, register_a11y, register_a11y_bootstrap,
     };
 
     #[cfg(feature = "text-edit")]
     #[cold]
     #[inline(never)]
     fn install_edit_a11y_hooks() {
-        use rune_runtime::runtime::hooks::edit::{EditA11yHooks, register_edit_a11y};
+        use rune_runtime::runtime::hooks::edit::{
+            DEFAULT_EDIT_A11Y, EditA11yHooks, register_edit_a11y,
+        };
 
-        register_edit_a11y(EditA11yHooks {
+        // Keep tree-snapshot and semantic-action slots active whenever `a11y-tree` is enabled
+        // (including `wasm32` without native `accessibility`); leave only the incremental
+        // OS-adapter fingerprint/hash slots at `DEFAULT_EDIT_A11Y` on lean `wasm32`.
+        #[cfg_attr(
+            all(
+                target_arch = "wasm32",
+                not(any(
+                    feature = "accessibility",
+                    feature = "headless",
+                    feature = "devtools",
+                    feature = "tooling",
+                    test,
+                    feature = "test-helpers",
+                )),
+            ),
+            allow(unused_mut)
+        )]
+        let mut hooks = EditA11yHooks {
             a11y_edit_set_value: crate::a11y::actions::edit_set_value,
             a11y_edit_replace: crate::a11y::actions::edit_replace,
             a11y_edit_select: crate::a11y::actions::edit_select,
@@ -169,20 +206,32 @@ mod a11y_bootstrap {
             a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
             a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
             a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
-            a11y_hash_input_node_print: crate::a11y::node::hash_input_node_print_impl,
-            a11y_hash_input_text: crate::a11y::node::hash_input_text_impl,
             a11y_field_selection: crate::a11y::text::field_selection_impl,
             a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
             a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
             a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
             a11y_input_props: crate::a11y::text::input_props_impl,
             a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
-            a11y_long_field_lines_box_print: crate::a11y::text::lines_box_print_impl,
             a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
-            a11y_hash_input_line_cache: crate::a11y::text::hash_input_line_cache_impl,
-            a11y_focused_input_hash: crate::a11y::tree::focused_input_hash_impl,
-            a11y_input_focus_hash: crate::a11y::tree::input_focus_hash_impl,
-        });
+            ..DEFAULT_EDIT_A11Y
+        };
+        #[cfg(any(
+            not(target_arch = "wasm32"),
+            feature = "accessibility",
+            feature = "headless",
+            feature = "devtools",
+            feature = "tooling",
+            any(test, feature = "test-helpers"),
+        ))]
+        {
+            hooks.a11y_hash_input_node_print = crate::a11y::node::hash_input_node_print_impl;
+            hooks.a11y_hash_input_text = crate::a11y::node::hash_input_text_impl;
+            hooks.a11y_long_field_lines_box_print = crate::a11y::text::lines_box_print_impl;
+            hooks.a11y_hash_input_line_cache = crate::a11y::text::hash_input_line_cache_impl;
+            hooks.a11y_focused_input_hash = crate::a11y::tree::focused_input_hash_impl;
+            hooks.a11y_input_focus_hash = crate::a11y::tree::input_focus_hash_impl;
+        }
+        register_edit_a11y(hooks);
     }
 
     #[cold]
@@ -204,6 +253,14 @@ mod a11y_bootstrap {
         f(&lookup);
     }
 
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "accessibility",
+        feature = "headless",
+        feature = "devtools",
+        feature = "tooling",
+        any(test, feature = "test-helpers"),
+    ))]
     fn resolve_target_node_id_impl(ak_id: A11yNodeId) -> Option<NodeId> {
         if ak_id == ROOT || ak_id == TOOLTIP || ak_id == ANNOUNCER {
             return None;
@@ -218,28 +275,29 @@ mod a11y_bootstrap {
         #[cfg(feature = "text-edit")]
         rune_runtime::runtime::hooks::edit::register_edit_a11y_bootstrap(install_edit_a11y_hooks);
         register_grid_a11y_bootstrap(install_grid_a11y_hooks);
-        #[allow(clippy::needless_update)]
-        #[cfg_attr(not(any(test, feature = "test-helpers")), allow(unused_mut))]
-        let mut hooks = A11yHooks {
-            activate: crate::a11y::tree::activate,
-            activation_build_pending: crate::a11y::tree::activation_build_pending,
-            clear_activation_build: crate::a11y::tree::clear_activation_build,
-            deactivate: crate::a11y::tree::deactivate,
-            view_changed: crate::a11y::tree::view_changed,
-            active: crate::a11y::tree::active,
-            urgent: crate::a11y::tree::urgent,
-            changes: crate::a11y::tree::changes,
-            update_with_revision: crate::a11y::tree::update_with_revision,
-            sync_in_place: crate::a11y::tree::sync_in_place,
-            prepare_batch: crate::a11y::tree::prepare_batch,
-            paced_bounds_mode: crate::a11y::paced_bounds_mode,
-            log_enabled: crate::a11y::config::log,
-            accessibility_tree: crate::a11y::tree::accessibility_tree,
-            #[cfg(any(
-                feature = "json",
+        // Whenever `a11y-tree` is enabled (including `wasm32` without native `accessibility`),
+        // keep platform-free tree snapshots, JSON serialization (when `json` is enabled), audits,
+        // semantic actions, and web DOM mirror hooks active. Only native OS-adapter activation,
+        // incremental sync/pacing, covered-window pacing, and iOS text-line slots stay at
+        // `DEFAULT_A11Y` on lean `wasm32` so LTO can dead-strip them; disabling `a11y-tree` skips
+        // this entire module and falls back to `DEFAULT_A11Y`.
+        #[cfg_attr(
+            all(
                 target_arch = "wasm32",
-                any(test, feature = "test-helpers")
-            ))]
+                not(any(
+                    feature = "accessibility",
+                    feature = "headless",
+                    feature = "devtools",
+                    feature = "tooling",
+                    test,
+                    feature = "test-helpers",
+                )),
+            ),
+            allow(unused_mut)
+        )]
+        let mut hooks = A11yHooks {
+            accessibility_tree: crate::a11y::tree::accessibility_tree,
+            #[cfg(any(feature = "json", any(test, feature = "test-helpers")))]
             accessibility_json: crate::a11y::tree::accessibility_json,
             audit: crate::a11y::audit::audit,
             audit_redacted: crate::a11y::audit::audit_redacted,
@@ -278,14 +336,37 @@ mod a11y_bootstrap {
             caret_active_descendant: crate::a11y::text::caret_active_descendant,
             with_accessible_name_lookup: with_accessible_name_lookup_impl,
             inline_link_accessible_name: crate::a11y::node::inline_link_accessible_name,
-            text_lines: crate::a11y::text::runs::lines,
-            text_piece_lines: crate::a11y::text::runs::slice::plain_piece_lines,
-            has_text_piece_lines: crate::a11y::text::runs::slice::HAS_TEXT_PIECE_LINES,
-            text_geometry_lines: crate::a11y::text::runs::geometry_lines,
-            resolve_target_node_id: resolve_target_node_id_impl,
-            covered_step: covered::step,
             ..DEFAULT_A11Y
         };
+        #[cfg(any(
+            not(target_arch = "wasm32"),
+            feature = "accessibility",
+            feature = "headless",
+            feature = "devtools",
+            feature = "tooling",
+            any(test, feature = "test-helpers"),
+        ))]
+        {
+            hooks.activate = crate::a11y::tree::activate;
+            hooks.activation_build_pending = crate::a11y::tree::activation_build_pending;
+            hooks.clear_activation_build = crate::a11y::tree::clear_activation_build;
+            hooks.deactivate = crate::a11y::tree::deactivate;
+            hooks.view_changed = crate::a11y::tree::view_changed;
+            hooks.active = crate::a11y::tree::active;
+            hooks.urgent = crate::a11y::tree::urgent;
+            hooks.changes = crate::a11y::tree::changes;
+            hooks.update_with_revision = crate::a11y::tree::update_with_revision;
+            hooks.sync_in_place = crate::a11y::tree::sync_in_place;
+            hooks.prepare_batch = crate::a11y::tree::prepare_batch;
+            hooks.paced_bounds_mode = crate::a11y::paced_bounds_mode;
+            hooks.log_enabled = crate::a11y::config::log;
+            hooks.text_lines = crate::a11y::text::runs::lines;
+            hooks.text_piece_lines = crate::a11y::text::runs::slice::plain_piece_lines;
+            hooks.has_text_piece_lines = crate::a11y::text::runs::slice::HAS_TEXT_PIECE_LINES;
+            hooks.text_geometry_lines = crate::a11y::text::runs::geometry_lines;
+            hooks.resolve_target_node_id = resolve_target_node_id_impl;
+            hooks.covered_step = covered::step;
+        }
         #[cfg(any(test, feature = "test-helpers"))]
         {
             hooks.streaming_active = crate::a11y::tree::streaming_active;

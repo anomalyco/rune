@@ -96,6 +96,11 @@ impl<'a> SemanticHost<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn clear_dirty_range_nodes(&mut self) {
+        self.core.frame.live.clear_dirty_ranges();
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn schedule_immediate_wake(&mut self) {
         self.core.schedule_wakes([std::time::Duration::ZERO]);
     }

@@ -85,7 +85,7 @@ impl EmptyDamageBlitGate {
     let rt = app.rt();
     let surface = crate::window::surface::PresentedSurface {
         swap: l.swap_generation(),
-        has_alpha: l.alpha.is_some(),
+        has_alpha: l.has_offscreen_pass(),
         corners,
     };
     let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);

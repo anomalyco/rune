@@ -369,7 +369,7 @@ impl FrameHost for WindowFrame<'_> {
         }
         self.state.profile.mark_entry();
         let tracing = self.host.is_tracing();
-        let (Some(l), Some((_, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_ref())
+        let (Some(l), Some(_)) = (self.host.win.as_mut(), self.host.gpu.as_ref())
         else {
             return Gate::Skip;
         };
@@ -418,9 +418,7 @@ impl FrameHost for WindowFrame<'_> {
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         };
-        let srgb_matches = renderer.srgb_blend() == self.host.app.rt().srgb_blend()
-            && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
-                && crate::window::is_wide_color_config(&l.config));
+        let srgb_matches = !self.window_needs_reblend();
         let compositor_draws_own = self.host.app.compositor_draws_own();
         let virtual_clock = self.host.virtual_clock_enabled();
         if self.try_skip_idle_armed_pose_tick(loop_gate, urgent_admitted, compositor_draws_own, srgb_matches, virtual_clock) {
@@ -509,13 +507,7 @@ impl FrameHost for WindowFrame<'_> {
         }
     }
 
-    fn needs_reblend(&self) -> bool {
-        let rt = self.host.app.rt();
-        let srgb = self.host.gpu.as_ref().is_some_and(|(_, renderer)| renderer.srgb_blend() != rt.srgb_blend());
-        let depth = self.host.wide_color_depth != rt.wide_color_depth()
-            && self.host.win.as_ref().is_some_and(|l| crate::window::is_wide_color_config(&l.config));
-        srgb || depth
-    }
+    fn needs_reblend(&self) -> bool { self.window_needs_reblend() }
 
     fn reblend(&mut self) -> bool {
         self.reblend_surface()

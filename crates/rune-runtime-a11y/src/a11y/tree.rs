@@ -184,7 +184,7 @@ pub(super) fn remove_sent_subtree(
     /// so `live_geom_watch` is hashed once across pacing, classification, and recording.
     pub(crate) pending_paced_geom: std::cell::Cell<Option<(ObservedGeom, bool)>>,
     /// Single-turn cache shared between `dirty_state_for_turn` and `stamp::compute`.
-    urgent_cache: std::cell::Cell<Option<(stamp::UrgentPropsKey, u64, u64)>>,
+    urgent_cache: std::cell::Cell<Option<(stamp::UrgentPropsKey, u64, u64, u64, u64)>>,
     proxy_focus: Option<AkId>,
     /// The next update must hold the whole tree (activation, or the adapter asked again).
     #[doc(hidden)] pub full: bool,
@@ -511,6 +511,7 @@ thread_local! {
     tree.urgent_cache.set(None);
     if first && stale { tree.activation_build = true; }
     name.clone_into(&mut tree.name);
+    host.clear_dirty_range_nodes();
     if view_changed(host.view()) { host.invalidate(); }
 }
 
@@ -532,6 +533,7 @@ thread_local! {
 #[doc(hidden)] pub fn deactivate(host: &mut SemanticHost<'_>) {
     if host.a11y().is_none() { return; }
     host.deactivate_a11y();
+    host.clear_dirty_range_nodes();
     host.clear_a11y_proxy_actions();
     host.clear_revisioned_a11y_actions();
     if view_changed(host.view()) { host.invalidate(); }

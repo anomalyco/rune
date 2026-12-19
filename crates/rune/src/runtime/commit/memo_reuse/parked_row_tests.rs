@@ -634,6 +634,16 @@ fn tx_cold_scroll_affects_path_matches_target_and_fails_closed() {
     assert!(affects("root/#0", |tx| tx.scroll_to_y("root/#0/child", 10.0)));
     assert!(affects("", |tx| tx.scroll_to_y("sidebar-scroll", 10.0)));
     assert!(affects("", |tx| tx.scroll_into_view_in("sidebar-scroll", "side-0")));
+    let affects_no_anchor = |path: &str, apply: Ask| {
+        let mut tx = Tx::default();
+        apply(&mut tx);
+        tx.cold().is_some_and(|c| c.scroll_affects_path_ignoring_anchored(path))
+    };
+    assert!(!affects_no_anchor(target, |tx| tx.scroll_key_to("side-0", 0.0)));
+    assert!(!affects_no_anchor(target, |tx| tx.scroll_key_center_at("side-0", 0.0)));
+    assert!(!affects_no_anchor(target, |tx| tx.scroll_to_anchor(ScrollAnchor::new("side-0", 0.0))));
+    assert!(affects_no_anchor(target, |tx| tx.scroll_to_y("scroll-ses_123", 0.0)));
+    assert!(affects_no_anchor("", |tx| tx.scroll_key_to("side-0", 0.0)));
 }
 
 #[test]
@@ -931,4 +941,203 @@ fn candidate_scoped_park_seeding_reuses_scratch_and_promotes_parked_text() {
 
     rt.rest();
     assert_eq!(rt.commit.memo_reuse.park_scratch.capacity_bytes(), 0);
+}
+
+#[test]
+fn parked_stick_bottom_splices_on_matching_instant_scroll_key_to() {
+    use std::borrow::Cow;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use crate::runtime::CommitWhy;
+    use crate::{GrowthSpec, ScrollPos, ScrollSource, ScrollSpec, TextStyle, Tx};
+
+    type ScrollLog = Rc<RefCell<Vec<(f32, ScrollSource)>>>;
+    struct State { use_region: bool, tab: u8, builds: Rc<Cell<usize>>, log: ScrollLog }
+    const SPACER_H: f32 = 120.0;
+    const ROW_H: f32 = 28.0;
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let body = if s.tab == 0 {
+            let log = Rc::clone(&s.log);
+            let build_pane = move || {
+                col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true })
+                    .on_scroll_offset(move |pos: ScrollPos| log.borrow_mut().push((pos.offset[1], pos.source)))
+                    .child(el().key("top-spacer").w_full().h(SPACER_H).min_h(SPACER_H))
+                    .child(col().key("rows").w_full().growth(GrowthSpec::default())
+                        .virtual_overscan(0.5, 0.25)
+                        .virtual_rows(120, ROW_H, |_: &State, i| Cow::Owned(format!("r-{i}")), |st: &State, i| {
+                            st.builds.set(st.builds.get() + 1);
+                            row().w_full().h(ROW_H).child(
+                                text(format!("Row {i}")).font(TextStyle::new(12.0, 400.0)).key("mark"),
+                            )
+                        }))
+            };
+            if s.use_region { crate::memo::region("vtab-0", build_pane) } else { build_pane().key("vtab-0") }
+        } else {
+            col().key("other-tab").w_full().h_full().child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let settle = |rt: &mut Runtime<State>| {
+        rt.frame(0.0);
+        for _ in 0..80 { if !rt.frame(1.0 / 60.0) { break; } }
+    };
+    let make_rt = |use_region: bool| {
+        let builds = Rc::new(Cell::new(0usize));
+        let log: ScrollLog = Rc::new(RefCell::new(Vec::new()));
+        let rt = Runtime::new(
+            State { use_region, tab: 0, builds: Rc::clone(&builds), log: Rc::clone(&log) },
+            view, (420.0, 300.0), Env::new(true, 1.0),
+        );
+        (rt, builds, log)
+    };
+    let run = |label: &str, expect_splice: bool, expect_y: f64, apply: fn(&mut Tx)| {
+        let (mut rt_m, builds_m, log_m) = make_rt(true);
+        let (mut rt_f, _, log_f) = make_rt(false);
+        for rt in [&mut rt_m, &mut rt_f] {
+            settle(rt);
+            rt.update(|_, tx| { tx.instant(); tx.scroll_key_to("r-50", 12.0); });
+            settle(rt);
+        }
+        assert_eq!(rt_m.commit.virtuals["root/vtab-0/rows"].top, f64::from(SPACER_H), "{label}: v.top");
+        assert_eq!(rt_m.scroll_offset_f64("vtab-0"), Some((0.0, 1508.0)), "{label}: initial offset");
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| { tx.instant(); s.tab = 1; });
+            settle(rt);
+        }
+        assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1, "{label}: vtab-0 must park");
+        let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
+        let commits_before = rt_m.commit.commits;
+        rt_m.commit.clear_commit_why();
+        builds_m.set(0);
+        log_m.borrow_mut().clear();
+        log_f.borrow_mut().clear();
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| { tx.instant(); apply(tx); s.tab = 0; });
+            rt.frame(1.0 / 60.0);
+        }
+        if expect_splice {
+            let sid_m = rt_m.tree.path_ids["root/vtab-0"];
+            let sid_f = rt_f.tree.path_ids["root/vtab-0"];
+            assert!(rt_m.scroll.scrolls[&sid_m].hold_at(rt_m.clock), "{label}: nudge hold must arm");
+            assert_eq!(
+                rt_m.scroll.scrolls[&sid_m].nudge.due().is_some(),
+                rt_f.scroll.scrolls[&sid_f].nudge.due().is_some(),
+                "{label}: nudge due parity"
+            );
+            assert_eq!(
+                log_m.borrow().last().copied(),
+                Some((1508.0, ScrollSource::Programmatic)),
+                "{label}: must report ScrollSource::Programmatic"
+            );
+            assert_eq!(
+                log_f.borrow().last().copied(),
+                Some((1508.0, ScrollSource::Programmatic)),
+                "{label}: fresh reference must report ScrollSource::Programmatic"
+            );
+        }
+        for rt in [&mut rt_m, &mut rt_f] {
+            for _ in 0..80 { if !rt.frame(1.0 / 60.0) { break; } }
+        }
+        assert_eq!(rt_m.scroll_offset_f64("vtab-0"), Some((0.0, expect_y)), "{label}: landed offset");
+        assert_same_tree(&rt_m, &rt_f, label);
+        let splices = rt_m.commit.memo_reuse.parked.splice_count() - splices_before;
+        if expect_splice {
+            assert_eq!(splices, 1, "{label}: expected 1 parked splice");
+            assert_eq!(rt_m.commit.commit_why() & CommitWhy::VIRTUAL, 0, "{label}: no VIRTUAL commit");
+            assert_eq!(rt_m.commit.commits - commits_before, 1, "{label}: expected 1 commit");
+            assert_eq!(builds_m.get(), 0, "{label}: warm splice must skip row builds");
+        } else {
+            assert_eq!(splices, 0, "{label}: must fail closed without splicing");
+            assert!(builds_m.get() > 0, "{label}: fail-closed return must rebuild rows");
+        }
+    };
+
+    run("matching-dup", true, 1508.0, |tx| { tx.scroll_key_to("r-50", 12.0); tx.scroll_key_to("r-50", 12.0); });
+    run("outside-window", false, 248.0, |tx| tx.scroll_key_to("r-5", 12.0));
+    run("sub-key-mark", false, 1508.0, |tx| tx.scroll_key_to("r-50/mark", 12.0));
+
+    // Discarding a measured pass after an admitted anchored probe must not leak into live scrolls or path_ids.
+    let (mut rt, _, _) = make_rt(true);
+    settle(&mut rt);
+    rt.update(|_, tx| { tx.instant(); tx.scroll_key_to("r-50", 12.0); });
+    settle(&mut rt);
+    rt.update(|s, tx| { tx.instant(); s.tab = 1; });
+    settle(&mut rt);
+    assert!(rt.scroll.scrolls.is_empty());
+    let path_ids_before = rt.tree.path_ids.len();
+    let splices_before = rt.commit.memo_reuse.parked.splice_count();
+    rt.update(|s, tx| { tx.instant(); s.tab = 0; });
+    let mut tx = rt.transaction();
+    tx.instant();
+    tx.scroll_key_to("r-50", 12.0);
+    let measured = rt.measure(&tx);
+    assert_eq!(rt.commit.memo_reuse.parked.splice_count() - splices_before, 1);
+    assert!(rt.scroll.scrolls.is_empty(), "measure must not mutate live scrolls");
+    rt.core_mut().discard_measured(measured);
+    assert!(rt.scroll.scrolls.is_empty(), "discard_measured must leave scrolls empty");
+    assert_eq!(rt.tree.path_ids.len(), path_ids_before, "measure must not insert path_ids");
+}
+
+#[test]
+fn parked_anchored_seed_fails_closed_on_second_region_with_shared_key() {
+    use std::borrow::Cow;
+
+    use crate::{GrowthSpec, ScrollSpec, TextStyle};
+
+    struct State { use_region: bool, tab: u8 }
+    fn pane(use_region: bool, key: &'static str) -> El {
+        let build = move || {
+            col().size(200.0, 300.0).scroll(ScrollSpec { stick_bottom: true })
+                .child(el().key("top-spacer").w_full().h(120.0).min_h(120.0))
+                .child(col().key("rows").w_full().growth(GrowthSpec::default())
+                    .virtual_overscan(0.5, 0.25)
+                    .virtual_rows(120, 28.0, |_: &State, i| Cow::Owned(format!("r-{i}")), |_: &State, i| {
+                        row().w_full().h(28.0).child(text(format!("Row {i}")).font(TextStyle::new(12.0, 400.0)))
+                    }))
+        };
+        if use_region { crate::memo::region(key, build) } else { build().key(key) }
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let body = if s.tab == 0 {
+            row().key("split").w_full().h_full().children([pane(s.use_region, "vtab-a"), pane(s.use_region, "vtab-b")])
+        } else {
+            col().key("other").w_full().h_full().child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+    let settle = |rt: &mut Runtime<State>| {
+        rt.frame(0.0);
+        for _ in 0..80 { if !rt.frame(1.0 / 60.0) { break; } }
+    };
+    let mut rt_m = Runtime::new(State { use_region: true, tab: 0 }, view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(State { use_region: false, tab: 0 }, view, (400.0, 300.0), Env::new(true, 1.0));
+    for rt in [&mut rt_m, &mut rt_f] {
+        settle(rt);
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_instant("vtab-a", 0.0, 1508.0);
+            tx.scroll_to_instant("vtab-b", 0.0, 1508.0);
+        });
+        settle(rt);
+        rt.update(|s, tx| { tx.instant(); s.tab = 1; });
+        settle(rt);
+    }
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 2);
+    let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| { tx.instant(); tx.scroll_key_to("r-50", 12.0); s.tab = 0; });
+        settle(rt);
+    }
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count() - splices_before, 1);
+    assert_eq!(rt_m.scroll_offset_f64("vtab-a"), Some((0.0, 1508.0)));
+    assert_eq!(rt_m.scroll_offset_f64("vtab-b"), Some((0.0, 3180.0)));
+    for path in ["root/split/vtab-a", "root/split/vtab-b"] {
+        let sm = &rt_m.scroll.scrolls[&rt_m.tree.path_ids[path]];
+        let sf = &rt_f.scroll.scrolls[&rt_f.tree.path_ids[path]];
+        assert_eq!((sm.offset, sm.max, sm.mode, sm.let_down), (sf.offset, sf.max, sf.mode, sf.let_down), "{path}");
+    }
+    assert_same_tree(&rt_m, &rt_f, "two-parked-shared-key");
 }

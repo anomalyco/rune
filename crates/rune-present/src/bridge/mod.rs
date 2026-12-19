@@ -170,6 +170,7 @@ pub struct OpenRetainedCapture {
     pub has_pose_blocking_descendants: bool,
     pub early_fallback: Option<FallbackReason>,
     pub duplicate_id: bool,
+    pub stationary: super::pose::StationaryCapture,
 }
 
 /// In-flight correlation between a host `FrameEncoded`/`FramePresented` submission and a
@@ -747,9 +748,7 @@ impl PresentBridge {
     /// out-of-band mutation to `base_instances` or live `contents`.
     #[inline]
     pub fn invalidate_base_fingerprint(&mut self) {
-        if !used() {
-            return;
-        }
+        if !used() { return; }
         self.saved_base_fingerprint = None;
         self.saved_composited_valid = false;
         self.saved_composited_lens = None;

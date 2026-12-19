@@ -501,6 +501,33 @@ impl PaintBuildColdCoreExt for RuntimeCore {
         if !self.paint.open_sfb_exempt.is_empty() {
             self.close_sfb_exempt_to_parent(to_parent);
         }
+        if self.retained_stationary_span_active()
+            && let Some(sticky_node) = self.retained_stationary_span_exiting(to_parent)
+        {
+            let mut inner_sink = layers::LayerSink {
+                nodes: &self.tree.nodes,
+                instances: &mut self.instances,
+                surfaces: &mut self.surfaces,
+                marks: &mut self.marks,
+                track_marks: self.track_marks,
+                text: &mut self.text,
+                commit_gen: self.commit.commit_gen(),
+                layers,
+                active_cache,
+                glyph_count,
+            };
+            while let Some(&(owner, start, surface_start)) = inner_sink.layers.last() {
+                if !std::iter::successors(Some(owner), |&p| inner_sink.nodes[p].parent())
+                    .any(|p| p == sticky_node)
+                {
+                    break;
+                }
+                inner_sink.layers.pop();
+                self.paint
+                    .close_one_layer(&mut inner_sink, start, surface_start);
+            }
+            self.close_retained_stationary_span_if_node(sticky_node);
+        }
         if self.retained_capture_exits(to_parent) {
             let depth = self.retained_capture_layer_depth();
             let mut inner_sink = layers::LayerSink {

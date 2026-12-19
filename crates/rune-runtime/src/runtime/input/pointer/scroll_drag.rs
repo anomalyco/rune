@@ -407,6 +407,7 @@ impl RuntimeCore {
         if self.pointer_position_locked()
             || self.edit.input_click.captured()
             || self.edit.selectable.phase.drag_active()
+            || self.edit.text_drag.is_engaged()
             || self.pointer.gesture_arena.has_mouse_contact()
             || self.host.titlebar.action.is_some()
             || self.host.titlebar.resize.is_some()

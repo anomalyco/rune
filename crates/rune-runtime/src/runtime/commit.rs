@@ -66,7 +66,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false,
+            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false, parked_scroll_seed: None,
             $($rest)*
         }
     };
@@ -580,7 +580,7 @@ impl CommitState {
 }
 
 #[doc(hidden)] pub use measure::Measured;
-#[doc(hidden)] pub use measurement::Measurement;
+#[doc(hidden)] pub use measurement::{Measurement, ParkedScrollSeed};
 use fired::Fired;
 
 impl RuntimeCore {

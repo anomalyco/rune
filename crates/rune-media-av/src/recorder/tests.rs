@@ -697,3 +697,130 @@ fn unplug_after_level_and_meter_guard_non_finite_and_zero_rate() {
     m.push_samples([1.0, 1.0].into_iter(), 0);
     assert_eq!(m.level(), before);
 }
+
+#[test]
+fn raw_level_and_live_raw_level_drop_immediately_with_fake_microphone() {
+    let rec = Recorder::to_memory().fake(FakeMicrophone::sine(1000.0, 0.5));
+    let live_raw = rec.live_raw_level();
+    let mut rt = runtime();
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+
+    rec.start();
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+
+    // One 10 ms block (480 samples = 10 full 1 kHz cycles at 48 kHz): raw hits steady RMS at once.
+    rt.frame(0.01);
+    let raw = rec.raw_level();
+    near(raw.peak_db() as f64, 20.0 * 0.5f64.log10(), 0.01);
+    near(raw.rms_db() as f64, 20.0 * (0.5 / 2f64.sqrt()).log10(), 0.01);
+    assert_eq!(live_raw.get(), raw.meter());
+    assert!(raw.rms_db() > rec.level().rms_db() + 4.0, "raw={raw:?} smoothed={:?}", rec.level());
+
+    rec.pause();
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+    rec.resume();
+    rt.frame(0.01);
+    near(rec.raw_level().rms_db() as f64, 20.0 * (0.5 / 2f64.sqrt()).log10(), 0.01);
+    assert_eq!(live_raw.get(), rec.raw_level().meter());
+    rec.stop().unwrap();
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+
+    // 200 ms at 0 dBFS followed by silence: raw drops to the floor on the next 10 ms block.
+    let mut step = vec![1.0f32; 200];
+    step.resize(400, 0.0);
+    let rec = Recorder::to_memory().fake(FakeMicrophone::samples(1_000, step));
+    let live_raw = rec.live_raw_level();
+    let mut rt = runtime();
+    rec.start();
+    rt.frame(0.2);
+    assert_eq!(rec.raw_level(), Level::new(0.0, 0.0));
+    assert_eq!(live_raw.get(), 1.0);
+    rt.frame(0.01);
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+    assert!(rec.level().rms_db() > -5.0, "smoothed keeps release tail: {:?}", rec.level());
+    assert_eq!(rec.live_level().get(), rec.level().meter());
+    rec.cancel();
+
+    // Cancel and unplug both clear raw_level and live_raw_level while loud.
+    let rec = Recorder::to_memory().fake(FakeMicrophone::sine(1000.0, 0.5).unplug_after(0.05));
+    let live_raw = rec.live_raw_level();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    rec.set_waker(Arc::new(move || {
+        count.fetch_add(1, SeqCst);
+    }));
+    let mut rt = runtime();
+    rec.start();
+    rt.frame(0.02);
+    let wakes = calls.load(SeqCst);
+    assert!(rec.raw_level().rms_db() > -10.0);
+    assert_eq!(calls.load(SeqCst), wakes, "reading raw_level never wakes");
+    assert_eq!(live_raw.get(), rec.raw_level().meter());
+    rt.frame(0.05);
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+
+    let rec = Recorder::to_memory().fake(FakeMicrophone::sine(1000.0, 0.5));
+    let live_raw = rec.live_raw_level();
+    let mut rt = runtime();
+    rec.start();
+    rt.frame(0.02);
+    assert!(live_raw.get() > 0.0);
+    rec.cancel();
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+
+    // Empty and non-finite fake sample buffers remain silent and never poison readings.
+    for samples in [vec![], vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY]] {
+        let rec = Recorder::to_memory().fake(FakeMicrophone::samples(1_000, samples));
+        let mut rt = runtime();
+        rec.start();
+        rt.frame(0.05);
+        assert_eq!(rec.raw_level(), Level::SILENT);
+        assert_eq!(rec.live_raw_level().get(), 0.0);
+        rec.cancel();
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux"
+))]
+#[test]
+fn device_metered_publishes_raw_level_and_ignores_stale_attempts() {
+    let rec = Recorder::to_memory();
+    let live_raw = rec.live_raw_level();
+    let (session, commands) = backend::idle_session();
+    let (stale, attempt) = {
+        let mut c = rec.shared.ctl.lock().unwrap();
+        let (stale, attempt) = (c.seq.next(), c.seq.next());
+        c.phase = Phase::Recording { attempt, source: control::Source::Device(session), anchor: None };
+        (stale, attempt)
+    };
+    drop(commands);
+
+    let smoothed = Level::new(-3.0, -10.0);
+    let raw = Level::new(-6.0, -6.0);
+    rec.shared.metered(stale, smoothed, raw);
+    assert_eq!(rec.level(), Level::SILENT);
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+
+    rec.shared.metered(attempt, smoothed, raw);
+    assert_eq!(rec.level(), smoothed);
+    assert_eq!(rec.raw_level(), raw);
+    assert_eq!(live_raw.get(), raw.meter());
+
+    rec.shared.metered(attempt, smoothed, Level::SILENT);
+    assert_eq!(rec.level(), smoothed);
+    assert_eq!(rec.raw_level(), Level::SILENT);
+    assert_eq!(live_raw.get(), 0.0);
+
+    rec.shared.ctl.lock().unwrap().phase = Phase::Idle;
+}

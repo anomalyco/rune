@@ -109,6 +109,7 @@ fn sample_bounds_px(sample: &LayerSample, s: f32) -> [f32; 4] {
 fn push_transformed_instances(
     src: &[Instance],
     src_marks: Option<&[u32]>,
+    stationary_spans: &[[u32; 2]],
     dx_px: f32,
     dy_px: f32,
     outer_clip_px: [f32; 4],
@@ -128,7 +129,11 @@ fn push_transformed_instances(
         let mut inst = raw;
         let kind = inst.kind();
         let mark = src_marks.and_then(|s| s.get(idx).copied()).unwrap_or(0);
-        if translate && !matches!(kind, Some(Kind::LayerEnd)) {
+        let is_stationary = !stationary_spans.is_empty() && {
+            let u = idx as u32;
+            stationary_spans.iter().any(|&[s, e]| (s..e).contains(&u))
+        };
+        if translate && !is_stationary && !matches!(kind, Some(Kind::LayerEnd)) {
             inst.translate(dx_px, dy_px);
         }
         if inner_depth == 0 {
@@ -209,6 +214,7 @@ pub fn append_sampled_layer_instances(
             push_transformed_instances(
                 &content.instances,
                 src_marks,
+                content.stationary_spans(),
                 dx_px,
                 dy_px,
                 outer_clip_px,
@@ -243,6 +249,7 @@ pub fn append_sampled_layer_instances(
             push_transformed_instances(
                 &content.instances,
                 src_marks,
+                content.stationary_spans(),
                 dx_px,
                 dy_px,
                 outer_clip_px,
@@ -356,10 +363,17 @@ pub(crate) fn splice_presented_overlay_hits_with_scratch(
         else {
             continue;
         };
-        let origin_x = sample.screen_bounds.x - sample.snapped_scroll_offset.x;
-        let origin_y = sample.screen_bounds.y - sample.snapped_scroll_offset.y;
-        for local in &content.overlay_local_rects {
-            let world = PresentRect::new(origin_x + local.x, origin_y + local.y, local.w, local.h);
+        let stat_x = sample.screen_bounds.x;
+        let stat_y = sample.screen_bounds.y;
+        let origin_x = stat_x - sample.snapped_scroll_offset.x;
+        let origin_y = stat_y - sample.snapped_scroll_offset.y;
+        for (idx, local) in content.overlay_local_rects.iter().enumerate() {
+            let (ox, oy) = if content.stationary_targets.contains_overlay(idx as u32) {
+                (stat_x, stat_y)
+            } else {
+                (origin_x, origin_y)
+            };
+            let world = PresentRect::new(ox + local.x, oy + local.y, local.w, local.h);
             if let Some(clipped) = world.intersect(clip) {
                 out_overlay_hits.push(clipped.edges());
             }

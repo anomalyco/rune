@@ -544,6 +544,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
                 }
                 if let Some(frame) = latched_frame.as_deref() {
                     self.sync_captured_drawn_rects_for_frame(frame, Some(&plan));
+                    self.sync_captured_stationary_stuck_for_frame(frame);
                 }
                 if let Some((root_node, chrome, eval, changed)) = applied_chrome {
                     self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, true, changed);
@@ -636,6 +637,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
                     let pos = self.pointer.pos;
                     self.paint.present = Some(bridge);
                     self.sync_captured_drawn_rects_for_frame(&frame, None);
+                    self.sync_captured_stationary_stuck_for_frame(&frame);
                     if let Some((x, y)) = pos { self.refresh_hover_for_build(x, y); }
                 } else {
                     self.paint.present = Some(bridge);
@@ -670,6 +672,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
             if !host_effects && self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                 self.paint.present = Some(bridge);
                 self.sync_captured_drawn_rects_for_frame(&frame, None);
+                self.sync_captured_stationary_stuck_for_frame(&frame);
                 return true;
             }
             if self.tree.built && self.tree.built_matches() {

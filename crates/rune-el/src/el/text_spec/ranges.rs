@@ -8,6 +8,24 @@ use super::{SharedSpans, TextCold, TextSpec, TextStr};
 
 type Cut<'a> = (u32, u32, Option<&'a str>);
 
+/// Returns the longest valid UTF-8 prefix of `s` with byte length `<= max_bytes`, and whether
+/// at least one byte was omitted.
+fn slice_utf8_capped(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        (s, false)
+    } else {
+        (&s[..s.floor_char_boundary(max_bytes)], true)
+    }
+}
+
+/// Appends the longest valid UTF-8 prefix of `s` that fits within `max_bytes` total bytes in
+/// `out`, returning `true` when at least one byte of `s` was omitted.
+pub(super) fn push_str_capped(out: &mut String, s: &str, max_bytes: usize) -> bool {
+    let (head, truncated) = slice_utf8_capped(s, max_bytes.saturating_sub(out.len()));
+    out.push_str(head);
+    truncated
+}
+
 /// What [`TextSpec::extract_slice`] reads from a text's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct Extract {
@@ -238,18 +256,25 @@ impl TextSpec {
     /// The authored text of `content[start..end]` as copying takes it, without its
     /// [`El::uncopied`](crate::El::uncopied) bytes.
     #[doc(hidden)] pub fn copy_slice(&self, start: u32, end: u32) -> Option<String> {
+        self.copy_slice_capped(start, end, usize::MAX).map(|(s, _)| s)
+    }
+
+    /// Like [`Self::copy_slice`], stopping at `max_bytes` UTF-8 bytes on a character boundary
+    /// without materializing the full slice first. Returns `(text, truncated)`.
+    #[doc(hidden)] pub fn copy_slice_capped(&self, start: u32, end: u32, max_bytes: usize) -> Option<(String, bool)> {
         if self.redacted {
             return None;
         }
         // An empty range copies nothing, even inside a cased character whose authored form
         // `source_slice` would widen it to.
         if end <= start {
-            return Some(String::new());
+            return Some((String::new(), false));
         }
         if self.cold.copy_edit.is_some() {
-            return self.copy_edit_plain(start as usize, end as usize);
+            return self.copy_edit_plain_capped(start as usize, end as usize, max_bytes);
         }
-        self.extract_slice(start, end, Extract::COPY).map(std::borrow::Cow::into_owned)
+        let (cow, truncated) = self.extract_slice_capped_for(self.content_str(), start, end, Extract::COPY, max_bytes)?;
+        Some((cow.into_owned(), truncated))
     }
 
     /// The replaced inline images (`InlineImage::label`) that say a label in place of their
@@ -271,6 +296,17 @@ impl TextSpec {
 
     /// Like [`Self::extract_slice`], operating on an already-resolved `content` slice.
     #[doc(hidden)] pub fn extract_slice_for<'a>(&'a self, content: &'a str, start: u32, end: u32, how: Extract) -> Option<std::borrow::Cow<'a, str>> {
+        self.extract_slice_capped_for(content, start, end, how, usize::MAX).map(|(s, _)| s)
+    }
+
+    fn extract_slice_capped_for<'a>(
+        &'a self,
+        content: &'a str,
+        start: u32,
+        end: u32,
+        how: Extract,
+        max_bytes: usize,
+    ) -> Option<(std::borrow::Cow<'a, str>, bool)> {
         let use_source_cuts = how.authored
             && self.cold.source.is_some()
             && ((how.drop_uncopied && !self.cold.source_uncopied.is_empty())
@@ -333,19 +369,26 @@ impl TextSpec {
                 }
             }
             if cuts.is_empty() {
-                return src.text.get(sa as usize..sb as usize).map(std::borrow::Cow::Borrowed);
+                return src.text.get(sa as usize..sb as usize).map(|s| {
+                    let (head, truncated) = slice_utf8_capped(s, max_bytes);
+                    (std::borrow::Cow::Borrowed(head), truncated)
+                });
             }
             rune_core::sort::sort_by_u64_key_stable(&mut cuts, |c| u64::from(c.0));
-            let mut out = String::with_capacity(sb.saturating_sub(sa) as usize);
+            let mut out = String::with_capacity((sb.saturating_sub(sa) as usize).min(max_bytes));
             let mut at = sa;
             for (a, b, label) in cuts {
                 if b <= at { continue; }
-                if a > at { out.push_str(src.text.get(at as usize..a.min(sb) as usize)?); }
-                if let Some(label) = label { out.push_str(label); }
+                if a > at && push_str_capped(&mut out, src.text.get(at as usize..a.min(sb) as usize)?, max_bytes) {
+                    return Some((std::borrow::Cow::Owned(out), true));
+                }
+                if let Some(label) = label && push_str_capped(&mut out, label, max_bytes) {
+                    return Some((std::borrow::Cow::Owned(out), true));
+                }
                 at = b;
             }
-            if at < sb { out.push_str(src.text.get(at as usize..sb as usize)?); }
-            return Some(std::borrow::Cow::Owned(out));
+            let truncated = at < sb && push_str_capped(&mut out, src.text.get(at as usize..sb as usize)?, max_bytes);
+            return Some((std::borrow::Cow::Owned(out), truncated));
         }
         let slice = |a: u32, b: u32| if how.authored {
             self.source_slice_for(content, a, b)
@@ -383,20 +426,27 @@ impl TextSpec {
             }
         }
         if cuts.is_empty() {
-            return slice(start, end).map(std::borrow::Cow::Borrowed);
+            return slice(start, end).map(|s| {
+                let (head, truncated) = slice_utf8_capped(s, max_bytes);
+                (std::borrow::Cow::Borrowed(head), truncated)
+            });
         }
         rune_core::sort::sort_by_u64_key_stable(&mut cuts, |c| u64::from(c.0));
-        let mut out = String::with_capacity(end.saturating_sub(start) as usize);
+        let mut out = String::with_capacity((end.saturating_sub(start) as usize).min(max_bytes));
         let mut at = start;
         for (a, b, label) in cuts {
             // Wholly inside what an earlier cut took.
             if b <= at { continue; }
-            if a > at { out.push_str(slice(at, a.min(end))?); }
-            if let Some(label) = label { out.push_str(label); }
+            if a > at && push_str_capped(&mut out, slice(at, a.min(end))?, max_bytes) {
+                return Some((std::borrow::Cow::Owned(out), true));
+            }
+            if let Some(label) = label && push_str_capped(&mut out, label, max_bytes) {
+                return Some((std::borrow::Cow::Owned(out), true));
+            }
             at = b;
         }
-        if at < end { out.push_str(slice(at, end)?); }
-        Some(std::borrow::Cow::Owned(out))
+        let truncated = at < end && push_str_capped(&mut out, slice(at, end)?, max_bytes);
+        Some((std::borrow::Cow::Owned(out), truncated))
     }
 
     /// Where inline link `link` goes, checked by [`crate::open_url::check_href`]: its

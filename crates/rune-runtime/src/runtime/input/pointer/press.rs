@@ -153,7 +153,7 @@ impl RuntimeCore {
         self.cancel_edge_drag();
         self.cancel_long_press();
         let _ = self.cancel_mouse_scroll_drag();
-        if self.pointer.press.is_held() || self.edit.selectable.phase.drag_active() {
+        if self.pointer.press.is_held() || self.edit.selectable.phase.drag_active() || self.edit.text_drag.is_engaged() {
             if self.edit.input_click.captured() {
                 self.edit.clear_input_click();
             }
@@ -516,6 +516,14 @@ impl RuntimeCore {
             self.leave_after_release(false);
             return;
         }
+        if self.edit.text_drag.cancel() {
+            let left = self.pointer.press.held().is_some_and(|h| h.left);
+            self.finish_cancelled_text_drag();
+            self.pointer.clear_press_clicks();
+            self.move_pointer(app, x, y, false, true);
+            self.leave_after_release(left);
+            return;
+        }
         let held = self.pointer.press.held().filter(|h| h.button == crate::PointerButton::Primary)
             .map(|h| (h.left, h.moved || !h.within_slop((x, y))));
         if let Some((left, moved)) = held && self.cancel_drag_at(Some((x, y))) {
@@ -580,11 +588,12 @@ impl RuntimeCore {
                 self.pointer.set_left(false);
             }
             if moved || !self.pointer.left() {
-                self.step_text_drag_move(x, y, false);
+                self.step_text_drag_move(app, x, y, false);
             }
         } else if moved || !self.pointer.left() {
             self.move_pointer(app, x, y, moved, !self.pointer.is_touch_input());
         }
+        let text_drag_was_active = self.edit.text_drag.is_active();
         self.finish_text_drag_on_release(x, y);
         // A drag that selected text is a selection, not a press.
         let selected = self.selected_by_drag();
@@ -597,7 +606,7 @@ impl RuntimeCore {
         let interval = self.double_click_interval;
         let Some(h) = self.pointer.press.held() else { return false };
         // Only clicks pair: a press that dragged or was held past the interval is neither half.
-        let first = if !input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
+        let first = if !input_capture && !text_drag_was_active && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
             && h.button == crate::PointerButton::Primary
             && h.modified_press.is_none()
             && let Some(i) = self.live_index(&h.path)
@@ -611,7 +620,7 @@ impl RuntimeCore {
         self.sync_pressing_observer(false);
         let (inside, double) = (held.inside(), held.hit.second());
         let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, modified_press, activation, vel, .. } = *held;
-        if moved { self.pointer.clear_press_clicks(); }
+        if moved || text_drag_was_active { self.pointer.clear_press_clicks(); }
         let press_clicks = if held.touch {
             if inside && !moved {
                 self.pointer.press_clicks.touch_tap(&path, button, now, (x, y), interval)
@@ -682,11 +691,11 @@ impl RuntimeCore {
         }
         // A press that travelled past `CLICK_SLOP` (mouse) or `TOUCH_SLOP` (touch) latched
         // `moved = true` in `move_pointer`: even if it returns before release, it is a drag.
-        if !disabled && let Some(k) = link.filter(|_| inside && !moved) { self.link_up(&path, k, x, y, button, held.touch, press_clicks, activation); }
-        let press = has_press && inside && !selected && !pressed_on_down && !(has_drag && moved);
+        if !disabled && !text_drag_was_active && let Some(k) = link.filter(|_| inside && !moved) { self.link_up(&path, k, x, y, button, held.touch, press_clicks, activation); }
+        let press = has_press && inside && !selected && !text_drag_was_active && !pressed_on_down && !(has_drag && moved);
         let middle = middle_press && inside;
         let click = !moved && now - down_at <= interval;
-        let double_press = has_double && inside && click && button == crate::PointerButton::Primary && double;
+        let double_press = has_double && inside && click && !text_drag_was_active && button == crate::PointerButton::Primary && double;
         let point = (press || middle || double_press).then(|| self.pointer_event(i, x, y).with_touch(held.touch));
         if press {
             self.frame.queue.push_press(Action::Press(path.clone(), button, held.touch, point, press_clicks), activation);

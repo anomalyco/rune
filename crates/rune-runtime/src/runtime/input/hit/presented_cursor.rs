@@ -186,7 +186,7 @@ impl PresentedRunCache {
     fn ensure_layer_grids(&mut self, bridge: &PresentBridge) {
         let mut live_eligible = 0usize;
         for content in &bridge.contents {
-            if content.targets.len() < GRID_THRESHOLD {
+            if content.has_stationary_targets || content.targets.len() < GRID_THRESHOLD {
                 continue;
             }
             live_eligible += 1;
@@ -226,6 +226,7 @@ impl PresentedRunCache {
 
     #[inline]
     fn layer_grid_for(&self, content: &RetainedLayerContent) -> Option<&LayerTargetGrid> {
+        if content.has_stationary_targets { return None; }
         self.layer_grids
             .get(&content.layer_id)
             .and_then(|slot| slot.as_ref())
@@ -411,6 +412,7 @@ impl RuntimeCore {
                     // snapped_scroll_offset)` avoid scanning every visible entry across 120 Hz
                     // `PoseOnly` scroll ticks with zero per-tick spatial grid rebuilds.
                     if allow_grid
+                        && !content.has_stationary_targets
                         && let Some(sample) = frame.layer(content.layer_id)
                         && sample.content_id == Some(content.key.0)
                         && sample.opacity > 0.0
@@ -547,7 +549,8 @@ impl RuntimeCore {
                 let content = &bridge.contents[run.content_idx];
                 if content.is_occluded_at(point) { continue; }
                 let Some(entries) = valid_run_entries(&frame, run, reg) else { continue };
-                if let Some(sample) = frame.layer(content.layer_id)
+                if !content.has_stationary_targets
+                    && let Some(sample) = frame.layer(content.layer_id)
                     && sample.content_id == Some(content.key.0)
                     && sample.opacity > 0.0
                     && content.targets.len() >= GRID_THRESHOLD

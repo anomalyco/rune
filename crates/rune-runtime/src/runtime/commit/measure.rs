@@ -102,8 +102,10 @@ impl RuntimeCore {
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let _focus_keys = self.scope_focus_target_keys();
         let selection = self.selection_by_path();
-        let (m, text) = self.measurement(app, committing);
-        Measured { selection, ..m.finish_from(text, tx, passes) }
+        self.with_layout_fallback(committing, passes, |this| {
+            let (m, text) = this.measurement(app, committing);
+            Measured { selection, ..m.finish_from(text, tx, passes) }
+        })
     }
 
     #[doc(hidden)] pub fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
@@ -344,7 +346,7 @@ impl Measurement<'_> {
     /// the kept lists, the culled row paths, the offscreen focused fields and the picked windows,
     /// and any staged `virtual_items` window a retry would otherwise commit into its tree.
     #[doc(hidden)] pub fn abandon_build_staging(&mut self) {
-        self.kept_lists.clear();
+        self.kept_lists.clear(); self.parked_scroll_seed = None;
         self.virtual_culled.clear();
         self.virtual_inputs.clear();
         self.windowed.clear(); self.windowed_pass = false;
@@ -371,7 +373,7 @@ impl Measurement<'_> {
     }
 
     fn build_root(&mut self, text: &mut TextSystem, cx: cx::CxCore, tx: &Tx, force_all: bool, keep_windows: bool) -> (El, cx::CxCore) {
-        self.with_view_reads(|this| this.lend_built(text, tx, force_all, keep_windows, |this| this.root_view(cx)))
+        self.with_view_reads(|this| this.with_layout_fallback_build(|this| this.lend_built(text, tx, force_all, keep_windows, |this| this.with_committed_layout_fallback(|| this.root_view(cx)))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -417,7 +419,7 @@ impl Measurement<'_> {
         memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
         nodes.clear();
         *self.spare_nodes = nodes;
-        reused.clear();
+        reused.clear(); self.parked_scroll_seed = None;
         self.memo_reuse.pending_scratch = pending;
         self.memo_reuse.reused_scratch = reused;
         self.return_layout(taffy);

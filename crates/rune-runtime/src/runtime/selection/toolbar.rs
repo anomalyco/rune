@@ -86,6 +86,10 @@ impl RuntimeCore {
     /// `El::click_slop` — two select a word, three a paragraph, and Shift extends the current one
     /// into another text of its group). Anywhere else it clears the selection.
     #[doc(hidden)] pub fn selection_down(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool, wait_slop: bool) {
+        self.selection_down_with_primary(target, None, x, y, touch, wait_slop);
+    }
+
+    fn selection_down_with_primary(&mut self, target: Option<usize>, primary: Option<usize>, x: f32, y: f32, touch: bool, wait_slop: bool) {
         use super::selectable::{Unit, phase, virtual_selection::EndRef, with_trailing_space};
         let Some(i) = target.filter(|&i| self.is_selectable(i)) else {
             self.clear_text_selection();
@@ -98,6 +102,12 @@ impl RuntimeCore {
         let content = self.content_of(i).to_owned();
         let now = self.now_clock();
         let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3);
+        if !touch
+            && clicks == 1
+            && self.try_arm_selectable_text_drag(i, primary, (x, y), on_link, wait_slop)
+        {
+            return;
+        }
         let i_end = EndRef::Mounted(i);
         let holder = self.selection_holder_end().filter(|&h| h == i_end || self.end_same_group(h, i_end));
         match holder {
@@ -369,7 +379,7 @@ impl RuntimeCore {
         if target.or_else(|| self.top_hit(x, y)).is_some_and(|t| self.press_keeps_selection(t)) { return; }
         let wait_slop = !touch && target.is_some_and(|t| self.tree.nodes[t].handlers.click_slop.is_some());
         if let Some(i) = self.selectable_at(x, y) {
-            self.selection_down(Some(i), x, y, touch, wait_slop);
+            self.selection_down_with_primary(Some(i), target, x, y, touch, wait_slop);
         } else if let Some(i) = self.marker_anchor_at(x, y) {
             self.selection_down_marker(i, x, y, touch);
         } else if !touch && let Some((i, at)) = self.group_space_anchor_at(target, x, y) {

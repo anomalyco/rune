@@ -3,8 +3,10 @@
 use super::*;
 use crate::el::layout::el_cold_setters;
 
+mod adaptive_glyph;
 mod types;
 
+pub use adaptive_glyph::AdaptiveGlyph;
 #[doc(hidden)] pub use types::InputModelFlags;
 pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine, WritingTools};
 
@@ -561,6 +563,7 @@ impl El {
             input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
             input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
             input.writing_tools = WritingTools::None;
+            input.adaptive_glyph = None;
             input.concealed_override = None;
             input.replacements_override = None;
             let single = input.single_line;

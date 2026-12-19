@@ -94,8 +94,8 @@ impl Shared {
                     let now = c.now();
                     for effect in c.step(event, now) {
                         match effect {
-                            Effect::Silence => self.publish(Level::SILENT),
-                            Effect::Publish(level) => self.publish(level),
+                            Effect::Silence => self.publish(Level::SILENT, Level::SILENT),
+                            Effect::Publish { level, raw } => self.publish(level, raw),
                             Effect::Ask { attempt } => unlocked.push(Unlocked::Ask(attempt)),
                             Effect::Open { attempt } => match self.fake_mic() {
                                 Some(mic) => {
@@ -247,9 +247,11 @@ impl Shared {
         self.settle();
     }
 
-    fn publish(&self, level: Level) {
+    fn publish(&self, level: Level, raw: Level) {
         self.level.store(super::pack(level), Ordering::Release);
+        self.raw_level.store(super::pack(raw), Ordering::Release);
         self.live.set(level.meter());
+        self.live_raw.set(raw.meter());
     }
 
     /// Stops synchronously on blocking backends, or starts async finalization on web.
@@ -457,8 +459,8 @@ impl Shared {
         )),
         allow(dead_code)
     )]
-    pub(crate) fn metered(self: &Arc<Self>, attempt: Attempt, level: Level) {
-        self.apply(Event::Metered { attempt, level });
+    pub(crate) fn metered(self: &Arc<Self>, attempt: Attempt, level: Level, raw: Level) {
+        self.apply(Event::Metered { attempt, level, raw });
     }
 }
 

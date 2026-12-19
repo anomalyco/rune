@@ -11,6 +11,31 @@ use crate::draw::{
 };
 use crate::{BatchBind, Renderer, pass, variant};
 
+/// Partitions `plan.retained_start..plan.retained_end` around validated, sorted, non-overlapping
+/// `plan.stationary_spans()` into alternating posed (`RetainedPose`) and stationary (`Normal`)
+/// sub-spans, preserving exact global painter's order under the caller's `plan.scissor_px`.
+#[inline]
+pub(super) fn for_each_retained_subspan(
+    plan: &PosePlan,
+    opaque_safe_pose: bool,
+    unscaled_viewport: bool,
+    mut f: impl FnMut(Range<u32>, PoseBindMode, bool),
+) {
+    let mut cursor = plan.retained_start;
+    for &[s, e] in plan.stationary_spans() {
+        if cursor < s {
+            f(cursor..s, PoseBindMode::RetainedPose, opaque_safe_pose);
+        }
+        if s < e {
+            f(s..e, PoseBindMode::Normal, unscaled_viewport);
+        }
+        cursor = e;
+    }
+    if cursor < plan.retained_end {
+        f(cursor..plan.retained_end, PoseBindMode::RetainedPose, opaque_safe_pose);
+    }
+}
+
 impl Renderer {
     /// Executes one 16-byte GPU pose-only window frame with zero instance uploads, zero rebatching,
     /// and zero offscreen layer passes:
@@ -204,12 +229,13 @@ impl Renderer {
                     if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
                         let raw = &mut *active;
                         raw.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                        self.draw_pose_span(
-                            raw,
-                            self.format,
-                            plan.retained_start..plan.retained_end,
-                            PoseBindMode::RetainedPose,
+                        for_each_retained_subspan(
+                            &plan,
                             opaque_safe_pose,
+                            unscaled_viewport,
+                            |range, mode, opaque_safe| {
+                                self.draw_pose_span(raw, self.format, range, mode, opaque_safe);
+                            },
                         );
                     }
                     active.set_scissor(None, [cw, ch]);
@@ -260,12 +286,13 @@ impl Renderer {
                     // 2. Retained range [retained_start..retained_end) with 16 B pose projection.
                     if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
                         pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                        self.draw_pose_span(
-                            &mut pass,
-                            self.format,
-                            plan.retained_start..plan.retained_end,
-                            PoseBindMode::RetainedPose,
+                        for_each_retained_subspan(
+                            &plan,
                             opaque_safe_pose,
+                            unscaled_viewport,
+                            |range, mode, opaque_safe| {
+                                self.draw_pose_span(&mut pass, self.format, range, mode, opaque_safe);
+                            },
                         );
                         pass.set_scissor_rect(0, 0, cw, ch);
                     } else if use_layer_range && cw > 0 && ch > 0 {

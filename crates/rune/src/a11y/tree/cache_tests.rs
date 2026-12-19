@@ -373,8 +373,12 @@ fn live_text_and_live_range_value_skip_unchanged_siblings() {
     mirror.apply(u2);
     mirror.assert_matches_full(&rt, "live_range_value tick");
     let s2 = rt.core().a11y_last_walk_stats();
+    assert!(
+        crate::a11y::tree::update::last_range_value_only(),
+        "isolated live_range_value tick must take the range_value_only fast path: {s2:?}",
+    );
     assert_eq!(s2.content_hashed, 0, "range change hashes zero text: {s2:?}");
-    assert!(s2.subtrees_skipped >= 12, "all 12 memo cards must skip: {s2:?}");
+    assert_eq!(s2.nodes_visited, 0, "range-only fast path skips walking siblings: {s2:?}");
     assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(0.75));
 }
 

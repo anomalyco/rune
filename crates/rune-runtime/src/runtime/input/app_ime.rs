@@ -35,6 +35,18 @@ use super::*;
     /// The platform input method itself ended composition (`unmarkText`), committing any open
     /// composition on this target without requesting a session reset.
     FinishComposition,
+    /// An inline adaptive image glyph (such as an iOS 18.0+ Genmoji) delivered to the focused
+    /// field's `El::on_adaptive_glyph` callback. Boxed to keep `KeyboardEdit` and `Action` small.
+    ///
+    /// When `expected_window` is `Some((offset, len, hash))`, dispatch verifies that the live
+    /// `TextEdit::text` slice at `offset..offset + len` still exists on UTF-8 char boundaries with
+    /// matching `TextEdit::hash_bytes` (and covers any `replacement_range`) before invoking the
+    /// callback, dropping stale offsets if a queued edit or composition commit was rejected or
+    /// transformed (for example by `El::max_len`).
+    AdaptiveGlyph {
+        glyph: Box<crate::AdaptiveGlyph>,
+        expected_window: Option<(usize, usize, u64)>,
+    },
 }
 
 /// What the app's editor was last told the input method shows.
@@ -116,6 +128,35 @@ impl Drop for AppComposition {
     [r[0] / s, r[1] / s, (r[2] - r[0]) / s, (r[3] - r[1]) / s]
 }
 
+fn adaptive_glyph_matches_edit(
+    edit: &crate::edit::TextEdit,
+    replacement_range: Option<&std::ops::Range<usize>>,
+    expected_window: Option<(usize, usize, u64)>,
+) -> bool {
+    if let Some(range) = replacement_range
+        && (edit.is_composing() || edit.text.get(range.clone()).is_none())
+    {
+        return false;
+    }
+    if let Some((offset, len, hash)) = expected_window {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        let Some(window) = edit.text.get(offset..end) else {
+            return false;
+        };
+        if crate::edit::TextEdit::hash_bytes(window.as_bytes()) != hash {
+            return false;
+        }
+        if let Some(range) = replacement_range
+            && (range.start < offset || range.end > end)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl RuntimeCore {
     /// Whether the app's own editor currently holds an open composition.
     #[doc(hidden)] pub fn app_ime_composing(&self, app: &dyn AppDriver) -> bool {
@@ -161,6 +202,19 @@ impl RuntimeCore {
             return Some(crate::WritingTools::None);
         }
         Some(self.focused_input()?.effective_writing_tools())
+    }
+
+    /// Whether the currently focused editable text field accepts inline adaptive image glyphs
+    /// (registers [`El::on_adaptive_glyph`](crate::El::on_adaptive_glyph) and is not read-only,
+    /// disabled, hidden, exiting, or secure directly or via an enclosing
+    /// [`El::secure`](crate::El::secure) subtree).
+    #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub fn focused_editable_accepts_adaptive_glyph(&self) -> bool {
+        if self.focused_editable_input().is_none() || self.focused_ime_is_secure() {
+            return false;
+        }
+        self.focused_input()
+            .is_some_and(crate::el::InputSpec::accepts_adaptive_glyph)
     }
 
     /// Whether a plain Return key inserts a newline in the currently focused editable field.
@@ -422,6 +476,55 @@ impl RuntimeCore {
                     }
                     false
                 }
+            },
+            KeyboardEdit::AdaptiveGlyph {
+                glyph,
+                expected_window,
+            } => match target {
+                KeyboardTarget::Field { .. } => {
+                    if self.focused_input_read_only()
+                        || self.focused_ime_is_secure()
+                        || glyph.image_bytes.is_empty()
+                        || glyph.image_bytes.len() > crate::AdaptiveGlyph::MAX_IMAGE_BYTES
+                    {
+                        return false;
+                    }
+                    let Some((hook, access)) = self
+                        .focused_input()
+                        .filter(|i| i.accepts_adaptive_glyph())
+                        .and_then(|i| i.adaptive_glyph.clone().zip(i.access.clone()))
+                    else {
+                        return false;
+                    };
+                    if access(app.states()).is_none_or(|edit| {
+                        edit.is_secure()
+                            || !adaptive_glyph_matches_edit(
+                                edit,
+                                glyph.replacement_range.as_ref(),
+                                expected_window,
+                            )
+                    }) {
+                        return false;
+                    }
+                    self.edit.pending_period_space = None;
+                    let payload = *glyph;
+                    let mut delivered = false;
+                    let _ = self.with_focused_state(
+                        app,
+                        crate::InputCause::ImeCommit,
+                        |mut state, access, tx| {
+                            if access(state.reborrow()).is_none_or(|e| e.is_secure()) {
+                                return EditOutcome::default();
+                            }
+                            hook(state, payload, tx);
+                            delivered = true;
+                            EditOutcome::default()
+                        },
+                        one,
+                    );
+                    delivered
+                }
+                KeyboardTarget::App { .. } => false,
             },
         }
     }

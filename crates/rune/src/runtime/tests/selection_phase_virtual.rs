@@ -210,6 +210,7 @@ impl Walk {
     fn new() -> Self {
         let mut rt = Runtime::new((), view, (300.0, 120.0), Env::new(true, 1.0));
         rt.double_click_interval = 0.3;
+        rt.set_text_drag_and_drop(false);
         let mut walk = Self { rt, dev: Dev::new(), top: true, at: Spot::HiStart };
         walk.settle();
         walk

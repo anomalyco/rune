@@ -1,29 +1,35 @@
-//! Fast-path accessibility update classification (`focus_only`, `announce_only`, `scrolled_only`,
-//! backed by `O(watched)` geometry fingerprinting to skip full tree rebuilds) and lock-free
-//! pre-build `BoundsMode::DeferInMotion` slot suppression (zero `SharedA11yTree` locks on the UI
-//! thread).
+//! Fast-path accessibility update classification (`focus_only`, `announce_only`,
+//! `range_value_only`, `scrolled_only`, backed by `O(watched)` geometry fingerprinting to skip
+//! full tree rebuilds) and lock-free pre-build `BoundsMode::DeferInMotion` slot suppression
+//! (zero `SharedA11yTree` locks on the UI thread).
 
-use rune_a11y::{Affine, UpdateKind};
-use rune_runtime::a11y::batch::{A11yCommitBatch, PreparedBatch, is_collapsed_bounds};
+use std::sync::Arc;
 
-use super::super::super::semantic::SemanticRevision;
-use super::super::super::{roles, text};
-use super::super::cache::{A11yWalkOutcome, WalkCache};
-use super::super::stamp::Stamp;
-use super::super::{
-    A11yTree, ANNOUNCER, Changes, ROOT, Slot, TOOLTIP, WalkView, element_id, focus_now,
-    is_transform_container, link_id, mix, rect, round, walk,
+use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Role, UpdateKind};
+use rune_runtime::a11y::batch::{
+    A11yCommitBatch, BatchNode, PreparedBatch, is_collapsed_bounds,
 };
+
+use super::super::super::key_index::Relations;
+use super::super::super::semantic::SemanticRevision;
+use super::super::super::{node, roles, text};
 #[cfg(any(test, feature = "test-helpers"))]
 use super::super::cache::A11yWalkStats;
-use super::BoundsMode;
-use crate::a11y_ext::SemanticHostA11yExt;
+use super::super::cache::{self, A11yWalkOutcome, WalkCache};
+use super::super::stamp::Stamp;
+use super::super::{
+    A11yTree, ANNOUNCER, Changes, ROOT, Slot, TOOLTIP, WalkFlags, WalkView, element_id, focus_now,
+    is_transform_container, lines_box_id, link_id, mix, rect, round, walk,
+};
+use super::{BoundsMode, SentSlotMeta};
+use crate::a11y_ext::{SemanticHostA11yExt, SemanticViewA11yExt};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 #[cfg(any(test, feature = "test-helpers"))]
 thread_local! {
     static LAST_PREBUILD_DEFERRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAST_ANNOUNCE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_RANGE_VALUE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Number of changed slots skipped before `walk::build_with_deferred` on the last committed update.
@@ -40,10 +46,18 @@ pub fn last_announce_only() -> bool {
     LAST_ANNOUNCE_ONLY.get()
 }
 
+/// Whether the last committed update took the `range_value_only` fast path.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn last_range_value_only() -> bool {
+    LAST_RANGE_VALUE_ONLY.get()
+}
+
 #[cfg(any(test, feature = "test-helpers"))]
 pub(super) fn reset_fast_stats() {
     LAST_PREBUILD_DEFERRED.set(0);
     LAST_ANNOUNCE_ONLY.set(false);
+    LAST_RANGE_VALUE_ONLY.set(false);
 }
 
 pub(super) enum FastOutcome {
@@ -58,7 +72,14 @@ pub(super) enum FastOutcome {
     AnnounceOnly {
         deferred_geom: bool,
     },
+    RangeValueOnly,
     FullOrIncremental,
+}
+
+pub(super) enum RangeOutcome {
+    Emitted(PreparedBatch),
+    NoChange,
+    Fallback,
 }
 
 /// Classifies a turn against `tree`'s last published stamp and geometry generations without
@@ -187,6 +208,28 @@ pub(super) fn classify(
         }
     }
 
+    if nodes_match
+        && geom_clean_at_rest
+        && prev.live_texts != stamp.live_texts
+        && prev.live_paint_texts == stamp.live_paint_texts
+        && prev.exiting_len == 0
+        && stamp.exiting_len == 0
+        && !view.announcement().has_queued()
+        && !view.has_dirty_range_overflow()
+        && !view.dirty_range_nodes().is_empty()
+        && tree.cache.allows_range_value_only(view, stamp)
+    {
+        let expected = Stamp {
+            live_texts: stamp.live_texts,
+            urgent_props: stamp.urgent_props,
+            animating: stamp.animating,
+            ..prev.clone()
+        };
+        if expected == *stamp {
+            return FastOutcome::RangeValueOnly;
+        }
+    }
+
     FastOutcome::FullOrIncremental
 }
 
@@ -298,6 +341,202 @@ pub(super) fn prepare_announce_only(
         drawn_gen,
         had_defer_candidates: false,
         suppressed_bounds: deferred_geom,
+        check_shrink: false,
+    })
+}
+
+struct BuiltRangeNode {
+    slot_idx: usize,
+    id: AkId,
+    print: u64,
+    node: AkNode,
+}
+
+/// Extracts an `O(dirty)` delta batch updating only dirty `Property::RangeValue` leaf elements
+/// without walking unrelated siblings or locking `SharedA11yTree`. Validates and builds every
+/// dirty node before mutating `A11yTree` or minting a revision, returning `Fallback` on any
+/// ineligible, hidden, unmounted, secure, inert, relational, live-region, or non-leaf node.
+pub(super) fn try_prepare_range_value_only(
+    host: &mut SemanticHost<'_>,
+    stamp: &Stamp,
+    on_revision: &mut dyn FnMut(SemanticRevision),
+) -> RangeOutcome {
+    let (focus, drawn_gen, updates) = {
+        let view = host.view();
+        let Some(tree) = view.a11y() else {
+            return RangeOutcome::Fallback;
+        };
+        let dirty = view.dirty_range_nodes();
+        if dirty.is_empty() || view.has_dirty_range_overflow() {
+            return RangeOutcome::Fallback;
+        }
+        let nodes = view.nodes();
+        let rels = Relations::lazy();
+        let mut updates = Vec::with_capacity(dirty.len());
+        for &node_id in dirty {
+            let Some(i) = view.index_of_id(node_id) else {
+                return RangeOutcome::Fallback;
+            };
+            let Some(n) = nodes.get(i) else {
+                return RangeOutcome::Fallback;
+            };
+            if n.id != node_id
+                || !view.scene_contains(node_id)
+                || n.is_moved_stub()
+                || n.a11y.hidden
+                || n.hidden()
+                || n.vis.opacity <= 0.01
+                || view.is_exiting(node_id)
+                || crate::runtime::is_elided_inline_child(nodes, i)
+                || n.is_secure()
+                || view.node_is_secure(i)
+                || n.inert()
+                || !view.allowed(i)
+                || n.text_spec().is_some()
+                || n.input.is_some()
+                || n.vis.grid.is_some()
+                || n.scroll.is_some()
+                || view.is_caret_browsing_node(n)
+                || cache::hash::node_has_relation(n)
+            {
+                return RangeOutcome::Fallback;
+            }
+            let Some(more) = n.a11y.more.as_deref() else {
+                return RangeOutcome::Fallback;
+            };
+            if more.range.is_none()
+                || more.proxy.clip
+                || more.proxy.focused
+                || more.proxy.modal
+                || more.set.is_some()
+                || more.list_start.is_some()
+            {
+                return RangeOutcome::Fallback;
+            }
+            let Some((slot_idx, slot, parent_role, content_print)) =
+                tree.cache.range_leaf_slot(i, node_id)
+            else {
+                return RangeOutcome::Fallback;
+            };
+            if slot.live_sig.is_some()
+                || slot.set_size.is_some()
+                || slot.text_sub_print != 0
+                || slot.walk.flags.has(WalkFlags::GONE)
+                || slot.walk.flags.has(WalkFlags::MODAL_GONE)
+                || slot.walk.flags.has(WalkFlags::SECURE)
+                || slot.walk.flags.has(WalkFlags::IN_LEAF_CONTROL)
+                || slot.role == Role::ListItem
+                || slot.role == Role::Row
+                || roles::ordered_set_item_in(slot.role, parent_role)
+                || view.virtual_list(&n.path).is_some()
+                || node::role(view, i) != Some(slot.role)
+            {
+                return RangeOutcome::Fallback;
+            }
+            let ak_id = slot.id;
+            let Some(&old_print) = tree.sent_prints.get(&ak_id) else {
+                return RangeOutcome::Fallback;
+            };
+            let Some(meta) = tree.sent_slot_meta.get(&ak_id.0) else {
+                return RangeOutcome::Fallback;
+            };
+            if meta.role != slot.role
+                || meta.has_lbox
+                || meta.elem_kids_count != 0
+                || tree.sub_prints.contains_key(&ak_id.0)
+                || tree.sent_sub_children.contains_key(&ak_id.0)
+                || tree.sent_prints.contains_key(&lines_box_id(node_id))
+            {
+                return RangeOutcome::Fallback;
+            }
+            let (node_print, text_sub_print) =
+                node::print_with_sub(view, i, slot.role, &slot.walk, &rels);
+            if text_sub_print != 0 {
+                return RangeOutcome::Fallback;
+            }
+            // Matches walk::visit_node + Step 5 finalization for a childless slot with no set size.
+            let new_print = mix(mix(mix(node_print, content_print), 0), 0);
+            if new_print == old_print {
+                continue;
+            }
+            let built = node::build_node(view, i, slot.role, &slot.walk, &rels);
+            if !built.children().is_empty() {
+                return RangeOutcome::Fallback;
+            }
+            updates.push(BuiltRangeNode {
+                slot_idx,
+                id: ak_id,
+                print: new_print,
+                node: built,
+            });
+        }
+        (focus_now(view), view.drawn_gen(), updates)
+    };
+    if updates.is_empty() {
+        let Some(tree) = host.a11y_mut() else {
+            return RangeOutcome::Fallback;
+        };
+        tree.cache.note_range_value_only(stamp.live_texts);
+        tree.stamp = Some(stamp.clone());
+        tree.drawn_gen = drawn_gen;
+        tree.changes = Changes::default();
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            tree.last_stats = A11yWalkStats::default();
+            LAST_RANGE_VALUE_ONLY.set(true);
+        }
+        return RangeOutcome::NoChange;
+    }
+    let revision = host.next_semantic_revision();
+    let (shared, pass, heap_bytes, batch_nodes) = {
+        let Some(tree) = host.a11y_mut() else {
+            return RangeOutcome::Fallback;
+        };
+        tree.pass = tree.pass.wrapping_add(1);
+        let pass = tree.pass;
+        let mut batch_nodes = Vec::with_capacity(updates.len());
+        for u in updates {
+            tree.sent_prints.insert(u.id, u.print);
+            tree.sent_slot_meta
+                .insert(u.id.0, SentSlotMeta::from_node(u.id, &u.node));
+            tree.cache.note_range_slot_print(u.slot_idx, u.print);
+            batch_nodes.push(BatchNode::plain(u.id, u.node, u.print));
+        }
+        tree.cache.note_range_value_only(stamp.live_texts);
+        tree.stamp = Some(stamp.clone());
+        tree.drawn_gen = drawn_gen;
+        tree.changes = Changes::default();
+        tree.revision = revision;
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            tree.last_stats = A11yWalkStats::default();
+            LAST_RANGE_VALUE_ONLY.set(true);
+        }
+        let heap_bytes =
+            procwatch::gauges_enabled().then(|| Arc::clone(&tree.shared_heap_bytes));
+        (tree.shared.clone(), pass, heap_bytes, batch_nodes)
+    };
+    on_revision(revision);
+    RangeOutcome::Emitted(PreparedBatch {
+        batch: A11yCommitBatch::Delta {
+            focus,
+            pass,
+            nodes: batch_nodes,
+            deferred_texts: Vec::new(),
+            kept_boxes: Vec::new(),
+            removed_top_ids: Vec::new(),
+            shrink_if_oversized: false,
+            heap_bytes,
+            deferred_reconcile: None,
+        },
+        revision,
+        focus,
+        full: false,
+        kind: UpdateKind::Incremental,
+        shared,
+        drawn_gen,
+        had_defer_candidates: false,
+        suppressed_bounds: false,
         check_shrink: false,
     })
 }

@@ -23,7 +23,7 @@
 use std::sync::OnceLock;
 
 #[doc(hidden)] pub use a11y::{
-    EditA11yHooks, InputPrepFlags, input_prep_flags, placeholder_measure_key,
+    DEFAULT_EDIT_A11Y, EditA11yHooks, InputPrepFlags, input_prep_flags, placeholder_measure_key,
     prepare_secure_input_text, register_edit_a11y, register_edit_a11y_bootstrap,
 };
 #[doc(hidden)] pub use a11y::{
@@ -161,9 +161,6 @@ pub const DEFAULT_EDIT_PAINT_HOOKS: EditPaintHooks = EditPaintHooks {
         fn(&mut RuntimeCore, &mut dyn AppDriver, String, f32, f32, &mut Tx) -> bool,
     #[doc(hidden)] pub drag_field_handle_view:
         fn(&mut RuntimeCore, &mut dyn AppDriver, f32, f32) -> bool,
-    #[doc(hidden)] pub step_text_drag_move: fn(&mut RuntimeCore, f32, f32, bool),
-    #[doc(hidden)] pub handoff_text_drag_to_drag_out: fn(&mut RuntimeCore, (f32, f32)) -> bool,
-    #[doc(hidden)] pub finish_text_drag_on_release: fn(&mut RuntimeCore, f32, f32) -> bool,
     #[doc(hidden)] pub run_text_drag_drop:
         fn(&mut RuntimeCore, &mut dyn AppDriver, selection::drag::TextDragDrop, &mut Tx) -> bool,
     #[doc(hidden)] pub run_text_drag_os_end:
@@ -338,9 +335,6 @@ fn register_edit_cold() {
         input_drag: RuntimeCore::input_drag_impl,
         focus_input: RuntimeCore::focus_input_impl,
         drag_field_handle_view: RuntimeCore::drag_field_handle_view_impl,
-        step_text_drag_move: RuntimeCore::step_text_drag_move_impl,
-        handoff_text_drag_to_drag_out: RuntimeCore::handoff_text_drag_to_drag_out_impl,
-        finish_text_drag_on_release: RuntimeCore::finish_text_drag_on_release_impl,
         run_text_drag_drop: RuntimeCore::run_text_drag_drop_impl,
         run_text_drag_os_end: RuntimeCore::run_text_drag_os_end_impl,
         paint_text_field: paint_text_field_dispatch,

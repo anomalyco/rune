@@ -142,16 +142,18 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
     #[inline(always)]
     fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
         if sink.active_cache.is_some_and(|ac| ac.instance_start == start) {
+            let before = sink.instances.len();
             let ac = sink.active_cache.take().unwrap();
             self.close_cached_layer(
                 sink.nodes, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
+            if sink.instances.len() != before + 1 { self.invalidate_retained_stationary_after(start); }
         } else if self.retained_drained_after(start) {
             sink.instances.push(Instance::end_layer());
             if let Some(&mark) = sink.marks.get(start) { sink.marks.push(mark); }
-        } else {
-            self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start);
+        } else if self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
+            self.invalidate_retained_stationary_after(start);
         }
     }
 
@@ -196,6 +198,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         if layers.is_empty()
             && !self.paint.is_snapshot()
             && self.paint.open_sfb_exempt.is_empty()
+            && !self.retained_stationary_span_active()
             && !self.retained_capture_exits(to_parent)
         {
             return;

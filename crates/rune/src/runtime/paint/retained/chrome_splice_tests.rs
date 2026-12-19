@@ -632,14 +632,22 @@ fn close_ineligible_memo_for_auto_matches_env_and_digest_across_unrelated_commit
         wrap_opacity: f32,
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let vp = crate::memo("auto-memo-vp", s.inner_rev, || {
-            col()
-                .key("auto-vp")
-                .size(200.0, 140.0)
-                .fill(BOX_BG)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(el().w_full().h(600.0).fill(BOX_BG))
+        let rev = s.inner_rev;
+        // Memoize the inner descendant rather than wrapping `"auto-vp"` itself: `crate::memo`
+        // replaces its root child's key with the memo key, and keeping `"auto-vp"` outside the
+        // memo lets `inner_rev` bump only the descendant epoch (isolating digest invalidation from
+        // `vp_node.epoch` in `close_ineligible_memo_env`).
+        let inner = crate::memo("auto-vp-inner", rev, move || {
+            el().w_full()
+                .h(600.0)
+                .fill(if rev % 2 == 0 { BOX_BG } else { BG })
         });
+        let vp = col()
+            .key("auto-vp")
+            .size(200.0, 140.0)
+            .fill(BOX_BG)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(inner);
         let mut wrap = el().key("auto-wrap").absolute(16.0, 36.0).size(200.0, 140.0).child(vp);
         if (s.wrap_opacity - 1.0).abs() > 1e-4 {
             wrap = wrap.opacity(s.wrap_opacity);
@@ -696,7 +704,10 @@ fn close_ineligible_memo_for_auto_matches_env_and_digest_across_unrelated_commit
 
     // Unrelated sibling commit bumps `nodes_gen` without invalidating the auto-pose memo.
     let ng0 = rt.core().tree.nodes_gen();
-    rt.update(|s, _| s.sibling_tick += 1);
+    rt.update(|s, tx| {
+        s.sibling_tick += 1;
+        tx.instant();
+    });
     let _ = rt.frame(1.0 / 60.0);
     assert_ne!(rt.core().tree.nodes_gen(), ng0);
     let vp_idx = find_vp(&rt);
@@ -705,15 +716,36 @@ fn close_ineligible_memo_for_auto_matches_env_and_digest_across_unrelated_commit
         Some((traits, FallbackReason::NonRectangularClip))
     );
 
-    // Ancestor visual change invalidates via env; inner subtree change invalidates via digest.
-    rt.update(|s, _| s.wrap_opacity = 0.6);
-    let _ = rt.frame(1.0 / 60.0);
-    assert_eq!(rt.core().close_ineligible_memo_for_auto(find_vp(&rt)), None);
-
-    rt.update(|s, _| {
-        s.wrap_opacity = 1.0;
-        s.inner_rev += 1;
+    // Ancestor visual change snaps via `tx.instant()` (avoiding mid-flight opacity springs on a
+    // bare `Runtime`) and invalidates via env; because `close_ineligible_memo_for_auto` is
+    // read-only, snapping `wrap_opacity` back to `1.0` restores the hit.
+    rt.update(|s, tx| {
+        s.wrap_opacity = 0.6;
+        tx.instant();
     });
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().close_ineligible_memo_for_auto(find_vp(&rt)), None);
+
+    rt.update(|s, tx| {
+        s.wrap_opacity = 1.0;
+        tx.instant();
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    let vp_idx = find_vp(&rt);
+    assert_eq!(rt.core().close_ineligible_memo_env(vp_idx), env);
+    assert_eq!(
+        rt.core().close_ineligible_memo_for_auto(vp_idx),
+        Some((traits, FallbackReason::NonRectangularClip))
+    );
+
+    // Inner descendant mutation keeps `vp_node.epoch` and env intact while invalidating via digest.
+    rt.update(|s, tx| {
+        s.inner_rev += 1;
+        tx.instant();
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    let vp_idx = find_vp(&rt);
+    assert_eq!(rt.core().close_ineligible_memo_env(vp_idx), env);
+    assert_ne!(rt.core().close_ineligible_memo_digest(vp_idx), digest);
+    assert_eq!(rt.core().close_ineligible_memo_for_auto(vp_idx), None);
 }

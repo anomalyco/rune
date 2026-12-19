@@ -127,6 +127,7 @@ fn live_core_matches(
             || v.has_deferred_overscan_fill()
             || v.reveal_selected.is_some()
             || v.scroll_path.as_str() != vm.scroll_path.as_ref()
+            || v.top.to_bits() != vm.top.to_bits()
             || v.horizontal != vm.horizontal
             || v.grid_cols != vm.grid_cols
             || !scope_eq(&v.selection.scope, &vm.selection_scope)
@@ -413,6 +414,7 @@ fn build_parked_subtree(
                 row_reads: v.row_reads.clone(),
                 group_path: v.selection.scope.group_path.as_deref().map(Into::into),
                 scroll_path: v.scroll_path.as_str().into(),
+                top: v.top,
                 horizontal: v.horizontal,
                 grid_cols: v.grid_cols,
                 measured_env,

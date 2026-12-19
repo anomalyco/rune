@@ -155,22 +155,25 @@ pub use crate::app::shell_hooks::{
         Request::Restore { scheme, previous, reply } => linux::restore(scheme, previous, reply),
     }
     #[cfg(not(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows", target_os = "linux"))))]
-    {
-        const MSG: &str =
-            "this platform has no per-app default URL scheme handler Rune can manage";
-        match request {
-            Request::Register { reply, .. } => {
-                reply.send(Err(UrlSchemeError::Unsupported(MSG.into())));
-            }
-            Request::Status { reply, .. } => {
-                reply.send(Ok(UrlSchemeStatus::from_parts(None, false)));
-            }
-            Request::Claim { reply, .. } => {
-                reply.send(Err(UrlSchemeError::Unsupported(MSG.into())));
-            }
-            Request::Restore { reply, .. } => {
-                reply.send(Err(UrlSchemeError::Unsupported(MSG.into())));
-            }
+    dispatch_unsupported(request);
+}
+
+/// Resolves a URL scheme request without an active platform or headless handler so caller futures
+/// always settle instead of staying pending.
+#[doc(hidden)] pub fn dispatch_unsupported(request: Request) {
+    const MSG: &str = "this platform has no per-app default URL scheme handler Rune can manage";
+    match request {
+        Request::Register { reply, .. } => {
+            reply.send(Err(UrlSchemeError::Unsupported(MSG.into())));
+        }
+        Request::Status { reply, .. } => {
+            reply.send(Ok(UrlSchemeStatus::from_parts(None, false)));
+        }
+        Request::Claim { reply, .. } => {
+            reply.send(Err(UrlSchemeError::Unsupported(MSG.into())));
+        }
+        Request::Restore { reply, .. } => {
+            reply.send(Err(UrlSchemeError::Unsupported(MSG.into())));
         }
     }
 }

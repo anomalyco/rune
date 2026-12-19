@@ -172,6 +172,9 @@ impl Prime {
     #[doc(hidden)] pub native_views: crate::window::shell_hooks::LinuxNativeViews,
     /// Per-surface Wayland behind-window blur controller, dropped strictly before `wl_surface`.
     #[doc(hidden)] pub wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
+    /// Opt-in Wayland same-window SDR <-> HDR10 state and boxed offscreen PQ encode pass.
+    #[cfg(feature = "wayland-hdr10")]
+    #[doc(hidden)] pub wayland_hdr10: super::wayland_hdr10::WaylandHdr10,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
     #[doc(hidden)] pub wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
     #[doc(hidden)] pub wayland_present_probed: bool,

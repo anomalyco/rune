@@ -55,6 +55,11 @@ fn build_rich_copy_spec(inp: &InputSpec) -> RichCopySpec {
         t.replace_content(TextStr::from(inp.edit.text.as_str()));
     }
     t.selectable = true;
+    if !inp.drag_selection {
+        t.cold.no_drag_selection = true;
+    } else if let Some(cold) = t.cold.get_mut_if_some() {
+        cold.no_drag_selection = false;
+    }
     if no_cursor {
         t.flags.set(TextFlags::SELECTABLE_CURSOR, true);
     }

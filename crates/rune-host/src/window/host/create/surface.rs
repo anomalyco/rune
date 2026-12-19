@@ -25,6 +25,7 @@ impl Host {
             // DX12 surface takes the window's one DirectComposition target
             // (`Dx12SwapchainKind::DxgiFromVisual`), so a replacement can only configure once the
             // old swapchain has let go of it.
+            w.reset_wayland_hdr10(self.app.rt_mut());
             w.alpha = None;
             w.corners = None;
             w.presented = None;
