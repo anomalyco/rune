@@ -420,7 +420,11 @@ impl RuntimeCore {
         known_inputs: Option<&[usize]>,
     ) -> bool {
         let (keep_entry, sync_all) = pass.flags();
+        let had_text_drag = self.edit.text_drag.is_engaged();
         self.edit.on_input_focus_change(path.as_deref());
+        if had_text_drag && !self.edit.text_drag.is_engaged() {
+            self.finish_cancelled_text_drag();
+        }
         let moved = self.kbd.focus.path() != path.as_deref();
         if moved || path.is_none() { self.edit.pending_period_space = None; }
         let had_empty_preedit = moved && std::mem::take(&mut self.edit.ime_empty_preedit);

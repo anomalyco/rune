@@ -463,6 +463,7 @@ macro_rules! stub_voids {
         #[doc(hidden)] pub drop_offset: usize,
         #[doc(hidden)] pub copy: bool,
         #[doc(hidden)] pub source_read_only: bool,
+        #[doc(hidden)] pub plain_text: Option<String>,
     }
 
     #[derive(Default)]
@@ -472,6 +473,7 @@ macro_rules! stub_voids {
         stub_fns! {
             #[doc(hidden)] pub fn is_active(&self) -> bool = false;
             #[doc(hidden)] pub fn is_engaged(&self) -> bool = false;
+            #[doc(hidden)] pub fn is_active_selectable(&self) -> bool = false;
             #[doc(hidden)] pub fn drop_caret(&self) -> Option<&DropCaret> = None;
             #[doc(hidden)] pub fn drop_caret_for(&self, _p: &str) -> Option<(usize, crate::text::Affinity)> = None;
             #[doc(hidden)] pub fn cancel(&mut self) -> bool = false;

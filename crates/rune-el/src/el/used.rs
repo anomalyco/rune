@@ -254,15 +254,11 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
     USED_CLIPBOARD.load(Ordering::Relaxed) || selection_used()
 }
 
-/// Whether drag-out host hooks are needed (directly or transitively through `text-edit`).
+/// Whether drag-out host hooks are needed (directly or transitively through selection / `text-edit`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(always)]
 #[doc(hidden)] pub fn drag_out_used() -> bool {
-    #[cfg(feature = "text-edit")]
-    if USED_EDIT.load(Ordering::Relaxed) {
-        return true;
-    }
-    USED_DRAG_OUT.load(Ordering::Relaxed)
+    USED_DRAG_OUT.load(Ordering::Relaxed) || selection_used()
 }
 
 /// Whether file-dialog presenter hooks are needed.

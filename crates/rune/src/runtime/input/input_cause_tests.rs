@@ -363,6 +363,7 @@ fn text_drag_drop_insert_and_source_delete_report_drop() {
             target_path: dst_path,
             drop_offset: 5,
             copy: false,
+            plain_text: None,
         },
         &mut tx,
     );

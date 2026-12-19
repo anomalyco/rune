@@ -53,6 +53,11 @@ impl RuntimeCore {
         let Some(mut i) = self.cursor_origin(x, y) else {
             return (crate::el::Cursor::Default, None, None);
         };
+        if self.edit.text_drag.is_active_selectable()
+            && let Some(dc) = self.selectable_selection_drag_cursor(i, x, y)
+        {
+            return (dc, Some(i), None);
+        }
         if self.explicit_cursor(i).is_none()
             && (self.tree.nodes[i].input.is_some() || self.tree.nodes[i].role() == "textbox")
             && !self.disabled_textbox(i)
@@ -76,6 +81,11 @@ impl RuntimeCore {
                 .and_then(|t| t.cold.link_cursor)
                 .unwrap_or(crate::el::Cursor::Pointer);
             return (c, Some(i), Some(link_idx));
+        }
+        if self.is_selectable(i)
+            && let Some(dc) = self.selectable_selection_drag_cursor(i, x, y)
+        {
+            return (dc, Some(i), None);
         }
         if self.explicit_cursor(i).is_none()
             && let Some(edge) = self.bare_resize_edge(i)
