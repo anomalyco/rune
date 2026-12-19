@@ -14,6 +14,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_staging::{GrowBuffer, Staging};
 
@@ -175,9 +176,35 @@ const fn is_rect_run(kind: RunKind) -> bool {
     )
 }
 
+static WARNED_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+#[cold]
+#[inline(never)]
+fn warn_unsupported_kind(kind: RunKind) {
+    if WARNED_UNSUPPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let msg = format!(
+        "Uber::FlatCore skipped unsupported primitive {kind:?} because `uber-shaders` is disabled; enable `uber-shaders` on `rune` to render non-flat primitives"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("rune: {msg} (further warnings suppressed)");
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::warn_1(&format!("rune: {msg} (further warnings suppressed)").into());
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPipelineFallback,
+        None,
+        &msg,
+    );
+}
+
 /// Draws `run` under `Uber::FlatCore`, emitting `Kind::Rect` runs from `instances`, lowered
 /// `Kind::Shadow` runs from `flat_shadows`, and skipping non-rect markers/primitives so
-/// `rect_fast.wgsl` never paints solid boxes over layer markers or uncompacted glyphs.
+/// `rect_fast.wgsl` never paints solid boxes over layer markers or uncompacted glyphs (emitting
+/// a one-shot warning and `ShaderPipelineFallback` diagnostic the first time a primitive is
+/// skipped).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_wide_flat_run(
     raw_pass: &mut rune_gpu::RenderPass<'_>,
@@ -248,6 +275,9 @@ pub(super) fn draw_wide_flat_run(
             raw_pass.draw(0..4, s..s + count);
             i += count;
         } else {
+            if !WARNED_UNSUPPORTED.load(Ordering::Relaxed) {
+                warn_unsupported_kind(kind);
+            }
             i += 1;
         }
     }
