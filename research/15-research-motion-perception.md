@@ -1,5 +1,7 @@
 # 15 · Motion, perception and feel: research and tricks Rune can exploit
 
+> **Status: Historical / partially landed (2026-10-21).** Analytic springs, layout-edge projection, pixel stability, and `motion_gate` shipped; the general two-thread render thread remains **Target**. See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 Scope: smoothness/judder perception, frame-time variance, motion blur at high refresh, direct-manipulation latency,
 spring vs easing, interruptibility, Apple/Google fluid-interface research, crisp moving text, layout animation, velocity
 estimation, scroll physics, and automatic smoothness metrics. Written 2026-10-21 for Rune ([PLAN §4.9, tenet 7, §6b](../PLAN.md)).

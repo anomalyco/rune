@@ -1,5 +1,12 @@
 # 32. Layout and text engines: verdicts and spike measurements
 
+> **Status: Superseded on `dev` (historical spike record).** While this note originally concluded to
+> keep Taffy (`rune-taffy`) and Parley, Rune has since replaced both with first-party
+> `crates/rune-layout` (`#8272`, deleting `rune-taffy`) and first-party `crates/rune-text` (`#7854`,
+> retiring vendored Parley and Fontique). Per-paragraph incremental layout from Spike Q1 landed in
+> `crates/rune-text/src/paragraphs/`. See [`research/README.md`](README.md) and
+> [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+
 Follows [`31-layout-text-cost.md`](31-layout-text-cost.md); subsequent runtime wins are recorded in
 [`37-what-to-own-next.md`](37-what-to-own-next.md) and
 [`38-view-rerun-and-commit-cost.md`](38-view-rerun-and-commit-cost.md).

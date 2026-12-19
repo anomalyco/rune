@@ -1,5 +1,10 @@
 # 27. Editing a long Markdown note
 
+> **Status: Partially landed on `dev` (historical benchmark snapshot).** See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+>
+> - **Landed:** Vendored Parley was retired (`#7854`) in favor of first-party `crates/rune-text`; per-paragraph incremental layout (`crates/rune-text/src/paragraphs/`, `El::dir_by_paragraph`) and deferred wrapped-row `[w_lo, w_hi)` wrap-interval caching (`#8399`, `crates/rune-text/src/paragraphs/lazy/wrap_cache.rs`) landed.
+> - **Remaining:** `TextEdit` (`crates/rune-edit/src/document.rs`) still uses a contiguous `String` backing rather than a rope/`SumTree` (**Target** in [`PLAN.md`](../PLAN.md)).
+
 Reader: someone deciding how a notes app should hold a note in Rune, or changing text layout,
 text paint or `TextEdit` history. Re-run the bench below before and after changing any of them.
 

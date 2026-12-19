@@ -1,5 +1,7 @@
 # 04 — Language, GPU API, 2D Renderer Design & Input-to-Photon Latency
 
+> **Status: Historical / superseded pre-build research (2026-10).** The uber-SDF renderer and GPU outline text shipped; `wgpu` was later retired (`#8098`) in favor of first-party direct Metal, DX12, Vulkan, WebGPU, and Noop backends in `crates/rune-gpu`. See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 ## 1. Executive Summary
 
 Rune’s foundational bet is **Rust + a thin custom GPU HAL (~1,800 LOC per native backend) over raw Metal (macOS/iOS) and `wgpu` (Linux/Windows/WebGPU), paired with a hybrid Core Animation compositor host (`NSGlassEffectView`/`UIVisualEffectView` + `CAMetalLayer`) and an uber-primitive instanced SDF + Sparse-Strips/Slug renderer**.
