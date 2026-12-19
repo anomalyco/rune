@@ -454,6 +454,6 @@ impl RuntimeCore {
         let lists = self.node_lists();
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let a11y_active = self.host.a11y_slot().is_some();
-        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending, delay_lead.max(0.0), a11y_active)
+        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, &mut self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending, delay_lead.max(0.0), a11y_active)
     }
 }

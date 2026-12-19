@@ -215,7 +215,7 @@ use crate::frame::host_step::{
         prepare_gpu_resources(renderer, gpu, rt, size, true);
         let proof = rt.upload_prefix_proof(overlay.looped.is_some());
         rt.note_upload_prefix_submitted(rt.paint_count(), proof, rt.instances.len());
-        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.clone(), proof, &rt.instances);
+        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.as_deref(), proof, &rt.instances);
     }
     let encoder = create_frame_encoder(gpu);
     // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and

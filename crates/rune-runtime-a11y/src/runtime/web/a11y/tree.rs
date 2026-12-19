@@ -516,7 +516,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
         let is_live_text = live_role.is_some() || live.is_some();
         if !in_control && let Some(spec) = n.text_spec().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
             let positioned = spec.positioned();
-            let nins = self.tree.tables.node_inset(n);
+            let nins = self.node_inset(n);
             let (mut text_rect, runs) = if let Some(pt) = positioned {
                 let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                 let tr = inset_rect(rect, nins.map(|v| v * z * zoom));

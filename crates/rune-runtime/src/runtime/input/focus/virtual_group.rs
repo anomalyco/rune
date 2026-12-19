@@ -392,7 +392,7 @@ impl RuntimeCore {
             .live(&v.scroll_path)
             .map(|s| {
                 let n = &self.tree.nodes[s];
-                f64::from(if v.horizontal { n.local.w } else { n.local.h })
+                f64::from(if v.horizontal { self.node_w(n) } else { self.node_h(n) })
             })
             .filter(|&e| e > 0.0)
             .unwrap_or_else(|| f64::from(v.viewport));

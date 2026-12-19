@@ -381,7 +381,7 @@ fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest
         rt.frame(dt);
         frames += 1;
         let idx = rt.tree.node_index[&msg_id];
-        let withheld = rt.tree.nodes[idx].local.h - rt.motion.grows[&msg_id].target;
+        let withheld = rt.node_local(idx).h - rt.motion.grows[&msg_id].target;
         assert!(withheld > 1.0, "expected stream_height_lag withheld > 1 pt, got {withheld}");
     }
     assert!(
@@ -389,7 +389,7 @@ fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest
         "streaming row settled to 0 Hz with no pending wake during pause"
     );
     let settled_idx = rt.tree.node_index[&msg_id];
-    let settled_withheld = rt.tree.nodes[settled_idx].local.h - rt.motion.grows[&msg_id].target;
+    let settled_withheld = rt.node_local(settled_idx).h - rt.motion.grows[&msg_id].target;
     assert!(settled_withheld > 5.0, "partial trailing line still withholds {settled_withheld} pt");
     assert_eq!(
         rt.paint.row_mask[settled_idx],
@@ -417,7 +417,7 @@ fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest
         guard += 1;
         let idx = rt.tree.node_index[&msg_id];
         let g = &rt.motion.grows[&msg_id];
-        let withheld = rt.tree.nodes[idx].local.h - g.target;
+        let withheld = rt.node_local(idx).h - g.target;
         assert!(withheld > 1.0, "expected trailing line to stay partially withheld, got {withheld}");
         let mask = rt.paint.row_mask[idx];
         peak_mask = peak_mask.max(mask);

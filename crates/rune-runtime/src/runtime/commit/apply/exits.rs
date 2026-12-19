@@ -252,6 +252,8 @@ fn plan_hold_layout_collapses(
     reduced_motion: bool,
     nodes: &[Node],
     old_nodes: &[Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     old_ids: &[NodeId],
     old_present_len: usize,
     present_len: usize,
@@ -316,8 +318,8 @@ fn plan_hold_layout_collapses(
                 if !nodes[new_idx].in_flow() || nodes[new_idx].parent() != Some(parent_idx) {
                     return;
                 }
-                let (old_start, old_end) = axis_edges(s.local, flex.horizontal);
-                let (new_start, new_end) = axis_edges(nodes[new_idx].local, flex.horizontal);
+                let (old_start, old_end) = axis_edges(old_geom.local(old_nodes, k), flex.horizontal);
+                let (new_start, new_end) = axis_edges(new_geom.local(nodes, new_idx), flex.horizontal);
                 out.push(SurvivingSibling {
                     old_idx: k,
                     new_idx,
@@ -360,7 +362,8 @@ fn plan_hold_layout_collapses(
             SiblingIndex::new(out)
         });
 
-        let (o_start, o_end) = axis_edges(old.local, flex.horizontal);
+        let old_local = old_geom.local(old_nodes, oi);
+        let (o_start, o_end) = axis_edges(old_local, flex.horizontal);
         let o_mid = 0.5 * (o_start + o_end);
         let (lo, hi) = siblings.neighbors(oi, o_start, o_mid, is_exiting, flex.reverse);
 
@@ -371,9 +374,9 @@ fn plan_hold_layout_collapses(
             (None, None) => if flex.reverse { o_end } else { o_start },
         };
         let local = if flex.horizontal {
-            MRect::new(seam, old.local.y, 0.0, old.local.h)
+            MRect::new(seam, old_local.y, 0.0, old_local.h)
         } else {
-            MRect::new(old.local.x, seam, old.local.w, 0.0)
+            MRect::new(old_local.x, seam, old_local.w, 0.0)
         };
         let mut scene_rect = local;
         if flex.virtual_before != 0.0 {

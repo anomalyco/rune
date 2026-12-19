@@ -437,7 +437,6 @@ pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>)
         cold: types::NodeColdSlot::from_parts(text.map(types::NodeText::new), cold),
         vis,
         target: [0.0; 4],
-        local: MRect::ZERO,
         taffy: SlotId(0),
         epoch: crate::runtime::paint::state::next_epoch(),
         flags: node_flags,
@@ -446,7 +445,7 @@ pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>)
         vis_flags,
         hover_within_idx,
         motion_idx,
-        inset_idx: types::NodeTables::ZERO_INSET,
+        geom_flags: types::NodeGeomFlags::ZERO,
         layout_flags,
         lang_idx,
     });

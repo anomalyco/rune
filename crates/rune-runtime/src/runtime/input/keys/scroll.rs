@@ -135,7 +135,7 @@ impl RuntimeCore {
         let id = self.tree.nodes[i].id;
         self.interrupt_scroll_coast(Some((id, horizontal)));
         if horizontal {
-            let raw_page = f64::from(self.tree.nodes[i].local.w * 0.9);
+            let raw_page = f64::from(self.node_w(&self.tree.nodes[i]) * 0.9);
             let page = if raw_page.is_finite() && raw_page > 0.0 { raw_page } else { 0.0 };
             let Some((before, max, raw)) = self.scroll.scrolls.get(&id).map(|st| {
                 let max = scroll_snap::clamp_max(st.x.max);
@@ -152,7 +152,7 @@ impl RuntimeCore {
             if (st.x.offset - before).abs() > 1e-6 { st.note_source(source); }
             return true;
         }
-        let raw_page = f64::from(self.tree.nodes[i].local.h * 0.9);
+        let raw_page = f64::from(self.node_h(&self.tree.nodes[i]) * 0.9);
         let page = if raw_page.is_finite() && raw_page > 0.0 { raw_page } else { 0.0 };
         let stick = self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom);
         self.cancel_glide_reveal_for(id);

@@ -278,9 +278,11 @@ impl Measurement<'_> {
         for plan in plans {
             let old = &self.nodes[plan.old_idx];
             let cur = &nodes[plan.new_idx];
+            let (old_g, cur_g) = (self.prev_geom(taffy), self.curr_geom(taffy));
+            let (ol, cl) = (old_g.local(self.nodes, plan.old_idx), cur_g.local(nodes, plan.new_idx));
             debug_assert_eq!(
-                [cur.local.x.to_bits(), cur.local.y.to_bits(), cur.local.w.to_bits(), cur.local.h.to_bits()],
-                [old.local.x.to_bits(), old.local.y.to_bits(), old.local.w.to_bits(), old.local.h.to_bits()],
+                [cl.x.to_bits(), cl.y.to_bits(), cl.w.to_bits(), cl.h.to_bits()],
+                [ol.x.to_bits(), ol.y.to_bits(), ol.w.to_bits(), ol.h.to_bits()],
                 "spliced container local must remain preserved",
             );
             debug_assert_eq!(
@@ -289,12 +291,12 @@ impl Measurement<'_> {
                 "spliced container target must remain preserved",
             );
             debug_assert!(
-                cur.same_inset_bits(old),
+                types::inset_bits_eq(cur_g.inset(cur), old_g.inset(old)),
                 "spliced container inset must remain preserved",
             );
         }
         for plan in plans {
-            place_spliced_subtree(taffy, nodes, self.tables, plan.new_idx, plan.new_subtree_end);
+            place_spliced_subtree(taffy, nodes, &mut self.next_overrides, plan.new_idx, plan.new_subtree_end);
         }
         let mut bumped_reused_epoch = false;
         let mut plan_span_idx = 0usize;
@@ -325,17 +327,18 @@ impl Measurement<'_> {
                         .filter(|m| !m.is_empty())
                         .and_then(|m| m.get(&old.id).copied());
                     reflow_relaid = reflow.is_some();
-                    let ins = self.tables.node_inset(&nodes[i]);
+                    let (old_g, cur_g) = (self.prev_geom(taffy), self.curr_geom(taffy));
+                    let ins = cur_g.inset(&nodes[i]);
                     let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
                     let epoch_stale = nodes[i].text_epoch() != text.text_epoch();
                     let keep = if spec.cold.live.is_some() {
                         text_layout::can_keep_live_text_layout(
-                            &nodes[i], spec, old, self.tables, w, epoch_stale, reflow,
+                            &nodes[i], spec, old, old_g, w, epoch_stale, reflow,
                         )
                     } else {
                         span.same_path
                             && text_layout::can_keep_reused_text_layout(
-                                &nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow,
+                                &nodes[i], spec, old, old_g, cur_g, w, scale, epoch_stale, reflow,
                             )
                     };
                     if keep {
@@ -346,6 +349,7 @@ impl Measurement<'_> {
                                 text,
                                 nodes,
                                 self.tables,
+                                &mut self.next_overrides,
                                 i,
                                 scale,
                                 self.departing_glides,
@@ -359,6 +363,7 @@ impl Measurement<'_> {
                     text,
                     nodes,
                     self.tables,
+                    &mut self.next_overrides,
                     self.departing_glides,
                     i,
                     is_reused,
@@ -384,30 +389,31 @@ impl Measurement<'_> {
             let keep = reused_old.and_then(|old| {
                 let spec = nodes[new_idx].text_spec()?;
                 if nodes[new_idx].input.is_none() || spec.cold.live.is_some() { return None; }
-                let ins = self.tables.node_inset(&nodes[new_idx]);
+                let (old_g, cur_g) = (self.prev_geom(taffy), self.curr_geom(taffy));
+                let ins = cur_g.inset(&nodes[new_idx]);
                 let w = (taffy.box_layout(nodes[new_idx].taffy).w - ins[0] - ins[2]).max(0.0);
                 let epoch_stale = nodes[new_idx].text_epoch() != text.text_epoch();
                 text_layout::can_keep_reused_text_layout(
-                    &nodes[new_idx], spec, old, self.tables, w, scale, epoch_stale, reflow,
+                    &nodes[new_idx], spec, old, old_g, cur_g, w, scale, epoch_stale, reflow,
                 )
                 .then(|| text_layout::needs_inline_placement(spec))
             });
             if let Some(has_inline) = keep {
                 if has_inline {
-                    inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, new_idx, scale, self.departing_glides);
+                    inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, &mut self.next_overrides, new_idx, scale, self.departing_glides);
                 }
                 continue;
             }
-            bumped_reused_epoch |= layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, new_idx, true, reflow.is_some(), scale);
+            bumped_reused_epoch |= layout_spliced_node_text(taffy, text, nodes, self.tables, &mut self.next_overrides, self.departing_glides, new_idx, true, reflow.is_some(), scale);
         }
         if let Some(rw) = self.reflow_widths.filter(|m| !m.is_empty()) {
             for (&id, r) in rw {
                 if let Some(&i) = self.node_index.get(&id)
-                    && (r.live || r.width != nodes[i].local.w)
+                    && (r.live || r.width != self.curr_geom(taffy).w(&nodes[i]))
                     && !plans.iter().any(|p| i > p.new_idx && i < p.new_subtree_end)
                     && !scan.relayout_text.contains(&i)
                 {
-                    bumped_reused_epoch |= layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, i, true, true, scale);
+                    bumped_reused_epoch |= layout_spliced_node_text(taffy, text, nodes, self.tables, &mut self.next_overrides, self.departing_glides, i, true, true, scale);
                 }
             }
         }
@@ -532,7 +538,7 @@ impl Measurement<'_> {
 pub(super) fn place_spliced_subtree(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    overrides: &mut HashMap<NodeId, MRect>,
     start: usize,
     end: usize,
 ) {
@@ -540,23 +546,19 @@ pub(super) fn place_spliced_subtree(
 
     for i in (start + 1)..end {
         let mut l = taffy.box_layout(nodes[i].taffy);
-        if let Some(p) = nodes[i]
+        let rtl_parent = nodes[i]
             .parent()
-            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
-        {
-            l.x = nodes[p].local.w - l.x - l.w;
+            .is_some_and(|p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing);
+        if rtl_parent && let Some(p) = nodes[i].parent() {
+            l.x = types::NodeGeom::with_overrides(taffy, overrides).w(&nodes[p]) - l.x - l.w;
         }
-        if nodes[i].flow() == Flow::Rtl {
-            l.inset.swap(0, 2);
-        }
-        nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
+        types::set_placed_geom(overrides, &mut nodes[i], rtl_parent);
         let (px, py) = nodes[i]
             .parent()
             .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
         let x = px + l.x;
         let y = py + l.y;
         nodes[i].target = [x, y, x + l.w, y + l.h];
-        tables.set_node_inset(&mut nodes[i], l.inset);
     }
 }
 
@@ -568,7 +570,8 @@ pub(super) fn layout_spliced_node_text(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    tables: &types::NodeTables,
+    overrides: &mut HashMap<NodeId, MRect>,
     departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
     i: usize,
     is_reused: bool,
@@ -578,7 +581,7 @@ pub(super) fn layout_spliced_node_text(
     let Some(spec) = nodes[i].text_spec() else {
         return false;
     };
-    let ins = tables.node_inset(&nodes[i]);
+    let ins = types::NodeGeom::with_overrides(taffy, overrides).inset(&nodes[i]);
     let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
     let prev_text_epoch = nodes[i].text_epoch();
     let had_waiting = matches!(
@@ -594,10 +597,10 @@ pub(super) fn layout_spliced_node_text(
     let is_live = spec.cold.live.is_some();
     if is_live {
         if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
-            relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, scale);
+            relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, types::NodeGeom::with_overrides(taffy, overrides), scale);
             nodes[i].epoch = crate::runtime::paint::state::next_epoch();
             if has_inline {
-                inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);
+                inline::place_inline_children_with_glides(taffy, text, nodes, tables, overrides, i, scale, departing_glides);
                 if reflow_relaid {
                     inline::bump_inline_descendant_epochs(nodes, i);
                 }
@@ -612,7 +615,7 @@ pub(super) fn layout_spliced_node_text(
         crate::runtime::motion::tracks::record_departing_glide(departing_glides, &nodes[i]);
         text_layout::release_non_paragraph_layout(&mut nodes[i]);
     }
-    relayout::lay_out_text(text, &mut nodes[i], tables, w, scale);
+    relayout::lay_out_text(text, &mut nodes[i], tables, types::NodeGeom::with_overrides(taffy, overrides), w, scale);
     let para_id_changed = (is_reused || prev_para_id.is_some())
         && matches!(
             nodes[i].text_layout(),
@@ -628,7 +631,7 @@ pub(super) fn layout_spliced_node_text(
         epoch_bumped = true;
     }
     if has_inline {
-        inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);
+        inline::place_inline_children_with_glides(taffy, text, nodes, tables, overrides, i, scale, departing_glides);
         if reflow_relaid {
             inline::bump_inline_descendant_epochs(nodes, i);
             epoch_bumped = true;
@@ -646,7 +649,11 @@ pub(super) fn layout_in_place_interior_text(
     text: &mut TextSystem,
     nodes: &mut [Node],
     old_interior: &[Node],
-    tables: &mut types::NodeTables,
+    tables: &types::NodeTables,
+    prev_overrides: &HashMap<NodeId, MRect>,
+    exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
+    hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
+    overrides: &mut HashMap<NodeId, MRect>,
     departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
     start: usize,
     end: usize,
@@ -677,18 +684,21 @@ pub(super) fn layout_in_place_interior_text(
                 continue;
             };
             is_reused = true;
-            let ins = tables.node_inset(&nodes[i]);
+            let old_g = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes);
+            let cur_g = types::NodeGeom::with_overrides(taffy, overrides);
+            let ins = cur_g.inset(&nodes[i]);
             let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
             let epoch_stale = nodes[i].text_epoch() != text.text_epoch();
             let keep = if spec.cold.live.is_some() {
-                text_layout::can_keep_live_text_layout(&nodes[i], spec, old, tables, w, epoch_stale, None)
+                text_layout::can_keep_live_text_layout(&nodes[i], spec, old, old_g, w, epoch_stale, None)
             } else {
                 span.same_path
                     && text_layout::can_keep_reused_text_layout(
                         &nodes[i],
                         spec,
                         old,
-                        tables,
+                        old_g,
+                        cur_g,
                         w,
                         scale,
                         epoch_stale,
@@ -702,6 +712,7 @@ pub(super) fn layout_in_place_interior_text(
                         text,
                         nodes,
                         tables,
+                        overrides,
                         i,
                         scale,
                         departing_glides,
@@ -715,6 +726,7 @@ pub(super) fn layout_in_place_interior_text(
             text,
             nodes,
             tables,
+            overrides,
             departing_glides,
             i,
             is_reused,

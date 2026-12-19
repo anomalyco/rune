@@ -19,6 +19,7 @@ use crate::growth::GrowTrack;
 use crate::input::key_diagnostics::KeyDiagnostics;
 use crate::runtime::motion::reorder::Reorder;
 use crate::runtime::motion::tracks::MotionState;
+use crate::runtime::types;
 use crate::runtime::types::NodePath;
 use crate::runtime::{
     AppDriver, HashMap, HashSet, Measurement, Node, NodeId, NodeIndex, RuntimeCore, ScrollRequest,
@@ -31,7 +32,7 @@ type PathIds = HashMap<NodePath, NodeId>;
 type VL = VirtualList;
 
 #[doc(hidden)] pub mod enclosing_growth {
-    use super::{MotionState, Node, Tx, VL};
+    use super::{MotionState, Node, Tx, VL, types};
 
     #[derive(Clone, Copy)]
     pub enum TreeGrowthMode<'a> {
@@ -41,6 +42,7 @@ type VL = VirtualList;
             first: bool,
             reduced_motion: bool,
             viewport: (f32, f32),
+            geom: types::NodeGeom<'a>,
         },
     }
 
@@ -137,6 +139,7 @@ pub mod window {
                 _: &mut Grows,
                 _: &mut Scene,
                 _: &[Node],
+                _: crate::runtime::types::NodeGeom<'_>,
                 _: &NodeIndex,
                 _: &mut Scrolls,
             ) -> bool {
@@ -320,6 +323,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn measure_virtuals_matching(
         &mut self,
         _: &[Node],
+        _: &crate::runtime::LayoutEngine,
         _: bool,
         _: Option<&Tx>,
         _: impl FnMut(&str) -> bool,
@@ -377,6 +381,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn live_tail(
         &self,
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: usize,
         _: &Tx,
         _: &mut Stack,
@@ -388,6 +393,7 @@ impl RuntimeCore {
         &self,
         _: &mut Stack,
         _: &[Node],
+        _: types::NodeGeom<'_>,
         _: &[usize],
         _: &VL,
         _: &Range<usize>,

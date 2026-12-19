@@ -210,15 +210,22 @@ fn rollback_deferred_text_patches(
 /// restoring previous `TextSpec`s, epochs, `DEFERRED_OFFSCREEN` flags, and `LayoutEngine` leaf
 /// measure hashes byte-for-byte.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn restore_moved_and_undo(
     old_nodes: &mut [Node],
     nodes: &mut [Node],
+    prev_overrides: &HashMap<NodeId, MRect>,
+    new_overrides: &HashMap<NodeId, MRect>,
+    exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
+    hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
     reused: &[memo_reuse::ReusedSpan],
     departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
     undo: &mut Vec<DeferredTextUndo>,
     taffy: &mut LayoutEngine,
 ) {
-    memo_reuse::restore_moved_nodes(old_nodes, nodes, reused, departing_glides);
+    let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes);
+    let new_geom = types::NodeGeom::with_overrides(taffy, new_overrides);
+    memo_reuse::restore_moved_nodes(old_nodes, nodes, old_geom, new_geom, reused, departing_glides);
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (undo, taffy);

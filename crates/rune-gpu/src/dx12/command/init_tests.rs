@@ -977,8 +977,9 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
     queue.write_texture(&tex, 0, Origin3d::ZERO, &[0x5Au8; LEN], layout, ext).expect("wt");
     {
         let mut shadow = super::LazyInitShadow::default();
-        let (_up, _guard) = queue.sync.upload_ring
-            .flush_staged_copies(&queue.sync, &mut shadow)
+        let mut preamble = crate::dx12::sync::PendingPreamble::new(&queue.sync);
+        let _guard = queue.sync.upload_ring
+            .flush_staged_copies(&queue.sync, &mut preamble, &mut shadow)
             .expect("flush").expect("batch");
         queue.write_buffer(&dst, 8, &[0xBBu8; 8]).expect("b");
     }

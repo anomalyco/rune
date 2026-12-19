@@ -23,23 +23,14 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             b.path.as_str(),
             "{label}: path mismatch at {i}"
         );
+        let (la, lb) = (rt_iso.node_local(i), rt_full.node_local(i));
         assert_eq!(
-            [
-                a.local.x.to_bits(),
-                a.local.y.to_bits(),
-                a.local.w.to_bits(),
-                a.local.h.to_bits()
-            ],
-            [
-                b.local.x.to_bits(),
-                b.local.y.to_bits(),
-                b.local.w.to_bits(),
-                b.local.h.to_bits()
-            ],
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local mismatch at {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.local,
-            b.local,
+            la,
+            lb,
         );
         assert_eq!(
             a.target.map(f32::to_bits),
@@ -50,8 +41,8 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             b.target,
         );
         assert_eq!(
-            rt_iso.core().tree.tables.node_inset(a).map(f32::to_bits),
-            rt_full.core().tree.tables.node_inset(b).map(f32::to_bits),
+            rt_iso.core().node_inset(a).map(f32::to_bits),
+            rt_full.core().node_inset(b).map(f32::to_bits),
             "{label}: inset mismatch at {i} ({:?})",
             a.path.as_str(),
         );
@@ -405,7 +396,7 @@ fn clamped_anchored_fit_refit_replaces_only_overlay_subtree() {
         .iter()
         .find(|n| n.key.as_deref() == Some("i1"))
         .unwrap();
-    assert!(menu.local.w <= 240.0 && menu.local.h <= 160.0);
+    let (mw, mh) = rt.node_size(menu); assert!(mw <= 240.0 && mh <= 160.0);
     assert_eq!(i0.target[0], menu.target[0]);
     assert_eq!(i0.target[1], menu.target[1]);
     assert_eq!(i1.target[1], menu.target[1] + 20.0);
@@ -522,8 +513,8 @@ fn stretch_height_child_inside_auto_height_retained_host_matches_root_solve() {
             .find(|n| n.key.as_deref() == Some("st"))
             .unwrap();
         assert_eq!(
-            st_iso.local.h.to_bits(),
-            st_full.local.h.to_bits(),
+            rt_iso.geom().h(st_iso).to_bits(),
+            rt_full.geom().h(st_full).to_bits(),
             "{label}: stretch height mismatch"
         );
         assert_layout_parity(&rt_iso, &rt_full, label);

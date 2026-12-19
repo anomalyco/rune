@@ -192,7 +192,7 @@ fn point_in_cluster(rt: &Runtime<TextEdit>, key: &str, byte: usize, frac: f32) -
     let cur = crate::text::Cursor::from_byte_index(l, shaped_byte, crate::text::Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
-    let ins = rt.tree.tables.node_inset(n);
+    let ins = rt.node_inset(n);
     (r[0] + ins[0] + (x0 + adv * frac) / s, r[1] + ins[1] + (piece.y + (bb.y0 + bb.y1) * 0.5) / s)
 }
 

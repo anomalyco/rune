@@ -258,7 +258,7 @@ impl RuntimeCore {
             for r in reflows.iter().filter(|r| r.snap_only) {
                 reflow::snap_reflow_chain(
                     &self.commit.layout,
-                    &self.tree.nodes[..present_len],
+                    &self.tree.nodes[..present_len], self.tree.geom(&self.commit.layout),
                     &self.tree.node_index,
                     &self.commit.virtuals,
                     &mut self.scene,
@@ -312,7 +312,7 @@ impl RuntimeCore {
         }
 
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
-        scratch.snapshot(&self.tree.nodes[..present_len], &self.tree.tables, self.commit.commit_gen());
+        scratch.snapshot(&self.tree.nodes[..present_len], self.tree.geom(&self.commit.layout), self.commit.commit_gen());
 
         let mut prev_above_fit = std::mem::take(&mut self.commit.reuse.above_fit_styles);
         // Restore authored unclamped styles on fitted anchored overlays *before* patching
@@ -379,13 +379,13 @@ impl RuntimeCore {
             let nodes = &mut all_nodes[..present_len];
             let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
             let mut trailing_sizes = if !use_indices || scratch.has_trailing {
-                indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &mut scratch.released_text, reuse_text)
+                indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &self.tree.local_overrides, &mut self.text, scale, &mut scratch.released_text, reuse_text)
             } else {
                 Vec::new()
             };
             {
                 let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
-                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 for _ in 0..2 {
                     let now_epoch = self.text.text_epoch();
                     if now_epoch == text_epoch {
@@ -398,11 +398,11 @@ impl RuntimeCore {
                         use_indices.then_some(scratch.text_nodes.as_slice()),
                     );
                     trailing_sizes = if !use_indices || scratch.has_trailing {
-                        indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &mut scratch.released_text, reuse_text)
+                        indices::measure_trailing(&mut taffy, nodes, &self.tree.tables, &self.tree.local_overrides, &mut self.text, scale, &mut scratch.released_text, reuse_text)
                     } else {
                         Vec::new()
                     };
-                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 let mut solve_room = room;
                 if fits_w
@@ -415,21 +415,21 @@ impl RuntimeCore {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if indices::fit_aspect_fit_nodes(
                     &mut taffy,
                     nodes,
                     use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
                 ) {
-                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                    indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if !use_indices || scratch.has_auto_line_widgets {
                     for _ in 0..3 {
-                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
+                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &self.tree.local_overrides, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
                             break;
                         }
-                        indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                        indices::compute_layout(&mut taffy, root_id, solve_room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                     }
                 }
             }
@@ -438,23 +438,23 @@ impl RuntimeCore {
             layout_diagnostics::collapsed_scrolls(&taffy, nodes);
 
             above_fit_styles.clear();
-            let refit_above = {
+            let (refit_above, mut next_overrides) = {
                 let mut m = self.light_measurement(app, content_sizing, content_limits);
                 m.place(&taffy, nodes);
-                m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles)
+                (m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles), m.next_overrides)
             };
             if refit_above {
-                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 if !use_indices || scratch.has_auto_line_widgets {
                     for _ in 0..3 {
-                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
+                        if !indices::measure_auto_line_widgets(&mut taffy, nodes, &self.tree.tables, &self.tree.local_overrides, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text) {
                             break;
                         }
-                        indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
+                        indices::compute_layout(&mut taffy, root_id, room, false, nodes, &self.tree.tables, &self.tree.local_overrides, 0..present_len, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                     }
                 }
                 let mut m = self.light_measurement(app, content_sizing, content_limits);
-                m.place(&taffy, nodes);
+                m.place(&taffy, nodes); next_overrides = m.next_overrides;
             }
 
             // Re-insert any retained exiting nodes past `present_len` into `node_index`.
@@ -469,7 +469,7 @@ impl RuntimeCore {
                 &mut taffy,
                 &mut self.text,
                 nodes,
-                &mut self.tree.tables,
+                &self.tree.tables, &mut next_overrides,
                 &scratch.prev,
                 use_indices.then_some(scratch.text_nodes.as_slice()),
                 reuse_text.then_some(&mut scratch.released_text),
@@ -481,9 +481,8 @@ impl RuntimeCore {
                 self.text.invalidate_measurements();
             }
 
-            if self.text.text_epoch() == text_epoch || attempt == 1 {
-                break;
-            }
+            self.tree.local_overrides = next_overrides;
+            if self.text.text_epoch() == text_epoch || attempt == 1 { break; }
             text_epoch = self.text.text_epoch();
             if let Some(orig) = &orig_root_style {
                 taffy.set_style_and_mark_ancestors(root_id, orig.clone(), std::iter::empty());
@@ -507,11 +506,10 @@ impl RuntimeCore {
 
         if has_virtual_lists || has_virtual_items {
             self.tree.node_index.clear_solve_meta();
-            let mut m = self.light_measurement(app, content_sizing, content_limits);
-            let retry = has_virtual_lists && m.measure_virtuals(&all_nodes[..present_len], false, None);
-            if retry || m.windows_move(&all_nodes[..present_len]) {
-                needs_virtual_commit = true;
-            }
+            let cur_ov = std::mem::take(&mut self.tree.local_overrides);
+            let (retry, moved, cur_ov) = { let mut m = self.light_measurement(app, content_sizing, content_limits); m.next_overrides = cur_ov; (has_virtual_lists && m.measure_virtuals(&all_nodes[..present_len], &taffy, false, None), m.windows_move(&all_nodes[..present_len], &taffy), m.next_overrides) };
+            self.tree.local_overrides = cur_ov;
+            if retry || moved { needs_virtual_commit = true; }
         }
 
         // Sync growth stack row heights, margins and top offsets when rows rewrap during live resize.
@@ -524,14 +522,14 @@ impl RuntimeCore {
                     continue;
                 }
                 let ctop = all_nodes[ci].target[1];
-                let width = all_nodes[ci].local.w;
+                let width = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides).w(&all_nodes[ci]);
                 let resized = (width - stack.width).abs() > 0.01;
                 stack.width = width;
                 stack.gap = crate::el::virtual_list::gap_y(taffy.style(all_nodes[ci].taffy));
                 if let Some(v) = self.commit.virtuals.get(all_nodes[ci].path.as_str()) {
                     stack.viewport_height = v.viewport;
                 }
-                let c_inset = self.tree.tables.node_inset(&all_nodes[ci]);
+                let c_inset = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides).inset(&all_nodes[ci]);
                 let margin_basis = (width - c_inset[0] - c_inset[2]).max(0.0);
                 let mut needs_margins = !stack.margins.is_empty();
                 if !needs_margins {
@@ -600,8 +598,7 @@ impl RuntimeCore {
                     ci,
                     &rows,
                     &all_nodes[..present_len],
-                    &taffy,
-                    &self.tree.tables,
+                    &taffy, types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides),
                     stack.gap,
                     stack.pad_top,
                     true,
@@ -672,7 +669,7 @@ impl RuntimeCore {
             if n.has_live_rect() {
                 continue;
             }
-            let mut scene_rect = n.local;
+            let nl = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides).local(&all_nodes, i); let mut scene_rect = nl;
             let mut before_changed = false;
             if has_virtual_lists
                 && let Some(p) = n.parent()
@@ -689,7 +686,7 @@ impl RuntimeCore {
                     .map(|&(_, b)| b);
                 before_changed = prev_b.is_none_or(|old_b| old_b.to_bits() != tb.to_bits());
             }
-            if n.local != scratch.prev[i].0 || before_changed {
+            if nl != scratch.prev[i].0 || before_changed {
                 any_rect_changed = true;
                 if animate_reflow {
                     let anim = reflow::reflow_frame_anim(
@@ -710,7 +707,7 @@ impl RuntimeCore {
             for r in reflows.iter().filter(|r| r.instant) {
                 reflow::snap_reflow_chain(
                     &taffy,
-                    &all_nodes[..present_len],
+                    &all_nodes[..present_len], types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides),
                     &self.tree.node_index,
                     &self.commit.virtuals,
                     &mut self.scene,
@@ -725,10 +722,10 @@ impl RuntimeCore {
                 if all_nodes[i].scroll.is_none() {
                     continue;
                 }
-                let moved = all_nodes[i].local != scratch.prev[i].0
-                    || (i + 1..present_len)
-                        .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
-                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != scratch.prev[j].0);
+                let g = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides);
+                let moved = g.local(&all_nodes, i) != scratch.prev[i].0 || (i + 1..present_len)
+                    .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
+                    .any(|j| all_nodes[j].parent() == Some(i) && g.local(&all_nodes, j) != scratch.prev[j].0);
                 if moved
                     && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id)
                 {
@@ -737,8 +734,8 @@ impl RuntimeCore {
             }
         }
 
-        let root_size = (all_nodes[0].local.w, all_nodes[0].local.h);
-        self.tree.nodes = all_nodes;
+        let root_size = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides).size(&all_nodes[0]);
+        taffy.clear_box_written(); self.tree.nodes = all_nodes;
         self.commit.layout = taffy;
         self.commit.reuse.above_fit_styles = above_fit_styles;
         scratch.clear();

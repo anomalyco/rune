@@ -133,6 +133,7 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         nodes: &mut Vec<Node>,
+        new_overrides: &mut HashMap<NodeId, MRect>,
         reused: &[crate::runtime::commit::memo_reuse::ReusedSpan],
         no_focus_rescue: bool,
         revalidating: bool,
@@ -204,7 +205,9 @@ impl RuntimeCore {
         let within = |path: &str, root: &str| {
             path == root || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
         };
-        let shown = |idx: usize| node_shown(nodes, idx);
+        let old_geom = self.tree.prev_geom(&self.commit.layout);
+        let new_geom = types::NodeGeom::curr(&self.commit.layout, new_overrides, &self.tree.exiting_boxes, &[]);
+        let shown = |idx: usize| node_shown(nodes, new_geom, idx);
         let first_link = |j: usize| {
             (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
         };
@@ -240,7 +243,7 @@ impl RuntimeCore {
                 let focused = self.kbd.focus.now_or_blurred()?;
                 let has_children = self.tree.nodes.iter().any(|m| m.parent() == Some(i));
                 let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
-                    && old.local.w == 0.0 && old.local.h == 0.0 {
+                    && { let (ow, oh) = old_geom.size(old); ow == 0.0 && oh == 0.0 } {
                     let p = self.tree.nodes.get(old.parent()?)?;
                     if p.is_moved_stub() || p.path.is_empty() {
                         nodes.get(*self.tree.node_index.get(&p.id)?)?.path.as_str()
@@ -427,13 +430,13 @@ impl RuntimeCore {
                 any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
                     self.locally_focusable(n)
                         && n.input.as_ref().is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
-                        && (node_sized(nodes, j) || n.input.is_some())
+                        && (node_sized(nodes, new_geom, j) || n.input.is_some())
                         && node_visible(nodes, j)
                         && !ancestor_disabled(nodes, j)
                 }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
             })).flatten().map(|p| (p, false)))
             .or_else(|| keep_focus.then(|| first_requested.or_else(|| virtual_req().min_by_key(|&(p, _)| p).map(|(p, _)| p)).map(|p| (p.to_owned(), false))).flatten())
-            .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes).map(|p| (p, kbd_active))).flatten());
+            .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes, new_geom, old_geom).map(|p| (p, kbd_active))).flatten());
         let (next, select_all) = match next_with_select {
             Some((p, sel)) => (Some(p), sel),
             None => (None, false),
@@ -491,6 +494,7 @@ impl RuntimeCore {
         let before_swap_gen = self.tree.nodes_gen();
         let saved_modal_scope = self.kbd.modal_scope.take();
         std::mem::swap(&mut self.tree.nodes, nodes);
+        std::mem::swap(&mut self.tree.local_overrides, new_overrides);
         self.nodes_replaced();
         let mut changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
         if let Some(link) = target_link {
@@ -508,6 +512,7 @@ impl RuntimeCore {
         let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() { self.disarm_space_collecting(app) } else { None };
         let link_cb = self.notify_link_focus_change(app, Some(nodes));
         std::mem::swap(&mut self.tree.nodes, nodes);
+        std::mem::swap(&mut self.tree.local_overrides, new_overrides);
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
         self.nodes_replaced();

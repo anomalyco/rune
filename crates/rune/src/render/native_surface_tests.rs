@@ -592,10 +592,8 @@ fn native_surface_preserves_el_and_node_size_and_wakes_on_push() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(
-            std::mem::size_of::<crate::runtime::Node>(),
-            136,
-            "Node must remain 136 bytes"
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120,
+            "Node must remain <= 120 bytes"
         );
     }
 

@@ -116,7 +116,7 @@ fn keyed_plain_reuse_resyncs_cursor_after_head_churn_and_swap() {
     assert_eq!(rt.core().tree.nodes.len(), fresh.core().tree.nodes.len());
     for (a, b) in rt.core().tree.nodes.iter().zip(fresh.core().tree.nodes.iter()) {
         assert_eq!(a.path, b.path);
-        assert_eq!(a.local, b.local, "local mismatch at {}", a.path);
+        assert_eq!(rt.core().node_local_of(a), fresh.core().node_local_of(b), "local mismatch at {}", a.path);
         assert_eq!(a.target, b.target, "target mismatch at {}", a.path);
     }
 }
@@ -225,10 +225,11 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
     assert_eq!(a.tree.nodes.len(), b.tree.nodes.len(), "{label}: node count mismatch");
     for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
         assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
-        assert_eq!(na.local.x.to_bits(), nb.local.x.to_bits(), "{label}: local.x at {}", na.path);
-        assert_eq!(na.local.y.to_bits(), nb.local.y.to_bits(), "{label}: local.y at {}", na.path);
-        assert_eq!(na.local.w.to_bits(), nb.local.w.to_bits(), "{label}: local.w at {}", na.path);
-        assert_eq!(na.local.h.to_bits(), nb.local.h.to_bits(), "{label}: local.h at {}", na.path);
+        let (la, lb) = (a.node_local(idx), b.node_local(idx));
+        assert_eq!(la.x.to_bits(), lb.x.to_bits(), "{label}: local.x at {}", na.path);
+        assert_eq!(la.y.to_bits(), lb.y.to_bits(), "{label}: local.y at {}", na.path);
+        assert_eq!(la.w.to_bits(), lb.w.to_bits(), "{label}: local.w at {}", na.path);
+        assert_eq!(la.h.to_bits(), lb.h.to_bits(), "{label}: local.h at {}", na.path);
         assert_eq!(
             na.target.map(f32::to_bits),
             nb.target.map(f32::to_bits),
@@ -236,8 +237,8 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
             na.path
         );
         assert_eq!(
-            a.tree.tables.node_inset(na).map(f32::to_bits),
-            b.tree.tables.node_inset(nb).map(f32::to_bits),
+            a.node_inset(na).map(f32::to_bits),
+            b.node_inset(nb).map(f32::to_bits),
             "{label}: inset at {}",
             na.path
         );
@@ -744,14 +745,15 @@ fn deferred_offscreen_dirty_text_patches_in_place_and_matches_fresh_on_scroll() 
     }
     let m80_vis = find_node_by_key(&rt, "meta-80");
     let r80_vis = find_node_by_key(&reference, "meta-80");
-    let short_h = find_node_by_key(&reference, "meta-79").local.h;
+    let short_h = reference.geom().h(find_node_by_key(&reference, "meta-79"));
+    let (m80_l, r80_l) = (rt.node_local_of(m80_vis), reference.node_local_of(r80_vis));
     assert!(!m80_vis.deferred_offscreen() && m80_vis.text_layout().is_some());
     assert!(m80_vis.text_spec().is_some_and(|t| t.content_str().ends_with("#2")));
-    assert!(m80_vis.local.h > short_h, "wrapped row 80 must grow taller than single-line sibling");
-    assert_eq!(m80_vis.local.x.to_bits(), r80_vis.local.x.to_bits());
-    assert_eq!(m80_vis.local.y.to_bits(), r80_vis.local.y.to_bits());
-    assert_eq!(m80_vis.local.w.to_bits(), r80_vis.local.w.to_bits());
-    assert_eq!(m80_vis.local.h.to_bits(), r80_vis.local.h.to_bits());
+    assert!(m80_l.h > short_h, "wrapped row 80 must grow taller than single-line sibling");
+    assert_eq!(m80_l.x.to_bits(), r80_l.x.to_bits());
+    assert_eq!(m80_l.y.to_bits(), r80_l.y.to_bits());
+    assert_eq!(m80_l.w.to_bits(), r80_l.w.to_bits());
+    assert_eq!(m80_l.h.to_bits(), r80_l.h.to_bits());
     assert_eq!(m80_vis.target.map(f32::to_bits), r80_vis.target.map(f32::to_bits));
     assert_instances_parity(&rt, &reference, "scrolled-to-row-80-vs-ref");
 
@@ -904,7 +906,7 @@ fn deferred_offscreen_text_patch_aba_clears_leaf_hash() {
     for r in [&mut rt, &mut reference] { r.frame(0.0); }
     let id = find_node_by_key(&rt, "meta-2").id;
     let a_hash = rt.core().commit.layout.measure_hash(id.0);
-    let a_w = find_node_by_key(&reference, "meta-2").local.w;
+    let a_w = reference.geom().w(find_node_by_key(&reference, "meta-2"));
     assert!(a_hash.flatten().is_some_and(|h| h != 0));
 
     // Scroll row 2 offscreen, then patch A -> B while deferred.
@@ -919,14 +921,14 @@ fn deferred_offscreen_text_patch_aba_clears_leaf_hash() {
     // Scroll back in with B, then mutate visible B -> A: cleared leaf hash forces re-measure.
     for r in [&mut rt, &mut reference] { r.update(|_, tx| tx.scroll_to_y("vp", 0.0)); r.frame(4.0 / 60.0); }
     let (m_b, r_b) = (find_node_by_key(&rt, "meta-2"), find_node_by_key(&reference, "meta-2"));
-    assert!(!m_b.deferred_offscreen() && m_b.local.w > a_w);
-    assert_eq!(m_b.local.w.to_bits(), r_b.local.w.to_bits());
+    assert!(!m_b.deferred_offscreen() && rt.geom().w(m_b) > a_w);
+    assert_eq!(rt.geom().w(m_b).to_bits(), reference.geom().w(r_b).to_bits());
     assert_instances_parity(&rt, &reference, "aba-visible-B");
 
     for r in [&mut rt, &mut reference] { r.update(|s, tx| { s.label = A; tx.instant(); }); r.frame(5.0 / 60.0); }
     let (m_a, r_a) = (find_node_by_key(&rt, "meta-2"), find_node_by_key(&reference, "meta-2"));
-    assert_eq!(m_a.local.w.to_bits(), a_w.to_bits());
-    assert_eq!(m_a.local.w.to_bits(), r_a.local.w.to_bits());
+    assert_eq!(rt.geom().w(m_a).to_bits(), a_w.to_bits());
+    assert_eq!(rt.geom().w(m_a).to_bits(), reference.geom().w(r_a).to_bits());
     assert_eq!(m_a.target.map(f32::to_bits), r_a.target.map(f32::to_bits));
     assert_eq!(rt.core().commit.layout.measure_hash(id.0), a_hash);
     assert_instances_parity(&rt, &reference, "aba-visible-A");

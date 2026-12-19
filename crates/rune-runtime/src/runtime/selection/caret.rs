@@ -473,7 +473,7 @@ impl RuntimeCore {
             } else if stack.moving {
                 for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c) && nodes[j].in_flow()) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
-                        dy += (g.h - nodes[j].local.h) + stack.row_margin_delta(&nodes[j].id, g.h);
+                        dy += (g.h - self.node_h(&nodes[j])) + stack.row_margin_delta(&nodes[j].id, g.h);
                     }
                 }
                 if let Some(g) = self.motion.grows.get(&rid)
@@ -510,10 +510,10 @@ impl RuntimeCore {
         let n = &nodes[i];
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
+        let t = sticky::anchored_target(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
         let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
         let mut x = text_x_flow(spec, x0, x1, tw, layout, 1.0 / s);

@@ -162,7 +162,7 @@ impl Measurement<'_> {
             let old_scroll = self.scrolls.get(&scroll_id);
             let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
             let raw_offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
-            v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
+            let sg = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes); v.viewport = if horizontal { sg.w(&self.nodes[scroll_idx]) } else { sg.h(&self.nodes[scroll_idx]) };
             let (mut offset, pinned) = virtual_list::enclosing_growth::locate_in_tree(
                 self.nodes,
                 old_list_idx,
@@ -214,7 +214,7 @@ impl Measurement<'_> {
                 if let Some(sx_idx) = sx_opt {
                     let sx_node = &self.nodes[sx_idx];
                     if !sx_node.hidden() {
-                        let vp_w = sx_node.local.w;
+                        let vp_w = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).w(sx_node);
                         let raw_x = if sx_node.scroll_axes.x() {
                             self.scrolls.get(&sx_node.id).map_or(0.0, |s| s.x.offset)
                         } else {

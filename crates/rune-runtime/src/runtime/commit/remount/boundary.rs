@@ -398,6 +398,7 @@ impl Measurement<'_> {
                     if v.is_grid()
                         && !validation::grid_width_invariant_for_boundary(
                             self.nodes,
+                            self.prev_geom(self.layout),
                             v,
                             *old_list_idx,
                         )
@@ -609,7 +610,7 @@ impl Measurement<'_> {
         let exterior_overlay_targets = overlay::validate_exterior_overlay_targets(
             self.layout,
             self.nodes,
-            self.tables,
+            self.prev_geom(self.layout),
             on_spine,
             old_scroll_idx,
             old_scroll_end,
@@ -738,7 +739,7 @@ impl Measurement<'_> {
             let b = anchor::boundary_index(self.nodes, idx);
             if j.is_some_and(|j| (old_scroll_idx..old_scroll_end).contains(&j))
                 || b.is_some_and(|b| (old_scroll_idx..old_scroll_end).contains(&b))
-                || !self.above_placement_and_fit_unchanged(self.nodes, idx, a, j, b)
+                || !self.above_placement_and_fit_unchanged(self.nodes, self.prev_geom(self.layout), idx, a, j, b)
             {
                 return Err(RemountBoundaryBlocker::CrossBoundary(subreason));
             }

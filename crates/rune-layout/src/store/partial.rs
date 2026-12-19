@@ -59,6 +59,10 @@ pub(super) struct PartialCommitLog {
     pub(super) saved_zero_key_slot: Option<u32>,
     pub(super) saved_boxes_clean: bool,
     pub(super) saved_box_written_len: usize,
+    pub(super) saved_prev_boxes_len: usize,
+    pub(super) saved_prev_boxes_sorted: bool,
+    pub(super) saved_retired_boxes_len: usize,
+    pub(super) saved_retired_boxes_sorted: bool,
     pub(super) box_written_undo: Vec<(usize, u64)>,
     pub(super) scope: Vec<u32>,
     pub(super) slot_undo: Vec<PartialSlotUndo>,
@@ -95,6 +99,10 @@ impl PartialCommitLog {
         self.saved_zero_key_slot = None;
         self.saved_boxes_clean = false;
         self.saved_box_written_len = 0;
+        self.saved_prev_boxes_len = 0;
+        self.saved_prev_boxes_sorted = true;
+        self.saved_retired_boxes_len = 0;
+        self.saved_retired_boxes_sorted = true;
         self.box_written_undo.clear();
         self.scope.clear();
         self.slot_undo.clear();
@@ -301,6 +309,10 @@ impl LayoutStore {
         self.partial.saved_zero_key_slot = self.zero_key_slot;
         self.partial.saved_boxes_clean = self.boxes_clean_since_apply;
         self.partial.saved_box_written_len = self.box_written_slots.len();
+        self.partial.saved_prev_boxes_len = self.prev_boxes.get_mut().len();
+        self.partial.saved_prev_boxes_sorted = *self.prev_boxes_sorted.get_mut();
+        self.partial.saved_retired_boxes_len = self.retired_boxes.get_mut().len();
+        self.partial.saved_retired_boxes_sorted = *self.retired_boxes_sorted.get_mut();
         self.child_scratch.clear();
         self.phase = CommitPhase::PartialFlattening;
         for slot in dirty_slots {
@@ -347,6 +359,7 @@ impl LayoutStore {
             if key == 0 && self.zero_key_slot != Some(s) {
                 continue;
             }
+            self.record_retired_slot(key, s);
             self.key_remove(key);
             self.clear_slot(s);
             self.slot_keys[idx] = 0;
@@ -464,6 +477,10 @@ impl LayoutStore {
             self.box_written_slots[word] = prev_bits;
         }
         self.boxes_clean_since_apply = self.partial.saved_boxes_clean;
+        self.prev_boxes.get_mut().truncate(self.partial.saved_prev_boxes_len);
+        *self.prev_boxes_sorted.get_mut() = self.partial.saved_prev_boxes_sorted;
+        self.retired_boxes.get_mut().truncate(self.partial.saved_retired_boxes_len);
+        *self.retired_boxes_sorted.get_mut() = self.partial.saved_retired_boxes_sorted;
         self.clear_commit_dirty_slots();
         self.child_scratch.clear();
         self.partial.clear();

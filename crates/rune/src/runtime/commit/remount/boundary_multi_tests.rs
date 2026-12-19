@@ -267,16 +267,17 @@ fn wrapped_horizontal_grow_scroll_x_preserves_intrinsic_height_in_non_stretching
         .iter()
         .find(|n| n.key.as_deref() == Some("hstrip"))
         .expect("inner horizontal scrollport");
+    let (outer_h, (inner_w, inner_h)) = (rt.geom().h(outer), rt.node_size(inner));
     assert!(
-        (outer.local.h - 44.0).abs() <= 1e-3 && (inner.local.h - 44.0).abs() <= 1e-3,
+        (outer_h - 44.0).abs() <= 1e-3 && (inner_h - 44.0).abs() <= 1e-3,
         "wrapped .grow(1.0).scroll_x() must keep 44pt intrinsic height, got outer={} inner={}",
-        outer.local.h,
-        inner.local.h
+        outer_h,
+        inner_h
     );
     assert!(
-        (inner.local.w - 340.0).abs() <= 1e-3,
+        (inner_w - 340.0).abs() <= 1e-3,
         "wrapped .grow(1.0).scroll_x() must fill remaining 340pt row width, got {}",
-        inner.local.w
+        inner_w
     );
 }
 

@@ -368,6 +368,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             // A sliding window a step moves clips from its anchor's pose (`slide_anchor`).
             let rs = self.paint.slide_anchor(
                 &self.tree.nodes,
+                self.tree.geom(&self.commit.layout),
                 &self.motion,
                 &self.scene,
                 s,
@@ -402,6 +403,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 let root_inh = self.root_inh();
                 self.paint.note_slide(
                     &self.tree.nodes,
+                    self.tree.geom(&self.commit.layout),
                     &self.motion,
                     &self.scene,
                     self.instances.len(),

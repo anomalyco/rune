@@ -215,6 +215,7 @@ impl types::TreeState {
     #[inline]
     #[doc(hidden)] pub fn virtual_grid_scroll_x(
         &self,
+        layout: &LayoutEngine,
         scrolls: &HashMap<NodeId, ScrollState>,
         v: &crate::el::virtual_list::VirtualList,
     ) -> Option<(f64, f32)> {
@@ -231,7 +232,7 @@ impl types::TreeState {
         } else {
             0.0
         };
-        Some((raw_x - v.grid_left, sn.local.w))
+        Some((raw_x - v.grid_left, self.geom(layout).w(sn)))
     }
 }
 
@@ -263,7 +264,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.viewport_uncovered(offset, pinned)
-            || self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.col_window_uncovered(sx, vw))
+            || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.col_window_uncovered(sx, vw))
     }
 
     /// Scans live, non-exiting virtual lists with `on_visible_rows` whose visible range changed
@@ -470,13 +471,13 @@ impl RuntimeCore {
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.needs_window(offset, pinned)
-            || self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw))
+            || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw))
     }
 
     #[doc(hidden)] pub fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
-        if self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw)) {
+        if self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw)) {
             return true;
         }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
@@ -609,7 +610,7 @@ impl RuntimeCore {
             moved |= is_moving;
             if tail_only {
                 let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
-                let col_need = self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
+                let col_need = self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
                 tail_only = !is_moving
                     && !col_need
                     && v.fill_mode() == crate::el::VirtualFill::Budgeted
@@ -627,7 +628,7 @@ impl RuntimeCore {
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
-            let col_need = self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
+            let col_need = self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
             unfilled += v.unfilled(offset, pinned).max(usize::from(col_need));
         }
         unfilled

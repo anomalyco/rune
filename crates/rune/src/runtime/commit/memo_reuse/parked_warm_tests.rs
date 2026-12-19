@@ -33,7 +33,7 @@ fn maybe_memo(
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
     for _ in 0..80 {
-        if !rt.frame(1.0 / 60.0) {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -60,11 +60,11 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(
-            memo_rt.tree.tables.node_inset(a),
-            fresh_rt.tree.tables.node_inset(b),
+            memo_rt.node_inset(a),
+            fresh_rt.node_inset(b),
             "{step}: node[{idx}] inset ({})",
             a.path
         );

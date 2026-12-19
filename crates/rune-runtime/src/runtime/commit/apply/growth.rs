@@ -15,6 +15,7 @@ impl RuntimeCore {
         growth_indices: &[usize],
         nodes: &[Node],
         taffy: &LayoutEngine,
+        next_overrides: &HashMap<NodeId, MRect>,
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
@@ -33,7 +34,7 @@ impl RuntimeCore {
         for &c in growth_indices.iter().rev() {
             if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
             self.apply_growth_stack(
-                c, nodes, taffy, tx, scratch, held, drew_nothing,
+                c, nodes, taffy, next_overrides, tx, scratch, held, drew_nothing,
                 first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
             );
         }
@@ -45,6 +46,7 @@ impl RuntimeCore {
         c: usize,
         nodes: &[Node],
         taffy: &LayoutEngine,
+        next_overrides: &HashMap<NodeId, MRect>,
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
@@ -174,7 +176,8 @@ impl RuntimeCore {
         scratch.new_set.extend(new_ids.iter().copied());
         let new_set = &scratch.new_set;
         let ctop = nodes[c].target[1];
-        let width = nodes[c].local.w;
+        let new_geom = types::NodeGeom::curr(taffy, next_overrides, &self.tree.exiting_boxes, &[]);
+        let width = new_geom.w(&nodes[c]);
         let revealing_moving = revealing && rows.iter().any(|&j| {
             let id = nodes[j].id;
             self.motion.grows.get(&id).is_some_and(|g| g.moving()) || stack.pending_heights.contains_key(&id)
@@ -195,7 +198,7 @@ impl RuntimeCore {
         // its rows from those, so resetting them on a later commit would snap the rows.
         let running_handoff = stack.handoff.row();
         let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.growth_asked().is_empty() && !stack.width_hold.defers(now) {
-            self.live_tail(nodes, c, tx, &mut stack)
+            self.live_tail(nodes, types::NodeGeom::curr(taffy, next_overrides, &self.tree.exiting_boxes, &[]), c, tx, &mut stack)
         } else { None };
         // Merge: keep leaving rows where they stood. In a virtual list, a row that drew
         // nothing, or any row when the change keeps none the reader could see (a filter),
@@ -305,7 +308,7 @@ impl RuntimeCore {
             rows,
             nodes,
             taffy,
-            &self.tree.tables,
+            types::NodeGeom::curr(taffy, next_overrides, &self.tree.exiting_boxes, &[]),
             stack.gap,
             stack.pad_top,
             existed,
@@ -368,7 +371,7 @@ impl RuntimeCore {
                     && let Some(laid) = &nodes[k].text_layout()
                 {
                     let n = &nodes[k];
-                    let ins = self.tree.tables.node_inset(n);
+                    let ins = types::NodeGeom::curr(taffy, next_overrides, &self.tree.exiting_boxes, &[]).inset(n);
                     let width = (n.target[2] - n.target[0] - ins[0] - ins[2]) * scale;
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
@@ -499,7 +502,7 @@ impl RuntimeCore {
                     };
                     g.was_moving |= g.moving();
                     if g.shutting_fold() || (nodes[j].glide.is_some() && cur_d < -0.5) {
-                        self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene);
+                        self.scroll.capture_fold_sections(nodes, types::NodeGeom::curr(taffy, next_overrides, &self.tree.exiting_boxes, &[]), j, prev_remaining, &self.scene);
                     }
                     if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
@@ -608,9 +611,10 @@ impl RuntimeCore {
         if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }
         if !reopened.is_empty() {
             let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
-            let mut remaining_spare = self.viewport_spare(nodes, c, stack_h);
+            let ng = types::NodeGeom::with_overrides(taffy, next_overrides);
+            let mut remaining_spare = self.viewport_spare(nodes, ng, c, stack_h);
             for (j, giving, lifted) in reopened.drain(..) {
-                let consumed = self.ride_from_end(nodes, c, j, giving, lifted, remaining_spare);
+                let consumed = self.ride_from_end(nodes, ng, c, j, giving, lifted, remaining_spare);
                 remaining_spare = (remaining_spare - consumed).max(0.0);
             }
         }
@@ -677,7 +681,7 @@ impl RuntimeCore {
         // A row that only resizes in place keeps its siblings' order but still carries its
         // contents' exits and paint as it moves.
         if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(nodes[c].path.as_str()) && (stack.order != order || stack.moving || ink) {
-            self.join_live_rows(&mut stack, nodes, rows, v, &range);
+            self.join_live_rows(&mut stack, nodes, types::NodeGeom::curr(taffy, next_overrides, &self.tree.exiting_boxes, &[]), rows, v, &range);
             live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {
                 let id = nodes[j].id;
                 let moves = |&n: &usize| stack.reorder.jump(nodes[n].id) != 0.0;

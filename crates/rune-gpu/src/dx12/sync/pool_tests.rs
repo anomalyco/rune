@@ -83,14 +83,14 @@ fn command_pool_scratch_reuses_caps_trims_and_rejects_after_loss() {
 static WARP_POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(not(feature = "test-gpu-noop"))]
-fn lock_warp_pool_tests() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn lock_warp_pool_tests() -> std::sync::MutexGuard<'static, ()> {
     WARP_POOL_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(not(feature = "test-gpu-noop"))]
-fn open_warp_device() -> (
+pub(super) fn open_warp_device() -> (
     crate::dx12::Dx12Instance,
     crate::dx12::Dx12Device,
     crate::dx12::Dx12Queue,

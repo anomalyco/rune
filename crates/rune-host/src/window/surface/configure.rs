@@ -100,6 +100,11 @@ fn finish_configure(errors: rune_gpu::health::ScopeErrors, config: &rune_gpu::Su
         return Err(ConfigureError { kind: ConfigureErrorKind::DeviceLost, message: lost_device(config) });
     }
     validate_config_size(config)?;
+    #[cfg(target_os = "windows")]
+    surface.set_prefer_flip_discard(
+        rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter))
+            .is_disabled(),
+    );
     let ((), errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
         // No other thread of Rune's submits while wgpu waits for the queue to empty: a submission
         // that lands inside the wait makes it refuse the configuration (`rune_gpu::configure`).

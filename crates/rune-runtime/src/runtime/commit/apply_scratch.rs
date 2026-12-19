@@ -596,7 +596,7 @@ impl RuntimeCore {
 /// the full mount path and call `scan::join_reflow_edge` instead of the resting fast path.
 #[inline]
 #[doc(hidden)] pub fn precedes_reflowing_sibling(
-    nodes: &[Node],
+    nodes: &[Node], geom: types::NodeGeom<'_>,
     i: usize,
     scene: &Scene,
 ) -> bool {
@@ -615,7 +615,7 @@ impl RuntimeCore {
     prev.in_flow()
         && prev.vis.reflow_motion
         && prev.frame_motion == row.frame_motion
-        && (prev.local.bottom() - row.local.y).abs() <= 1e-3
+        && (geom.local(nodes, j).bottom() - geom.local(nodes, i).y).abs() <= 1e-3
         && scene.store().is_animating(prev.id, prop::FRAME)
 }
 

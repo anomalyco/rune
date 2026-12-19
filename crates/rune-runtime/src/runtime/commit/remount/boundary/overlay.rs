@@ -111,7 +111,7 @@ fn leaf_flags_clean(n: &Node) -> bool {
 fn validate_empty_exterior_overlay_target(
     taffy: &LayoutEngine,
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     old_scroll_idx: usize,
     old_scroll_end: usize,
     old_idx: usize,
@@ -159,16 +159,17 @@ fn validate_empty_exterior_overlay_target(
         return Err(OVERLAY_PORTAL);
     }
     let old_box = taffy.box_layout(n.taffy);
-    let n_inset = tables.node_inset(n);
+    let n_local = geom.local(nodes, old_idx);
+    let n_inset = geom.inset(n);
     let geom_finite = old_box.x.is_finite()
         && old_box.y.is_finite()
         && old_box.w.is_finite()
         && old_box.h.is_finite()
         && old_box.inset.iter().all(|v| v.is_finite())
-        && n.local.x.is_finite()
-        && n.local.y.is_finite()
-        && n.local.w.is_finite()
-        && n.local.h.is_finite()
+        && n_local.x.is_finite()
+        && n_local.y.is_finite()
+        && n_local.w.is_finite()
+        && n_local.h.is_finite()
         && n.target.iter().all(|v| v.is_finite())
         && n_inset.iter().all(|v| v.is_finite());
     if !geom_finite {
@@ -185,7 +186,7 @@ fn validate_empty_exterior_overlay_target(
         taffy: n.taffy,
         target: target.clone(),
         old_box,
-        old_local: n.local,
+        old_local: n_local,
         old_target: n.target,
         old_inset: n_inset,
     })
@@ -199,7 +200,7 @@ fn validate_empty_exterior_overlay_target(
 #[doc(hidden)] pub fn validate_exterior_overlay_targets(
     taffy: &LayoutEngine,
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     on_spine: &[bool],
     old_scroll_idx: usize,
     old_scroll_end: usize,
@@ -251,7 +252,7 @@ fn validate_empty_exterior_overlay_target(
         let entry = validate_empty_exterior_overlay_target(
             taffy,
             nodes,
-            tables,
+            geom,
             old_scroll_idx,
             old_scroll_end,
             idx,
@@ -423,7 +424,7 @@ fn validate_empty_exterior_overlay_target(
 #[doc(hidden)] pub fn validate_exterior_overlay_targets_geometry(
     taffy: &LayoutEngine,
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     targets: &[ExteriorOverlayTarget],
 ) -> Result<(), RemountBoundaryBlocker> {
     for entry in targets {
@@ -453,9 +454,9 @@ fn validate_empty_exterior_overlay_target(
             || n.taffy != entry.taffy
             || !is_oof_fixed_overlay_target_style(st, parent_st)
             || !super::solve::box_layout_bit_exact(taffy.box_layout(n.taffy), entry.old_box)
-            || !mrect_bit_exact(n.local, entry.old_local)
+            || !mrect_bit_exact(geom.local(nodes, new_idx), entry.old_local)
             || n.target.map(f32::to_bits) != entry.old_target.map(f32::to_bits)
-            || tables.node_inset(n).map(f32::to_bits) != entry.old_inset.map(f32::to_bits)
+            || geom.inset(n).map(f32::to_bits) != entry.old_inset.map(f32::to_bits)
         {
             return Err(RemountBoundaryBlocker::PostCheck);
         }

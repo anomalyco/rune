@@ -105,7 +105,7 @@ impl RuntimeCore {
         if origin == 0.0 {
             return 0.0;
         }
-        let exact = f64::from(n.local.y) - origin;
+        let exact = f64::from(self.node_local_of(n).y) - origin;
         exact - f64::from(exact as f32)
     }
 
@@ -239,8 +239,9 @@ impl RuntimeCore {
                     }
                     settled_prefix &= !row_unsettled;
                     self.paint.row_h[ri] = presented_h;
-                    let withheld = if g.streaming { (self.tree.nodes[ri].local.h - g.target).max(0.0) } else { 0.0 };
-                    let rewrap = stack.pending_heights.contains_key(id) && self.tree.nodes[ri].local.h > g.h + 0.01;
+                    let ri_h = self.tree.geom(&self.commit.layout).h(&self.tree.nodes[ri]);
+                    let withheld = if g.streaming { (ri_h - g.target).max(0.0) } else { 0.0 };
+                    let rewrap = stack.pending_heights.contains_key(id) && ri_h > g.h + 0.01;
                     let overflows = spec.edge.overflow && (g.streaming || g.paced());
                     // A fold that landed shut keeps what it folded away where it drew, lifted
                     // and clipped, until that has left: let go as it lands, the contents would
@@ -482,7 +483,7 @@ impl RuntimeCore {
                             // Apply the row's actual displacement to the painted frame only.
                             // Its own children (including bottom riders) still use the row.
                             if any_row_unsettled && delta.abs() > 1e-4 && self.paint.row_h[i] < 0.0 {
-                                self.paint.row_h[i] = (self.tree.nodes[i].local.h + delta).max(0.0);
+                                self.paint.row_h[i] = (self.tree.geom(&self.commit.layout).h(&self.tree.nodes[i]) + delta).max(0.0);
                             }
                             break;
                         };
@@ -627,7 +628,7 @@ impl RuntimeCore {
             if (g.h - g.target).abs() > 1e-4
                 || (g.h - target_h).abs() > 1e-4
                 || (rp.rect.h - g.h).abs() > 1e-4
-                || (stack.pending_heights.contains_key(id) && rn.local.h > g.h + 0.01)
+                || (stack.pending_heights.contains_key(id) && self.node_h(rn) > g.h + 0.01)
             {
                 return false;
             }
@@ -732,7 +733,7 @@ impl RuntimeCore {
                 let child = &nodes[k];
                 let in_flow_live = child.in_flow() && !core.is_exiting(child.id);
                 let cur_h = if !vertical && in_flow_live {
-                    f64::from(child.local.h.max(0.0))
+                    f64::from(core.node_h(child).max(0.0))
                 } else {
                     0.0
                 };

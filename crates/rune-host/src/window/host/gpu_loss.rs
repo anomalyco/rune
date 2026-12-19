@@ -156,6 +156,7 @@ impl Host {
                 }
                 #[cfg(feature = "media")]
                 w.native.video_layers.release(w.native.mode.handover());
+                w.wait_present_worker();
                 w.native.slot.reset();
                 let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
             }
@@ -263,6 +264,7 @@ impl Host {
                 #[cfg(feature = "media")]
                 { let native = &mut w.native; native.video_layers.release(native.mode.handover()); }
             }
+            w.wait_present_worker();
             w.native.slot.reset();
             invalid.then(|| w.native.mode.handover().map(crate::platform::win32::dcomp_handover::Handover::topmost)).flatten()
         };

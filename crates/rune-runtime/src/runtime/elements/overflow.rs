@@ -302,7 +302,7 @@ impl RuntimeCore {
             {
                 continue;
             }
-            let ins = self.tree.tables.node_inset(n);
+            let ins = self.node_inset(n);
             let outer_w = self
                 .motion
                 .reflow_widths
@@ -432,7 +432,7 @@ impl RuntimeCore {
             if !is_vertical_flex_column(parent_style) {
                 continue;
             }
-            let pins = self.tree.tables.node_inset(parent);
+            let pins = self.node_inset(parent);
             let parent_inner_w = (parent.target[2] - parent.target[0] - pins[0] - pins[2]).max(0.0);
             let in_field_group = parent.explicit_group()
                 && (parent_inner_w - DEFAULT_FIELD_WIDTH_PT).abs() > OVERFLOW_THRESHOLD_PT;

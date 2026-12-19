@@ -17,12 +17,9 @@ const OVERSCAN_BUDGET: Duration = Duration::from_millis(2);
 const MIN_EXTRA_OVERSCAN_ROWS: usize = 2;
 
 #[inline]
-fn row_range(rows: &[RowSpan], nodes: &[Node], y0: f32, y1: f32) -> (usize, usize) {
-    let start = rows.partition_point(|r| {
-        let n = &nodes[r.start as usize];
-        n.local.y + n.local.h < y0
-    });
-    let end = start + rows[start..].partition_point(|r| nodes[r.start as usize].local.y <= y1);
+fn row_range(rows: &[RowSpan], nodes: &[Node], geom: types::NodeGeom<'_>, y0: f32, y1: f32) -> (usize, usize) {
+    let start = rows.partition_point(|r| { let l = geom.local(nodes, r.start as usize); l.y + l.h < y0 });
+    let end = start + rows[start..].partition_point(|r| geom.local(nodes, r.start as usize).y <= y1);
     (start, end)
 }
 
@@ -127,29 +124,21 @@ fn collect_list_rows(nodes: &[Node], present_len: usize, list_idx: usize) -> (us
 fn place_row_descendants(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    overrides: &mut HashMap<NodeId, MRect>,
     row_start: usize,
     row_end: usize,
 ) {
     for i in (row_start + 1)..row_end {
         let mut l = taffy.box_layout(nodes[i].taffy);
-        if let Some(p) = nodes[i]
+        let rtl_parent = nodes[i]
             .parent()
-            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
-        {
-            l.x = nodes[p].local.w - l.x - l.w;
+            .is_some_and(|p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing);
+        if rtl_parent && let Some(p) = nodes[i].parent() {
+            l.x = types::NodeGeom::with_overrides(taffy, overrides).w(&nodes[p]) - l.x - l.w;
         }
-        if nodes[i].flow() == Flow::Rtl {
-            l.inset.swap(0, 2);
-        }
-        nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-        let (px, py) = nodes[i]
-            .parent()
-            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-        let x = px + l.x;
-        let y = py + l.y;
-        nodes[i].target = [x, y, x + l.w, y + l.h];
-        tables.set_node_inset(&mut nodes[i], l.inset);
+        types::set_placed_geom(overrides, &mut nodes[i], rtl_parent);
+        let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+        nodes[i].target = [px + l.x, py + l.y, px + l.x + l.w, py + l.y + l.h];
         nodes[i].set_deferred_offscreen(false);
     }
 }
@@ -234,7 +223,7 @@ impl RuntimeCore {
         place_row_descendants(
             &self.commit.layout,
             &mut self.tree.nodes[..present_len],
-            &mut self.tree.tables,
+            &mut self.tree.local_overrides,
             row_start,
             row_end,
         );
@@ -258,7 +247,7 @@ impl RuntimeCore {
                 (f64::from(row_target0[1]) + dy) as f32,
             ]
         };
-        let row_local = self.tree.nodes[row_start].local;
+        let row_local = self.node_local(row_start);
         if row_start < self.paint.drawn.len() {
             self.paint.drawn[row_start] = [rx, ry, row_local.w, row_local.h];
         }
@@ -270,9 +259,10 @@ impl RuntimeCore {
             let has_inline = {
                 let n = &mut self.tree.nodes[j];
                 if let Some(has_inline) = n.text_spec().map(text_layout::needs_inline_placement) {
-                    let ins = self.tree.tables.node_inset(n);
-                    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
-                    relayout::lay_out_text(&mut self.text, n, &self.tree.tables, w, scale);
+                    let g = types::NodeGeom::curr(&self.commit.layout, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes);
+                    let ins = g.inset(n);
+                    let w = (g.w(n) - ins[0] - ins[2]).max(0.0);
+                    relayout::lay_out_text(&mut self.text, n, &self.tree.tables, g, w, scale);
                     has_inline
                 } else {
                     false
@@ -283,15 +273,16 @@ impl RuntimeCore {
                     &mut self.commit.layout,
                     &mut self.text,
                     &mut self.tree.nodes[..present_len],
-                    &mut self.tree.tables,
+                    &self.tree.tables,
+                    &mut self.tree.local_overrides,
                     j,
                     scale,
                 );
             }
+            let local = self.node_local(j);
             let n = &mut self.tree.nodes[j];
             n.epoch = crate::runtime::paint::state::next_epoch();
             let nid = n.id;
-            let local = n.local;
             let target = n.target;
             if j < self.paint.drawn.len() {
                 let dx = target[0] - row_target0[0];
@@ -302,6 +293,7 @@ impl RuntimeCore {
                 self.scene.land_frame(nid, local);
             }
         }
+        self.commit.layout.clear_box_written();
         self.paint.record_moved(self.tree.nodes[row_start..row_end].iter().map(|n| n.id));
     }
 
@@ -534,7 +526,7 @@ impl RuntimeCore {
                 entry.overscan_incomplete = false;
                 continue;
             };
-            let cur_vp_h = self.tree.nodes[vp_idx].local.h;
+            let cur_vp_h = self.tree.geom(&self.commit.layout).h(&self.tree.nodes[vp_idx]);
             if !cur_vp_h.is_finite() || cur_vp_h <= 0.0 {
                 entry.overscan_incomplete = false;
                 continue;
@@ -575,6 +567,7 @@ impl RuntimeCore {
             let (ret_start, ret_end) = row_range(
                 &rows,
                 &self.tree.nodes,
+                self.tree.geom(&self.commit.layout),
                 (raw_y0 - ret_pad).max(0.0),
                 (raw_y1 + ret_pad).max(0.0),
             );
@@ -598,18 +591,19 @@ impl RuntimeCore {
             let (mand_start, mand_end) = row_range(
                 &rows,
                 &self.tree.nodes,
+                self.tree.geom(&self.commit.layout),
                 (raw_y0 - mand_pad).max(0.0),
                 (raw_y1 + mand_pad).max(0.0),
             );
             let (mat_start, mat_end) =
-                row_range(&rows, &self.tree.nodes, mat_y0_target, mat_y1_target);
+                row_range(&rows, &self.tree.nodes, self.tree.geom(&self.commit.layout), mat_y0_target, mat_y1_target);
 
             // Clamp the previous active band to `entry.mat_y0..entry.mat_y1` so any overscan rows
             // previously trimmed at idle rest outside the contiguous band are never treated as live.
             let old_start = (entry.active_start as usize).min(row_count);
             let old_end = (entry.active_end as usize).min(row_count).max(old_start);
             let (prev_mat_start, prev_mat_end) =
-                row_range(&rows, &self.tree.nodes, entry.mat_y0, entry.mat_y1);
+                row_range(&rows, &self.tree.nodes, self.tree.geom(&self.commit.layout), entry.mat_y0, entry.mat_y1);
             let valid_start = old_start.max(prev_mat_start);
             let valid_end = old_end.min(prev_mat_end).max(valid_start);
 
@@ -660,10 +654,11 @@ impl RuntimeCore {
                     (true, false) => true,
                     (false, true) => false,
                     (true, true) => {
-                        let top_node = &self.tree.nodes[rows[band_start - 1].start as usize];
-                        let bot_node = &self.tree.nodes[rows[band_end].start as usize];
-                        let top_dist = (vis_y0 - (top_node.local.y + top_node.local.h)).max(0.0);
-                        let bot_dist = (bot_node.local.y - vis_y1).max(0.0);
+                        let g = self.tree.geom(&self.commit.layout);
+                        let tl = g.local(&self.tree.nodes, rows[band_start - 1].start as usize);
+                        let bl = g.local(&self.tree.nodes, rows[band_end].start as usize);
+                        let top_dist = (vis_y0 - (tl.y + tl.h)).max(0.0);
+                        let bot_dist = (bl.y - vis_y1).max(0.0);
                         top_dist <= bot_dist
                     }
                     (false, false) => break,
@@ -689,13 +684,13 @@ impl RuntimeCore {
                 let y0 = if band_start == 0 {
                     0.0
                 } else {
-                    self.tree.nodes[rows[band_start].start as usize].local.y
+                    self.tree.geom(&self.commit.layout).local(&self.tree.nodes, rows[band_start].start as usize).y
                 };
                 let y1 = if band_end >= row_count {
                     entry.content_h
                 } else {
-                    let last = &self.tree.nodes[rows[band_end - 1].start as usize];
-                    last.local.y + last.local.h
+                    let ll = self.tree.geom(&self.commit.layout).local(&self.tree.nodes, rows[band_end - 1].start as usize);
+                    ll.y + ll.h
                 };
                 (y0, y1)
             } else {

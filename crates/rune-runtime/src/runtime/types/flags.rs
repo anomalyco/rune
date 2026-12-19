@@ -207,3 +207,32 @@ impl NodeLayoutFlags {
         self.0 & Self::STACKS_FORWARD_VERTICALLY != 0
     }
 }
+
+/// Bit-packed per-node geometry-source flags replacing `Node::inset_idx` (0 extra bytes).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[doc(hidden)] pub struct NodeGeomFlags(#[doc(hidden)] pub u8);
+
+impl NodeGeomFlags {
+    #[doc(hidden)] pub const EMPTY: Self = Self(0);
+    #[doc(hidden)] pub const HAS_LOCAL_OVERRIDE: u8 = 1 << 0;
+    #[doc(hidden)] pub const RTL_MIRRORED_PARENT: u8 = 1 << 1;
+    #[doc(hidden)] pub const EXITING: u8 = 1 << 2;
+    #[doc(hidden)] pub const ZERO_BOX: u8 = 1 << 3;
+    #[doc(hidden)] pub const HIDDEN_BOX: u8 = 1 << 4;
+    #[doc(hidden)] pub const ZERO: Self = Self(Self::ZERO_BOX);
+
+    const NON_RAW_SIZE_MASK: u8 =
+        Self::HAS_LOCAL_OVERRIDE | Self::EXITING | Self::ZERO_BOX | Self::HIDDEN_BOX;
+
+    #[inline(always)] #[doc(hidden)] pub const fn is_empty(self) -> bool { self.0 == 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn has(self, bit: u8) -> bool { self.0 & bit != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn has_local_override(self) -> bool { self.0 & Self::HAS_LOCAL_OVERRIDE != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_rtl_mirrored_parent(self) -> bool { self.0 & Self::RTL_MIRRORED_PARENT != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_exiting(self) -> bool { self.0 & Self::EXITING != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_zero_box(self) -> bool { self.0 & Self::ZERO_BOX != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn is_hidden_box(self) -> bool { self.0 & Self::HIDDEN_BOX != 0 }
+    #[inline(always)] #[doc(hidden)] pub const fn has_non_raw_size(self) -> bool { self.0 & Self::NON_RAW_SIZE_MASK != 0 }
+    #[inline(always)] #[doc(hidden)] pub fn set(&mut self, bit: u8, on: bool) {
+        if on { self.0 |= bit; } else { self.0 &= !bit; }
+    }
+}

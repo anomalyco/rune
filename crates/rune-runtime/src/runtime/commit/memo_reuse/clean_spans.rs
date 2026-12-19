@@ -190,6 +190,8 @@ impl CommitState {
         offscreen_run: Option<(usize, usize)>,
         nodes: &[Node],
         old_nodes: &[Node],
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         ni: usize,
         oi: usize,
     ) -> bool {
@@ -202,9 +204,7 @@ impl CommitState {
         let (new_n, old_n) = (&nodes[ni], &old_nodes[oi]);
         !new_n.deferred_offscreen()
             && !old_n.deferred_offscreen()
-            && new_n.local.x.to_bits() == old_n.local.x.to_bits()
-            && new_n.local.y.to_bits() == old_n.local.y.to_bits()
-            && new_n.local.h.to_bits() == old_n.local.h.to_bits()
+            && { let (nl, ol) = (new_geom.local(nodes, ni), old_geom.local(old_nodes, oi)); nl.x.to_bits() == ol.x.to_bits() && nl.y.to_bits() == ol.y.to_bits() && nl.h.to_bits() == ol.h.to_bits() }
             && nodes
                 .get(ni + 1)
                 .is_some_and(|c| c.parent() == Some(ni) && c.deferred_offscreen())
@@ -222,6 +222,8 @@ impl CommitState {
         live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
         entering_ids: &HashSet<NodeId>,
         nodes: &[Node],
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         ni: usize,
         oi: usize,
         allow_width_diff: bool,
@@ -237,7 +239,7 @@ impl CommitState {
     ) -> bool {
         let (new_n, old_n) = (&nodes[ni], &tree.nodes[oi]);
         if new_n.id != old_n.id
-            || (!allow_width_diff && new_n.local != old_n.local)
+            || (!allow_width_diff && new_geom.local(nodes, ni) != old_geom.local(&tree.nodes, oi))
             || new_n.hidden() != old_n.hidden()
             || new_n.deferred_offscreen() != old_n.deferred_offscreen()
             || old_n.group_fade()
@@ -299,7 +301,7 @@ impl CommitState {
         rect
     }
 
-    fn first_child_snaps_moved(&self, scene: &Scene, nodes: &[Node], i: usize) -> bool {
+    fn first_child_snaps_moved(&self, scene: &Scene, nodes: &[Node], new_geom: types::NodeGeom<'_>, i: usize) -> bool {
         let n = &nodes[i];
         if n.in_row() != RowLayout::Snaps
             || i == 0
@@ -308,7 +310,7 @@ impl CommitState {
         {
             return false;
         }
-        scene.get(n.id, prop::FRAME) != Some(self.growth_scene_rect(nodes, i - 1, n.local))
+        scene.get(n.id, prop::FRAME) != Some(self.growth_scene_rect(nodes, i - 1, new_geom.local(nodes, i)))
     }
 
     /// Fills `out` with maximal contiguous clean sub-runs inside reused memo slices that can
@@ -322,6 +324,7 @@ impl CommitState {
         motion: &tracks::MotionState,
         live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
         nodes: &[Node],
+        new_geom: types::NodeGeom<'_>,
         reused: &[ReusedSpan],
         can_skip: bool,
         reorder_jump: impl Fn(usize) -> f32,
@@ -341,6 +344,8 @@ impl CommitState {
             0,
             &[],
             nodes,
+            tree.prev_geom(&self.layout),
+            new_geom,
             reused,
             can_skip,
             reorder_jump,
@@ -362,6 +367,8 @@ impl CommitState {
         prev_present_len: usize,
         eager_culls: &[super::super::eager_scroll_cull::EagerCullViewport],
         nodes: &[Node],
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         reused: &[ReusedSpan],
         can_skip: bool,
         reorder_jump: impl Fn(usize) -> f32,
@@ -440,6 +447,8 @@ impl CommitState {
                     prev_present_len,
                     eager_culls,
                     nodes,
+                    old_geom,
+                    new_geom,
                     reused,
                     &reorder_jump,
                     any_animating,
@@ -468,6 +477,8 @@ impl CommitState {
                 prev_present_len,
                 eager_culls,
                 nodes,
+                old_geom,
+                new_geom,
                 reused,
                 &reorder_jump,
                 any_animating,
@@ -498,6 +509,8 @@ impl CommitState {
         prev_present_len: usize,
         eager_culls: &[super::super::eager_scroll_cull::EagerCullViewport],
         nodes: &[Node],
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         reused: &[ReusedSpan],
         reorder_jump: &impl Fn(usize) -> f32,
         any_animating: bool,
@@ -566,15 +579,16 @@ impl CommitState {
                 summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));
             let span_has_reveal_text =
                 summary.is_none_or(|s| s.has_any_in_reveal_text(span.new_start, span_end));
-            let scene_rect = r_new.parent().map_or(r_new.local, |p| {
-                self.growth_scene_rect(nodes, p, r_new.local)
+            let r_local = new_geom.local(nodes, span.new_start);
+            let scene_rect = r_new.parent().map_or(r_local, |p| {
+                self.growth_scene_rect(nodes, p, r_local)
             });
             let parent_top_clean = r_new.in_row() != RowLayout::Snaps
                 || r_new.parent().is_none_or(|p| {
                     nodes.get(p + 1).is_none_or(|first_sib| {
                         first_sib.has_live_rect()
                             || scene.get(first_sib.id, prop::FRAME)
-                                == Some(self.growth_scene_rect(nodes, p, first_sib.local))
+                                == Some(self.growth_scene_rect(nodes, p, new_geom.local(nodes, p + 1)))
                     })
                 });
             let span_parent = r_new.parent();
@@ -597,6 +611,8 @@ impl CommitState {
                 offscreen_run,
                 nodes,
                 &tree.nodes,
+                old_geom,
+                new_geom,
                 span.new_start,
                 span.old_start,
             );
@@ -646,6 +662,8 @@ impl CommitState {
                     live_rows,
                     entering_ids,
                     nodes,
+                    old_geom,
+                    new_geom,
                     span.new_start,
                     span.old_start,
                     root_deferred_width_only,
@@ -727,6 +745,8 @@ impl CommitState {
                         offscreen_run,
                         nodes,
                         &tree.nodes,
+                        old_geom,
+                        new_geom,
                         ni,
                         oi,
                     );
@@ -741,8 +761,9 @@ impl CommitState {
                             || !nodes[ni].virtual_list()
                             || !self.virtuals.contains_key(nodes[ni].path.as_str()))
                         && {
-                            let sib_rect = span_parent.map_or(nodes[ni].local, |p| {
-                                self.growth_scene_rect(nodes, p, nodes[ni].local)
+                            let n_local = new_geom.local(nodes, ni);
+                            let sib_rect = span_parent.map_or(n_local, |p| {
+                                self.growth_scene_rect(nodes, p, n_local)
                             });
                             if sib_deferred_width_only {
                                 if !any_animating && span_assume_present && !has_entering {
@@ -775,6 +796,8 @@ impl CommitState {
                         live_rows,
                         entering_ids,
                         nodes,
+                        old_geom,
+                        new_geom,
                         ni,
                         oi,
                         sib_deferred_width_only,
@@ -802,7 +825,7 @@ impl CommitState {
                     // An un-resting first `RowLayout::Snaps` child writes `top_moved[parent]` for
                     // its later siblings; stop skipping the rest of this span so those siblings
                     // run `slide_with_row`.
-                    if self.first_child_snaps_moved(scene, nodes, ni) {
+                    if self.first_child_snaps_moved(scene, nodes, new_geom, ni) {
                         break;
                     }
                 }

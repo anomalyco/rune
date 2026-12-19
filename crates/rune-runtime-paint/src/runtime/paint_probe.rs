@@ -430,7 +430,7 @@ impl PaintProbeCoreExt for RuntimeCore {
             };
             let viewport_rect = self.paint.drawn.get(i).copied().unwrap_or_else(|| {
                 self.scene.presented(n.id).map_or(
-                    [n.local.x, n.local.y, n.local.w, n.local.h],
+                    { let l = self.node_local(i); [l.x, l.y, l.w, l.h] },
                     |p| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h],
                 )
             });

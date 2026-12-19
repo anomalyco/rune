@@ -303,7 +303,7 @@ impl RuntimeCore {
                         || n.elided.is_some()
                         || n.text().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
-                        let ins = self.tree.tables.node_inset(n);
+                        let ins = self.node_inset(n);
                         let cw = pw - ins[0] - ins[2];
                         let ch = ph - ins[1] - ins[3];
                         let empty_auto_width = cw <= 0.0
@@ -369,7 +369,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let [ox, oy] = origin(ins, spec, flow, rect, s, z);
         let single_line = n.input.as_deref().is_some_and(|input| input.single_line);
         let scroll_x = if single_line { self.edit.input_scroll.get(n.path.as_str()).copied().unwrap_or(0.0) * z } else { 0.0 };
@@ -454,7 +454,7 @@ impl RuntimeCore {
         let Some(spec) = n.text() else {
             return Vec::new();
         };
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = PositionedTransform::from_window_box(ins, pt, rect, z);
             let mut out = Vec::with_capacity(spans.size_hint().0);
@@ -504,7 +504,7 @@ impl RuntimeCore {
             .unwrap_or(1.0)
             .max(1e-4);
         let (rect, x, y) = self.unturned_box_and_point(i, x, y);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = PositionedTransform::from_window_box(ins, pt, rect, z);
             let [sx, sy] = tf.to_source(x, y)?;
@@ -551,7 +551,7 @@ impl RuntimeCore {
             .unwrap_or(1.0)
             .max(1e-4);
         let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = PositionedTransform::from_window_box(ins, pt, rect, z);
             let [sx, sy] = tf.to_source(ux, uy)?;

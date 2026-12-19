@@ -19,7 +19,7 @@ fn el_pool_preserves_locked_struct_sizes() {
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
         assert_eq!(std::mem::size_of::<Option<El>>(), 160, "Option<El> must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120, "Node must remain <= 120 bytes");
         assert_eq!(std::mem::size_of::<TextSpec>(), 112, "TextSpec must remain 112 bytes");
         assert_eq!(std::mem::size_of::<TextStr>(), 24, "TextStr must remain 24 bytes");
         assert_eq!(std::mem::size_of::<ElKey>(), 24, "ElKey must remain 24 bytes");

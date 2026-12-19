@@ -23,7 +23,7 @@ fn duplicate_sibling_keys_tooling_reports_and_lays_out() {
     rt.frame(0.0);
     assert_eq!(rt.commit.key_warnings().unwrap().len(), 1);
     assert_eq!(rt.tree.nodes.len(), 3);
-    assert_eq!(rt.tree.nodes[0].local.w, 100.0);
+    assert_eq!(rt.node_local(0).w, 100.0);
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn side_panel_wraps_once_and_releases_height_after_stable_width() {
         rt.invalidate();
         rt.frame(0.0);
         let commits = rt.stats.commits;
-        let measured = rt.tree.nodes.iter().find(|n| n.id == id).unwrap().local.h;
+        let measured = rt.geom().h(rt.tree.nodes.iter().find(|n| n.id == id).unwrap());
         assert!(measured > original);
         if reduced { assert_eq!(rt.motion.grows[&id].h, measured); }
         else { assert_eq!(rt.motion.grows[&id].target, original); }
@@ -273,7 +273,7 @@ fn streaming_fill_and_width_rewrap_land_on_completion() {
     rt.frame(1.0 / 120.0);
     let row = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
     let n = &rt.tree.nodes[rt.tree.node_index[&row]];
-    let full = n.local.h;
+    let full = rt.geom().h(n);
     assert!(rt.motion.grows[&row].target < full, "new line is held back while filling");
     for _ in 0..240 { rt.frame(1.0 / 120.0); }
     assert!(!rt.animating, "partial line at rest must stop ticking");
@@ -300,7 +300,7 @@ fn streaming_fill_and_width_rewrap_land_on_completion() {
     rt.invalidate();
     for _ in 0..240 { rt.frame(1.0 / 120.0); }
     assert!(!rt.animating);
-    assert_eq!(rt.motion.grows[&row].h, rt.tree.nodes[rt.tree.node_index[&row]].local.h);
+    assert_eq!(rt.motion.grows[&row].h, rt.node_local(rt.tree.node_index[&row]).h);
 }
 
 #[test]

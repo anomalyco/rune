@@ -179,6 +179,42 @@ fn recorded_lazy_init_slots_stay_inline_up_to_four_and_spill_to_heap() {
 }
 
 #[test]
+fn pending_callback_vecs_reuse_capacity_and_cap_after_burst() {
+    let mut scratch = Dx12EncoderScratch::default();
+    assert!(scratch.is_empty());
+    assert_eq!(scratch.pending_maps.capacity(), 0);
+    assert_eq!(scratch.pending_work_done.capacity(), 0);
+
+    scratch.pending_maps.reserve(4);
+    let maps_ptr = scratch.pending_maps.as_ptr();
+    let maps_cap = scratch.pending_maps.capacity();
+    assert!(maps_cap >= 4 && maps_cap <= SCRATCH_VEC_RETAIN_CAP);
+
+    scratch.pending_work_done.reserve(4);
+    scratch.pending_work_done.push(Box::new(|| {}));
+    assert!(!scratch.is_empty());
+    let work_ptr = scratch.pending_work_done.as_ptr();
+    let work_cap = scratch.pending_work_done.capacity();
+    assert!(work_cap >= 4 && work_cap <= SCRATCH_VEC_RETAIN_CAP);
+
+    scratch.clear();
+    assert!(scratch.is_empty());
+    assert_eq!((scratch.pending_maps.as_ptr(), scratch.pending_maps.capacity()), (maps_ptr, maps_cap));
+    assert_eq!(
+        (scratch.pending_work_done.as_ptr(), scratch.pending_work_done.capacity()),
+        (work_ptr, work_cap),
+    );
+
+    scratch.pending_maps.reserve(SCRATCH_VEC_RETAIN_CAP * 4);
+    scratch.pending_work_done.reserve(SCRATCH_VEC_RETAIN_CAP * 4);
+    scratch.pending_work_done.push(Box::new(|| {}));
+    scratch.clear();
+    assert!(scratch.is_empty());
+    assert!(scratch.pending_maps.capacity() <= SCRATCH_VEC_RETAIN_CAP);
+    assert!(scratch.pending_work_done.capacity() <= SCRATCH_VEC_RETAIN_CAP);
+}
+
+#[test]
 fn encoder_scratch_with_raw_barriers_remains_send() {
     fn assert_send<T: Send>() {}
     assert_send::<Dx12EncoderScratch>();

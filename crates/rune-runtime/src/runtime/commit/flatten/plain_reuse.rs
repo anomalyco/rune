@@ -583,7 +583,7 @@ fn take_reused_node(slot: &mut Node, parent_idx: usize, virtual_mount: bool) -> 
     n.set_virtual_mount(virtual_mount);
     n.set_parent(Some(parent_idx));
     n.target = [0.0; 4];
-    n.local = MRect::ZERO;
+    n.geom_flags = types::NodeGeomFlags::ZERO;
     n
 }
 
@@ -741,7 +741,7 @@ fn move_plain_same_slot(
             },
             k == 0 && matched.new_vm,
         );
-        // Preserve `n.inset_idx` from the moved `old` node (`plain_node_matches` guarantees
+        // Preserve `n.geom_flags` from the moved `old` node (`plain_node_matches` guarantees
         // identical style and `!old.has_table_overflow()`).
         t.nodes.push(n);
     }

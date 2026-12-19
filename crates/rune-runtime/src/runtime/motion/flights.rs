@@ -25,6 +25,7 @@ impl tracks::MotionState {
     #[doc(hidden)] pub fn capture_flights(
         &mut self,
         tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
         paint: &mut paint_state::PaintState,
         text: &mut TextSystem,
         scale: f32,
@@ -34,10 +35,10 @@ impl tracks::MotionState {
         tx: &mut Tx,
     ) {
         for (source, target) in tx.take_cold(|cold| &mut cold.text_flights) {
-            self.capture_text_flight(tree, paint, text, scale, viewport, t, source, target);
+            self.capture_text_flight(tree, geom, paint, text, scale, viewport, t, source, target);
         }
         for request in tx.take_cold(|cold| &mut cold.launches) {
-            self.capture_launch(tree, paint, scale, viewport, request, tracing);
+            self.capture_launch(tree, geom, paint, scale, viewport, request, tracing);
         }
     }
 
@@ -104,10 +105,12 @@ impl tracks::MotionState {
     #[doc(hidden)] pub fn match_elements(
         &mut self,
         tree: &types::TreeState,
+        old_geom: types::NodeGeom<'_>,
         paint: &paint_state::PaintState,
         scene: &mut Scene,
         commit: &mut commit::CommitState,
         nodes: &[Node],
+        new_geom: types::NodeGeom<'_>,
         arrivals: &[(Rc<str>, usize, bool)],
         tx: &Tx,
         instant: bool,
@@ -221,7 +224,7 @@ impl tracks::MotionState {
                 let row_h = built.get(&from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
                 let from_node = &tree.nodes[from_i];
                 let from_p = scene.presented(from);
-                let p_rect = from_p.map_or(from_node.local, |p| p.rect);
+                let p_rect = from_p.map_or_else(|| old_geom.local(&tree.nodes, from_i), |p| p.rect);
                 let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
                     * if from_node.scale_track() { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
                     * super::tracks::interaction_scale(scene, from_node);
@@ -287,7 +290,7 @@ impl tracks::MotionState {
                 scene.enter_now(nodes[j].id);
             }
             self.flying.retain(|f| f.0 != to);
-            self.flying.push((to, nodes[i].local));
+            self.flying.push((to, new_geom.local(nodes, i)));
             let in_place = nodes[i].vis.flight_in_place;
             let unclipped = tx.cold().is_some_and(|cold| cold.unclipped_flights) && !in_place;
             self.launches.unclip(to, unclipped);
@@ -303,6 +306,7 @@ impl tracks::MotionState {
     #[doc(hidden)] pub fn capture_text_flight(
         &mut self,
         tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
         paint: &mut paint_state::PaintState,
         text: &mut TextSystem,
         scale: f32,
@@ -316,7 +320,7 @@ impl tracks::MotionState {
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         let Some((r, clip)) = painted_source(tree, paint, i, scale) else { return };
         if spec.redacted || spec.display_str(n.input.as_deref()).is_empty() { return; }
-        let (rect, origin) = text_extent(tree.tables.node_inset(n), spec, laid.view(), r, scale);
+        let (rect, origin) = text_extent(geom.inset(n), spec, laid.view(), r, scale);
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),
             (rect.x + rect.w).min(clip[2]).min(viewport.0), (rect.y + rect.h).min(clip[3]).min(viewport.1)];
         if rect.w <= 0.0 || clip[2] <= clip[0] || clip[3] <= clip[1] { return; }
@@ -350,6 +354,7 @@ impl tracks::MotionState {
     #[doc(hidden)] pub fn capture_launch(
         &mut self,
         tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
         paint: &paint_state::PaintState,
         scale: f32,
         viewport: (f32, f32),
@@ -384,7 +389,7 @@ impl tracks::MotionState {
             let (Some(spec), Some(laid)) = (&nodes[j].text(), &nodes[j].text_layout()) else { return None };
             let (r, raw_clip) = painted_source(tree, paint, j, scale)?;
             if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
-            let (_, origin) = text_extent(tree.tables.node_inset(&nodes[j]), spec, laid.view(), r, scale);
+            let (_, origin) = text_extent(geom.inset(&nodes[j]), spec, laid.view(), r, scale);
             let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
             let from_clip = has_clip.then_some([
                 raw_clip[0].max(0.0),
@@ -441,6 +446,7 @@ impl tracks::MotionState {
         paint: &paint_state::PaintState,
         scene: &mut Scene,
         nodes: &[Node],
+        new_geom: types::NodeGeom<'_>,
         commit: &commit::CommitState,
         tx: &Tx,
         instant: bool,
@@ -480,7 +486,7 @@ impl tracks::MotionState {
             let rel = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
                 let (Some(spec), Some(laid)) = (&nodes[j].text(), &nodes[j].text_layout()) else { return None };
                 let r = nodes[j].target;
-                let (_, origin) = text_extent(tree.tables.node_inset(&nodes[j]), spec, laid.view(), [r[0], r[1], r[2] - r[0], r[3] - r[1]], scale);
+                let (_, origin) = text_extent(new_geom.inset(&nodes[j]), spec, laid.view(), [r[0], r[1], r[2] - r[0], r[3] - r[1]], scale);
                 Some([origin[0] - t[0], origin[1] - t[1]])
             }).unwrap_or([0.0; 2]);
             // Scroll offsets live outside the scene: subtract the destination's. Under a still
@@ -516,7 +522,7 @@ impl tracks::MotionState {
             let start = MRect::new(at(0), at(1), w, h);
             let spring = tx.motion.map_or(crate::tok::motion::REFLOW, MotionSource::spring);
             scene.launch(to, start, LayoutAnim::new(spring).screen());
-            let rise = super::launches::Rise::new(from_adj[1] - rel[1] * k, start.x - t[0], commit.flight_target_y(nodes, i) - start.y, clearance, nodes, i);
+            let rise = super::launches::Rise::new(from_adj[1] - rel[1] * k, start.x - t[0], commit.flight_target_y(nodes, i) - start.y, clearance, nodes, new_geom, i);
             // A rising launch passes over scrolling text. Keep its backing
             // solid from takeoff so the moving words never mix with it.
             let fill = nodes[i].vis.fill;
@@ -525,7 +531,7 @@ impl tracks::MotionState {
                 scene.animate(to, P_FILL, fill, spring);
             }
             self.flying.retain(|f| f.0 != to);
-            self.flying.push((to, nodes[i].local));
+            self.flying.push((to, new_geom.local(nodes, i)));
             self.flight_clips.remove(to);
             self.launches.launched_from(source, receiver, now);
             self.launches.push_trace(

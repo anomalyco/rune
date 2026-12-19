@@ -49,11 +49,11 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(
-            memo_rt.tree.tables.node_inset(a),
-            fresh_rt.tree.tables.node_inset(b),
+            memo_rt.node_inset(a),
+            fresh_rt.node_inset(b),
             "{step}: node[{idx}] inset ({})",
             a.path
         );
@@ -86,7 +86,7 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let left = n.target[0] + rt.core().tree.tables.node_inset(n)[0];
+    let left = n.target[0] + rt.core().node_inset(n)[0];
     if byte == 0 {
         return left + 0.5;
     }
@@ -630,7 +630,7 @@ fn rebuild_reused_span_preserves_geometry_across_reuse_and_discard_rollback() {
     let snap = |rt: &Runtime<State>, key: &str| {
         let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key);
         let n = &rt.tree.nodes[idx];
-        (idx, n.parent(), n.local, n.target, rt.tree.tables.node_inset(n))
+        (idx, n.parent(), rt.node_local(idx), n.target, rt.node_inset(n))
     };
 
     let init = |use_memo| State { use_memo, header_h: 20.0, tick: 0 };
@@ -660,11 +660,12 @@ fn rebuild_reused_span_preserves_geometry_across_reuse_and_discard_rollback() {
         "card memo must reuse as a moved same_path span: {:?}",
         measured.memo_reused.iter().map(|s| (s.len, s.same_path, s.moved)).collect::<Vec<_>>()
     );
+    let prev_g = rt.tree.prev_geom(if measured.owns_layout { &measured.layout } else { &rt.commit.layout });
     for (label, orig) in [("card", card0), ("inner", inner0), ("body", body0)] {
         let stub = &rt.tree.nodes[orig.0];
         assert!(stub.is_moved_stub(), "{label} must leave a moved_stub while measured");
         assert_eq!(
-            (stub.parent(), stub.local, stub.target, rt.tree.tables.node_inset(stub)),
+            (stub.parent(), prev_g.local(&rt.tree.nodes, orig.0), stub.target, prev_g.inset(stub)),
             (orig.1, orig.2, orig.3, orig.4),
             "{label} moved_stub must retain original parent/local/target/inset"
         );

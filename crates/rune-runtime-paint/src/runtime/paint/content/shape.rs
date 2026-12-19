@@ -263,7 +263,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let _ = self.paint.draw_text_flights(
                 self.motion.flights_mut(),
                 &self.tree.nodes,
-                &self.tree.tables,
+                self.tree.geom(&self.commit.layout),
                 &self.scene,
                 &mut self.text,
                 &mut self.images,

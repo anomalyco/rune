@@ -54,8 +54,8 @@ fn assert_nodes_bit_exact<S: 'static>(rt_cand: &Runtime<S>, rt_ref: &Runtime<S>,
         assert_eq!(a.key, b.key, "{label}: key mismatch at {i} ({p:?})");
         assert_eq!(a.parent(), b.parent(), "{label}: parent mismatch at {i} ({p:?})");
         assert_eq!(
-            rect_bits(a.local),
-            rect_bits(b.local),
+            rect_bits(cand_core.node_local(i)),
+            rect_bits(ref_core.node_local(i)),
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
@@ -275,7 +275,7 @@ fn negative_and_sub_half_room_do_not_reclamp_zero_length_overlays() {
     }
     for key in ["pos-neg", "pos-sub"] {
         let idx = node_idx(&rt, key);
-        assert_eq!(rt.core().tree.nodes[idx].local.h, 0.0, "{key:?} must clamp to 0.0");
+        assert_eq!(rt.core().node_local(idx).h, 0.0, "{key:?} must clamp to 0.0");
         assert!(
             saved.iter().any(|&(i, _)| i == idx),
             "positive-length overlay {key:?} must be recorded in above_fit_styles"
@@ -375,10 +375,10 @@ fn zoomed_and_overflow_suppressed_sibling_fit_popovers_admit_bounded_remounts() 
     let zoomed_idx = node_idx(&rt_cand, "sib-pop-zoomed");
     let overflow_idx = node_idx(&rt_cand, "sib-pop-overflow");
     let zero_idx = node_idx(&rt_cand, "sib-pop-zero-room");
-    let got_h = rt_cand.core().tree.nodes[zoomed_idx].local.h;
+    let got_h = rt_cand.core().node_local(zoomed_idx).h;
     assert_eq!(got_h.to_bits(), want_h.to_bits(), "zoomed popover must use unzoomed ceiling");
     assert!(got_h * 1.4_f32 <= 464.0_f32, "re-zoomed height must stay <= window bound");
-    assert!(!is_suppressed(&rt_cand.core().tree.nodes[zoomed_idx]));
+    assert!(!is_suppressed(&rt_cand.core().tree.nodes[zoomed_idx], &rt_cand.core().tree.nodes, rt_cand.core().geom()));
     assert!(
         rt_cand
             .core()
@@ -390,11 +390,11 @@ fn zoomed_and_overflow_suppressed_sibling_fit_popovers_admit_bounded_remounts() 
         "zoomed popover must be recorded in above_fit_styles"
     );
     assert!(
-        is_suppressed(&rt_cand.core().tree.nodes[overflow_idx]),
+        is_suppressed(&rt_cand.core().tree.nodes[overflow_idx], &rt_cand.core().tree.nodes, rt_cand.core().geom()),
         "overflowing anchored_rect_fit popover must be suppressed"
     );
     assert_eq!(
-        rt_cand.core().tree.nodes[zero_idx].local.h, 0.0,
+        rt_cand.core().node_local(zero_idx).h, 0.0,
         "negative-room popover must clamp to 0.0"
     );
 

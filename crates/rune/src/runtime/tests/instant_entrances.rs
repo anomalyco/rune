@@ -364,6 +364,6 @@ fn mount_whole_preserves_el_and_node_size_locks() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay packed at 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay packed at 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 120, "Node must stay <= 120 bytes");
     }
 }

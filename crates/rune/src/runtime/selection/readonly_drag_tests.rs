@@ -135,7 +135,7 @@ fn text_point_at<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f32)
     let cur = crate::text::Cursor::from_byte_index(l, local_byte, Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let rect = rt.drawn_box(i);
-    let [ox, oy] = links::origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+    let [ox, oy] = links::origin(rt.node_inset(n), spec, flow, rect, s, 1.0);
     (ox + (x0 + adv * frac) / s, oy + (piece.y + (bb.y0 + bb.y1) * 0.5) / s)
 }
 
@@ -153,7 +153,7 @@ fn input_byte_edge<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32,
     let flow = n.text_layout().unwrap().view();
     let s = rt.env.scale;
     let rect = rt.drawn_box(i);
-    let [ox, oy] = links::origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+    let [ox, oy] = links::origin(rt.node_inset(n), spec, flow, rect, s, 1.0);
     let bb = flow.caret(disp, Affinity::Downstream, 1.5 * s);
     (ox + bb.x0 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) / s)
 }
@@ -631,7 +631,7 @@ fn demoted_readonly_input_preserves_drag_selection_false_without_growing_hot_str
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
         assert!(std::mem::size_of::<crate::el::TextCold>() <= 96);
     }

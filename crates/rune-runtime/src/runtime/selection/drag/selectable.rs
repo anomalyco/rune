@@ -75,7 +75,7 @@ impl RuntimeCore {
         if !ux.is_finite() || !uy.is_finite() {
             return false;
         }
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let len = pt.len();
             let (a, b) = (a.min(len), b.min(len));

@@ -29,6 +29,9 @@ impl LayoutStore {
                 let si = stale as usize;
                 let stale_node_idx = self.node_idx[si];
                 let was_prev_live = self.born_commit[si] != self.commit_gen;
+                if was_prev_live || stale_node_idx == PARKED_STAGED {
+                    self.record_retired_slot(new_key, stale);
+                }
                 self.clear_slot(stale);
                 if stale_node_idx == PARKED {
                     self.parked_count -= 1;
@@ -299,6 +302,9 @@ impl LayoutStore {
                 self.parked_count -= 1;
             } else {
                 self.staged_parked_count -= 1;
+            }
+            if expected_state == PARKED_STAGED {
+                self.record_retired_slot(key, s);
             }
             self.key_remove(key);
             self.clear_slot(s);

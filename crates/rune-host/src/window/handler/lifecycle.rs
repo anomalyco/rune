@@ -385,6 +385,7 @@ impl Windows {
                     && let Some(w) = window_host.win.as_mut()
                 {
                     w.shutdown_cpu_presenter();
+                    w.shutdown_present_worker();
                 }
             }
             app_events::prepare_fast_exit_wayland(&mut self.hosts, event_loop);

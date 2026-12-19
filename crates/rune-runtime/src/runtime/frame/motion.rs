@@ -317,7 +317,7 @@ impl RuntimeCore {
             self.trace_scene_nodes_cold();
         }
         self.motion.step_loops_into_scene(
-            &self.tree.nodes,
+            &self.tree.nodes, self.tree.geom(&self.commit.layout),
             &self.tree.node_index,
             &mut self.scene,
             self.reduced_motion,
@@ -573,7 +573,7 @@ impl RuntimeCore {
             &mut self.paint,
             self.motion.flights_mut(),
             &self.tree.nodes,
-            &self.tree.tables,
+            self.tree.geom(&self.commit.layout),
             &self.scene,
             &mut self.text,
             &mut self.images,
@@ -704,7 +704,7 @@ impl RuntimeCore {
                 .set_state_unchanged(!self.commit.dirty && !self.scroll_tell_pending() && self.commit.commits > 0);
             let tracing = self.tracing();
             self.motion.capture_flights(
-                &self.tree,
+                &self.tree, self.tree.geom(&self.commit.layout),
                 &mut self.paint,
                 &mut self.text,
                 self.env.scale,

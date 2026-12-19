@@ -29,7 +29,7 @@ use super::*;
     rows: &[usize],
     nodes: &[Node],
     taffy: &LayoutEngine,
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     gap: f32,
     prev_pad_top: f32,
     existed: bool,
@@ -37,13 +37,13 @@ use super::*;
 ) -> (f32, f32) {
     out.clear();
     let ctop = nodes[c].target[1];
-    let c_inset = tables.node_inset(&nodes[c]);
+    let c_inset = geom.inset(&nodes[c]);
     if rows.is_empty() {
         let pad_top = if existed { prev_pad_top } else { c_inset[1] };
         let pad_bottom = nodes[c].target[3] - ctop - pad_top;
         return (pad_top, pad_bottom);
     }
-    let margin_basis = (nodes[c].local.w - c_inset[0] - c_inset[2]).max(0.0);
+    let margin_basis = (geom.w(&nodes[c]) - c_inset[0] - c_inset[2]).max(0.0);
 
     let mut any_non_zero = false;
     let mut prev_bottom = 0.0f32;

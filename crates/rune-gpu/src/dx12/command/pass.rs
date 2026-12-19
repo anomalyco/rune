@@ -12,7 +12,7 @@ use rune_win32::Win32::Foundation::RECT;
 use crate::win_com::d3d12::*;
 use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
 
-use super::Dx12CommandEncoder;
+use super::{Dx12CommandEncoder, EncoderRecorder};
 use super::pass_state::{GraphicsCommandSink, RootCommandSink};
 use crate::dx12::device::CommandSignatures;
 use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
@@ -202,7 +202,7 @@ fn validate_indirect_range(buffer: &Dx12Buffer, offset: u64, stride: u32) -> Res
 }
 
 struct Dx12GraphicsSink<'a> {
-    encoder: &'a mut Dx12CommandEncoder,
+    encoder: EncoderRecorder<'a>,
 }
 
 impl Dx12GraphicsSink<'_> {
@@ -298,7 +298,7 @@ impl GraphicsCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink
 }
 
 struct Dx12ComputeSink<'a> {
-    encoder: &'a mut Dx12CommandEncoder,
+    encoder: EncoderRecorder<'a>,
     uav_resources: &'a mut SmallBuf<ID3D12Resource, 4>,
 }
 
@@ -407,11 +407,9 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     fn flush_before_draw(&mut self, special: [u32; 3]) -> Result<(), Dx12Error> {
-        let mut state = core::mem::take(&mut self.encoder.graphics_state);
-        let mut sink = Dx12GraphicsSink { encoder: self.encoder };
-        let res = state.flush_before_draw(special, &mut sink);
-        self.encoder.graphics_state = state;
-        res
+        let (state, encoder) = self.encoder.split_graphics();
+        let mut sink = Dx12GraphicsSink { encoder };
+        state.flush_before_draw(special, &mut sink)
     }
 
     pub fn set_pipeline(&mut self, pipeline: &Dx12RenderPipeline) {
@@ -674,14 +672,9 @@ impl<'a> Dx12ComputePass<'a> {
     }
 
     fn flush_before_dispatch(&mut self, special: [u32; 3]) -> Result<(), Dx12Error> {
-        let mut state = core::mem::take(&mut self.encoder.compute_state);
-        let mut sink = Dx12ComputeSink {
-            encoder: self.encoder,
-            uav_resources: &mut self.uav_resources,
-        };
-        let res = state.flush_before_dispatch(special, &mut sink);
-        self.encoder.compute_state = state;
-        res
+        let (state, encoder) = self.encoder.split_compute();
+        let mut sink = Dx12ComputeSink { encoder, uav_resources: &mut self.uav_resources };
+        state.flush_before_dispatch(special, &mut sink)
     }
 
     fn emit_inter_dispatch_uav_barriers(&mut self) {

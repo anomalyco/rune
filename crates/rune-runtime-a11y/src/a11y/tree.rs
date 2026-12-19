@@ -14,7 +14,7 @@
 use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use rune_motion::NodeId;
 
-use super::key_index::{Relations, ResolvedRels};
+use super::key_index::{KeyIndexCache, Relations, ResolvedRels};
 use super::node;
 use super::semantic::SemanticRevision;
 use super::text;
@@ -77,6 +77,7 @@ pub(crate) struct ObservedGeom {
     pub(crate) drawn_gen: u64,
     pub(crate) live_layout: u64,
     pub(crate) exiting_len: usize,
+    pub(crate) presence_gen: u64,
     pub(crate) viewport: (u32, u32, u32),
     pub(crate) live_geom_sig: u64,
 }
@@ -89,6 +90,7 @@ impl ObservedGeom {
             drawn_gen: view.drawn_gen(),
             live_layout: view.live_layout_gen(),
             exiting_len: view.exiting_len(),
+            presence_gen: view.presence_gen(),
             viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
             live_geom_sig,
         }
@@ -201,8 +203,9 @@ pub(super) fn remove_sent_subtree(
     changes: Changes,
     /// Live roots hidden by an open modal or muted on return until their spoken content changes.
     live_modal: HashMap<u64, ModalLive>,
-    /// Double-buffered incremental walk cache and scratch storage.
+    /// Double-buffered incremental walk cache and persistent CSR relation key index.
     #[doc(hidden)] pub cache: cache::WalkCache,
+    #[doc(hidden)] pub key_index: KeyIndexCache,
     /// Reusable per-update diff flags and sub-node pass-marking stacks.
     changed_scratch: Vec<bool>,
     kept_boxes_scratch: Vec<AkId>,
@@ -225,25 +228,10 @@ enum ModalLive {
 }
 
 impl A11yTree {
-    #[inline]
-    #[doc(hidden)] pub const fn revision(&self) -> SemanticRevision {
-        self.revision
-    }
-
-    #[inline]
-    #[doc(hidden)] pub const fn reset_revision(&self) -> SemanticRevision {
-        self.reset_revision
-    }
-
-    #[inline]
-    #[doc(hidden)] pub const fn is_full_pending(&self) -> bool {
-        self.full
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn contains_sent(&self, id: AkId) -> bool {
-        self.sent_prints.contains_key(&id)
-    }
+    #[inline] #[doc(hidden)] pub const fn revision(&self) -> SemanticRevision { self.revision }
+    #[inline] #[doc(hidden)] pub const fn reset_revision(&self) -> SemanticRevision { self.reset_revision }
+    #[inline] #[doc(hidden)] pub const fn is_full_pending(&self) -> bool { self.full }
+    #[inline] #[doc(hidden)] pub fn contains_sent(&self, id: AkId) -> bool { self.sent_prints.contains_key(&id) }
     #[inline] pub(crate) fn sent_text_hash(&self, id: AkId) -> Option<u64> { self.sent_text_hashes.get(&id.0).copied() }
 
     #[inline]
@@ -262,7 +250,7 @@ impl A11yTree {
         ObservedGeom::new(view, self.cache.stored_live_geom_sig())
     }
 
-    fn shrink_buffers(&mut self) {
+    fn shrink_buffers(&mut self, release_scratch: bool) {
         let spr = cache::target_cap(self.sent_prints.len(), 64);
         if self.sent_prints.capacity() > crate::runtime::hash_usable_cap(spr) { self.sent_prints.shrink_to(spr); }
         let stp = cache::target_cap(self.sent_top_ids.len(), 64);
@@ -289,47 +277,53 @@ impl A11yTree {
         let sn = cache::target_cap(self.stamp_nodes.len(), 16);
         if self.stamp_nodes.capacity() > sn { self.stamp_nodes.shrink_to(sn); }
         let lm = cache::target_cap(self.live_modal.len(), 16);
-        if self.live_modal.capacity() > lm { self.live_modal.shrink_to(lm); }
+        if self.live_modal.capacity() > crate::runtime::hash_usable_cap(lm) { self.live_modal.shrink_to(lm); }
         let sr = cache::target_cap(self.scroll_rels.len(), 8);
         if self.scroll_rels.capacity() > crate::runtime::hash_usable_cap(sr) { self.scroll_rels.shrink_to(sr); }
-        self.cache.rest();
-        self.changed_scratch.clear(); if self.changed_scratch.capacity() > 64 { self.changed_scratch.shrink_to(0); }
+        if release_scratch {
+            self.cache.rest();
+            self.key_index.rest();
+        } else {
+            self.cache.shrink_oversized();
+            self.key_index.shrink_oversized(self.cache.prev_nodes_len(), self.cache.prev_nodes_gen());
+        }
+        let cs = if release_scratch { 0 } else { spr };
+        self.changed_scratch.clear(); if self.changed_scratch.capacity() > cs.max(64) { self.changed_scratch.shrink_to(cs); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
     }
 
-    /// Reclaims oversized canonical tree and `WalkCache` buffers with 2x capacity hysteresis
-    /// (shrinking down to ~1.25x live length whenever capacity exceeds `max(len * 2, 512)`), and
-    /// releases oversized transient per-walk scratch buffers when `idle` (avoiding reallocation
-    /// churn during active animation walks).
+    #[doc(hidden)] pub fn is_oversized(&self) -> bool {
+        let (n_len, n_gen) = (self.cache.prev_nodes_len(), self.cache.prev_nodes_gen());
+        cache::is_hash_oversized(self.sent_prints.capacity(), self.sent_prints.len(), 64)
+            || cache::is_hash_oversized(self.sent_top_ids.capacity(), self.sent_top_ids.len(), 64)
+            || cache::is_hash_oversized(self.sent_sub_children.capacity(), self.sent_sub_children.len(), 16)
+            || cache::is_hash_oversized(self.sent_slot_meta.capacity(), self.sent_slot_meta.len(), 64)
+            || cache::is_hash_oversized(self.sent_text_hashes.capacity(), self.sent_text_hashes.len(), 8)
+            || self.cache.is_oversized()
+            || self.key_index.is_oversized(n_len, n_gen)
+    }
+
+    /// Reclaims oversized canonical tree, `WalkCache`, and `KeyIndexCache` buffers with 2x
+    /// capacity hysteresis (shrinking to ~1.25x live length above `max(len * 2, 512)`), and trims
+    /// oversized transient scratch to `target_cap` when `idle` (zero-release runs only in `rest`).
     #[doc(hidden)] pub fn shrink_if_oversized(&mut self, idle: bool) {
-        let sent_oversized =
-            self.sent_prints.capacity() > self.sent_prints.len().saturating_mul(2).max(512);
-        if sent_oversized || self.cache.is_oversized() {
-            self.shrink_buffers();
-        } else if idle {
-            self.cache.release_oversized_scratch();
-        }
+        if self.is_oversized() { self.shrink_buffers(false); } else if idle { self.cache.release_oversized_scratch(); }
     }
 
-    #[doc(hidden)] pub fn rest(&mut self) {
-        self.shrink_buffers();
-        self.sync_gauge();
-    }
-
+    #[doc(hidden)] pub fn rest(&mut self) { self.shrink_buffers(true); self.sync_gauge(); }
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
+    #[doc(hidden)] pub fn sync_gauge(&mut self) { if procwatch::gauges_enabled() { self.gauge.set(self.heap_bytes()); } }
 
-    #[doc(hidden)] pub fn sync_gauge(&mut self) {
-        if !procwatch::gauges_enabled() { return; }
+    #[doc(hidden)] pub fn heap_bytes(&self) -> usize {
         let shared_bytes = self.shared_heap_bytes.load(std::sync::atomic::Ordering::Relaxed);
         let own = self.sent_prints.capacity() * std::mem::size_of::<(AkId, u64)>()
             + self.sent_top_ids.capacity() * std::mem::size_of::<u64>()
             + self.sent_sub_children.capacity() * std::mem::size_of::<(u64, Vec<AkId>)>()
             + self.sent_slot_meta.capacity() * std::mem::size_of::<(u64, update::SentSlotMeta)>()
             + self.sent_text_hashes.capacity() * std::mem::size_of::<(u64, u64)>()
-            + self.sticky_geom.capacity()
-                * std::mem::size_of::<(u64, (Option<AkRect>, Option<rune_a11y::Affine>))>()
+            + self.sticky_geom.capacity() * std::mem::size_of::<(u64, (Option<AkRect>, Option<rune_a11y::Affine>))>()
             + self.sub_prints.capacity() * std::mem::size_of::<(u64, u64)>()
             + self.live_sigs.capacity() * std::mem::size_of::<(u64, u64)>()
             + self.line_cache.borrow().heap_bytes()
@@ -344,7 +338,7 @@ impl A11yTree {
             + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.sub_stack.capacity() * std::mem::size_of::<u64>()
             + self.name.capacity();
-        self.gauge.set(shared_bytes + own + self.cache.heap_bytes());
+        shared_bytes + own + self.cache.heap_bytes() + self.key_index.heap_bytes()
     }
 
     #[doc(hidden)] pub fn is_live_muted(&self, id: AkId) -> bool {
@@ -395,15 +389,9 @@ impl A11yTree {
 }
 
 impl crate::runtime::semantic::A11yTreeSlot for A11yTree {
-    #[inline]
-    fn rest(&mut self) {
-        self.shrink_buffers();
-        self.sync_gauge();
-    }
-    #[inline]
-    fn as_any(&self) -> &dyn std::any::Any { self }
-    #[inline]
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    #[inline] fn rest(&mut self) { A11yTree::rest(self); }
+    #[inline] fn as_any(&self) -> &dyn std::any::Any { self }
+    #[inline] fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 }
 
 /// A node the walk found: the element it is (`None` for the root), where it is, and its
@@ -508,7 +496,7 @@ thread_local! {
     tree.drawn_gen = 0;
     tree.last_observed_geom.set(None);
     tree.pending_paced_geom.set(None);
-    tree.urgent_cache.set(None);
+    tree.urgent_cache.set(None); tree.key_index.invalidate();
     if first && stale { tree.activation_build = true; }
     name.clone_into(&mut tree.name);
     host.clear_dirty_range_nodes();
@@ -668,6 +656,7 @@ fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
         || last.commits != view.commits()
         || last.nodes_gen != view.nodes_gen()
         || last.exiting_len != view.exiting_len()
+        || last.presence_gen != view.presence_gen()
         || last.live_layout != view.live_layout_gen()
         || last.animating != view.animating()
         || last.viewport != vp_bits;

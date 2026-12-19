@@ -40,6 +40,7 @@ impl IndexStamp {
     #[doc(hidden)] pub text_nodes: Vec<usize>,
     #[doc(hidden)] pub aspect_fit_nodes: Vec<usize>,
     #[doc(hidden)] pub released_text: text_layout::ReleasedTextMap,
+    #[doc(hidden)] pub saved_flags: Vec<types::NodeGeomFlags>,
     #[doc(hidden)] pub has_trailing: bool,
     #[doc(hidden)] pub has_auto_line_widgets: bool,
     stamp: Option<IndexStamp>,
@@ -61,6 +62,7 @@ impl LiveSizeScratch {
         self.text_nodes.clear();
         self.aspect_fit_nodes.clear();
         self.released_text.clear();
+        self.saved_flags.clear();
         self.has_trailing = false;
         self.has_auto_line_widgets = false;
         self.stamp = None;
@@ -93,12 +95,12 @@ impl LiveSizeScratch {
     /// Snapshots `(local, inset)` for `nodes` and simultaneously collects present text and
     /// `aspect_fit` node indices in ascending tree order, stamped with `(commit_gen, nodes.len())`
     /// and boundary node IDs.
-    #[doc(hidden)] pub fn snapshot(&mut self, nodes: &[Node], tables: &types::NodeTables, commit_gen: u64) {
+    #[doc(hidden)] pub fn snapshot(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, commit_gen: u64) {
         self.clear();
         self.prev.reserve(nodes.len());
         let collect = self.collect_indices();
         for (i, n) in nodes.iter().enumerate() {
-            self.prev.push((n.local, tables.node_inset(n)));
+            self.prev.push((geom.local(nodes, i), geom.inset(n)));
             if collect {
                 if let Some(spec) = n.text_spec() {
                     self.text_nodes.push(i);
@@ -119,12 +121,12 @@ impl LiveSizeScratch {
 
     /// Snapshots `(local, inset)` for a contiguous subtree slice `nodes[subroot..sub_end]` and
     /// collects present text indices (as full-tree indices `subroot + offset`) in ascending order.
-    #[doc(hidden)] pub fn snapshot_subtree(&mut self, slice: &[Node], tables: &types::NodeTables, subroot: usize, commit_gen: u64) {
+    #[doc(hidden)] pub fn snapshot_subtree(&mut self, all_nodes: &[Node], slice: &[Node], geom: types::NodeGeom<'_>, subroot: usize, commit_gen: u64) {
         self.clear();
         self.prev.reserve(slice.len());
         let collect = self.collect_indices();
         for (offset, n) in slice.iter().enumerate() {
-            self.prev.push((n.local, tables.node_inset(n)));
+            self.prev.push((geom.local(all_nodes, subroot + offset), geom.inset(n)));
             if collect && let Some(spec) = n.text_spec() {
                 self.text_nodes.push(subroot + offset);
                 if spec.cold.trailing_last_line.is_some() {
@@ -174,6 +176,7 @@ impl LiveSizeScratch {
         crate::runtime::rest::shrink_clear(&mut self.prev, 64);
         crate::runtime::rest::shrink_clear(&mut self.text_nodes, 64);
         crate::runtime::rest::shrink_clear(&mut self.aspect_fit_nodes, 16);
+        crate::runtime::rest::shrink_clear(&mut self.saved_flags, 64);
         self.released_text.clear();
         if self.released_text.capacity() > 64 {
             self.released_text.shrink_to(64);
@@ -299,13 +302,14 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    overrides: &HashMap<NodeId, MRect>,
     text: &mut TextSystem,
     scale: f32,
     released: &mut text_layout::ReleasedTextMap,
     reuse_text: bool,
 ) -> Vec<(usize, [f32; 2])> {
     if reuse_text {
-        inline::measure_trailing_children_recording(taffy, nodes, tables, text, scale, released)
+        inline::measure_trailing_children_recording(taffy, nodes, tables, overrides, text, scale, released)
     } else {
         inline::measure_trailing_children(taffy, nodes, tables, text, scale)
     }
@@ -317,6 +321,7 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    overrides: &HashMap<NodeId, MRect>,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
@@ -328,6 +333,7 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
             taffy,
             nodes,
             tables,
+            overrides,
             text,
             scale,
             trailing_sizes,
@@ -347,6 +353,8 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
     subtree: bool,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    overrides: &HashMap<NodeId, MRect>,
+    range: std::ops::Range<usize>,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
@@ -355,7 +363,7 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
 ) {
     if reuse_text {
         text_layout::compute_layout_with_trailing_live(
-            taffy, root, room, subtree, nodes, tables, text, scale, trailing_sizes, released,
+            taffy, root, room, subtree, nodes, tables, overrides, range, text, scale, trailing_sizes, released,
         );
     } else if subtree {
         text_layout::compute_subtree_layout_with_trailing(
@@ -373,7 +381,8 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    tables: &types::NodeTables,
+    overrides: &mut HashMap<NodeId, MRect>,
     prev: &[(MRect, [f32; 4])],
     text_nodes: Option<&[usize]>,
     mut released_text: Option<&mut text_layout::ReleasedTextMap>,
@@ -386,7 +395,7 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
             if nodes[i].has_text() {
                 let (old_local, old_inset) = prev.get(i).copied().unwrap_or((MRect::ZERO, [0.0; 4]));
                 any_kept |= super::reflow::relayout_text_node(
-                    taffy, text, nodes, tables, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
+                    taffy, text, nodes, tables, overrides, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
                 );
             }
         }
@@ -395,7 +404,7 @@ fn reset_aspect_fit_node(taffy: &mut LayoutEngine, nodes: &[Node], i: usize) {
             if nodes[i].has_text() {
                 let (old_local, old_inset) = prev.get(i).copied().unwrap_or((MRect::ZERO, [0.0; 4]));
                 any_kept |= super::reflow::relayout_text_node(
-                    taffy, text, nodes, tables, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
+                    taffy, text, nodes, tables, overrides, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
                 );
             }
         }

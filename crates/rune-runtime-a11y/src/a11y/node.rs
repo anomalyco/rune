@@ -256,7 +256,7 @@ fn role_with_text(
         }
     }
     rels.active_descendant(view, i).map(|j| nodes[j].id.0).hash(&mut h);
-    n.text_cut(view.node_tables(), view.scale()).hash(&mut h);
+    n.text_cut(view.geom(), view.scale()).hash(&mut h);
     let secure = n.is_secure();
     let node_secure = secure || view.node_is_secure(i);
     let long_field = text::uses_long_field(view, i);

@@ -179,6 +179,8 @@ impl FlattenedMemo {
     #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     #[doc(hidden)] pub next_id: &'a mut u64,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
+    #[doc(hidden)] pub prev_overrides: Option<&'a HashMap<NodeId, MRect>>,
+    #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
     /// What text, icons and text fields without their own colour draw in (`Cx::foreground`).
     #[doc(hidden)] pub foreground: Option<Color>,
     /// Runtime live clock and frame time for sampling `&Tween<f32>` live size bindings during flatten.
@@ -489,8 +491,7 @@ fn reuse_flattened_slice(
     n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
     n.set_parent(if k == 0 { parent } else { old.parent().map(|p| new_start + (p - flat_start)) });
     n.target = [0.0; 4];
-    n.local = MRect::ZERO;
-    n.clear_inset();
+    n.geom_flags = types::NodeGeomFlags::ZERO;
     n.clear_run_layout();
     n
 }
@@ -547,6 +548,8 @@ fn reuse_flattened_slice(
 #[doc(hidden)] pub fn restore_moved_nodes(
     old_nodes: &mut [Node],
     nodes: &mut [Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     reused: &[ReusedSpan],
     departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
 ) {
@@ -557,10 +560,12 @@ fn reuse_flattened_slice(
                 continue;
             }
             let n = &mut nodes[span.new_start + k];
-            let same_box = (n.local == MRect::ZERO && n.has_zero_inset())
-                || (n.local.w == stub.local.w && n.local.h == stub.local.h && n.same_inset_bits(stub));
-            (n.parent_idx, n.target, n.local) = (stub.parent_idx, stub.target, stub.local);
-            n.copy_inset_from(stub);
+            let (nw, nh) = new_geom.size(n);
+            let (sw, sh) = old_geom.size(stub);
+            let same_box = n.geom_flags.is_zero_box()
+                || (nw == 0.0 && nh == 0.0 && new_geom.has_zero_inset(n))
+                || (nw == sw && nh == sh && types::inset_bits_eq(new_geom.inset(n), old_geom.inset(stub)));
+            (n.parent_idx, n.target, n.geom_flags) = (stub.parent_idx, stub.target, stub.geom_flags);
             n.set_scale_track(stub.scale_track());
             n.set_group_fade(stub.group_fade());
             if let Some((layout, _, _)) = departing_glides.remove(&n.id) {

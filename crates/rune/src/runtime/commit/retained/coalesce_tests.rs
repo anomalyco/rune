@@ -90,18 +90,8 @@ fn assert_tree_parity<S: 'static>(
         assert_eq!(na.key.as_deref(), nb.key.as_deref(), "{label}: key at {i}");
         assert_eq!(na.parent(), nb.parent(), "{label}: parent at {i}");
         assert_eq!(
-            [
-                na.local.x.to_bits(),
-                na.local.y.to_bits(),
-                na.local.w.to_bits(),
-                na.local.h.to_bits(),
-            ],
-            [
-                nb.local.x.to_bits(),
-                nb.local.y.to_bits(),
-                nb.local.w.to_bits(),
-                nb.local.h.to_bits(),
-            ],
+            { let l = a.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+            { let l = b.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
             "{label}: local rect mismatch at {i} ({:?})",
             na.path.as_str(),
         );
@@ -112,8 +102,8 @@ fn assert_tree_parity<S: 'static>(
             na.path.as_str(),
         );
         assert_eq!(
-            a.tree.tables.node_inset(na).map(f32::to_bits),
-            b.tree.tables.node_inset(nb).map(f32::to_bits),
+            a.node_inset(na).map(f32::to_bits),
+            b.node_inset(nb).map(f32::to_bits),
             "{label}: inset mismatch at {i} ({:?})",
             na.path.as_str(),
         );

@@ -429,7 +429,7 @@ pub(super) fn prepare_gpu_frame(
     let is_loop = looped.is_some();
     let proof = rt.upload_prefix_proof(is_loop);
     rt.note_upload_prefix_submitted(paint, proof, rt.instances.len());
-    side.renderer.next_instances_with_prefix(paint, looped.clone(), proof, &rt.instances);
+    side.renderer.next_instances_with_prefix(paint, looped.as_deref(), proof, &rt.instances);
     let copy_dst = side.config.usage.contains(rune_gpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);

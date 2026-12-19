@@ -594,7 +594,7 @@ fn cache_hit_rebuild_after_half_viewport_scroll_leaves_zero_blank_rows() {
             "row {i} in new overscan window must not stay deferred"
         );
         assert!(
-            title.local.w > 0.0 && title.local.h > 0.0,
+            { let (tw, th) = culled.node_size(title); tw > 0.0 && th > 0.0 },
             "row {i} title must have non-zero laid-out size"
         );
         assert!(

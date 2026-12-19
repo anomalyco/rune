@@ -389,18 +389,20 @@ fn precheck_nested(
     if rows.count != v.keys.len() || rows.deps.is_none() || !rows.is_tracked() || !v.row_reads.hold() {
         return None;
     }
+    let mgeom = m.prev_geom(m.layout);
+    let (inner_w, inner_h) = mgeom.size(inner_node);
     if v.is_grid() {
-        if v.is_col_windowed() || !(inner_node.local.w > 0.0 && inner_node.local.w.is_finite()) {
+        if v.is_col_windowed() || !(inner_w > 0.0 && inner_w.is_finite()) {
             return None;
         }
         let spec = crate::el::virtual_list::VirtualGridSpec {
             cell_w: v.grid_cell_w,
             cols: v.grid_fixed_cols,
         };
-        if spec.cols_for_width(inner_node.local.w, v.pad_left, v.pad_right, v.grid_col_gap) != v.grid_cols {
+        if spec.cols_for_width(inner_w, v.pad_left, v.pad_right, v.grid_col_gap) != v.grid_cols {
             return None;
         }
-        if v.has_grid_full_rows() && (inner_node.local.w - v.grid_avail_w).abs() > 0.5 {
+        if v.has_grid_full_rows() && (inner_w - v.grid_avail_w).abs() > 0.5 {
             return None;
         }
     }
@@ -424,7 +426,7 @@ fn precheck_nested(
     if !m.resize_proportions.is_empty() && scroll_node.scroll_edges.resize_proportion {
         return None;
     }
-    let extent = if v.horizontal { scroll_node.local.w } else { scroll_node.local.h };
+    let extent = if v.horizontal { mgeom.w(scroll_node) } else { mgeom.h(scroll_node) };
     if !extent.is_finite()
         || crate::el::virtual_list::norm_f32_bits(extent)
             != crate::el::virtual_list::norm_f32_bits(v.viewport)
@@ -441,7 +443,7 @@ fn precheck_nested(
         scroll_node,
         outer.scroll,
     )?;
-    let committed_cross = Some(if v.horizontal { inner_node.local.h } else { inner_node.local.w });
+    let committed_cross = Some(if v.horizontal { inner_h } else { inner_w });
     if !v.nested_heights_hold(env, committed_cross, shared_scroll_cross_bound, m.state_unchanged) {
         return None;
     }

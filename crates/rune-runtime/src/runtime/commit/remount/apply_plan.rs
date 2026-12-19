@@ -158,7 +158,7 @@ impl Measurement<'_> {
                         .reflow_widths
                         .filter(|m| !m.is_empty())
                         .and_then(|m| m.get(&n.id))
-                        .is_some_and(|r| r.live || r.width != n.local.w);
+                        .is_some_and(|r| r.live || r.width != self.prev_geom(self.layout).w(n));
                     if n.input.is_some() || spec.cold.advance_in.is_some() || mid_reflow {
                         if spec.redacted {
                             can_skip_solve = false;
@@ -213,10 +213,10 @@ impl Measurement<'_> {
         let root_id = nodes[0].taffy;
         let mut skipped_solve = false;
         let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_skip_solve {
+            self.next_overrides.clear();
             for (old, n) in self.nodes.iter().zip(nodes.iter_mut()) {
-                n.local = old.local;
+                types::copy_geom_from(&mut self.next_overrides, self.prev_overrides, n, old);
                 n.target = old.target;
-                n.copy_inset_from(old);
             }
             let mut text_visited = 0usize;
             let mut span_idx = 0usize;
@@ -264,8 +264,8 @@ impl Measurement<'_> {
         old_to_new.clear();
         self.memo_reuse.remount_old_to_new = old_to_new;
 
-        if self.measure_virtuals(&nodes, false, None) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
+        if self.measure_virtuals(&nodes, &layout, false, None) {
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -291,7 +291,7 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
-            nodes,
+            nodes, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -579,7 +579,7 @@ impl Measurement<'_> {
                         }
                     }
                 }
-                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, v, plan, hb) {
+                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), v, plan, hb) {
                     remount_uniform_grid = Some((self.nodes[plan.old_list_idx].id, self.commits, hb));
                 }
                 v.reanchor_if_excluded();
@@ -640,6 +640,7 @@ impl Measurement<'_> {
             path_ids: self.path_ids,
             next_id: self.next_id,
             tables: self.tables,
+            prev_overrides: Some(self.prev_overrides), hidden_boxes: self.hidden_boxes,
             foreground: self.defaults.foreground,
             frozen_texts: self.frozen_texts,
             scale,
@@ -727,13 +728,13 @@ impl Measurement<'_> {
         types::reserve_quarter_octave(&mut old_to_new, nodes.len());
         self.memo_reuse.remount_old_to_new = old_to_new;
         measure::virtuals::set_uniform_grid_cell_h(remount_uniform_grid);
-        if self.measure_virtuals(&nodes, false, None) {
+        if self.measure_virtuals(&nodes, &layout, false, None) {
             if !allow_retry_preserve
                 && let Some((b_idx, _)) = solved_boundary
             {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -765,7 +766,7 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
-            nodes,
+            nodes, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,

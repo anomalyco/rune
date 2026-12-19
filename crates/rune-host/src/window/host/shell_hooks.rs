@@ -376,6 +376,7 @@ impl MacosMaterials {
 impl WindowsMaterials {
     #[inline] #[doc(hidden)] pub fn new() -> Self { Self::default() }
     #[inline] #[doc(hidden)] pub fn native(&self) -> bool { self.inner.as_ref().is_some_and(|m| m.native()) }
+    #[inline] #[doc(hidden)] pub fn has_host(&self) -> bool { self.inner.is_some() }
     #[inline]
     fn update(&mut self, hwnd: Option<isize>, frame: WindowsMaterialFrame, found: bool, handover: Option<&mut Handover>) -> bool {
         let inner = match self.inner.as_mut() {

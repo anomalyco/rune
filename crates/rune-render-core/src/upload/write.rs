@@ -137,7 +137,7 @@ impl Renderer {
         let has_layer_scopes = layer_scopes.is_some();
         let compact_allowed = allow_compact && self.compact_glyphs_allowed();
 
-        if let Some((paint, Some(patched), _)) = &next
+        if let Some((paint, true, _)) = &next
             && self
                 .uploads
                 .patched_loop_stream_matches(next_prefix.as_ref())
@@ -147,6 +147,7 @@ impl Renderer {
                     if *held_paint == Some(*paint) && instances.len() == held.len()
             )
         {
+            let mut patched = std::mem::take(&mut self.uploads.next_patched);
             let touches_compact = !self.compact_synced_for(allow_compact) || {
                 let held_slice = self.uploads.shadow_instances().unwrap_or(&[]);
                 let active_skipped = self.compact_glyphs.active().map(|cg| cg.wide_skipped.as_slice());
@@ -180,14 +181,14 @@ impl Renderer {
                     &self.uploads.occlusion,
                     held.as_slice(),
                     instances,
-                    patched,
+                    &patched,
                 );
                 let diff = if touches_compact {
                     block_hash::write_patched_slots_tracked(
                         held,
                         &mut self.uploads.promoted,
                         instances,
-                        patched,
+                        &patched,
                         occ_valid,
                         layer_scopes,
                         &mut tracked,
@@ -197,7 +198,7 @@ impl Renderer {
                     let inst_buf = self.instances.buffer();
                     let mut batch = staging.write_batch();
                     block_hash::write_patched_slots_tracked(
-                        held, &mut self.uploads.promoted, instances, patched, occ_valid, layer_scopes,
+                        held, &mut self.uploads.promoted, instances, &patched, occ_valid, layer_scopes,
                         &mut tracked,
                         |off, bytes| stage_wide(&mut batch, inst_buf, &mut wide_writes, track_pack, off, bytes),
                     )
@@ -277,6 +278,8 @@ impl Renderer {
                 diff.uploaded_instances,
                 patched.len() as u64,
             );
+            patched.clear();
+            self.uploads.next_patched = patched;
             self.uploads.batched &= !diff.rebatch;
             if diff.invalidate_occlusion && !keep_empty_occ {
                 self.invalidate_occlusion_tracked(occ_valid, prev_len, instances.len(), tracked);
@@ -322,6 +325,7 @@ impl Renderer {
             };
         }
 
+        self.uploads.next_patched.clear();
         let shadow_view = match &self.uploads.baseline {
             Baseline::Shadow {
                 instances: held,
@@ -686,7 +690,7 @@ impl Renderer {
         patched: Option<Vec<u32>>,
         instances: &[Instance],
     ) {
-        self.next_instances_with_prefix(paint, patched, None, instances);
+        self.next_instances_with_prefix(paint, patched.as_deref(), None, instances);
     }
 
     /// The staging lost writes (an encoder holding them was dropped unsubmitted): forget what

@@ -664,7 +664,9 @@ fn push_returned_rechecks_generation_under_returned_lock() {
     assert!(dropped_burst.is_some(), "stale normal burst chunk must be rejected under returned lock");
     assert!(dropped_over.is_some(), "stale oversized chunk must be rejected under returned lock");
     assert!(returned.push(atomics, Chunk::dummy(&device, 512 << 10), 512 << 10, active_0).is_none());
-    assert_eq!(returned.take(atomics).len(), 1);
+    let mut drained = Vec::new();
+    returned.take(atomics, &mut drained);
+    assert_eq!(drained.len(), 1);
 
     // 2. Idle `invalidate_normal_above_idle` rejects both `NormalActive(0)` and `NormalBurst(1)`.
     returned.invalidate_normal_above_idle(atomics);
@@ -681,7 +683,7 @@ fn push_returned_rechecks_generation_under_returned_lock() {
     assert!(returned.push(atomics, Chunk::dummy(&device, 1 << 20), 1 << 20, live_burst).is_none());
     assert!(!returned.is_empty());
     assert_eq!(st.residency().evictable_bytes, CHUNK + (512 << 10) + (1 << 20));
-    let drained = returned.take(atomics);
+    returned.take(atomics, &mut drained);
     assert_eq!(drained.len(), 3);
     assert_eq!(drained[0].buffer.size(), CHUNK);
     assert_eq!(drained[1].buffer.size(), 512 << 10);
@@ -920,4 +922,41 @@ fn small_active_retains_three_512k_chunks_for_triple_buffering_and_trims_to_idle
     st.trim();
     assert_eq!(st.lock().normal, State::SmallActive);
     assert_eq!(st.residency().allocated_bytes, 0);
+}
+
+#[test]
+fn returned_queue_take_reuses_buffer_capacity_across_drains() {
+    let Some((device, queue)) = crate::tests::gpu() else { return };
+    let st = crate::Staging::new(&device, &queue);
+    let atomics = &st.shared.atomics;
+    let returned = &st.shared.returned;
+
+    let mut scratch = Vec::with_capacity(4);
+    let (ptr_a, cap_a) = (scratch.as_ptr(), scratch.capacity());
+
+    returned.take(atomics, &mut scratch);
+    assert!(scratch.is_empty());
+    assert_eq!((scratch.as_ptr(), scratch.capacity()), (ptr_a, cap_a));
+
+    assert!(returned.push(atomics, Chunk::dummy(&device, CHUNK), CHUNK, None).is_none());
+    returned.take(atomics, &mut scratch);
+    assert_eq!(scratch.len(), 1);
+    assert_eq!(st.residency().evictable_bytes, 0);
+    let (ptr_b, cap_b) = (scratch.as_ptr(), scratch.capacity());
+    assert!(cap_b >= 1 && ptr_b != ptr_a);
+    scratch.clear();
+
+    for expected in [(ptr_a, cap_a), (ptr_b, cap_b), (ptr_a, cap_a), (ptr_b, cap_b)] {
+        assert!(returned.push(atomics, Chunk::dummy(&device, CHUNK), CHUNK, None).is_none());
+        returned.take(atomics, &mut scratch);
+        assert_eq!(scratch.len(), 1);
+        assert_eq!((scratch.as_ptr(), scratch.capacity()), expected);
+        assert_eq!(st.residency().evictable_bytes, 0);
+        scratch.clear();
+    }
+
+    assert!(returned.close(atomics).is_empty());
+    returned.take(atomics, &mut scratch);
+    assert!(scratch.is_empty());
+    assert_eq!((scratch.as_ptr(), scratch.capacity()), (ptr_b, cap_b));
 }

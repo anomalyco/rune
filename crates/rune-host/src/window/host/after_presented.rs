@@ -301,6 +301,11 @@ impl Host {
             self.collect_waiting_retained_drawables(&mut retained_drawables);
         }
         let Some(w) = self.win.as_mut() else { return };
+        if w.native.present.is_in_flight() {
+            let hz = super::draw::display_hz(w);
+            w.native.dxgi_present.defer_poll_while_in_flight(crate::time::now(), hz);
+            return;
+        }
         let Some(surface) = w.surface.as_ref() else { return };
         let hz = super::draw::display_hz(w);
         let mut after_comps = Vec::new();

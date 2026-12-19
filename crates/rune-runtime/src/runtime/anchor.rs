@@ -157,7 +157,7 @@ type Virtuals = HashMap<String, crate::el::virtual_list::VirtualList>;
 #[derive(Clone, Copy)]
 struct AnchorGeo<'a> {
     #[doc(hidden)] pub nodes: &'a [Node],
-    #[doc(hidden)] pub tables: &'a types::NodeTables,
+    #[doc(hidden)] pub geom: types::NodeGeom<'a>,
     #[doc(hidden)] pub scrolls: &'a HashMap<NodeId, ScrollState>,
     #[doc(hidden)] pub virtuals: &'a Virtuals,
     #[doc(hidden)] pub vp: (f32, f32),
@@ -167,7 +167,7 @@ struct AnchorGeo<'a> {
 impl<'a> AnchorGeo<'a> {
     #[inline]
     #[doc(hidden)] pub fn anchored_target(self, idx: usize, depth: usize) -> [f32; 4] {
-        sticky::anchored_target_inner(self.nodes, self.tables, self.scrolls, self.virtuals, idx, self.vp, self.win, depth)
+        sticky::anchored_target_inner(self.nodes, self.geom, self.scrolls, self.virtuals, idx, self.vp, self.win, depth)
     }
 
     #[doc(hidden)] pub fn bounds(self, b: Option<usize>, depth: usize) -> [f32; 4] {
@@ -289,21 +289,21 @@ impl<'a> AnchorGeo<'a> {
 /// when `b` is `None`.
 #[doc(hidden)] pub fn anchor_bounds(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &Virtuals,
     b: Option<usize>,
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
-    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.bounds(b, 0)
+    AnchorGeo { nodes, geom, scrolls, virtuals, vp, win }.bounds(b, 0)
 }
 
 /// Depth-bounded [`anchor_bounds`] for recursive anchored-target walks.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn anchor_bounds_depth(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &Virtuals,
     b: Option<usize>,
@@ -311,7 +311,7 @@ impl<'a> AnchorGeo<'a> {
     win: [f32; 4],
     depth: usize,
 ) -> [f32; 4] {
-    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.bounds(b, depth)
+    AnchorGeo { nodes, geom, scrolls, virtuals, vp, win }.bounds(b, depth)
 }
 
 /// Whether any ancestor from `start` up to root carries a scale or anchor.
@@ -334,21 +334,21 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn anchor_bounds_zoomed(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &Virtuals,
     b: Option<usize>,
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
-    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.bounds_zoomed(b, 0)
+    AnchorGeo { nodes, geom, scrolls, virtuals, vp, win }.bounds_zoomed(b, 0)
 }
 
 /// Depth-bounded [`anchor_bounds_zoomed`] for recursive anchored-target walks.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn anchor_bounds_zoomed_depth(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &Virtuals,
     b: Option<usize>,
@@ -356,7 +356,7 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
     win: [f32; 4],
     depth: usize,
 ) -> [f32; 4] {
-    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.bounds_zoomed(b, depth)
+    AnchorGeo { nodes, geom, scrolls, virtuals, vp, win }.bounds_zoomed(b, depth)
 }
 
 
@@ -438,7 +438,7 @@ fn inherited_zoom_f64(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn zoomed_rect(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &Virtuals,
     j: usize,
@@ -446,7 +446,7 @@ fn inherited_zoom_f64(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
-    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.zoomed_rect(j, t, 0)
+    AnchorGeo { nodes, geom, scrolls, virtuals, vp, win }.zoomed_rect(j, t, 0)
 }
 
 /// `a` with its gap at zoom `k`; the window margin stays in window points. Placing reads no
@@ -477,7 +477,7 @@ impl RuntimeCore {
     fn anchor_geo(&self, win: [f32; 4]) -> AnchorGeo<'_> {
         AnchorGeo {
             nodes: &self.tree.nodes,
-            tables: &self.tree.tables,
+            geom: self.geom(),
             scrolls: &self.scroll.scrolls,
             virtuals: &self.commit.virtuals,
             vp: self.viewport,

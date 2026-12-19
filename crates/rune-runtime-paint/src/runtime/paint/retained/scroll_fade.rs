@@ -405,7 +405,7 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
         let pad_bottom = if self.tree.nodes[viewport_idx].virtual_list() {
             0.0
         } else {
-            self.tree.tables.node_inset(&self.tree.nodes[viewport_idx])[3]
+            self.node_inset(&self.tree.nodes[viewport_idx])[3]
         };
         if frame[3] + pad_bottom - (frame[0] + inset) < height {
             return ScrollFadeCapture::INVALID;
@@ -610,7 +610,7 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                     };
                     match self.sticky_top_phase_for_node(cap.node_index, j, st.offset, drawn_y) {
                         Ok(StickyTopPhase::Unstuck { y_stick }) => {
-                            let eff = if tail { f64::from(inset - dn.local.h) } else { f64::from(inset) };
+                            let eff = if tail { f64::from(inset - self.node_h(dn)) } else { f64::from(inset) };
                             let hi_clear = y_stick + eff - top_inset_pt - top_w_pt;
                             if hi_clear < tb.max_pt {
                                 tb.max_pt = hi_clear;
@@ -623,8 +623,8 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                             if sticky.depth() > 0 {
                                 return Err((FallbackReason::NonRectangularClip, false));
                             }
-                            let eff = if tail { f64::from(inset - dn.local.h) } else { f64::from(inset) };
-                            let lo_clear = y_push + f64::from(dn.local.h) + eff - top_inset_pt;
+                            let eff = if tail { f64::from(inset - self.node_h(dn)) } else { f64::from(inset) };
+                            let lo_clear = y_push + f64::from(self.node_h(dn)) + eff - top_inset_pt;
                             if lo_clear > tb.min_pt {
                                 tb.min_pt = lo_clear;
                                 tb.min_inclusive = false;

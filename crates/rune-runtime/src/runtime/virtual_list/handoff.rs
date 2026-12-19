@@ -27,6 +27,7 @@ impl types::TreeState {
         scene: &Scene,
         grows: &HashMap<NodeId, GrowTrack>,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         stack: usize,
         viewport: usize,
         row: &str,
@@ -49,14 +50,15 @@ impl types::TreeState {
             .filter_map(|(_,n)| {
                 if n.has_live_rect() { return None; }
                 let was = scene.get(n.id, prop::FRAME)?;
-                let (dy, dh) = (was.y - n.local.y, was.h - n.local.h);
-                (dy != 0.0 || dh != 0.0).then_some((n.id, n.local, dy, dh))
+                let nl = geom.local_of(nodes, n);
+                let (dy, dh) = (was.y - nl.y, was.h - nl.h);
+                (dy != 0.0 || dh != 0.0).then_some((n.id, nl, dy, dh))
             }).collect();
         // A kept row can lose its footer to the arriving row. Tie that height to the same
         // progress too: independent whole-row and fold springs land at different tolerances.
         let rows: Box<[_]> = nodes.iter().filter(|n| n.parent() == Some(stack) && (n.whole() || n.glide.is_some()) && !n.streaming() && n.id != row.id)
             .filter_map(|n| { let from = grows.get(&n.id)?.h;
-                (from != n.local.h).then_some((n.id, from, n.local.h)) }).collect();
+                let nh = geom.h(n); (from != nh).then_some((n.id, from, nh)) }).collect();
         Some(Handoff::Growing(Box::new(GrowingHandoff { row: row.id, viewport: view.id, frames, rows })))
     }
 }
@@ -78,7 +80,7 @@ impl Handoff {
         }
     }
 
-    #[doc(hidden)] pub fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, nodes: &[Node], index: &NodeIndex, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
+    #[doc(hidden)] pub fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, nodes: &[Node], geom: types::NodeGeom<'_>, index: &NodeIndex, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
         let Self::Growing(g) = self else { return false };
         let GrowingHandoff { row, viewport, frames, rows } = g.as_ref();
         let (left, rate) = grows.get(row).filter(|g| g.target > 0.0).map_or((0.0, 0.0), |g| ((1.0 - g.h / g.target).clamp(0.0, 1.0), g.v / g.target));
@@ -90,8 +92,9 @@ impl Handoff {
         for &(id, target, dy, dh) in frames.iter() {
             let Some(n) = index.get(&id).map(|&k| &nodes[k]) else { continue };
             // A later measurement (e.g. typing or a resize) owns its new geometry.
-            if n.local.y != target.y || n.local.h != target.h { continue; }
-            scene.set(id, prop::FRAME, rune_motion::Rect { y: target.y + dy * left, h: target.h + dh * left, ..n.local });
+            let nl = geom.local_of(nodes, n);
+            if nl.y != target.y || nl.h != target.h { continue; }
+            scene.set(id, prop::FRAME, rune_motion::Rect { y: target.y + dy * left, h: target.h + dh * left, ..nl });
         }
         if left == 0.0 { *self = Self::Idle; }
         true

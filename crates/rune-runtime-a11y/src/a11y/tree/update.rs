@@ -306,11 +306,11 @@ fn prepare_full_or_incremental(
     on_revision: &mut dyn FnMut(SemanticRevision),
 ) -> Option<PreparedBatch> {
     let modal_mask = node::modal_mask(host.view());
-    let rels = Relations::with_modal_mask(modal_mask.as_ref());
     let (
         full,
         held,
         mut cache,
+        key_index,
         mut changed,
         mut kept_boxes,
         mut sub_stack,
@@ -322,6 +322,7 @@ fn prepare_full_or_incremental(
             tree.full,
             tree.held,
             std::mem::take(&mut tree.cache),
+            std::mem::take(&mut tree.key_index),
             std::mem::take(&mut tree.changed_scratch),
             std::mem::take(&mut tree.kept_boxes_scratch),
             std::mem::take(&mut tree.sub_stack),
@@ -329,6 +330,7 @@ fn prepare_full_or_incremental(
             std::mem::take(&mut tree.scroll_rels_heap_bytes),
         )
     };
+    let rels = Relations::with_modal_mask_and_cache(modal_mask.as_ref(), key_index);
     let outcome = cache::walk_cached(
         host.view(),
         modal_mask.as_ref(),
@@ -532,6 +534,7 @@ fn prepare_full_or_incremental(
             tree.last_stats = outcome.stats;
         }
         tree.cache = cache;
+        tree.key_index = rels.into_cache();
         tree.scroll_rels = scroll_rels;
         tree.scroll_rels_heap_bytes = scroll_rels_heap_bytes;
         tree.changed_scratch = changed;

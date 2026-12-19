@@ -66,7 +66,7 @@ fn node_id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
 #[test]
 fn default_space_down_activation_is_unchanged_and_preserves_el_node_sizes() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
     assert!(el().cold.focus.is_empty(), "bare El must keep Cold<FocusSpec> empty");
 
     let mut rt = Runtime::new(

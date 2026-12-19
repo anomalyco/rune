@@ -316,7 +316,7 @@ impl RuntimeCore {
             let (id, sticky, view_h) = (
                 self.tree.nodes[i].id,
                 self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom),
-                f64::from(self.tree.nodes[i].local.h),
+                f64::from(self.node_h(&self.tree.nodes[i])),
             );
             self.cancel_glide_reveal_for(id);
             let active_stop = self.tree.nodes[i]
@@ -487,7 +487,7 @@ impl RuntimeCore {
                     .stacks
                     .get(&self.tree.nodes[k].id)
                     .map_or(0.0, |s| {
-                        (s.pad_bottom - self.tree.tables.node_inset(&self.tree.nodes[k])[3])
+                        (s.pad_bottom - self.node_inset(&self.tree.nodes[k])[3])
                             .max(0.0)
                     });
                 f64::from(self.tree.nodes[k].target[3] - pad)
@@ -701,7 +701,8 @@ impl RuntimeCore {
         };
         let grown = std::mem::take(&mut stack.grown);
         let growing = stack.growing;
-        let pad = (stack.pad_bottom - self.tree.tables.node_inset(&self.tree.nodes[c])[3]).max(0.0);
+        let stack_pad_bottom = stack.pad_bottom;
+        let pad = (stack_pad_bottom - self.node_inset(&self.tree.nodes[c])[3]).max(0.0);
         let vp_pad = self.scroll_end_inset_y(i);
         let short = self.tree.nodes[i].target[3] - vp_pad - (self.tree.nodes[c].target[3] - pad);
         let top_c = self

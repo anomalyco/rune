@@ -43,7 +43,7 @@ fn node_local_size<S: 'static>(rt: &Runtime<S>, key: &str) -> (f32, f32) {
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"));
-    (n.local.w, n.local.h)
+    rt.node_size(n)
 }
 
 fn node_target_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {

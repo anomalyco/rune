@@ -32,10 +32,8 @@ fn find_el<'a>(els: &'a [ElementInfo], key: &str) -> &'a ElementInfo {
 #[test]
 fn hot_struct_sizes_stay_within_budget() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(
-        std::mem::size_of::<crate::runtime::types::Node>(),
-        136,
-        "Node must remain 136 bytes"
+    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 120,
+        "Node must remain <= 120 bytes"
     );
     assert!(
         std::mem::size_of::<Tx>() <= 400,

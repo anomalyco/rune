@@ -179,8 +179,7 @@ impl Node {
             copy.set_virtual_mount(virtual_mount);
             copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             copy.target = [0.0; 4];
-            copy.local = MRect::ZERO;
-            copy.clear_inset();
+            copy.geom_flags = types::NodeGeomFlags::ZERO;
             copy.clear_run_layout();
             copy
         } else {
@@ -195,8 +194,7 @@ impl Node {
             n.set_virtual_mount(virtual_mount);
             n.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             n.target = [0.0; 4];
-            n.local = MRect::ZERO;
-            n.clear_inset();
+            n.geom_flags = types::NodeGeomFlags::ZERO;
             n
         };
         if let Some(b) = boundary.as_deref_mut() {
@@ -221,6 +219,8 @@ impl Node {
     #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     #[doc(hidden)] pub next_id: &'a mut u64,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
+    #[doc(hidden)] pub prev_overrides: Option<&'a HashMap<NodeId, MRect>>,
+    #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
     #[doc(hidden)] pub foreground: Option<Color>,
     #[doc(hidden)] pub frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     #[doc(hidden)] pub scale: f32,
@@ -284,8 +284,7 @@ impl EmitCtx<'_> {
         n.set_virtual_mount(virtual_mount);
         n.set_parent(old_parent.map(|p| self.old_to_new[p] as usize));
         n.target = [0.0; 4];
-        n.local = MRect::ZERO;
-        n.clear_inset();
+        n.geom_flags = types::NodeGeomFlags::ZERO;
         let info = (new_idx, n.id, n.taffy, self.tables.node_motion(&n), n.in_row());
         self.nodes.push(n);
         self.reused.push(memo_reuse::ReusedSpan {
@@ -325,6 +324,8 @@ impl EmitCtx<'_> {
             path_ids: &mut *self.path_ids,
             next_id: &mut *self.next_id,
             tables: &mut *self.tables,
+            prev_overrides: self.prev_overrides,
+            hidden_boxes: self.hidden_boxes,
             foreground: self.foreground,
             live_clock: None,
             lands: false,
@@ -509,6 +510,7 @@ impl EmitCtx<'_> {
 #[doc(hidden)] pub fn staying_grid_rows_match_uniform(
     nodes: &[Node],
     layout: &LayoutEngine,
+    geom: types::NodeGeom<'_>,
     v: &crate::el::virtual_list::VirtualList,
     plan: &ListPlan,
     hb: u32,
@@ -522,10 +524,11 @@ impl EmitCtx<'_> {
     for row_i in plan.mounted_indices() {
         let Some(&(rs, _)) = plan.mounted_rows.get(v.keys[row_i].as_str()) else { continue };
         let m = layout.style(nodes[rs].taffy).margin();
-        if nodes[rs].local.h.to_bits() != hb || !zero_len(m.top.into_raw()) || !zero_len(m.bottom.into_raw()) {
+        let rl = geom.local(nodes, rs);
+        if rl.h.to_bits() != hb || !zero_len(m.top.into_raw()) || !zero_len(m.bottom.into_raw()) {
             return false;
         }
-        let (gr, y) = (row_i / cols, nodes[rs].local.y);
+        let (gr, y) = (row_i / cols, rl.y);
         if let Some((pr, py)) = prev_row_y {
             if (y - (py + gr.saturating_sub(pr) as f32 * stride)).abs() > 0.5 {
                 return false;

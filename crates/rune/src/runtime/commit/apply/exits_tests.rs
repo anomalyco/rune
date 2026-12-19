@@ -211,9 +211,11 @@ fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_sibli
     rt.frame(1.0 / 120.0);
     let c12 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-12")).expect("c-12 exiting");
     assert!(c12.collapsing(), "c-12 should collapse between c-11 and revived c-13");
-    assert_eq!(c12.local.w, 0.0);
+    assert!(rt.tree.exiting_boxes.contains_key(&c12.id), "collapsed exiting node must read from exiting_boxes");
+    let c12_local = rt.node_local_of(c12);
+    assert_eq!(c12_local.w, 0.0);
     // Seam should sit between `c-11`'s new right edge (12 * 20 = 240) and `c-13`'s new left edge (240).
-    assert!((c12.local.x - 240.0).abs() < 0.5, "unexpected collapse seam: {}", c12.local.x);
+    assert!((c12_local.x - 240.0).abs() < 0.5, "unexpected collapse seam: {}", c12_local.x);
 }
 
 #[test]
@@ -260,7 +262,7 @@ fn exit_delay_preserves_sizes_cold_alloc_memo_hold_layout_and_exit_slots() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
         assert_eq!(std::mem::size_of::<Visual>(), 32, "Visual must remain 32 bytes");
     }
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");

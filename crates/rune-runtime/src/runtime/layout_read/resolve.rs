@@ -30,7 +30,7 @@ impl types::TreeState {
 }
 
 fn placed_in(
-    nodes: &[Node], tables: &types::NodeTables, scrolls: &HashMap<NodeId, ScrollState>,
+    nodes: &[Node], geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, viewport: (f32, f32),
     inset_win: impl FnOnce() -> [f32; 4], has_sticky: bool, i: usize, scrolled: bool,
 ) -> [f32; 4] {
@@ -40,7 +40,7 @@ fn placed_in(
     let [mut sx, mut sy] = if scrolled {
         let [mut dx, mut dy] = scrolled_delta_f64(nodes, scrolls, virtuals, i);
         if has_sticky {
-            let [st_dx, st_dy] = sticky::target_shift(nodes, tables, scrolls, virtuals, i);
+            let [st_dx, st_dy] = sticky::target_shift(nodes, geom, scrolls, virtuals, i);
             dx += f64::from(st_dx);
             dy += f64::from(st_dy);
         }
@@ -52,11 +52,11 @@ fn placed_in(
         && let Some(a) = &nodes[anc].above
     {
         let inset_win = inset_win();
-        let target = if a.rect.is_some() { a.explicit_target() } else { anchor_index(nodes, anc, a).map(|k| sticky::anchored_target(nodes, tables, scrolls, virtuals, k, viewport, inset_win)) };
+        let target = if a.rect.is_some() { a.explicit_target() } else { anchor_index(nodes, anc, a).map(|k| sticky::anchored_target(nodes, geom, scrolls, virtuals, k, viewport, inset_win)) };
         if let Some(at) = target {
             let b = anchor::boundary_index(nodes, anc);
             let win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { inset_win };
-            let bounds = if a.rect.is_some() { anchor::anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, viewport, win) } else { anchor::anchor_bounds(nodes, tables, scrolls, virtuals, b, viewport, win) };
+            let bounds = if a.rect.is_some() { anchor::anchor_bounds_zoomed(nodes, geom, scrolls, virtuals, b, viewport, win) } else { anchor::anchor_bounds(nodes, geom, scrolls, virtuals, b, viewport, win) };
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
             sx += f64::from(ax - nodes[anc].target[0]);
@@ -64,7 +64,7 @@ fn placed_in(
         }
     }
     // Layout's own size, not the edges' difference, which rounds differently where it sits.
-    [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, nodes[i].local.w, nodes[i].local.h]
+    { let (w, h) = geom.size(&nodes[i]); [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, w, h] }
 }
 
 impl Measurement<'_> {
@@ -84,7 +84,7 @@ impl Measurement<'_> {
             } else {
                 key_index::scan_first_in(present, scope, key)
             };
-            Some(first.map(|i| placed_in(present, self.tables, self.scrolls, self.virtuals, self.viewport, || self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
+            Some(first.map(|i| placed_in(present, self.prev_geom(self.layout), self.scrolls, self.virtuals, self.viewport, || self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
         }, f)
     }
 }
@@ -116,7 +116,7 @@ impl RuntimeCore {
     /// scrolled to its origin and no sticky shift applied, which only a commit moves.
     #[doc(hidden)] pub fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
         let has_sticky = self.tree.has_sticky || !std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        placed_in(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, self.viewport, || self.anchor_window_bounds(false), has_sticky, i, scrolled)
+        placed_in(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, || self.anchor_window_bounds(false), has_sticky, i, scrolled)
     }
 
     #[doc(hidden)] pub fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
@@ -151,7 +151,7 @@ impl RuntimeCore {
         let j = if a.rect.is_some() { None } else { Some(anchor_index(nodes, i, a)?) };
         let b = anchor::boundary_index(nodes, i);
         let inset_win = self.anchor_window_bounds(false);
-        anchor::resolved_placement(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport, inset_win)
+        anchor::resolved_placement(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, self.node_size(n), self.viewport, inset_win)
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when
@@ -391,14 +391,14 @@ impl RuntimeCore {
         }
         let mut settled = false;
         for _ in 0..PASSES {
-            if !self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), false) {
-                settled = true;
-                break;
-            }
+            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
+            let moved = self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), false);
+            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
+            if !moved { settled = true; break; }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
             measured = without_layout_fallback(|| self.measure(app, tx));
         }
-        if !settled { self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); }
+        if !settled { std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); }
         self.commit
             .layout_seen
             .finish_settle(self.viewport, self.env.scale);

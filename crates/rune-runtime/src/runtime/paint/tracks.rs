@@ -547,6 +547,8 @@ impl LiveColors {
     scene: &Scene,
     motion: &crate::runtime::tracks::MotionState,
     nodes: &[Node],
+    new_geom: types::NodeGeom<'_>,
+    old_geom: types::NodeGeom<'_>,
     i: usize,
     old: Option<usize>,
     scene_rect: MRect,
@@ -579,7 +581,7 @@ impl LiveColors {
                 })
         })
     };
-    n.local == o.local
+    new_geom.local(nodes, i) == old_geom.local(&tree.nodes, o_idx)
         && n.hidden() == o.hidden()
         && !n.vis_flags.ride_trailing()
         && !o.vis_flags.ride_trailing()

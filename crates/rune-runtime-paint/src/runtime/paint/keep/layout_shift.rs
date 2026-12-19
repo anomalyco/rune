@@ -196,9 +196,9 @@ fn in_scroll_y_edges_exact(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presente
     let s64 = f64::from(s);
     let u0 = inh::quantize_px_f64(y0_raw * s64);
     let u1_raw = inh::quantize_px_f64((y0_raw + h_raw) * s64);
-    let target = inh::quantize_px_f64(f64::from(n.local.h) * s64);
+    let target = inh::quantize_px_f64(f64::from(rt.node_h(n)) * s64);
     let u1 = if ((u1_raw - u0) - target).abs() < 1.0 / 32.0 { u0 + target } else { u1_raw };
-    let (_, sr_local) = offscreen_node_rect_px(p, n, 0.0, 0.0, row_h, s);
+    let (_, sr_local) = offscreen_node_rect_px(p, n, rt.geom(), 0.0, 0.0, row_h, s);
     (u0.to_bits() == sr_local[1].to_bits() && u1.to_bits() == sr_local[3].to_bits()).then_some([u0, u1])
 }
 
@@ -297,7 +297,7 @@ fn plan_layout_shift(
     let (s, pow2) = (rt.env.scale, shift::is_pow2_scale(rt.env.scale));
     if !s.is_finite() || s <= 0.0 { return None; }
     let p0 = rt.scene.presented(rt.tree.nodes[i].id)?;
-    let (rect_pt0, sr0) = offscreen_node_rect_px(&p0, &rt.tree.nodes[i], pinh.dx, pinh.dy, rt.paint.row_h_at(i), s);
+    let (rect_pt0, sr0) = offscreen_node_rect_px(&p0, &rt.tree.nodes[i], rt.geom(), pinh.dx, pinh.dy, rt.paint.row_h_at(i), s);
     let (cur_drawn0, old_drawn0) = ([sr0[0] / s, sr0[1] / s, (sr0[2] - sr0[0]) / s, (sr0[3] - sr0[1]) / s], k.drawn[o]);
     if cur_drawn0[3].to_bits() != old_drawn0[3].to_bits() { return None; }
     let (ddx, ddy, ddx_px, ddy_px, slack_text) = if len == 1
@@ -386,7 +386,7 @@ fn plan_layout_shift(
         let next_grp = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() { rt.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0) } else { ent_grp };
         if eff_op.to_bits() != old_h.opacity.to_bits() || next_grp.to_bits() != k.prev_inh_mod_of(&old_h).group.to_bits() { return None; }
         let (cur_drawn, cur_r_x, cur_r_y) = if d == 0 { (cur_drawn0, [sr0[0], sr0[2]], [sr0[1], sr0[3]]) } else {
-            let (_, sr_j) = offscreen_node_rect_px(&p, n, pinh.dx, pinh.dy, row_h, s);
+            let (_, sr_j) = offscreen_node_rect_px(&p, n, rt.geom(), pinh.dx, pinh.dy, row_h, s);
             ([sr_j[0] / s, sr_j[1] / s, (sr_j[2] - sr_j[0]) / s, (sr_j[3] - sr_j[1]) / s], [sr_j[0], sr_j[2]], [sr_j[1], sr_j[3]])
         };
         if slack_text.is_some() {
@@ -572,12 +572,12 @@ fn fold_child_rec(nodes: &[Node], k: &mut PaintKeep, child: usize, parent: usize
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[doc(hidden)] pub fn node_hit_xy_bounds(
-    tree: &types::TreeState, paint: &state::PaintState, scene: &Scene,
+    tree: &types::TreeState, geom: types::NodeGeom<'_>, paint: &state::PaintState, scene: &Scene,
     id: NodeId, root_i: usize, outer_clip: [f32; 4], s: f32, for_hit: bool,
 ) -> Option<[f32; 4]> {
     let &idx = tree.node_index.get(&id)?;
     let (n, h, p) = (&tree.nodes[idx], paint.inh_scratch[idx], scene.presented(id)?);
-    let (rect_pt, _) = offscreen_node_rect_px(&p, n, h.dx, h.dy, paint.row_h_at(idx), s);
+    let (rect_pt, _) = offscreen_node_rect_px(&p, n, geom, h.dx, h.dy, paint.row_h_at(idx), s);
     let mut out = if for_hit { rect_pt.map(|v| (v * s) / s) } else { rect_pt };
     if let Some(pr) = n.parent() {
         let c = if idx == root_i { outer_clip } else { paint.inh_clip_of(&paint.inh_scratch[pr]) };
@@ -588,19 +588,19 @@ fn fold_child_rec(nodes: &[Node], k: &mut PaintKeep, child: usize, parent: usize
 
 #[inline]
 fn recompute_non_pow2_hits(rt: &mut RuntimeCore, root_i: usize, outer_clip: [f32; 4], bases: KeepBases, s: f32) {
-    let (tree, paint, scene) = (&rt.tree, &rt.paint, &rt.scene);
+    let (tree, geom, paint, scene) = (&rt.tree, rt.tree.geom(&rt.commit.layout), &rt.paint, &rt.scene);
     for (id, rect) in &mut rt.hit.hits[bases[1]..] {
-        if let Some(b) = node_hit_xy_bounds(tree, paint, scene, *id, root_i, outer_clip, s, true) { *rect = b; }
+        if let Some(b) = node_hit_xy_bounds(tree, geom, paint, scene, *id, root_i, outer_clip, s, true) { *rect = b; }
     }
     rt.hit.sync_recorded_packed_hit_rects_from(bases[1]);
     for (id, rect) in &mut rt.hit.wheel_hits[bases[2]..] {
-        if let Some(b) = node_hit_xy_bounds(tree, paint, scene, *id, root_i, outer_clip, s, false) { *rect = b; }
+        if let Some(b) = node_hit_xy_bounds(tree, geom, paint, scene, *id, root_i, outer_clip, s, false) { *rect = b; }
     }
     for (id, rect, _, _) in &mut rt.hit.help_hits[bases[4]..] {
-        if let Some(b) = node_hit_xy_bounds(tree, paint, scene, *id, root_i, outer_clip, s, false) { *rect = b; }
+        if let Some(b) = node_hit_xy_bounds(tree, geom, paint, scene, *id, root_i, outer_clip, s, false) { *rect = b; }
     }
     for (id, rect, _) in &mut rt.hit.drop_hits[bases[5]..] {
-        if let Some(b) = node_hit_xy_bounds(tree, paint, scene, *id, root_i, outer_clip, s, false) { *rect = b; }
+        if let Some(b) = node_hit_xy_bounds(tree, geom, paint, scene, *id, root_i, outer_clip, s, false) { *rect = b; }
     }
 }
 
@@ -719,7 +719,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                 if has_hover || sp.group_rect_moved {
                     let ent_gr = if d == 0 { sp.outer_group_rect } else { let pc = self.paint.inh_scratch[n.parent().unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { self.paint.inh_cold[pc as usize - 1].group_rect } };
                     cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                        shift_group_rect(self.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], [n.local.w, n.local.h], self.paint.row_h_at(idx), s, cold.group_hidden.then_some(ent_gr))
+                        shift_group_rect(self.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], { let (w, h) = self.tree.geom(&self.commit.layout).size(n); [w, h] }, self.paint.row_h_at(idx), s, cold.group_hidden.then_some(ent_gr))
                     } else { ent_gr };
                 }
                 if sp.fade_origin_changed { (cold.fade_origin, cold.paint_fade_origin) = (sp.outer_fade_origin, sp.outer_paint_fade_origin); }

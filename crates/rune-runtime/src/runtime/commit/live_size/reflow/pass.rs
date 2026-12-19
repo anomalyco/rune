@@ -1,6 +1,6 @@
 use super::super::{LiveSizeResult, indices};
 use super::{
-    AvailableSpace, LayoutEngine, LiveTextReflow, MRect, Node, PresencePhase, RuntimeCore, Size,
+    AvailableSpace, HashMap, LayoutEngine, LiveTextReflow, MRect, Node, NodeId, PresencePhase, RuntimeCore, Size,
     TextLayout, TextSystem, find_reflow_subroot, inline, invalidate_aborted_subtree,
     mark_dirty_up_to, place_subtree, reflow_frame_anim, relayout, scroll_bottom,
     snap_reflow_chain, text_layout, types,
@@ -41,7 +41,8 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    tables: &types::NodeTables,
+    overrides: &mut HashMap<NodeId, MRect>,
     i: usize,
     old_local: MRect,
     old_inset: [f32; 4],
@@ -50,9 +51,13 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
     scale: f32,
 ) -> bool {
     let Some(spec) = nodes[i].text_spec() else { return false };
-    let new_inset = tables.node_inset(&nodes[i]);
+    let (new_w_raw, new_h_raw, new_inset) = {
+        let g = types::NodeGeom::with_overrides(taffy, overrides);
+        let (w, h) = g.size(&nodes[i]);
+        (w, h, g.inset(&nodes[i]))
+    };
     let old_w = (old_local.w - old_inset[0] - old_inset[2]).max(0.0);
-    let new_w = (nodes[i].local.w - new_inset[0] - new_inset[2]).max(0.0);
+    let new_w = (new_w_raw - new_inset[0] - new_inset[2]).max(0.0);
     let prev_text_epoch = nodes[i].text_epoch();
     let epoch_stale = prev_text_epoch != cur_epoch;
     let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
@@ -62,16 +67,16 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
         && spec.cold.text_columns.is_active()
         && spec.cold.text_columns.column_policy() == crate::text::ColumnPolicy::Sequential
         && (old_local.h - old_inset[1] - old_inset[3]).max(0.0)
-            != (nodes[i].local.h - new_inset[1] - new_inset[3]).max(0.0);
+            != (new_h_raw - new_inset[1] - new_inset[3]).max(0.0);
     let needs_inline = !spec.cold.inline_boxes.is_empty()
         || spec.cold.trailing_last_line.is_some()
         || !spec.cold.line_widgets.is_empty();
     let released_prior = released_text.as_deref_mut().and_then(|m| m.remove(&i));
-    let place_inline = |taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], tables: &mut types::NodeTables, released: Option<&mut text_layout::ReleasedTextMap>| {
+    let place_inline = |taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], tables: &types::NodeTables, overrides: &mut HashMap<NodeId, MRect>, released: Option<&mut text_layout::ReleasedTextMap>| {
         if let Some(released) = released {
-            inline::place_inline_children_recording(taffy, text, nodes, tables, i, scale, released);
+            inline::place_inline_children_recording(taffy, text, nodes, tables, overrides, i, scale, released);
         } else {
-            inline::place_inline_children(taffy, text, nodes, tables, i, scale);
+            inline::place_inline_children(taffy, text, nodes, tables, overrides, i, scale);
         }
     };
     let expected_para_wrap = spec.wrap.then_some(new_w * scale + text_layout::FIT_SLACK);
@@ -91,19 +96,19 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
         // Inline children are detached from Taffy so `place()` resets them to `(0, 0)`:
         // always re-place them, even when the enclosing paragraph's size stayed fixed.
         if needs_inline {
-            place_inline(taffy, text, nodes, tables, released_text);
+            place_inline(taffy, text, nodes, tables, overrides, released_text);
         }
         return true;
     }
     if spec.cold.live.is_some() {
         if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
-            relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, scale);
+            relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, types::NodeGeom::with_overrides(taffy, overrides), scale);
         } else {
-            relayout::lay_out_text(text, &mut nodes[i], tables, new_w, scale);
+            relayout::lay_out_text(text, &mut nodes[i], tables, types::NodeGeom::with_overrides(taffy, overrides), new_w, scale);
         }
         nodes[i].epoch = crate::runtime::paint::state::next_epoch();
         if needs_inline {
-            place_inline(taffy, text, nodes, tables, released_text);
+            place_inline(taffy, text, nodes, tables, overrides, released_text);
         }
         return false;
     }
@@ -119,7 +124,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
     };
     // Drop unique non-paragraph layout before re-laying out so Parley can re-break in place.
     text_layout::release_non_paragraph_layout(&mut nodes[i]);
-    relayout::lay_out_text(text, &mut nodes[i], tables, new_w, scale);
+    relayout::lay_out_text(text, &mut nodes[i], tables, types::NodeGeom::with_overrides(taffy, overrides), new_w, scale);
     let new_lid = nodes[i]
         .text_layout()
         .and_then(TextLayout::single)
@@ -133,7 +138,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
         nodes[i].epoch = crate::runtime::paint::state::next_epoch();
     }
     if needs_inline {
-        place_inline(taffy, text, nodes, tables, released_text);
+        place_inline(taffy, text, nodes, tables, overrides, released_text);
     }
     false
 }
@@ -187,7 +192,7 @@ impl RuntimeCore {
         let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
         let use_indices = {
             let slice = &self.tree.nodes[subroot..sub_end];
-            scratch.snapshot_subtree(slice, &self.tree.tables, subroot, self.commit.commit_gen());
+            scratch.snapshot_subtree(&self.tree.nodes, slice, self.tree.geom(&self.commit.layout), subroot, self.commit.commit_gen());
             scratch.can_use_subtree_indices(slice, subroot, self.commit.commit_gen())
         };
         let has_auto_widgets = if use_indices {
@@ -205,13 +210,16 @@ impl RuntimeCore {
             return None;
         }
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
+        taffy.clear_box_written();
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
+        scratch.saved_flags.clear(); scratch.saved_flags.extend(all_nodes[subroot..sub_end].iter().map(|n| n.geom_flags));
+        let saved_overrides: Option<HashMap<NodeId, MRect>> = (!self.tree.local_overrides.is_empty()).then(|| self.tree.local_overrides.clone());
         let scale = self.env.scale;
         let viewport = self.viewport;
         let text_epoch = self.text.text_epoch();
         let exiting_any = !self.scene.exiting().is_empty();
         let abort = |nodes_slot: &mut Vec<Node>,
-                     tables: &mut types::NodeTables,
+                     overrides_slot: &mut HashMap<NodeId, MRect>,
                      layout: &mut LayoutEngine,
                      frame_scratch: &mut super::super::LiveSizeScratch,
                      mut taffy: LayoutEngine,
@@ -219,10 +227,14 @@ impl RuntimeCore {
                      mut scratch: super::super::LiveSizeScratch,
                      cur_epoch: u64,
                      restore_geom: bool| {
+            taffy.restore_prev_boxes();
             if restore_geom {
                 for i in subroot..sub_end {
-                    all_nodes[i].local = scratch.prev[i - subroot].0;
-                    tables.set_node_inset(&mut all_nodes[i], scratch.prev[i - subroot].1);
+                    all_nodes[i].geom_flags = scratch.saved_flags[i - subroot];
+                }
+                match &saved_overrides {
+                    Some(prev) => *overrides_slot = prev.clone(),
+                    None => overrides_slot.clear(),
                 }
             }
             invalidate_aborted_subtree(&mut taffy, &mut all_nodes[..present_len], subroot, sub_end, cur_epoch);
@@ -284,7 +296,7 @@ impl RuntimeCore {
         if self.text.text_epoch() != text_epoch {
             abort(
                 &mut self.tree.nodes,
-                &mut self.tree.tables,
+                &mut self.tree.local_overrides,
                 &mut self.commit.layout,
                 &mut self.frame.live_size_scratch,
                 taffy,
@@ -305,6 +317,8 @@ impl RuntimeCore {
                 true,
                 &mut all_nodes[..present_len],
                 &self.tree.tables,
+                &self.tree.local_overrides,
+                subroot..sub_end,
                 &mut self.text,
                 scale,
                 &trailing_sizes,
@@ -328,7 +342,7 @@ impl RuntimeCore {
             // Invalidate subtree and ancestor caches on font fallback or unexpected box shift.
             abort(
                 &mut self.tree.nodes,
-                &mut self.tree.tables,
+                &mut self.tree.local_overrides,
                 &mut self.commit.layout,
                 &mut self.frame.live_size_scratch,
                 taffy,
@@ -340,7 +354,7 @@ impl RuntimeCore {
             return None;
         }
         self.stats.layout_nodes = taffy.last_computed_nodes();
-        place_subtree(&taffy, &mut all_nodes[..present_len], &mut self.tree.tables, subroot, sub_end);
+        place_subtree(&taffy, &mut all_nodes[..present_len], &mut self.tree.local_overrides, subroot, sub_end);
         let mut released_opt = reuse_text.then_some(&mut scratch.released_text);
         #[cfg(any(test, feature = "test-helpers"))]
         let mut bump_before_relayout = take_subtree_epoch_bump(SUBTREE_BUMP_BEFORE_RELAYOUT);
@@ -356,7 +370,8 @@ impl RuntimeCore {
                     &mut taffy,
                     &mut self.text,
                     &mut all_nodes[..present_len],
-                    &mut self.tree.tables,
+                    &self.tree.tables,
+                    &mut self.tree.local_overrides,
                     i,
                     old_local,
                     old_inset,
@@ -380,7 +395,8 @@ impl RuntimeCore {
                     &mut taffy,
                     &mut self.text,
                     &mut all_nodes[..present_len],
-                    &mut self.tree.tables,
+                    &self.tree.tables,
+                    &mut self.tree.local_overrides,
                     i,
                     old_local,
                     old_inset,
@@ -396,7 +412,7 @@ impl RuntimeCore {
         if self.text.text_epoch() != text_epoch {
             abort(
                 &mut self.tree.nodes,
-                &mut self.tree.tables,
+                &mut self.tree.local_overrides,
                 &mut self.commit.layout,
                 &mut self.frame.live_size_scratch,
                 taffy,
@@ -415,7 +431,8 @@ impl RuntimeCore {
             if n.has_live_rect() {
                 continue;
             }
-            if n.local != scratch.prev[i - subroot].0 {
+            let nl = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides).local(&all_nodes, i);
+            if nl != scratch.prev[i - subroot].0 {
                 any_rect_changed = true;
                 if animate_reflow {
                     let anim = reflow_frame_anim(
@@ -424,11 +441,11 @@ impl RuntimeCore {
                         i,
                         &self.commit.virtuals,
                         &self.scene,
-                        n.local,
+                        nl,
                     );
-                    self.scene.set_frame(n.id, n.local, anim);
+                    self.scene.set_frame(n.id, nl, anim);
                 } else {
-                    self.scene.land_frame(n.id, n.local);
+                    self.scene.land_frame(n.id, nl);
                 }
             }
         }
@@ -437,6 +454,7 @@ impl RuntimeCore {
                 snap_reflow_chain(
                     &taffy,
                     &all_nodes[..present_len],
+                    types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides),
                     &self.tree.node_index,
                     &self.commit.virtuals,
                     &mut self.scene,
@@ -449,16 +467,18 @@ impl RuntimeCore {
                 if all_nodes[i].scroll.is_none() {
                     continue;
                 }
-                let moved = all_nodes[i].local != scratch.prev[i - subroot].0
+                let g = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides);
+                let moved = g.local(&all_nodes, i) != scratch.prev[i - subroot].0
                     || (i + 1..sub_end)
                         .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
-                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != scratch.prev[j - subroot].0);
+                        .any(|j| all_nodes[j].parent() == Some(i) && g.local(&all_nodes, j) != scratch.prev[j - subroot].0);
                 if moved && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id) {
                     st.slack = scroll_bottom::Slack::landed(viewport);
                 }
             }
         }
         self.tree.nodes = all_nodes;
+        taffy.clear_box_written();
         self.commit.layout = taffy;
         scratch.clear();
         self.frame.live_size_scratch = scratch;

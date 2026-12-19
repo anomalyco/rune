@@ -473,18 +473,19 @@ pub fn outline_gliding_for_adapter(info: &crate::AdapterInfo) -> bool {
     outline_gliding_for_adapter_with(info, parse_outline_glide_override(env_val.as_deref()))
 }
 
-/// First macOS major version (macOS 26 Tahoe) where Intel Metal GPUs are defensively routed to
-/// `CpuPainter` under `CpuFirst::Auto` when no healthy non-Intel Metal GPU is present.
-pub const MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR: u32 = 26;
+/// First macOS major version (macOS 13 Ventura, matching `LSMinimumSystemVersion = 13.0`) where
+/// Intel Metal GPUs are defensively routed to `CpuPainter` under `CpuFirst::Auto` when no healthy
+/// non-Intel Metal GPU is present.
+pub const MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR: u32 = 13;
 
 /// Whether a macOS Metal adapter should be deferred to `CpuPainter` under `CpuFirst::Auto`.
 ///
-/// On `macOS >= 26`, Intel Metal drivers (including `AppleIntelICLGraphicsMTLDriver 24.5.9` on
-/// `MacBookPro16,2` and OCLP-patched Intel Macs) can fault inside
-/// `IGRenderClearEncoder::writePSState` during render command encoder setup (Refs
-/// `anomalyco/opencode#72889`). Intel Ice Lake (Iris Plus) and UHD 630 report
-/// `MTLGPUFamily::Metal3`, so `has_metal3` does not exempt Intel GPUs here. Apple Silicon
-/// (`MTLGPUFamily::Apple1`), AMD Radeon GPUs, macOS `< 26`, and explicit `CpuFirst::Off` /
+/// On `macOS >= 13` (covering macOS 13, 14, 15, and 26+), Intel Metal drivers (including
+/// `AppleIntelICLGraphicsMTLDriver 24.5.9` on `MacBookPro16,2`, macOS 15.8.4, macOS 26, and
+/// OCLP-patched Intel Macs) can fault inside `IGRenderClearEncoder::writePSState` during render
+/// command encoder setup (Refs `anomalyco/opencode#72889`). Intel Ice Lake (Iris Plus) and UHD 630
+/// report `MTLGPUFamily::Metal3`, so `has_metal3` does not exempt Intel GPUs here. Apple Silicon
+/// (`MTLGPUFamily::Apple1`), AMD Radeon GPUs, `macOS < 13`, and explicit `CpuFirst::Off` /
 /// `CpuFirst::Gpu` (`prefer-gpu`) / `WGPU_ADAPTER_NAME` overrides stay on Metal.
 pub fn should_prefer_cpu_for_macos_gpu(
     macos_major: u32,
@@ -506,9 +507,9 @@ pub fn should_prefer_cpu_for_macos_gpu(
 pub const CPU_FIRST_ENV: &str = "RUNE_CPU_FIRST";
 
 /// Parses whether an explicit [`CPU_FIRST_ENV`] (`RUNE_CPU_FIRST`) override defers Intel Metal
-/// GPUs on `macOS >= 26`.
+/// GPUs on `macOS >= 13`.
 ///
-/// Matches `rune_host::CpuFirst::parse_env` paired with `defers_intel_on_macos_26`:
+/// Matches `rune_host::CpuFirst::parse_env` paired with `defers_intel_macos`:
 /// - `"auto"` returns `Some(true)`.
 /// - `"gpu"`, `"prefer-gpu"`, `"off"`, `"0"`, and `"only"` return `Some(false)`.
 /// - Unset, empty, or unrecognized values return `None`, leaving the caller's default (`true` for
@@ -529,9 +530,9 @@ pub fn parse_macos_intel_defer_override(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Resolves whether Intel Metal GPUs on `macOS >= 26` are deprioritized for `default_defer`
+/// Resolves whether Intel Metal GPUs on `macOS >= 13` are deprioritized for `default_defer`
 /// (`true` only under `CpuFirst::Auto`) and an optional [`CPU_FIRST_ENV`] override (which wins
-/// when recognized).
+/// when recognized). `macOS < 13` stays unchanged.
 pub fn defer_macos_intel_for(default_defer: bool, env_val: Option<&str>) -> bool {
     parse_macos_intel_defer_override(env_val).unwrap_or(default_defer)
 }
@@ -539,7 +540,7 @@ pub fn defer_macos_intel_for(default_defer: bool, env_val: Option<&str>) -> bool
 /// Picks the preferred Metal device index among `candidates` (`(unified_memory, deferred)`).
 ///
 /// When `defer_intel` is `true` (resolved `CpuFirst::Auto`), keeps non-deferred GPUs ahead of
-/// Intel GPUs deferred on `macOS >= 26` (so dual-GPU Macs such as `MacBookPro16,1` choose AMD
+/// Intel GPUs deferred on `macOS >= 13` (so dual-GPU Macs such as `MacBookPro16,1` choose AMD
 /// Radeon Pro instead of Intel UHD 630) while honoring `prefer_integrated` within each tier and
 /// falling back to deferred devices when none are healthy. When `defer_intel` is `false` (for
 /// example, explicit `CpuFirst::Gpu` / `RUNE_CPU_FIRST=gpu` / `prefer-gpu` or `CpuFirst::Off` /

@@ -477,7 +477,7 @@ pub(super) fn resolve_grid_x_prelayout<'a>(
     let first_w = if chosen.bound_w.is_finite() { chosen.bound_w } else { m.viewport.0 };
     let meas_w = match prev_sx {
         Some(i) if !m.nodes[i].hidden() => {
-            let (old, root_old) = (m.nodes[i].local.w, m.nodes[0].local.w);
+            let mg = m.prev_geom(m.layout); let (old, root_old) = (mg.w(&m.nodes[i]), mg.w(&m.nodes[0]));
             if relayout && old == root_old { first_w } else { old }
         }
         _ => first_w,
@@ -505,6 +505,7 @@ pub(super) fn resolve_grid_x_prelayout<'a>(
 /// changed horizontal geometry past the overscan edge.
 pub(super) fn update_grid_x_measured(
     nodes: &[Node],
+    geom: super::types::NodeGeom<'_>,
     ci: usize,
     sxi: usize,
     scrolls: &HashMap<NodeId, ScrollState>,
@@ -515,7 +516,7 @@ pub(super) fn update_grid_x_measured(
         return false;
     }
     let (prev_vp_w, prev_left) = (v.grid_viewport_w, v.grid_left);
-    let new_vp_w = sn.local.w;
+    let new_vp_w = geom.w(sn);
     let new_left = f64::from(nodes[ci].target[0] - sn.target[0]).max(0.0);
     v.grid_viewport_w = new_vp_w;
     v.grid_left = new_left;

@@ -320,15 +320,15 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             raw_edges
         };
         if !snap_disabled {
-            for (axis, target) in [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)].into_iter().enumerate() {
+            for (axis, target) in { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); [nw * size_frac[0].unwrap_or(1.0), nh * size_frac[1].unwrap_or(1.0)] }.into_iter().enumerate() {
                 let target = grid(if mode.is_live() { target } else { target * sc }, s);
                 if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
                     rect_pt[axis + 2] = rect_pt[axis] + target;
                 }
             }
         }
-        let cover = if is_flight && n.local.w > 0.0 && n.local.h > 0.0 {
-            pose::flight_cover(self.motion.launches(), n.id, n, rect_pt, sc)
+        let cover = if is_flight && { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); nw > 0.0 && nh > 0.0 } {
+            pose::flight_cover(self.motion.launches(), n.id, n, self.tree.geom(&self.commit.layout).size(n), rect_pt, sc)
         } else {
             None
         };
@@ -434,7 +434,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
                 }
             });
         let m = filter_margin + outline_margin + 2.0;
-        let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
+        let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.geom(&self.commit.layout).inset(n), screen_r, sc, s) };
         let visible = match node_turn {
             None => clip[2] > clip[0] && clip[3] > clip[1] && target.visible(vis_r, clip, m),
             Some(t) => !t.is_singular()
@@ -490,7 +490,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             n.input
                 .as_ref()
                 .filter(|inp| inp.edit.focused && self.can_focus(i) && !self.node_disabled(i))
-                .and_then(|_| input_caret(n, self.tree.tables.node_inset(n), r, sc, s, false, redacted, &self.text, &mut self.edit).map(|(c, _)| c))
+                .and_then(|_| input_caret(n, self.tree.geom(&self.commit.layout).inset(n), r, sc, s, false, redacted, &self.text, &mut self.edit).map(|(c, _)| c))
         } else {
             None
         };
@@ -581,7 +581,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
             let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));
             let rs = if mode.is_live() {
-                self.paint.slide_anchor(&self.tree.nodes, &self.motion, &self.scene, s, self.reduced_motion, i, rect_pt, r_exact, r, if unscaled { 1.0 } else { sc })
+                self.paint.slide_anchor(&self.tree.nodes, self.tree.geom(&self.commit.layout), &self.motion, &self.scene, s, self.reduced_motion, i, rect_pt, r_exact, r, if unscaled { 1.0 } else { sc })
             } else {
                 r
             };

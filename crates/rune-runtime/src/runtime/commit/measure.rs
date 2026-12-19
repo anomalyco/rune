@@ -166,7 +166,7 @@ impl RuntimeCore {
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, spare_layout: &mut self.commit.spare_layout, node_index: &mut self.tree.node_index,
-            path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
+            path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, prev_overrides: &self.tree.local_overrides, exiting_boxes: &self.tree.exiting_boxes, hidden_boxes: &self.tree.hidden_boxes, next_overrides: HashMap::default(), memo: &mut self.commit.memo,
             memo_reuse: &mut self.commit.memo_reuse,
             next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
             resize_proportions: &mut self.commit.resize_proportions, touch_scroll: self.pointer.touch_scroll_mut(),
@@ -416,7 +416,7 @@ impl Measurement<'_> {
     }
 
     fn recycle_pass(&mut self, mut taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
-        flatten::plain_reuse::restore_moved_and_undo(self.nodes, &mut nodes, &reused, self.departing_glides, &mut self.memo_reuse.defer_patch_undo, &mut taffy);
+        flatten::plain_reuse::restore_moved_and_undo(self.nodes, &mut nodes, self.prev_overrides, &self.next_overrides, self.exiting_boxes, self.hidden_boxes, &reused, self.departing_glides, &mut self.memo_reuse.defer_patch_undo, &mut taffy);
         nodes.clear();
         *self.spare_nodes = nodes;
         reused.clear(); self.parked_scroll_seed = None; self.memo_reuse.parked.rollback_spliced(self.committing.then_some(&mut taffy));
@@ -501,7 +501,7 @@ impl Measurement<'_> {
             // Degenerate zero-height runs fall back to a full measurement instead of
             // an unbounded retry loop. Normal transcripts need one pass.
             let vm = self.measure_view(text, tx, self.pass.forced());
-            if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom(), Some(tx)) || self.pass.forced() { break vm; }
+            if !self.measure_virtuals(&vm.nodes, &vm.layout, tx.commit.pins_bottom(), Some(tx)) || self.pass.forced() { break vm; }
             self.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
         };
         if self.committing {
@@ -513,7 +513,7 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Rebuild,
             layout,
             owns_layout: self.committing,
-            nodes,
+            nodes, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -685,7 +685,7 @@ impl Measurement<'_> {
                     reused,
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
-                    tables: &mut *self.tables,
+                    tables: &mut *self.tables, prev_overrides: Some(self.prev_overrides), hidden_boxes: self.hidden_boxes,
                     foreground: self.defaults.foreground,
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: tx.commit.lands(),
@@ -764,7 +764,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub layout: LayoutEngine,
     /// Whether `layout` was moved out of `CommitState::layout` and must be restored on discard.
     #[doc(hidden)] pub owns_layout: bool,
-    #[doc(hidden)] pub nodes: Vec<Node>,
+    #[doc(hidden)] pub nodes: Vec<Node>, #[doc(hidden)] pub local_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub reduced_motion: bool,
     #[doc(hidden)] pub time_scale: f32,
     #[doc(hidden)] pub zoom: f32,

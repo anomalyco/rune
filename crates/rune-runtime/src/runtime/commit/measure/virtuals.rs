@@ -50,17 +50,17 @@ fn cold_blocks_fixed_height(c: &crate::el::ElCold) -> bool {
 impl Measurement<'_> {
     /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
     /// above the viewport adjust the scroll offset by exactly the same amount.
-    #[doc(hidden)] pub fn measure_virtuals_impl(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
-        self.measure_virtuals_matching(nodes, pin_bottom, tx, |_| true)
+    #[doc(hidden)] pub fn measure_virtuals_impl(&mut self, nodes: &[Node], taffy: &LayoutEngine, pin_bottom: bool, tx: Option<&Tx>) -> bool {
+        self.measure_virtuals_matching(nodes, taffy, pin_bottom, tx, |_| true)
     }
 
-    #[doc(hidden)] pub fn measure_virtuals_matching(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>, mut include: impl FnMut(&str) -> bool) -> bool {
+    #[doc(hidden)] pub fn measure_virtuals_matching(&mut self, nodes: &[Node], taffy: &LayoutEngine, pin_bottom: bool, tx: Option<&Tx>, mut include: impl FnMut(&str) -> bool) -> bool {
         let uniform_grid_hint = UNIFORM_GRID_CELL_H.take();
         if self.virtuals.is_empty() { return false; }
         let park_env = self.committing.then(|| keeps::park_env(self));
         let virtuals = &mut *self.virtuals;
         let mut ctx = MeasureVirtualCtx {
-            nodes, pin_bottom, tx, park_env, path_ids: self.path_ids, node_index: self.node_index, tables: self.tables,
+            nodes, geom: types::NodeGeom::with_overrides(taffy, &self.next_overrides), pin_bottom, tx, park_env, path_ids: self.path_ids, node_index: self.node_index,
             splice_undo: &mut self.splice_undo, scroll_requests: self.scroll_requests, scrolls: self.scrolls,
             resize_proportions: self.resize_proportions, touch_scroll: self.touch_scroll, pass: self.pass,
             committing: self.committing, motion: self.motion, commits: self.commits, reduced_motion: self.reduced_motion,
@@ -507,12 +507,12 @@ impl Measurement<'_> {
 
 struct MeasureVirtualCtx<'a, 'b> {
     #[doc(hidden)] pub nodes: &'b [Node],
+    geom: types::NodeGeom<'a>,
     pin_bottom: bool,
     #[doc(hidden)] pub tx: Option<&'b Tx>,
     park_env: Option<crate::el::virtual_list::VirtualParkEnv>,
     #[doc(hidden)] pub path_ids: &'a HashMap<types::NodePath, NodeId>,
     node_index: &'a NodeIndex,
-    tables: &'a types::NodeTables,
     splice_undo: &'a mut Option<retained::VirtualSpliceCheckpoint>,
     scroll_requests: &'a scroll::requests::Requests,
     #[doc(hidden)] pub scrolls: &'a mut HashMap<NodeId, ScrollState>,
@@ -540,7 +540,7 @@ fn measure_one_virtual(
     let nodes = ctx.nodes;
     let mut retry = false;
     let unsettled = if !ctx.pass.forced() && virtuals.len() > 1 {
-        nested_anchor::unsettled_nested_rows(nodes, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom)
+        nested_anchor::unsettled_nested_rows(nodes, ctx.geom, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom)
     } else { Vec::new() };
     let (horizontal, sole_scroll_child, nested, si) = {
         let Some(v) = virtuals.get_mut(path) else { return false };
@@ -549,18 +549,18 @@ fn measure_one_virtual(
         let skip_grid_measure = same_grid && ctx.node_index.last_solve_taffy_visits() == Some(0);
         let uniform_h = (!skip_grid_measure && ctx.splice_undo.is_none() && !v.keys.is_empty() && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !nodes[ci].in_whole_rows())
             .then_some(ctx.uniform_grid_hint).flatten()
-            .filter(|&(gid, commits, hb)| gid == nodes[ci].id && commits == ctx.commits && nodes.get(ci + 1).is_none_or(|c| c.parent() != Some(ci) || c.local.h.to_bits() == hb))
+            .filter(|&(gid, commits, hb)| gid == nodes[ci].id && commits == ctx.commits && nodes.get(ci + 1).is_none_or(|c| c.parent() != Some(ci) || ctx.geom.h(c).to_bits() == hb))
             .map(|(_, _, hb)| f32::from_bits(hb));
         if let Some(h) = uniform_h {
             for r in v.mounted_row_range() { v.set_row_height(r, h); }
         } else if !skip_grid_measure {
-            let items = children(nodes, ci).map(|c| &nodes[c]).map(|n| (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor));
+            let items = children(nodes, ci).map(|c| &nodes[c]).map(|n| (n.key.as_deref(), ctx.geom.h(n), n.scroll_edges.no_anchor));
             let splice_undo = &mut *ctx.splice_undo;
             measure_grid_children(v, items, |v, ev| if let Some(undo) = splice_undo.as_mut() {
                 match ev { GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r), GridMeasureUndo::NoAnchor(idx, na) => undo.record_no_anchor(path, v, idx, na) }
             });
         }
-        let actual_w = nodes[ci].local.w;
+        let actual_w = ctx.geom.w(&nodes[ci]);
         let spec = crate::el::virtual_list::VirtualGridSpec {
             cell_w: v.grid_cell_w,
             cols: v.grid_fixed_cols,
@@ -580,7 +580,7 @@ fn measure_one_virtual(
         if v.grid_col_window_ok {
             let sxi = node_at(ctx.path_ids, ctx.node_index, nodes, v.grid_scroll_x_path(), |_| true);
             if let Some(sxi) = sxi
-                && scroll_ctx::update_grid_x_measured(nodes, ci, sxi, ctx.scrolls, v)
+                && scroll_ctx::update_grid_x_measured(nodes, ctx.geom, ci, sxi, ctx.scrolls, v)
             {
                 retry = !ctx.pass.forced();
             }
@@ -605,13 +605,13 @@ fn measure_one_virtual(
                     if !skip { undo.record_measured_row(path, v, idx); }
                     undo.record_no_anchor(path, v, idx, n.scroll_edges.no_anchor);
                 }
-                if !skip { v.set_row_height(idx, if v.horizontal { n.local.w } else { n.local.h }); }
+                if !skip { v.set_row_height(idx, if v.horizontal { ctx.geom.w(n) } else { ctx.geom.h(n) }); }
                 v.set_row_no_anchor(idx, n.scroll_edges.no_anchor);
             }
         }
     }
         if let Some(env) = ctx.park_env {
-            v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env);
+            v.note_measured_layout(if v.horizontal { ctx.geom.h(&nodes[ci]) } else { ctx.geom.w(&nodes[ci]) }, env);
         }
         let Some(si) = node_at(ctx.path_ids, ctx.node_index, nodes, &v.scroll_path, |_| true) else { return retry };
         if nodes[si].hidden() { return retry; }
@@ -620,14 +620,14 @@ fn measure_one_virtual(
     let scroll = &nodes[si];
     let Some(scroll_spec) = scroll.scroll else { return retry };
     let (vp_ext, c_pos, s_pos, c_ext) = if horizontal {
-        (scroll.local.w, nodes[ci].target[0], scroll.target[0], nodes[ci].local.w)
+        (ctx.geom.w(scroll), nodes[ci].target[0], scroll.target[0], ctx.geom.w(&nodes[ci]))
     } else {
-        (scroll.local.h, nodes[ci].target[1], scroll.target[1], nodes[ci].local.h)
+        (ctx.geom.h(scroll), nodes[ci].target[1], scroll.target[1], ctx.geom.h(&nodes[ci]))
     };
     let origin_above = if horizontal { 0.0 } else { virtual_layout_origin_between_in(nodes, virtuals, ci, Some(si)) };
     let top = (f64::from(c_pos - s_pos) + origin_above).max(0.0);
     let tail = if !sole_scroll_child {
-        let end = nested_anchor::scrollport_logical_end(&mut ctx.scrollport_ends, nodes, virtuals, si, horizontal);
+        let end = nested_anchor::scrollport_logical_end(&mut ctx.scrollport_ends, nodes, ctx.geom, virtuals, si, horizontal);
         let self_omitted = if horizontal { 0.0 } else { virtual_omitted_under_in(nodes, virtuals, ci, &scroll.path) };
         (end - (f64::from(c_pos) + origin_above + f64::from(c_ext) + self_omitted)).max(0.0)
     } else { 0.0 };
@@ -637,7 +637,7 @@ fn measure_one_virtual(
     let fallback_offset = seeded.map_or(0.0, |s| s.raw_to);
     let raw_off = ctx.scrolls.get(&scroll.id).map_or(fallback_offset, |s| if horizontal { s.x.offset } else { s.offset });
     let can_anchor = !nested || nested_anchor::may_own_anchor(virtuals, path, true, &scroll.path, horizontal, top, true, raw_off);
-    let scroll_ins = ctx.tables.node_inset(scroll);
+    let scroll_ins = ctx.geom.inset(scroll);
     let vp_end_inset = if horizontal {
         match scroll.flow() { crate::el::Flow::Ltr => scroll_ins[2], crate::el::Flow::Rtl => scroll_ins[0] }
     } else {
@@ -664,7 +664,7 @@ fn measure_one_virtual(
     retry | resize_proportion::finish_measured(
         ctx.resize_proportions, ctx.scrolls, ctx.touch_scroll, ctx.pass, v,
         resize_proportion::ConfirmInput {
-            committing: ctx.committing, nodes, list_idx: ci, scroll_idx: si, list_path: path,
+            committing: ctx.committing, nodes, geom: ctx.geom, list_idx: ci, scroll_idx: si, list_path: path,
             held, owned, anchor_owned, tx: ctx.tx, touch_scroll: *ctx.touch_scroll,
             motion: ctx.motion, first: ctx.commits == 0, reduced_motion: ctx.reduced_motion, viewport: ctx.viewport,
             windowed_pass: ctx.windowed_pass, hold_windows: ctx.hold_windows, prev_geom, fallback_offset,

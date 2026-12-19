@@ -734,7 +734,7 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
     let origin_x = |rt: &Runtime<()>, key: &str| -> f32 {
         let core = rt.core();
         let n = core.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-        let ins = core.tree.tables.node_inset(n);
+        let ins = core.node_inset(n);
         let (_, origin) = crate::runtime::commit::text_layout::text_extent(
             ins,
             n.text_spec().unwrap(),

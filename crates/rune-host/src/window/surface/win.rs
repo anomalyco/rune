@@ -228,6 +228,7 @@ impl Drop for Win {
         // accessibility adapter, swap-chain waits/tracking, video layers, and GPU surfaces before
         // `native` (which owns the DirectComposition `Handover`) and `window` (`HWND`) drop.
         self.shutdown_cpu_presenter();
+        self.shutdown_present_worker();
         self.native.tooltip.destroy();
         self.native.native_views.detach_all();
         self.a11y.take();
@@ -302,6 +303,19 @@ impl Win {
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn shutdown_cpu_presenter(&mut self) {
         self.native.mode.shutdown_cpu_presenter();
+    }
+
+    /// Blocks until any in-flight off-thread DX12 `Present1` for this window finishes.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    #[doc(hidden)] pub fn wait_present_worker(&mut self) {
+        self.native.present.wait();
+    }
+
+    /// Drains any in-flight off-thread DX12 `Present1` and joins the worker thread.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn shutdown_present_worker(&mut self) {
+        self.native.present.shutdown();
     }
 
     /// Consumes any pending off-thread Win32 CPU `BitBlt` failure wake so `WakeEvent::App`
@@ -492,6 +506,8 @@ impl Win {
         }
         // No surface: `Host::reattach` is between the old one and the new, and takes this size
         // from the window itself; or the CPU renderer draws it, whose buffer follows this size.
+        #[cfg(target_os = "windows")]
+        self.wait_present_worker();
         let (Some(surface), Some(gpu)) = (&self.surface, gpu) else {
             return true;
         };

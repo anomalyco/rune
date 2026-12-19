@@ -554,7 +554,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn can_focus_unblocked(&self, i: usize) -> bool {
         self.locally_focusable(&self.tree.nodes[i])
             && !self.tree.nodes[i].inert()
-            && node_sized(&self.tree.nodes, i)
+            && node_sized(&self.tree.nodes, self.geom(), i)
             && !self.subtree_exiting(i)
             && node_visible(&self.tree.nodes, i)
             && !ancestor_disabled(&self.tree.nodes, i)
@@ -563,7 +563,7 @@ impl RuntimeCore {
     /// Shown, sized, not exiting and not behind a modal.
     #[doc(hidden)] pub fn reachable(&self, i: usize) -> bool {
         self.allowed(i)
-            && node_sized(&self.tree.nodes, i)
+            && node_sized(&self.tree.nodes, self.geom(), i)
             && !self.subtree_exiting(i)
             && node_visible(&self.tree.nodes, i)
     }

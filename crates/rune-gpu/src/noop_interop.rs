@@ -181,6 +181,8 @@ mod dx12_stubs {
         #[must_use] pub const fn last_present_count(&self) -> Option<u32> { None }
         #[must_use] pub const fn frame_statistics(&self) -> Option<DXGI_FRAME_STATISTICS> { None }
         pub fn set_present_rects(&self, _rects: &[RECT]) {}
+        pub fn set_prefer_flip_discard(&self, _prefer: bool) {}
+        #[must_use] pub const fn take_present_count_untracked(&self) -> bool { false }
     }
 
     impl NoopTexture {

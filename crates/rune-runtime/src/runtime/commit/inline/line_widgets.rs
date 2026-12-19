@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use super::{AvailableSpace, LayoutEngine, Node, Size, SlotId, TextSpec, TextSystem, types};
+use super::{AvailableSpace, HashMap, LayoutEngine, MRect, Node, NodeId, Size, SlotId, TextSpec, TextSystem, types};
 use crate::runtime::commit::text_layout;
 
 /// Whether `spec` has at least one auto-height line widget.
@@ -60,13 +60,14 @@ fn compute_child_layout(
     room: Size<AvailableSpace>,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    range: Range<usize>,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
-    released: Option<&mut text_layout::ReleasedTextMap>,
+    released: Option<(&mut text_layout::ReleasedTextMap, &HashMap<NodeId, MRect>)>,
     departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) {
-    if let Some(released) = released {
+    if let Some((released, overrides)) = released {
         text_layout::compute_layout_with_trailing_live(
             taffy,
             child_taffy,
@@ -74,6 +75,8 @@ fn compute_child_layout(
             false,
             nodes,
             tables,
+            overrides,
+            range,
             text,
             scale,
             trailing_sizes,
@@ -121,6 +124,7 @@ fn compute_child_layout(
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    overrides: &HashMap<NodeId, MRect>,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
@@ -134,7 +138,7 @@ fn compute_child_layout(
         text,
         scale,
         trailing_sizes,
-        Some(released),
+        Some((released, overrides)),
         None,
         0..len,
     )
@@ -151,7 +155,7 @@ fn compute_child_layout(
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
-    mut released: Option<&mut text_layout::ReleasedTextMap>,
+    mut released: Option<(&mut text_layout::ReleasedTextMap, &HashMap<NodeId, MRect>)>,
     mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
     child_idx: usize,
     sub_end: usize,
@@ -173,7 +177,7 @@ fn compute_child_layout(
             text,
             scale,
             trailing_sizes,
-            released.as_deref_mut(),
+            released.as_mut().map(|(r, o)| (&mut **r, *o)),
             departing_glides.as_deref_mut(),
             range.clone(),
         ) {
@@ -185,10 +189,11 @@ fn compute_child_layout(
             room,
             nodes,
             tables,
+            range.clone(),
             text,
             scale,
             trailing_sizes,
-            released.as_deref_mut(),
+            released.as_mut().map(|(r, o)| (&mut **r, *o)),
             departing_glides.as_deref_mut(),
         );
     }
@@ -202,7 +207,7 @@ fn measure_auto_line_widgets_in_range(
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
-    mut released: Option<&mut text_layout::ReleasedTextMap>,
+    mut released: Option<(&mut text_layout::ReleasedTextMap, &HashMap<NodeId, MRect>)>,
     mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
     range: Range<usize>,
 ) -> bool {
@@ -252,10 +257,11 @@ fn measure_auto_line_widgets_in_range(
                     room,
                     nodes,
                     tables,
+                    child_idx..sub_end,
                     text,
                     scale,
                     trailing_sizes,
-                    released.as_deref_mut(),
+                    released.as_mut().map(|(r, o)| (&mut **r, *o)),
                     departing_glides.as_deref_mut(),
                 );
                 reconcile_detached_auto_widgets(
@@ -265,7 +271,7 @@ fn measure_auto_line_widgets_in_range(
                     text,
                     scale,
                     trailing_sizes,
-                    released.as_deref_mut(),
+                    released.as_mut().map(|(r, o)| (&mut **r, *o)),
                     departing_glides.as_deref_mut(),
                     child_idx,
                     sub_end,
