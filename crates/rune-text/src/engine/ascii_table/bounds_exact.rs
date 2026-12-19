@@ -12,11 +12,44 @@
 
 use std::cmp::Ordering;
 
-use rune_font::GlyphId;
-use rune_font::audit::{Gpos, PairPos, PairPosFormat1, PositionSubtables, SinglePos};
+use rune_font::audit::{Gdef, Gpos, Gsub, PairPos, PairPosFormat1, PositionSubtables, SinglePos, ValueFormat};
+use rune_font::{Feature, FontRef, GlyphId};
 
-use super::bounds::{BoundsInput, Reachable};
-use super::{ASCII_COUNT, ASCII_START, has_byte};
+use super::bounds::{BoundsInput, Reachable, collect_gsub_closure};
+use super::{ASCII_COUNT, ASCII_START, AsciiShapeTable, SLOT_CR, SLOT_LF, TOTAL_SLOTS, audit, has_byte};
+
+/// Lazily computed isolated-glyph and pair advance-invariance masks for
+/// [`super::bounds::AdvanceBounds`].
+pub(crate) struct ExactMasks {
+    /// Printable ASCII bytes whose isolated (`rl == 1`) `Single` substitution closure preserves
+    /// exact singleton `hmtx` + `SinglePos` `x_advance` (with zero placement/`y_advance` shifts).
+    pub(crate) single_tail: u128,
+    /// Per-first-byte bitmask of isolated second bytes `b2` where every pair in `S(b1) x S(b2)`
+    /// produces the exact same active `GPOS` `PairPos` `x_advance` delta as `(slot1, slot2)`.
+    pair: Option<Box<[u128; ASCII_COUNT]>>,
+}
+
+impl ExactMasks {
+    pub(crate) const EMPTY: Self = Self { single_tail: 0, pair: None };
+
+    #[inline]
+    pub(crate) fn is_exact_single_pair(&self, b1: u8, b2: u8) -> bool {
+        (ASCII_START..0x7f).contains(&b1)
+            && self.pair.as_deref().is_some_and(|m| has_byte(m[usize::from(b1 - ASCII_START)], b2))
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.pair.as_deref().map_or(0, std::mem::size_of_val)
+    }
+}
+
+struct GposExactTables<'f> {
+    sp_adv: Vec<i32>,
+    sp_bad: Vec<bool>,
+    pair_lookups: Vec<Vec<PairPos<'f>>>,
+    all_pair_x_advance_only: bool,
+}
 
 /// Validates that every `PairPos` Format 1 `PairSet` reachable from `reach.glyphs` has strictly
 /// ascending `second_glyph` IDs (the precondition of `rune-font`'s binary search in `gpos_pair.rs`)
@@ -56,9 +89,13 @@ fn lookup_pair_x(subs: &[PairPos<'_>], g1: GlyphId, g2: GlyphId) -> Option<i32> 
                 if !f1.value_format2().is_empty() {
                     return None;
                 }
-                for rec in f1.pair_set(usize::from(ci)).ok()?.iter() {
+                let set = f1.pair_set(usize::from(ci)).ok()?;
+                let (mut lo, mut hi) = (0_usize, set.len());
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let rec = set.get(mid)?;
                     match rec.second_glyph.0.cmp(&g2.0) {
-                        Ordering::Less => {}
+                        Ordering::Less => lo = mid + 1,
                         Ordering::Equal => {
                             let v = rec.value1;
                             if v.x_placement != 0 || v.y_placement != 0 || v.y_advance != 0 {
@@ -66,7 +103,7 @@ fn lookup_pair_x(subs: &[PairPos<'_>], g1: GlyphId, g2: GlyphId) -> Option<i32> 
                             }
                             return Some(i32::from(v.x_advance));
                         }
-                        Ordering::Greater => break,
+                        Ordering::Greater => hi = mid,
                     }
                 }
             }
@@ -104,13 +141,14 @@ fn collect_gpos_tables<'f>(
     gpos: Option<&Gpos<'f>>,
     gpos_active: &[u16],
     reach: &Reachable,
-) -> Option<(Vec<i32>, Vec<bool>, Vec<Vec<PairPos<'f>>>)> {
+) -> Option<GposExactTables<'f>> {
     let n = reach.glyphs.len();
     let mut sp_adv = vec![0_i32; n];
     let mut sp_bad = vec![false; n];
     let mut pair_lookups = Vec::new();
+    let mut all_pair_x_advance_only = true;
     let Some(gpos) = gpos else {
-        return Some((sp_adv, sp_bad, pair_lookups));
+        return Some(GposExactTables { sp_adv, sp_bad, pair_lookups, all_pair_x_advance_only });
     };
     let lookups = gpos.lookup_list().ok()?;
     for &li in gpos_active {
@@ -137,8 +175,27 @@ fn collect_gpos_tables<'f>(
             PositionSubtables::Pair(subs) => {
                 let list: Vec<PairPos<'f>> = subs.iter().collect::<Result<_, _>>().ok()?;
                 for sub in &list {
-                    if let PairPos::Format1(f1) = sub {
-                        validate_pair_format1(f1, reach)?;
+                    match sub {
+                        PairPos::Format1(f1) => {
+                            validate_pair_format1(f1, reach)?;
+                            if !f1.value_format2().is_empty()
+                                || (f1.value_format1().bits() & !ValueFormat::X_ADVANCE.bits()) != 0
+                            {
+                                all_pair_x_advance_only = false;
+                            }
+                        }
+                        PairPos::Format2(f2) => {
+                            if !f2.value_format2().is_empty()
+                                || (f2.value_format1().bits() & !ValueFormat::X_ADVANCE.bits()) != 0
+                                || !reach.glyphs.iter().all(|&g| {
+                                    f2.class_def2().get(g) < f2.class2_count()
+                                        && (f2.coverage().get(g).is_none()
+                                            || f2.class_def1().get(g) < f2.class1_count())
+                                })
+                            {
+                                all_pair_x_advance_only = false;
+                            }
+                        }
                     }
                 }
                 if !list.is_empty() {
@@ -154,7 +211,7 @@ fn collect_gpos_tables<'f>(
             | PositionSubtables::ChainContextual(_) => return None,
         }
     }
-    Some((sp_adv, sp_bad, pair_lookups))
+    Some(GposExactTables { sp_adv, sp_bad, pair_lookups, all_pair_x_advance_only })
 }
 
 fn pair_closure_exact(
@@ -187,22 +244,126 @@ fn pair_closure_exact(
     true
 }
 
-/// Computes `(single_exact_tail_mask, exact_pair_mask)` over isolated (`rl == 1`) printable ASCII
-/// slots. Returns `(0, None)` (fail closed) on `has_pair_value2` or unsupported/malformed `GPOS`.
-pub(super) fn compute_single_exact_masks(
+/// Computes [`ExactMasks`] on demand from the caller-supplied `font` and `features` without
+/// retaining a font reference inside `AdvanceBounds`. Returns [`ExactMasks::EMPTY`] fail-closed
+/// on `has_pair_value2`, non-global features, or unsupported/malformed OpenType tables.
+pub(super) fn build_exact_masks(
+    font: &FontRef<'_>,
+    table: &AsciiShapeTable,
+    features: &[Feature],
+    has_pair_value2: bool,
+) -> ExactMasks {
+    if has_pair_value2 || features.iter().any(|f| !f.is_global()) {
+        return ExactMasks::EMPTY;
+    }
+    build_exact_masks_inner(font, table, features).unwrap_or(ExactMasks::EMPTY)
+}
+
+fn build_exact_masks_inner(
+    font: &FontRef<'_>,
+    table: &AsciiShapeTable,
+    features: &[Feature],
+) -> Option<ExactMasks> {
+    let hmtx = font.hmtx().ok()?;
+    let charmap = font.cmap().ok()?;
+    let mark_cd = Gdef::from_font(font).ok()?.and_then(|gdef| gdef.glyph_class_def());
+    let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
+    let adv_of = |g: GlyphId| hmtx.advance(g);
+
+    let mut cmap_gids = [GlyphId::NOTDEF; ASCII_COUNT];
+    let mut slot_gids = [GlyphId::NOTDEF; ASCII_COUNT];
+    let mut base_x_advance = [0_i32; ASCII_COUNT];
+    let mut reachable_slots: Vec<Vec<GlyphId>> = vec![Vec::new(); TOTAL_SLOTS];
+    let mut reach = Reachable::new();
+    let (mut single_edges, mut lig_edges) = (Vec::new(), Vec::new());
+    for s in 0..ASCII_COUNT {
+        let b = ASCII_START + s as u8;
+        let cmap_gid = charmap.map(char::from(b)).unwrap_or(GlyphId::NOTDEF);
+        cmap_gids[s] = cmap_gid;
+        reachable_slots[s].push(cmap_gid);
+        if !has_byte(table.eligible_mask, b) {
+            continue;
+        }
+        let slot_gid = GlyphId::new(table.glyph_id(b));
+        slot_gids[s] = slot_gid;
+        base_x_advance[s] = table.base_x_advance(b);
+        if slot_gid != cmap_gid {
+            reachable_slots[s].push(slot_gid);
+        }
+        if cmap_gid == GlyphId::NOTDEF {
+            continue;
+        }
+        let ci = reach.insert(cmap_gid, &adv_of, &is_mark)?;
+        if slot_gid != cmap_gid {
+            single_edges.push((ci, reach.insert(slot_gid, &adv_of, &is_mark)?));
+        }
+    }
+    for (slot, ch) in [(SLOT_CR, '\r'), (SLOT_LF, '\n')] {
+        reachable_slots[slot].push(charmap.map(ch).unwrap_or(GlyphId::NOTDEF));
+    }
+
+    let active_tags = audit::active_feature_tags(features);
+    let mut st = audit::AuditState::new();
+    st.eligible = table.eligible_mask;
+    let gsub = Gsub::from_font(font).ok()?;
+    if let Some(gsub_ref) = gsub.as_ref() {
+        audit::audit_gsub(gsub_ref, &active_tags, false, &is_mark, &mut reachable_slots, &mut st)?;
+    }
+    if st.any_skip_non_marks || st.nested_unsafe {
+        return None;
+    }
+    let gpos = Gpos::from_font(font).ok()?;
+    if let Some(gpos_ref) = gpos.as_ref() {
+        if gpos_ref.has_feature_variations() {
+            return None;
+        }
+        let (sl, fl) = (gpos_ref.script_list().ok()?, gpos_ref.feature_list().ok()?);
+        st.gpos_active = audit::default_latin_lookups(&sl, &fl, &active_tags)?;
+    }
+    if let Some(gsub_ref) = gsub.as_ref() {
+        collect_gsub_closure(
+            gsub_ref,
+            &st.gsub_active,
+            &st.gsub_nested,
+            &adv_of,
+            &is_mark,
+            &mut reach,
+            &mut single_edges,
+            &mut lig_edges,
+        )?;
+    }
+    let inp = BoundsInput {
+        font,
+        gsub: gsub.as_ref(),
+        gpos: gpos.as_ref(),
+        cmap_gids: &cmap_gids,
+        slot_gids: &slot_gids,
+        base_x_advance: &base_x_advance,
+        eligible: table.eligible_mask,
+        has_nonzero_coords: false,
+        has_language: false,
+        has_legacy_kern_active: false,
+        state: &st,
+    };
+    Some(compute_single_exact_masks(&inp, &reach, &single_edges, &lig_edges, false))
+}
+
+/// Computes `ExactMasks` over isolated (`rl == 1`) printable ASCII slots. Returns
+/// `ExactMasks::EMPTY` (fail closed) on `has_pair_value2` or unsupported/malformed `GPOS`.
+fn compute_single_exact_masks(
     inp: &BoundsInput<'_, '_>,
     reach: &Reachable,
     single_edges: &[(usize, usize)],
     lig_edges: &[(Vec<usize>, usize)],
     has_pair_value2: bool,
-) -> (u128, Option<Box<[u128; ASCII_COUNT]>>) {
+) -> ExactMasks {
     if has_pair_value2 {
-        return (0, None);
+        return ExactMasks::EMPTY;
     }
-    let Some((sp_adv, sp_bad, pair_lookups)) =
+    let Some(GposExactTables { sp_adv, sp_bad, pair_lookups, all_pair_x_advance_only }) =
         collect_gpos_tables(inp.gpos, &inp.state.gpos_active, reach)
     else {
-        return (0, None);
+        return ExactMasks::EMPTY;
     };
     let n = reach.glyphs.len();
     let mut adj = vec![Vec::<usize>::new(); n];
@@ -280,7 +441,7 @@ pub(super) fn compute_single_exact_masks(
         }
     }
     if tail_mask == 0 {
-        return (0, None);
+        return ExactMasks::EMPTY;
     }
     let mut pairs = Box::new([0_u128; ASCII_COUNT]);
     for s1 in 0..ASCII_COUNT {
@@ -296,15 +457,18 @@ pub(super) fn compute_single_exact_masks(
                 continue;
             }
             let (slot2, ref alt2) = alts[s2];
-            // Always run `pair_closure_exact` even when neither side has `GSUB` alternatives so
-            // `y_advance != 0`, non-zero placement, and non-empty `value_format2` fail closed.
-            if pair_closure_exact(&pair_lookups, slot1, alt1, slot2, alt2) {
+            // Skip `pair_closure_exact` for empty-alternative pairs only when every active
+            // `PairPos` subtable was already verified `X_ADVANCE`-only with empty `value_format2`
+            // and valid Format 2 class indices across all reachable glyphs.
+            if (all_pair_x_advance_only && alt1.is_empty() && alt2.is_empty())
+                || pair_closure_exact(&pair_lookups, slot1, alt1, slot2, alt2)
+            {
                 row |= 1_u128 << b2;
             }
         }
         pairs[s1] = row;
     }
-    (tail_mask, Some(pairs))
+    ExactMasks { single_tail: tail_mask, pair: Some(pairs) }
 }
 
 #[cfg(test)]
@@ -394,30 +558,28 @@ mod tests {
         // rejected even when neither glyph has `GSUB` alternatives.
         let bytes = build_gpos_pair_fmt1(5, 0x000C, &[(10, -10, Some(0)), (20, -10, Some(5))]);
         let gpos = Gpos::parse(&bytes).expect("parse gpos");
-        let (_, _, pair_lookups) = collect_gpos_tables(Some(&gpos), &[0], &reach).expect("sorted");
-        assert!(pair_closure_exact(
-            &pair_lookups,
-            GlyphId::new(5),
-            &[],
-            GlyphId::new(10),
-            &[]
-        ));
-        assert!(!pair_closure_exact(
-            &pair_lookups,
-            GlyphId::new(5),
-            &[],
-            GlyphId::new(20),
-            &[]
-        ));
+        let tbl = collect_gpos_tables(Some(&gpos), &[0], &reach).expect("sorted");
+        assert!(!tbl.all_pair_x_advance_only);
+        assert!(pair_closure_exact(&tbl.pair_lookups, GlyphId::new(5), &[], GlyphId::new(10), &[]));
+        assert!(!pair_closure_exact(&tbl.pair_lookups, GlyphId::new(5), &[], GlyphId::new(20), &[]));
+
+        // Strictly `X_ADVANCE`-only PairSet sets `all_pair_x_advance_only` and binary-searches hits/misses.
+        let x_bytes = build_gpos_pair_fmt1(5, 0x0004, &[(8, -5, None), (10, -10, None), (20, 7, None)]);
+        let x_gpos = Gpos::parse(&x_bytes).expect("parse x-only gpos");
+        let x_tbl = collect_gpos_tables(Some(&x_gpos), &[0], &reach).expect("x-only sorted");
+        assert!(x_tbl.all_pair_x_advance_only);
+        for (g2, want) in [(4, 0), (8, -5), (9, 0), (10, -10), (15, 0), (20, 7), (25, 0)] {
+            assert_eq!(lookup_pair_x(&x_tbl.pair_lookups[0], GlyphId::new(5), GlyphId::new(g2)), Some(want));
+        }
 
         // SinglePos with `y_advance != 0` marks the slot glyph bad (`sp_bad`).
         let sp_bytes = build_gpos_single_fmt1(5, 0x000C, 0, 7);
         let sp_gpos = Gpos::parse(&sp_bytes).expect("parse single");
-        let (_, sp_bad, _) = collect_gpos_tables(Some(&sp_gpos), &[0], &reach).expect("single");
-        assert_eq!(sp_bad, vec![true, false, false]);
+        let sp_tbl = collect_gpos_tables(Some(&sp_gpos), &[0], &reach).expect("single");
+        assert_eq!(sp_tbl.sp_bad, vec![true, false, false]);
 
-        // `AdvanceBounds::heap_bytes` accounts for the boxed `exact_pair_mask` (1,520 bytes).
-        let mut ab = AdvanceBounds {
+        // `AdvanceBounds::heap_bytes` counts the boxed `exact_pair_mask` (1,520 bytes) only once initialized.
+        let ab = AdvanceBounds {
             single_min: [0; ASCII_COUNT],
             single_max: [0; ASCII_COUNT],
             lig2_min: [0; ASCII_COUNT],
@@ -426,12 +588,13 @@ mod tests {
             max: [0; ASCII_COUNT],
             gsub_mutable_mask: 0,
             ligature_mask: 0,
-            single_exact_tail_mask: 0,
-            exact_pair_mask: None,
+            exact_masks: std::sync::OnceLock::new(),
             has_pair_value2: false,
         };
         assert_eq!(ab.heap_bytes(), std::mem::size_of::<AdvanceBounds>());
-        ab.exact_pair_mask = Some(Box::new([0; ASCII_COUNT]));
+        assert!(ab.exact_masks_if_init().is_none());
+        assert!(ab.exact_masks.set(ExactMasks { single_tail: 0, pair: Some(Box::new([0; ASCII_COUNT])) }).is_ok());
+        assert!(ab.exact_masks_if_init().is_some());
         assert_eq!(
             ab.heap_bytes(),
             std::mem::size_of::<AdvanceBounds>() + std::mem::size_of::<[u128; ASCII_COUNT]>()

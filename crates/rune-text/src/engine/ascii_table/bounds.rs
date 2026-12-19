@@ -4,11 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::OnceLock;
+
 use rune_core::HashMap as FxHashMap;
 use rune_font::audit::{Gpos, Gsub, LookupFlag, PairPos, PositionSubtables, SubstitutionSubtables};
 use rune_font::{FontRef, GlyphId};
 
 use super::audit::AuditState;
+use super::bounds_exact::ExactMasks;
 use super::{ASCII_COUNT, ASCII_START, has_byte};
 
 /// Sentinel in `AsciiShapeTable::max_x_advance` indicating no verified bound for that byte.
@@ -34,12 +37,8 @@ pub(crate) struct AdvanceBounds {
     /// Printable ASCII bytes whose reachable glyph set contains a component of any active ligature,
     /// or that are ineligible.
     pub(crate) ligature_mask: u128,
-    /// Printable ASCII bytes whose isolated (`rl == 1`) `Single` substitution closure preserves
-    /// exact singleton `hmtx` + `SinglePos` `x_advance` (with zero placement/`y_advance` shifts).
-    pub(crate) single_exact_tail_mask: u128,
-    /// Per-first-byte bitmask of isolated second bytes `b2` where every pair in `S(b1) x S(b2)`
-    /// produces the exact same active `GPOS` `PairPos` `x_advance` delta as `(slot1, slot2)`.
-    pub(super) exact_pair_mask: Option<Box<[u128; ASCII_COUNT]>>,
+    /// Lazily computed isolated-glyph and pair advance-invariance masks (zero cost until needed).
+    pub(super) exact_masks: OnceLock<ExactMasks>,
     /// `true` when any active GPOS `PairPos` subtable covering a reachable glyph has a non-empty
     /// `value_format2` (so shaping could advance by two glyphs and affect a following clean byte).
     pub(crate) has_pair_value2: bool,
@@ -47,14 +46,13 @@ pub(crate) struct AdvanceBounds {
 
 impl AdvanceBounds {
     #[inline]
-    pub(crate) fn is_exact_single_pair(&self, b1: u8, b2: u8) -> bool {
-        (ASCII_START..0x7f).contains(&b1)
-            && self.exact_pair_mask.as_deref().is_some_and(|m| has_byte(m[usize::from(b1 - ASCII_START)], b2))
+    pub(crate) fn exact_masks_if_init(&self) -> Option<&ExactMasks> {
+        self.exact_masks.get()
     }
 
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
-        std::mem::size_of_val(self) + self.exact_pair_mask.as_deref().map_or(0, std::mem::size_of_val)
+        std::mem::size_of_val(self) + self.exact_masks.get().map_or(0, ExactMasks::heap_bytes)
     }
 }
 
@@ -84,7 +82,7 @@ pub(super) struct Reachable {
 }
 
 impl Reachable {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             glyphs: Vec::with_capacity(ASCII_COUNT + 32),
             raw_adv: Vec::with_capacity(ASCII_COUNT + 32),
@@ -92,7 +90,7 @@ impl Reachable {
         }
     }
 
-    fn insert(
+    pub(super) fn insert(
         &mut self,
         gid: GlyphId,
         adv_of: &impl Fn(GlyphId) -> Option<u16>,
@@ -189,13 +187,9 @@ pub(super) fn compute_advance_bounds(
         })
     };
     let (gsub_mutable_mask, ligature_mask) = compute_gsub_masks(&g);
-    let (single_exact_tail_mask, exact_pair_mask) =
-        super::bounds_exact::compute_single_exact_masks(
-            inp, &reach, &single_edges, &lig_edges, has_pair_value2,
-        );
     Some(AdvanceBounds {
         single_min: tighten(1), single_max, lig2_min: tighten(2), lig2_max, min, max,
-        gsub_mutable_mask, ligature_mask, single_exact_tail_mask, exact_pair_mask, has_pair_value2,
+        gsub_mutable_mask, ligature_mask, exact_masks: OnceLock::new(), has_pair_value2,
     })
 }
 
@@ -461,7 +455,7 @@ fn compute_gsub_masks(g: &RelaxGraph<'_, '_, '_>) -> (u128, u128) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_gsub_closure(
+pub(super) fn collect_gsub_closure(
     gsub: &Gsub<'_>,
     gsub_active: &[u16],
     gsub_nested: &[u16],
