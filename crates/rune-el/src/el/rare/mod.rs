@@ -476,6 +476,10 @@ impl ElColdSlot {
         self.get().is_none()
     }
 
+    #[inline] pub(crate) fn is_secure_cold(&self) -> bool { self.get().is_some_and(ElCold::is_secure) }
+    /// Drops the inner `Rc` directly without returning it to the recycle pool.
+    #[inline] #[doc(hidden)] pub fn discard(&mut self) { drop(self.0.take()); }
+
     #[inline(always)]
     #[doc(hidden)] pub fn memo_ref(&self) -> Option<&crate::memo::Built> {
         match self.0.as_deref()? {
@@ -561,13 +565,15 @@ impl ElColdSlot {
         self.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
     }
 
-    #[doc(hidden)] pub fn into_owned(mut self) -> ElCold {
+    #[doc(hidden)] pub fn into_owned(self) -> ElCold { self.into_owned_with(true) }
+    #[doc(hidden)] pub fn into_owned_unpooled(self) -> ElCold { self.into_owned_with(false) }
+    fn into_owned_with(mut self, allow_recycle: bool) -> ElCold {
         match self.0.take() {
             None => ElCold::EMPTY.clone(),
             Some(mut rc) => match Rc::get_mut(&mut rc) {
                 Some(ElColdSlotInner::Cold(c)) => {
                     let out = std::mem::replace(c, ElCold::EMPTY.clone());
-                    if !out.is_secure() {
+                    if allow_recycle && !out.is_secure() {
                         park_el_cold_slot_rc(rc);
                     }
                     out
@@ -887,6 +893,23 @@ mod pool_tests {
         clear_el_cold_slot_pool();
     }
 
+    fn mark_secure(c: &mut ElCold, kind: u8) {
+        match kind {
+            0 => c.a11y.secure = true,
+            1 => {
+                c.input = Some(Box::new(InputSpec::new(
+                    TextEdit::new("pw").secure(),
+                    InputModelFlags::default(),
+                )));
+            }
+            _ => {
+                let mut inp = InputSpec::new(TextEdit::new("pw"), InputModelFlags::default());
+                inp.secure = true;
+                c.input = Some(Box::new(inp));
+            }
+        }
+    }
+
     #[test]
     fn secure_and_shared_el_cold_are_never_recycled() {
         clear_el_cold_pool();
@@ -894,50 +917,39 @@ mod pool_tests {
 
         for kind in 0..3u8 {
             let mut c: Cold<ElCold> = Cold::NONE;
-            match kind {
-                0 => c.a11y.secure = true,
-                1 => {
-                    c.input = Some(Box::new(InputSpec::new(
-                        TextEdit::new("pw").secure(),
-                        InputModelFlags::default(),
-                    )));
-                }
-                _ => {
-                    let mut inp = InputSpec::new(TextEdit::new("pw"), InputModelFlags::default());
-                    inp.secure = true;
-                    c.input = Some(Box::new(inp));
-                }
-            }
+            mark_secure(&mut c, kind);
             drop(c);
+            assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL), (0, 0, 0), "Cold<ElCold> kind={kind}");
 
             let mut s = ElColdSlot::NONE;
-            match kind {
-                0 => s.get_mut().a11y.secure = true,
-                1 => {
-                    s.get_mut().input = Some(Box::new(InputSpec::new(
-                        TextEdit::new("pw").secure(),
-                        InputModelFlags::default(),
-                    )));
-                }
-                _ => {
-                    let mut inp = InputSpec::new(TextEdit::new("pw"), InputModelFlags::default());
-                    inp.secure = true;
-                    s.get_mut().input = Some(Box::new(inp));
-                }
-            }
+            mark_secure(s.get_mut(), kind);
             drop(s);
+            assert_eq!(
+                cold_rc_pool_stats(&EL_COLD_SLOT_POOL),
+                (0, 0, 0),
+                "ElColdSlot drop kind={kind}"
+            );
+
+            let mut secure_take = ElColdSlot::NONE;
+            mark_secure(secure_take.get_mut(), kind);
+            drop(secure_take.into_owned());
+            assert_eq!(
+                cold_rc_pool_stats(&EL_COLD_SLOT_POOL),
+                (0, 0, 0),
+                "ElColdSlot into_owned kind={kind}"
+            );
         }
-        let mut secure_take = ElColdSlot::NONE;
-        secure_take.get_mut().a11y.secure = true;
-        drop(secure_take.into_owned());
-        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL).0, 0);
-        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 0);
+
+        let mut unpooled = ElColdSlot::NONE;
+        unpooled.get_mut().label = Some(Cow::Borrowed("unpooled"));
+        drop(unpooled.into_owned_unpooled());
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
 
         let mut shared: Cold<ElCold> = Cold::NONE;
         shared.trace_name = Some("keep");
         let clone = shared.clone();
         drop(shared);
-        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL).0, 0);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL), (0, 0, 0));
         assert_eq!(clone.trace_name, Some("keep"));
         drop(clone);
         assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL).0, 1);
@@ -946,13 +958,102 @@ mod pool_tests {
         shared_slot.get_mut().trace_name = Some("keep");
         let slot_clone = shared_slot.clone();
         drop(shared_slot);
-        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 0);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
         assert_eq!(slot_clone.trace_name, Some("keep"));
         drop(slot_clone);
         assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 1);
 
         clear_el_cold_pool();
         clear_el_cold_slot_pool();
+    }
+
+    #[test]
+    fn redacted_and_inherited_secure_el_are_never_recycled() {
+        use crate::cold::SharedBox;
+        use crate::el::{TextSpec, TextStr, col, el, row};
+
+        clear_el_cold_slot_pool();
+        let make_redacted = |kind: u8| {
+            let mut spec = TextSpec::new(TextStr::from_static("secret"));
+            match kind {
+                0 => spec.redacted = true,
+                1 => spec.cold.secure_revealed = true,
+                _ => spec.cold.secure_concealed = true,
+            }
+            let mut e = el();
+            e.text = Some(SharedBox::new(spec));
+            e.cold_mut().label = Some(Cow::Borrowed("lbl"));
+            e
+        };
+        let make_labeled = || {
+            let mut e = el();
+            e.cold_mut().label = Some(Cow::Borrowed("child"));
+            e
+        };
+
+        for kind in 0..3u8 {
+            drop(make_redacted(kind));
+            assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0), "direct kind={kind}");
+
+            // 1..=4 childless leaf fast path in `recycle_children`.
+            drop(row().child(make_redacted(kind)));
+            assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0), "fast-path kind={kind}");
+
+            // > 4 batched path in `recycle_children`.
+            drop(row().children((0..5).map(|_| el())).child(make_redacted(kind)));
+            assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0), "batched kind={kind}");
+        }
+
+        // Inherited secure ancestry from root `El` (shallow and nested).
+        drop(col().secure().child(make_labeled()));
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+        drop(col().secure().child(row().child(make_labeled())));
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+
+        // Nested secure subtree inside a non-secure parent (both > 4 and <= 4 siblings).
+        drop(row().children((0..5).map(|_| el())).child(col().secure().child(make_labeled())));
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+
+        // Positive control: plain non-secure labeled `El` is recycled.
+        drop(make_labeled());
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 1);
+
+        clear_el_cold_slot_pool();
+        crate::el::pool::clear_pool();
+    }
+
+    #[test]
+    fn weak_el_cold_slot_is_never_recycled() {
+        clear_el_cold_slot_pool();
+
+        let mut s = ElColdSlot::NONE;
+        s.get_mut().label = Some(Cow::Borrowed("weak"));
+        let weak = Rc::downgrade(s.0.as_ref().unwrap());
+        drop(s);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+        drop(weak);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+
+        let mut s = ElColdSlot::NONE;
+        s.get_mut().label = Some(Cow::Borrowed("cow"));
+        let weak = Rc::downgrade(s.0.as_ref().unwrap());
+        s.get_mut().help_cut = true;
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+        drop(weak);
+        drop(s);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 1);
+        clear_el_cold_slot_pool();
+
+        let mut s = ElColdSlot::NONE;
+        s.get_mut().label = Some(Cow::Borrowed("take"));
+        let weak = Rc::downgrade(s.0.as_ref().unwrap());
+        let owned = s.into_owned();
+        assert_eq!(owned.label.as_deref(), Some("take"));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+        drop(weak);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
     }
 
     #[test]

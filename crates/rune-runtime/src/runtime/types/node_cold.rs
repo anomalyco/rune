@@ -644,19 +644,83 @@ mod pool_tests {
                 }
             }
             drop(c);
+            assert_eq!(node_cold_pool_stats(), (0, 0, 0), "NodeCold secure kind={kind}");
         }
-        assert_eq!(node_cold_pool_stats().0, 0);
 
         let mut shared: Cold<NodeCold> = Cold::NONE;
         shared.help_cut = true;
         let clone = shared.clone();
         drop(shared);
-        assert_eq!(node_cold_pool_stats().0, 0);
+        assert_eq!(node_cold_pool_stats(), (0, 0, 0));
         assert!(clone.help_cut);
         drop(clone);
         assert_eq!(node_cold_pool_stats().0, 1);
 
         clear_node_cold_pool();
+    }
+
+    #[test]
+    fn inherited_secure_and_redacted_node_are_never_recycled() {
+        use crate::cold::SharedBox;
+        use crate::el::{TextSpec, TextStr};
+
+        fn bare_node() -> Node {
+            Node {
+                id: NodeId(1),
+                path: NodePath::empty(),
+                key: NodeKey::NONE,
+                handlers: Default::default(),
+                cold: NodeColdSlot::NONE,
+                vis: Visual::default(),
+                target: [0.0; 4],
+                local: MRect::ZERO,
+                taffy: rune_layout::SlotId::default(),
+                epoch: 1,
+                flags: NodeFlags::default(),
+                parent_idx: ParentIdx::from_option(None),
+                role_tag: crate::el::RoleTag::GROUP,
+                vis_flags: crate::el::VisualFlags::default(),
+                hover_within_idx: NodeTables::NO_HOVER_WITHIN,
+                motion_idx: NodeTables::DEFAULT_MOTION,
+                inset_idx: NodeTables::ZERO_INSET,
+                layout_flags: NodeLayoutFlags::default(),
+                lang_idx: NodeTables::NO_LANG,
+            }
+        }
+
+        clear_node_cold_pool();
+
+        // Inherited `IN_SECURE` flag on `Node` with plain `NodeCold` (`a11y.secure == false`).
+        let mut inherited = bare_node();
+        inherited.flags.set(NodeFlags::IN_SECURE, true);
+        inherited.cold.label = Some(Cow::Borrowed("inherited-secret"));
+        drop(inherited);
+        assert_eq!(node_cold_pool_stats(), (0, 0, 0));
+
+        // Redacted / secure-flagged `TextSpec` sibling on `NodeExtra` without `IN_SECURE`.
+        for kind in 0..3u8 {
+            let mut spec = TextSpec::new(TextStr::from_static("secret"));
+            match kind {
+                0 => spec.redacted = true,
+                1 => spec.cold.secure_revealed = true,
+                _ => spec.cold.secure_concealed = true,
+            }
+            let mut cold: Cold<NodeCold> = Cold::NONE;
+            cold.label = Some(Cow::Borrowed("redacted-node"));
+            let mut node = bare_node();
+            node.cold = NodeColdSlot::from_parts(Some(NodeText::new(SharedBox::new(spec))), cold);
+            drop(node);
+            assert_eq!(node_cold_pool_stats(), (0, 0, 0), "Node redacted text kind={kind}");
+        }
+
+        // Positive control: plain non-secure `Node` recycles `NodeCold`.
+        let mut plain = bare_node();
+        plain.cold.label = Some(Cow::Borrowed("plain"));
+        drop(plain);
+        assert_eq!(node_cold_pool_stats().0, 1);
+
+        clear_node_cold_pool();
+        NodeColdSlot::clear_extra_pool();
     }
 
     #[test]

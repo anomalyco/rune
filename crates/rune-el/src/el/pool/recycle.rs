@@ -278,6 +278,7 @@ fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: boo
         let mut cur = root;
         loop {
             while let Some(mut el) = cur.pop() {
+                discard_if_secure(&mut el);
                 if let Some(t) = el.text.take() {
                     let (rc, sb) = harvest_text_spec(t.into_rc());
                     if let Some(r) = rc {
@@ -358,6 +359,54 @@ fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: boo
     is_tls && scratch_bytes() != synced_bytes
 }
 
+#[inline]
+fn text_is_secure(spec: &TextSpec) -> bool {
+    spec.redacted || spec.cold.get().is_some_and(|c| c.secure_revealed || c.secure_concealed)
+}
+
+/// Discards `ElColdSlot` payloads without pooling across an entire descendant subtree when an
+/// ancestor `El` is secure or holds redacted/secure text.
+#[cold]
+#[inline(never)]
+fn discard_cold_subtree(children: &mut [El]) {
+    let mut stack: Vec<&mut [El]> = Vec::new();
+    let mut cur = children;
+    loop {
+        for child in cur {
+            child.cold.discard();
+            if !child.children.is_empty() {
+                stack.push(&mut child.children);
+            }
+        }
+        let Some(next) = stack.pop() else {
+            break;
+        };
+        cur = next;
+    }
+}
+
+#[inline]
+fn discard_if_secure(el: &mut El) {
+    if el.cold.is_secure_cold() || el.text.as_deref().is_some_and(text_is_secure) {
+        el.cold.discard();
+        if !el.children.is_empty() {
+            discard_cold_subtree(&mut el.children);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn drop_el(el: &mut El) {
+    discard_if_secure(el);
+    if let Some(text) = el.text.take() {
+        super::recycle_text_spec_rc(text.into_rc());
+    }
+    if el.children.capacity() != 0 {
+        let children = std::mem::take(&mut el.children);
+        recycle_children(children);
+    }
+}
+
 /// Clears `children` strictly outside any TLS borrow, recursively harvesting uniquely-owned
 /// `Rc<TextSpec>`, exact-length `TextStr` buffers, and nested `Vec<El>` buffers before parking in
 /// bounded chunks of up to `MAX_RETAINED_SCRATCH_CAP` entries per scratch vector (a single
@@ -378,6 +427,7 @@ fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: boo
         let mut spec_len = 0usize;
         let mut str_len = 0usize;
         for mut el in children.drain(..) {
+            discard_if_secure(&mut el);
             if let Some(t) = el.text.take() {
                 let (rc, str_buf) = harvest_text_spec(t.into_rc());
                 if let Some(r) = rc {
