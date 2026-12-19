@@ -1,7 +1,7 @@
 //! Direct Vulkan queue submission (`VulkanQueue`), lazy device-local texture zero-initialization,
 //! submission-ordered layout fixups, mapped-buffer rejection, and deferred map scheduling.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rune_alloc::{SmallBuf, SmallVec};
 
@@ -23,6 +23,7 @@ use crate::vulkan::{
 };
 
 use super::pending_init::{self, InitTouch, SkippedPendingInits};
+use super::pending_writes::{self, ClearPendingSerialGuard, PendingSlot, PendingWrites, WorkDoneCallback};
 use super::{RetainedObject, SubmitSignal, fixup, release_retained_one};
 
 const ZERO_INIT_STRIP_BYTES: u64 = 256 * 1024;
@@ -41,21 +42,28 @@ pub struct VulkanQueueWait {
 #[derive(Clone)]
 pub struct VulkanQueue {
     pub(crate) shared: Arc<VulkanDeviceShared>,
-    pending_waits: Arc<Mutex<Vec<VulkanQueueWait>>>,
+    pending_writes: Option<Arc<PendingWrites>>,
+}
+
+impl Drop for VulkanQueue {
+    fn drop(&mut self) { pending_writes::drop_queue_pending(&self.shared, &mut self.pending_writes); }
 }
 
 impl VulkanQueue {
     pub(crate) fn new(shared: Arc<VulkanDeviceShared>) -> Self {
-        Self {
-            shared,
-            pending_waits: Arc::new(Mutex::new(Vec::new())),
-        }
+        let pending_writes = Some(shared.pending_writes.attach());
+        Self { shared, pending_writes }
+    }
+
+    #[inline]
+    fn pending(&self) -> &PendingWrites {
+        self.pending_writes.as_deref().expect("VulkanQueue pending writes active before Drop")
     }
 
     /// Stages an external binary or timeline `VkSemaphore` wait (e.g. `vk_sync_fd.rs` `SYNC_FD`)
-    /// consumed by the next submission.
+    /// consumed by the next submission (including automatic pending-write flushes).
     pub fn queue_add_wait_semaphore(&self, semaphore: vk::Semaphore, value: Option<u64>, stage_mask: vk::PipelineStageFlags) {
-        lock_unpoison(&self.pending_waits).push(VulkanQueueWait { semaphore, value, stage_mask });
+        self.shared.pending_writes.push_wait(VulkanQueueWait { semaphore, value, stage_mask });
     }
 
     /// Alias matching the unified Vulkan interop API.
@@ -74,14 +82,7 @@ impl VulkanQueue {
     }
 
     pub fn write_buffer(&self, buffer: &VulkanBuffer, offset: u64, data: &[u8]) -> Result<u64, VulkanError> {
-        check_same_device(&self.shared, &buffer.inner.shared)?;
-        if data.is_empty() { return Ok(self.shared.sync.last_submitted_serial()); }
-        let (uref, mut slice) = self.alloc_upload_slice(data.len() as u64, 4)?;
-        slice.copy_from_slice(data);
-        slice.flush()?;
-        let mut enc = VulkanCommandEncoder::new(&self.shared)?;
-        enc.copy_upload_to_buffer(&uref, buffer, offset, uref.size)?;
-        self.submit_one(enc.finish()?)
+        pending_writes::write_buffer(&self.shared, self.pending(), buffer, offset, data)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -89,14 +90,9 @@ impl VulkanQueue {
         &self, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, data: &[u8],
         bytes_per_row: u32, rows_per_image: u32, extent: Extent3d,
     ) -> Result<u64, VulkanError> {
-        check_same_device(&self.shared, &dst.inner.shared)?;
-        if data.is_empty() { return Ok(self.shared.sync.last_submitted_serial()); }
-        let (uref, mut slice) = self.alloc_upload_slice(data.len() as u64, 16)?;
-        slice.copy_from_slice(data);
-        slice.flush()?;
-        let mut enc = VulkanCommandEncoder::new(&self.shared)?;
-        enc.copy_upload_to_texture(&uref, bytes_per_row, rows_per_image, dst, mip_level, origin, extent)?;
-        self.submit_one(enc.finish()?)
+        pending_writes::write_texture(
+            &self.shared, self.pending(), dst, mip_level, origin, data, bytes_per_row, rows_per_image, extent,
+        )
     }
 
     /// Atomically submits `command_buffers` with cross-device validation (P0-5), mapped-buffer
@@ -163,144 +159,164 @@ impl VulkanQueue {
         surface_targets: &mut [&mut VulkanSurfaceTexture],
         signal_present: bool,
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
-        if self.shared.is_lost() || self.shared.error_hub.is_destroyed_or_lost() {
-            return (Err(VulkanError::DeviceLost), fail_cbs(command_buffers));
-        }
-        let same_device = command_buffers.iter().try_for_each(|cb| {
-            check_same_device(&self.shared, &cb.shared)?;
-            cb.uses
-                .deferred_maps
-                .iter()
-                .try_for_each(|(buf, _, _, _)| check_same_device(&self.shared, &buf.inner.shared))
-        });
-        if let Err(err) = same_device {
-            return (Err(err), fail_cbs(command_buffers));
-        }
+        let (res, callbacks) = submit_shared(
+            &self.shared, self.pending(), command_buffers, surface_targets, signal_present, false,
+        );
+        (res.map(|opt| opt.unwrap_or_else(|| self.shared.sync.last_submitted_serial())), callbacks)
+    }
 
-        // Declared before `submit_guard` so Rust's LIFO drop order releases `submit_lock` strictly
-        // before dropping any encoder, preamble, `init_cb`, `pending_inits`, `retained`, or
-        // `extra_slabs` (including on early `Err` returns and panic unwinds). Callers own and drop
-        // `command_buffers` after `submit_inner` returns (also strictly outside `submit_lock`).
-        let mut pending_inits: SmallBuf<Arc<VulkanTextureInner>, INLINE_SUBMIT_SCRATCH> =
-            SmallBuf::new();
-        let mut init_encoder: Option<VulkanCommandEncoder> = None;
-        let mut init_cb: Option<VulkanCommandBuffer> = None;
-        let mut preambles: SmallBuf<Option<VulkanCommandBuffer>, INLINE_SUBMIT_SCRATCH> =
-            SmallBuf::new();
-        let mut deferred_encoders: SmallBuf<VulkanCommandEncoder, INLINE_SUBMIT_SCRATCH> =
-            SmallBuf::new();
-        let mut retained: SmallBuf<RetainedObject, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
-        let mut extra_slabs: SmallBuf<Arc<UploadSlab>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
-        let submit_guard = lock_unpoison(&self.shared.submit_lock);
+    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + Sync + 'static) {
+        pending_writes::on_submitted_work_done(&self.shared, self.pending(), callback);
+    }
+}
 
-        // P0-2: reject submission if ANY referenced buffer (direct or via bind group) is mapped/pending.
-        let has_mapped = command_buffers.iter().any(|cb| {
-            cb.uses.buffers.iter().any(|b| b.inner.is_mapped_or_pending())
-                || cb.uses.bind_groups.iter().any(|bg| {
-                    bg.inner.bound_buffers.iter().any(|b| b.inner.is_mapped_or_pending())
-                })
-        });
-        if has_mapped {
-            drop(submit_guard);
-            return (Err(VulkanError::BufferMapped), fail_cbs(command_buffers));
+pub(super) fn submit_shared(
+    shared: &Arc<VulkanDeviceShared>,
+    pending_writes: &PendingWrites,
+    command_buffers: &mut [VulkanCommandBuffer],
+    surface_targets: &mut [&mut VulkanSurfaceTexture],
+    signal_present: bool,
+    only_if_pending: bool,
+) -> (Result<Option<u64>, VulkanError>, DeferredCallbacks) {
+    if pending_writes::is_device_lost(shared) {
+        let mut callbacks = fail_cbs(command_buffers);
+        if shared.pending_writes.has_pending() {
+            pending_writes::extend_callbacks(&mut callbacks, pending_writes.discard(shared));
         }
+        return (Err(VulkanError::DeviceLost), callbacks);
+    }
+    let same_device = command_buffers.iter().try_for_each(|cb| {
+        check_same_device(shared, &cb.shared)?;
+        cb.uses
+            .deferred_maps
+            .iter()
+            .try_for_each(|(buf, _, _, _)| check_same_device(shared, &buf.inner.shared))
+    });
+    if let Err(err) = same_device {
+        return (Err(err), fail_cbs(command_buffers));
+    }
 
-        {
-            let mut guard = lock_unpoison(&self.shared.pending_init_textures);
-            if !guard.is_empty() {
-                pending_inits.extend(guard.drain(..).filter_map(|w| w.upgrade()));
-            }
+    // Declared before `submit_guard` so Rust's LIFO drop order releases `submit_lock` strictly
+    // before dropping any encoder, preamble, `init_cb`, `pending_cb`, `pending_inits`,
+    // `retained`, or `extra_slabs` (including on early `Err` returns and panic unwinds). Callers
+    // drop `command_buffers` after `submit_shared` returns (also strictly outside `submit_lock`).
+    let mut pending_inits: SmallBuf<Arc<VulkanTextureInner>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
+    let (mut init_encoder, mut init_cb): (Option<VulkanCommandEncoder>, Option<VulkanCommandBuffer>) = (None, None);
+    let (mut pending_enc, mut pending_cb): (Option<VulkanCommandEncoder>, Option<VulkanCommandBuffer>) = (None, None);
+    let (mut discarded_pending, mut pending_work_done): (Option<PendingSlot>, Vec<WorkDoneCallback>) = (None, Vec::new());
+    let mut preambles: SmallBuf<Option<VulkanCommandBuffer>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
+    let mut deferred_encoders: SmallBuf<VulkanCommandEncoder, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
+    let mut retained: SmallBuf<RetainedObject, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
+    let mut extra_slabs: SmallBuf<Arc<UploadSlab>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
+    let submit_guard = lock_unpoison(&shared.submit_lock);
+
+    if pending_writes::is_device_lost(shared) {
+        let (slot, done) = pending_writes::take_discard_locked(shared, pending_writes);
+        (discarded_pending, pending_work_done) = (slot, done);
+        drop((submit_guard, discarded_pending));
+        return (Err(VulkanError::DeviceLost), fail_with_work_done(command_buffers, pending_work_done));
+    }
+    // P0-2: reject submission if ANY referenced buffer (direct or via bind group) is mapped/pending.
+    // Checked before taking `pending_writes` so a rejected user CB leaves staged writes intact.
+    let has_mapped = command_buffers.iter().any(|cb| {
+        cb.uses.buffers.iter().any(|b| b.inner.is_mapped_or_pending())
+            || cb.uses.bind_groups.iter().any(|bg| {
+                bg.inner.bound_buffers.iter().any(|b| b.inner.is_mapped_or_pending())
+            })
+    });
+    if has_mapped {
+        drop(submit_guard);
+        return (Err(VulkanError::BufferMapped), fail_cbs(command_buffers));
+    }
+
+    let mut pending_guard = ClearPendingSerialGuard::disarmed(&shared.pending_writes);
+    let pending_reserved = match pending_writes::take_and_finish_pending(
+        shared, pending_writes, &mut pending_enc, &mut pending_cb, &mut pending_work_done, &mut pending_guard,
+    ) {
+        Ok(reserved) => reserved,
+        Err(err) => {
+            drop((pending_guard, submit_guard));
+            return (Err(err), fail_with_work_done(command_buffers, pending_work_done));
         }
-        let has_image_transitions =
-            command_buffers.iter().any(|cb| !cb.uses.image_transitions.is_empty());
-        let skipped_inits = if !pending_inits.is_empty() && has_image_transitions {
-            pending_init::collect_skipped_pending_inits(
-                pending_inits.iter().map(|t| Arc::as_ptr(t).addr()),
-                command_buffers.iter().map(|cb| {
-                    (
-                        cb.uses.has_raw_vk_cmd(),
-                        cb.uses.image_transitions.iter().map(|tr| InitTouch {
-                            tex_key: Arc::as_ptr(&tr.texture.inner).addr(),
-                            first_use_full_overwrite: tr.first_use_full_overwrite,
-                        }),
-                    )
-                }),
-            )
-        } else {
-            SkippedPendingInits::empty()
-        };
-        let needs_init_cb = !pending_inits.is_empty()
-            && (skipped_inits.is_empty()
-                || pending_inits
-                    .iter()
-                    .any(|t| !skipped_inits.contains(Arc::as_ptr(t).addr())));
+    };
+    if only_if_pending && pending_cb.is_none() {
+        drop((pending_guard, submit_guard));
+        return (Ok(None), SmallBuf::new());
+    }
+
+    {
+        let mut guard = lock_unpoison(&shared.pending_init_textures);
+        if !guard.is_empty() {
+            pending_inits.extend(guard.drain(..).filter_map(|w| w.upgrade()));
+        }
+    }
+    let pending_offset = usize::from(pending_cb.is_some());
+    let has_image_transitions = pending_cb.as_ref().is_some_and(|cb| !cb.uses.image_transitions.is_empty())
+        || command_buffers.iter().any(|cb| !cb.uses.image_transitions.is_empty());
+    let skipped_inits = if !pending_inits.is_empty() && has_image_transitions {
+        pending_init::collect_skipped_pending_inits(
+            pending_inits.iter().map(|t| Arc::as_ptr(t).addr()),
+            pending_cb.iter().chain(command_buffers.iter()).map(|cb| {
+                (
+                    cb.uses.has_raw_vk_cmd(),
+                    cb.uses.image_transitions.iter().map(|tr| InitTouch {
+                        tex_key: Arc::as_ptr(&tr.texture.inner).addr(),
+                        first_use_full_overwrite: tr.first_use_full_overwrite,
+                    }),
+                )
+            }),
+        )
+    } else {
+        SkippedPendingInits::empty()
+    };
+    let needs_init_cb = !pending_inits.is_empty()
+        && (skipped_inits.is_empty()
+            || pending_inits.iter().any(|t| !skipped_inits.contains(Arc::as_ptr(t).addr())));
+    // P1-1: build optional lazy-init CB, interleaved per-CB layout fixup preambles, and sync signal.
+    let prepared = (|| {
         if needs_init_cb {
-            match build_pending_texture_init_cb(
-                &self.shared,
-                &pending_inits,
-                &skipped_inits,
-                &mut init_encoder,
-            ) {
-                Ok(cb) => init_cb = Some(cb),
-                Err(err) => {
-                    restore_pending_inits(&self.shared, &pending_inits);
-                    drop(submit_guard);
-                    return (Err(err), fail_cbs(command_buffers));
-                }
-            }
+            init_cb = Some(build_pending_texture_init_cb(shared, &pending_inits, &skipped_inits, &mut init_encoder)?);
         }
-
-        // P1-1: build per-CB interleaved preamble fixups reconciling both pre-submit global state
-        // and intra-batch transitions across command buffers. Skip when no command buffer records
-        // transitions so `preambles` stays empty without invoking `build_interleaved_layout_fixups`.
         if has_image_transitions {
-            if let Err(err) = fixup::build_interleaved_layout_fixups(
-                &self.shared,
-                command_buffers,
-                &skipped_inits,
-                &mut preambles,
-                &mut deferred_encoders,
-            ) {
-                restore_pending_inits(&self.shared, &pending_inits);
-                drop(submit_guard);
-                return (Err(err), fail_cbs(command_buffers));
-            }
+            fixup::build_interleaved_layout_fixups(
+                shared, pending_cb.as_ref(), command_buffers, &skipped_inits, &mut preambles, &mut deferred_encoders,
+            )?;
         }
-        let (serial, signal) = match self.shared.sync.prepare_submit(&self.shared.raw) {
-            Ok(pair) => pair,
-            Err(err) => {
-                restore_pending_inits(&self.shared, &pending_inits);
-                drop(submit_guard);
-                return (Err(err), fail_cbs(command_buffers));
-            }
-        };
-
-        let preamble_count = preambles.iter().filter(|p| p.is_some()).count();
-        let mut raw_cbs: SmallVec<vk::CommandBuffer, INLINE_SUBMIT_SCRATCH> =
-            SmallVec::with_capacity(
-                command_buffers.len() + preamble_count + usize::from(init_cb.is_some()),
+        shared.sync.prepare_submit(&shared.raw)
+    })();
+    let (serial, signal) = match prepared {
+        Ok(pair) => pair,
+        Err(err) => {
+            restore_pending_inits(shared, &pending_inits);
+            pending_writes::restore_pending_on_err(
+                shared, pending_writes, &mut pending_cb, &mut pending_work_done, &mut pending_guard, pending_reserved, &err,
             );
-        if let Some(ref mut icb) = init_cb {
-            raw_cbs.push(icb.raw);
-            extra_slabs.extend(icb.uses.upload_slabs.iter().cloned());
-            if let Some(pool) = icb.pool.take() {
-                retained.push(RetainedObject::CommandPool(pool));
-            }
+            drop((pending_guard, submit_guard));
+            return (Err(err), fail_with_work_done(command_buffers, pending_work_done));
         }
-        for (idx, cb) in command_buffers.iter_mut().enumerate() {
-            if let Some(pre) = preambles.get_mut(idx).and_then(Option::as_mut) {
-                raw_cbs.push(pre.raw);
-                if let Some(pool) = pre.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
-            }
-            raw_cbs.push(cb.raw);
-            extra_slabs.extend(cb.uses.upload_slabs.iter().cloned());
-            if let Some(pool) = cb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
-        }
-        for slab in self.shared.upload_ring.seal_pending_pins_iter(&extra_slabs) {
-            retained.push(RetainedObject::UploadSlabPin(slab));
-        }
+    };
 
-        let staged_waits = core::mem::take(&mut *lock_unpoison(&self.pending_waits));
+    let preamble_count = preambles.iter().filter(|p| p.is_some()).count();
+    let mut raw_cbs: SmallVec<vk::CommandBuffer, INLINE_SUBMIT_SCRATCH> = SmallVec::with_capacity(
+        command_buffers.len() + pending_offset + preamble_count + usize::from(init_cb.is_some()),
+    );
+    if let Some(ref mut icb) = init_cb {
+        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, None, icb, true);
+    }
+    if let Some(ref mut pcb) = pending_cb {
+        // Keep `pcb.pool` attached until `vkQueueSubmit` succeeds so recoverable failures can restore it intact.
+        let pre = preambles.get_mut(0).and_then(Option::as_mut);
+        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, pre, pcb, false);
+    }
+    for (idx, cb) in command_buffers.iter_mut().enumerate() {
+        let pre = preambles.get_mut(idx + pending_offset).and_then(Option::as_mut);
+        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, pre, cb, true);
+    }
+    for slab in shared.upload_ring.seal_pending_pins_iter(&extra_slabs) {
+        retained.push(RetainedObject::UploadSlabPin(slab));
+    }
+
+    let staged_waits = shared.pending_writes.take_waits();
         let wait_cap = staged_waits.len() + surface_targets.len().saturating_mul(2);
         let mut wait_sems: SmallVec<vk::Semaphore, INLINE_SUBMIT_SCRATCH> =
             SmallVec::with_capacity(wait_cap);
@@ -367,93 +383,109 @@ impl VulkanQueue {
             unsafe { vk::push_next(&mut submit_info, &mut tl_info) };
         }
 
-        let submit_res = {
-            let _q_guard = lock_unpoison(&self.shared.queue_lock);
-            // SAFETY: serialized by `queue_lock`; all handles are live and verified on this device.
-            unsafe { self.shared.raw.queue_submit(self.shared.graphics_queue, &[submit_info], fence) }
-        };
+    let submit_res = {
+        let _q_guard = lock_unpoison(&shared.queue_lock);
+        // SAFETY: serialized by `queue_lock`; all handles are live and verified on this device.
+        unsafe { shared.raw.queue_submit(shared.graphics_queue, &[submit_info], fence) }
+    };
 
-        match submit_res {
-            Ok(()) => {
-                // Commit per-subresource global layouts and stamp `last_used_serial` ONLY on success!
-                if let Some(ref icb) = init_cb {
-                    icb.uses.mark_all_used(serial);
+    match submit_res {
+        Ok(()) => {
+            // Commit per-subresource global layouts and stamp `last_used_serial` ONLY on success!
+            if let Some(ref icb) = init_cb {
+                icb.uses.mark_all_used(serial);
+            }
+            if let Some(ref mut pcb) = pending_cb {
+                apply_final_image_states(&pcb.uses.image_transitions);
+                pcb.uses.mark_all_used(serial);
+                if let Some(pool) = pcb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
+            }
+            let mut immediate_fail_maps: DeferredCallbacks = SmallBuf::new();
+            let mut has_work_done = false;
+            for cb in command_buffers.iter_mut() {
+                apply_final_image_states(&cb.uses.image_transitions);
+                for op in &cb.uses.query_ops {
+                    match op {
+                        QueryStateOp::Reset { query_set, range } => query_set.apply_reset(range),
+                        QueryStateOp::Write { query_set, index } => query_set.apply_write(*index),
+                    }
                 }
-                let mut immediate_fail_maps: DeferredCallbacks = SmallBuf::new();
-                let mut has_work_done = false;
+                cb.uses.mark_all_used(serial);
+                for (buf, mode, range, callback) in cb.uses.deferred_maps.drain(..) {
+                    match buf.schedule_map_at_locked(serial, mode, range, callback) {
+                        Ok(obj) => retained.push(obj),
+                        Err(fail) => immediate_fail_maps.push(fail),
+                    }
+                }
+                has_work_done |= !cb.uses.work_done.is_empty();
+            }
+            if !pending_work_done.is_empty() || has_work_done {
+                // Drain after every CB's deferred maps so map callbacks fire before work-done, and
+                // fire earlier deferred queue callbacks ahead of newer CB-attached ones.
+                for done in pending_work_done.drain(..) { retained.push(RetainedObject::Callback(done)); }
                 for cb in command_buffers.iter_mut() {
-                    apply_final_image_states(&cb.uses.image_transitions);
-                    for op in &cb.uses.query_ops {
-                        match op {
-                            QueryStateOp::Reset { query_set, range } => query_set.apply_reset(range),
-                            QueryStateOp::Write { query_set, index } => query_set.apply_write(*index),
-                        }
-                    }
-                    cb.uses.mark_all_used(serial);
-                    for (buf, mode, range, callback) in cb.uses.deferred_maps.drain(..) {
-                        match buf.schedule_map_at_locked(serial, mode, range, callback) {
-                            Ok(obj) => retained.push(obj),
-                            Err(fail) => immediate_fail_maps.push(fail),
-                        }
-                    }
-                    has_work_done |= !cb.uses.work_done.is_empty();
+                    for done in cb.uses.work_done.drain(..) { retained.push(RetainedObject::Callback(done)); }
                 }
-                if has_work_done {
-                    // Drain after every CB's deferred maps so map callbacks fire before work-done.
-                    for cb in command_buffers.iter_mut() {
-                        for done in cb.uses.work_done.drain(..) {
-                            retained.push(RetainedObject::Callback(done));
-                        }
-                    }
-                }
-                for target in surface_targets.iter_mut() {
-                    target.record_submit_consumption(serial, signal_present);
-                }
-                self.shared.sync.commit_submit(signal, retained.into_vec());
-                drop(submit_guard);
-                // Drop `extra_slabs`, `deferred_encoders`, `preambles`, `init_cb`,
-                // `init_encoder`, and `pending_inits` strictly outside `submit_lock` so their
-                // `Drop` impls clear retained `EncoderUses` Arcs and return scratch boxes outside
-                // both `submit_lock` and the scratch-pool mutex.
-                drop(extra_slabs);
-                drop(deferred_encoders);
-                drop(preambles);
-                drop(init_cb);
-                drop(init_encoder);
-                drop(pending_inits);
-                (Ok(serial), immediate_fail_maps)
             }
-            Err(err) => {
-                self.shared.sync.rollback_submit(signal);
-                restore_pending_inits(&self.shared, &pending_inits);
-                let mapped = VulkanError::from_vk("vkQueueSubmit", err);
-                let is_lost = matches!(mapped, VulkanError::DeviceLost);
-                if is_lost { self.shared.mark_hardware_lost_locked(); } else { self.shared.record_error(); }
-                // P1-5 & P1-6: release `submit_lock` BEFORE dropping failed resources or running callbacks.
-                drop(submit_guard);
-                for item in retained {
-                    release_retained_one(&self.shared, item);
-                }
-                drop(extra_slabs);
-                drop(deferred_encoders);
-                drop(preambles);
-                drop(init_cb);
-                drop(init_encoder);
-                drop(pending_inits);
-                let mut callbacks = fail_cbs(command_buffers);
-                if is_lost {
-                    let shared = Arc::clone(&self.shared);
-                    callbacks.push(Box::new(move || shared.notify_hardware_lost()));
-                }
-                (Err(mapped), callbacks)
+            for target in surface_targets.iter_mut() {
+                target.record_submit_consumption(serial, signal_present);
             }
+            if pending_reserved != 0 && serial > pending_reserved {
+                shared.pending_writes.record_remap(pending_reserved, serial, shared.sync.last_completed_serial());
+            }
+            shared.sync.commit_submit(signal, retained.into_vec());
+            drop((pending_guard, submit_guard));
+            // Drop all scratch/resource containers strictly outside `submit_lock` and pool locks.
+            drop((extra_slabs, deferred_encoders, preambles, pending_cb, pending_enc, discarded_pending, pending_work_done, init_cb, init_encoder, pending_inits));
+            (Ok(Some(serial)), immediate_fail_maps)
+        }
+        Err(err) => {
+            shared.sync.rollback_submit(signal);
+            restore_pending_inits(shared, &pending_inits);
+            let mapped = VulkanError::from_vk("vkQueueSubmit", err);
+            let is_lost = matches!(mapped, VulkanError::DeviceLost);
+            if is_lost { shared.mark_hardware_lost_locked(); } else { shared.record_error(); }
+            if !is_lost && !pending_writes::is_device_lost(shared) {
+                shared.pending_writes.restore_waits_front(staged_waits);
+            }
+            pending_writes::restore_pending_on_err(
+                shared, pending_writes, &mut pending_cb, &mut pending_work_done, &mut pending_guard, pending_reserved, &mapped,
+            );
+            // P1-5 & P1-6: release `submit_lock` BEFORE dropping failed resources or running callbacks.
+            drop((pending_guard, submit_guard));
+            for item in retained { release_retained_one(shared, item); }
+            drop((extra_slabs, deferred_encoders, preambles, pending_cb, pending_enc, discarded_pending, init_cb, init_encoder, pending_inits));
+            let mut callbacks = fail_with_work_done(command_buffers, pending_work_done);
+            if is_lost {
+                let shared = Arc::clone(shared);
+                callbacks.push(Box::new(move || shared.notify_hardware_lost()));
+            }
+            (Err(mapped), callbacks)
         }
     }
+}
 
-    pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + Sync + 'static) {
-        let serial = self.shared.sync.last_submitted_serial();
-        self.shared.sync.retire_at(&self.shared, serial, RetainedObject::Callback(Box::new(callback)));
+fn push_raw_cb(
+    raw_cbs: &mut SmallVec<vk::CommandBuffer, INLINE_SUBMIT_SCRATCH>,
+    extra_slabs: &mut SmallBuf<Arc<UploadSlab>, INLINE_SUBMIT_SCRATCH>,
+    retained: &mut SmallBuf<RetainedObject, INLINE_SUBMIT_SCRATCH>,
+    preamble: Option<&mut VulkanCommandBuffer>,
+    cb: &mut VulkanCommandBuffer,
+    take_pool: bool,
+) {
+    if let Some(pre) = preamble {
+        raw_cbs.push(pre.raw);
+        if let Some(pool) = pre.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
     }
+    raw_cbs.push(cb.raw);
+    extra_slabs.extend(cb.uses.upload_slabs.iter().cloned());
+    if take_pool { if let Some(pool) = cb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); } }
+}
+
+fn fail_with_work_done(command_buffers: &mut [VulkanCommandBuffer], done: Vec<WorkDoneCallback>) -> DeferredCallbacks {
+    let mut callbacks = fail_cbs(command_buffers);
+    pending_writes::extend_callbacks(&mut callbacks, done);
+    callbacks
 }
 
 fn restore_pending_inits(
@@ -465,7 +497,7 @@ fn restore_pending_inits(
     }
 }
 
-fn run_callbacks(callbacks: DeferredCallbacks) {
+pub(super) fn run_callbacks(callbacks: DeferredCallbacks) {
     for callback in callbacks {
         callback();
     }

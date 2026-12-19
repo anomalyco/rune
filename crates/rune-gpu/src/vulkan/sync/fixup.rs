@@ -346,25 +346,34 @@ fn subresource_to_fixup(tr: &SubresourceTransition) -> FixupTransition {
 /// both alive in the caller's outer scope so partial work drops only after `submit_lock` unlocks.
 pub(crate) fn build_interleaved_layout_fixups(
     shared: &Arc<VulkanDeviceShared>,
+    prefix: Option<&VulkanCommandBuffer>,
     cbs: &[VulkanCommandBuffer],
     skipped_inits: &SkippedPendingInits,
     preambles: &mut SmallBuf<Option<VulkanCommandBuffer>, INLINE_SUBMIT_SCRATCH>,
     deferred_encoders: &mut SmallBuf<VulkanCommandEncoder, INLINE_SUBMIT_SCRATCH>,
 ) -> Result<(), VulkanError> {
     debug_assert!(preambles.is_empty());
-    if cbs.iter().all(|cb| cb.uses.image_transitions.is_empty()) {
-        preambles.extend(core::iter::repeat_with(|| None).take(cbs.len()));
+    let total = usize::from(prefix.is_some()) + cbs.len();
+    if prefix.into_iter().chain(cbs.iter()).all(|cb| cb.uses.image_transitions.is_empty()) {
+        preambles.extend(core::iter::repeat_with(|| None).take(total));
         return Ok(());
     }
 
     let plans = plan_batch_layout_fixups_checked(
-        cbs.iter()
+        prefix
+            .into_iter()
+            .chain(cbs.iter())
             .map(|cb| cb.uses.image_transitions.iter().map(subresource_to_fixup)),
         |cb_idx, tr_idx, tr| {
             if !skipped_inits.is_empty() && skipped_inits.contains(tr.tex_key) {
                 return (ImageAccessState::UNDEFINED, vk::ImageAspectFlags::empty());
             }
-            let inner = &cbs[cb_idx].uses.image_transitions[tr_idx].texture.inner;
+            let cb = match prefix {
+                Some(first) if cb_idx == 0 => first,
+                Some(_) => &cbs[cb_idx - 1],
+                None => &cbs[cb_idx],
+            };
+            let inner = &cb.uses.image_transitions[tr_idx].texture.inner;
             (
                 inner.snapshot_subresource(tr.mip, tr.layer),
                 inner.snapshot_transient_valid_aspects(tr.mip, tr.layer),

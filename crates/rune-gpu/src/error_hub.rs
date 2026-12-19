@@ -278,16 +278,16 @@ impl ErrorHub {
     /// Registers a one-shot callback invoked when the device is lost. If the device has already
     /// transitioned to `Lost`, the callback runs immediately outside the lock.
     pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) {
-        let immediate = {
+        let (replaced, immediate) = {
             let mut state = self.loss.lock().unwrap_or_else(|e| e.into_inner());
             match &mut *state {
                 LossState::Alive { callback } | LossState::PendingDestroy { callback, .. } => {
-                    *callback = Some(cb);
-                    None
+                    (callback.replace(cb), None)
                 }
-                LossState::Lost { reason, message } => Some((*reason, message.clone(), cb)),
+                LossState::Lost { reason, message } => (None, Some((*reason, message.clone(), cb))),
             }
         };
+        drop(replaced);
         if let Some((reason, message, cb)) = immediate {
             cb(reason, message);
         }
