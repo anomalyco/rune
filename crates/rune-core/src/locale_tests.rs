@@ -86,6 +86,45 @@ fn date_field_format_from_locale_matches_cldr_short_numeric_dates() {
 }
 
 #[test]
+fn date_field_format_resolves_un_m49_numeric_regions() {
+    let es = DateFieldFormat::from_locale("es");
+    for tag in ["es-419", "es_419", "ES-419", "es-Latn-419", "es-419-u-ca-gregory", "es_419.UTF-8"] {
+        let fmt = DateFieldFormat::try_from_locale(tag).expect(tag);
+        assert_eq!(fmt, es, "format for {tag}");
+        assert_eq!(fmt.order(), DateOrder::Dmy, "order for {tag}");
+        assert_eq!(fmt.format_ymd(2026, 12, 19), "19/12/2026", "dec19 for {tag}");
+        assert_eq!(fmt.format_ymd(2026, 3, 9), "9/3/2026", "mar9 for {tag}");
+        assert_eq!(fmt.parse_ymd("19/12/2026"), Some((2026, 12, 19)), "parse for {tag}");
+    }
+
+    let en_gb = DateFieldFormat::from_locale("en-GB");
+    for tag in ["en-001", "en-150", "en_001", "en-Latn-001", "EN-150-u-hc-h23"] {
+        let fmt = DateFieldFormat::try_from_locale(tag).expect(tag);
+        assert_eq!(fmt, en_gb, "format for {tag}");
+        assert_eq!(fmt.format_ymd(2026, 3, 9), "09/03/2026", "mar9 for {tag}");
+        assert_eq!(fmt.format_ymd(2026, 12, 19), "19/12/2026", "dec19 for {tag}");
+    }
+
+    assert_eq!(DateFieldFormat::try_from_locale("ar-001"), DateFieldFormat::try_from_locale("ar"));
+    assert_eq!(DateFieldFormat::try_from_locale("fr-150"), DateFieldFormat::try_from_locale("fr"));
+    assert_eq!(DateFieldFormat::try_from_locale("pt-419"), DateFieldFormat::try_from_locale("pt"));
+
+    // Existing alpha-2 regional formats stay unchanged.
+    assert_eq!(DateFieldFormat::from_locale("es-ES").format_ymd(2026, 3, 9), "9/3/2026");
+    assert_eq!(DateFieldFormat::from_locale("es-CO").format_ymd(2026, 3, 9), "09/03/2026");
+    assert_eq!(DateFieldFormat::from_locale("es-MX").format_ymd(2026, 3, 9), "09/03/2026");
+    assert_eq!(DateFieldFormat::from_locale("es-US").format_ymd(2026, 3, 9), "3/9/2026");
+    assert_eq!(DateFieldFormat::from_locale("pt-PT").format_ymd(2026, 3, 9), "09/03/2026");
+    assert_eq!(DateFieldFormat::from_locale("en").format_ymd(2026, 3, 9), "3/9/2026");
+
+    // Undetermined or unknown languages with UN M.49 regions still return None (ISO fallback).
+    for tag in ["und", "und-001", "und-419", "xx-419"] {
+        assert_eq!(DateFieldFormat::try_from_locale(tag), None, "try_from_locale({tag})");
+        assert_eq!(DateFieldFormat::from_locale(tag), DateFieldFormat::iso(), "from_locale({tag})");
+    }
+}
+
+#[test]
 fn date_field_format_builders_bidi_stripping_and_bounds() {
     let custom = DateFieldFormat::custom(DateOrder::Ymd, "年", "月", "日", false, false);
     assert_eq!(custom.format_ymd(2026, 3, 9), "2026年3月9日");
