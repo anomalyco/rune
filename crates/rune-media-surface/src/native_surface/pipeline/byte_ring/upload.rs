@@ -160,7 +160,7 @@ const MAX_DIRECT_PITCH_TEXELS: usize = crate::frame::MAX_FRAME_DIMENSION as usiz
 /// Returns `true` when an unstaged `Queue::write_texture` can read `src_stride` directly without
 /// packing rows into `scratch`.
 #[inline]
-pub(super) fn can_use_direct_pitch(
+pub(in crate::native_surface::pipeline) fn can_use_direct_pitch(
     transform: rune_staging::RowTransform,
     height: usize,
     src_stride: usize,
