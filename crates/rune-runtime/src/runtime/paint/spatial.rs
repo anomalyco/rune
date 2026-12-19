@@ -27,7 +27,7 @@ const OPEN_EDGE: f32 = 1e6 - 1.0;
 const MAX_FADE_CHAIN_DEPTH: u8 = 4;
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+rune_core::tls::thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 
 /// Overrides [`spatial_nodes_enabled`] on the current thread for tests, returning the prior value.
 #[cfg(any(test, feature = "test-helpers"))]
