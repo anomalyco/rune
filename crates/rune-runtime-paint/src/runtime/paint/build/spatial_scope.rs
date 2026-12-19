@@ -92,8 +92,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             for sid in 1..self.paint.spatial.entries.len() {
                 let e = self.paint.spatial.entries[sid];
                 if !e.is_sticky && is_ancestor(&self.tree.nodes, node_parent, e.node_idx) {
-                    if !self.paint.spatial.spilled_nodes.contains(&e.node_id) {
-                        self.paint.spatial.spilled_nodes.push(e.node_id);
+                    if self.paint.spatial.record_spilled(e.node_id) {
                         self.paint.spatial.needs_retry = true;
                     }
                     spilled = true;
@@ -413,6 +412,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         } else {
             try_commit_spatial_rigid_scroll(self, len, s, vp, &next_offsets, (&next_fade_sids, &next_fades, next_fade_len))
         };
+        // On failure, `build.rs:48` immediately calls `begin_pass(false, ...)` and discards the
+        // mutated `offset_pt`/`rigid_corr_px`/`fade`/`nodes` while `prev_scopes` keys stay untouched.
         if !committed { return false; }
         if self.paint.spatial.content_hash() != prev_hash {
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);

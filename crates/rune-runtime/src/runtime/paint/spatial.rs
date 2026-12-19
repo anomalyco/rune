@@ -25,6 +25,8 @@ use crate::runtime::scroll::sticky;
 #[doc(hidden)] pub const SPATIAL_NODES_ENV: &str = "RUNE_SPATIAL_NODES";
 const OPEN_EDGE: f32 = 1e6 - 1.0;
 const MAX_FADE_CHAIN_DEPTH: u8 = 4;
+const SPILL_INITIAL_TTL: u16 = 60;
+const SPILL_MAX_TTL: u16 = 240;
 
 #[cfg(any(test, feature = "test-helpers"))]
 rune_core::tls::thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
@@ -145,13 +147,21 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub cull_local_rect: [f32; 4],
 }
 
+/// Spill cooldown entry suppressing repeated open-and-retry passes across consecutive commits.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)] pub struct SpilledScope {
+    #[doc(hidden)] pub id: NodeId,
+    #[doc(hidden)] pub ttl: u16,
+    #[doc(hidden)] pub backoff: u16,
+}
+
 /// Per-frame CPU spatial hierarchy and flattened GPU/CPU [`SpatialNode`] uniform table.
 #[derive(Default)]
 #[doc(hidden)] pub struct SpatialTree {
     #[doc(hidden)] pub nodes: Vec<SpatialNode>, #[doc(hidden)] pub entries: Vec<SpatialEntry>,
     #[doc(hidden)] pub active_stack: Vec<(usize, u16)>, #[doc(hidden)] pub prev_scopes: Vec<PrevSpatialScope>,
     #[doc(hidden)] pub prev_node_sid: Vec<u16>, #[doc(hidden)] pub cur_node_sid: Vec<u16>,
-    #[doc(hidden)] pub spilled_nodes: Vec<NodeId>, #[doc(hidden)] pub spilled_gen: u64,
+    #[doc(hidden)] pub spilled_nodes: Vec<SpilledScope>, #[doc(hidden)] pub spilled_gen: u64,
     #[doc(hidden)] pub draw_chunks: Vec<DrawChunk>, #[doc(hidden)] pub prev_draw_chunks: Vec<PrevDrawChunk>,
     #[doc(hidden)] pub prev_draw_chunks_scratch: Vec<PrevDrawChunk>,
     #[doc(hidden)] pub draw_chunks_stamp: (u64, u64, u64, usize), #[doc(hidden)] pub next_chunk_rev: u64,
@@ -178,7 +188,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn is_owner_of_top(&self, idx: usize) -> bool { self.active_stack.last().is_some_and(|&(o, _)| o == idx) }
     #[inline(always)] #[doc(hidden)] pub fn current_is_sticky(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.is_sticky) }
     #[inline(always)] #[doc(hidden)] pub fn cur_outline_glide(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.outline_glide) }
-    #[inline(always)] #[doc(hidden)] pub fn is_spilled(&self, id: NodeId) -> bool { self.spilled_nodes.contains(&id) }
+    #[inline(always)] #[doc(hidden)] pub fn is_spilled(&self, id: NodeId) -> bool { self.spilled_nodes.iter().any(|s| s.id == id && s.ttl > 0) }
     #[inline(always)] #[doc(hidden)] pub fn content_hash(&self) -> u64 { if self.nodes.len() > 1 { self.content_hash } else { 0 } }
     #[inline(always)] #[doc(hidden)] pub fn has_soft_fade(&self, sid: u16) -> bool { self.entries.get(usize::from(sid)).is_some_and(|e| e.has_soft_fade) }
     #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { self.prev_node_sid.get(o).copied().unwrap_or(0) }
@@ -258,19 +268,40 @@ impl SpatialTree {
                 }));
                 swap(&mut self.prev_node_sid, &mut self.cur_node_sid);
             } else { self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); }
-            if self.spilled_gen != nodes_gen { self.spilled_nodes.clear(); self.spilled_gen = nodes_gen; }
+            if self.spilled_gen != nodes_gen {
+                self.spilled_gen = nodes_gen;
+                self.spilled_nodes.retain_mut(|s| {
+                    if s.ttl == 0 { return false; }
+                    s.ttl -= 1;
+                    true
+                });
+            }
         }
         self.cur_node_sid.clear(); self.nodes.clear(); self.entries.clear(); self.active_stack.clear(); self.scratch.clear();
         self.clear_draw_chunks(false);
         (self.frame_vp, self.frame_enabled, self.needs_retry, self.pure_scroll_stamp, self.content_hash) = (vp, allow, false, None, 0);
     }
 
+    /// Records scrollport `id` as spilled (doubling its cooldown on immediate re-spill after a
+    /// re-probe). Returns `true` when `id` newly enters an active spill cooldown.
+    #[inline] #[doc(hidden)] pub fn record_spilled(&mut self, id: NodeId) -> bool {
+        if let Some(s) = self.spilled_nodes.iter_mut().find(|s| s.id == id) {
+            if s.ttl > 0 { return false; }
+            s.backoff = s.backoff.saturating_mul(2).clamp(SPILL_INITIAL_TTL, SPILL_MAX_TTL);
+            s.ttl = s.backoff;
+            return true;
+        }
+        self.spilled_nodes.push(SpilledScope { id, ttl: SPILL_INITIAL_TTL, backoff: SPILL_INITIAL_TTL });
+        true
+    }
+
     /// Records every currently open scrollport in `spilled_nodes` and requests a retry pass.
     #[doc(hidden)] pub fn mark_active_spilled(&mut self) {
         let mut added = false;
-        for &(_, sid) in &self.active_stack {
-            if let Some(e) = self.entries.get(usize::from(sid)) && !e.is_sticky && !self.spilled_nodes.contains(&e.node_id) {
-                self.spilled_nodes.push(e.node_id);
+        for idx in 0..self.active_stack.len() {
+            let sid = usize::from(self.active_stack[idx].1);
+            let node_id = self.entries.get(sid).filter(|e| !e.is_sticky).map(|e| e.node_id);
+            if let Some(id) = node_id && self.record_spilled(id) {
                 added = true;
             }
         }
