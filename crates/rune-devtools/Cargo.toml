@@ -32,7 +32,6 @@ devtools = [
     "rune-host/devtools",
 ]
 frame-profile = [
-    "tooling",
     "rune-el/frame-profile",
     "rune-runtime/frame-profile",
     "rune-runtime-paint/frame-profile",

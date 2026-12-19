@@ -3,7 +3,7 @@
 where the main thread's time goes.
 
   run      Runs an app's scenarios from a JSON config, alternating their order across runs,
-           with RUNE_FRAME_LOG set (build the app with rune/frame-profile). `--sample` adds one
+           with RUNE_FRAME_LOG set (build the app with rune/tooling,rune/frame-profile). `--sample` adds one
            extra run per scenario under macOS `sample`, kept apart from the timed runs.
   summary  Reads a run directory: per scenario and window, frame CPU p50/p95/p99/max and frames
            over the 120 Hz budget (median across runs, warmup left out), phase means, memory,
