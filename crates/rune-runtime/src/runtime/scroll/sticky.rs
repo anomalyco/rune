@@ -41,7 +41,7 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
     /// Strictly clamped (`y_min <=/< y <=/< y_max`): `dy(y) = y - y_stick` cancels `-y` exactly,
     /// keeping the entire subtree 100% stationary in screen space (with any `stuck_shadow`
     /// saturated past `SHADOW_RAMP`).
-    Clamped { y_min: f64, min_inclusive: bool, y_max: f64, max_inclusive: bool },
+    Clamped { y_stick: f64, y_min: f64, min_inclusive: bool, y_max: f64, max_inclusive: bool },
     /// Actively clamped on a boundary pixel, inside `SHADOW_RAMP`, nested (`depth > 0`), or under
     /// an intermediate clipping ancestor; fails closed while preserving same-gesture re-arm.
     ClampedBoundary,
@@ -747,7 +747,7 @@ impl RuntimeCore {
             )
         };
         if lo_ok && hi_ok && (y_min < y_max || (y_min == y_max && min_inclusive && max_inclusive)) {
-            Ok(StickyTopPhase::Clamped { y_min, min_inclusive, y_max, max_inclusive })
+            Ok(StickyTopPhase::Clamped { y_stick, y_min, min_inclusive, y_max, max_inclusive })
         } else {
             Ok(StickyTopPhase::ClampedBoundary)
         }

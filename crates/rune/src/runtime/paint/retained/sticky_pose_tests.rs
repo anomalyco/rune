@@ -824,15 +824,97 @@ fn sticky_top_pose_only_syncs_stuck_state_and_reveal_cover() {
         (info.stuck, info.stuck_xy)
     };
     assert_eq!(hdr_stuck(&rt), (0.0, [0.0, 0.0]));
+    assert!(!rt.core().scroll.sticky_nodes.painted.contains(&hdr_idx));
     assert_eq!(rt.core().stuck_cover(&sc_path, None, "row-10"), Some(0.0));
 
-    for (dy, exp_stuck, exp_cover) in [(-90.0f32, 90.0f32, 30.0f64), (90.0, 0.0, 0.0), (-50.0, 50.0, 30.0)] {
+    for (dy, exp_stuck, exp_cover) in [
+        (-90.0f32, 90.0f32, 30.0f64),
+        (90.0, 0.0, 0.0),
+        (-50.0, 50.0, 30.0),
+    ] {
         wheel_y(&mut rt, dy, GesturePhase::Moved);
         let _ = rt.present_step_pose_headless([240, 240]).expect("PoseOnly step must succeed");
         let (stuck, stuck_xy) = hdr_stuck(&rt);
         assert!((stuck - exp_stuck).abs() < 1e-3, "expected stuck={exp_stuck}, got {stuck}");
         assert!((stuck_xy[1] - exp_stuck).abs() < 1e-3 && stuck_xy[0] == 0.0);
+        assert_eq!(
+            rt.core().scroll.sticky_nodes.painted.iter().filter(|&&i| i == hdr_idx).count(),
+            usize::from(exp_stuck > 0.0),
+        );
         assert_eq!(rt.core().stuck_cover(&sc_path, None, "row-10"), Some(exp_cover));
     }
-    assert_eq!(rt.core().scroll.sticky_nodes.painted.iter().filter(|&&i| i == hdr_idx).count(), 1);
+
+    // Fractional capture (logical 90.25 pt with snapped 90.0 pt base_scroll_offset.y) must leave
+    // zero residual stuck shift and drop the header from sticky_nodes.painted on return to 0.0,
+    // then re-add it when scrolling > 0 again.
+    let mut frac = Runtime::new((), view, (240.0, 240.0), Env::new(true, 1.0));
+    settle(&mut frac);
+    wheel_y(&mut frac, -90.25, GesturePhase::Began);
+    settle(&mut frac);
+    let frac_content =
+        frac.present_layer_content(RetainedLayerId(1)).expect("fractional capture must succeed");
+    assert_eq!(frac_content.base_scroll_offset.y, 90.0);
+    assert_eq!(frac_content.stationary_targets.y_stick(0), 0.0);
+    let frac_sc_path = frac
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("scroll"))
+        .unwrap()
+        .path
+        .clone();
+    let frac_hdr_idx =
+        frac.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    assert_eq!(hdr_stuck(&frac), (90.25, [0.0, 90.25]));
+    assert!(frac.core().scroll.sticky_nodes.painted.contains(&frac_hdr_idx));
+    let _ = frac
+        .present_arm_pose_headless([240, 240])
+        .expect("flush-top header captured at 90.25 must arm PoseOnly");
+
+    wheel_y(&mut frac, 90.25, GesturePhase::Moved);
+    let _ = frac
+        .present_step_pose_headless([240, 240])
+        .expect("PoseOnly return to y=0.0 must succeed");
+    assert_eq!(hdr_stuck(&frac), (0.0, [0.0, 0.0]));
+    assert!(!frac.core().scroll.sticky_nodes.painted.contains(&frac_hdr_idx));
+    assert_eq!(frac.core().stuck_cover(&frac_sc_path, None, "row-10"), Some(0.0));
+
+    wheel_y(&mut frac, -40.0, GesturePhase::Moved);
+    let _ = frac
+        .present_step_pose_headless([240, 240])
+        .expect("PoseOnly re-scroll past 0.0 must succeed");
+    assert_eq!(hdr_stuck(&frac), (40.0, [0.0, 40.0]));
+    assert_eq!(
+        frac.core().scroll.sticky_nodes.painted.iter().filter(|&&i| i == frac_hdr_idx).count(),
+        1,
+    );
+    assert_eq!(frac.core().stuck_cover(&frac_sc_path, None, "row-10"), Some(30.0));
+
+    // Non-flush-top header (y_stick = 90.0) captured at logical 120.25 pt (snapped 120.0 pt) must
+    // compute exact (sample.snapped_scroll_offset.y - 90.0) without carrying the 0.25 pt residual.
+    let mut non_flush = Runtime::new(
+        StickyState { views: Rc::new(Cell::new(0)), mode: StickyMode::Plain },
+        sticky_view,
+        (240.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut non_flush);
+    wheel_y(&mut non_flush, -120.25, GesturePhase::Began);
+    settle(&mut non_flush);
+    let nf_content = non_flush
+        .present_layer_content(RetainedLayerId(1))
+        .expect("non-flush fractional capture must succeed");
+    assert_eq!(nf_content.base_scroll_offset.y, 120.0);
+    assert_eq!(nf_content.stationary_targets.y_stick(0), 90.0);
+    let _ = non_flush
+        .present_arm_pose_headless([240, 190])
+        .expect("non-flush clamped header at 120.25 must arm PoseOnly");
+    wheel_y(&mut non_flush, -30.0, GesturePhase::Moved);
+    let _ = non_flush
+        .present_step_pose_headless([240, 190])
+        .expect("non-flush PoseOnly step must succeed");
+    let nf_hdr =
+        non_flush.elements().into_iter().find(|e| e.key.as_deref() == Some("hdr")).unwrap();
+    assert_eq!((nf_hdr.stuck, nf_hdr.stuck_xy), (60.0, [0.0, 60.0]));
 }

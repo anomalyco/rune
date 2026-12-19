@@ -373,6 +373,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                         min_inclusive,
                         y_max,
                         max_inclusive,
+                        ..
                     }) => {
                         clamped_count += 1;
                         if clamped_count > crate::present::POSE_MAX_STATIONARY_SPANS {

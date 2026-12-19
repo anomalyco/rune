@@ -255,15 +255,38 @@ impl PaintRetainedStationaryCoreExt for RuntimeCore {
         let mut span_count = 0u8;
         let mut targets = StationaryTargetSpans::EMPTY;
         targets.count = cap.stationary.count;
+        let scroll_state = (n > 0)
+            .then(|| self.scroll.scrolls.get(&cap.root_node))
+            .flatten()
+            .map(|st| {
+                let drawn_y =
+                    (!matches!(st.drawn, crate::runtime::PixelHold::Unseen)).then(|| st.drawn.y());
+                (st.offset, drawn_y)
+            });
         for k in 0..n {
-            let Some(node) = self.tree.nodes.get(cap.stationary.nodes[k]) else {
+            let node_idx = cap.stationary.nodes[k];
+            let Some(node) = self.tree.nodes.get(node_idx) else {
                 cap.has_pose_blocking_descendants = true;
                 return ([[0; 2]; POSE_MAX_STATIONARY_SPANS], 0, StationaryTargetSpans::EMPTY);
             };
             targets.nodes[k] = node.id;
-            let base_stuck = self.scroll.stuck.get(cap.stationary.nodes[k]).map_or(0.0, |s| s[1]);
-            targets.base_stuck_y_bits[k] =
-                if base_stuck == 0.0 || !base_stuck.is_finite() { 0 } else { base_stuck.to_bits() };
+            let y_stick = scroll_state
+                .and_then(|(offset, drawn_y)| {
+                    if let Ok(StickyTopPhase::Clamped { y_stick, .. }) =
+                        self.sticky_top_phase_for_node(cap.node_index, node_idx, offset, drawn_y)
+                    {
+                        Some(y_stick as f32)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let drawn_y = scroll_state.map_or(0.0, |(offset, d)| d.unwrap_or(offset));
+                    let base_stuck = self.scroll.stuck.get(node_idx).map_or(0.0, |s| s[1]);
+                    (drawn_y - f64::from(base_stuck)) as f32
+                });
+            targets.y_stick_bits[k] =
+                if y_stick == 0.0 || !y_stick.is_finite() { 0 } else { y_stick.to_bits() };
             targets.wheel[k] = cap.stationary.wheel_spans[k];
             targets.help[k] = cap.stationary.help_spans[k];
             targets.overlay[k] = cap.stationary.overlay_spans[k];
@@ -379,12 +402,13 @@ impl PaintRetainedStationaryCoreExt for RuntimeCore {
         true
     }
 
-    /// Synchronizes `self.scroll.stuck` (and `self.scroll.sticky_nodes`) for strictly-clamped
-    /// stationary `.sticky_top` headers inside active retained layers against `frame`. While
-    /// strictly clamped, `dy(y) = y - y_stick`, so updating from each header's capture-time
-    /// `base_stuck_y` plus `sample.snapped_scroll_offset.y - content.base_scroll_offset.y`
-    /// avoids drift and keeps `ElementInfo.stuck` and reveal occlusion (`stuck_cover_for`)
-    /// accurate during `PoseOnly` scrolling (including flush-top headers captured at `y == 0.0`).
+    /// Synchronizes `self.scroll.stuck` (and `self.scroll.sticky_nodes.painted`) for
+    /// strictly-clamped stationary `.sticky_top` headers inside active retained layers against
+    /// `frame`. While strictly clamped, `dy(y) = (y - y_stick).max(0.0)` evaluates directly from
+    /// each header's exact `y_stick` instead of mixing the unsnapped capture-time sticky shift
+    /// with the pixel-snapped `content.base_scroll_offset.y`, keeping `ElementInfo.stuck` and
+    /// reveal occlusion (`stuck_cover_for`) exact during `PoseOnly` scrolling (including
+    /// fractional captures returning to `y == 0.0`).
     fn sync_captured_stationary_stuck_for_frame(&mut self, frame: &PresentedFrame) {
         if !super::latch::used()
             || !self.tree.has_sticky
@@ -403,8 +427,8 @@ impl PaintRetainedStationaryCoreExt for RuntimeCore {
             let Some(sample) = frame.layer(content.layer_id) else {
                 continue;
             };
-            let delta_y = sample.snapped_scroll_offset.y - content.base_scroll_offset.y;
-            if !delta_y.is_finite() {
+            let scroll_y = sample.snapped_scroll_offset.y;
+            if !scroll_y.is_finite() {
                 continue;
             }
             for k in 0..n {
@@ -415,11 +439,15 @@ impl PaintRetainedStationaryCoreExt for RuntimeCore {
                 let Some(slot) = self.scroll.stuck.get_mut(idx) else {
                     continue;
                 };
-                let prev = slot[1];
-                let next = (content.stationary_targets.base_stuck_y(k) + delta_y).max(0.0);
+                let raw = scroll_y - content.stationary_targets.y_stick(k);
+                let next = if raw.is_finite() && raw > 0.0 { raw } else { 0.0 };
                 slot[1] = next;
-                if next > 0.0 && prev <= 0.0 && !self.scroll.sticky_nodes.painted.contains(&idx) {
-                    self.scroll.sticky_nodes.record_painted(idx);
+                if next > 0.0 {
+                    if !self.scroll.sticky_nodes.painted.contains(&idx) {
+                        self.scroll.sticky_nodes.record_painted(idx);
+                    }
+                } else {
+                    self.scroll.sticky_nodes.painted.retain(|&p| p != idx);
                 }
             }
         }
