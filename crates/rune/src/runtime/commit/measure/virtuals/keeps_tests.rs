@@ -493,7 +493,7 @@ fn nested_virtual_rows_known_heights_all_none_and_unversioned_keys_invalidate() 
                                             |_: &State, j| Cow::Owned(format!("h-{j}")),
                                             |s: &State, j| {
                                                 s.heights_builds.set(s.heights_builds.get() + 1);
-                                                text(format!("H {j}")).h(20.0).font(TextStyle::new(11.0, 400.0))
+                                                text(format!("H {j}")).h(60.0).font(TextStyle::new(11.0, 400.0))
                                             },
                                         )
                                         .virtual_row_heights(|s: &State, _| if *s.use_tall { Some(60.0) } else { None })

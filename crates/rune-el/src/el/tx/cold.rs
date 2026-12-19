@@ -633,15 +633,20 @@ impl TxCold {
             || self.scroll_releases.iter().any(|k| scroll_selector_targets(scroll_path, k))
     }
 
-    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
-    /// can stay zero-commit while still committing any other queued frame work.
-    #[doc(hidden)] pub fn non_reveal_frame_work(&self) -> bool {
+    /// Whether any non-reveal scroll request is queued (failing closed across selector targets).
+    #[doc(hidden)] pub fn non_reveal_scrolls(&self) -> bool {
         !self.scroll_bottom.is_empty()
             || !self.scroll_pages.is_empty()
             || !self.scroll_offsets.is_empty()
             || !self.scroll_flings.is_empty()
             || !self.scroll_stops.is_empty()
             || !self.scroll_releases.is_empty()
+    }
+
+    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
+    /// can stay zero-commit while still committing any other queued frame work.
+    #[doc(hidden)] pub fn non_reveal_frame_work(&self) -> bool {
+        self.non_reveal_scrolls()
             || !self.keep_on_screen.is_empty()
             || !self.text_flights.is_empty()
             || !self.launches.is_empty()

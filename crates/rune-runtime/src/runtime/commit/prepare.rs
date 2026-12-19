@@ -155,6 +155,7 @@ impl RuntimeCore {
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
             nodes: &mut nodes,
+            present_len: 0,
             committing: false,
             spare_nodes: &mut spare_nodes,
             layout: &mut layout,

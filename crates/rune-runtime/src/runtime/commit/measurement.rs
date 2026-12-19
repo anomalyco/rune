@@ -98,6 +98,10 @@ use super::*;
     #[doc(hidden)] pub commits: u64,
     /// The last commit's nodes. A pass that commits drops the text layouts of the ones it keeps.
     #[doc(hidden)] pub nodes: &'a mut [Node],
+    /// Live (non-exiting) leading entries in `nodes` from the last commit, kept separately from
+    /// `memo.present_len` because `measure_view` moves `memo` out via `std::mem::take` during
+    /// `build_root` / `window_tree`.
+    #[doc(hidden)] pub present_len: usize,
     #[doc(hidden)] pub committing: bool,
     #[doc(hidden)] pub spare_nodes: &'a mut Vec<Node>,
     #[doc(hidden)] pub layout: &'a mut LayoutEngine,

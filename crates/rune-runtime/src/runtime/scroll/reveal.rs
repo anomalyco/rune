@@ -539,6 +539,7 @@ impl RuntimeCore {
                 .unwrap_or(0.0);
             Some((parent.path.to_string(), top + origin, height, f64::from(self.node_h(parent)), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
+            if target_node.is_some() { return None; }
             let (v, index) = exact_virtual.map_or_else(|| self.resolve_virtual_row(scope, key), |(lp, rk)| self.commit.virtuals.get(lp).and_then(|v| v.index_of(rk).map(|i| (v, i))))?;
             if v.horizontal { return None; }
             estimated = true;
