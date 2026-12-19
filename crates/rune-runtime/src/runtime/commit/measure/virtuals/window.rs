@@ -71,9 +71,33 @@ impl Measurement<'_> {
         };
         let padding_opt = |p: LengthPercentage| p.resolve_to_option(None).unwrap_or(0.0);
         let list = self.committed_node(path);
+        let is_rtl = flow == crate::el::Flow::Rtl
+            || scroll_ctx.rtl
+            || matches!(
+                el.style.flex_direction(),
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse
+            );
+        let grid_x_pre = scroll_ctx::resolve_grid_x_prelayout(
+            self,
+            el,
+            grid_spec.is_some(),
+            horizontal,
+            has_scroll,
+            is_rtl,
+            scroll_ctx,
+            scroll.x,
+            tx.relayout,
+        );
         let park_env = keeps::park_env(self);
         let restored = keeps::ensure_virtual(self, path, horizontal, park_env);
         let v = self.virtuals.get_mut(path).expect("inserted above");
+        let (prev_pad_l, prev_pad_r) = (v.pad_left, v.pad_right);
+        let (prev_cell_w, prev_col_gap) = (v.grid_cell_w, v.grid_col_gap);
+        let prev_col_range = v.col_range.clone();
+        let prev_col_pad = (v.pad_left_grid.to_bits(), v.pad_right_grid.to_bits());
+        let (prev_col_vp_w, prev_col_left, prev_col_ok) =
+            (v.grid_viewport_w, v.grid_left, v.grid_col_window_ok);
+        let mut col_sx_changed = false;
         let exact_extent = if horizontal { scroll_ctx.exact_w } else { scroll_ctx.exact_h };
         let restored_viewport = (prev_scroll.is_none()
             && exact_extent.is_none()
@@ -147,6 +171,31 @@ impl Measurement<'_> {
             if v.keys.is_empty() {
                 v.grid_cols = cols;
                 v.grid_full_rows = full_rows.clone();
+                v.col_range = 0..cols;
+                v.pad_left_grid = 0.0;
+                v.pad_right_grid = 0.0;
+            }
+            if grid_x_pre.ok {
+                v.grid_col_window_ok = true;
+                col_sx_changed = v.set_grid_scroll_x_path(grid_x_pre.ext_path);
+                if self.pass.trusts_estimates() && !(grid_x_pre.prev_sx_hidden && v.grid_viewport_w > 0.0) {
+                    v.grid_viewport_w = grid_x_pre.meas_w;
+                }
+                if self.pass.trusts_estimates() {
+                    if let (Some(li), Some(sxi)) = (list, grid_x_pre.prev_sx)
+                        && !self.nodes[li].hidden()
+                        && !self.nodes[sxi].hidden()
+                    {
+                        v.grid_left = f64::from(self.nodes[li].target[0] - self.nodes[sxi].target[0]).max(0.0);
+                    } else if list.is_none() {
+                        v.grid_left = 0.0;
+                    }
+                }
+            } else {
+                v.grid_col_window_ok = false;
+                col_sx_changed = v.set_grid_scroll_x_path(None);
+                v.grid_viewport_w = 0.0;
+                v.grid_left = 0.0;
             }
             (cols, full_rows)
         } else {
@@ -166,9 +215,16 @@ impl Measurement<'_> {
             v.grid_fixed_cols = None;
             v.grid_measured_width = None;
             v.grid_avail_w = 0.0;
+            v.grid_col_window_ok = false;
+            v.set_grid_scroll_x_path(None);
+            v.grid_viewport_w = 0.0;
+            v.grid_left = 0.0;
             if v.keys.is_empty() {
                 v.grid_cols = 0;
                 v.grid_full_rows = None;
+                v.col_range = 0..0;
+                v.pad_left_grid = 0.0;
+                v.pad_right_grid = 0.0;
             }
             (0, None)
         };
@@ -216,12 +272,6 @@ impl Measurement<'_> {
         let prev_prefix_version = v.keys_prefix_version;
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
         let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
-        let is_rtl = flow == crate::el::Flow::Rtl
-            || scroll_ctx.rtl
-            || matches!(
-                el.style.flex_direction(),
-                FlexDirection::RowReverse | FlexDirection::ColumnReverse
-            );
         let has_pending_scroll_request = self.scroll_requests.owns(scroll_path)
             || self.scroll_requests.reveals().any(|r| r.viewport == scroll_path)
             || tx.cold().is_some_and(|c| c.scrolls());
@@ -660,7 +710,20 @@ impl Measurement<'_> {
         } else {
             None
         };
-        if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !keep_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
+        let col_geom_changed = grid_spec.is_some()
+            && (prev_col_ok != v.grid_col_window_ok
+                || col_sx_changed
+                || prev_cell_w.to_bits() != v.grid_cell_w.to_bits()
+                || prev_col_gap.to_bits() != v.grid_col_gap.to_bits()
+                || prev_pad_l.to_bits() != v.pad_left.to_bits()
+                || prev_pad_r.to_bits() != v.pad_right.to_bits()
+                || (v.grid_viewport_w - prev_col_vp_w).abs() > 1e-3
+                || (v.grid_left - prev_col_left).abs() > 1e-3);
+        let grid_local_x = grid_x_pre.raw_x - v.grid_left;
+        let grid_needs_col =
+            v.grid_col_window_ok && v.needs_col_window(grid_local_x, v.grid_viewport_w);
+        let held_window = self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !keep_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !col_geom_changed && !grid_needs_col && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned);
+        if held_window {
             v.hold(offset, pinned);
         } else {
             v.select_with(offset, pinned, budget, self.committing);
@@ -675,6 +738,17 @@ impl Measurement<'_> {
                     pinned,
                 );
             }
+        }
+        if v.grid_cols > 0 {
+            if force_all || !v.grid_col_window_ok {
+                v.reset_col_window();
+            } else if held_window && !v.col_range.is_empty() && v.col_range.end <= v.grid_cols {
+                v.sync_grid_col_padding();
+            } else {
+                v.select_cols(grid_local_x, v.grid_viewport_w);
+            }
+        } else {
+            v.reset_col_window();
         }
         if v.keep_mounted_up_to != 0 {
             v.prefix_bootstrap = None;
@@ -729,20 +803,23 @@ impl Measurement<'_> {
             v.anchor = None;
             v.anchor_offset = None;
         }
-        if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_headers.clear(); }
+        if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_headers.clear(); v.reset_col_window(); }
         if let Some(motion) = self.motion { motion.launches().mount_destinations(path, v); }
         // Keys are unique, including any out-of-flow rows.
         for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
             self.virtual_culled.insert(node_path(path, Some(key), 0));
         }
         v.shown = shown;
+        let col_range_changed = v.col_range != prev_col_range
+            || v.pad_left_grid.to_bits() != prev_col_pad.0
+            || v.pad_right_grid.to_bits() != prev_col_pad.1;
         Window {
-            same: same && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed,
+            same: same && !sticky_changed && !grid_cols_changed && !col_range_changed && !heights_changed && !estimates_changed,
             renamed: renamed_children,
             pad_start: v.pad_start() + v.taffy_before(),
             pad_end: v.pad_end() + v.taffy_after(),
             horizontal,
-            grid_columns: grid_spec.map(|gs| (v.grid_cols.max(1), gs.cell_w)),
+            grid_columns: grid_spec.map(|gs| (v.mounted_grid_cols(), gs.cell_w)),
         }
     }
 }

@@ -27,7 +27,7 @@ mod sticky;
 mod undo;
 mod window;
 pub use anchor::ScrollAnchor;
-#[doc(hidden)] pub use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+#[doc(hidden)] pub use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_col_window_style_ok, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub use sections::{GridFullRow, GridRowMap};
 #[doc(hidden)] pub use extent_index::RowExtentIndex;
 pub use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits, norm_f64_bits};
@@ -149,7 +149,24 @@ pub enum VirtualFill {
     #[doc(hidden)] pub grid_row_map: GridRowMap,
     /// Available outer container width (points) used for full-width grid headers on the last pass.
     pub grid_avail_w: f32,
-    /// Cached `Display::Grid` `CompactStyle` keyed by `(base_style, cols, cell_w_bits, pad_start_bits, pad_end_bits)`.
+    /// Mounted column range (`0..grid_cols` when un-windowed, `0..0` before first selection or
+    /// when `grid_cols == 0`). Non-empty strict subset of `0..grid_cols` while 2D column
+    /// windowing is active.
+    pub col_range: Range<usize>,
+    /// Extra leading horizontal padding (points) representing unmounted columns `0..col_range.start`.
+    pub pad_left_grid: f32,
+    /// Extra trailing horizontal padding (points) representing unmounted columns `col_range.end..grid_cols`.
+    pub pad_right_grid: f32,
+    /// Last horizontal viewport/clip width (points) used for 2D column windowing (`0.0` when inactive).
+    #[doc(hidden)] pub grid_viewport_w: f32,
+    /// Horizontal offset (points) of the grid container inside its horizontal scroll/clip viewport.
+    #[doc(hidden)] pub grid_left: f64,
+    /// Enclosing horizontal scroll viewport path when it differs from `scroll_path` (e.g. an inner
+    /// `.scroll_x()` inside an outer `.scroll(..)`); `None` when `scroll_path` itself is used.
+    #[doc(hidden)] pub grid_scroll_x_path: Option<Box<str>>,
+    /// Whether the grid's authored layout style and enclosing viewport permit 2D column windowing.
+    #[doc(hidden)] pub grid_col_window_ok: bool,
+    /// Cached `Display::Grid` `CompactStyle` keyed by `(base_style, cols, cell_w_bits, pad_start_bits, pad_end_bits, pad_x_bits)`.
     #[doc(hidden)] pub grid_style_cache: GridStyleCacheSlot,
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
@@ -264,6 +281,9 @@ pub enum VirtualFill {
 #[derive(Debug, Clone, PartialEq)]
 #[doc(hidden)] pub struct Mounted {
     range: Range<usize>,
+    col_range: Range<usize>,
+    pad_left_grid_bits: u32,
+    pad_right_grid_bits: u32,
     pinned_headers: PinnedHeaders,
     pinned_tops: PinnedSlot<f64>,
     before: f64,
@@ -281,6 +301,9 @@ impl Mounted {
     #[doc(hidden)] pub fn of(v: &VirtualList) -> Self {
         Mounted {
             range: v.range.clone(),
+            col_range: v.col_range.clone(),
+            pad_left_grid_bits: norm_f32_bits(v.pad_left_grid),
+            pad_right_grid_bits: norm_f32_bits(v.pad_right_grid),
             pinned_headers: v.pinned_headers.clone(),
             pinned_tops: v.pinned_headers.map(|&h| f64::from(v.pad_top) + v.item_offset(h)),
             before: v.before_f64,
@@ -292,6 +315,28 @@ impl Mounted {
             horizontal: v.horizontal,
             grid_cols: v.grid_cols,
             grid_full_row_w_bits: norm_f32_bits(v.grid_full_row_width()),
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn matches_col_window(&self, v: &VirtualList) -> bool {
+        self.grid_cols == v.grid_cols
+            && self.col_range == v.col_range
+            && self.pad_left_grid_bits == norm_f32_bits(v.pad_left_grid)
+            && self.pad_right_grid_bits == norm_f32_bits(v.pad_right_grid)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn mounted_grid_cols(&self) -> usize {
+        if self.grid_cols > 1
+            && self.pinned_headers.is_empty()
+            && !self.col_range.is_empty()
+            && self.col_range.end <= self.grid_cols
+            && (self.col_range.start > 0 || self.col_range.end < self.grid_cols)
+        {
+            self.col_range.len()
+        } else {
+            self.grid_cols.max(1)
         }
     }
 }
@@ -319,6 +364,10 @@ const FAST_SCROLL_VEL_VP: f32 = 2.5;
 const INDEXED_EDGE: f32 = 0.35;
 /// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
 const EAGER_EDGE: f32 = 0.25;
+/// Default horizontal overscan (in viewports either side) for 2D column-windowed grids.
+const COL_OVERSCAN: f32 = 0.5;
+/// Default horizontal window-move edge (in viewports either side) for 2D column-windowed grids.
+const COL_EDGE: f32 = 0.25;
 /// How much of an index-built list's overscan, in viewports per side, may be new in one commit
 /// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or while a deferred
 /// overscan fill (pinned or unpinned) is still completing. Rows past it mount over the next
@@ -517,13 +566,17 @@ impl VirtualList {
 
     #[inline]
     #[doc(hidden)] pub fn is_mounted(&self, index: usize) -> bool {
-        self.range.contains(&index) || self.pinned_headers.contains(index)
+        if self.range.contains(&index) {
+            return !self.is_col_windowed() || self.col_range.contains(&(index % self.grid_cols));
+        }
+        self.pinned_headers.contains(index)
     }
 
     /// Every mounted row in document order.
     #[inline]
     #[doc(hidden)] pub fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_headers.with_window(self.range.clone())
+        let cols = if self.is_col_windowed() { self.grid_cols } else { 0 };
+        Self::mounted_indices_of(&self.pinned_headers, self.range.clone(), cols, self.col_range.clone())
     }
 
     #[inline]
@@ -599,9 +652,16 @@ impl VirtualList {
         let cell_w_bits = cell_w.to_bits();
         let pad_start_bits = pad_start.to_bits();
         let pad_end_bits = pad_end.to_bits();
+        let pad_x = (self.pad_left_grid != 0.0 || self.pad_right_grid != 0.0).then(|| {
+            let pl = self.pad_left + self.pad_left_grid;
+            let pr = self.pad_right + self.pad_right_grid;
+            (pl, pr, pl.to_bits(), pr.to_bits())
+        });
+        let pad_x_bits = pad_x.map(|(_, _, l, r)| (l, r));
         if let Some(cache) = self.grid_style_cache.0.as_mut()
             && cache.cols == cols
             && cache.cell_w_bits == cell_w_bits
+            && cache.pad_x_bits.is_some() == pad_x_bits.is_some()
             && cache.base == *style
         {
             if cache.pad_start_bits != pad_start_bits || cache.pad_end_bits != pad_end_bits {
@@ -609,6 +669,13 @@ impl VirtualList {
                 cache.resolved.set_pad_bottom(pad_end);
                 cache.pad_start_bits = pad_start_bits;
                 cache.pad_end_bits = pad_end_bits;
+            }
+            if let Some((pl, pr, pl_bits, pr_bits)) = pad_x
+                && cache.pad_x_bits != Some((pl_bits, pr_bits))
+            {
+                cache.resolved.set_pad_left(pl);
+                cache.resolved.set_pad_right(pr);
+                cache.pad_x_bits = Some((pl_bits, pr_bits));
             }
             *style = cache.resolved.clone();
             return;
@@ -618,12 +685,17 @@ impl VirtualList {
         style.set_grid_columns(&tracks);
         style.set_pad_top(pad_start);
         style.set_pad_bottom(pad_end);
+        if let Some((pl, pr, _, _)) = pad_x {
+            style.set_pad_left(pl);
+            style.set_pad_right(pr);
+        }
         self.grid_style_cache.0 = Some(Box::new(GridStyleCache {
             base,
             cols,
             cell_w_bits,
             pad_start_bits,
             pad_end_bits,
+            pad_x_bits,
             resolved: style.clone(),
         }));
     }
@@ -680,6 +752,7 @@ struct GridStyleCache {
     cell_w_bits: u32,
     pad_start_bits: u32,
     pad_end_bits: u32,
+    pad_x_bits: Option<(u32, u32)>,
     resolved: rune_layout::CompactStyle,
 }
 

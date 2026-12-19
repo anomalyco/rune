@@ -194,7 +194,7 @@ impl RuntimeCore {
         let m_start = v.range.start.max(row_start);
         let m_end = v.range.end.min(row_end.saturating_add(1));
         if m_start < m_end {
-            candidates.extend(m_start..m_end);
+            candidates.extend((m_start..m_end).filter(|&r| v.is_mounted(r)));
         }
         for ph in v.pinned_headers.iter() {
             if ph >= row_start && ph <= row_end {

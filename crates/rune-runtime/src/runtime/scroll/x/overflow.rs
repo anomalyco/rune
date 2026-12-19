@@ -261,16 +261,34 @@ impl RuntimeCore {
                 })
                 .or_else(|| {
                     let (list, index) = self.resolve_virtual_row(scope, key)?;
-                    if !list.horizontal {
-                        return None;
+                    if list.horizontal {
+                        let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
+                        let v = *self.tree.node_index.get(&id)?;
+                        estimated = true;
+                        let left =
+                            list.top + f64::from(list.pad_left) + list.item_offset(index);
+                        let width = f64::from(list.item_extent(index));
+                        Some((v, left, width, f64::from(list.viewport)))
+                    } else if list.is_col_windowed() {
+                        let sx_path = list.grid_scroll_x_path();
+                        if !in_scope(sx_path, scope) {
+                            return None;
+                        }
+                        let id = *self.tree.path_ids.get(sx_path)?;
+                        let v = *self.tree.node_index.get(&id)?;
+                        let view = &self.tree.nodes[v];
+                        if !view.scroll_axes.x() {
+                            return None;
+                        }
+                        estimated = true;
+                        let col = index % list.grid_cols;
+                        let stride_x =
+                            f64::from(list.grid_cell_w) + f64::from(list.grid_col_gap.max(0.0));
+                        let left = list.grid_left + f64::from(list.pad_left) + col as f64 * stride_x;
+                        Some((v, left, f64::from(list.grid_cell_w), f64::from(view.local.w)))
+                    } else {
+                        None
                     }
-                    let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
-                    let v = *self.tree.node_index.get(&id)?;
-                    estimated = true;
-                    let left =
-                        list.top + f64::from(list.pad_left) + list.item_offset(index);
-                    let width = f64::from(list.item_extent(index));
-                    Some((v, left, width, f64::from(list.viewport)))
                 });
             let Some((v, left, width, viewport)) = geometry else {
                 return;

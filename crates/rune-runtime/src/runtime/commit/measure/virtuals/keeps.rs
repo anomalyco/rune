@@ -125,6 +125,9 @@ fn has_offscreen_pin(v: &crate::el::virtual_list::VirtualList) -> bool {
     held: bool,
     passed: bool,
     #[doc(hidden)] pub range: std::ops::Range<usize>,
+    col_range: std::ops::Range<usize>,
+    pad_left_grid: f32,
+    pad_right_grid: f32,
     before: f32,
     after: f32,
     before_f64: f64,
@@ -141,6 +144,9 @@ impl NestedSnapshot {
     fn restore(self, v: &mut crate::el::virtual_list::VirtualList) {
         v.set_passed(self.passed);
         v.range = self.range;
+        v.col_range = self.col_range;
+        v.pad_left_grid = self.pad_left_grid;
+        v.pad_right_grid = self.pad_right_grid;
         v.before = self.before;
         v.after = self.after;
         v.before_f64 = self.before_f64;
@@ -283,6 +289,9 @@ fn is_descendant_path(candidate: &str, ancestor: &str) -> bool {
             held,
             passed: v.passed(),
             range: v.range.clone(),
+            col_range: v.col_range.clone(),
+            pad_left_grid: v.pad_left_grid,
+            pad_right_grid: v.pad_right_grid,
             before: v.before,
             after: v.after,
             before_f64: v.before_f64,
@@ -381,7 +390,7 @@ fn precheck_nested(
         return None;
     }
     if v.is_grid() {
-        if !(inner_node.local.w > 0.0 && inner_node.local.w.is_finite()) {
+        if v.is_col_windowed() || !(inner_node.local.w > 0.0 && inner_node.local.w.is_finite()) {
             return None;
         }
         let spec = crate::el::virtual_list::VirtualGridSpec {
@@ -741,7 +750,7 @@ fn probe_parked_list(
         None
     };
     let snap = NestedSnapshot {
-        path: list_path.to_owned(), indices: None, raw_offset, held: pinned, passed: v.passed(), range: v.range.clone(),
+        path: list_path.to_owned(), indices: None, raw_offset, held: pinned, passed: v.passed(), range: v.range.clone(), col_range: v.col_range.clone(), pad_left_grid: v.pad_left_grid, pad_right_grid: v.pad_right_grid,
         before: v.before, after: v.after, before_f64: v.before_f64, after_f64: v.after_f64,
         layout_origin: v.layout_origin, tail_omitted: v.tail_omitted, pinned_headers: v.pinned_headers.clone(),
         overscan_fill: v.overscan_fill(), anchor: v.anchor.clone(), anchor_offset: v.anchor_offset,

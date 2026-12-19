@@ -110,6 +110,13 @@ impl VirtualListUndo {
     grid_measured_width: Option<f32>,
     grid_full_rows: Option<Rc<[GridFullRow]>>,
     grid_avail_w: f32,
+    col_range: Range<usize>,
+    pad_left_grid: f32,
+    pad_right_grid: f32,
+    grid_viewport_w: f32,
+    grid_left: f64,
+    grid_scroll_x_path: Option<Box<str>>,
+    grid_col_window_ok: bool,
     overscan_override: Option<(f32, f32)>,
     last_scroll_vel: f32,
     keep_mounted_up_to: u32,
@@ -191,6 +198,13 @@ impl VirtualListDelta {
             grid_measured_width: v.grid_measured_width,
             grid_full_rows: v.grid_full_rows.clone(),
             grid_avail_w: v.grid_avail_w,
+            col_range: v.col_range.clone(),
+            pad_left_grid: v.pad_left_grid,
+            pad_right_grid: v.pad_right_grid,
+            grid_viewport_w: v.grid_viewport_w,
+            grid_left: v.grid_left,
+            grid_scroll_x_path: v.grid_scroll_x_path.clone(),
+            grid_col_window_ok: v.grid_col_window_ok,
             overscan_override: v.overscan_override,
             last_scroll_vel: v.last_scroll_vel,
             keep_mounted_up_to: v.keep_mounted_up_to,
@@ -340,6 +354,13 @@ impl VirtualListDelta {
         v.grid_measured_width = self.grid_measured_width;
         v.grid_full_rows = self.grid_full_rows;
         v.grid_avail_w = self.grid_avail_w;
+        v.col_range = self.col_range;
+        v.pad_left_grid = self.pad_left_grid;
+        v.pad_right_grid = self.pad_right_grid;
+        v.grid_viewport_w = self.grid_viewport_w;
+        v.grid_left = self.grid_left;
+        v.grid_scroll_x_path = self.grid_scroll_x_path;
+        v.grid_col_window_ok = self.grid_col_window_ok;
         v.overscan_override = self.overscan_override;
         v.last_scroll_vel = self.last_scroll_vel;
         v.keep_mounted_up_to = self.keep_mounted_up_to;

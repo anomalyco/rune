@@ -322,4 +322,329 @@ impl VirtualList {
         let mounted = cur.end.min(end).saturating_sub(cur.start.max(start));
         end.saturating_sub(start) - mounted
     }
+
+    /// Zero-allocation, `Clone` iterator over mounted item indices in ascending document order,
+    /// shared by [`Self::mounted_indices`] and remount `ListPlan::mounted_indices`.
+    #[inline]
+    #[doc(hidden)] pub fn mounted_indices_of(
+        pinned: &PinnedHeaders,
+        range: Range<usize>,
+        grid_cols: usize,
+        col_range: Range<usize>,
+    ) -> impl Iterator<Item = usize> + Clone + use<> {
+        let windowed = grid_cols > 1
+            && pinned.is_empty()
+            && !col_range.is_empty()
+            && col_range.end <= grid_cols
+            && (col_range.start > 0 || col_range.end < grid_cols);
+        if windowed {
+            let row_start = range.start / grid_cols;
+            let row_end = range.end.div_ceil(grid_cols);
+            MountedIndices::Grid2d(GridWindowIter::new(
+                row_start..row_end,
+                col_range,
+                grid_cols,
+                range.end,
+            ))
+        } else {
+            let range_start = range.start;
+            MountedIndices::Linear { pinned: pinned.clone(), pin_pos: 0, range_start, range }
+        }
+    }
+
+    #[inline]
+    fn col_overscan_vp(&self) -> (f32, f32) {
+        match self.overscan_override {
+            Some((o, e)) => (o.min(MAX_OVERSCAN), e.min(o)),
+            None => (COL_OVERSCAN, COL_EDGE),
+        }
+    }
+
+    #[inline]
+    fn col_window_geom(&self, scroll_x: f64, viewport_w: f32) -> Option<(usize, f64, f64, f64, f64, f64)> {
+        let cols = self.grid_cols;
+        if cols <= 1
+            || self.grid_full_rows.is_some()
+            || self.sticky_headers.is_some()
+            || !self.pinned_headers.is_empty()
+            || !viewport_w.is_finite()
+            || viewport_w <= 0.0
+            || !self.grid_cell_w.is_finite()
+            || self.grid_cell_w <= 0.0
+            || !self.grid_col_gap.is_finite()
+            || self.grid_col_gap < 0.0
+        {
+            return None;
+        }
+        let cell_w = f64::from(self.grid_cell_w);
+        let gap = f64::from(self.grid_col_gap);
+        let stride_x = cell_w + gap;
+        let pad_l = if self.pad_left.is_finite() { f64::from(self.pad_left).max(0.0) } else { 0.0 };
+        let pad_r = if self.pad_right.is_finite() { f64::from(self.pad_right).max(0.0) } else { 0.0 };
+        let total_w = pad_l + cols as f64 * cell_w + (cols - 1) as f64 * gap + pad_r;
+        let vp = f64::from(viewport_w);
+        let max_x = (total_w - vp).max(0.0);
+        let off = if scroll_x.is_finite() { scroll_x.min(max_x) } else { 0.0 };
+        Some((cols, cell_w, stride_x, pad_l, vp, off))
+    }
+
+    #[inline]
+    fn set_col_range_and_pads(&mut self, next: Range<usize>, stride_x: f64) -> bool {
+        let (pad_l, pad_r) = if next.start == 0 && next.end == self.grid_cols {
+            (0.0_f32, 0.0_f32)
+        } else {
+            (
+                (next.start as f64 * stride_x) as f32,
+                (self.grid_cols.saturating_sub(next.end) as f64 * stride_x) as f32,
+            )
+        };
+        let changed = self.col_range != next
+            || self.pad_left_grid.to_bits() != pad_l.to_bits()
+            || self.pad_right_grid.to_bits() != pad_r.to_bits();
+        self.col_range = next;
+        self.pad_left_grid = pad_l;
+        self.pad_right_grid = pad_r;
+        if changed {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Resets the column window to full width (`0..grid_cols`) with zero extra horizontal padding.
+    #[doc(hidden)] pub fn reset_col_window(&mut self) -> bool {
+        let next = 0..self.grid_cols;
+        let changed = self.col_range != next
+            || self.pad_left_grid.to_bits() != 0.0_f32.to_bits()
+            || self.pad_right_grid.to_bits() != 0.0_f32.to_bits();
+        self.col_range = next;
+        self.pad_left_grid = 0.0;
+        self.pad_right_grid = 0.0;
+        if changed {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Recomputes `pad_left_grid` and `pad_right_grid` for the current `col_range`.
+    #[doc(hidden)] pub fn sync_grid_col_padding(&mut self) {
+        let stride_x = if self.grid_cell_w.is_finite() && self.grid_cell_w > 0.0 {
+            f64::from(self.grid_cell_w) + f64::from(self.grid_col_gap.max(0.0))
+        } else {
+            0.0
+        };
+        let cur = self.col_range.clone();
+        self.set_col_range_and_pads(cur, stride_x);
+    }
+
+    /// Selects the mounted column range `col_range` and horizontal spacer paddings for a 2D
+    /// `virtual_grid` at list-local offset `scroll_x` inside a horizontal viewport/clip of width
+    /// `viewport_w`. Falls back to `0..grid_cols` when `grid_full_rows` or `sticky_headers` is
+    /// set, `keep_mounted_up_to` applies, or column/viewport widths are non-positive or non-finite.
+    #[doc(hidden)] pub fn select_cols(&mut self, scroll_x: f64, viewport_w: f32) -> bool {
+        if (self.keep_mounted_up_to != 0 && self.keeps_all_mounted()) || self.grid_cols <= 1 {
+            return self.reset_col_window();
+        }
+        let Some((cols, cell_w, stride_x, pad_l, vp, off)) = self.col_window_geom(scroll_x, viewport_w) else {
+            return self.reset_col_window();
+        };
+        let (ov_vp, _) = self.col_overscan_vp();
+        let ov = vp * f64::from(ov_vp.max(0.0));
+        let lo = off - ov;
+        let hi = off + vp + ov;
+        let mut start = if lo < pad_l + cell_w {
+            0
+        } else {
+            (((lo - pad_l - cell_w) / stride_x).floor() as usize).saturating_add(1).min(cols)
+        };
+        while start > 0 && pad_l + (start - 1) as f64 * stride_x + cell_w > lo {
+            start -= 1;
+        }
+        while start < cols && pad_l + start as f64 * stride_x + cell_w <= lo {
+            start += 1;
+        }
+        let mut end = if hi <= pad_l {
+            0
+        } else {
+            (((hi - pad_l) / stride_x).ceil() as usize).min(cols)
+        };
+        while end < cols && pad_l + end as f64 * stride_x < hi {
+            end += 1;
+        }
+        while end > start && pad_l + (end - 1) as f64 * stride_x >= hi {
+            end -= 1;
+        }
+        if start >= end {
+            let c = start.min(cols - 1);
+            start = c;
+            end = c + 1;
+        }
+        self.set_col_range_and_pads(start..end, stride_x)
+    }
+
+    /// Whether horizontal scrolling/resizing at `scroll_x` inside `viewport_w` reached the
+    /// horizontal overscan edge of `col_range` (or must expand back to full columns under
+    /// `keep_mounted_up_to`).
+    #[doc(hidden)] pub fn needs_col_window(&self, scroll_x: f64, viewport_w: f32) -> bool {
+        if self.grid_cols <= 1 || self.keys.is_empty() {
+            return false;
+        }
+        if self.keep_mounted_up_to != 0 && self.keeps_all_mounted() {
+            return self.is_col_windowed();
+        }
+        if !self.is_col_windowed() {
+            return false;
+        }
+        let Some((cols, cell_w, stride_x, pad_l, vp, off)) = self.col_window_geom(scroll_x, viewport_w) else {
+            return false;
+        };
+        let (_, edge_vp) = self.col_overscan_vp();
+        let edge = vp * f64::from(edge_vp.max(0.0));
+        let (c0, c1) = (self.col_range.start, self.col_range.end);
+        (c0 > 0 && off < pad_l + (c0 - 1) as f64 * stride_x + cell_w + edge)
+            || (c1 < cols && off + vp > pad_l + c1 as f64 * stride_x - edge)
+    }
+
+    /// Whether `scroll_x .. scroll_x + viewport_w` reaches an unmounted column outside `col_range`.
+    #[doc(hidden)] pub fn col_window_uncovered(&self, scroll_x: f64, viewport_w: f32) -> bool {
+        if !self.is_col_windowed() || self.keys.is_empty() {
+            return false;
+        }
+        let Some((cols, cell_w, stride_x, pad_l, vp, off)) = self.col_window_geom(scroll_x, viewport_w) else {
+            return false;
+        };
+        let (c0, c1) = (self.col_range.start, self.col_range.end);
+        (c0 > 0 && off < pad_l + (c0 - 1) as f64 * stride_x + cell_w)
+            || (c1 < cols && off + vp > pad_l + c1 as f64 * stride_x)
+    }
 }
+
+#[derive(Clone, Copy, Debug)]
+struct GridWindowIter {
+    row: usize,
+    row_end: usize,
+    col: usize,
+    col_start: usize,
+    col_end: usize,
+    grid_cols: usize,
+    item_end: usize,
+}
+
+impl GridWindowIter {
+    #[inline]
+    fn new(row_range: Range<usize>, col_range: Range<usize>, grid_cols: usize, item_end: usize) -> Self {
+        let (row, row_end) = if row_range.start < row_range.end && col_range.start < col_range.end && grid_cols > 0 {
+            (row_range.start, row_range.end)
+        } else {
+            (0, 0)
+        };
+        Self { row, row_end, col: col_range.start, col_start: col_range.start, col_end: col_range.end, grid_cols, item_end }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        if self.row >= self.row_end {
+            return 0;
+        }
+        let eff_end = self.row_end.min(self.item_end.div_ceil(self.grid_cols));
+        if self.row >= eff_end {
+            return 0;
+        }
+        let cols_per_row = self.col_end - self.col_start;
+        let mut total = (eff_end - self.row).saturating_mul(cols_per_row) - (self.col - self.col_start);
+        let last_row = eff_end - 1;
+        let last_len = self.item_end.saturating_sub(last_row.saturating_mul(self.grid_cols));
+        let clipped_start = if self.row == last_row { self.col } else { self.col_start };
+        if last_len < self.col_end {
+            total = total.saturating_sub(self.col_end - last_len.max(clipped_start));
+        }
+        total
+    }
+}
+
+impl Iterator for GridWindowIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.row >= self.row_end {
+            return None;
+        }
+        let idx = self.row.saturating_mul(self.grid_cols).saturating_add(self.col);
+        if idx >= self.item_end {
+            self.row = self.row_end;
+            return None;
+        }
+        self.col += 1;
+        if self.col >= self.col_end {
+            self.col = self.col_start;
+            self.row += 1;
+        }
+        Some(idx)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.remaining();
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for GridWindowIter {}
+
+#[derive(Clone, Debug)]
+enum MountedIndices {
+    Linear {
+        pinned: PinnedHeaders,
+        pin_pos: usize,
+        range_start: usize,
+        range: Range<usize>,
+    },
+    Grid2d(GridWindowIter),
+}
+
+impl Iterator for MountedIndices {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Linear { pinned, pin_pos, range_start, range } => {
+                let slice = pinned.as_slice();
+                if let Some(&h) = slice.get(*pin_pos)
+                    && h < *range_start
+                {
+                    *pin_pos += 1;
+                    return Some(h);
+                }
+                if let Some(i) = range.next() {
+                    return Some(i);
+                }
+                while let Some(&h) = slice.get(*pin_pos) {
+                    *pin_pos += 1;
+                    if h >= range.end {
+                        return Some(h);
+                    }
+                }
+                None
+            }
+            Self::Grid2d(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Linear { pinned, pin_pos, range_start, range } => {
+                let extra = pinned.as_slice()[*pin_pos..]
+                    .iter()
+                    .filter(|&&h| h < *range_start || h >= range.end)
+                    .count();
+                let rem = extra + range.len();
+                (rem, Some(rem))
+            }
+            Self::Grid2d(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for MountedIndices {}

@@ -470,8 +470,12 @@ impl Measurement<'_> {
             v.selection.pins.set_source(selectable::virtual_selection::Source::Stored);
             let mut prev_children = std::mem::take(&mut el.children);
             let prev_len = prev_children.len();
-            let mounted_count = v.range.end.min(prev_len).saturating_sub(v.range.start.min(prev_len))
-                + v.pinned_headers.as_slice().iter().filter(|&&h| h < prev_len && !v.range.contains(&h)).count();
+            let mounted_count = if v.is_col_windowed() {
+                v.mounted_indices().filter(|&i| i < prev_len).count()
+            } else {
+                v.range.end.min(prev_len).saturating_sub(v.range.start.min(prev_len))
+                    + v.pinned_headers.as_slice().iter().filter(|&&h| h < prev_len && !v.range.contains(&h)).count()
+            };
             let mut row_flags = ElFlags::default();
             crate::el::pool::extend_children(
                 &mut el.children,
@@ -572,6 +576,14 @@ fn measure_one_virtual(
             retry = !ctx.pass.forced();
         } else {
             v.grid_measured_width = None;
+        }
+        if v.grid_col_window_ok {
+            let sxi = node_at(ctx.path_ids, ctx.node_index, nodes, v.grid_scroll_x_path(), |_| true);
+            if let Some(sxi) = sxi
+                && scroll_ctx::update_grid_x_measured(nodes, ci, sxi, ctx.scrolls, v)
+            {
+                retry = !ctx.pass.forced();
+            }
         }
     } else {
         let mut expected = v.mounted_indices();

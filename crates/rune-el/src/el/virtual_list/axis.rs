@@ -1,7 +1,7 @@
 //! Axis and 2D wrapped-grid helpers for [`VirtualList`](super::VirtualList).
 
 use rune_layout::CompactStyle;
-use rune_layout::prelude::{Display, ExpandedLengthPercentageAuto, FlexDirection, FlexWrap, LengthPercentage, LengthPercentageAuto, Position};
+use rune_layout::prelude::{AlignContentKeyword, Display, ExpandedLengthPercentageAuto, FlexDirection, FlexWrap, GridAutoFlow, LengthPercentage, LengthPercentageAuto, Position};
 
 use crate::El;
 
@@ -250,6 +250,25 @@ impl VirtualAxis {
     (length_pct(g.width), length_pct(g.height))
 }
 
+/// Whether a 2D virtual grid's authored container style permits horizontal column windowing
+/// (start-aligned `justify-content`, `GridAutoFlow::Row`, and non-negative point-valued horizontal
+/// padding and column gap so column offsets stay exact when slicing tracks).
+#[inline]
+#[doc(hidden)] pub fn grid_col_window_style_ok(style: &CompactStyle) -> bool {
+    let pad = style.padding();
+    let gap = style.gap();
+    matches!(
+        style.justify_content().keyword(),
+        AlignContentKeyword::Normal
+            | AlignContentKeyword::Start
+            | AlignContentKeyword::FlexStart
+            | AlignContentKeyword::Stretch
+    ) && style.grid_auto_flow() == GridAutoFlow::Row
+        && pad.left.resolve_to_option(None).is_some_and(|v| v.is_finite() && v >= 0.0)
+        && pad.right.resolve_to_option(None).is_some_and(|v| v.is_finite() && v >= 0.0)
+        && gap.width.resolve_to_option(None).is_some_and(|v| v.is_finite() && v >= 0.0)
+}
+
 /// Pre-layout child extent bounds along a single axis (shared by vertical and horizontal walks).
 #[doc(hidden)] pub struct ChildBounds {
     /// The parent's bound: an absolute child's insets are from its padding box.
@@ -360,6 +379,61 @@ impl super::VirtualList {
     #[inline]
     #[doc(hidden)] pub fn is_grid(&self) -> bool {
         self.grid_cols > 0
+    }
+
+    /// Whether 2D column windowing currently mounts a strict non-empty subset of `0..grid_cols`.
+    #[inline]
+    #[doc(hidden)] pub fn is_col_windowed(&self) -> bool {
+        self.grid_cols > 1
+            && self.grid_full_rows.is_none()
+            && self.sticky_headers.is_none()
+            && self.pinned_headers.is_empty()
+            && !self.col_range.is_empty()
+            && self.col_range.end <= self.grid_cols
+            && (self.col_range.start > 0 || self.col_range.end < self.grid_cols)
+    }
+
+    /// Number of CSS grid column tracks currently mounted (`>= 1`).
+    #[inline]
+    #[doc(hidden)] pub fn mounted_grid_cols(&self) -> usize {
+        if self.is_col_windowed() { self.col_range.len() } else { self.grid_cols.max(1) }
+    }
+
+    /// Path of the horizontal scroll/clip viewport governing 2D grid column windowing.
+    #[inline]
+    #[doc(hidden)] pub fn grid_scroll_x_path(&self) -> &str {
+        self.grid_scroll_x_path.as_deref().unwrap_or(self.scroll_path.as_str())
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_grid_scroll_x_path(&mut self, ext: Option<&str>) -> bool {
+        if self.grid_scroll_x_path.as_deref() != ext {
+            self.grid_scroll_x_path = ext.map(Box::<str>::from);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// First item index of logical row `r` that lies inside the active column window (or the row's
+    /// first item when not column-windowed).
+    #[inline]
+    pub(super) fn first_windowed_item_of_row(&self, r: usize) -> usize {
+        if self.is_col_windowed() {
+            r.saturating_mul(self.grid_cols).saturating_add(self.col_range.start)
+        } else {
+            self.first_item_of_row(r)
+        }
+    }
+
+    /// Tight O(1) upper bound on currently mounted in-window items (for `shown` capacity sizing).
+    #[inline]
+    pub(super) fn mounted_item_count(&self) -> usize {
+        if self.is_col_windowed() {
+            self.mounted_row_range().len().saturating_mul(self.col_range.len())
+        } else {
+            self.range.len()
+        }
     }
 
     /// Whether this list uses vertical growth-row `row_dy` presentation (`virtual_rows` /
@@ -510,6 +584,9 @@ impl super::VirtualList {
         let was_grid = self.grid_cols > 0;
         self.grid_cols = cols;
         self.grid_full_rows = full_rows;
+        self.col_range = 0..cols;
+        self.pad_left_grid = 0.0;
+        self.pad_right_grid = 0.0;
         self.grid_row_map =
             super::GridRowMap::build(self.keys.len(), self.grid_cols, self.grid_full_rows.as_deref());
         if self.sticky_headers.is_some() && (full_rows_changed || was_grid != (self.grid_cols > 0)) {

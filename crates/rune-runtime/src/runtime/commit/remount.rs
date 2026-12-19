@@ -201,6 +201,35 @@ impl Measurement<'_> {
                 crate::el::virtual_list::SelectBudget::Scroll(&shown)
             };
             v.select_with(offset, pinned, budget, true);
+            if v.grid_cols > 1 && v.grid_col_window_ok {
+                let sx_opt = match v.grid_scroll_x_path.as_deref() {
+                    Some(p) => self.path_ids.get(p).and_then(|id| self.node_index.get(id)).copied(),
+                    None => Some(scroll_idx),
+                };
+                if let Some(sx_idx) = sx_opt {
+                    let sx_node = &self.nodes[sx_idx];
+                    if !sx_node.hidden() {
+                        let vp_w = sx_node.local.w;
+                        let raw_x = if sx_node.scroll_axes.x() {
+                            self.scrolls.get(&sx_node.id).map_or(0.0, |s| s.x.offset)
+                        } else {
+                            0.0
+                        };
+                        let left =
+                            f64::from(self.nodes[old_list_idx].target[0] - sx_node.target[0])
+                                .max(0.0);
+                        v.grid_viewport_w = vp_w;
+                        v.grid_left = left;
+                        let local_x = raw_x - left;
+                        if v.col_range.is_empty()
+                            || v.col_range.end > v.grid_cols
+                            || v.needs_col_window(local_x, vp_w)
+                        {
+                            v.select_cols(local_x, vp_w);
+                        }
+                    }
+                }
+            }
             // `CommitKind::Remount` already guarantees `!tx.commit.lands()`, and
             // `full_virtual_window` only lifts `SelectBudget` to `None` (still selecting
             // settled-height overscan), so retries (`relayout.rs`) still extend for active growth.
@@ -295,11 +324,29 @@ impl Measurement<'_> {
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within));
             let pinned_tops = v.pinned_headers.map(|&h| v.pad_top + (v.item_offset(h) - v.layout_origin) as f32);
+            let grid_col_style = if v.is_grid() {
+                v.mounted.as_ref().is_none_or(|m| !m.matches_col_window(v)).then(|| {
+                    let next_cols = v.mounted_grid_cols();
+                    let committed_cols = v.mounted.as_ref().map_or(v.grid_cols.max(1), |m| m.mounted_grid_cols());
+                    (
+                        next_cols,
+                        v.grid_cell_w,
+                        v.pad_left + v.pad_left_grid,
+                        v.pad_right + v.pad_right_grid,
+                        next_cols != committed_cols,
+                    )
+                })
+            } else {
+                None
+            };
             plans.push(Plan::List(ListPlan {
                 path: path.clone(),
                 old_list_idx,
                 list_subtree_end,
                 range: v.range.clone(),
+                grid_cols: if v.is_col_windowed() { v.grid_cols } else { 0 },
+                col_range: v.col_range.clone(),
+                grid_col_style,
                 pinned_headers: v.pinned_headers.clone(),
                 pinned_tops,
                 pad_start: v.pad_start() + v.taffy_before(),
