@@ -313,6 +313,7 @@ pub const SIMPLIFIED: Writing = Writing {
     not: &[],
 };
 pub const TRADITIONAL: Writing = Writing {
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
     families: &[
         "PingFang UI TC",
         "PingFang TC",
@@ -331,9 +332,29 @@ pub const TRADITIONAL: Writing = Writing {
         "Heiti SC",
         "STHeiti",
     ],
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    families: &[
+        "PingFang UI TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
     not: &[],
 };
 pub const HONG_KONG: Writing = Writing {
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
     families: &[
         "PingFang UI HK",
         "PingFang HK",
@@ -351,6 +372,32 @@ pub const HONG_KONG: Writing = Writing {
         "Noto Sans TC",
         "Source Han Sans TC",
         "Heiti TC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    families: &[
+        "PingFang UI HK",
+        "PingFang HK",
+        "PingFang UI MO",
+        "PingFang MO",
+        "CJK HK",
+        "Noto Sans HK",
+        "Source Han Sans HC",
+        "PingFang UI TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "PingFang UI SC",
+        "PingFang SC",
         "Microsoft YaHei",
         "CJK SC",
         "Noto Sans SC",

@@ -61,8 +61,19 @@ fn pingfang_and_pingfang_ui_follow_apple_cjk_cascade() {
     assert_eq!(draws(&SIMPLIFIED, "PingFang HK"), None);
     assert_eq!(draws(&TRADITIONAL, ".PingFang UI TC"), Some(0));
     assert_eq!(draws(&TRADITIONAL, "PingFang TC"), Some(1));
-    assert_eq!(draws(&TRADITIONAL, ".PingFang UI SC"), Some(2));
-    assert_eq!(draws(&TRADITIONAL, "PingFang SC"), Some(3));
+    assert!(draws(&TRADITIONAL, ".PingFang UI SC") < draws(&TRADITIONAL, "PingFang SC"));
+    assert!(draws(&TRADITIONAL, "PingFang TC") < draws(&TRADITIONAL, ".PingFang UI SC"));
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    {
+        assert!(draws(&TRADITIONAL, "Microsoft JhengHei") < draws(&TRADITIONAL, "PingFang SC"));
+        assert!(draws(&TRADITIONAL, "Noto Sans TC") < draws(&TRADITIONAL, "PingFang SC"));
+        assert!(draws(&HONG_KONG, "Noto Sans HK") < draws(&HONG_KONG, "PingFang TC"));
+    }
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    {
+        assert_eq!(draws(&TRADITIONAL, ".PingFang UI SC"), Some(2));
+        assert_eq!(draws(&TRADITIONAL, "PingFang SC"), Some(3));
+    }
     assert_eq!(draws(&TRADITIONAL, "PingFang HK"), None);
     assert_eq!(draws(&TRADITIONAL, "PingFang MO"), None);
     assert_eq!(draws(&HONG_KONG, ".PingFang UI HK"), Some(0));
