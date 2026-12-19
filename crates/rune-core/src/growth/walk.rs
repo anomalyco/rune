@@ -176,7 +176,21 @@ impl Dev {
         self.whole = whole;
         let glide = glide.filter(|_| !streaming);
         if glide.is_none() {
-            self.stage = None;
+            // differs from dev: leaving a staged stop re-interpolates any lift that does not
+            // converge to 0 at `target` instead of extrapolating a positive-slope lift past it.
+            if self.stage.take().is_some()
+                && !self.riding
+                && let Some((a, b)) = self.slide
+            {
+                let at_target = a + b * self.target;
+                if !at_target.is_finite() || at_target.abs() > 1e-4 {
+                    let lift = (a + b * self.h).max(0.0);
+                    let d = self.target - self.h;
+                    let next = (lift > 1e-4 && d.abs() >= 1e-4)
+                        .then(|| (lift * self.target / d, -lift / d));
+                    self.slide = next.filter(|(na, nb)| na.is_finite() && nb.is_finite());
+                }
+            }
             self.shut = false;
         }
         self.glide = glide.map(|g| g.0.spring);

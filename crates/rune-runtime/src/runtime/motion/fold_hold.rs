@@ -60,7 +60,11 @@ impl RuntimeCore {
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
     /// than that header shows.
     #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], j: usize, to: f32) -> Option<(f32, String)> {
-        if !self.scroll.requests.has_keeps() || !self.tree.built || self.scroll.stuck.len() != self.tree.nodes.len() { return None; }
+        let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.nodes.len();
+        let stuck_matches_built = !self.tree.built
+            && !self.scroll.stuck.is_empty()
+            && self.tree.built_ids.len() == self.scroll.stuck.len();
+        if !self.scroll.requests.has_keeps() || (!stuck_matches_nodes && !stuck_matches_built) { return None; }
         let row = &nodes[j].path;
         let within = |path: &str| path.starts_with(row.as_str()) && path.as_bytes().get(row.len()) == Some(&b'/');
         let hold = self.scroll.requests.keeps().filter_map(|k| k.hold.as_ref()).find(|h| within(&h.path))?;
@@ -93,8 +97,12 @@ impl RuntimeCore {
             return None;
         }
         let header_id = nodes[header].id;
-        let was = self.tree.nodes.iter().position(|n| n.id == header_id)
-            .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?;
+        let was = if stuck_matches_nodes {
+            self.tree.nodes.iter().position(|n| n.id == header_id)
+                .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?
+        } else {
+            self.tree.built_ids.iter().position(|&id| id == header_id)?
+        };
         let s = self.scroll.stuck[was][1]; (s > 0.5).then(|| (s, hold.path.as_str().to_owned()))
     }
 

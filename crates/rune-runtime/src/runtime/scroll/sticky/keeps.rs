@@ -196,10 +196,11 @@ impl RuntimeCore {
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
             if !self.tree.built {
                 self.restore_scoped_anchor_keeps();
+                self.capture_explicit_keeps_from_built(tx);
             } else {
                 self.scroll.clear_scoped_anchor_skips();
+                if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
             }
-            if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
             return;
         }
         self.capture_anchor_keeps_scoped(scope_retained);
@@ -207,6 +208,49 @@ impl RuntimeCore {
             let Some(i) = self.live_named(None, &key) else { continue };
             let Some(s) = self.viewport_of(i) else { continue };
             let mut keep = self.build_keep(i, s, Vec::new());
+            keep.explicit = true;
+            self.scroll.requests.step(requests::Event::Arrive(requests::Request::Capture(keep)));
+        }
+    }
+
+    /// Captures explicit `Tx::keep_on_screen` targets after a retained splice cleared `tree.built`
+    /// while `tree.built_ids`, `paint.drawn`, and `scroll.stuck` still hold the pre-splice frame.
+    #[cold]
+    #[inline(never)]
+    fn capture_explicit_keeps_from_built(&mut self, tx: &mut Tx) {
+        let keys = tx.take_cold(|cold| &mut cold.keep_on_screen);
+        let drawn_len = self.paint.drawn.len();
+        if keys.is_empty() || drawn_len == 0 || self.tree.built_ids.len() != drawn_len {
+            return;
+        }
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        for key in keys {
+            let Some(i) = self.live_named(None, &key).filter(|&i| i < present_len) else { continue };
+            let Some(s) = self.viewport_of(i).filter(|&s| s < present_len) else { continue };
+            let vp_id = self.tree.nodes[s].id;
+            let old_s = if self.tree.built_ids.get(s) == Some(&vp_id) {
+                Some(s)
+            } else {
+                self.tree.built_ids.iter().position(|&id| id == vp_id)
+            };
+            let Some(old_s) = old_s else { continue };
+            let mut sub_end = s + 1;
+            while sub_end < present_len && self.tree.nodes[sub_end].parent().is_some_and(|p| p >= s) {
+                sub_end += 1;
+            }
+            let Some(old_end) = old_s.checked_add(sub_end - s).filter(|&e| e <= drawn_len) else {
+                continue;
+            };
+            if i <= s
+                || i >= sub_end
+                || !self.tree.nodes[s..sub_end]
+                    .iter()
+                    .zip(&self.tree.built_ids[old_s..old_end])
+                    .all(|(node, &built_id)| node.id == built_id)
+            {
+                continue;
+            }
+            let mut keep = self.build_keep_shifted(i, s, old_s, Vec::new());
             keep.explicit = true;
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::Capture(keep)));
         }
