@@ -2,11 +2,15 @@
 //! into `ElFlags`, and the role as a one-byte `RoleTag`. A plain row, column, box or text
 //! allocates none of them.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune_motion::{Anim, Spring, Transition};
 
 use crate::cold::{Cold, Empty};
+use crate::el::visuals::slot::{
+    COLD_POOL_GAUGE, ColdRcPool, clear_cold_rc_pool, park_cold_rc, pop_cold_rc, trim_cold_rc_pool,
+};
 use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, ImePurpose, InputSpec, OptionAsAlt, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
 mod flags;
@@ -217,6 +221,84 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub virtual_items_source: Option<&'static std::panic::Location<'static>>,
 }
 
+/// Maximum recycled `Rc<ElCold>` allocations retained in TLS (`<= 160 B` payload + `16 B` `Rc`
+/// header + `8 B` `Vec` slot = `<= 184 B`, `<= 184 KiB` on 64-bit; drained to `0 B` on idle
+/// `rest()`).
+const MAX_EL_COLD_POOL_LEN: usize = 1_024;
+
+/// Maximum recycled `Rc<ElColdSlotInner>` allocations retained in TLS for `El::cold` (`~248 B`
+/// payload + `16 B` `Rc` header + `8 B` `Vec` slot, `<= 256 KiB` on 64-bit; drained to `0 B` on
+/// idle `rest()`).
+const MAX_EL_COLD_SLOT_POOL_LEN: usize = 512;
+
+thread_local! {
+    static EL_COLD_POOL: RefCell<ColdRcPool<ElCold>> =
+        const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+    static EL_COLD_SLOT_POOL: RefCell<ColdRcPool<ElColdSlotInner>> =
+        const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+}
+
+fn clear_el_cold_pool() {
+    clear_cold_rc_pool(&EL_COLD_POOL);
+}
+
+fn trim_el_cold_pool() {
+    trim_cold_rc_pool(&EL_COLD_POOL);
+}
+
+fn clear_el_cold_slot_pool() {
+    clear_cold_rc_pool(&EL_COLD_SLOT_POOL);
+}
+
+fn trim_el_cold_slot_pool() {
+    trim_cold_rc_pool(&EL_COLD_SLOT_POOL);
+}
+
+impl ElCold {
+    #[inline]
+    fn is_secure(&self) -> bool {
+        self.a11y.secure || self.input.as_deref().is_some_and(|i| i.secure || i.edit.is_secure())
+    }
+}
+
+#[inline]
+fn alloc_el_cold_slot_rc() -> Rc<ElColdSlotInner> {
+    pop_cold_rc(&EL_COLD_SLOT_POOL)
+        .unwrap_or_else(|| Rc::new(ElColdSlotInner::Cold(ElCold::EMPTY.clone())))
+}
+
+#[inline]
+fn alloc_el_cold_slot_with(cold: ElCold) -> Rc<ElColdSlotInner> {
+    let mut rc = alloc_el_cold_slot_rc();
+    if let Some(ElColdSlotInner::Cold(slot)) = Rc::get_mut(&mut rc) {
+        *slot = cold;
+        return rc;
+    }
+    Rc::new(ElColdSlotInner::Cold(cold))
+}
+
+#[inline]
+fn park_el_cold_slot_rc(rc: Rc<ElColdSlotInner>) {
+    park_cold_rc(
+        &EL_COLD_SLOT_POOL,
+        rc,
+        MAX_EL_COLD_SLOT_POOL_LEN,
+        clear_el_cold_slot_pool,
+        trim_el_cold_slot_pool,
+    );
+}
+
+#[inline]
+fn recycle_el_cold_slot_rc(mut rc: Rc<ElColdSlotInner>) {
+    let Some(ElColdSlotInner::Cold(slot)) = Rc::get_mut(&mut rc) else {
+        return;
+    };
+    if slot.is_secure() {
+        return;
+    }
+    *slot = ElCold::EMPTY.clone();
+    park_el_cold_slot_rc(rc);
+}
 impl Empty for ElCold {
     const EMPTY: &'static Self = &ElCold {
         rare: Cold::NONE,
@@ -238,6 +320,31 @@ impl Empty for ElCold {
         trailing_space_on_double_click: None,
         freeze_while_selected: None,
     };
+
+    const RECYCLES: bool = true;
+
+    #[inline]
+    fn alloc_cold_rc() -> Rc<Self> {
+        pop_cold_rc(&EL_COLD_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
+    }
+
+    #[inline]
+    fn recycle_cold_rc(mut rc: Rc<Self>) {
+        let Some(slot) = Rc::get_mut(&mut rc) else {
+            return;
+        };
+        if slot.is_secure() {
+            return;
+        }
+        *slot = Self::EMPTY.clone();
+        park_cold_rc(
+            &EL_COLD_POOL,
+            rc,
+            MAX_EL_COLD_POOL_LEN,
+            clear_el_cold_pool,
+            trim_el_cold_pool,
+        );
+    }
 }
 
 impl Empty for ElRare {
@@ -297,7 +404,7 @@ fn make_cold_mut(rc: &mut Rc<ElColdSlotInner>) -> &mut ElCold {
         let ElColdSlotInner::Cold(c) = rc.as_ref() else {
             unreachable!("make_cold_mut called on Memo");
         };
-        *rc = Rc::new(ElColdSlotInner::Cold(c.clone()));
+        *rc = alloc_el_cold_slot_with(c.clone());
     }
     match Rc::get_mut(rc) {
         Some(ElColdSlotInner::Cold(c)) => c,
@@ -308,6 +415,18 @@ fn make_cold_mut(rc: &mut Rc<ElColdSlotInner>) -> &mut ElCold {
 /// 8-byte cold + memo slot on [`El`](crate::El).
 #[derive(Default)]
 #[doc(hidden)] pub struct ElColdSlot(#[doc(hidden)] pub Option<Rc<ElColdSlotInner>>);
+
+impl Drop for ElColdSlot {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(rc) = self.0.take()
+            && Rc::strong_count(&rc) == 1
+            && Rc::weak_count(&rc) == 0
+        {
+            recycle_el_cold_slot_rc(rc);
+        }
+    }
+}
 
 impl Clone for ElColdSlot {
     #[inline]
@@ -419,11 +538,9 @@ impl ElColdSlot {
                 .cloned()
                 .unwrap_or_else(|| ElCold::EMPTY.clone());
             cold.memo = Some(built);
-            self.0 = Some(Rc::new(ElColdSlotInner::Cold(cold)));
+            self.0 = Some(alloc_el_cold_slot_with(cold));
         }
-        let rc = self
-            .0
-            .get_or_insert_with(|| Rc::new(ElColdSlotInner::Cold(ElCold::EMPTY.clone())));
+        let rc = self.0.get_or_insert_with(alloc_el_cold_slot_rc);
         make_cold_mut(rc)
     }
 
@@ -444,25 +561,34 @@ impl ElColdSlot {
         self.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
     }
 
-    #[doc(hidden)] pub fn into_owned(self) -> ElCold {
-        match self.0 {
+    #[doc(hidden)] pub fn into_owned(mut self) -> ElCold {
+        match self.0.take() {
             None => ElCold::EMPTY.clone(),
-            Some(rc) => match Rc::try_unwrap(rc) {
-                Ok(ElColdSlotInner::Cold(c)) => c,
-                Ok(ElColdSlotInner::Memo(b)) => b
-                    .root
-                    .cold
-                    .get_cold_only()
-                    .cloned()
-                    .unwrap_or_else(|| ElCold::EMPTY.clone()),
-                Err(shared) => match shared.as_ref() {
-                    ElColdSlotInner::Cold(c) => c.clone(),
-                    ElColdSlotInner::Memo(b) => b
+            Some(mut rc) => match Rc::get_mut(&mut rc) {
+                Some(ElColdSlotInner::Cold(c)) => {
+                    let out = std::mem::replace(c, ElCold::EMPTY.clone());
+                    if !out.is_secure() {
+                        park_el_cold_slot_rc(rc);
+                    }
+                    out
+                }
+                _ => match Rc::try_unwrap(rc) {
+                    Ok(ElColdSlotInner::Cold(c)) => c,
+                    Ok(ElColdSlotInner::Memo(b)) => b
                         .root
                         .cold
                         .get_cold_only()
                         .cloned()
                         .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                    Err(shared) => match shared.as_ref() {
+                        ElColdSlotInner::Cold(c) => c.clone(),
+                        ElColdSlotInner::Memo(b) => b
+                            .root
+                            .cold
+                            .get_cold_only()
+                            .cloned()
+                            .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                    },
                 },
             },
         }
@@ -654,4 +780,255 @@ impl ElKey {
     #[cfg(debug_assertions)]
     #[inline(always)]
     #[doc(hidden)] pub fn source(&self) -> Option<&'static std::panic::Location<'static>> { self.source }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::edit::TextEdit;
+    use crate::el::InputModelFlags;
+    use crate::el::visuals::slot::{COLD_POOL_TRIM_KEEP, cold_rc_pool_stats};
+
+    struct OnDrop<F: Fn() + Send + Sync>(F);
+    impl<F: Fn() + Send + Sync> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    fn populate_non_secure(c: &mut ElCold) {
+        c.rare.role = "button";
+        c.focus.enabled = true;
+        c.input = Some(Box::new(InputSpec::new(TextEdit::new("hello"), InputModelFlags::default())));
+        c.a11y.level = Some(2);
+        c.a11y.disabled = true;
+        c.label = Some(Cow::Owned("lbl".into()));
+        c.help = Some("tip".into());
+        c.trace_name = Some("tn");
+        c.trace_namespace = Some(("ns", "item"));
+        c.time_scale = 2.5;
+        c.scroll = Some(ScrollSpec::stick_bottom());
+        c.scroll_axes = ScrollAxes::Both;
+        c.help_cut = true;
+        c.help_open = true;
+        c.help_side = Some(crate::Side::Top);
+        c.selection_enabled = Some(false);
+        c.trailing_space_on_double_click = Some(true);
+        c.freeze_while_selected = Some(true);
+    }
+
+    fn assert_is_empty(c: &ElCold) {
+        assert!(c.rare.is_empty());
+        assert!(c.focus.is_empty());
+        assert!(c.memo.is_none());
+        assert!(c.input.is_none());
+        assert_eq!(c.a11y, A11y::EMPTY);
+        assert_eq!(c.label, None);
+        assert_eq!(c.help, None);
+        assert_eq!(c.trace_name, None);
+        assert_eq!(c.trace_namespace, None);
+        assert_eq!(c.time_scale, 1.0);
+        assert_eq!(c.scroll, None);
+        assert_eq!(c.scroll_axes, ScrollAxes::Y);
+        assert!(!c.help_cut);
+        assert!(!c.help_open);
+        assert_eq!(c.help_side, None);
+        assert_eq!(c.selection_enabled, None);
+        assert_eq!(c.trailing_space_on_double_click, None);
+        assert_eq!(c.freeze_while_selected, None);
+    }
+
+    #[test]
+    fn el_cold_and_slot_recycle_pointer_and_reset_fields() {
+        clear_el_cold_pool();
+        clear_el_cold_slot_pool();
+
+        let cold_addr = {
+            let mut c: Cold<ElCold> = Cold::NONE;
+            populate_non_secure(&mut c);
+            std::ptr::from_ref(c.get().unwrap()).addr()
+        };
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL).0, 1);
+
+        let mut reused: Cold<ElCold> = Cold::NONE;
+        let reused_ref: &ElCold = &mut *reused;
+        assert_eq!(std::ptr::from_ref(reused_ref).addr(), cold_addr);
+        assert_is_empty(&reused);
+        drop(reused);
+
+        let slot_addr = {
+            let mut s = ElColdSlot::NONE;
+            populate_non_secure(s.get_mut());
+            std::ptr::from_ref(s.get().unwrap()).addr()
+        };
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 1);
+
+        let mut reused_slot = ElColdSlot::NONE;
+        {
+            let r = reused_slot.get_mut();
+            assert_eq!(std::ptr::from_ref(r).addr(), slot_addr);
+            assert_is_empty(r);
+            r.label = Some(Cow::Borrowed("moved"));
+        }
+        let owned = reused_slot.into_owned();
+        assert_eq!(owned.label.as_deref(), Some("moved"));
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 1);
+
+        let mut reused_after_take = ElColdSlot::NONE;
+        let take_ref: &ElCold = reused_after_take.get_mut();
+        assert_eq!(std::ptr::from_ref(take_ref).addr(), slot_addr);
+        assert_is_empty(&reused_after_take);
+        drop(reused_after_take);
+
+        clear_el_cold_pool();
+        clear_el_cold_slot_pool();
+    }
+
+    #[test]
+    fn secure_and_shared_el_cold_are_never_recycled() {
+        clear_el_cold_pool();
+        clear_el_cold_slot_pool();
+
+        for kind in 0..3u8 {
+            let mut c: Cold<ElCold> = Cold::NONE;
+            match kind {
+                0 => c.a11y.secure = true,
+                1 => {
+                    c.input = Some(Box::new(InputSpec::new(
+                        TextEdit::new("pw").secure(),
+                        InputModelFlags::default(),
+                    )));
+                }
+                _ => {
+                    let mut inp = InputSpec::new(TextEdit::new("pw"), InputModelFlags::default());
+                    inp.secure = true;
+                    c.input = Some(Box::new(inp));
+                }
+            }
+            drop(c);
+
+            let mut s = ElColdSlot::NONE;
+            match kind {
+                0 => s.get_mut().a11y.secure = true,
+                1 => {
+                    s.get_mut().input = Some(Box::new(InputSpec::new(
+                        TextEdit::new("pw").secure(),
+                        InputModelFlags::default(),
+                    )));
+                }
+                _ => {
+                    let mut inp = InputSpec::new(TextEdit::new("pw"), InputModelFlags::default());
+                    inp.secure = true;
+                    s.get_mut().input = Some(Box::new(inp));
+                }
+            }
+            drop(s);
+        }
+        let mut secure_take = ElColdSlot::NONE;
+        secure_take.get_mut().a11y.secure = true;
+        drop(secure_take.into_owned());
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL).0, 0);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 0);
+
+        let mut shared: Cold<ElCold> = Cold::NONE;
+        shared.trace_name = Some("keep");
+        let clone = shared.clone();
+        drop(shared);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL).0, 0);
+        assert_eq!(clone.trace_name, Some("keep"));
+        drop(clone);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL).0, 1);
+
+        let mut shared_slot = ElColdSlot::NONE;
+        shared_slot.get_mut().trace_name = Some("keep");
+        let slot_clone = shared_slot.clone();
+        drop(shared_slot);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 0);
+        assert_eq!(slot_clone.trace_name, Some("keep"));
+        drop(slot_clone);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 1);
+
+        clear_el_cold_pool();
+        clear_el_cold_slot_pool();
+    }
+
+    #[test]
+    fn nested_el_cold_drop_does_not_reenter_pool_borrow() {
+        clear_el_cold_pool();
+        clear_el_cold_slot_pool();
+
+        let mut outer: Cold<ElCold> = Cold::NONE;
+        outer.rare.data.push(Arc::new(OnDrop(|| {
+            let mut inner: Cold<ElCold> = Cold::NONE;
+            inner.label = Some(Cow::Borrowed("inner"));
+            drop(inner);
+        })));
+        drop(outer);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL).0, 2);
+
+        let mut outer_slot = ElColdSlot::NONE;
+        outer_slot.get_mut().rare.data.push(Arc::new(OnDrop(|| {
+            let mut inner = ElColdSlot::NONE;
+            inner.get_mut().label = Some(Cow::Borrowed("inner"));
+            drop(inner);
+        })));
+        drop(outer_slot);
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 2);
+
+        clear_el_cold_pool();
+        clear_el_cold_slot_pool();
+    }
+
+    #[test]
+    fn el_cold_pools_enforce_cap_and_drain_on_hooks() {
+        clear_el_cold_pool();
+        clear_el_cold_slot_pool();
+
+        let mut cold_burst: Vec<Cold<ElCold>> = Vec::with_capacity(MAX_EL_COLD_POOL_LEN + 8);
+        for _ in 0..(MAX_EL_COLD_POOL_LEN + 8) {
+            let mut c: Cold<ElCold> = Cold::NONE;
+            c.help_cut = true;
+            cold_burst.push(c);
+        }
+        drop(cold_burst);
+
+        let mut slot_burst: Vec<ElColdSlot> = Vec::with_capacity(MAX_EL_COLD_SLOT_POOL_LEN + 8);
+        for _ in 0..(MAX_EL_COLD_SLOT_POOL_LEN + 8) {
+            let mut s = ElColdSlot::NONE;
+            s.get_mut().help_cut = true;
+            slot_burst.push(s);
+        }
+        drop(slot_burst);
+
+        let (c_len, c_ret, c_lease) = cold_rc_pool_stats(&EL_COLD_POOL);
+        let (s_len, s_ret, s_lease) = cold_rc_pool_stats(&EL_COLD_SLOT_POOL);
+        assert_eq!(c_len, MAX_EL_COLD_POOL_LEN);
+        assert_eq!(s_len, MAX_EL_COLD_SLOT_POOL_LEN);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(c_ret <= 256 * 1024);
+            assert!(s_ret <= 256 * 1024);
+        }
+        if procwatch::gauges_enabled() {
+            assert_eq!(c_lease, c_ret);
+            assert_eq!(s_lease, s_ret);
+        }
+
+        rune_core::rest_hooks::run_thread_trim_hooks();
+        let (c_len, c_ret, c_lease) = cold_rc_pool_stats(&EL_COLD_POOL);
+        let (s_len, s_ret, s_lease) = cold_rc_pool_stats(&EL_COLD_SLOT_POOL);
+        assert_eq!(c_len, COLD_POOL_TRIM_KEEP);
+        assert_eq!(s_len, COLD_POOL_TRIM_KEEP);
+        if procwatch::gauges_enabled() {
+            assert_eq!(c_lease, c_ret);
+            assert_eq!(s_lease, s_ret);
+        }
+
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL), (0, 0, 0));
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+    }
 }

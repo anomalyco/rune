@@ -59,6 +59,16 @@ impl NodeCold {
     #[doc(hidden)] pub fn rare_mut(&mut self) -> &mut NodeRare {
         &mut self.rare
     }
+
+    #[inline]
+    fn is_secure(&self) -> bool {
+        self.a11y.secure
+            || self
+                .rare
+                .get()
+                .and_then(|r| r.input.as_deref())
+                .is_some_and(|i| i.secure || i.edit.is_secure())
+    }
 }
 
 /// Rarely set per-node bindings, motion overrides, overlays, portals, scroll extras, native
@@ -154,6 +164,139 @@ impl NodeCold {
     #[doc(hidden)] pub scroll_source: Option<&'static std::panic::Location<'static>>,
 }
 
+/// Maximum recycled `Rc<NodeCold>` allocations retained in TLS (`<= 160 B` payload + `16 B` `Rc`
+/// header + `8 B` `Vec` slot = `<= 184 B`, `<= 184 KiB` on 64-bit; drained to `0 B` on idle
+/// `rest()`).
+const MAX_NODE_COLD_POOL_LEN: usize = 1_024;
+
+/// Warm floor kept on active `trim_unused` (`register_thread_trim_hook`), matching `NodeExtraPool`.
+const TRIM_KEEP_NODE_COLD: usize = 64;
+
+struct NodeColdPool {
+    items: Vec<Rc<NodeCold>>,
+    hooks_registered: bool,
+    lease: procwatch::Lease,
+}
+
+impl NodeColdPool {
+    const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            hooks_registered: false,
+            lease: procwatch::Lease::empty(&super::tree_state::NODES_GAUGE),
+        }
+    }
+
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        let rc_bytes = size_of::<NodeCold>().saturating_add(2 * size_of::<usize>());
+        self.items
+            .len()
+            .saturating_mul(rc_bytes)
+            .saturating_add(self.items.capacity().saturating_mul(size_of::<Rc<NodeCold>>()))
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.lease.set(self.retained_bytes());
+        }
+    }
+}
+
+thread_local! {
+    static NODE_COLD_POOL: std::cell::RefCell<NodeColdPool> =
+        const { std::cell::RefCell::new(NodeColdPool::new()) };
+}
+
+#[cold]
+#[inline(never)]
+fn register_node_cold_hooks_cold() {
+    crate::runtime::rest::register_thread_rest_hook(clear_node_cold_pool);
+    crate::runtime::rest::register_thread_trim_hook(trim_node_cold_pool);
+}
+
+fn trim_node_cold_pool() {
+    let drained = NODE_COLD_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            let excess = if pool.items.len() > TRIM_KEEP_NODE_COLD {
+                pool.items.split_off(TRIM_KEEP_NODE_COLD)
+            } else {
+                Vec::new()
+            };
+            if pool.items.capacity() > TRIM_KEEP_NODE_COLD.saturating_mul(2) {
+                pool.items.shrink_to(TRIM_KEEP_NODE_COLD);
+            }
+            pool.sync_gauge();
+            Some(excess)
+        })
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+fn clear_node_cold_pool() {
+    let drained = NODE_COLD_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            let items = std::mem::take(&mut pool.items);
+            pool.sync_gauge();
+            Some(items)
+        })
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+#[inline]
+fn pop_node_cold_rc() -> Option<Rc<NodeCold>> {
+    NODE_COLD_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            let rc = pool.items.pop()?;
+            pool.sync_gauge();
+            Some(rc)
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn park_node_cold_rc(rc: Rc<NodeCold>) {
+    let mut need_hooks = false;
+    let mut rc = Some(rc);
+    NODE_COLD_POOL
+        .try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut() {
+                if !pool.hooks_registered {
+                    pool.hooks_registered = true;
+                    need_hooks = true;
+                }
+                if pool.items.len() < MAX_NODE_COLD_POOL_LEN
+                    && let Some(item) = rc.take()
+                {
+                    pool.items.push(item);
+                    pool.sync_gauge();
+                }
+            }
+        })
+        .ok();
+    drop(rc);
+    if need_hooks {
+        register_node_cold_hooks_cold();
+    }
+}
+
+#[cfg(test)]
+fn node_cold_pool_stats() -> (usize, usize, usize) {
+    NODE_COLD_POOL
+        .try_with(|cell| {
+            cell.try_borrow()
+                .map_or((0, 0, 0), |p| (p.items.len(), p.retained_bytes(), p.lease.bytes()))
+        })
+        .unwrap_or((0, 0, 0))
+}
 impl crate::cold::Empty for NodeCold {
     const EMPTY: &'static Self = &NodeCold {
         rare: crate::cold::Cold::NONE,
@@ -173,6 +316,25 @@ impl crate::cold::Empty for NodeCold {
         help_side: None,
         trailing_space_on_double_click: None,
     };
+
+    const RECYCLES: bool = true;
+
+    #[inline]
+    fn alloc_cold_rc() -> Rc<Self> {
+        pop_node_cold_rc().unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
+    }
+
+    #[inline]
+    fn recycle_cold_rc(mut rc: Rc<Self>) {
+        let Some(slot) = Rc::get_mut(&mut rc) else {
+            return;
+        };
+        if slot.is_secure() {
+            return;
+        }
+        *slot = Self::EMPTY.clone();
+        park_node_cold_rc(rc);
+    }
 }
 
 impl crate::cold::Empty for NodeRare {
@@ -384,3 +546,162 @@ impl NodeRare {
 // `transition`, `scroll`, `memo`) never pay for the rare tail.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<NodeCold>() <= 160);
+
+#[cfg(test)]
+mod pool_tests {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::cold::{Cold, Empty};
+    use crate::edit::TextEdit;
+    use crate::el::{A11y, InputModelFlags, InputSpec, ScrollAxes};
+
+    struct OnDrop<F: Fn() + Send + Sync>(F);
+    impl<F: Fn() + Send + Sync> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    #[test]
+    fn node_cold_recycles_pointer_and_resets_every_field() {
+        clear_node_cold_pool();
+
+        let addr = {
+            let mut c: Cold<NodeCold> = Cold::NONE;
+            c.rare_mut().custom_role = Some("custom");
+            c.elided = Some(Elision::new(1, 3, 3));
+            c.label = Some(Cow::Owned("lbl".into()));
+            c.a11y.level = Some(3);
+            c.a11y.hidden = true;
+            c.memo = Some((Rc::from("m"), 9));
+            c.help = Some("tip".into());
+            c.focus.enabled = true;
+            c.static_scale = 1.5;
+            c.time_scale = 0.5;
+            c.scroll = Some(ScrollSpec::stick_bottom());
+            c.scroll_axes = ScrollAxes::X;
+            c.help_cut = true;
+            c.help_open = true;
+            c.help_side = Some(crate::Side::Bottom);
+            c.trailing_space_on_double_click = Some(false);
+            std::ptr::from_ref(c.get().unwrap()).addr()
+        };
+        assert_eq!(node_cold_pool_stats().0, 1);
+
+        let mut reused: Cold<NodeCold> = Cold::NONE;
+        {
+            let r = &mut *reused;
+            assert_eq!(std::ptr::from_ref(r).addr(), addr);
+            assert!(r.rare.is_empty());
+            assert_eq!(r.elided, None);
+            assert_eq!(r.label, None);
+            assert_eq!(r.a11y, A11y::EMPTY);
+            assert_eq!(r.memo, None);
+            assert_eq!(r.help, None);
+            assert!(r.focus.is_empty());
+            assert!(r.transition.is_none());
+            assert_eq!(r.static_scale, 1.0);
+            assert_eq!(r.time_scale, 1.0);
+            assert_eq!(r.scroll, None);
+            assert_eq!(r.scroll_axes, ScrollAxes::Y);
+            assert!(!r.help_cut);
+            assert!(!r.help_open);
+            assert_eq!(r.help_side, None);
+            assert_eq!(r.trailing_space_on_double_click, None);
+        }
+        drop(reused);
+
+        let mut owned = NodeCold::EMPTY.clone();
+        owned.label = Some(Cow::Borrowed("from-owned"));
+        let from_owned = Cold::from_owned(owned);
+        assert_eq!(std::ptr::from_ref(from_owned.get().unwrap()).addr(), addr);
+        assert_eq!(from_owned.label.as_deref(), Some("from-owned"));
+        drop(from_owned);
+
+        clear_node_cold_pool();
+    }
+
+    #[test]
+    fn secure_and_shared_node_cold_are_never_recycled() {
+        clear_node_cold_pool();
+
+        for kind in 0..3u8 {
+            let mut c: Cold<NodeCold> = Cold::NONE;
+            match kind {
+                0 => c.a11y.secure = true,
+                1 => {
+                    c.rare_mut().input = Some(Box::new(InputSpec::new(
+                        TextEdit::new("pw").secure(),
+                        InputModelFlags::default(),
+                    )));
+                }
+                _ => {
+                    let mut inp = InputSpec::new(TextEdit::new("pw"), InputModelFlags::default());
+                    inp.secure = true;
+                    c.rare_mut().input = Some(Box::new(inp));
+                }
+            }
+            drop(c);
+        }
+        assert_eq!(node_cold_pool_stats().0, 0);
+
+        let mut shared: Cold<NodeCold> = Cold::NONE;
+        shared.help_cut = true;
+        let clone = shared.clone();
+        drop(shared);
+        assert_eq!(node_cold_pool_stats().0, 0);
+        assert!(clone.help_cut);
+        drop(clone);
+        assert_eq!(node_cold_pool_stats().0, 1);
+
+        clear_node_cold_pool();
+    }
+
+    #[test]
+    fn nested_node_cold_drop_does_not_reenter_pool_borrow() {
+        clear_node_cold_pool();
+
+        let mut outer: Cold<NodeCold> = Cold::NONE;
+        outer.rare_mut().data.push(Arc::new(OnDrop(|| {
+            let mut inner: Cold<NodeCold> = Cold::NONE;
+            inner.label = Some(Cow::Borrowed("inner"));
+            drop(inner);
+        })));
+        drop(outer);
+        assert_eq!(node_cold_pool_stats().0, 2);
+
+        clear_node_cold_pool();
+    }
+
+    #[test]
+    fn node_cold_pool_enforces_cap_and_drains_on_hooks() {
+        clear_node_cold_pool();
+
+        let mut burst: Vec<Cold<NodeCold>> = Vec::with_capacity(MAX_NODE_COLD_POOL_LEN + 8);
+        for _ in 0..(MAX_NODE_COLD_POOL_LEN + 8) {
+            let mut c: Cold<NodeCold> = Cold::NONE;
+            c.help_cut = true;
+            burst.push(c);
+        }
+        drop(burst);
+        let (len, retained, lease) = node_cold_pool_stats();
+        assert_eq!(len, MAX_NODE_COLD_POOL_LEN);
+        #[cfg(target_pointer_width = "64")]
+        assert!(retained <= 256 * 1024);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_trim_hooks();
+        let (len, retained, lease) = node_cold_pool_stats();
+        assert_eq!(len, TRIM_KEEP_NODE_COLD);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        assert_eq!(node_cold_pool_stats(), (0, 0, 0));
+    }
+}
