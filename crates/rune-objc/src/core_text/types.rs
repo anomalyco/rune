@@ -19,15 +19,21 @@ pub const kCTFontTableGlyf: CTFontTableTag = u32::from_be_bytes(*b"glyf");
 pub const kCTFontTableCFF: CTFontTableTag = u32::from_be_bytes(*b"CFF ");
 /// Compact Font Format v2 outline table tag (`CFF2`).
 pub const kCTFontTableCFF2: CTFontTableTag = u32::from_be_bytes(*b"CFF2");
+/// Apple hierarchical variable glyph outline table tag (`hvgl`).
+pub const kCTFontTableHvgl: CTFontTableTag = u32::from_be_bytes(*b"hvgl");
 
-/// Returns `true` when `tag` is a standard SFNT outline table (`glyf`, `CFF `, or `CFF2`).
+/// Returns `true` when `tag` is a supported SFNT outline table on Apple targets
+/// (`glyf`, `CFF `, `CFF2`, or `hvgl`).
 #[inline]
 pub const fn is_supported_outline_table_tag(tag: CTFontTableTag) -> bool {
-    matches!(tag, kCTFontTableGlyf | kCTFontTableCFF | kCTFontTableCFF2)
+    matches!(
+        tag,
+        kCTFontTableGlyf | kCTFontTableCFF | kCTFontTableCFF2 | kCTFontTableHvgl
+    )
 }
 
-/// Returns `true` when `tags` contains at least one standard SFNT outline table
-/// (`glyf`, `CFF `, or `CFF2`).
+/// Returns `true` when `tags` contains at least one supported SFNT outline table on Apple targets
+/// (`glyf`, `CFF `, `CFF2`, or `hvgl`).
 #[inline]
 pub fn has_supported_outline_tags(tags: impl IntoIterator<Item = CTFontTableTag>) -> bool {
     tags.into_iter().any(is_supported_outline_table_tag)

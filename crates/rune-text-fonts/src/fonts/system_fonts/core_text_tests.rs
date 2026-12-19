@@ -185,9 +185,9 @@ fn system_chinese_pingfang_is_unsupported(locale: &str) -> Option<bool> {
     is_pingfang(fam, path.as_deref()).then(|| is_unsupported_pingfang(&font, fam, path.as_deref()))
 }
 
-/// CoreText offers PingFang for Chinese: when PingFang carries only unsupported outlines (such as
-/// `hvgl` on macOS 15+), Simplified takes Hiragino Sans GB and Traditional takes Heiti TC; when
-/// PingFang exposes readable outlines (`glyf`/`CFF `/`CFF2`), it is loaded directly.
+/// CoreText offers PingFang for Chinese: when PingFang lacks supported outlines, Simplified takes
+/// Hiragino Sans GB and Traditional takes Heiti TC; when PingFang exposes supported outlines
+/// (`glyf`/`CFF `/`CFF2`/`hvgl`), it is loaded directly.
 #[test]
 fn chinese_loads_supported_pingfang_or_non_pingfang_fallback() {
     if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
@@ -638,10 +638,9 @@ fn fallback_family_files_handles_process_registered_nameless_font() {
 fn pingfang_rejection_tracks_outline_tables_and_skips_non_pingfang_probe() {
     use rune_objc::core_text::{
         CTFontTableTag, has_supported_outline_tags, kCTFontTableCFF, kCTFontTableCFF2,
-        kCTFontTableGlyf,
+        kCTFontTableGlyf, kCTFontTableHvgl,
     };
 
-    const HVGL: CTFontTableTag = u32::from_be_bytes(*b"hvgl");
     const CMAP: CTFontTableTag = u32::from_be_bytes(*b"cmap");
 
     let pingfang_path = Path::new("/System/Library/Fonts/PingFang.ttc");
@@ -661,7 +660,9 @@ fn pingfang_rejection_tracks_outline_tables_and_skips_non_pingfang_probe() {
             [CMAP, kCTFontTableGlyf].as_slice(),
             [kCTFontTableCFF].as_slice(),
             [CMAP, kCTFontTableCFF2].as_slice(),
-            [HVGL, kCTFontTableGlyf].as_slice(),
+            [kCTFontTableHvgl].as_slice(),
+            [CMAP, kCTFontTableHvgl].as_slice(),
+            [kCTFontTableHvgl, kCTFontTableGlyf].as_slice(),
         ] {
             assert!(
                 !is_unsupported_pingfang_with(family, path, || has_supported_outline_tags(
@@ -670,7 +671,7 @@ fn pingfang_rejection_tracks_outline_tables_and_skips_non_pingfang_probe() {
                 "{family:?} ({path:?}) with supported tags {supported:?} must be accepted"
             );
         }
-        for unsupported in [[HVGL].as_slice(), [CMAP, HVGL].as_slice(), [].as_slice()] {
+        for unsupported in [[CMAP].as_slice(), [].as_slice()] {
             assert!(
                 is_unsupported_pingfang_with(family, path, || has_supported_outline_tags(
                     unsupported.iter().copied()

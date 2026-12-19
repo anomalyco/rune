@@ -17,6 +17,8 @@ pub enum FaceKind {
     Plain,
     /// It has colour glyphs, which outlines can't draw.
     Color,
+    /// It uses a platform-only glyph table (such as `hvgl`), which outlines can't draw.
+    Platform,
     /// Its `OS/2` ranges claim Han, kana or Hangul.
     Cjk,
     /// It carries TrueType hints (a font program, `fpgm`).
@@ -125,7 +127,7 @@ impl RasterState {
             return (Found::Elsewhere, outline::Hinting::None);
         };
         let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(&font_ref));
-        if kind == FaceKind::Color {
+        if matches!(kind, FaceKind::Color | FaceKind::Platform) {
             return (Found::Elsewhere, outline::Hinting::None);
         }
         let hint = outline_hinting(smoothing, kind, &font_ref, ppem);
@@ -190,7 +192,7 @@ impl RasterState {
         let face_key = (font.data.id(), font.index);
         let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
         let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(&font_ref));
-        if kind == FaceKind::Color {
+        if matches!(kind, FaceKind::Color | FaceKind::Platform) {
             return None;
         }
         let ppem = face.size * k;
@@ -619,13 +621,8 @@ fn reconstruct_gpu_mask_inner(
     let Ok(font_ref) = FontRef::from_index(blob, index) else {
         return false;
     };
-    let kind = *scratch
-        .face_kinds
-        .entry((key.font, index))
-        .or_insert_with(|| face_kind(&font_ref));
-    if kind == FaceKind::Color {
-        return false;
-    }
+    let kind = *scratch.face_kinds.entry((key.font, index)).or_insert_with(|| face_kind(&font_ref));
+    if matches!(kind, FaceKind::Color | FaceKind::Platform) { return false; }
     let ppem = f32::from_bits(key.size);
     let hinting = outline_hinting(smoothing, kind, &font_ref, ppem);
     let tt_hinted = is_tt_hinted(hinting);
@@ -828,6 +825,7 @@ fn face_kind(font: &FontRef<'_>) -> FaceKind {
     if [tags::COLR, tags::CBDT, tags::SBIX, tags::SVG].iter().any(|&tag| font.table_data(tag).is_some()) {
         return FaceKind::Color;
     }
+    if crate::raster::apple_hvgl::is_hvgl_only(font) { return FaceKind::Platform; }
     // ulUnicodeRange2: Hiragana (bit 49), Hangul syllables (56), CJK unified ideographs (59).
     let range2 = font.table_data(tags::OS2).and_then(|t| t.get(46..50)).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     if range2 & (1 << 17 | 1 << 24 | 1 << 27) != 0 { return FaceKind::Cjk; }
@@ -1077,6 +1075,15 @@ mod outline_run_tests {
         let color_blob = FontBlob::from_vec(sfnt_with_tables(&[(*b"COLR", &[0; 16])]));
         let color_face = make_face(color_blob, 0, 0, false);
         assert!(r.prepare_outline_run(FontSmoothing::WindfoilChromium, &color_face, &[], 1.0, 0).is_none());
+
+        let hvgl_blob = FontBlob::from_vec(sfnt_with_tables(&[(*b"hvgl", &[0; 16])]));
+        let hvgl_face = make_face(hvgl_blob.clone(), 0, 0, false);
+        let mut atlas = Atlas::new();
+        let mut out = Vec::new();
+        assert!(r.prepare_outline_run(FontSmoothing::Windfoil, &hvgl_face, &[], 1.0, 0).is_none());
+        assert!(r.push_outline(&mut atlas, FontSmoothing::Windfoil, &hvgl_face, &[], 1, [0.0, 0.0], 1.0, 0, 0, &mut out).is_none());
+        let hvgl_key = outline::Key { font: hvgl_blob.id(), index: 0, glyph: 1, coords: 0, skew: 0, hinted: 0 };
+        assert!(atlas.outlines.cached_glyph(&hvgl_key).is_none());
 
         let bad_blob = FontBlob::from_static(&[0u8; 4]);
         let bad_face = make_face(bad_blob, 0, 0, false);

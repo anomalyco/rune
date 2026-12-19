@@ -179,11 +179,18 @@ fn scanner_rejects_hvgl_and_empty_name_id_16_without_falling_back_to_name_id_1()
     ));
     assert!(scan::scan_blob(&empty_16, SourceId::new(1), None).is_empty());
 
-    // HVGL table rejects the face.
+    // HVGL-only face is accepted on Apple targets (CoreText rasterizer) and rejected elsewhere.
     let hvgl = FontBlob::from_vec(build_synthetic_sfnt(
         &[(1, 0x0409, "HvglFam")],
         Some((*b"hvgl", vec![0u8; 16])),
     ));
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    {
+        let hvgl_scanned = scan::scan_blob(&hvgl, SourceId::new(2), None);
+        assert_eq!(hvgl_scanned.len(), 1);
+        assert_eq!(hvgl_scanned[0].family_name, "HvglFam");
+    }
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
     assert!(scan::scan_blob(&hvgl, SourceId::new(2), None).is_empty());
 }
 

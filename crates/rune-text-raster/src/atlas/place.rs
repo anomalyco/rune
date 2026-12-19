@@ -200,7 +200,35 @@ impl crate::raster::RasterState {
                         )
                     })
                     .flatten();
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+                let placed = crate::raster::apple_hvgl::is_hvgl_only(&font_ref).then(|| {
+                    let smooth = self.apple.resolve().dilate || smoothing == FontSmoothing::Windfoil;
+                    use crate::raster::apple_hvgl::{HvglRaster, Job, rasterize_alpha};
+                    match rasterize_alpha(
+                        &mut self.hvgl_faces,
+                        &Job {
+                            blob: &font.data,
+                            index: font.index,
+                            font: &font_ref,
+                            coords,
+                            glyph,
+                            ppem: font_size,
+                            phase_x,
+                            shift_y,
+                            skew,
+                            bold: face.bold,
+                            smooth,
+                        },
+                    ) {
+                        HvglRaster::Bitmap(data, at) => match atlas.put(at.width, at.height, &data, at.left, at.top) {
+                            Some(g) => Rasterized::Placed(g),
+                            None => Rasterized::Unplaced,
+                        },
+                        HvglRaster::Empty => Rasterized::Empty,
+                        HvglRaster::Failed => Rasterized::Unplaced,
+                    }
+                });
+                #[cfg(not(any(target_os = "windows", all(target_vendor = "apple", not(target_family = "wasm")))))]
                 let placed = None;
                 let placed = match placed {
                     Some(p) => p,

@@ -9,7 +9,27 @@ use crate::fonts::blob::FontBlob;
 use crate::fonts::locale::{FontStyle, FontWeight, FontWidth};
 
 const COLOR_TAGS: [Tag; 3] = [tags::COLR, tags::CBDT, tags::SBIX];
+#[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
 const HVGL_TAG: Tag = Tag::new(*b"hvgl");
+
+/// Whether `font` carries an `hvgl` table without a fallback outline format supported here.
+///
+/// Apple targets rasterize `hvgl`-only faces via CoreText; all other targets require `glyf`,
+/// `CFF `, or `CFF2`.
+fn has_unsupported_hvgl(font: &FontRef<'_>) -> bool {
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    {
+        let _ = font;
+        false
+    }
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    {
+        font.table_data(HVGL_TAG).is_some()
+            && [tags::GLYF, tags::CFF, tags::CFF2]
+                .iter()
+                .all(|&tag| font.table_data(tag).is_none())
+    }
+}
 const MAC_STYLE_BOLD: u16 = 1 << 0;
 const MAC_STYLE_ITALIC: u16 = 1 << 1;
 
@@ -255,7 +275,7 @@ fn scan_single_face(
     source_id: SourceId,
     override_info: Option<&FontInfoOverride>,
 ) -> Option<ScannedFace> {
-    if font.table_data(HVGL_TAG).is_some() {
+    if has_unsupported_hvgl(font) {
         return None;
     }
     let family_name = resolve_family_name(
@@ -320,7 +340,7 @@ pub fn probe_faces_meta(data: &[u8]) -> Option<Vec<(String, FontWidth, FontStyle
         let Ok(face) = FontRef::from_index(data, i) else {
             continue;
         };
-        if face.table_data(HVGL_TAG).is_some() {
+        if has_unsupported_hvgl(&face) {
             continue;
         }
         let Some(family) = resolve_family_name(&face, None) else {
@@ -345,7 +365,7 @@ pub fn probe_single_face_meta(data: &[u8]) -> Option<Option<(String, FontWeight)
         let Ok(face) = FontRef::from_index(data, i) else {
             continue;
         };
-        if face.table_data(HVGL_TAG).is_some() {
+        if has_unsupported_hvgl(&face) {
             continue;
         }
         let Some(family) = resolve_family_name(&face, None) else {

@@ -311,29 +311,59 @@ pub fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<u8>, u3
     Some((dst, bw, bh, rad))
 }
 
-/// Alpha fallback for bitmap or colour glyphs (e.g. emoji) when outline extraction returns `None`.
+/// Alpha fallback for bitmap, colour, or Apple `hvgl`-only glyphs when outline extraction returns `None`.
 fn bitmap_or_color_alpha(
     color_faces: &mut crate::raster::color_glyph::ColorFaces,
-    font_data: &crate::fonts::blob::FontData,
+    hvgl_faces: &mut crate::raster::apple_hvgl::Faces,
+    face: &Face,
     font: &FontRef<'_>,
     coords: &[i16],
     glyph: u32,
     ppem: f32,
-) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
+    phase_x: f32,
+    shift_y: f32,
+    smooth: bool,
+) -> Result<Option<(Vec<u8>, u32, u32, i32, i32)>, ()> {
     if let Some((rgba, at)) = crate::raster::colr::rasterize_rgba(font, glyph, ppem, coords)
         .or_else(|| crate::raster::bitmap::rasterize_color_rgba(font, glyph, ppem))
-        .or_else(|| crate::raster::color_glyph::platform_rgba(color_faces, font_data, font, glyph, ppem))
+        .or_else(|| crate::raster::color_glyph::platform_rgba(color_faces, &face.font, font, glyph, ppem))
     {
         let (w, h) = (at.width, at.height);
         if w > 0 && h > 0 && w <= MAX_EFFECT_DIM && h <= MAX_EFFECT_DIM && rgba.len() == (w as usize) * (h as usize) * 4
         {
             let alpha: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
             if alpha.iter().any(|&v| v != 0) {
-                return Some((alpha, w, h, at.left, at.top));
+                return Ok(Some((alpha, w, h, at.left, at.top)));
             }
         }
     }
-    let (alpha, at) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem)?;
+    let (alpha, at) = if let Some(hit) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem) {
+        hit
+    } else if crate::raster::apple_hvgl::is_hvgl_only(font) {
+        use crate::raster::apple_hvgl::{HvglRaster, Job, rasterize_alpha};
+        match rasterize_alpha(
+            hvgl_faces,
+            &Job {
+                blob: &face.font.data,
+                index: face.font.index,
+                font,
+                coords,
+                glyph,
+                ppem,
+                phase_x,
+                shift_y,
+                skew: face.skew,
+                bold: face.bold,
+                smooth,
+            },
+        ) {
+            HvglRaster::Bitmap(data, placement) => (data, placement),
+            HvglRaster::Empty => return Ok(None),
+            HvglRaster::Failed => return Err(()),
+        }
+    } else {
+        return Ok(None);
+    };
     let (w, h) = (at.width, at.height);
     if w == 0
         || h == 0
@@ -342,9 +372,9 @@ fn bitmap_or_color_alpha(
         || alpha.len() != (w as usize) * (h as usize)
         || !alpha.iter().any(|&v| v != 0)
     {
-        return None;
+        return Ok(None);
     }
-    Some((alpha, w, h, at.left, at.top))
+    Ok(Some((alpha, w, h, at.left, at.top)))
 }
 
 impl RasterState {
@@ -398,6 +428,7 @@ impl RasterState {
             return Placed::Other;
         };
         let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
+        let mut fallback_failed = false;
         let raster = match effect {
             GlyphEffect::Stroke { width_px } => {
                 let extra = if face.bold { synthetic_bold::stroke(font_size) } else { 0.0 };
@@ -420,7 +451,26 @@ impl RasterState {
                         }
                     })
                     .or_else(|| {
-                        bitmap_or_color_alpha(&mut self.color_faces, font, &font_ref, coords, glyph, font_size)
+                        let smooth = crate::raster::apple_hvgl::is_hvgl_only(&font_ref)
+                            && (self.apple.resolve().dilate || smoothing == FontSmoothing::Windfoil);
+                        match bitmap_or_color_alpha(
+                            &mut self.color_faces,
+                            &mut self.hvgl_faces,
+                            face,
+                            &font_ref,
+                            coords,
+                            glyph,
+                            font_size,
+                            phase_x,
+                            shift_y,
+                            smooth,
+                        ) {
+                            Ok(hit) => hit,
+                            Err(()) => {
+                                fallback_failed = true;
+                                None
+                            }
+                        }
                     });
                 base.and_then(|(data, w, h, left, top)| {
                     let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);
@@ -438,6 +488,7 @@ impl RasterState {
                 Some(g) => Rasterized::Placed(g),
                 None => Rasterized::Unplaced,
             },
+            None if fallback_failed => Rasterized::Unplaced,
             None => Rasterized::Empty,
         };
         match placed {

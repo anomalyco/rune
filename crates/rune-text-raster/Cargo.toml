@@ -93,8 +93,9 @@ web-sys = { workspace = true, optional = true, features = [
     "Window",
 ] }
 
-[target.'cfg(target_os = "ios")'.dependencies]
-# CoreGraphics and CoreText fallback for Apple Color Emoji `emjc`-compressed `sbix` strikes on iOS.
+[target.'cfg(all(target_vendor = "apple", not(target_family = "wasm")))'.dependencies]
+# CoreGraphics and CoreText rasterization for Apple `hvgl`-only fonts (macOS/iOS) and
+# Apple Color Emoji `emjc`-compressed `sbix` strikes (iOS).
 rune-objc = { workspace = true, features = ["core-graphics", "core-text"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
