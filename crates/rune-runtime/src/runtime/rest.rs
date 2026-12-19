@@ -59,6 +59,7 @@ impl types::TreeState {
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
         shrink_vec(&mut self.root_origins, 64);
+        shrink_vec(&mut self.topo, 64);
         // On periodic active trims with recent commits keep spare_nodes large enough to ping-pong
         // the current tree without reallocating on the next commit; on true idle rest or after a
         // 30 s sustained-trim window with zero commits release it completely.
@@ -183,7 +184,9 @@ impl RuntimeCore {
                     input.clear_pixel_closures();
                 }
             }
+            let before_gen = self.tree.nodes_gen();
             self.tree.nodes_changed();
+            self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());
             self.tree.lists.forget();
             dropped = true;
         }
@@ -251,9 +254,12 @@ impl RuntimeCore {
         self.tree.hidden_boxes = hidden_boxes;
         self.tree.local_overrides = HashMap::default();
         shrink_vec(&mut self.tree.root_origins, 64);
+        shrink_vec(&mut self.tree.topo, 64);
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
+        let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
+        self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());
         self.tree.built = false;
         self.instances = Vec::new();
         self.marks = Vec::new();
