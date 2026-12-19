@@ -842,13 +842,7 @@ fn sync_pool_gauge() {
 impl Drop for El {
     #[inline]
     fn drop(&mut self) {
-        if let Some(text) = self.text.take() {
-            recycle_text_spec_rc(text.into_rc());
-        }
-        if self.children.capacity() != 0 {
-            let children = std::mem::take(&mut self.children);
-            recycle_children(children);
-        }
+        recycle::drop_el(self);
     }
 }
 

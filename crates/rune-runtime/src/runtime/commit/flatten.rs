@@ -9,7 +9,7 @@ mod enter;
 #[doc(hidden)] pub mod source;
 #[doc(hidden)] pub mod text_prep;
 
-use cold::{pack_cold_owned, pack_cold_ref};
+use cold::{pack_cold_owned_with, pack_cold_ref};
 use node_prep::{inherit_hover_within, take_foreground};
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
@@ -372,6 +372,9 @@ fn enter_node<E: FlattenEl>(
         extra_children.reverse();
     }
     let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(header.motion);
+    let allow_cold_recycle = !header.in_secure
+        && input.as_deref().is_none_or(|i| !i.secure && !i.edit.is_secure())
+        && text.as_deref().is_none_or(|t| !types::node_pack::text_is_secure(t));
     let mut cold = if E::cold_is_empty(&cold)
         && custom_role.is_none()
         && trace_namespace.is_none()
@@ -408,6 +411,7 @@ fn enter_node<E: FlattenEl>(
                 time_scale,
                 scroll_chrome,
             },
+            allow_cold_recycle,
         )
     };
     if clear_ro { demote_input::clear_cold_read_only(&mut cold); }

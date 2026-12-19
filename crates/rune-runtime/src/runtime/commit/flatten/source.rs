@@ -327,7 +327,7 @@ impl Place {
     fn style_mut_and_vis<'a>(&'a mut self, s: &'a mut Self::Scratch) -> (&'a mut CompactStyle, &'a Visual);
     fn finish(self, s: Self::Scratch) -> FinishedWork<Self::Style, Self::Cold, Self::Children>;
     fn cold_is_empty(cold: &Self::Cold) -> bool;
-    fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold>;
+    fn pack_cold(cold: Self::Cold, meta: ColdMeta, allow_recycle: bool) -> crate::cold::Cold<NodeCold>;
     fn children_is_empty(children: &Self::Children) -> bool;
     fn recycle_empty_children(children: Self::Children);
     #[cfg(any(test, feature = "test-helpers"))]
@@ -445,7 +445,7 @@ impl FlattenEl for El {
         (key, handlers, text, vis, cold, style, (memo, children))
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_empty() }
-    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_owned(cold, meta) }
+    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta, allow_recycle: bool) -> crate::cold::Cold<NodeCold> { pack_cold_owned_with(cold, meta, allow_recycle) }
 
     #[inline(always)]
     fn children_is_empty((memo, children): &Self::Children) -> bool {
@@ -494,7 +494,7 @@ impl<'e> FlattenEl for &'e El {
         (self.key.to_node_key(), self.handlers.clone(), s.text, s.vis, self.cold.get(), s.style, self)
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_none() }
-    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }
+    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta, _allow_recycle: bool) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }
 
     #[inline(always)]
     fn children_is_empty(el: &Self::Children) -> bool {

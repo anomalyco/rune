@@ -44,16 +44,35 @@ impl Clone for NodeColdSlot {
     }
 }
 
+#[inline]
+pub(crate) fn text_is_secure(spec: &TextSpec) -> bool {
+    spec.redacted || spec.cold.get().is_some_and(|c| c.secure_revealed || c.secure_concealed)
+}
+
+impl Drop for super::Node {
+    #[inline]
+    fn drop(&mut self) {
+        if self.in_secure() {
+            self.cold.discard_cold();
+        }
+    }
+}
+
 impl Drop for NodeColdSlot {
     #[inline]
     fn drop(&mut self) {
         if let Some(mut extra) = self.0.take() {
             // Drop payload fields before touching TLS so nested drops cannot re-enter `EXTRA_POOL`.
+            let discard_cold = extra.text.as_ref().is_some_and(|nt| text_is_secure(&nt.spec));
             if let Some(nt) = extra.text.take() {
                 drop(nt.layout);
                 crate::el::pool::recycle_text_spec_rc(nt.spec.into_rc());
             }
-            extra.cold = crate::cold::Cold::NONE;
+            if discard_cold {
+                extra.cold.discard();
+            } else {
+                extra.cold = crate::cold::Cold::NONE;
+            }
             recycle_extra_box(extra);
         }
     }
@@ -77,6 +96,14 @@ impl NodeColdSlot {
     #[inline(always)]
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         self.0.as_deref().is_none_or(|e| e.cold.is_empty())
+    }
+
+    /// Drops any owned `Cold<NodeCold>` without returning it to the recycle pool.
+    #[inline]
+    #[doc(hidden)] pub fn discard_cold(&mut self) {
+        if let Some(extra) = self.0.as_deref_mut() {
+            extra.cold.discard();
+        }
     }
 
     #[inline(always)]
