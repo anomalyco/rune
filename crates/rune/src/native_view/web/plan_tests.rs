@@ -648,3 +648,46 @@ fn under_shield_preserves_rounded_corners_with_occluders_and_overlap() {
     }
     assert!(!in_shield(&o_rects, 100.0, 50.0), "uncovered overlap center must stay clickable");
 }
+
+#[test]
+fn rounded_ancestor_clip_emits_css_inset_composes_with_occluders_and_clears() {
+    use crate::NativeViewRoundedClip;
+
+    let slot = NativeView::new();
+    let card = NativeViewRoundedClip { rect: [0.0, 0.0, 400.0, 400.0], radii: [24.0; 4] };
+    // Bottom-flush child at 2x DPR: [0, 40, 200, 160] CSS px inside [0, 0, 200, 200] card (r=12).
+    let draw = make_draw(&slot, [0.0, 80.0, 400.0, 320.0], None, 0.0, 1.0, false, Vec::new())
+        .with_rounded_clip(Some(card));
+    let plan = WebSlotPlan::from_draw(&draw, 2.0, 0.0, 1).expect("rounded clip plan");
+    assert_eq!(
+        plan.clip_path.as_deref(),
+        Some("inset(-40px 0px 0px 0px round 12px 12px 12px 12px)")
+    );
+
+    // Disjoint interior occluder stays in single evenodd SVG path with rounded outer subpath.
+    let mid_occ = Occluder::from_parts([80.0, 120.0, 120.0, 80.0], [0.0; 4], 1.0, Some(Color::WHITE));
+    let occ_draw = make_draw(&slot, [0.0, 80.0, 400.0, 320.0], None, 0.0, 1.0, false, vec![mid_occ])
+        .with_rounded_clip(Some(card));
+    let occ_plan = WebSlotPlan::from_draw(&occ_draw, 2.0, 0.0, 1).expect("evenodd plan");
+    let occ_cp = occ_plan.clip_path.as_deref().expect("clip path");
+    assert!(occ_cp.starts_with("path(evenodd, 'M12 -40"), "got {occ_cp}");
+
+    // Occluder overlapping bottom-right rounded corner switches to parity-safe nonzero path.
+    let corner_occ = Occluder::from_parts([360.0, 360.0, 40.0, 40.0], [0.0; 4], 1.0, Some(Color::WHITE));
+    let corner_draw = make_draw(&slot, [0.0, 80.0, 400.0, 320.0], None, 0.0, 1.0, false, vec![corner_occ])
+        .with_rounded_clip(Some(card));
+    let corner_plan = WebSlotPlan::from_draw(&corner_draw, 2.0, 0.0, 1).expect("nonzero plan");
+    assert!(corner_plan.clip_path.as_deref().is_some_and(|s| s.starts_with("path(nonzero, '")));
+
+    // Cleared rounded_clip resets clip_path to None and encodes a clear flag.
+    let cleared_draw = make_draw(&slot, [0.0, 80.0, 400.0, 320.0], None, 0.0, 1.0, false, Vec::new());
+    let cleared_plan = WebSlotPlan::from_draw(&cleared_draw, 2.0, 0.0, 1).expect("cleared plan");
+    assert_eq!(cleared_plan.clip_path, None);
+    let (mut nums, mut clips) = (Vec::new(), String::new());
+    encode_slot_updates(&[plan], &[cleared_plan], &[], false, &mut nums, &mut clips);
+    assert_eq!(nums.len(), SLOT_UPDATE_STRIDE);
+    let flags = nums[12] as u32;
+    assert_ne!(flags & SLOT_FLAG_CLIP_PATH_CHANGED, 0);
+    assert_eq!(flags & SLOT_FLAG_HAS_CLIP_PATH, 0);
+    assert!(clips.is_empty());
+}

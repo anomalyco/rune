@@ -11,7 +11,8 @@
 use rune_json::{Value, json};
 
 use super::super::cutout::{
-    ClipCutout, MaskPlan, any_cutouts_overlap, clip_cutouts_from_draw, plan_mask, subtract_rects,
+    ClipCutout, MaskPlan, any_cutouts_overlap, clip_cutouts_from_draw, plan_mask,
+    rounded_clip_from_draw, subtract_rects,
 };
 use super::super::focus::{FocusDir, PlatformFocusEvent, ResponderCommand};
 use super::super::{
@@ -116,7 +117,7 @@ fn push_u64(out: &mut String, mut n: u64) {
 }
 
 /// Appends one clockwise axis-aligned rectangle SVG subpath `M x0 y0 H x1 V y1 H x0 Z`.
-fn push_rect_subpath(out: &mut String, rect: [f64; 4]) {
+pub(super) fn push_rect_subpath(out: &mut String, rect: [f64; 4]) {
     let x0 = rect[0];
     let y0 = rect[1];
     let x1 = rect[0] + rect[2];
@@ -138,7 +139,7 @@ fn push_rect_subpath(out: &mut String, rect: [f64; 4]) {
 }
 
 /// Appends one clockwise rounded-rectangle SVG subpath for `cutout`.
-fn push_cutout_subpath(out: &mut String, cutout: &ClipCutout) {
+pub(super) fn push_cutout_subpath(out: &mut String, cutout: &ClipCutout) {
     let [tl, tr, br, bl] = cutout.radii;
     if tl <= 0.0 && tr <= 0.0 && br <= 0.0 && bl <= 0.0 {
         push_rect_subpath(out, cutout.rect);
@@ -280,12 +281,19 @@ impl WebSlotPlan {
         let cutouts = clip_cutouts_from_draw(unshifted_clip, &draw.occluders, scale);
         let mask_plan = plan_mask(unshifted_clip[2], unshifted_clip[3], &cutouts);
         let fully_occluded = matches!(mask_plan, MaskPlan::FullyOccluded);
+        let rounded_clip = rounded_clip_from_draw(unshifted_clip, draw.rounded_clip, scale);
         // Under-hosted views rely on Rune's canvas compositing above them and the hit-shield
         // for pointer routing, so leave the slot wrapper unmasked by occluders.
         let clip_path = if under {
             None
         } else {
-            css_clip_path(unshifted_clip[2], unshifted_clip[3], &cutouts, &mask_plan)
+            super::rounded_clip::css_clip_path_with_rounded(
+                unshifted_clip[2],
+                unshifted_clip[3],
+                &cutouts,
+                &mask_plan,
+                rounded_clip.as_ref(),
+            )
         };
         let half_inner = inner_frame[2].min(inner_frame[3]) * 0.5;
         let radius = round2(raw_radius.clamp(0.0, half_inner.max(0.0)));

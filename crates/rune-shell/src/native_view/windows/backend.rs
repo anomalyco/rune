@@ -11,8 +11,8 @@ use std::rc::{Rc, Weak};
 
 use rune_win32::Win32::Foundation::{HMODULE, HWND};
 use rune_win32::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, RGN_DIFF, RGN_ERROR,
-    SetWindowRgn,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HGDIOBJ, HRGN, RGN_DIFF,
+    RGN_ERROR, SetWindowRgn,
 };
 use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
@@ -30,7 +30,85 @@ use crate::platform::win32::is_live_hwnd;
 use super::super::NativeViewId;
 use super::super::focus::{FocusDir, FocusInbox};
 use super::focus::{enter_container, is_hwnd_inside};
-use super::plan::{RoundRegionSpec, SlotDiff, WinAppliedState, WinClipRegion, inert_ex_style};
+use super::plan::{
+    RoundRegionSpec, SlotDiff, WinAppliedState, WinClipRegion, WinRoundedClip, inert_ex_style,
+};
+
+/// Subtracts each intersecting positive-radius corner spandrel (`corner_box \ circle`) of `rc`
+/// from `base` via `CombineRgn(..., RGN_DIFF)`. Returns `false` on any GDI failure.
+///
+/// # Safety
+/// `base` must be a live mutable `HRGN` owned by the caller on the current thread. Every
+/// temporary `HRGN` allocated here is deleted before returning.
+unsafe fn apply_rounded_clip_to_rgn(
+    base: HRGN,
+    clip_w: i32,
+    clip_h: i32,
+    rc: WinRoundedClip,
+) -> bool {
+    let corners = [
+        (rc.ellipses[0], rc.left, rc.top, true, true),
+        (rc.ellipses[1], rc.right, rc.top, false, true),
+        (rc.ellipses[2], rc.right, rc.bottom, false, false),
+        (rc.ellipses[3], rc.left, rc.bottom, true, false),
+    ];
+    for (ellipse, cx, cy, is_left, is_top) in corners {
+        if ellipse <= 0 {
+            continue;
+        }
+        let rad = ellipse.div_ceil(2);
+        let (bx0, bx1, ox0, ox1) = if is_left {
+            (cx, cx.saturating_add(rad), cx, cx.saturating_add(ellipse))
+        } else {
+            (cx.saturating_sub(rad), cx, cx.saturating_sub(ellipse), cx)
+        };
+        let (by0, by1, oy0, oy1) = if is_top {
+            (cy, cy.saturating_add(rad), cy, cy.saturating_add(ellipse))
+        } else {
+            (cy.saturating_sub(rad), cy, cy.saturating_sub(ellipse), cy)
+        };
+        let ix0 = bx0.max(0);
+        let iy0 = by0.max(0);
+        let ix1 = bx1.min(clip_w);
+        let iy1 = by1.min(clip_h);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            continue;
+        }
+        // SAFETY: creates two temporary `HRGN`s in `clip_hwnd`-local coordinates, computes the
+        // corner spandrel `spandrel \ circle`, subtracts it from the live `base`, and releases
+        // both temporaries before returning.
+        unsafe {
+            let spandrel = CreateRectRgn(ix0, iy0, ix1, iy1);
+            if spandrel.is_null() {
+                return false;
+            }
+            let circle = CreateRoundRectRgn(
+                ox0,
+                oy0,
+                ox1.saturating_add(1),
+                oy1.saturating_add(1),
+                ellipse,
+                ellipse,
+            );
+            if circle.is_null() {
+                DeleteObject(spandrel as HGDIOBJ);
+                return false;
+            }
+            let diff_ok = CombineRgn(spandrel, spandrel, circle, RGN_DIFF) != RGN_ERROR;
+            DeleteObject(circle as HGDIOBJ);
+            if !diff_ok {
+                DeleteObject(spandrel as HGDIOBJ);
+                return false;
+            }
+            let sub_ok = CombineRgn(base, base, spandrel, RGN_DIFF) != RGN_ERROR;
+            DeleteObject(spandrel as HGDIOBJ);
+            if !sub_ok {
+                return false;
+            }
+        }
+    }
+    true
+}
 use super::wndproc::{
     CLIP_CLASS, CONTAINER_CLASS, ParkingWindow, SlotWndState, ensure_classes, get_window_long_ptr,
     register_hwnd, resize_direct_children, set_window_long_ptr, unregister_hwnd,
@@ -486,8 +564,29 @@ impl Backend {
                 // bail out without updating `last_clip_region`. Windows assumes ownership of `base`
                 // on `SetWindowRgn` success (`!= 0`), and we delete `base` on failure (`0`).
                 unsafe {
-                    let base = CreateRectRgn(0, 0, r.width, r.height);
+                    let (bx0, by0, bx1, by1) = match r.rounded {
+                        Some(rc) => (
+                            rc.left.max(0),
+                            rc.top.max(0),
+                            r.width.min(rc.right),
+                            r.height.min(rc.bottom),
+                        ),
+                        None => (0, 0, r.width, r.height),
+                    };
+                    let base = if bx1 > bx0 && by1 > by0 {
+                        CreateRectRgn(bx0, by0, bx1, by1)
+                    } else {
+                        CreateRectRgn(0, 0, 0, 0)
+                    };
                     if base.is_null() {
+                        return;
+                    }
+                    if let Some(rc) = r.rounded
+                        && bx1 > bx0
+                        && by1 > by0
+                        && !apply_rounded_clip_to_rgn(base, r.width, r.height, rc)
+                    {
+                        DeleteObject(base as HGDIOBJ);
                         return;
                     }
                     for c in &r.cutouts {

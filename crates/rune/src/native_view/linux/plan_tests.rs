@@ -603,3 +603,52 @@ fn linux_native_view_starts_supported_but_unbacked_until_attached_to_window() {
     assert!(slot.has_subviews());
     assert!(!slot.is_backed(), "set_occupied must not fabricate a backing handle");
 }
+
+#[test]
+fn x11_rounded_ancestor_clip_trims_corners_intersects_occluders_and_clears() {
+    use crate::NativeViewRoundedClip;
+
+    let slot = NativeView::new();
+    let full = X11Capabilities::from_shape_version(1, 1);
+    let none = X11Capabilities::NONE;
+    let card = NativeViewRoundedClip { rect: [0.0, 0.0, 200.0, 200.0], radii: [12.0; 4] };
+    // Bottom-flush view [0, 40, 200, 160]: top remains full width, bottom corners are trimmed.
+    let draw = make_draw(&slot, [0.0, 40.0, 200.0, 160.0], None, 0.0, false, Vec::new())
+        .with_rounded_clip(Some(card));
+    let X11SlotPlan::Visible(st) = plan_x11_slot(&draw, full) else {
+        panic!("expected visible X11 slot");
+    };
+    let bands = st.clip_shape.as_deref().expect("rounded clip bands");
+    assert_eq!(bands[0].x, 0);
+    assert_eq!(bands[0].y, 0);
+    assert_eq!(bands[0].w, 200);
+    assert!(bands[0].h >= 148, "upper rows clear of bottom corners stay full width: {:?}", bands[0]);
+    let last = bands.last().unwrap();
+    assert_eq!(i32::from(last.y) + i32::from(last.h), 160);
+    assert!(last.x > 0 && last.w < 200, "bottom corner row must be inset: {last:?}");
+    assert!(!X11SlotDiff::compute(Some(&st), &st).clip_shape_changed);
+
+    // Without SHAPE bounding, unoccluded slot stays visible as rectangular (no clip_shape).
+    let X11SlotPlan::Visible(no_shape) = plan_x11_slot(&draw, none) else {
+        panic!("expected visible without SHAPE");
+    };
+    assert_eq!(no_shape.clip_shape, None);
+
+    // Intersects with an occluder cutout without leaving occluded pixels inside any band.
+    let occ_draw = make_draw(&slot, [0.0, 40.0, 200.0, 160.0], None, 0.0, false, vec![occ([50.0, 60.0, 40.0, 40.0])])
+        .with_rounded_clip(Some(card));
+    let X11SlotPlan::Visible(occ_st) = plan_x11_slot(&occ_draw, full) else {
+        panic!("expected visible occluded slot");
+    };
+    let occ_rects = occ_st.clip_shape.as_deref().expect("intersected rects");
+    assert!(!occ_rects.is_empty());
+    assert!(occ_rects.iter().all(|r| !(r.x <= 60 && i32::from(r.x) + i32::from(r.w) > 60 && r.y <= 30 && i32::from(r.y) + i32::from(r.h) > 30)));
+
+    // Clearing rounded_clip resets clip_shape back to None.
+    let plain = make_draw(&slot, [0.0, 40.0, 200.0, 160.0], None, 0.0, false, Vec::new());
+    let X11SlotPlan::Visible(cleared) = plan_x11_slot(&plain, full) else {
+        panic!("expected visible cleared slot");
+    };
+    assert_eq!(cleared.clip_shape, None);
+    assert!(X11SlotDiff::compute(Some(&st), &cleared).clip_shape_changed);
+}

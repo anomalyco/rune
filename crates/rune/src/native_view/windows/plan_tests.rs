@@ -395,3 +395,49 @@ fn child_resize_uses_async_pos_distinguishes_invalid_same_process_and_foreign_ch
     assert_eq!(child_resize_uses_async_pos(1000, 42, 2000), Some(true));
     assert_eq!(child_resize_uses_async_pos(1000, 99, 1), Some(true));
 }
+
+#[test]
+fn win_rounded_ancestor_clip_translates_diffs_and_clears() {
+    use super::plan::{WinClipRegion, WinRoundedClip, win_rounded_clip_from_draw};
+    use crate::{NativeViewDraw, NativeViewPlacement, NativeViewRoundedClip};
+
+    let clip = PhysicalRect::new(20, 100, 240, 120);
+    let card = NativeViewRoundedClip { rect: [20.0, 20.0, 240.0, 200.0], radii: [8.0, 12.0, 16.0, 6.0] };
+    let local = win_rounded_clip_from_draw(clip, Some(card)).expect("touches bottom corners");
+    assert_eq!(local, WinRoundedClip { left: 0, top: -80, right: 240, bottom: 120, ellipses: [16, 24, 32, 12] });
+
+    // Zero radii or inset clip clear of all corner zones stay None.
+    assert_eq!(win_rounded_clip_from_draw(clip, None), None);
+    assert_eq!(
+        win_rounded_clip_from_draw(clip, Some(NativeViewRoundedClip { rect: card.rect, radii: [0.0; 4] })),
+        None
+    );
+    assert_eq!(win_rounded_clip_from_draw(PhysicalRect::new(50, 50, 100, 100), Some(card)), None);
+
+    // WinAppliedState tracks clip_region and SlotDiff flags transition back to None when cleared.
+    let slot = NativeView::new();
+    let base = NativeViewDraw::from_parts(
+        rune_motion::NodeId(1),
+        slot.id(),
+        [20.0, 100.0, 240.0, 120.0],
+        None,
+        0.0,
+        false,
+        1.0,
+        NativeViewPlacement::Above,
+        false,
+        true,
+        Vec::new(),
+        slot.downgrade(),
+        None,
+    );
+    let rounded_state = WinAppliedState::from_draw(&base.clone().with_rounded_clip(Some(card))).unwrap();
+    assert_eq!(
+        rounded_state.clip_region,
+        Some(WinClipRegion { width: 240, height: 120, rounded: Some(local), cutouts: Vec::new() })
+    );
+    assert!(!SlotDiff::compute(Some(&rounded_state), &rounded_state).clip_region_changed);
+    let cleared_state = WinAppliedState::from_draw(&base).unwrap();
+    assert_eq!(cleared_state.clip_region, None);
+    assert!(SlotDiff::compute(Some(&rounded_state), &cleared_state).clip_region_changed);
+}
