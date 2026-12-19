@@ -92,6 +92,7 @@ impl SurfaceRenderer {
             .sampled_surfaces
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let log = &mut *log;
         std::mem::swap(&mut log.committed, &mut log.active);
         log.active.clear();
     }

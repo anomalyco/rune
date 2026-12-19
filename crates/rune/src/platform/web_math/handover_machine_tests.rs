@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use super::{
     BarrierWaitKind, FINISH_LIMIT, GlSyncPoll, GlSyncPollEffect, GlSyncPollEvent, HandoverEffect,
-    HandoverEvent, HandoverState, TIMEOUT_PAD, barrier_wait_kind, should_redraw_after_gpu_check,
-    web_wants_frame,
+    HandoverEvent, HandoverState, TIMEOUT_PAD, barrier_wait_kind,
+    handover_gpu_flip_samples_presented, should_redraw_after_gpu_check, web_wants_frame,
 };
 use crate::machine::Seq;
 
