@@ -38,7 +38,12 @@ impl PaintBuildCoreExt for RuntimeCore {
         let (_paint_time, _blend) = (crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint), crate::theme::scope(self.paint.srgb_blend));
         self.motion.landed.flush_pending();
         let s = self.env.scale;
-        if spatial::spatial_nodes_enabled() && !self.paint.is_masked_snapshot_pass() && self.try_spatial_pure_scroll(s) { return false; }
+        if spatial::spatial_nodes_enabled() && !self.paint.is_masked_snapshot_pass() {
+            let prev_hit = self.tree.hit_geom_gen;
+            if self.try_spatial_pure_scroll(s) {
+                return self.finish_spatial_pure_scroll_interaction(self.tree.hit_geom_gen != prev_hit);
+            }
+        }
         let (snap_px, mut retry, mut retained_retried) = (|v: f32| grid(v, s) * s, false, false);
         loop {
         let finish::PaintFrameInit {
