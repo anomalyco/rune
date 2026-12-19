@@ -452,6 +452,65 @@ fn selection_copy_html_works_without_selection_copy_and_respects_nearest_provide
 }
 
 #[test]
+fn selection_copy_html_alone_excludes_secure_descendants() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct App {
+        secure_only: bool,
+        paths: Rc<RefCell<Vec<String>>>,
+        calls: Rc<Cell<usize>>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let paths = s.paths.clone();
+        let calls = s.calls.clone();
+        let mut group = col()
+            .key("doc")
+            .size(200.0, 200.0)
+            .selection_group(true)
+            .selection_copy_html(move |sel| {
+                calls.set(calls.get() + 1);
+                *paths.borrow_mut() = sel.texts().iter().map(|t| t.path().to_owned()).collect();
+                Some(format!("<div>{}</div>", sel.text()))
+            });
+        if !s.secure_only {
+            group = group.child(crate::text("Alpha").key("a").selectable(true));
+        }
+        group = group
+            .child(crate::text("SecretDirect").key("s1").selectable(true).secure())
+            .child(col().secure().child(crate::text("SecretNested").key("s2").selectable(true)));
+        if !s.secure_only {
+            group = group.child(crate::text("Beta").key("b").selectable(true));
+        }
+        group
+    }
+    let run = |secure_only: bool| {
+        let paths = Rc::new(RefCell::new(Vec::new()));
+        let calls = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            App { secure_only, paths: paths.clone(), calls: calls.clone() },
+            view,
+            (200.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.select_all_text("doc"));
+        rt.frame(0.0);
+        (rt.copy_content(), paths.borrow().clone(), calls.get())
+    };
+
+    let (mixed, mixed_paths, mixed_calls) = run(false);
+    assert_eq!(mixed_calls, 1);
+    assert_eq!(mixed, Some(("Alpha\nBeta".to_owned(), Some("<div>Alpha\nBeta</div>".to_owned()))));
+    assert_eq!(mixed_paths, vec!["a", "b"]);
+
+    let (only_secure, secure_paths, secure_calls) = run(true);
+    assert_eq!(only_secure, None);
+    assert_eq!(secure_calls, 0);
+    assert!(secure_paths.is_empty());
+}
+
+#[test]
 fn selection_copy_html_alone_handles_virtual_host_and_inner_doc_copy_precedence() {
     use std::cell::RefCell;
     use std::rc::Rc;

@@ -691,3 +691,103 @@ fn inline_image_help_shows_tooltip_over_its_box_without_emitting_a11y_image() {
         "inline images must not emit separate Role::Image accessibility nodes",
     );
 }
+
+#[test]
+fn scrolled_single_line_pill_inline_image_tooltip_tracks_scroll_and_clips() {
+    use crate::{InlineImage, Pixels};
+
+    struct State {
+        edit: TextEdit,
+        px: Pixels,
+        scale: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let px = s.px.clone();
+        let field = text_input(&s.edit, TextStyle::new(16.0, 400.0).lh(22.0))
+            .key("field")
+            .single_line()
+            .size(120.0, 34.0)
+            .padding(6.0)
+            .on_edit(|s: &mut State| &mut s.edit)
+            .pill_inline_image(move |id| match id {
+                "emoji:a" => Some(InlineImage::new(px.clone(), 20.0, 12.0, 4.0).help("First")),
+                "emoji:b" => Some(InlineImage::new(px.clone(), 20.0, 12.0, 4.0).help("Second")),
+                _ => None,
+            });
+        el().w_full()
+            .h_full()
+            .child(el().pin(Some(60.0), Some(40.0), None, None).scale(s.scale).child(field))
+    }
+
+    let px = Pixels::new();
+    px.set(20, 16, vec![255; 20 * 16 * 4]);
+    for k in [1.0_f32, 1.5] {
+        let mut edit = TextEdit::new(" ").rich();
+        edit.insert_pill("emoji:a", ":a:");
+        edit.insert(" ");
+        edit.insert(&"x".repeat(40));
+        edit.insert(" ");
+        edit.insert_pill("emoji:b", ":b:");
+        edit.insert(" ");
+        edit.focused = true;
+        edit.set_caret(0);
+
+        let mut rt = Runtime::new(
+            State { edit, px: px.clone(), scale: k },
+            view,
+            (800.0, 240.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        let i = node_by_key(&rt, "field");
+        let e = rt.drawn_box(i);
+        let pad = 6.0 * k;
+        let boxes0 = rt.core().inline_icon_boxes(i, e);
+        assert_eq!(boxes0.len(), 1, "scale {k}: only :a: fits before scrolling: {boxes0:?}");
+        assert_eq!(boxes0[0].0, 0);
+        let a_box = boxes0[0].1;
+        let (ax, ay) = mid(a_box);
+        let (tip0, _) = rest(&mut rt, ax, ay).expect("first pill tooltip before scroll");
+        assert_eq!(tip0, "First");
+
+        rt.update(|s, _| {
+            let end = s.edit.text.len();
+            s.edit.set_caret(end);
+        });
+        rt.frame(1.0 / 60.0);
+
+        let i = node_by_key(&rt, "field");
+        let path = rt.tree.nodes[i].path.clone();
+        let scroll_x = rt.core().edit.input_scroll.get(path.as_str()).copied().unwrap_or(0.0);
+        assert!(scroll_x > 100.0, "scale {k}: expected horizontal scroll, got {scroll_x}");
+
+        let e = rt.drawn_box(i);
+        let boxes1 = rt.core().inline_icon_boxes(i, e);
+        assert_eq!(boxes1.len(), 1, "scale {k}: only :b: fits after scrolling: {boxes1:?}");
+        assert_eq!(boxes1[0].0, 1);
+        let b_box = boxes1[0].1;
+        assert!(
+            b_box[0] >= e[0] + pad - 0.1
+                && b_box[2] <= e[2] - pad + 0.1
+                && b_box[1] >= e[1] - 0.1
+                && b_box[3] <= e[3] + 0.1,
+            "scale {k}: b_box {b_box:?} must stay clipped inside {e:?}",
+        );
+
+        let partial = [e[0], e[1], b_box[0] + 5.0 + pad, e[3]];
+        let p_boxes = rt.core().inline_icon_boxes(i, partial);
+        assert_eq!(p_boxes.len(), 1, "scale {k}: partial box retained: {p_boxes:?}");
+        assert!((p_boxes[0].1[2] - (b_box[0] + 5.0)).abs() < 0.1, "scale {k}: {p_boxes:?}");
+
+        let (bx, by) = mid(b_box);
+        let (tip1, tip1_rect) = rest(&mut rt, bx, by).expect("second pill tooltip after scroll");
+        assert_eq!(tip1, "Second");
+        assert!(tip1_rect[1] >= b_box[3], "scale {k}: tip {tip1_rect:?} below {b_box:?}");
+        assert!(rest(&mut rt, ax, ay).is_none(), "scale {k}: scrolled-off :a: must not show tooltip");
+        assert!(
+            rest(&mut rt, bx + scroll_x * k, by).is_none(),
+            "scale {k}: unscrolled :b: position outside field must not show tooltip",
+        );
+    }
+}

@@ -553,7 +553,7 @@ fn compute_layout_inner(
             }
             let mut lh = text_h;
             if let Some(trailing) = spec.cold.trailing_last_line
-                && matches!(l, TextFlow::Single(_) | TextFlow::Custom(_))
+                && matches!(l, TextFlow::Single(_) | TextFlow::Custom(_) | TextFlow::Paragraphs(_))
                 && let Some([child_w, child_h]) = inline::trailing_size(trailing_sizes, i)
             {
                 let cw = match avail.width {
