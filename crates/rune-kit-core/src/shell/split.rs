@@ -916,8 +916,8 @@ mod tests {
         // Page forwards window_drag(false) and preserves explicit Toolbar::window_drag(true).
         let run_page = |page_drag: Option<bool>, tb_drag: Option<bool>| {
             let mut prt = Runtime::new(
-                (),
-                move |_: &(), _: &mut Cx<()>| {
+                (page_drag, tb_drag),
+                |&(page_drag, tb_drag): &(Option<bool>, Option<bool>), _: &mut Cx<(Option<bool>, Option<bool>)>| {
                     let k = Kit::neutral(true);
                     let mut p = Page::new(el().w_full().h_full()).toolbar_in_panel().frame_inset(10.0);
                     if let Some(on) = page_drag { p = p.window_drag(on); }
@@ -939,8 +939,8 @@ mod tests {
         // Standalone Toolbar defaults to draggable and honors window_drag(false).
         let run_tb = |tb_drag: Option<bool>| {
             let mut trt = Runtime::new(
-                (),
-                move |_: &(), _: &mut Cx<()>| {
+                tb_drag,
+                |&tb_drag: &Option<bool>, _: &mut Cx<Option<bool>>| {
                     let k = Kit::neutral(true);
                     let tb = Toolbar::new().title("Solo");
                     col().w_full().child(match tb_drag { Some(on) => tb.window_drag(on), None => tb }.build(&k))
