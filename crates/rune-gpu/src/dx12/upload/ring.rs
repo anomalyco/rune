@@ -20,10 +20,10 @@ use super::{
     plan_staged_texture_write, resolve_dx12_texture_copy, zero_buffer_uncovered,
 };
 use crate::dx12::command::{
-    LazyInitShadow, RetainedResources, SubmissionStats, ensure_subresource_initialized_direct,
+    LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct,
 };
 use crate::dx12::readback::BufferMapState;
-use crate::dx12::sync::{Dx12SyncState, ensure_buffer_submittable};
+use crate::dx12::sync::{Dx12SyncState, PendingPreamble, ensure_buffer_submittable};
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
@@ -639,13 +639,15 @@ impl UploadRing {
         guard.staged = copies;
     }
 
-    /// Flushes staged CPU-to-GPU copies onto a direct command list (called under `submit_lock`).
+    /// Flushes staged CPU-to-GPU copies into `preamble` (called under `submit_lock`), opening
+    /// a direct command list only when at least one staged copy is queued.
     /// Returned [`StagedUploadGuard`] restores drained copies on drop until `commit` runs.
     pub(crate) fn flush_staged_copies(
         self: &Arc<Self>,
         sync: &Dx12SyncState,
+        preamble: &mut PendingPreamble<'_>,
         lazy_shadow: &mut LazyInitShadow,
-    ) -> Result<Option<(Dx12CommandBuffer, StagedUploadGuard)>, Dx12Error> {
+    ) -> Result<Option<StagedUploadGuard>, Dx12Error> {
         let copies = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.staged.is_empty() {
@@ -656,14 +658,10 @@ impl UploadRing {
         };
         let staged_guard = StagedUploadGuard { ring: Arc::clone(self), copies };
         let device = &sync.device;
-        let drain = &sync.drain;
-        let (allocator, trim_state, list) = sync.acquire_command_pair(
+        let (list, scratch) = preamble.get_or_open(
             "CreateCommandAllocator(upload)",
             "CreateCommandList(upload)",
         )?;
-
-        let mut scratch = sync.cmd_pool.acquire_scratch();
-        let record_res = (|| -> Result<(), Dx12Error> {
         // Run texture lazy-init clears first (they emit their own direct transitions on `list`) so
         // every remaining `COPY_DEST` transition can be collected and emitted in one batch.
         for copy in &staged_guard.copies {
@@ -679,7 +677,7 @@ impl UploadRing {
             };
             for layer in layers {
                 ensure_subresource_initialized_direct(
-                    device, self, &list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut scratch.retained,
+                    device, self, list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut scratch.retained,
                 )?;
             }
         }
@@ -730,7 +728,7 @@ impl UploadRing {
                 StagedCopy::Buffer { slice, dst, dst_offset, size } => {
                     let (dst_offset, size) = (*dst_offset, *size);
                     if lazy_shadow.buffer_needs_zero(dst) {
-                        zero_buffer_uncovered(device, self, &list, dst, dst_offset, size, &mut scratch.retained)?;
+                        zero_buffer_uncovered(device, self, list, dst, dst_offset, size, &mut scratch.retained)?;
                         lazy_shadow.mark_buffer_zeroed(dst);
                     }
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
@@ -812,30 +810,8 @@ impl UploadRing {
                 }
             }
         }
-        Ok(())
-        })();
-        if let Err(err) = record_res {
-            sync.release_abandoned_open(list, allocator, trim_state);
-            sync.cmd_pool.release_scratch(scratch);
-            return Err(err);
-        }
-        let drain_marker = drain.record(&list);
-        // SAFETY: closing open upload command list prior to submission.
-        if let Err(e) = unsafe { list.Close() } {
-            drop(list);
-            sync.release_allocator(allocator, trim_state, SubmissionStats::default());
-            sync.cmd_pool.release_scratch(scratch);
-            return Err(Dx12Error::from_win("Close(upload)", &e));
-        }
-        let commands = staged_guard.copies.len() as u32;
-        Ok(Some((Dx12CommandBuffer {
-            allocator: Some(allocator),
-            trim_state: Some(trim_state),
-            stats: SubmissionStats { lists: 1, commands },
-            list: Some(list),
-            drain_marker,
-            scratch,
-        }, staged_guard)))
+        preamble.add_commands(staged_guard.copies.len() as u32);
+        Ok(Some(staged_guard))
     }
 
     /// Atomically converts all retained [`UploadSlice`]s in `submitted` into [`UploadSlabPin`]s

@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::dx12::Dx12Error;
-use crate::dx12::sync::Dx12SyncState;
+use crate::dx12::sync::{Dx12SyncState, PendingPreamble};
 use crate::dx12::upload::{
     Dx12Buffer, Dx12Texture, Dx12TextureView, UploadRing, emit_non_rtds_zero_subresource,
     zero_buffers_direct,
@@ -37,7 +37,7 @@ use crate::win_com::d3d12::*;
 #[cfg(all(test, not(feature = "test-gpu-noop")))]
 use super::clear::{d3d12_plane_count, dsv_clear_flags_for_aspect};
 use super::clear::{dsv_clear_planes, view_layer_range, view_mip_range};
-use super::{Dx12CommandBuffer, Dx12CommandEncoder, EncoderRecorder, RetainedResources, SubmissionStats};
+use super::{Dx12CommandBuffer, Dx12CommandEncoder, EncoderRecorder, RetainedResources};
 
 /// Summary of one encoder's operations on a single `(mip, layer, plane)` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,14 +483,16 @@ struct ClearTask<'a> {
 }
 
 /// Evaluates `cb`'s lazy-init summaries and recycled placed buffers against `shadow` + shared
-/// [`LazyInit`] at submit time, returning an optional preamble command buffer that transitions and
-/// zero-clears every still-uninitialized subresource/plane and buffer needed by `cb`.
+/// [`LazyInit`] at submit time, recording transitions and zero-clears into `preamble` for every
+/// still-uninitialized subresource/plane and buffer needed by `cb`.
 ///
 /// Updates `shadow` once preamble recording succeeds; on error `shadow` rolls back saved states.
 pub(crate) fn build_lazy_init_preamble(
     sync: &Dx12SyncState,
-    cb: &Dx12CommandBuffer, shadow: &mut LazyInitShadow,
-) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
+    cb: &Dx12CommandBuffer,
+    preamble: &mut PendingPreamble<'_>,
+    shadow: &mut LazyInitShadow,
+) -> Result<(), Dx12Error> {
     let recorded = &cb.scratch.lazy_init_ops;
     let bufs: SmallBuf<&Dx12Buffer, 8> = cb
         .scratch
@@ -499,7 +501,7 @@ pub(crate) fn build_lazy_init_preamble(
         .map(|r| &r.buffer)
         .filter(|b| shadow.buffer_needs_zero(b))
         .collect();
-    if recorded.is_empty() && bufs.is_empty() { return Ok(None); }
+    if recorded.is_empty() && bufs.is_empty() { return Ok(()); }
     let mut tasks: SmallBuf<ClearTask<'_>, 8> = SmallBuf::new();
     let mut updates: SmallVec<(usize, u32, u32, u32, bool), 16> = SmallVec::new();
     for (rec_idx, rec) in recorded.iter().enumerate() {
@@ -528,60 +530,34 @@ pub(crate) fn build_lazy_init_preamble(
             }
         }
     }
-    let preamble = if tasks.is_empty() && bufs.is_empty() {
-        None
-    } else {
+    if !tasks.is_empty() || !bufs.is_empty() {
         let device = &sync.device;
-        let drain = &sync.drain;
         let ring = &sync.upload_ring;
         let commands = (bufs.len() + tasks.len()) as u32;
-        let (allocator, trim_state, list) = sync.acquire_command_pair(
+        let (list, scratch) = preamble.get_or_open(
             "CreateCommandAllocator(lazy_init_preamble)",
             "CreateCommandList(lazy_init_preamble)",
         )?;
-        let mut scratch = sync.cmd_pool.acquire_scratch();
-        let record_res = (|| -> Result<(), Dx12Error> {
-            for &buf in &bufs {
-                zero_buffers_direct(device, ring, &list, &[buf], shadow, &mut scratch.retained)?;
-            }
-            for task in tasks {
-                if let Some(view) = task.view {
-                    emit_clear_direct(&list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
-                    scratch.retained.views.push(view);
-                    scratch.retained.textures.push(task.texture.clone());
-                } else {
-                    emit_non_rtds_zero_subresource(device, ring, &list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut scratch.retained)?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(err) = record_res {
-            sync.release_abandoned_open(list, allocator, trim_state);
-            sync.cmd_pool.release_scratch(scratch);
-            return Err(err);
+        for &buf in &bufs {
+            zero_buffers_direct(device, ring, list, &[buf], shadow, &mut scratch.retained)?;
         }
-        let drain_marker = drain.record(&list);
-        // SAFETY: close lazy-init preamble command list prior to execution.
-        if let Err(e) = unsafe { list.Close() } {
-            drop(list);
-            sync.release_allocator(allocator, trim_state, SubmissionStats::default());
-            sync.cmd_pool.release_scratch(scratch);
-            return Err(Dx12Error::from_win("Close(lazy_init_preamble)", &e));
+        for task in tasks {
+            if let Some(view) = task.view {
+                emit_clear_direct(list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
+                scratch.retained.views.push(view);
+                scratch.retained.textures.push(task.texture.clone());
+            } else {
+                emit_non_rtds_zero_subresource(device, ring, list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut scratch.retained)?;
+            }
         }
-        Some(Dx12CommandBuffer {
-            allocator: Some(allocator),
-            trim_state: Some(trim_state),
-            stats: SubmissionStats { lists: 1, commands },
-            list: Some(list),
-            drain_marker, scratch,
-        })
-    };
+        preamble.add_commands(commands);
+    }
     for buf in bufs { shadow.mark_buffer_zeroed(buf); }
     for (rec_idx, mip, layer, plane, final_init) in updates {
         let rec = &recorded[rec_idx];
         shadow.set(&rec.lazy, rec.mips, rec.layers, rec.planes, mip, layer, plane, final_init);
     }
-    Ok(preamble)
+    Ok(())
 }
 
 /// Clears any uninitialized planes of `(mip, layer)` directly on `list` before a staged upload
