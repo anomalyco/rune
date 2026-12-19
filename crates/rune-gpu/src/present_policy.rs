@@ -473,6 +473,50 @@ pub fn outline_gliding_for_adapter(info: &crate::AdapterInfo) -> bool {
     outline_gliding_for_adapter_with(info, parse_outline_glide_override(env_val.as_deref()))
 }
 
+/// First macOS major version (macOS 26 Tahoe) where Intel Metal GPUs are defensively routed to
+/// `CpuPainter` under `CpuFirst::Auto` when no healthy non-Intel Metal GPU is present.
+pub const MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR: u32 = 26;
+
+/// Whether a macOS Metal adapter should be deferred to `CpuPainter` under `CpuFirst::Auto`.
+///
+/// On `macOS >= 26`, Intel Metal drivers (including `AppleIntelICLGraphicsMTLDriver 24.5.9` on
+/// `MacBookPro16,2` and OCLP-patched Intel Macs) can fault inside
+/// `IGRenderClearEncoder::writePSState` during render command encoder setup (Refs
+/// `anomalyco/opencode#72889`). Intel Ice Lake (Iris Plus) and UHD 630 report
+/// `MTLGPUFamily::Metal3`, so `has_metal3` does not exempt Intel GPUs here. Apple Silicon
+/// (`MTLGPUFamily::Apple1`), AMD Radeon GPUs, macOS `< 26`, and explicit `CpuFirst::Off` /
+/// `CpuFirst::Gpu` (`prefer-gpu`) / `WGPU_ADAPTER_NAME` overrides stay on Metal.
+pub fn should_prefer_cpu_for_macos_gpu(
+    macos_major: u32,
+    adapter_name: &str,
+    is_apple_silicon: bool,
+    has_metal3: bool,
+) -> bool {
+    let _ = has_metal3;
+    macos_major >= MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR
+        && !is_apple_silicon
+        && !has_ascii_word_ignore_case(adapter_name, "amd")
+        && !has_ascii_word_ignore_case(adapter_name, "radeon")
+        && has_ascii_word_ignore_case(adapter_name, "intel")
+}
+
+/// Picks the preferred Metal device index among `candidates` (`(unified_memory, deferred)`),
+/// keeping non-deferred GPUs ahead of Intel GPUs deferred on `macOS >= 26` (so dual-GPU Macs
+/// such as `MacBookPro16,1` choose AMD Radeon Pro instead of Intel UHD 630) while honoring
+/// `prefer_integrated` within each tier and falling back to deferred devices when none are
+/// healthy (such as explicit `CpuFirst::Off` / `CpuFirst::Gpu` on an Intel-only Mac).
+pub fn pick_preferred_macos_metal_index(
+    candidates: &[(bool, bool)],
+    prefer_integrated: bool,
+) -> Option<usize> {
+    candidates
+        .iter()
+        .position(|&(unified, deferred)| !deferred && unified == prefer_integrated)
+        .or_else(|| candidates.iter().position(|&(_, deferred)| !deferred))
+        .or_else(|| candidates.iter().position(|&(unified, _)| unified == prefer_integrated))
+        .or_else(|| (!candidates.is_empty()).then_some(0))
+}
+
 #[cfg(test)]
 #[path = "present_policy_tests.rs"]
 mod tests;
