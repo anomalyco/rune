@@ -76,6 +76,7 @@ impl OverlayCore {
         self.poll_pending_layer(app);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            self.sync_layer_drop_interest(app.rt());
             let closed = match self.surface.live_mut().map(|l| &mut l.backing) {
                 Some(Backing::Layer(layer)) => layer.drain().map(|kind| (kind, layer.close_reason().map(str::to_owned))),
                 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -283,6 +284,47 @@ impl OverlayCore {
                     layer.set_secure_focus(secure);
                 }
             }
+        }
+    }
+
+    /// Snapshot key gating `RuntimeCore::drop_target_kinds()` scans for a Wayland layer surface.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn layer_drop_sync_key(
+        rt: &RuntimeCore,
+    ) -> crate::platform::wayland::drop::binding::SyncKey {
+        crate::platform::wayland::drop::binding::SyncKey {
+            commit: rt.commit_generation(),
+            modal: rt.active_modal(),
+            active_drag: false,
+            text_drag_and_drop: rt.text_drag_and_drop(),
+        }
+    }
+
+    /// Computes incoming `DropInterest` for a Wayland layer surface from `rt`'s live view tree.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn layer_drop_interest(
+        rt: &RuntimeCore,
+    ) -> crate::platform::wayland::drop::types::DropInterest {
+        let (files, text) = rt.drop_target_kinds();
+        crate::platform::wayland::drop::types::DropInterest { files, text }
+    }
+
+    /// Syncs the overlay's computed `DropInterest` to its live or pending Wayland layer surface
+    /// whenever `SyncKey` changes (zero tree scans on steady frames).
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn sync_layer_drop_interest(&mut self, rt: &RuntimeCore) {
+        if self.active_layer().is_none() {
+            self.layer_drop_sync = None;
+            return;
+        }
+        let key = Self::layer_drop_sync_key(rt);
+        if self.layer_drop_sync == Some(key) {
+            return;
+        }
+        let interest = Self::layer_drop_interest(rt);
+        if let Some(layer) = self.active_layer_mut() {
+            layer.set_drop_interest(interest);
+            self.layer_drop_sync = Some(key);
         }
     }
 

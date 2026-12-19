@@ -348,8 +348,9 @@ impl Linux {
                 }
             }
             if out.is_none()
-                && let Some(patch) = delta::select_running_appimage_patch(
+                && let Some(patch) = delta::select_running_appimage_patch_with(
                     payload, dest, self.engine.store().as_ref(), &self.cfg.updater.current_version,
+                    self.engine.digest_provider().as_ref(),
                 )
             {
                 match try_one(Some((&patch, dest))) {
@@ -774,4 +775,4 @@ impl Platform for Linux {
 }
 
 pub use self::detect::platform;
-pub use self::xdg::{run_if_asked, run_if_asked_with_config};
+pub use self::xdg::{run_if_asked, run_if_asked_with_config, run_if_asked_with_digest};

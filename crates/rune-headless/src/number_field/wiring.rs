@@ -30,6 +30,8 @@ pub struct NumberFieldWiring {
     pub(super) controlled: Option<Controlled>,
     pub(super) preserve_invalid_draft: bool,
     pub(super) select_all_on_focus: Option<bool>,
+    pub(super) drag_selection: Option<bool>,
+    pub(super) accepts_text_drop: Option<bool>,
     pub(super) input_budget: Option<InputBudget>,
     pub(super) input_mode: Option<InputMode>,
     pub(super) autofill: Option<Autofill>,
@@ -162,6 +164,12 @@ impl NumberFieldWiring {
         }
         if let Some(on) = self.select_all_on_focus {
             e = e.select_all_on_focus(on);
+        }
+        if let Some(on) = self.drag_selection {
+            e = e.drag_selection(on);
+        }
+        if let Some(on) = self.accepts_text_drop {
+            e = e.accepts_text_drop(on);
         }
         if let (Some(v), Some((min, max))) = (self.value, self.a11y_bounds) {
             e = e.range_value(v, min, max);

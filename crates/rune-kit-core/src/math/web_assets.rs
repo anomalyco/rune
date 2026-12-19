@@ -43,6 +43,25 @@ impl MathAsset {
             Self::Fonts => 1,
         }
     }
+
+    pub(super) const fn expected_sha256(self) -> &'static str {
+        match self {
+            Self::Wasm => super::wasm_hash::WASM_DEFLATE_SHA256,
+            Self::Fonts => super::wasm_hash::KATEX_FONTS_SHA256,
+        }
+    }
+}
+
+/// Returns `true` iff `bytes` matches the pinned 64-character lowercase SHA-256 digest for
+/// `asset` in `wasm_hash.rs`, using constant-time byte comparison.
+pub(super) fn verify_asset_sha256(asset: MathAsset, bytes: &[u8]) -> bool {
+    matches_sha256_hex(bytes, asset.expected_sha256())
+}
+
+fn matches_sha256_hex(bytes: &[u8], expected_hex: &str) -> bool {
+    let digest = rune_sha::sha256(bytes);
+    let actual_hex = rune_sha::hex_lower_32(&digest);
+    rune_sha::constant_time_eq(&actual_hex, expected_hex.as_bytes())
 }
 
 /// Explicit per-asset lazy-fetch state (`Unloaded | Loading | Ready | Failed`).

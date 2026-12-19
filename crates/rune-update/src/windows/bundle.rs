@@ -10,7 +10,7 @@ use std::os::windows::{
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use rune_sha::Sha256;
+use crate::crypto::{DigestProvider, ShaDigestProvider, hash_reader_sha256};
 use rune_win32::Win32::{
     Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
     Storage::FileSystem::{
@@ -52,6 +52,13 @@ impl BundleId {
 
 /// Computes the full [`BundleId`] of `dir` for `exe_name` and optional `companion_dll`.
 pub fn identify(dir: &Path, exe_name: &str, companion_dll: Option<&str>) -> io::Result<BundleId> {
+    identify_with(dir, exe_name, companion_dll, &ShaDigestProvider)
+}
+
+/// Like [`identify`], hashing binaries through `digest`.
+pub fn identify_with(
+    dir: &Path, exe_name: &str, companion_dll: Option<&str>, digest: &dyn DigestProvider,
+) -> io::Result<BundleId> {
     let dir_meta = fs::symlink_metadata(dir)?;
     if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !dir_meta.is_dir() {
         return Err(io::Error::other(
@@ -65,7 +72,7 @@ pub fn identify(dir: &Path, exe_name: &str, companion_dll: Option<&str>) -> io::
             "bundle executable is missing or a reparse point",
         ));
     }
-    let (exe_len, exe_sha256) = hash_file(&exe)?;
+    let (exe_len, exe_sha256) = hash_file_with(&exe, digest)?;
     let (dll_path, dll_len, dll_sha256) = match companion_dll {
         Some(dll_name) => {
             let dll = dir.join(dll_name);
@@ -78,7 +85,7 @@ pub fn identify(dir: &Path, exe_name: &str, companion_dll: Option<&str>) -> io::
                             "bundle library is not a regular file or is a reparse point",
                         ));
                     }
-                    let (len, sha) = hash_file(&dll)?;
+                    let (len, sha) = hash_file_with(&dll, digest)?;
                     (Some(dll), Some(len), Some(sha))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None, None),
@@ -88,43 +95,41 @@ pub fn identify(dir: &Path, exe_name: &str, companion_dll: Option<&str>) -> io::
         None => (None, None, None),
     };
     let file_id = bundle_file_id(dir, &exe, dll_path.as_deref());
-    Ok(BundleId {
-        file_id,
-        exe_len,
-        exe_sha256,
-        dll_len,
-        dll_sha256,
-    })
+    Ok(BundleId { file_id, exe_len, exe_sha256, dll_len, dll_sha256 })
 }
 
 /// Strict bundle identity verification (never accepts a legacy pre-DLL receipt for a thin-launcher
 /// bundle carrying a companion DLL).
 pub fn matches_id(
-    dir: &Path,
-    exe_name: &str,
-    companion_dll: Option<&str>,
-    expected: &BundleId,
+    dir: &Path, exe_name: &str, companion_dll: Option<&str>, expected: &BundleId,
 ) -> bool {
-    matches_id_inner(dir, exe_name, companion_dll, expected, None)
+    matches_id_inner(dir, exe_name, companion_dll, expected, None, &ShaDigestProvider)
+}
+
+/// Like [`matches_id`], hashing binaries through `digest` when falling back from `file_id`.
+pub fn matches_id_with(
+    dir: &Path, exe_name: &str, companion_dll: Option<&str>, expected: &BundleId,
+    digest: &dyn DigestProvider,
+) -> bool {
+    matches_id_inner(dir, exe_name, companion_dll, expected, None, digest)
 }
 
 /// Like [`matches_id`], but permits a legacy pre-DLL receipt (`dll_len == None && dll_sha256 == None`)
 /// to match a thin-launcher directory when the companion DLL's PE version positively equals
 /// `expected_version`.
 pub fn matches_id_for_version(
-    dir: &Path,
-    exe_name: &str,
-    companion_dll: Option<&str>,
-    expected: &BundleId,
+    dir: &Path, exe_name: &str, companion_dll: Option<&str>, expected: &BundleId,
     expected_version: &str,
 ) -> bool {
-    matches_id_inner(
-        dir,
-        exe_name,
-        companion_dll,
-        expected,
-        Some(expected_version),
-    )
+    matches_id_inner(dir, exe_name, companion_dll, expected, Some(expected_version), &ShaDigestProvider)
+}
+
+/// Like [`matches_id_for_version`], hashing binaries through `digest`.
+pub fn matches_id_for_version_with(
+    dir: &Path, exe_name: &str, companion_dll: Option<&str>, expected: &BundleId,
+    expected_version: &str, digest: &dyn DigestProvider,
+) -> bool {
+    matches_id_inner(dir, exe_name, companion_dll, expected, Some(expected_version), digest)
 }
 
 fn normalize_version(v: &str) -> &str {
@@ -133,11 +138,8 @@ fn normalize_version(v: &str) -> &str {
 }
 
 fn matches_id_inner(
-    dir: &Path,
-    exe_name: &str,
-    companion_dll: Option<&str>,
-    expected: &BundleId,
-    expected_version: Option<&str>,
+    dir: &Path, exe_name: &str, companion_dll: Option<&str>, expected: &BundleId,
+    expected_version: Option<&str>, digest: &dyn DigestProvider,
 ) -> bool {
     let exe = dir.join(exe_name);
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
@@ -215,7 +217,7 @@ fn matches_id_inner(
     }
 
     if expected.exe_sha256.is_empty()
-        || !hash_file(&exe)
+        || !hash_file_with(&exe, digest)
             .is_ok_and(|(len, sha)| len == expected.exe_len && sha == expected.exe_sha256)
     {
         return false;
@@ -235,7 +237,7 @@ fn matches_id_inner(
     let Some(want_dll_sha) = expected.dll_sha256.as_deref().filter(|s| !s.is_empty()) else {
         return false;
     };
-    hash_file(dll).is_ok_and(|(len, sha)| len == want_dll_len && sha == want_dll_sha)
+    hash_file_with(dll, digest).is_ok_and(|(len, sha)| len == want_dll_len && sha == want_dll_sha)
 }
 
 /// Computes the 2- or 3-segment `file_id` (`dir/exe` or `dir/exe/dll`) currently on disk.
@@ -311,6 +313,11 @@ fn file_id_128(path: &Path) -> Option<String> {
 
 /// Handle-bound SHA-256 hash of a regular non-reparse file (`FILE_FLAG_OPEN_REPARSE_POINT`).
 pub fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    hash_file_with(path, &ShaDigestProvider)
+}
+
+/// Like [`hash_file`], hashing through `digest`.
+pub fn hash_file_with(path: &Path, digest: &dyn DigestProvider) -> io::Result<(u64, String)> {
     let mut f = fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -321,19 +328,9 @@ pub fn hash_file(path: &Path) -> io::Result<(u64, String)> {
             "bundle binary is not a regular file or is a reparse point",
         ));
     }
-    let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        hasher.update(&buf[..n]);
-    }
-    let hex = crate::model::encode_hex(&hasher.finalize());
-    Ok((total, hex))
+    let (total, sum) = hash_reader_sha256(&mut f, digest, &mut buf)?;
+    Ok((total, crate::model::encode_hex(&sum)))
 }
 
 /// Returns `true` only once `pid` has exited (`WAIT_OBJECT_0` or `ERROR_INVALID_PARAMETER`).

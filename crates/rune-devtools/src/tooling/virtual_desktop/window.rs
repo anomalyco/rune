@@ -364,7 +364,7 @@ impl Window {
         ) {
             app.rest_after = after;
         }
-        app.window_options.set_blur_policy_override(options.blur_policy_override());
+        app.window_options.copy_runtime_overrides(&options);
         let own = app.try_resolve_args(inherited_window_args(args, selected))?;
         let (initial_gpu, frame_sink, comp) = (app.gpu.take().map(Arc::new), app.frame_sink.take(), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);

@@ -14,6 +14,7 @@ use rune_core::handoff::without_relaunch_drops;
 use rune_core::time::{Instant, now};
 
 use crate::apply::{LinuxApplyArgs, parse_linux_apply_argv};
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::handoff::linux::{HandoffEffect, HandoffEvent, HandoffState, step};
 use crate::handoff::{
     EXIT_WAIT_TIMEOUT, FIRST_FRAME_TIMEOUT, MAIN_TIMEOUT_EXTRACT, MAIN_TIMEOUT_FUSE,
@@ -215,16 +216,28 @@ fn normalize_pre_main_error(reason: String) -> String {
 
 /// Executes the Linux `--apply-update` supervisor using the current process's argv.
 pub fn run(data_dir: Option<PathBuf>, config_override: Option<&LinuxUpdateConfig>) -> i32 {
-    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
-    run_with_argv(&argv, data_dir, config_override)
+    run_with_digest(data_dir, config_override, &ShaDigestProvider)
 }
 
-/// Executes the Linux `--apply-update` supervisor against an explicit argv slice (starting with
-/// `"--apply-update"`).
+/// Like [`run`], verifying cross-device swaps through `digest`.
+pub fn run_with_digest(
+    data_dir: Option<PathBuf>, config_override: Option<&LinuxUpdateConfig>, digest: &dyn DigestProvider,
+) -> i32 {
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+    run_with_argv_and_digest(&argv, data_dir, config_override, digest)
+}
+
+/// Executes the Linux `--apply-update` supervisor against an explicit argv slice (`"--apply-update"`).
 pub fn run_with_argv(
-    argv: &[OsString],
-    data_dir: Option<PathBuf>,
-    config_override: Option<&LinuxUpdateConfig>,
+    argv: &[OsString], data_dir: Option<PathBuf>, config_override: Option<&LinuxUpdateConfig>,
+) -> i32 {
+    run_with_argv_and_digest(argv, data_dir, config_override, &ShaDigestProvider)
+}
+
+/// Like [`run_with_argv`], verifying cross-device swaps through `digest_provider`.
+pub fn run_with_argv_and_digest(
+    argv: &[OsString], data_dir: Option<PathBuf>, config_override: Option<&LinuxUpdateConfig>,
+    digest_provider: &dyn DigestProvider,
 ) -> i32 {
     let Some(mut a) = parse_linux_apply_argv(argv) else {
         return 2;
@@ -337,6 +350,7 @@ pub fn run_with_argv(
                         &a.updates,
                         &cfg.prewarm_data_files,
                         false,
+                        digest_provider,
                     )
                 };
                 match swap_res {
@@ -394,6 +408,7 @@ pub fn run_with_argv(
                         &a.updates,
                         &cfg.prewarm_data_files,
                         true,
+                        digest_provider,
                     )
                 };
                 match swap_res {

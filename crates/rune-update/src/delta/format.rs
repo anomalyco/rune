@@ -13,11 +13,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rune_sha::Sha256;
-
+use crate::crypto::{DigestProvider, ShaDigestProvider, hash_reader_sha256};
 use crate::model::{PatchFormat, encode_hex};
 
 #[cold]
@@ -480,6 +479,15 @@ pub fn hex_encode(digest: &[u8]) -> String {
 
 /// Computes `(byte_len, lowercase_hex_sha256)` for `path` using a caller-owned `scratch` buffer.
 pub fn sha256_file_with_buf(path: &Path, scratch: &mut [u8]) -> Result<(u64, String), String> {
+    sha256_file_with_buf_and_digest(path, scratch, &ShaDigestProvider)
+}
+
+/// Like [`sha256_file_with_buf`], hashing `path` through `digest`.
+pub fn sha256_file_with_buf_and_digest(
+    path: &Path,
+    scratch: &mut [u8],
+    digest: &dyn DigestProvider,
+) -> Result<(u64, String), String> {
     let mut file = File::open(path)
         .map_err(|e| fail(format_args!("could not open {}: {e}", path.display())))?;
     let mut fallback = [0u8; 8 * 1024];
@@ -488,21 +496,9 @@ pub fn sha256_file_with_buf(path: &Path, scratch: &mut [u8]) -> Result<(u64, Str
     } else {
         scratch
     };
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    loop {
-        let n = match file.read(buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(fail(format_args!("could not read {}: {e}", path.display()))),
-        };
-        hasher.update(&buf[..n]);
-        total = total
-            .checked_add(n as u64)
-            .ok_or_else(|| fail(format_args!("size overflow reading {}", path.display())))?;
-    }
-    Ok((total, hex_encode(&hasher.finalize())))
+    let (total, sum) = hash_reader_sha256(&mut file, digest, buf)
+        .map_err(|e| fail(format_args!("could not read {}: {e}", path.display())))?;
+    Ok((total, hex_encode(&sum)))
 }
 
 pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {

@@ -74,6 +74,55 @@ pub fn retained_local_rect(
     PresentRect::from_edges(l, t, r, b)
 }
 
+/// Returns the vertical offset evaluated against `stick_bottom`'s `AT_BOTTOM` cutoff, or `None`
+/// when an active `WheelEase` aims at the end (`ends_at_end()`) or carries a non-finite target.
+///
+/// Only `ScrollMode::Wheel` evaluates `WheelEase::target()` so a first upward notch leaving
+/// `stick_bottom` is checked against its aim before `st.offset` crosses `st.max - AT_BOTTOM`.
+/// `Rest`, `Pinned`, `Momentum`, and `Glide` continue to evaluate raw `st.offset`.
+#[inline]
+#[doc(hidden)]
+pub fn stick_bottom_eval_y(st: &crate::runtime::ScrollState) -> Option<f64> {
+    match st.mode.wheel() {
+        Some(c) if c.ends_at_end() || !c.target().is_finite() => None,
+        Some(c) => Some(c.target()),
+        None => Some(st.offset),
+    }
+}
+
+/// Returns `true` when a `stick_bottom` scrollport must stay off `PoseOnly` (pinned, active
+/// slack, non-finite `offset`/`max`, end-aimed or non-finite active `WheelEase`, or an evaluated
+/// offset not strictly above `st.max - AT_BOTTOM`).
+#[inline]
+#[doc(hidden)]
+pub fn stick_bottom_blocks_pose(st: &crate::runtime::ScrollState) -> bool {
+    stick_bottom_blocks_pose_at(st, None)
+}
+
+/// Like [`stick_bottom_blocks_pose`], substituting an explicit candidate `target_y` (such as a
+/// pre-arm `aim_y`) while still failing closed on pinned, slack, non-finite state, or an
+/// end-aimed / non-finite active `WheelEase`.
+#[inline]
+#[doc(hidden)]
+pub fn stick_bottom_blocks_pose_at(
+    st: &crate::runtime::ScrollState,
+    target_y: Option<f64>,
+) -> bool {
+    if st.pinned()
+        || st.slack.height() != 0.0
+        || st.slack.moving()
+        || !st.offset.is_finite()
+        || !st.max.is_finite()
+    {
+        return true;
+    }
+    let Some(wheel_or_offset) = stick_bottom_eval_y(st) else {
+        return true;
+    };
+    let eval_y = target_y.unwrap_or(wheel_or_offset);
+    !(eval_y.is_finite() && eval_y < st.max - crate::runtime::scroll::bottom::AT_BOTTOM)
+}
+
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct RetainedOpenArgs {

@@ -20,6 +20,8 @@ mod tracks;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::element::WebElement;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
+pub(super) use self::element::supports_sink_id;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::host::DomMediaHost;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::state::{
@@ -28,11 +30,14 @@ use self::state::{
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use self::state::TextTrackRegistry;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+use self::tracks::OwnedTrackUrls;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) use self::tracks::{
-    active_text_cue, active_text_cues, active_text_track, add_text_track,
+    active_text_cue, active_text_cues, active_text_track, add_text_track, add_text_track_webvtt,
     can_enter_picture_in_picture, clear_text_tracks, exit_picture_in_picture,
-    is_picture_in_picture, pip_native_captions, remove_text_track,
-    replace_text_track, request_picture_in_picture, select_text_track, set_pip_native_captions,
+    is_picture_in_picture, pip_native_captions, remove_text_track, replace_text_track,
+    replace_text_track_webvtt, request_picture_in_picture, select_text_track,
+    set_pip_native_captions,
 };
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use super::{BACKEND, Control, Player, WakerSlot, register_enable_hook};
@@ -61,6 +66,8 @@ pub(crate) struct Native {
     pub(super) element: Option<WebElement>,
     #[cfg(feature = "web-video")]
     pub(super) tracks: TextTrackRegistry,
+    #[cfg(feature = "web-video")]
+    pub(super) owned_track_urls: OwnedTrackUrls,
     #[cfg(feature = "web-video")]
     pub(super) pip_active: bool,
     #[cfg(feature = "web-video")]

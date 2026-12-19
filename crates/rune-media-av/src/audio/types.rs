@@ -128,6 +128,8 @@ pub enum AudioOutputError {
     /// Sample rate or channel count is outside the supported range (`8_000..=192_000` Hz, `1..=8`
     /// channels).
     InvalidSpec(String),
+    /// The requested output device ID was not found or is not an active output device.
+    DeviceNotFound(String),
     /// No real audio output backend is available on this platform yet.
     Unsupported,
     /// Opening the platform audio device failed.
@@ -138,6 +140,7 @@ impl fmt::Display for AudioOutputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSpec(msg) => write!(f, "invalid audio output spec: {msg}"),
+            Self::DeviceNotFound(msg) => write!(f, "audio output device not found: {msg}"),
             Self::Unsupported => write!(f, "audio output isn't supported on this platform yet"),
             Self::OpenFailed(msg) => write!(f, "couldn't open audio output: {msg}"),
         }

@@ -3,7 +3,8 @@ use std::time::Duration;
 use std::cell::Cell;
 
 use super::{
-    MacCpuPacing, frame_interval, next_cpu_pacing, should_skip_prewarm, should_skip_prewarm_lazy,
+    MacCpuPacing, defers_intel_on_macos_26, frame_interval, next_cpu_pacing, should_skip_prewarm,
+    should_skip_prewarm_lazy,
 };
 use crate::gpu::fallback::Policy;
 use crate::window::CpuFirst;
@@ -105,4 +106,67 @@ fn macos_gpu_surface_mode_exposes_no_cpu_painter() {
     let mut mode = super::SurfaceMode::Gpu;
     assert!(!mode.cpu_draws());
     assert!(mode.cpu_painter_mut().is_none());
+}
+
+#[test]
+fn macos_intel_26_deferral_only_applies_to_auto_mode() {
+    assert!(defers_intel_on_macos_26(CpuFirst::Auto));
+    assert!(!defers_intel_on_macos_26(CpuFirst::Gpu));
+    assert!(!defers_intel_on_macos_26(CpuFirst::Off));
+    assert!(!defers_intel_on_macos_26(CpuFirst::Only));
+
+    // Simulate an Intel-only macOS 26 Mac (Metal exists with MTLSharedEvent, deferred only in Auto).
+    let intel_only_macos26 = |mode: CpuFirst| !defers_intel_on_macos_26(mode);
+    for (env, policy, expect_cpu) in [
+        (None, Policy::Automatic, true),
+        (Some("auto"), Policy::Automatic, true),
+        (None, Policy::Pinned, false),
+        (Some("gpu"), Policy::Automatic, false),
+        (Some("prefer-gpu"), Policy::Automatic, false),
+        (Some("off"), Policy::Automatic, false),
+        (Some("0"), Policy::Automatic, false),
+        (Some("only"), Policy::Automatic, true),
+    ] {
+        let resolved = CpuFirst::Auto.resolve(env);
+        assert_eq!(
+            resolved.macos_opens_on_cpu_lazy(policy, false, || intel_only_macos26(resolved)),
+            expect_cpu,
+            "opens_on_cpu env={env:?} policy={policy:?}",
+        );
+        assert_eq!(
+            should_skip_prewarm_lazy(resolved, policy, || intel_only_macos26(resolved)),
+            expect_cpu,
+            "skip_prewarm env={env:?} policy={policy:?}",
+        );
+    }
+
+    // Dual-GPU Mac (Intel + AMD Radeon Pro) exposes a non-deferred Metal device under Auto.
+    assert!(!CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, false, || true));
+    assert!(!should_skip_prewarm_lazy(CpuFirst::Auto, Policy::Automatic, || true));
+
+    // Keep rune-gpu's RUNE_CPU_FIRST override parser in lockstep with CpuFirst::resolve.
+    for configured in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Off, CpuFirst::Only] {
+        for env in [
+            None,
+            Some(""),
+            Some("auto"),
+            Some(" AUTO "),
+            Some("gpu"),
+            Some("prefer-gpu"),
+            Some("off"),
+            Some("0"),
+            Some("only"),
+            Some("1"),
+            Some("bogus"),
+        ] {
+            assert_eq!(
+                crate::gpu::present_policy::defer_macos_intel_for(
+                    defers_intel_on_macos_26(configured),
+                    env,
+                ),
+                defers_intel_on_macos_26(configured.resolve(env)),
+                "configured={configured:?} env={env:?}",
+            );
+        }
+    }
 }

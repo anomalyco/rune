@@ -281,8 +281,8 @@ mod linux_ffi_tests {
     use super::*;
     use crate::audio::input::linux::{
         PA_CONTEXT_FAILED, PA_CONTEXT_READY, PA_OPERATION_CANCELLED, PA_OPERATION_RUNNING,
-        PaCVolume, PaChannelMap, PaServerInfo, PaSourceInfo, PaServerInfoCb, PaSourceInfoCb,
-        PulseIntrospectFns, query_pulse_with_api,
+        PaCVolume, PaChannelMap, PaServerInfo, PaServerInfoCb, PaSinkInfoCb, PaSourceInfo,
+        PaSourceInfoCb, PulseIntrospectFns, query_pulse_with_api,
     };
     use crate::audio::linux::{PA_SAMPLE_FLOAT32LE, PaSampleSpec};
     use std::ffi::{CString, c_char, c_int, c_void};
@@ -376,6 +376,7 @@ mod linux_ffi_tests {
             context_unref: fake_ctx_unref,
             context_get_server_info: fake_ctx_get_server_info,
             context_get_source_info_list: fake_ctx_get_source_info_list,
+            context_get_sink_info_list: fake_ctx_get_sink_info_list,
             operation_get_state: fake_op_get_state,
             operation_cancel: fake_op_cancel,
             operation_unref: fake_op_unref,
@@ -532,6 +533,13 @@ mod linux_ffi_tests {
         st.server_cb = Some((cb, userdata));
         st.server_op_state = PA_OPERATION_RUNNING;
         OP_SERVER_PTR
+    }
+    unsafe extern "C" fn fake_ctx_get_sink_info_list(
+        _c: *mut c_void,
+        _cb: PaSinkInfoCb,
+        _userdata: *mut c_void,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
     }
     unsafe extern "C" fn fake_ctx_get_source_info_list(
         _c: *mut c_void,

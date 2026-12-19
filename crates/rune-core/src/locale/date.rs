@@ -246,8 +246,18 @@ impl DateFieldFormat {
     pub fn try_from_locale(locale: &str) -> Option<Self> {
         let tag = parse_tag(locale)?;
         let lang = lower2(tag.lang);
-        let region_str = tag.region.or_else(|| likely_region(tag.lang, tag.script));
-        let region = region_str.and_then(upper2);
+        if lang == Some(*b"en") && matches!(tag.region, Some("001" | "150")) {
+            // CLDR `en-001` (World) and its child `en-150` (Europe) override `en` (`M/d/y`)
+            // with `dd/MM/y` instead of inheriting `en`'s likely region `US`.
+            return Some(Self::custom(DateOrder::Dmy, "/", "/", "", true, true));
+        }
+        // Only ISO 3166-1 alpha-2 regions map directly below; 3-digit UN M.49 numeric region
+        // subtags (such as `419` in `es-419` or `001` in `ar-001`) fall back to the primary
+        // language's likely region instead of collapsing `try_from_locale` to `None` (ISO).
+        let region = tag
+            .region
+            .and_then(upper2)
+            .or_else(|| likely_region(tag.lang, tag.script).and_then(upper2));
 
         if let Some(l) = lang {
             // Language-specific overrides where language governs separator/padding within a region.

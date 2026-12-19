@@ -48,7 +48,7 @@ impl PlatformHandle {
     }
 }
 
-fn device_id_string(device: &IMMDevice) -> Option<String> {
+pub(in crate::audio) fn device_id_string(device: &IMMDevice) -> Option<String> {
     // SAFETY: `device` is a live COM `IMMDevice` interface on this thread; `GetId` allocates a
     // NUL-terminated UTF-16 string via `CoTaskMemAlloc`.
     let raw = unsafe { device.GetId() }.ok()?;
@@ -57,7 +57,7 @@ fn device_id_string(device: &IMMDevice) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-fn device_friendly_name(device: &IMMDevice) -> Option<String> {
+pub(in crate::audio) fn device_friendly_name(device: &IMMDevice) -> Option<String> {
     // SAFETY: `device` is a live `IMMDevice`; `OpenPropertyStore` and `GetValue` read a
     // standard read-only property whose `PropVariant` clears itself on drop.
     unsafe {
@@ -68,7 +68,7 @@ fn device_friendly_name(device: &IMMDevice) -> Option<String> {
     }
 }
 
-fn device_mix_format(device: &IMMDevice) -> (u16, u32) {
+pub(in crate::audio) fn device_mix_format(device: &IMMDevice) -> (u16, u32) {
     // SAFETY: Activates `IAudioClient` briefly to inspect the shared-mode mix format and
     // frees the returned `WAVEFORMATEX` via `CoTaskMemFree`.
     unsafe {

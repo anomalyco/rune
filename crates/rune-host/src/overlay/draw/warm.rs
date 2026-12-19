@@ -15,6 +15,8 @@ impl OverlayCore {
 
     #[doc(hidden)] pub fn warm_frame(&mut self, app: &mut dyn OverlayApp) {
         if self.poll_terminal_gpu_loss(app) { return; }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.sync_layer_drop_interest(app.rt());
         self.publish_regions(app.rt());
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {

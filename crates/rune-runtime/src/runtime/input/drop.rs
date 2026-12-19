@@ -403,15 +403,31 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn set_has_on_file_drag(&mut self, on: bool) { self.pointer.file_drag.has_window_hook = on; }
 
+    /// Returns `(has_file_targets, has_text_targets)` for the live, allowed view tree.
+    #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn drop_target_kinds(&self) -> (bool, bool) {
+        let mut files = self.pointer.file_drag.has_window_hook;
+        let mut text = false;
+        for i in 0..self.tree.nodes.len() {
+            if self.subtree_exiting(i) || !self.allowed(i) {
+                continue;
+            }
+            if let Some(d) = self.drop_spec(i) {
+                files |= d.takes_drop() || d.claims_rejects() || d.observes_within();
+                text |= d.takes_text_drop();
+            }
+            text |= self.can_drop_text_into_input(i);
+            if files && text {
+                break;
+            }
+        }
+        (files, text)
+    }
+
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn has_drop_targets(&self) -> bool {
-        self.pointer.file_drag.has_window_hook || (0..self.tree.nodes.len()).any(|i| {
-            !self.subtree_exiting(i)
-                && self.allowed(i)
-                && (self.drop_spec(i).is_some_and(|d| {
-                    d.takes_drop() || d.takes_text_drop() || d.claims_rejects() || d.observes_within()
-                }) || self.can_drop_text_into_input(i))
-        })
+        let (files, text) = self.drop_target_kinds();
+        files || text
     }
 
     #[doc(hidden)] pub fn run_files(&mut self, app: &mut dyn AppDriver, event: FileEvent, tx: &mut Tx) -> bool {

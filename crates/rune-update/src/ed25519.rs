@@ -11,6 +11,12 @@
 //! - all 8 small-order torsion points for either `A` or `R` (`[8]P == O`), and
 //! - cofactored-only equalities (checks strict `[S]B == R + [k]A`, matching RFC 8032 §5.1.7 and
 //!   `ed25519-dalek::VerifyingKey::verify_strict`).
+//!
+//! RFC 8032 Ed25519's internal SHA-512 hash is intrinsic to this built-in verifier (and
+//! [`crate::crypto::Ed25519Verifier`]) and is **not** routed through
+//! [`crate::crypto::DigestProvider`]. Applications needing OS or FIPS-validated cryptography for
+//! manifest signature verification must replace [`crate::crypto::SignatureVerifier`] with their
+//! own OS/FIPS verifier.
 
 #![forbid(unsafe_code)]
 
@@ -493,6 +499,10 @@ fn scalar_mul_add_mod_l(r: &[u8; 32], k: &[u8; 32], a: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Strictly verifies a 64-byte Ed25519 signature over `message` against `public_key`.
+///
+/// The internal SHA-512 challenge hash (`H(R || A || M)`) is intrinsic to RFC 8032 Ed25519 and is
+/// not delegated to [`crate::crypto::DigestProvider`]; callers requiring OS/FIPS manifest signing
+/// must supply a custom [`crate::crypto::SignatureVerifier`].
 pub(crate) fn verify_strict(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];

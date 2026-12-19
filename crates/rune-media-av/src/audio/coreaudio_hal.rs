@@ -8,10 +8,10 @@
 
 use super::apple::{QueueSignal, RebindReason};
 use super::coreaudio::{
-    AUDIO_BUFFER_LIST_BUFFERS_OFFSET, AudioBufferList, CoreAudioOutputTiming,
-    audio_buffer_list_total_channels,
+    AUDIO_BUFFER_LIST_BUFFERS_OFFSET, AudioBufferList, AudioQueueSetProperty,
+    CoreAudioOutputTiming, audio_buffer_list_total_channels,
 };
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -24,7 +24,28 @@ pub(crate) const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 =
     u32::from_be_bytes(*b"dIn ");
 pub(crate) const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 =
     u32::from_be_bytes(*b"dOut");
+pub(crate) const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
+pub(crate) const K_AUDIO_DEVICE_PROPERTY_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
+pub(crate) const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = u32::from_be_bytes(*b"lnam");
 pub(crate) const K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE: u32 = u32::from_be_bytes(*b"livn");
+pub(crate) const K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE: u32 = u32::from_be_bytes(*b"aqcd");
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+    fn CFStringGetLength(s: *const c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+    fn CFStringGetCString(s: *const c_void, buf: *mut c_char, buf_size: isize, encoding: u32)
+    -> u8;
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external: u8,
+    ) -> *const c_void;
+}
 pub(crate) const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = u32::from_be_bytes(*b"nsrt");
 pub(crate) const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = u32::from_be_bytes(*b"slay");
 pub(crate) const K_AUDIO_DEVICE_PROPERTY_LATENCY: u32 = u32::from_be_bytes(*b"ltnc");
@@ -352,6 +373,252 @@ pub(super) fn register_default_output_listener(
     };
     if status == 0 {
         Some(DefaultOutputDeviceListener { ctx })
+    } else {
+        // SAFETY: Registration failed so CoreAudio holds no reference to `ctx`.
+        unsafe { drop(Arc::from_raw(ctx)) };
+        None
+    }
+}
+
+fn cfstring_to_rust_and_release(cf: *const c_void) -> Option<String> {
+    if cf.is_null() {
+        return None;
+    }
+    // SAFETY: `cf` is a non-null owned `CFStringRef` returned by CoreAudio.
+    let result = unsafe {
+        let len = CFStringGetLength(cf);
+        let max_bytes = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+        if max_bytes <= 0 {
+            None
+        } else {
+            let mut buf = vec![0u8; max_bytes as usize];
+            let ok = CFStringGetCString(
+                cf,
+                buf.as_mut_ptr().cast::<c_char>(),
+                max_bytes,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if ok != 0 {
+                CStr::from_ptr(buf.as_ptr().cast::<c_char>()).to_str().ok().map(str::to_owned)
+            } else {
+                None
+            }
+        }
+    };
+    // SAFETY: Balances the +1 retain count from `AudioObjectGetPropertyData`.
+    unsafe { CFRelease(cf) };
+    result
+}
+
+pub(crate) fn read_cfstring_property(object: u32, selector: u32) -> Option<String> {
+    let address = AudioObjectPropertyAddress::global(selector);
+    let mut cf: *const c_void = std::ptr::null();
+    let mut size = size_of::<*const c_void>() as u32;
+    // SAFETY: `address` is valid and `size` matches the pointer-sized out-buffer.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&raw mut cf).cast(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    cfstring_to_rust_and_release(cf)
+}
+
+pub(crate) fn enumerate_audio_device_ids() -> Vec<u32> {
+    let address = AudioObjectPropertyAddress::global(K_AUDIO_HARDWARE_PROPERTY_DEVICES);
+    let mut size = 0u32;
+    // SAFETY: Queries total byte size of the CoreAudio device ID array.
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+        )
+    };
+    if status != 0 || size == 0 {
+        return Vec::new();
+    }
+    let count = (size as usize) / size_of::<u32>();
+    let mut ids = vec![0u32; count];
+    // SAFETY: `ids` has capacity for `count` `u32` device IDs (`size` bytes).
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            ids.as_mut_ptr().cast::<c_void>(),
+        )
+    };
+    if status != 0 {
+        return Vec::new();
+    }
+    ids.truncate((size as usize) / size_of::<u32>());
+    ids
+}
+
+pub(crate) fn find_device_id_by_uid(uid: &str, scope: u32) -> Option<u32> {
+    for device_id in enumerate_audio_device_ids() {
+        if read_stream_channels(device_id, scope) == 0 {
+            continue;
+        }
+        if read_cfstring_property(device_id, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID).as_deref()
+            == Some(uid)
+        {
+            return Some(device_id);
+        }
+    }
+    None
+}
+
+/// Assigns `kAudioQueueProperty_CurrentDevice` on `queue` to `uid`.
+///
+/// Returns `Err(None)` if allocating the temporary `CFStringRef` failed, or `Err(Some(status))`
+/// if `AudioQueueSetProperty` returned a non-zero `OSStatus`.
+///
+/// # Safety
+/// `queue` must be a live `AudioQueueRef` owned by the caller for the duration of the call.
+pub(crate) unsafe fn set_queue_current_device(
+    queue: *mut c_void,
+    uid: &str,
+) -> Result<(), Option<i32>> {
+    // SAFETY: Creates a temporary UTF-8 `CFStringRef` from `uid`.
+    let cf_uid = unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            uid.as_ptr(),
+            uid.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        )
+    };
+    if cf_uid.is_null() {
+        return Err(None);
+    }
+    // SAFETY: Caller guarantees `queue` is a live `AudioQueueRef`; passes pointer to `CFStringRef`.
+    let status = unsafe {
+        AudioQueueSetProperty(
+            queue,
+            K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE,
+            (&raw const cf_uid).cast::<c_void>(),
+            size_of::<*const c_void>() as u32,
+        )
+    };
+    // SAFETY: Releases the temporary `CFStringRef` allocated above.
+    unsafe { CFRelease(cf_uid) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(Some(status))
+    }
+}
+
+/// Assigns `kAudioQueueProperty_CurrentDevice` on `queue` to `uid`, mapping errors into
+/// [`AudioOutputError`](super::AudioOutputError).
+///
+/// # Safety
+/// `queue` must be a live `AudioQueueRef` owned by the caller.
+pub(super) unsafe fn bind_output_queue_device(
+    queue: *mut c_void,
+    uid: &str,
+) -> Result<(), super::AudioOutputError> {
+    // SAFETY: Caller guarantees `queue` is a live `AudioQueueRef`.
+    match unsafe { set_queue_current_device(queue, uid) } {
+        Ok(()) => Ok(()),
+        Err(None) => Err(super::AudioOutputError::OpenFailed(
+            "couldn't allocate CoreFoundation device UID".to_owned(),
+        )),
+        Err(Some(status)) => Err(super::AudioOutputError::DeviceNotFound(format!(
+            "couldn't bind audio queue to device '{uid}' (OSStatus {status})"
+        ))),
+    }
+}
+
+struct DeviceAliveListenerCtx {
+    device_id: u32,
+    signal: QueueSignal,
+}
+
+unsafe extern "C" fn device_alive_listener(
+    _in_object_id: u32,
+    _in_number_addresses: u32,
+    _in_addresses: *const AudioObjectPropertyAddress,
+    in_client_data: *mut c_void,
+) -> i32 {
+    if !in_client_data.is_null() {
+        let _ok = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `in_client_data` stays valid until `AudioObjectRemovePropertyListener`
+            // returns `0` inside `DeviceAliveListener::drop` (or stays leaked on failure).
+            let ctx = unsafe { &*(in_client_data.cast::<DeviceAliveListenerCtx>()) };
+            if !is_device_alive(ctx.device_id) {
+                ctx.signal.request_rebind(RebindReason::DeviceDisconnected);
+            }
+        }))
+        .is_ok();
+    }
+    0
+}
+
+/// Registered CoreAudio HAL listener for `kAudioDevicePropertyDeviceIsAlive` on a pinned output
+/// device. Wakes the sink on disconnect and unregisters on `Drop`.
+pub(super) struct DeviceAliveListener {
+    device_id: u32,
+    ctx: *const DeviceAliveListenerCtx,
+}
+
+// SAFETY: `ctx` is an owned `Arc<DeviceAliveListenerCtx>` pointer read only by CoreAudio's
+// callback while registered and reclaimed in `Drop` when removal confirms `status == 0`.
+unsafe impl Send for DeviceAliveListener {}
+
+impl Drop for DeviceAliveListener {
+    fn drop(&mut self) {
+        let address = AudioObjectPropertyAddress::global(K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE);
+        // SAFETY: Removes the exact listener registered in `register_device_alive_listener`.
+        // Reclaim the `Arc` only when CoreAudio confirms removal (`0`); if removal fails after
+        // unplug, intentionally leak it so CoreAudio never reads a dangling pointer.
+        unsafe {
+            let status = AudioObjectRemovePropertyListener(
+                self.device_id,
+                &address,
+                device_alive_listener,
+                self.ctx.cast_mut().cast::<c_void>(),
+            );
+            if status == 0 {
+                drop(Arc::from_raw(self.ctx));
+            }
+        }
+    }
+}
+
+/// Registers a lock-free CoreAudio HAL listener watching `device_id` for unplug / death.
+pub(super) fn register_device_alive_listener(
+    device_id: u32,
+    signal: QueueSignal,
+) -> Option<DeviceAliveListener> {
+    let address = AudioObjectPropertyAddress::global(K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE);
+    let ctx = Arc::into_raw(Arc::new(DeviceAliveListenerCtx { device_id, signal }));
+    // SAFETY: Registers `device_alive_listener` with an owned `Arc<DeviceAliveListenerCtx>` raw
+    // pointer; reclaimed below on failure or in `DeviceAliveListener::drop`.
+    let status = unsafe {
+        AudioObjectAddPropertyListener(
+            device_id,
+            &address,
+            device_alive_listener,
+            ctx.cast_mut().cast::<c_void>(),
+        )
+    };
+    if status == 0 {
+        Some(DeviceAliveListener { device_id, ctx })
     } else {
         // SAFETY: Registration failed so CoreAudio holds no reference to `ctx`.
         unsafe { drop(Arc::from_raw(ctx)) };

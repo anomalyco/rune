@@ -212,7 +212,7 @@ impl OverlayCore {
 
     /// Creates and commits a Wayland layer surface without blocking for its initial `configure`.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    #[doc(hidden)] pub fn start_layer(&mut self, event_loop: &ActiveEventLoop, showing: bool, secure_focus: bool) -> StartLayer {
+    #[doc(hidden)] pub fn start_layer(&mut self, event_loop: &ActiveEventLoop, showing: bool, rt: &RuntimeCore) -> StartLayer {
         use winit::platform::wayland::MonitorHandleExtWayland;
         use winit::raw_window_handle::HasDisplayHandle;
 
@@ -248,6 +248,9 @@ impl OverlayCore {
             display_key,
             output.or_else(|| monitor.as_ref().map(|m| m.native_id())),
         );
+        let secure_focus = rt.has_secure_focus();
+        let drop_key = Self::layer_drop_sync_key(rt);
+        let drop_interest = Self::layer_drop_interest(rt);
         let hold_keys = showing && self.key_hold.is_held();
         let mut layer = if self.wayland_surface == crate::WaylandSurface::SessionLock {
             let Some(lock_output) = output.or(primary_id).or_else(|| output_ids.first().copied()) else {
@@ -285,6 +288,7 @@ impl OverlayCore {
                 hold_keys,
                 output_area,
                 pointer_anchor,
+                drop_interest,
             ) {
                 Ok(layer) => layer,
                 Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
@@ -306,6 +310,7 @@ impl OverlayCore {
                 self.outside_hole_frame,
             );
         }
+        layer.set_drop_interest(drop_interest);
         layer.set_secure_focus(secure_focus);
         // Clone the waker out first: an `if let` scrutinee's guard lives through its body, which
         // would hold `shared.wake` across `watch_exclusive_keys`.
@@ -340,11 +345,12 @@ impl OverlayCore {
             self.pending_layer.layer = None;
         }
         self.pending_layer.layer = Some(layer);
+        self.layer_drop_sync = Some(drop_key);
         StartLayer::Started
     }
 
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-    #[doc(hidden)] pub fn start_layer(&mut self, _event_loop: &ActiveEventLoop, _showing: bool, _secure_focus: bool) -> StartLayer {
+    #[doc(hidden)] pub fn start_layer(&mut self, _event_loop: &ActiveEventLoop, _showing: bool, _rt: &RuntimeCore) -> StartLayer {
         StartLayer::Fallback
     }
 
@@ -354,6 +360,7 @@ impl OverlayCore {
     #[doc(hidden)] pub fn poll_pending_layer(&mut self, app: &mut dyn OverlayApp) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            self.sync_layer_drop_interest(app.rt());
             let Some(layer) = self.pending_layer.layer_mut() else { return };
             let changes = layer.dispatch();
             if let Some(kind) = changes.closed {
@@ -410,6 +417,7 @@ impl OverlayCore {
                         self.dirty = true;
                         self.idle &= !(app.rt().animating || app.compositor_animating());
                     }
+                    self.sync_layer_drop_interest(app.rt());
                 }
                 None => {
                     let has_failure = crate::sync::lock_unpoisoned(&self.shared.failure).is_some();

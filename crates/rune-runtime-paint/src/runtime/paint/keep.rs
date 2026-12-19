@@ -405,7 +405,6 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         if retry_pass && k.recording && k.on && k.scan_flags.len() == n && k.own_at.len() == n && k.end.len() == n && k.old.len() == n {
             self.keep_finish_retry_begin(evicted_pages);
-            layout_shift::clear_layout_cand(&mut self.paint.keep.or_insert().scan_flags);
             return;
         }
         if !k.recording {
@@ -420,7 +419,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.deferred_recs_stamp = None;
             k.clear_same_id_topo();
             if k.track_reasons {
-                k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, false);
+                k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, was_off_once, false);
             }
             scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
             k.prev_link_nodes = cur_links;
@@ -561,7 +560,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.same_layer_order = false;
             k.same_topo.text_fill_gen_at_paint = text_fill_gen;
             if k.track_reasons {
-                k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, true);
+                k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, was_off_once, true);
             }
             scan::sync_focus_stamp(k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
             k.prev_link_nodes = cur_links;

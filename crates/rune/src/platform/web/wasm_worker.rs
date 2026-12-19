@@ -22,9 +22,11 @@ pub use crate::platform::wasm_worker::{
     WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_VERSION, WasmWorkerConfig, WasmWorkerError,
     WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind, decode_reply_frame,
     decode_request_frame, encode_reply_frame, encode_request_frame, validate_module_url,
-    validate_wasm_bytes,
+    validate_wasm_bytes, verify_wasm_bytes,
 };
-use crate::platform::wasm_worker::{WorkerEffect, WorkerEvent, WorkerMachine, drive_machine};
+use crate::platform::wasm_worker::{
+    WorkerEffect, WorkerEvent, WorkerMachine, classify_fetched_wasm, drive_machine,
+};
 
 #[wasm_bindgen(module = "/src/platform/web/wasm_worker.js")]
 extern "C" {
@@ -34,6 +36,7 @@ extern "C" {
         max_bytes: u32,
         timeout_ms: u32,
         on_done: &js_sys::Function,
+        pinned: bool,
     ) -> JsValue;
 
     #[wasm_bindgen(js_name = abortFetchHandle)]
@@ -170,7 +173,9 @@ pub struct WasmWorker {
 
 impl WasmWorker {
     /// Creates a worker host that lazily fetches and validates the `.wasm` module at `url`
-    /// on the first [`WasmWorker::request`].
+    /// (including optional `config.expected_size` and `config.blake3` checks) on the first
+    /// [`WasmWorker::request`], failing without retry with [`WasmWorkerError::Integrity`] on
+    /// size or digest mismatch.
     pub fn from_url(
         url: impl AsRef<str>,
         config: WasmWorkerConfig,
@@ -190,14 +195,15 @@ impl WasmWorker {
     }
 
     /// Creates a worker host backed by pre-loaded `.wasm` bytes (validated immediately against
-    /// `\0asm` magic and `config.max_wasm_bytes`).
+    /// `config.max_wasm_bytes`, optional `config.expected_size`, optional `config.blake3`, and
+    /// `\0asm` magic).
     pub fn from_bytes(
         wasm_bytes: impl Into<Arc<[u8]>>,
         config: WasmWorkerConfig,
     ) -> Result<Self, WasmWorkerError> {
         config.validate()?;
         let bytes = wasm_bytes.into();
-        validate_wasm_bytes(&bytes, config.max_wasm_bytes)?;
+        verify_wasm_bytes(&bytes, &config)?;
         Ok(Self {
             inner: Rc::new(RefCell::new(Inner {
                 machine: WorkerMachine::new_ready(config),
@@ -351,10 +357,11 @@ fn drive(cell: &Rc<RefCell<Inner>>, first: WorkerEvent<PendingJob>) {
 }
 
 fn start_fetch(cell: &Rc<RefCell<Inner>>, attempt: Attempt) {
-    let (url, max_bytes, timeout_ms) = {
+    let (url, max_bytes, timeout_ms, pinned) = {
         let st = cell.borrow();
         let ModuleSource::Url(ref u) = st.source else { return };
-        (u.clone(), st.machine.config().max_wasm_bytes as u32, st.machine.config().fetch_timeout_ms)
+        let cfg = st.machine.config();
+        (u.clone(), cfg.max_wasm_bytes as u32, cfg.fetch_timeout_ms, cfg.has_integrity_pin())
     };
     let weak: Weak<RefCell<Inner>> = Rc::downgrade(cell);
     let on_done = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
@@ -364,26 +371,34 @@ fn start_fetch(cell: &Rc<RefCell<Inner>>, attempt: Attempt) {
         } else {
             val.dyn_into::<js_sys::Uint8Array>().ok().map(|arr| Arc::<[u8]>::from(arr.to_vec()))
         };
-        let (ok, old_fetch) = {
+        let (result, old_fetch) = {
             let mut st = strong.borrow_mut();
             let old = if st.fetch.as_ref().is_some_and(|f| f.attempt == attempt) {
                 st.fetch.take()
             } else {
                 None
             };
-            let valid = bytes
-                .filter(|b| validate_wasm_bytes(b, st.machine.config().max_wasm_bytes).is_ok());
-            if let Some(b) = valid {
-                st.source = ModuleSource::Ready(b);
-                (true, old)
+            let result = if !matches!(st.machine.status(), WasmWorkerStatus::Loading) {
+                Err(WasmWorkerError::FetchFailed)
             } else {
-                (false, old)
-            }
+                let check = classify_fetched_wasm(bytes.as_deref(), st.machine.config());
+                if let (Ok(()), Some(b)) = (check, bytes) {
+                    st.source = ModuleSource::Ready(b);
+                }
+                check
+            };
+            (result, old)
         };
         drop(old_fetch);
-        drive(&strong, WorkerEvent::ModuleFetched { attempt, ok, now: now_ms_js() });
+        drive(&strong, WorkerEvent::ModuleFetched { attempt, result, now: now_ms_js() });
     });
-    let handle = fetch_wasm_module_js(&url, max_bytes, timeout_ms, on_done.as_ref().unchecked_ref());
+    let handle = fetch_wasm_module_js(
+        &url,
+        max_bytes,
+        timeout_ms,
+        on_done.as_ref().unchecked_ref(),
+        pinned,
+    );
     let cleanup_handle = handle.clone();
     let _panic_cleanup = super::panic_hook::register_cleanup(move || {
         abort_fetch_handle_js(&cleanup_handle);

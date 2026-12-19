@@ -91,26 +91,15 @@ impl PaintKeep {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn record_begin_off(
-        &mut self,
-        n: usize,
-        has_flights: bool,
-        prev_key: Option<u64>,
-        key: Option<u64>,
-        retry_stamp_ok: bool,
-        recording: bool,
-    ) {
-        let reason = if self.prev.is_empty() {
-            PaintKeepMissReason::FirstPaint
-        } else if has_flights {
-            PaintKeepMissReason::MotionActive
-        } else if !retry_stamp_ok {
-            PaintKeepMissReason::CacheEvicted
-        } else if prev_key.is_some() && key != prev_key {
-            PaintKeepMissReason::StyleChanged
-        } else {
-            PaintKeepMissReason::Other
-        };
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn record_begin_off(&mut self, n: usize, has_flights: bool, prev_key: Option<u64>, key: Option<u64>, retry_stamp_ok: bool, was_off_once: bool, recording: bool) {
+        let reason = if self.prev.is_empty() { PaintKeepMissReason::FirstPaint }
+            else if has_flights { PaintKeepMissReason::MotionActive }
+            else if !retry_stamp_ok { PaintKeepMissReason::CacheEvicted }
+            else if was_off_once { PaintKeepMissReason::KeepDisabled }
+            else if prev_key.is_none() { PaintKeepMissReason::NoPrevKey }
+            else if key != prev_key { PaintKeepMissReason::StyleChanged }
+            else { PaintKeepMissReason::Other };
         self.global_miss_reason = Some(reason);
         if !recording {
             self.bump_pass_miss_reason_n(reason, n);
@@ -153,7 +142,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             return PaintKeepMissReason::MotionActive;
         }
         if (flags & SCAN_LIFTED_EXCL) != 0 {
-            return PaintKeepMissReason::EffectOrLayer;
+            return PaintKeepMissReason::LiftedAncestor;
         }
         if (flags & SCAN_RANGED) != 0 {
             return PaintKeepMissReason::TextOrSelection;
@@ -208,7 +197,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 PaintKeepMissReason::StyleChanged
             };
         }
-        PaintKeepMissReason::ParentDirty
+        if !r.keep() { PaintKeepMissReason::KeepDisabled } else { PaintKeepMissReason::ParentDirty }
     }
 
     #[cold]
@@ -242,7 +231,10 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn record_unfit_miss_cold(&mut self, i: usize) {
-        let reason = if self.paint.keep.or_init().in_lifted { PaintKeepMissReason::EffectOrLayer } else { scan::classify_unfit_node(&self.tree.nodes[i]) };
+        let k = self.paint.keep.or_init();
+        let reason = if k.in_lifted || (k.on && k.scan_flag(i, SCAN_KEEP)) { PaintKeepMissReason::EffectOrLayer }
+            else if k.has_lifted && k.scan_flag(i, SCAN_LIFTED_EXCL) { PaintKeepMissReason::LiftedAncestor }
+            else { scan::classify_unfit_node(&self.tree.nodes[i]) };
         self.paint.keep.or_insert().bump_pass_miss_reason(reason);
     }
 
@@ -315,7 +307,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 } else if r.end as usize - o != end - i {
                     PaintKeepMissReason::TreeChanged
                 } else {
-                    PaintKeepMissReason::Other
+                    PaintKeepMissReason::KeepDisabled
                 };
                 self.paint.keep.or_insert().bump_pass_miss_reason(reason);
             }

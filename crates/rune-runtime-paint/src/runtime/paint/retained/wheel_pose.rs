@@ -6,6 +6,7 @@
 use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 
+use super::stick_bottom_blocks_pose_at;
 use crate::present::{
     ArmedPoseLayer, PoseRejectReason, PresentBridge, PropertyUpdate, RetainedLayerId,
 };
@@ -237,14 +238,7 @@ impl PaintRetainedWheelPoseCoreExt for RuntimeCore {
         let Some(st) = self.scroll.scrolls.get(&viewport_id) else {
             return false;
         };
-        let eval_y = target_y.unwrap_or(st.offset);
-        if st.laid().is_some()
-            || (sc.stick_bottom
-                && (st.pinned()
-                    || st.slack.height() != 0.0
-                    || st.slack.moving()
-                    || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
-        {
+        if st.laid().is_some() || (sc.stick_bottom && stick_bottom_blocks_pose_at(st, target_y)) {
             return false;
         }
         if let Some(h) = n.handlers.get()

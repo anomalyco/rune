@@ -384,6 +384,9 @@ pub(super) fn try_reactivate_session() -> bool {
 
 /// Opens a Core Audio / AudioToolbox output queue backed by the shared iOS `AVAudioSession`.
 pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
+    if let Some(id) = spec.device_id.as_deref() {
+        return Err(AudioOutputError::DeviceNotFound(id.to_owned()));
+    }
     let (session, lease) = activate_and_query_session(spec)?;
 
     let (mut rate, mut channels) = (spec.sample_rate, spec.channels);

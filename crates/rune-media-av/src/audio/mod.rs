@@ -15,6 +15,7 @@ pub(crate) mod clip;
 pub(crate) mod coreaudio;
 #[cfg(target_os = "macos")]
 mod coreaudio_hal;
+mod fake_devices;
 pub(crate) mod input;
 #[cfg(target_os = "ios")]
 mod ios;
@@ -24,6 +25,7 @@ mod machine;
 #[cfg(target_os = "macos")]
 mod macos;
 pub(crate) mod mixer;
+mod output_devices;
 mod render;
 pub(crate) mod scrub;
 mod silent;
@@ -51,6 +53,10 @@ pub use input::{
 pub use mixer::{
     AudioMixerOutput, MixerConfig, MixerError, MixerEvent, MixerEventKind, MultiTrackMixer,
     OutputLimiter, SoloMode, TrackConfig, TrackHandle, TrackId, TrackRole,
+};
+pub use fake_devices::{FakeAudioDevices, FakeAudioDevicesGuard};
+pub use output_devices::{
+    AudioOutputDevice, list_audio_output_devices, list_audio_output_devices_async,
 };
 pub use render::{AudioRenderCallback, AudioRenderInfo};
 pub use scrub::{
@@ -167,6 +173,7 @@ impl fmt::Debug for AudioOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let g = self.shared.lock_inner();
         f.debug_struct("AudioOutput")
+            .field("device_id", &self.shared.device_id)
             .field("backend", &self.shared.backend)
             .field("format", &self.shared.format)
             .field("sample_rate", &self.shared.sample_rate())
@@ -184,10 +191,15 @@ impl AudioOutput {
     /// Returns [`AudioOutputError::Unsupported`] on platforms without a native backend when not
     /// headless.
     pub fn open(spec: AudioOutputSpec) -> Result<Self, AudioOutputError> {
-        if is_headless_audio() {
-            return Self::open_silent(spec);
-        }
         let validated = spec.validate()?;
+        if let Some(fake) = fake_devices::installed_fake() {
+            return fake.open_output(validated, Arc::new(rune_core::time::now));
+        }
+        if is_headless_audio() {
+            let clock: ClockFn = Arc::new(rune_core::time::now);
+            let device = Box::new(silent::SilentDevice::new(&validated, clock.clone()));
+            return Self::from_device(validated, device, clock);
+        }
         if !backend::IS_SUPPORTED {
             return Err(AudioOutputError::Unsupported);
         }
@@ -229,6 +241,12 @@ impl AudioOutput {
 
     fn downgrade(&self) -> std::sync::Weak<Shared> {
         Arc::downgrade(&self.shared)
+    }
+
+    /// Pinned output device ID requested via [`AudioOutputSpec::device_id`], or `None` when
+    /// following the system default output.
+    pub fn device_id(&self) -> Option<String> {
+        self.shared.device_id.clone()
     }
 
     /// Sample encoding of this stream.
@@ -504,6 +522,8 @@ mod coreaudio_tests;
 mod interruption_tests;
 #[cfg(test)]
 mod machine_tests;
+#[cfg(test)]
+mod output_devices_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]

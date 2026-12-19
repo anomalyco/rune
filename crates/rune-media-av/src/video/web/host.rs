@@ -3,7 +3,7 @@
 use super::super::phases::Item;
 use super::super::{Kind, MediaStream, Meta, Shared};
 use super::Native;
-use super::element::{WebElement, WebSource, set_playback_rate};
+use super::element::{WebElement, WebSource, set_playback_rate, set_sink_id};
 #[cfg(feature = "web-video")]
 use super::state::FrameSample;
 use super::state::{
@@ -205,6 +205,12 @@ impl WebMediaHost for DomMediaHost<'_> {
     fn set_volume(&mut self, volume: f32) {
         if let Some(el) = &self.native.element {
             el.media.set_volume(f64::from(volume.clamp(0.0, 1.0)));
+        }
+    }
+
+    fn set_output_device(&mut self, uid: Option<&str>) {
+        if let Some(el) = &self.native.element {
+            set_sink_id(&el.media, uid.unwrap_or(""));
         }
     }
 

@@ -23,6 +23,7 @@ pub(super) struct EncodedInput {
     pub(super) update_ms: Option<f64>,
     pub(super) encode_ms: Option<f64>,
     pub(super) input_to_frame: Option<Duration>,
+    pub(super) retired_input: bool,
     pub(super) cache: Option<FrameCacheCounts>,
     pub(super) gpu_stats: Option<FrameGpuStats>,
     pub(super) exec_path: FrameExecPath,
@@ -100,6 +101,7 @@ impl WindowMonitor {
             update_ms,
             encode_ms,
             input_to_frame,
+            retired_input,
             cache,
             gpu_stats,
             exec_path,
@@ -119,6 +121,9 @@ impl WindowMonitor {
         } else {
             super::LastAttempt::Undrawn(seq)
         };
+        if outcome == FrameOutcome::Skipped && retired_input {
+            self.retired_input_skips.record(skipped);
+        }
 
         let exec_path = if exec_path != FrameExecPath::Unknown {
             exec_path

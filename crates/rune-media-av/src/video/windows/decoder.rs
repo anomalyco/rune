@@ -75,6 +75,8 @@ pub(super) struct Job {
     pub generation: u32,
     pub looping: bool,
     pub sound: Option<f32>,
+    /// Requested WASAPI render endpoint ID, or `None` to follow the system default output.
+    pub output_device: Option<String>,
     /// Wakes the windows drawing the clip (news, or a picture after a wait).
     pub notify: Box<dyn Fn() + Send>,
     /// The clock audio follows.
@@ -85,7 +87,7 @@ pub(super) struct Job {
 
 /// Starts a decoder thread; it runs until `stop` or parking.
 pub(super) fn start(job: Job) -> Arc<Pipe> {
-    let pipe = Pipe::new(Inbox { looping: job.looping, sound: job.sound, touched: Some(rune_core::time::now()), ..Inbox::default() });
+    let pipe = Pipe::new(Inbox { looping: job.looping, sound: job.sound, output_device: job.output_device.clone(), touched: Some(rune_core::time::now()), ..Inbox::default() });
     let thread_pipe = pipe.clone();
     let spawned = std::thread::Builder::new().name("rune-video-decode".into()).spawn(move || {
         let _com = ComGuard::enter();
@@ -208,6 +210,7 @@ struct Decoder {
     /// Whether the UI currently asks for sound output; tracks transitions so a failed device
     /// open isn't retried on every decode step.
     output_on: bool,
+    output_device: Option<String>,
     video: StreamTrack,
     audio: StreamTrack,
     /// For `RUNE_VIDEO_LOG`: microseconds to open, and each step's.
@@ -273,16 +276,25 @@ impl Decoder {
         let audio_queue = opened.sound.map(Queue::new);
         let video = StreamTrack::from_index(opened.video);
         let audio = StreamTrack::from_index(opened.audio);
-        let mut d = Self { reader: opened.reader, facts, ring, audio_queue, output: None, output_on: false, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
-        d.set_output(job.sound, &job.clock);
+        let mut d = Self { reader: opened.reader, facts, ring, audio_queue, output: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
+        d.set_output(job.sound, &job.output_device, &job.clock);
         Ok(d)
     }
 
-    /// Opens or closes the WASAPI sound output while leaving the Media Foundation audio stream
-    /// selected, so muted playback holds no OS audio stream and unmuting mid-clip continues at
-    /// the current playback position instead of restarting from the clip's start.
-    fn set_output(&mut self, sound: Option<f32>, clock: &Arc<audio::Clock>) {
+    /// Opens, switches, or closes the WASAPI sound output while leaving the Media Foundation audio
+    /// stream selected, so muted playback holds no OS audio stream and unmuting or re-routing
+    /// mid-clip continues at the current playback position instead of restarting from the start.
+    fn set_output(
+        &mut self,
+        sound: Option<f32>,
+        device: &Option<String>,
+        clock: &Arc<audio::Clock>,
+    ) {
         self.output_on = sound.is_some();
+        if self.output_device != *device {
+            self.output_device = device.clone();
+            self.output = None;
+        }
         let Some(queue) = &self.audio_queue else { return };
         let Some(gain) = sound else {
             self.output = None;
@@ -290,7 +302,7 @@ impl Decoder {
         };
         queue.set_gain(gain);
         if self.output.is_none() {
-            match Output::open(queue, clock.clone()) {
+            match Output::open(queue, clock.clone(), self.output_device.clone()) {
                 Ok(output) => self.output = Some(output),
                 Err(e) => eprintln!("rune: no sound for the clip: {e}"),
             }
@@ -347,18 +359,23 @@ impl Decoder {
                         // The UI may have asked for a stop meanwhile.
                         continue;
                     }
-                    if self.output_on != s.sound.is_some() {
+                    if self.output_on != s.sound.is_some() || self.output_device != s.output_device
+                    {
+                        let was_off = !self.output_on;
                         let want = s.sound;
+                        let want_device = s.output_device.clone();
                         let wake = want.is_none()
+                            && !was_off
                             && !step_eos(&mut s.eos, EosEvent::AudioMuted { generation }).is_empty();
                         if wake { end_due = None; }
                         drop(s);
                         if want.is_some()
+                            && was_off
                             && let Some(clock) = job.clock.get()
                         {
                             audio_skip.advance_to(clock.position(rune_core::time::now()));
                         }
-                        self.set_output(want, &job.clock);
+                        self.set_output(want, &want_device, &job.clock);
                         if wake { (job.notify)(); }
                         s = pipe.lock();
                     }

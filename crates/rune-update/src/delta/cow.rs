@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[cfg(unix)]
-use rune_sha::Sha256;
+use crate::crypto::{DigestProvider, finish_sha256};
 
 #[cfg(unix)]
 use super::format;
@@ -252,13 +252,16 @@ pub(crate) fn stream_hash_patch_cow(
     out_buf: &mut [u8],
     base_buf: &mut Vec<u8>,
     tally: &mut Tally<'_>,
+    digest: &dyn DigestProvider,
 ) -> Result<(u64, String, u64, u64), String> {
     use std::os::unix::fs::FileExt as _;
 
     if base_buf.len() < out_buf.len() {
         base_buf.resize(out_buf.len(), 0);
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = digest
+        .sha256()
+        .map_err(|e| failed(format_args!("{path}: {e}")))?;
     let mut chunk_offset = 0u64;
     let mut cow_reused = 0u64;
     let mut dirty_written = 0u64;
@@ -321,9 +324,10 @@ pub(crate) fn stream_hash_patch_cow(
         tally.add(filled as u64);
     }
 
+    let sum = finish_sha256(hasher).map_err(|e| failed(format_args!("{path}: {e}")))?;
     Ok((
         chunk_offset,
-        format::hex_encode(&hasher.finalize()),
+        format::hex_encode(&sum),
         cow_reused,
         dirty_written,
     ))

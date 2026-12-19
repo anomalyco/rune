@@ -228,6 +228,8 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     let timer = !overlay.core.quiet.step(frame::QuietEvent::FrameStarts).is_empty();
     overlay.core.poll_pending_layer(overlay.app);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    overlay.core.sync_layer_drop_interest(overlay.app.rt());
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
         let changes = layer.dispatch();
         if let Some(kind) = changes.closed {
@@ -254,6 +256,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         }
         if overlay.core.surface.live().is_none() { return Gate::Skip; }
         overlay.core.sync_layer_secure_focus(overlay.app.rt());
+        overlay.core.sync_layer_drop_interest(overlay.app.rt());
         if let Some((w, h)) = changes.size {
             let layer_scale = changes.scale.unwrap_or_else(|| {
                 match overlay.core.surface.live().map(|l| &l.backing) {

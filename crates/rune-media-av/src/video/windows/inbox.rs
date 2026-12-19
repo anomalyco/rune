@@ -31,6 +31,8 @@ pub(super) struct Inbox {
     pub looping: bool,
     /// Play sound, at this gain (unmuted, and the clip has some).
     pub sound: Option<f32>,
+    /// Requested WASAPI render endpoint ID, or `None` to follow the system default output.
+    pub output_device: Option<String>,
     pub stop: bool,
     /// When a frame last drew the clip.
     pub touched: Option<Instant>,

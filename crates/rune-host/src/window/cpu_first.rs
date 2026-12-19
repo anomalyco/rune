@@ -83,14 +83,14 @@
 ///   canvas with a different renderer or transparency setting requires a fresh `<canvas>` element.
 ///   `App::web_document` pages and inline canvases under `Auto`/`Gpu`/`Off` start on the GPU.
 /// - **macOS**: Macs with a Metal device keep their current GPU path under [`CpuFirst::Auto`] and
-///   [`CpuFirst::Gpu`]. When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
-///   and `WGPU_ADAPTER_NAME` is unset, or whenever [`CpuFirst::Only`] / `RUNE_CPU_FIRST=only` is
+///   [`CpuFirst::Gpu`]. When no Metal device exists (for example, macOS virtual machines without GPU passthrough),
+///   or under [`CpuFirst::Auto`] on `macOS >= 26` with only Intel GPUs, and `WGPU_ADAPTER_NAME` is unset, or whenever [`CpuFirst::Only`] / `RUNE_CPU_FIRST=only` is
 ///   configured, windows open on `CpuPainter` (presenting BGRA frames through a `CALayer`
 ///   `CGImage` sublayer at the backing scale, with native `El::system_material` backdrop views on
 ///   transparent windows and zero Metal initialization) and stay there without GPU handover,
 ///   pacing animated frames by timer backoff and painting degradable `NeedsGpu` features without
-///   their GPU-only modifier. [`CpuFirst::Off`] (or `RUNE_CPU_FIRST=0` / `off`) skips the CPU
-///   renderer and returns the GPU startup error if no Metal device exists.
+///   their GPU-only modifier. [`CpuFirst::Gpu`] (`gpu` / `prefer-gpu`) and [`CpuFirst::Off`]
+///   (`0` / `off`) keep Intel Metal on `macOS >= 26`; [`CpuFirst::Off`] returns the startup error without Metal.
 /// - **Headless**: honored when no hard GPU host feature is active (no custom `Compositor`, no
 ///   `GpuFrameSink`, no caller-provided `App::gpu`, no `--cpu-boot`, and non-HDR capture).
 ///   [`CpuFirst::Only`] (or `RUNE_CPU_FIRST=only`) selects `CpuPainter` directly without GPU

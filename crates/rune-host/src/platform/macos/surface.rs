@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rune_objc::app_kit::{NSColorSpace, NSWindow};
 use rune_objc::core_graphics::{CGColorSpace, CGColorSpaceRef};
 use rune_objc::foundation::NSDictionary;
-#[cfg(not(feature = "metal-backend"))]
-use rune_objc::metal::{copy_all_devices, create_system_default_device};
 use rune_objc::quartz_core::{
     kCAGravityBottom, kCAGravityBottomLeft, kCAGravityBottomRight, kCAGravityCenter,
     kCAGravityLeft, kCAGravityRight, kCAGravityTop, kCAGravityTopLeft, kCAGravityTopRight,
@@ -195,23 +193,77 @@ unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::Surface
     }
 }
 
-/// Whether this Mac exposes at least one Metal device.
-///
-/// Checks `MTLCopyAllDevices()` first (matching how `rune-gpu` and `wgpu-hal` enumerate Metal
-/// adapters without paying `MTLCreateSystemDefaultDevice`'s extra window-server query on Macs
-/// with a GPU), then falls back to `MTLCreateSystemDefaultDevice()`.
-#[doc(hidden)] pub fn has_metal_device() -> bool {
+#[cfg(not(feature = "metal-backend"))]
+fn has_raw_metal_device(defer_intel_macos26: bool) -> bool {
+    use rune_objc::foundation::NSProcessInfo;
+    use rune_objc::metal::{MTLDevice, MTLGPUFamily, copy_all_devices, create_system_default_device};
+
+    let arr = copy_all_devices();
+    if !defer_intel_macos26 {
+        return !arr.is_empty() || create_system_default_device().is_some();
+    }
+    let major = u32::try_from(
+        NSProcessInfo::process_info().operating_system_version().majorVersion,
+    )
+    .unwrap_or(0);
+    let usable = |dev: &MTLDevice| {
+        if major < crate::gpu::present_policy::MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR
+            || dev.supports_family(MTLGPUFamily::Apple1)
+        {
+            return true;
+        }
+        !crate::gpu::present_policy::should_prefer_cpu_for_macos_gpu(
+            major,
+            &dev.name().to_string(),
+            false,
+            dev.supports_family(MTLGPUFamily::Metal3),
+        )
+    };
+    if arr.is_empty() {
+        return create_system_default_device().is_some_and(|d| usable(&d));
+    }
+    (0..arr.len()).any(|i| {
+        let Some(ptr) = arr.get_raw(i) else { return false };
+        // SAFETY: `copy_all_devices` yields a `CFArray` of live `id<MTLDevice>` objects.
+        unsafe { Retained::retain_raw(ptr.cast_mut().cast::<MTLDevice>()) }
+            .is_some_and(|d| usable(&d))
+    })
+}
+
+fn has_metal_device_with(defer_intel_macos26: bool) -> bool {
     if crate::gpu::backend::unavailable_reason().is_some() {
         return false;
     }
     #[cfg(feature = "metal-backend")]
     {
-        crate::gpu::metal::has_shared_event_device()
+        if defer_intel_macos26 {
+            crate::gpu::metal::has_auto_shared_event_device()
+        } else {
+            crate::gpu::metal::has_shared_event_device()
+        }
     }
     #[cfg(not(feature = "metal-backend"))]
     {
-        !copy_all_devices().is_empty() || create_system_default_device().is_some()
+        has_raw_metal_device(defer_intel_macos26)
     }
+}
+
+/// Whether this Mac exposes at least one Metal device.
+///
+/// Checks `MTLCopyAllDevices()` first (matching how `rune-gpu` enumerates Metal adapters without
+/// paying `MTLCreateSystemDefaultDevice`'s extra window-server query on Macs with a GPU), then
+/// falls back to `MTLCreateSystemDefaultDevice()`.
+#[doc(hidden)] pub fn has_metal_device() -> bool {
+    has_metal_device_with(false)
+}
+
+/// Whether this Mac exposes at least one Metal device eligible for the resolved `CpuFirst` `mode`.
+///
+/// Under `CpuFirst::Auto`, Intel GPUs on `macOS >= 26` are excluded so Intel-only Macs fall back
+/// to `CpuPainter` while dual-GPU Macs with a non-Intel Metal GPU (such as AMD Radeon Pro) keep
+/// using Metal. `CpuFirst::Gpu` (`prefer-gpu`) and other modes match [`has_metal_device`].
+#[doc(hidden)] pub fn has_metal_device_for(mode: crate::CpuFirst) -> bool {
+    has_metal_device_with(crate::window::macos::defers_intel_on_macos_26(mode))
 }
 
 /// Updates `CALayer.contentsGravity` on `layer` to match `anchor`, accounting for flipped

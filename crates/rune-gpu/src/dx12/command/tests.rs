@@ -652,9 +652,13 @@ fn raw_transitions_reject_combined_exclusive_write_states() {
     assert_eq!(device.error_gen(), before);
     assert_rejected(&device, || enc.queue_texture_subresource(&tex, 0, bad_tex[0]));
     assert_rejected(&device, || enc.queue_buffer_transition(&buf, bad_buf[0]));
-    assert!(enc.scratch().pending_barriers.is_empty());
+    // `tex` has pending lazy-init (skipped); `buf` predicts `COMMON -> COPY_DEST` inline.
+    let pb = &enc.scratch().pending_barriers;
+    assert_eq!(pb.len(), 1);
+    assert_eq!((pb[0].before, pb[0].after), (D3D12_RESOURCE_STATE_COMMON, copy_dst));
     assert_eq!(enc.scratch().local_tex_states[&tex.identity()].subs.get(0), Some(Some((rt, rt))));
-    assert_eq!(enc.scratch().local_buf_states[&buf.identity()].final_state, copy_dst);
+    let brec = &enc.scratch().local_buf_states[&buf.identity()];
+    assert_eq!((brec.first_needed, brec.final_state), (D3D12_RESOURCE_STATE_COMMON, copy_dst));
 
     let before = device.error_gen();
     enc.queue_texture_subresource(
@@ -880,4 +884,132 @@ fn encoder_scratch_clear_preserves_bounded_capacity_and_is_send() {
     assert!(scratch.local_tex_states.capacity() >= 8);
     assert!(scratch.local_tex_states.capacity() <= SCRATCH_MAP_RETAIN_CAP);
     assert_eq!(scratch.local_buf_states.capacity(), 0);
+}
+
+#[test]
+fn predicted_first_use_barriers_fold_preamble_and_preserve_fallbacks() {
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        Dx12ComputePassDescriptor, Dx12RenderPassColorAttachment, Dx12RenderPassDescriptor,
+        ListState,
+    };
+    use crate::dx12::Dx12Instance;
+    use crate::types::{
+        BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, DeviceDescriptor,
+        Extent3d, InstanceFlags, LoadOp, Operations, PollType, RequestAdapterOptions, StoreOp,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    };
+
+    assert_eq!(D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COMMON);
+    let (present, rt) = (D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    let (copy_dst, copy_src) = (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let vb = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let (device, queue) = instance
+        .request_adapter(&RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() })
+        .expect("select WARP adapter")
+        .request_device(&DeviceDescriptor { label: Some("dx12_pred_preamble"), ..Default::default() })
+        .expect("create WARP D3D12 device");
+    let new_enc = || device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    let total_lists = || { let (_, c, r) = queue.sync.cmd_pool.test_counters(); c + r };
+    let tex = device.create_texture(&TextureDescriptor {
+        label: None, size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        view_formats: &[] as &[TextureFormat],
+    }).expect("create texture");
+    let view = tex.create_view(&TextureViewDescriptor::default()).expect("create view");
+    let mk_buf = |usage| device.create_buffer(&BufferDescriptor { label: None, size: 64, usage, mapped_at_creation: false }).expect("buf");
+    let (buf, rb) = (mk_buf(BufferUsages::COPY_SRC | BufferUsages::COPY_DST), mk_buf(BufferUsages::COPY_DST | BufferUsages::MAP_READ));
+    let pass_desc = Dx12RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(Dx12RenderPassColorAttachment {
+            view: &view, resolve_target: None,
+            ops: Operations { load: LoadOp::Clear(Color::BLUE), store: StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+    };
+
+    // Pending lazy zero-init (texture & buffer) and staged uploads skip prediction.
+    let assert_tex_unpredicted = |enc: &mut super::Dx12CommandEncoder, st| {
+        enc.queue_texture_subresource(&tex, 0, st);
+        assert!(enc.scratch().pending_barriers.is_empty());
+        assert_eq!(enc.scratch().local_tex_states[&tex.identity()].subs.get(0), Some(Some((st, st))));
+    };
+    let assert_buf_unpredicted = |enc: &mut super::Dx12CommandEncoder, st| {
+        enc.queue_buffer_transition(&buf, st);
+        assert!(enc.scratch().pending_barriers.is_empty());
+        assert_eq!(enc.scratch().local_buf_states[&buf.identity()].first_needed, st);
+    };
+    assert_tex_unpredicted(&mut new_enc(), rt);
+    assert_eq!(tex.committed_subresource_state(0), present);
+
+    buf.needs_zero_init.store(true, Ordering::Release);
+    assert_buf_unpredicted(&mut new_enc(), copy_dst);
+    buf.needs_zero_init.store(false, Ordering::Release);
+
+    queue.write_buffer(&buf, 0, &[0xAB; 64]).expect("stage write");
+    assert_buf_unpredicted(&mut new_enc(), copy_src);
+
+    // Initialize `tex` to `PRESENT` and flush `buf` to `COPY_DEST`.
+    let mut enc = new_enc();
+    drop(enc.begin_render_pass(&pass_desc).expect("init pass"));
+    enc.transition_for_present(&tex);
+    queue.submit([enc.finish().expect("finish")]).expect("submit init");
+    device.poll(PollType::wait_indefinitely()).expect("poll init");
+    assert!(!tex.lazy_init.as_ref().expect("rt lazy_init").has_uninit());
+    assert_eq!((tex.committed_subresource_state(0), buf.committed_state()), (present, copy_dst));
+
+    // Steady state folds into 1 list (0 preamble); descriptor heaps bind lazily on first pass.
+    let t0 = total_lists();
+    let mut enc = new_enc();
+    enc.copy_buffer_to_buffer(&buf, 0, &rb, 0, 64).expect("copy");
+    assert!(!enc.heaps_bound, "copy-only work must not bind descriptor heaps");
+    drop(enc.begin_render_pass(&pass_desc).expect("steady pass"));
+    assert!(enc.heaps_bound);
+    enc.transition_for_present(&tex);
+    assert_eq!(enc.scratch().local_tex_states[&tex.identity()].subs.get(0), Some(Some((present, present))));
+    assert_eq!(enc.scratch().local_buf_states[&buf.identity()].first_needed, copy_dst);
+    let cb = enc.finish().expect("finish steady");
+    let t1 = total_lists();
+    assert_eq!(t1 - t0, 1);
+    queue.submit([cb]).expect("submit steady");
+    assert_eq!(total_lists() - t1, 0, "steady-state submit must skip preamble list");
+    assert_eq!((tex.committed_subresource_state(0), buf.committed_state()), (present, copy_src));
+
+    // Compute pass binds heaps lazily; abandoning a predicted barrier leaves shared state intact.
+    let mut comp = new_enc();
+    drop(comp.begin_compute_pass(&Dx12ComputePassDescriptor::default()).expect("compute pass"));
+    assert!(comp.heaps_bound);
+    let mut abandoned = new_enc();
+    abandoned.queue_buffer_transition(&buf, copy_dst);
+    assert_eq!((abandoned.list_state(), abandoned.scratch().pending_barriers.len()), (ListState::Closed, 1));
+    drop((comp, abandoned));
+    assert_eq!(buf.committed_state(), copy_src);
+
+    // Concurrent mismatch (`X != pred`, with `X == target`): preamble emits `X -> pred`.
+    let (mut stale, mut racer) = (new_enc(), new_enc());
+    drop(stale.begin_render_pass(&pass_desc).expect("stale pass"));
+    stale.clear_buffer(&buf, 0, Some(64)).expect("stale clear");
+    drop(racer.begin_render_pass(&pass_desc).expect("racer pass"));
+    racer.clear_buffer(&buf, 0, Some(64)).expect("racer clear");
+    queue.submit([racer.finish().expect("racer finish")]).expect("racer submit");
+    let stale_cb = stale.finish().expect("stale finish");
+    assert_eq!(stale_cb.scratch.initial_buf_states[0].first_needed, copy_src);
+    assert_eq!(stale_cb.scratch.initial_tex_states[0].subs.get(0), Some(Some((present, rt))));
+    let before_stale = total_lists();
+    queue.submit([stale_cb]).expect("stale submit");
+    assert_eq!(total_lists() - before_stale, 1, "stale prediction must emit fallback preamble");
+    assert_eq!((tex.committed_subresource_state(0), buf.committed_state()), (rt, copy_dst));
+    device.poll(PollType::wait_indefinitely()).expect("poll final");
+
+    // Subsequent read-only combination preserves `first_needed` and coalesces the barrier.
+    let mut combo = new_enc();
+    combo.queue_buffer_transition(&buf, copy_src);
+    combo.queue_buffer_transition(&buf, vb);
+    let r = &combo.scratch().local_buf_states[&buf.identity()];
+    assert_eq!((r.first_needed, r.final_state, combo.scratch().pending_barriers.len()), (copy_dst, copy_src | vb, 1));
 }

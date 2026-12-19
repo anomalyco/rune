@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{dlopen_library, dlsym_fn, dlsym_opt, sanitize_c_string};
+use super::{DlHandle, dlsym_fn, dlsym_opt, sanitize_c_string};
 use crate::audio::{AudioBackend, SampleFormat, SinkDevice, SinkError, ValidatedSpec};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
@@ -20,7 +20,7 @@ pub(in crate::audio) const PA_SAMPLE_FLOAT32LE: c_int = 5;
 pub(super) const PA_USEC_INVALID: u64 = u64::MAX;
 
 /// Target PulseAudio server buffer length (~60 ms).
-const TARGET_LATENCY_MS: u64 = 60;
+pub(super) const TARGET_LATENCY_MS: u64 = 60;
 /// Target PulseAudio minimum request quantum (~10 ms).
 const MINREQ_MS: u64 = 10;
 
@@ -90,11 +90,12 @@ pub(in crate::audio) fn pulse_fns() -> Result<PulseFns, String> {
 }
 
 fn load_api() -> Result<PulseFns, String> {
-    let handle = dlopen_library(c"libpulse-simple.so.0")?;
+    let lib = DlHandle::open(c"libpulse-simple.so.0")?;
+    let handle = lib.as_ptr();
     // SAFETY: `handle` was loaded from `libpulse-simple.so.0` and each symbol matches its
     // documented PulseAudio C ABI signature in `pulse/simple.h` / `pulse/error.h`.
-    unsafe {
-        Ok(PulseFns {
+    let api = unsafe {
+        PulseFns {
             new: dlsym_fn(handle, c"pa_simple_new")?,
             read: dlsym_fn(handle, c"pa_simple_read")?,
             write: dlsym_fn(handle, c"pa_simple_write")?,
@@ -103,8 +104,10 @@ fn load_api() -> Result<PulseFns, String> {
             drain: dlsym_fn(handle, c"pa_simple_drain")?,
             free: dlsym_fn(handle, c"pa_simple_free")?,
             strerror: dlsym_opt(handle, c"pa_strerror"),
-        })
-    }
+        }
+    };
+    lib.leak();
+    Ok(api)
 }
 
 pub(super) fn pa_format(format: SampleFormat) -> c_int {
@@ -148,8 +151,8 @@ pub(super) fn usec_to_frames(usec: u64, sample_rate: u32) -> u64 {
 
 #[cold]
 #[inline(never)]
-pub(in crate::audio) fn pa_error(api: PulseFns, code: c_int) -> String {
-    if let Some(strerror) = api.strerror {
+pub(super) fn pa_strerror(strerror: Option<PaStrerror>, code: c_int) -> String {
+    if let Some(strerror) = strerror {
         // SAFETY: `pa_strerror` returns a static NUL-terminated string (or NULL) for any error code.
         let ptr = unsafe { strerror(code) };
         if !ptr.is_null() {
@@ -158,6 +161,12 @@ pub(in crate::audio) fn pa_error(api: PulseFns, code: c_int) -> String {
         }
     }
     format!("PulseAudio error {code}")
+}
+
+#[cold]
+#[inline(never)]
+pub(in crate::audio) fn pa_error(api: PulseFns, code: c_int) -> String {
+    pa_strerror(api.strerror, code)
 }
 
 /// Active `pa_simple` playback stream implementing [`SinkDevice`].
@@ -182,21 +191,40 @@ impl Drop for PulseSink {
     }
 }
 
-pub(super) fn open(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, String> {
-    let api = pulse_fns()?;
-    PulseSink::open_with_api(api, spec).map(|sink| Box::new(sink) as Box<dyn SinkDevice>)
+pub(super) fn open_with_code(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, (i32, String)> {
+    if let Some(pinned_id) = crate::audio::output_devices::pulse_sink_param(spec.device_id.as_deref()) {
+        return super::pulse_pinned::open_pinned(spec, &pinned_id)
+            .map(|sink| Box::new(sink) as Box<dyn SinkDevice>);
+    }
+    let api = pulse_fns().map_err(|msg| (0, msg))?;
+    PulseSink::open_with_api_code(api, spec).map(|sink| Box::new(sink) as Box<dyn SinkDevice>)
 }
 
 impl PulseSink {
+    #[cfg(test)]
     pub(super) fn open_with_api(api: PulseFns, spec: &ValidatedSpec) -> Result<Self, String> {
+        Self::open_with_api_code(api, spec).map_err(|(_, msg)| msg)
+    }
+
+    pub(super) fn open_with_api_code(
+        api: PulseFns,
+        spec: &ValidatedSpec,
+    ) -> Result<Self, (i32, String)> {
         let app = sanitize_c_string(&spec.app_name, "Rune");
         let stream = sanitize_c_string(&spec.stream_name, "Audio");
+        let dev_cstr = crate::audio::output_devices::pulse_sink_param(spec.device_id.as_deref())
+            .map(|id| sanitize_c_string(&id, "default"));
+        let dev_ptr = dev_cstr.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         let ss = PaSampleSpec {
             format: pa_format(spec.format),
             rate: spec.sample_rate,
             channels: spec.channels as u8,
         };
-        let attr = buffer_attr_with_latency(spec.sample_rate, spec.frame_bytes, spec.target_latency_ms(TARGET_LATENCY_MS));
+        let attr = buffer_attr_with_latency(
+            spec.sample_rate,
+            spec.frame_bytes,
+            spec.target_latency_ms(TARGET_LATENCY_MS),
+        );
         let mut err: c_int = 0;
         // SAFETY: all pointers are either NULL or valid for the duration of `pa_simple_new`.
         let handle = unsafe {
@@ -204,7 +232,7 @@ impl PulseSink {
                 std::ptr::null(),
                 app.as_ptr(),
                 PA_STREAM_PLAYBACK,
-                std::ptr::null(),
+                dev_ptr,
                 stream.as_ptr(),
                 &ss,
                 std::ptr::null(),
@@ -213,7 +241,7 @@ impl PulseSink {
             )
         };
         if handle.is_null() {
-            return Err(pa_error(api, err));
+            return Err((err, pa_error(api, err)));
         }
         Ok(Self {
             api,
