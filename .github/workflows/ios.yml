@@ -99,6 +99,7 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+          rustup component add llvm-tools
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ios-arm64

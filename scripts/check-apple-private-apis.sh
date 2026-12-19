@@ -7,7 +7,7 @@
 #   scripts/check-apple-private-apis.sh <artifact> [artifact ...]
 #
 # Environment overrides (defaults shown):
-#   NM=nm           Symbol-table inspection tool (runs `nm -u`, plus `nm -j` when supported).
+#   NM              Symbol-table tool (rustc's `llvm-nm` if installed, else `nm`; runs `-u`, `-j`).
 #   STRINGS=strings Printable-string extractor (runs `strings -a`).
 #   AR=ar           Archive extractor used for `.rlib` inputs (scans `.o` members, skipping `lib.rmeta`).
 #
@@ -54,7 +54,29 @@ if [ "${#ARTIFACTS[@]}" -eq 0 ]; then
   exit 2
 fi
 
-NM_BIN="${NM:-nm}"
+resolve_default_nm() {
+  if command -v rustc >/dev/null 2>&1; then
+    local sysroot host candidate
+    sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+    host="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}' || true)"
+    sysroot="${sysroot%$'\r'}"
+    host="${host%$'\r'}"
+    if [ -n "$sysroot" ] && [ -n "$host" ]; then
+      candidate="$sysroot/lib/rustlib/$host/bin/llvm-nm"
+      if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    fi
+  fi
+  printf '%s\n' "nm"
+}
+
+if [ -n "${NM:-}" ]; then
+  NM_BIN="$NM"
+else
+  NM_BIN="$(resolve_default_nm)"
+fi
 STRINGS_BIN="${STRINGS:-strings}"
 AR_BIN="${AR:-ar}"
 
