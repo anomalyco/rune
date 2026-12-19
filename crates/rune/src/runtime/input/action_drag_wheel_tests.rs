@@ -335,3 +335,33 @@ fn drag_and_long_press_actions_share_node_path() {
     assert_eq!(rt.state.long_presses, 1);
     assert_eq!(rt.state.long_drags, [Phase::Down, Phase::Move, Phase::Up]);
 }
+
+#[test]
+fn any_press_action_shares_node_path() {
+    fn view(_: &usize, _: &mut Cx<usize>) -> El {
+        el().key("obs").size(120.0, 40.0).on_any_press(|n: &mut usize, _, _, _| *n += 1)
+    }
+
+    let mut rt = Runtime::new(0usize, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let expected = node_ptr(&rt, "obs");
+    let expected_path = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("obs"))
+        .expect("obs node")
+        .path
+        .as_str()
+        .to_owned();
+
+    rt.pointer_down(10.0, 10.0);
+    let queued = rt.frame.queue.iter().find_map(|a| match a {
+        Action::AnyPress(p, ..) => Some((p.as_str().as_ptr(), super::queue::action_path(a))),
+        _ => None,
+    });
+    assert_eq!(queued, Some((expected, Some(expected_path.as_str()))));
+
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state, 1);
+}

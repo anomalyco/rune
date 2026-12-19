@@ -257,7 +257,8 @@ fn target_matches_and_over_ref_into_owned_preserve_paths_and_links() {
     assert!(!node_target.matches(link0_ref));
     assert!(link0.matches(link0_ref));
     assert!(!link0.matches(link1_ref));
-    assert!(!link0.matches(TargetRef { path: "root/other", link: Some(0) }));
+    let other = crate::runtime::types::NodePath::from("root/other");
+    assert!(!link0.matches(TargetRef { path: &other, link: Some(0) }));
 
     assert_eq!(OverRef::Away.into_owned(), Over::Away);
     assert_eq!(OverRef::Nothing.into_owned(), Over::Nothing);
@@ -678,4 +679,108 @@ fn tooltip_fading_cross_fade_focus_time_scale_and_reduced_motion_advance_digest_
     assert!(!toggled.core().tooltip_fading(), "reduced_motion(true) must clear tooltip_fading()");
     assert_eq!(toggled.core().motion.loop_wake(), None, "reduced_motion(true) must leave zero stale loop_wake");
     assert_eq!(toggled.wake_deadline(), None);
+}
+
+#[test]
+fn help_target_ref_shares_node_path_and_native_regions_reuse_capacity() {
+    use crate::runtime::types::NodePath;
+
+    // 1. TargetRef::into_owned and OverRef::into_owned clone the shared NodePath without reallocating.
+    let src = NodePath::from("root/item");
+    let ptr = src.as_str().as_ptr();
+    let tref = TargetRef { path: &src, link: Some(2) };
+    let owned = tref.into_owned();
+    assert_eq!(owned.path.as_str().as_ptr(), ptr);
+    assert_eq!(src.strong_count(), 2);
+    assert_eq!(owned.link, Some(2));
+    assert!(owned.matches(tref));
+    assert_eq!(TargetRef::from_target(&owned).path.as_str().as_ptr(), ptr);
+    drop(owned);
+    assert_eq!(src.strong_count(), 1);
+    assert!(matches!(
+        &OverRef::Help(tref, (4.0, 8.0)).into_owned(),
+        Over::Help(t, pos) if t.path.as_str().as_ptr() == ptr && *pos == (4.0, 8.0)
+    ));
+
+    // 2. Live tooltip lookup and Tip state share Node::path across Waiting and Open.
+    let mut rt = Runtime::new((), wide_row_view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let row_ptr = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("wide-row"))
+        .expect("wide-row node")
+        .path
+        .as_str()
+        .as_ptr();
+    rt.pointer_move(20.0, 20.0);
+    assert!(matches!(
+        rt.core().help_over_ref().0,
+        OverRef::Help(t, _) if t.path.as_str().as_ptr() == row_ptr && t.link.is_none()
+    ));
+    rt.frame(0.01);
+    assert_eq!(
+        rt.core().pointer.help.state.target().map(|t| t.path.as_str().as_ptr()),
+        Some(row_ptr)
+    );
+    rt.frame(0.50);
+    assert!(matches!(
+        &rt.core().pointer.help.state,
+        Tip::Open { target, .. } if target.path.as_str().as_ptr() == row_ptr
+    ));
+
+    // 3. Native update_help reuses regions capacity across frames and preserves multi-occluder cuts.
+    fn native_view(cover: &u8, _: &mut Cx<u8>) -> El {
+        let mut root = el()
+            .w_full()
+            .h_full()
+            .child(el().key("box").size(100.0, 100.0).pin(Some(0.0), Some(0.0), None, None).help("Box"));
+        if *cover == 1 || *cover == 2 {
+            root = root.child(
+                el().key("hole").size(20.0, 20.0).pin(Some(40.0), Some(40.0), None, None).on_press(|_: &mut u8| {}),
+            );
+        }
+        if *cover == 2 {
+            root = root.child(
+                el().key("strip").size(100.0, 40.0).pin(Some(0.0), Some(0.0), None, None).on_press(|_: &mut u8| {}),
+            );
+        }
+        if *cover == 3 {
+            root = root.child(
+                el().key("full").size(100.0, 100.0).pin(Some(0.0), Some(0.0), None, None).on_press(|_: &mut u8| {}),
+            );
+        }
+        root
+    }
+
+    let mut native = Runtime::new(1u8, native_view, (200.0, 200.0), Env::new(true, 1.0));
+    native.pointer.help.native = true;
+    native.frame(0.0);
+    let rects = |r: &Runtime<u8>| r.help_regions().iter().map(|(b, _)| *b).collect::<Vec<_>>();
+    assert_eq!(rects(&native).len(), 4);
+    let cap = native.core().pointer.help.regions.capacity();
+    let buf_ptr = native.core().pointer.help.regions.as_ptr();
+    assert!(cap >= 4);
+
+    native.update(|c, _| *c = 2);
+    native.frame(0.016);
+    assert_eq!(
+        rects(&native),
+        [[0.0, 60.0, 100.0, 100.0], [0.0, 40.0, 40.0, 60.0], [60.0, 40.0, 100.0, 60.0]]
+    );
+    assert_eq!(native.core().pointer.help.regions.capacity(), cap);
+    assert_eq!(native.core().pointer.help.regions.as_ptr(), buf_ptr);
+
+    native.update(|c, _| *c = 0);
+    native.frame(0.016);
+    assert_eq!(rects(&native), [[0.0, 0.0, 100.0, 100.0]]);
+    assert_eq!(native.core().pointer.help.regions.capacity(), cap);
+    assert_eq!(native.core().pointer.help.regions.as_ptr(), buf_ptr);
+
+    native.update(|c, _| *c = 3);
+    native.frame(0.016);
+    assert!(native.help_regions().is_empty());
+    assert_eq!(native.core().pointer.help.regions.capacity(), cap);
+    assert_eq!(native.core().pointer.help.regions.as_ptr(), buf_ptr);
 }
