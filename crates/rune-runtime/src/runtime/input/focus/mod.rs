@@ -577,7 +577,7 @@ impl ModalScope {
         let exempt = build_exempt_mask(nodes, &is_exiting, &is_unmounted);
         let mut layers = Vec::with_capacity(usize::from(window_modal.is_some()) + by_host.len());
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
-            let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
+            let own = build_own_mask(nodes, w, exempt.as_deref(), &is_exiting, &is_unmounted);
             let surface_nodes = collect_surface_nodes(nodes, w, &own);
             let mut members = own.clone();
             if let Some(ex) = exempt.as_deref() {
@@ -600,7 +600,7 @@ impl ModalScope {
         };
         for (h, m) in by_host {
             if !members[h] || !members[m] { continue; }
-            let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
+            let own = build_own_mask(nodes, m, exempt.as_deref(), &is_exiting, &is_unmounted);
             let host_nodes = build_host_mask(nodes, h, &own, exempt.as_deref(), &is_exiting, &is_unmounted);
             let surface_nodes = collect_surface_nodes(nodes, m, &own);
             let host_surface_nodes = collect_host_surface_nodes(nodes, h, &host_nodes);

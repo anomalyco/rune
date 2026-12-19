@@ -786,6 +786,8 @@ fn modal_exempt_keeps_chrome_live_for_pointer_drag_resize_and_a11y() {
 
 #[test]
 fn modal_exempt_keeps_initial_focus_and_tab_trapped_in_modal_and_works_when_scoped() {
+    use crate::row;
+
     #[derive(Default)]
     struct S {
         open: bool,
@@ -795,16 +797,17 @@ fn modal_exempt_keeps_initial_focus_and_tab_trapped_in_modal_and_works_when_scop
     fn view(s: &S, _: &mut Cx<S>) -> El {
         let mut host = col()
             .key("host")
-            .size(400.0, 300.0)
+            .size(400.0, 260.0)
             .child(
-                col()
+                row()
                     .key("chrome")
                     .modal_exempt(true)
                     .child(
                         button("chrome-auto")
                             .autofocus()
                             .on_press(|s: &mut S| s.chrome_clicks += 1),
-                    ),
+                    )
+                    .child(button("chrome-second")),
             )
             .child(button("host-behind"));
         if s.open {
@@ -821,7 +824,7 @@ fn modal_exempt_keeps_initial_focus_and_tab_trapped_in_modal_and_works_when_scop
             }
             host = host.child(dlg);
         }
-        col().w_full().h_full().child(host)
+        col().w_full().h_full().child(button("outside-btn")).child(host)
     }
 
     let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
@@ -872,4 +875,99 @@ fn modal_exempt_keeps_initial_focus_and_tab_trapped_in_modal_and_works_when_scop
     click(&mut rt, "chrome-auto");
     assert_eq!(rt.state.chrome_clicks, 2);
     assert!(rt.state.open);
+    assert_eq!(focused_key(&rt).as_deref(), Some("chrome-auto"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"), "Tab from scoped exempt button returns to modal");
+    click(&mut rt, "chrome-auto");
+    shift_tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-b"), "Shift+Tab from scoped exempt button returns to modal");
+    click(&mut rt, "chrome-second");
+    assert!(rt.state.open);
+    assert_eq!(focused_key(&rt).as_deref(), Some("chrome-second"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+    click(&mut rt, "chrome-second");
+    shift_tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-b"));
+}
+
+#[test]
+fn modal_exempt_inside_dialog_and_duplicate_anchor_keys() {
+    use crate::{Align, Side, row};
+
+    #[derive(Default)]
+    struct S { open: bool, inner: bool, dlg_ex_clicks: usize, pop_bg_clicks: usize, pop_ex_clicks: usize }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = el()
+            .size(600.0, 400.0)
+            .child(col().key("bg-first").absolute(0.0, 80.0).size(140.0, 28.0).child(button("dup")))
+            .child(
+                row().key("chrome-wrap").absolute(0.0, 0.0).size(600.0, 32.0).modal_exempt(true)
+                    .child(button("dup")).child(el().size(180.0, 1.0)).child(button("dup-ex")),
+            )
+            .child(col().key("bg-second").absolute(200.0, 80.0).size(140.0, 28.0).child(button("dup-ex")));
+        if s.open {
+            let mut dlg_chrome = col().key("dlg-chrome").modal_exempt(true)
+                .child(button("dlg-ex-auto").autofocus().on_press(|s: &mut S| s.dlg_ex_clicks += 1));
+            if s.inner {
+                dlg_chrome = dlg_chrome.child(
+                    col().key("inner").size(160.0, 36.0).role("dialog").label("Inner")
+                        .modal(true, |s: &mut S| s.inner = false).modal_scope("dlg").child(button("inner-btn")),
+                );
+            }
+            root = root.child(
+                col().key("dlg").absolute(150.0, 200.0).size(300.0, 160.0).role("dialog").label("Dialog")
+                    .modal(true, |s: &mut S| s.open = false).child(dlg_chrome).child(button("dlg-a")).child(button("dlg-b")),
+            );
+        }
+        root.child(col().key("pop-bg").size(120.0, 32.0).above("dup", 4.0)
+                .child(button("pop-bg-btn").on_press(|s: &mut S| s.pop_bg_clicks += 1)))
+            .child(col().key("pop-ex").size(120.0, 32.0).anchored("dup-ex", Side::Bottom, Align::Start, 4.0)
+                .child(button("pop-ex-btn").on_press(|s: &mut S| s.pop_ex_clicks += 1)))
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.set_tab_visits_controls(true);
+    rt.frame(0.0);
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.016);
+    rt.frame(0.016);
+
+    // Exempt subtree inside the dialog stays excluded from initial focus and Tab cycling.
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-b"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+    shift_tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-b"));
+    click(&mut rt, "dlg-ex-auto");
+    assert_eq!(rt.state.dlg_ex_clicks, 1);
+    assert!(rt.state.open);
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("dlg-a"));
+
+    // Duplicate anchor keys follow the resolved anchor (first live match), never any match.
+    assert!(elem(&rt, "pop-bg-btn").inert, "earlier non-exempt anchor keeps overlay inert");
+    assert!(!elem(&rt, "pop-ex-btn").inert, "earlier exempt anchor keeps overlay live");
+    let tree = rt.accessibility_json();
+    assert!(find_a11y(&tree, "pop-bg-btn").is_none());
+    assert!(find_a11y(&tree, "pop-ex-btn").is_some());
+    assert!(!rt.accessibility_action("pop-bg-btn", crate::rune_a11y::Action::Click, None));
+    assert!(rt.accessibility_action("pop-ex-btn", crate::rune_a11y::Action::Click, None));
+    rt.frame(0.016);
+    assert_eq!(rt.state.pop_bg_clicks, 0);
+    assert_eq!(rt.state.pop_ex_clicks, 1);
+    assert!(rt.state.open);
+
+    // A nested scoped modal inside the dialog's exempt chrome stays owned and active.
+    rt.update(|s, _| s.inner = true);
+    for _ in 0..5 { rt.frame(0.016); }
+    assert!(!elem(&rt, "inner-btn").inert);
+    assert!(elem(&rt, "dlg-a").inert);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-btn"));
+    click(&mut rt, "dlg-ex-auto");
+    assert!(rt.state.inner && rt.state.open);
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-btn"));
 }

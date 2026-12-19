@@ -353,7 +353,8 @@ impl RuntimeCore {
     }
 
     /// Committed bare `.window_drag()` hit-test region in top-to-bottom paint order and window
-    /// points, empty while any modal is active or when no bare drag region is drawn.
+    /// points, keeping only modal-exempt chrome active while a whole-window modal is open (and
+    /// empty when no bare drag region is eligible).
     ///
     /// Keeps only hits overlapping the union bounds of bare drag regions (from the bottommost bare
     /// drag region upward), plus any non-drag tooltip regions above them, so Windows'
