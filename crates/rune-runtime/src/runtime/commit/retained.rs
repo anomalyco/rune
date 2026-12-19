@@ -114,7 +114,7 @@ impl Measurement<'_> {
         }
 
         let capture_loc = self.panic.enabled() && self.panic.capture_location();
-        let emptied = self.panic.enabled().then(|| self.memo.emptied());
+        let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries();
         let memo_guard = crate::memo::enter_retained(
             std::mem::take(self.memo),
             &dirty_ids,
@@ -260,7 +260,7 @@ impl Measurement<'_> {
             {
                 drop((memo_guard, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path.as_str().to_owned());
-                self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), el_ctx.as_deref(), payload);
+                self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), el_ctx.as_deref(), payload); boundaries.finish(self.panic);
                 self.retained
                     .note_fallback(RetainedFallbackReason::BuilderPanicked);
                 return SpliceOutcome::Fallback;
@@ -269,7 +269,7 @@ impl Measurement<'_> {
             run_builders();
         }
         if let Some(reason) = fallback {
-            let (memo, _) = memo_guard.finish();
+            let (memo, _) = memo_guard.finish(); boundaries.finish(self.panic);
             drop(view_time);
             self.restore_memo(memo);
             self.retained.note_fallback(reason);
@@ -311,7 +311,7 @@ impl Measurement<'_> {
                         if let Some(cp) = self.splice_undo.take() {
                             cp.rollback_measurement(&mut self);
                         }
-                        self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), None, payload);
+                        self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), None, payload); boundaries.finish(self.panic);
                         self.retained
                             .note_fallback(RetainedFallbackReason::BuilderPanicked);
                         return SpliceOutcome::Fallback;
@@ -321,7 +321,7 @@ impl Measurement<'_> {
                 crate::text::lend(&mut *text, || self.window_retained_plans(&mut plans, tx))
             };
             if let Err(reason) = win_res {
-                let (memo, _) = memo_guard.finish();
+                let (memo, _) = memo_guard.finish(); boundaries.finish(self.panic);
                 drop(view_time);
                 self.restore_memo(memo);
                 if let Some(cp) = self.splice_undo.take() {
@@ -332,7 +332,7 @@ impl Measurement<'_> {
             }
         }
 
-        let (memo, replayed) = memo_guard.finish();
+        let (memo, replayed) = memo_guard.finish(); boundaries.finish(self.panic);
         drop(view_time);
         self.restore_memo(memo);
         extra_a11y_read |= replayed.a11y_active;

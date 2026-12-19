@@ -235,6 +235,15 @@ impl Tx {
         self.cold_mut().evict_memos.push(prefix.into());
     }
 
+    /// Clears a tripped [`panic_boundary`](crate::panic_boundary) keyed `key` on this window so
+    /// the next commit retries building its subtree (same as
+    /// [`Runtime::recover_panic_at`](crate::Runtime::recover_panic_at)).
+    ///
+    /// Has no effect when no boundary keyed `key` is currently latched.
+    pub fn recover_panic_at(&mut self, key: impl Into<String>) {
+        self.cold_mut().recover_panic_at.push(key.into());
+    }
+
     /// Queues an isolated invalidation of a [`RetainedRegion`](crate::RetainedRegion) in call
     /// order. Rolls back automatically if this handler panics under panic recovery.
     pub fn invalidate_region(&mut self, token: crate::memo::retained::RegionToken) {
@@ -298,7 +307,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             cold.scrolls()
                 || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
+                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.recover_panic_at.is_empty() || !cold.retained_invalidations.is_empty()
         })
     }
 
@@ -336,6 +345,7 @@ impl Tx {
             && cold.popup_menu_resolution.is_none()
             && cold.drop_finishes.is_empty()
             && !cold.recover_panic
+            && cold.recover_panic_at.is_empty()
             && cold.retained_invalidations.is_empty()
     }
 

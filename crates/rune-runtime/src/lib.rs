@@ -340,6 +340,6 @@ pub use runtime::Runtime;
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use runtime::{
-    LayoutSeed, PanicPhase, PanicReport, SceneSetup, SnapshotFrame, TitlebarAction, runtime_slot,
-    with_scene_setup,
+    LayoutSeed, PanicPhase, PanicReport, SceneSetup, SnapshotFrame, TitlebarAction, panic_boundary,
+    runtime_slot, with_scene_setup,
 };

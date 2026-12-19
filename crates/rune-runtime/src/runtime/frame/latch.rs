@@ -527,6 +527,7 @@ impl RuntimeCore {
             self.handoff_active_app_drag_with_item(item);
         }
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
+        for key in tx.take_cold(|cold| &mut cold.recover_panic_at) { self.recover_panic_boundary(&key); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
         if tx.take_cold(|cold| &mut cold.drag_window) {
             self.host.titlebar.action = Some(crate::TitlebarAction::Drag);

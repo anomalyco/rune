@@ -557,6 +557,7 @@ impl Measurement<'_> {
             let recover = self.panic.enabled();
             let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());
             let view_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::View);
+            let boundaries = self.enter_boundaries();
             let (mut root, cx, memo) = if let Some(report) = self.panic.report().cloned() {
                 // Already in panic recovery: render the fallback UI instead of calling `view`.
                 let cache = std::mem::take(self.memo);
@@ -613,6 +614,7 @@ impl Measurement<'_> {
             };
             // Both paths finish the memo here, after the rows are built.
             let (memo, replayed) = memo.finish();
+            boundaries.finish(self.panic);
             drop(view_time);
             self.restore_memo(memo);
             if let Some(read) = &mut self.a11y_view
