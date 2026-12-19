@@ -936,3 +936,8 @@ fn an_exited_thread_counts_only_its_last_stretch() {
     let new = Snapshot { cpu_s: 161.0, threads: vec![thread(1, "main", 55.0)], ..Default::default() };
     assert_eq!(busiest(&old, &new, 60.0), "main 90%, exited threads 10%");
 }
+
+
+
+#[path = "alloc/shard_tests.rs"]
+mod shard_tests;
