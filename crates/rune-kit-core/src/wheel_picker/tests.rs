@@ -736,3 +736,37 @@ fn wheel_picker_math_and_picker_guard_extreme_deltas_and_non_finite_offsets() {
         }
     }
 }
+
+#[test]
+fn option_caches_reuse_entries_and_evict_fifo() {
+    use std::rc::Rc;
+
+    use super::date::cached_year_options;
+    use super::time::cached_minutes;
+
+    for step in 40..=55 {
+        drop(cached_minutes(step));
+    }
+    for step in 20..=35 {
+        drop(cached_minutes(step));
+    }
+    let m20 = cached_minutes(20);
+    let m21 = cached_minutes(21);
+    assert!(Rc::ptr_eq(&m20, &cached_minutes(20)));
+    drop(cached_minutes(36));
+    assert!(Rc::ptr_eq(&m21, &cached_minutes(21)));
+    assert!(!Rc::ptr_eq(&m20, &cached_minutes(20)));
+
+    for year in 4000..4008 {
+        drop(cached_year_options(year, year));
+    }
+    for year in 5000..5008 {
+        drop(cached_year_options(year, year));
+    }
+    let y0 = cached_year_options(5000, 5000);
+    let y1 = cached_year_options(5001, 5001);
+    assert!(Rc::ptr_eq(&y0, &cached_year_options(5000, 5000)));
+    drop(cached_year_options(5008, 5008));
+    assert!(Rc::ptr_eq(&y1, &cached_year_options(5001, 5001)));
+    assert!(!Rc::ptr_eq(&y0, &cached_year_options(5000, 5000)));
+}

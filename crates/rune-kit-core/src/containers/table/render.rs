@@ -124,8 +124,8 @@ pub(super) fn build_row_el(
     }
     for item in &spec.plan.items {
         match item {
-            ColumnItem::Spacer { key, width } => {
-                r = r.child(window::spacer_el(key, *width));
+            &ColumnItem::Spacer { spacer_index, width } => {
+                r = r.child(window::spacer_el(spacer_index, width));
             }
             &ColumnItem::Col { index: j, frozen, in_base_window } => {
                 let c = &spec.cols[j];
@@ -327,8 +327,8 @@ pub(super) fn header_row(
     let header_bg = Color { a: 1.0, ..k.c.bg_base };
     for item in &plan.items {
         let &ColumnItem::Col { index: j, frozen, .. } = item else {
-            if let ColumnItem::Spacer { key, width } = item {
-                h = h.child(window::spacer_el(key, *width));
+            if let &ColumnItem::Spacer { spacer_index, width } = item {
+                h = h.child(window::spacer_el(spacer_index, width));
             }
             continue;
         };

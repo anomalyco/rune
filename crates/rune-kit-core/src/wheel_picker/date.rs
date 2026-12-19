@@ -1,5 +1,6 @@
 //! Multi-column calendar [`DateWheel`] composite built on [`WheelPicker`] and [`DateValue`].
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rune::{El, StateAccess, Tx, row};
@@ -190,7 +191,7 @@ fn order_columns(order: DateOrder) -> [DateCol; 3] {
 }
 
 struct DateOptionCache {
-    years: Vec<((i32, i32), Rc<[WheelOption<i32>]>)>,
+    years: VecDeque<((i32, i32), Rc<[WheelOption<i32>]>)>,
     months_long: Option<Rc<[WheelOption<u8>]>>,
     months_short: Option<Rc<[WheelOption<u8>]>>,
     days: [Option<Rc<[WheelOption<u8>]>>; 4],
@@ -198,7 +199,7 @@ struct DateOptionCache {
 
 impl DateOptionCache {
     const fn new() -> Self {
-        Self { years: Vec::new(), months_long: None, months_short: None, days: [None, None, None, None] }
+        Self { years: VecDeque::new(), months_long: None, months_short: None, days: [None, None, None, None] }
     }
 }
 
@@ -207,7 +208,7 @@ thread_local! {
     static DATE_OPTIONS: std::cell::RefCell<DateOptionCache> = const { std::cell::RefCell::new(DateOptionCache::new()) };
 }
 
-fn cached_year_options(min_year: i32, max_year: i32) -> Rc<[WheelOption<i32>]> {
+pub(super) fn cached_year_options(min_year: i32, max_year: i32) -> Rc<[WheelOption<i32>]> {
     let key = (min_year, max_year);
     DATE_OPTIONS.with_borrow_mut(|cache| {
         if let Some((_, rc)) = cache.years.iter().find(|(k, _)| *k == key) {
@@ -219,9 +220,9 @@ fn cached_year_options(min_year: i32, max_year: i32) -> Rc<[WheelOption<i32>]> {
                 .collect::<Vec<_>>(),
         );
         if cache.years.len() >= 8 {
-            cache.years.remove(0);
+            cache.years.pop_front();
         }
-        cache.years.push((key, Rc::clone(&built)));
+        cache.years.push_back((key, Rc::clone(&built)));
         built
     })
 }
