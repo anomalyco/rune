@@ -275,6 +275,24 @@ pub fn try_cached_paths(paths: &[PathBuf]) -> Option<Vec<(PathBuf, FontBlob)>> {
     Some(out)
 }
 
+/// Returns the cached filesystem path backing `blob_id`, if it is currently resident in the
+/// shared system-font blob cache.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn path_for_blob(blob_id: u64) -> Option<PathBuf> {
+    let cache = CACHE.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .map
+        .iter()
+        .find_map(|(path, entry)| (entry.as_ref()?.id() == blob_id).then(|| path.clone()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub fn path_for_blob(_blob_id: u64) -> Option<std::path::PathBuf> {
+    None
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "blobs_tests.rs"]
 mod tests;

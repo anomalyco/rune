@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use crate::fonts::blob::FontBlob as Blob;
 
 use super::{
-    BlobCache, IDLE_BLOB_BYTES, IDLE_BLOB_ENTRIES, load_blob, mapped_file_bytes, preload_paths,
-    trim_idle, try_cached_blob, try_cached_paths,
+    BlobCache, IDLE_BLOB_BYTES, IDLE_BLOB_ENTRIES, load_blob, mapped_file_bytes, path_for_blob,
+    preload_paths, trim_idle, try_cached_blob, try_cached_paths,
 };
 
 fn bundled_font(name: &str) -> PathBuf {
@@ -52,6 +52,8 @@ fn blob_cache_loads_bundled_font_and_hits_memory_cache() {
 
     let cached = try_cached_blob(&path).expect("path must now be cached").expect("cached blob");
     assert_eq!(cached.id(), first.id(), "cached lookup must return the same shared Blob handle");
+    assert_eq!(path_for_blob(first.id()), Some(path.clone()));
+    assert_eq!(path_for_blob(Blob::from_vec(vec![1u8; 4]).id()), None);
 
     let missing = PathBuf::from("definitely-nonexistent-rune-font-file.ttf");
     assert!(load_blob(&missing).is_none());
