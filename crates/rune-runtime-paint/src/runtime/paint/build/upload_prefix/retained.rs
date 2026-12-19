@@ -23,10 +23,6 @@ use crate::present::{
 /// spine (matching `certify.rs`).
 const MAX_ANCESTOR_BOX_INSTANCES: usize = 8;
 
-/// Maximum trailing non-retained base suffix instances compared directly after a reused single
-/// stationary retained layer to certify `[0..total)`.
-const MAX_DIRECT_SUFFIX_COMPARE: usize = 256;
-
 /// Maximum nested balanced in-place `SELF_LAYER` containers descended along the prefix spine.
 const MAX_SPINE_SELF_LAYERS: usize = 16;
 
@@ -100,6 +96,8 @@ fn try_close_open_self_layer(
     #[doc(hidden)] pub base_len: usize,
     #[doc(hidden)] pub first_z_slot: usize,
     #[doc(hidden)] pub single: Option<PrevSingleRetainedLayer>,
+    shifts: [(u32, u32); spans::MAX_RETAINED_SHIFT_SLOTS],
+    shift_count: u8,
 }
 
 #[inline]
@@ -237,11 +235,11 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
                 && bridge.contents[0].key == sig.content_key
                 && bridge.contents[0].content_hash == sig.content_hash
         });
+        let (comp_len, base_len) = (self.instances.len(), bridge.base_instances.len());
+        let (shifts, shift_count) = spans::collect_coalesced_shifts(&bridge.shifts.entries, base_len, comp_len)
+            .unwrap_or(([(0, 0); spans::MAX_RETAINED_SHIFT_SLOTS], u8::MAX));
         self.paint.fast.or_insert().upload_prefix.retained_prev = Some(PrevRetainedUpload {
-            comp_len: self.instances.len(),
-            base_len: bridge.base_instances.len(),
-            first_z_slot,
-            single,
+            comp_len, base_len, first_z_slot, single, shifts, shift_count,
         });
     }
 
@@ -383,64 +381,63 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
             prefix_has_layers |= cur_s.has_layers;
         }
 
-        // Certify trailing base suffix (and merge an unchanged single retained layer into the
-        // suffix when an early dirty node stopped `frontier` before `z_slot` and the tail is clean).
+        let base_len = bridge.base_instances.len();
+        let shift_pair = t.retained_prev.and_then(|prev| {
+            if prev.shift_count == u8::MAX || t.prev_len != prev.comp_len || k.instances.len() != prev.base_len {
+                return None;
+            }
+            let (cur_shifts, cur_count) = spans::collect_coalesced_shifts(&bridge.shifts.entries, base_len, total_len)?;
+            Some((prev, cur_shifts, cur_count as usize))
+        });
+
+        // Certify trailing base suffix across matching shift layouts (including multi-retained,
+        // mutated-in-place retained, and unchanged lifted tails), merging an adjacent unchanged
+        // single retained layer into the prefix or suffix when eligible.
         let mut suffix_len = 0usize;
-        if let Some((prev, cur_s, single_unchanged, ret_at_depth_zero, ret_clear, true)) =
-            single_info
-            && !k.has_lifted
+        if let Some((prev, cur_shifts, cur_count)) = shift_pair
             && total_len == prev.comp_len
-            && bridge.base_instances.len() == prev.base_len
+            && base_len == prev.base_len
         {
-            let base_len = bridge.base_instances.len();
-            let ret_start = cur_s.z_slot;
-            let ret_end = ret_start + cur_s.inserted;
-            let tail_len = base_len.saturating_sub(ret_start);
-            let tail_floor_comp = frontier
-                .max(ret_end)
-                .max(custom_suffix_floor)
-                .max(t.prev_loop_dirty_max_end);
-            let mut tail_suffix_len = 0usize;
-            let mut tail_has_layers = false;
-            if tail_len > 0
-                && tail_len <= MAX_DIRECT_SUFFIX_COMPARE
-                && tail_floor_comp <= ret_end
-                && ret_start + tail_len <= k.instances.len()
-            {
-                let cur_tail = &bridge.base_instances[ret_start..];
-                let prev_tail = &k.instances[ret_start..];
+            let cur_total = total_len - base_len;
+            let cur_last_z = cur_count.checked_sub(1).map_or(0, |i| cur_shifts[i].0 as usize);
+            let prev_last_z = (prev.shift_count as usize).checked_sub(1).map_or(0, |i| prev.shifts[i].0 as usize);
+            let tail_base_start = cur_last_z.max(prev_last_z);
+            let tail_comp_start = tail_base_start + cur_total;
+            let tail_len = base_len.saturating_sub(tail_base_start);
+            let tail_floor_comp = frontier.max(tail_comp_start).max(custom_suffix_floor).max(t.prev_loop_dirty_max_end);
+            let (mut tail_suffix_len, mut tail_has_layers) = (0usize, false);
+            if tail_len > 0 && tail_len <= certify::MAX_DIRECT_SUFFIX_COMPARE && tail_floor_comp <= tail_comp_start {
+                let cur_tail = &bridge.base_instances[tail_base_start..];
                 let (hl_c, he_c, bal_c) = classify_layer_and_effect(cur_tail);
-                let (_, he_p, bal_p) = classify_layer_and_effect(prev_tail);
-                if !he_c && !he_p && bal_c && bal_p {
+                if !he_c && bal_c {
                     proof_compared += tail_len as u64;
-                    if crate::render::upload::same(cur_tail, prev_tail) {
-                        tail_suffix_len = tail_len;
-                        tail_has_layers = hl_c;
+                    if crate::render::upload::same(cur_tail, &k.instances[tail_base_start..]) {
+                        (tail_suffix_len, tail_has_layers) = (tail_len, hl_c);
                     }
                 }
             }
             if tail_suffix_len == 0 && tail_len > 0 && tail_floor_comp < total_len {
-                let base_suffix_floor = tail_floor_comp
-                    .saturating_sub(cur_s.inserted)
-                    .max(ret_start);
+                let base_suffix_floor = tail_floor_comp.saturating_sub(cur_total).max(tail_base_start);
                 (tail_suffix_len, tail_has_layers) = self.compute_certified_upload_suffix_in(
-                    n,
-                    tree_order,
-                    base_suffix_floor,
-                    base_len,
-                    &mut proof_compared,
+                    n, tree_order, base_suffix_floor, base_len, &mut proof_compared,
                 );
             }
-            if frontier == ret_end && tail_suffix_len == tail_len && tail_len > 0 {
+            #[cfg(debug_assertions)]
+            if tail_suffix_len > 0 {
+                debug_assert!(crate::render::upload::same(
+                    &self.instances[total_len - tail_suffix_len..total_len],
+                    &k.instances[base_len - tail_suffix_len..base_len],
+                ));
+            }
+            if let Some((_, cur_s, true, true, true, true)) = single_info
+                && frontier == cur_s.z_slot + cur_s.inserted
+                && tail_suffix_len == tail_len && tail_len > 0
+            {
                 frontier = total_len;
                 prefix_has_layers |= tail_has_layers;
-            } else if single_unchanged
-                && frontier < ret_start
-                && ret_at_depth_zero
-                && ret_clear
-                && tail_suffix_len == tail_len
-                && ret_start >= custom_suffix_floor
-                && ret_start >= t.prev_loop_dirty_max_end
+            } else if let Some((_, cur_s, true, true, true, true)) = single_info
+                && frontier < cur_s.z_slot && tail_suffix_len == tail_len
+                && cur_s.z_slot >= custom_suffix_floor && cur_s.z_slot >= t.prev_loop_dirty_max_end
             {
                 suffix_len = cur_s.inserted + tail_suffix_len;
                 prefix_has_layers |= cur_s.has_layers | tail_has_layers;
@@ -450,65 +447,49 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
             }
         }
 
-        // Collect interior same-offset clean spans in the leading base window `[frontier..walk_limit)`
-        // and admit an unchanged stationary `Direct` retained slice `[z_slot..z_slot + inserted)` as
-        // an interior clean span when an early dirty node prevented `frontier` from reaching `z_slot`.
+        // Collect interior clean spans in `[frontier..walk_limit)`, admit an unchanged single
+        // retained slice, and scan post-retained segments where cumulative shift matches.
         let suffix_start = total_len - suffix_len;
         let base_interior_cap = if k.has_lifted {
-            k.recs
-                .first()
-                .map_or(0, |r| r.inst_end(&k.rec_extras) as usize)
-                .min(walk_limit)
+            certify::pass0_inst_end(self, n, tree_order).unwrap_or(0).min(walk_limit)
         } else {
             walk_limit
         };
-        let base_win_end = suffix_start.min(shared_len).min(base_interior_cap);
-        let (mut clean_spans, mut span_count, interior_has_layers) = self
-            .collect_interior_clean_spans(
-                n,
-                tree_order,
-                frontier,
-                base_win_end,
-                (custom_limit_raw, custom_suffix_floor),
-                (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end),
-                &mut proof_compared,
-            );
+        let (custom_b, loop_b) = ((custom_limit_raw, custom_suffix_floor), (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end));
+        let (mut clean_spans, mut span_count, interior_has_layers) = self.collect_interior_clean_spans(
+            n, tree_order, frontier, suffix_start.min(shared_len).min(base_interior_cap),
+            custom_b, loop_b, &mut proof_compared,
+        );
         prefix_has_layers |= interior_has_layers;
 
         if let Some((_, cur_s, true, true, true, true)) = single_info {
-            let ret_start = cur_s.z_slot;
-            let ret_end = ret_start + cur_s.inserted;
-            if frontier < ret_start
-                && ret_end <= suffix_start.min(shared_len)
-                && ret_end <= u32::MAX as usize
-            {
-                let span = crate::render::upload::prefix::UploadCleanSpan::new(
-                    ret_start as u32,
-                    ret_end as u32,
-                );
-                spans::merge_clean_span(
-                    &mut clean_spans,
-                    &mut span_count,
-                    span,
-                    cur_s.has_layers,
-                    &mut prefix_has_layers,
-                );
+            let (ret_start, ret_end) = (cur_s.z_slot, cur_s.z_slot + cur_s.inserted);
+            if frontier < ret_start && ret_end <= suffix_start.min(shared_len) && ret_end <= u32::MAX as usize {
+                let span = crate::render::upload::prefix::UploadCleanSpan::new(ret_start as u32, ret_end as u32);
+                spans::merge_clean_span(&mut clean_spans, &mut span_count, span, cur_s.has_layers, &mut prefix_has_layers);
             }
         }
 
-        if let Some((_, cur_s, _, ret_at_depth_zero, _, true)) = single_info {
-            self.merge_post_retained_clean_spans(
-                n,
-                tree_order,
-                bridge.base_instances.len(),
-                (cur_s.z_slot, cur_s.inserted, ret_at_depth_zero),
-                (frontier, suffix_start.min(shared_len)),
-                (custom_limit_raw, custom_suffix_floor),
-                (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end),
-                &mut clean_spans,
-                &mut span_count,
-                &mut prefix_has_layers,
-                &mut proof_compared,
+        let comp_win = (frontier, suffix_start.min(shared_len));
+        if let Some((_, cur_s, _, ret_at_depth_zero, _, no_effects)) = single_info {
+            if no_effects {
+                self.merge_post_retained_clean_spans(
+                    n, tree_order, (cur_s.z_slot, base_len, cur_s.inserted),
+                    Some((cur_s.z_slot, cur_s.z_slot + cur_s.inserted, ret_at_depth_zero)),
+                    comp_win, custom_b, loop_b, &mut clean_spans, &mut span_count,
+                    &mut prefix_has_layers, &mut proof_compared,
+                );
+            }
+        } else if let Some((prev, cur_shifts, cur_count)) = shift_pair {
+            spans::for_each_matched_shift_segment(
+                &cur_shifts[..cur_count], &prev.shifts[..prev.shift_count as usize],
+                base_len.min(prev.base_len),
+                |seg_b0, seg_b1, shift| {
+                    self.merge_post_retained_clean_spans(
+                        n, tree_order, (seg_b0, seg_b1, shift), None, comp_win, custom_b, loop_b,
+                        &mut clean_spans, &mut span_count, &mut prefix_has_layers, &mut proof_compared,
+                    );
+                },
             );
         }
 
@@ -544,9 +525,11 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
             if ranges.prefix_len > 0 {
                 check("prefix", 0, ranges.prefix_len);
             }
+            let mut prev_end = ranges.prefix_len;
             for &sp in &ranges.clean_spans[..ranges.span_count as usize] {
                 let (s, e) = (sp.start as usize, sp.end as usize);
-                debug_assert!(s >= ranges.prefix_len && e <= suffix_start.min(shared_len) && s < e);
+                debug_assert!(s >= prev_end && e <= suffix_start.min(shared_len) && s < e);
+                prev_end = e;
                 check("clean_span", s, e);
             }
             if ranges.suffix_len > 0 {
