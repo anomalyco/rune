@@ -47,6 +47,9 @@ use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, paint, selectable, type
     #[doc(hidden)] pub press_selection_for:
         fn(&mut RuntimeCore, Option<usize>, f32, f32, bool),
     #[doc(hidden)] pub selection_drag: fn(&mut RuntimeCore, f32, f32),
+    #[doc(hidden)] pub step_text_drag_move: fn(&mut RuntimeCore, &dyn ViewDriver, f32, f32, bool),
+    #[doc(hidden)] pub handoff_text_drag_to_drag_out: fn(&mut RuntimeCore, (f32, f32)) -> bool,
+    #[doc(hidden)] pub finish_text_drag_on_release: fn(&mut RuntimeCore, f32, f32) -> bool,
     #[doc(hidden)] pub edge_scroll_moved: fn(&mut RuntimeCore, f32, f32),
     #[doc(hidden)] pub fire_edge_scroll: fn(&mut RuntimeCore),
     #[doc(hidden)] pub paint_selectable_text: fn(
@@ -188,6 +191,9 @@ fn register_selection_cold() {
         set_caret_browse_selection: RuntimeCore::set_caret_browse_selection_impl,
         press_selection_for: RuntimeCore::press_selection_for_impl,
         selection_drag: RuntimeCore::selection_drag_impl,
+        step_text_drag_move: RuntimeCore::step_text_drag_move_impl,
+        handoff_text_drag_to_drag_out: RuntimeCore::handoff_text_drag_to_drag_out_impl,
+        finish_text_drag_on_release: RuntimeCore::finish_text_drag_on_release_impl,
         edge_scroll_moved: RuntimeCore::edge_scroll_moved_impl,
         fire_edge_scroll: RuntimeCore::fire_edge_scroll_impl,
         paint_selectable_text: paint_selectable_text_dispatch,
@@ -453,6 +459,35 @@ impl RuntimeCore {
         if let Some(h) = selection() {
             (h.selection_drag)(self, x, y);
         }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn step_text_drag_move(
+        &mut self,
+        app: &dyn ViewDriver,
+        x: f32,
+        y: f32,
+        allow_start_and_handoff: bool,
+    ) {
+        if let Some(h) = selection() {
+            (h.step_text_drag_move)(self, app, x, y, allow_start_and_handoff);
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn handoff_text_drag_to_drag_out(&mut self, at: (f32, f32)) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.handoff_text_drag_to_drag_out)(self, at)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn finish_text_drag_on_release(&mut self, x: f32, y: f32) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.finish_text_drag_on_release)(self, x, y)
     }
 
     #[inline]

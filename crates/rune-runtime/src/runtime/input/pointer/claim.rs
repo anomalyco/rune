@@ -143,6 +143,7 @@ impl RuntimeCore {
             || held.hit == capture::Hit::Cancelled
             || self.edit.input_click.captured()
             || self.edit.selectable.phase.drag_active()
+            || self.edit.text_drag.is_engaged()
         {
             return None;
         }

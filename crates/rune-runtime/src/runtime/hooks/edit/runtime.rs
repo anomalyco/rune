@@ -357,34 +357,6 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn step_text_drag_move(
-        &mut self,
-        x: f32,
-        y: f32,
-        allow_start_and_handoff: bool,
-    ) {
-        if let Some(h) = edit() {
-            (h.step_text_drag_move)(self, x, y, allow_start_and_handoff);
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn handoff_text_drag_to_drag_out(&mut self, at: (f32, f32)) -> bool {
-        let Some(h) = edit() else {
-            return false;
-        };
-        (h.handoff_text_drag_to_drag_out)(self, at)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn finish_text_drag_on_release(&mut self, x: f32, y: f32) -> bool {
-        let Some(h) = edit() else {
-            return false;
-        };
-        (h.finish_text_drag_on_release)(self, x, y)
-    }
-
-    #[inline]
     #[doc(hidden)] pub fn run_text_drag_drop(
         &mut self,
         app: &mut dyn AppDriver,

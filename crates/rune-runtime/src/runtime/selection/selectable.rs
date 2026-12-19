@@ -487,7 +487,10 @@ impl RuntimeCore {
             }
             _ => false,
         };
-        if !same { self.edit.selectable.bump_revision(); }
+        if !same {
+            self.edit.selectable.bump_revision();
+            self.edit.text_drag.cancel_selectable();
+        }
         self.carry_select(effects);
         self.sync_frozen_selection();
     }

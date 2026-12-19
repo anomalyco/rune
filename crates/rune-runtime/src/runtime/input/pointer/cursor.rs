@@ -225,7 +225,11 @@ impl RuntimeCore {
             self.step_mouse_long_press_move(x, y);
         }
         let Some(held) = self.pointer.press.held() else {
-            if self.edit.selectable.phase.drag_active() {
+            if self.edit.text_drag.is_engaged() {
+                if drag_move {
+                    self.step_text_drag_move(app, x, y, true);
+                }
+            } else if self.edit.selectable.phase.drag_active() {
                 self.pointer.scroll_drag.clear_pending();
                 self.selection_drag(x, y);
                 self.edge_scroll_moved(x, y);
@@ -248,7 +252,7 @@ impl RuntimeCore {
         }
         if self.edit.text_drag.is_engaged() {
             if drag_move {
-                self.step_text_drag_move(x, y, true);
+                self.step_text_drag_move(app, x, y, true);
             }
             return known_hover_top;
         }
@@ -480,7 +484,7 @@ impl RuntimeCore {
     /// waits for the release.
     #[inline]
     #[doc(hidden)] pub fn pointer_captured(&self) -> bool {
-        self.pointer.captured() || self.edit.selectable.phase.drag_active()
+        self.pointer.captured() || self.edit.selectable.phase.drag_active() || self.edit.text_drag.is_engaged()
     }
 
     /// The host's window content top-left in desktop pixels; `None` where it has none.

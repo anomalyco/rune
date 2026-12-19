@@ -280,6 +280,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn input_pill_at(&self, _i: usize, _x: f32, _y: f32) -> Option<String> = None;
         #[doc(hidden)] pub fn input_pointer_cursor(&self, _i: usize, _x: f32, _y: f32) -> bool = false;
         #[doc(hidden)] pub fn input_selection_drag_cursor(&self, _i: usize, _x: f32, _y: f32) -> Option<Cursor> = None;
+        #[doc(hidden)] pub fn selectable_selection_drag_cursor(&self, _i: usize, _x: f32, _y: f32) -> Option<Cursor> = None;
         #[doc(hidden)] pub fn input_text_point(&self, _i: usize, _x: f32, _y: f32) -> Option<[f32; 2]> = None;
         #[doc(hidden)] pub fn input_visual_line(&self, _key: &str) -> Option<(usize, usize)> = None;
         #[doc(hidden)] pub fn is_caret_browsing_node(&self, _n: &Node) -> bool = false;

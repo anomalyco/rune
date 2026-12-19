@@ -3779,6 +3779,8 @@ pub mod selection {
         pub use rune_runtime::runtime::selection::drag::*;
         #[path = "selection/drag_tests.rs"]
         mod tests;
+        #[path = "selection/readonly_drag_tests.rs"]
+        mod readonly_tests;
     }
     #[doc(hidden)]
     #[path = "."]

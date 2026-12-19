@@ -516,6 +516,7 @@ impl Walk {
     fn new() -> Self {
         let mut rt = Runtime::new(Doc::default(), view, (320.0, 240.0), Env::new(true, 1.0));
         rt.double_click_interval = INTERVAL;
+        rt.set_text_drag_and_drop(false);
         rt.frame(0.0);
         Self { rt, dev: Dev::new(), doc: Doc::default(), now: 0.0, at: Spot::Blank }
     }
