@@ -32,9 +32,77 @@ pub fn checked_font_file_len(byte_len: u64) -> Option<usize> {
     usize::try_from(byte_len).ok()
 }
 
-/// Returns whether `path` resolves (after canonicalizing symlinks and `..`) inside an immutable
-/// OS-managed system font directory where files are root/system-owned packages and cannot be
-/// truncated out from under a read-only mapping.
+/// Returns whether `path` is a normalized Apple OS-managed font path suitable for read-only
+/// `mmap` (callers must resolve symlinks and `..` via `std::fs::canonicalize` first):
+///
+/// - `/System/Library/Fonts` (and descendants): resides on the read-only, SIP-protected sealed
+///   system volume.
+/// - `/System/Library/AssetsV2/com_apple_MobileAsset_Font<digits>/<id>.asset/AssetData/...`:
+///   firmlinked to the Data volume (not the sealed system volume), SIP-protected and root-owned,
+///   and managed by `mobileassetd`. Updates stage a new `<id>.asset` directory and unlink the old
+///   one rather than overwriting or truncating `AssetData` files in place, so an open
+///   `mmap`-backed inode remains valid until unmapped. Restricting to `<id>.asset/AssetData/...`
+///   excludes sibling catalog metadata (such as `com_apple_MobileAsset_Font*.xml`), bundle plists,
+///   and other MobileAsset namespaces.
+///
+/// Any `..` (`ParentDir`) or non-root/prefix component is rejected even if passed directly.
+/// Non-SIP directories such as `/Library/Fonts` (admin/installer-writable) and user font folders
+/// (`~/Library/Fonts`) remain excluded so they load via [`read_bounded`].
+#[cfg(any(target_vendor = "apple", all(test, not(target_arch = "wasm32"))))]
+fn is_immutable_apple_font_path(path: &Path) -> bool {
+    use std::path::Component;
+
+    fn next_normal(c: Option<Component<'_>>) -> Option<&str> {
+        match c {
+            Some(Component::Normal(s)) => s.to_str(),
+            _ => None,
+        }
+    }
+
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir)
+        || next_normal(components.next()) != Some("System")
+        || next_normal(components.next()) != Some("Library")
+    {
+        return false;
+    }
+    match next_normal(components.next()) {
+        Some("Fonts") => components.all(|c| matches!(c, Component::Normal(_))),
+        Some("AssetsV2") => {
+            let Some(version) = next_normal(components.next())
+                .and_then(|s| s.strip_prefix("com_apple_MobileAsset_Font"))
+            else {
+                return false;
+            };
+            if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Some(bundle) = next_normal(components.next()) else {
+                return false;
+            };
+            if !bundle.strip_suffix(".asset").is_some_and(|stem| !stem.is_empty()) {
+                return false;
+            }
+            if next_normal(components.next()) != Some("AssetData") {
+                return false;
+            }
+            let mut has_child = false;
+            for component in components {
+                if !matches!(component, Component::Normal(_)) {
+                    return false;
+                }
+                has_child = true;
+            }
+            has_child
+        }
+        _ => false,
+    }
+}
+
+/// Returns whether `path` resolves (after canonicalizing symlinks and `..`) inside an OS-managed
+/// system font directory where files are root/system-owned and expected not to be modified or
+/// truncated in place out from under a read-only mapping (for example, sealed system volumes or
+/// atomically replaced Apple MobileAsset font payloads).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_immutable_system_font_path(path: &Path) -> bool {
     let Ok(canonical) = std::fs::canonicalize(path) else {
@@ -42,7 +110,7 @@ pub fn is_immutable_system_font_path(path: &Path) -> bool {
     };
     #[cfg(target_vendor = "apple")]
     {
-        canonical.starts_with("/System/Library/Fonts") || canonical.starts_with("/Library/Fonts")
+        is_immutable_apple_font_path(&canonical)
     }
     #[cfg(target_os = "android")]
     {
@@ -135,18 +203,21 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
         len: usize,
     }
 
-    // SAFETY: The mapping is read-only (`PROT_READ`, `MAP_PRIVATE`) over an OS-managed immutable
-    // system font file (`is_immutable_system_font_path` verified) and outlives every borrowed
-    // slice via `Arc`.
+    // SAFETY: The mapping is read-only (`PROT_READ`, `MAP_PRIVATE`) over a canonical OS-managed
+    // system font file (`is_immutable_system_font_path` verified: either on a read-only system
+    // volume or in an OS-owned, atomically replaced directory such as Apple MobileAsset font
+    // payloads, where normal OS updates replace by unlink/rename rather than in-place truncation)
+    // and outlives every borrowed slice via `Arc`.
     unsafe impl Send for UnixMmap {}
-    // SAFETY: The mapping is read-only and immutable across all threads.
+    // SAFETY: The mapping is read-only and immutable across all threads while OS protections hold.
     unsafe impl Sync for UnixMmap {}
 
     impl AsRef<[u8]> for UnixMmap {
         #[inline]
         fn as_ref(&self) -> &[u8] {
             // SAFETY: `ptr` was returned by `mmap` for `len <= MAX_FONT_FILE_BYTES <= isize::MAX`
-            // readable bytes of an immutable OS system font file and stays mapped until `Drop`.
+            // readable bytes of a verified OS-managed system font file (relying on the OS and SIP
+            // not modifying or truncating it in place) and stays mapped until `Drop`.
             unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
         }
     }
@@ -160,8 +231,8 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
         }
     }
 
-    // SAFETY: `file` is a valid open descriptor for a canonical OS system font file and
-    // `0 < len <= MAX_FONT_FILE_BYTES` matches its file size.
+    // SAFETY: `file` is a valid open descriptor for a canonical OS-managed system font file and
+    // `0 < len <= MAX_FONT_FILE_BYTES` matches its size at `metadata` time.
     let raw = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -253,3 +324,7 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
 fn map_readonly(_file: &std::fs::File, _len: usize) -> Option<FontBlob> {
     None
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "mmap_tests.rs"]
+mod tests;
