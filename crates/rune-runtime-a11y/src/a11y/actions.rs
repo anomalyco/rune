@@ -23,8 +23,15 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 /// Explicit element actions supported by `El::a11y_actions`.
 #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
 
+mod text_delegate;
+pub(crate) use text_delegate::{
+    delegates_text_edit, emitted_text_hash as emitted_delegated_text_hash,
+};
+#[doc(hidden)] pub use text_delegate::{
+    MAX_DELEGATED_TEXT_BYTES, push_text_actions, queue_web_value as queue_delegate_text_value,
+};
 #[doc(hidden)]
-pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, SelectTextAct};
+pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, DelegateTextAct, DelegateTextPayload, SelectTextAct};
 
 /// Stable 32-bit FNV-1a id for an AccessKit `CustomAction`, derived from `El::a11y_action`'s
 /// string id so reordering or removing sibling actions does not shift remaining ids.
@@ -157,6 +164,10 @@ const LINE: f64 = 40.0;
     };
     let nodes = view.nodes();
     let n = &nodes[i];
+    // `El::a11y_text_actions` / `El::on_a11y_text_action` own text actions on unbound `text_input`s.
+    if sub == 0 && n.is_delegated_text_provider() && text_delegate::is_text_action(request.action) {
+        return text_delegate::queue(host, i, id, request, queued_fence);
+    }
     // `El::a11y_actions` owns every default action; `El::a11y_action` custom actions still run below.
     if sub == 0
         && request.action != Ak::CustomAction
@@ -175,7 +186,7 @@ const LINE: f64 = 40.0;
     let secondary = enabled && (handlers.is_some_and(|h| h.on_secondary_press.is_some()) || view.has_image_menu(i));
     let read_only = view.is_node_read_only(i);
     let (input, has_access) = (
-        enabled && n.input.is_some(),
+        enabled && n.input.is_some() && !n.is_delegated_text_provider(),
         enabled && n.input.as_ref().is_some_and(|inp| inp.access.is_some()),
     );
     let editable = has_access && !read_only;
@@ -628,6 +639,7 @@ fn queue_delegate_to(
             host.log_event(|| format!("a11y delegate {action:?} {target_key}"));
             handlers.into_iter().any(|f| Tx::took(f(app.states(), &target_key, action, tx), tx))
         }
+        A11yAct::DelegateText(del) => text_delegate::run(host, app, path, *del, tx),
         A11yAct::CustomAction(action_id) => {
             let handler = {
                 let view = host.view();

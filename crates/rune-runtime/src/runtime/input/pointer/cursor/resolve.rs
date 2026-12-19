@@ -59,6 +59,7 @@ impl RuntimeCore {
             return (dc, Some(i), None);
         }
         if self.explicit_cursor(i).is_none()
+            && !self.tree.nodes[i].is_delegated_text_provider()
             && (self.tree.nodes[i].input.is_some() || self.tree.nodes[i].role() == "textbox")
             && !self.disabled_textbox(i)
         {
@@ -179,8 +180,7 @@ impl RuntimeCore {
         }
         !(n.vis_flags.hit()
             || h.takes_hit()
-            || n.input.is_some()
-            || n.role() == "textbox"
+            || (!n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox"))
             || n.window_drag() != crate::el::WindowDrag::None
             || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some()))

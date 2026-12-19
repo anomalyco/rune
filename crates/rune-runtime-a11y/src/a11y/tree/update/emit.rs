@@ -17,11 +17,12 @@ use super::super::{
 };
 #[cfg(any(test, feature = "test-helpers"))]
 use super::super::{CHECK_SENT, accessibility_tree};
+use crate::a11y::actions::emitted_delegated_text_hash;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::a11y_ext::SemanticViewA11yExt;
-use crate::runtime::HashMap;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::runtime::semantic::SemanticView;
+use crate::runtime::{HashMap, Node};
 
 /// Compact UI-thread snapshot of an emitted top-level element's structural and geometric fields,
 /// used by `fast::suppress_bounds_only_slots` without locking `SharedA11yTree`.
@@ -70,6 +71,7 @@ pub(super) struct MirrorState {
     pub(super) sent_top_ids: FxHashSet<u64>,
     pub(super) sent_sub_children: FxHashMap<u64, Vec<AkId>>,
     pub(super) sent_slot_meta: FxHashMap<u64, SentSlotMeta>,
+    pub(super) sent_text_hashes: FxHashMap<u64, u64>,
     pub(super) sticky_geom: FxHashMap<u64, (Option<AkRect>, Option<Affine>)>,
 }
 
@@ -122,6 +124,7 @@ fn is_sticky_elem(found: WalkView<'_>, i: usize) -> bool {
 
 pub(super) fn build_full_batch(
     m: &mut MirrorState,
+    view_nodes: &[Node],
     found: WalkView<'_>,
     nodes: Vec<walk::BuiltNode>,
     deferred_texts: Vec<Option<DeferredTextPayload>>,
@@ -135,6 +138,7 @@ pub(super) fn build_full_batch(
     m.sent_top_ids.clear();
     m.sent_sub_children.clear();
     m.sent_slot_meta.clear();
+    m.sent_text_hashes.clear();
     m.sticky_geom.clear();
     for s in found.slots {
         if let Some(sig) = s.live_sig {
@@ -161,6 +165,12 @@ pub(super) fn build_full_batch(
         if let Some(i) = b.element {
             m.sent_slot_meta
                 .insert(b.id.0, SentSlotMeta::from_node(b.id, &b.node));
+            if let Some(hash) = view_nodes
+                .get(i)
+                .and_then(|n| emitted_delegated_text_hash(n, &b.node))
+            {
+                m.sent_text_hashes.insert(b.id.0, hash);
+            }
             if is_sticky_elem(found, i) {
                 m.sticky_geom
                     .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
@@ -189,6 +199,7 @@ pub(super) fn build_full_batch(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_delta_batch(
     m: &mut MirrorState,
+    view_nodes: &[Node],
     found: WalkView<'_>,
     prev_slots: &[Slot],
     root_changed: bool,
@@ -273,6 +284,14 @@ pub(super) fn build_delta_batch(
             if let Some(i) = b.element {
                 m.sent_slot_meta
                     .insert(b.id.0, SentSlotMeta::from_node(b.id, &b.node));
+                if let Some(hash) = view_nodes
+                    .get(i)
+                    .and_then(|n| emitted_delegated_text_hash(n, &b.node))
+                {
+                    m.sent_text_hashes.insert(b.id.0, hash);
+                } else {
+                    m.sent_text_hashes.remove(&b.id.0);
+                }
                 if is_sticky_elem(found, i) {
                     m.sticky_geom
                         .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
@@ -338,6 +357,7 @@ pub(super) fn build_delta_batch(
                 m.live_sigs.remove(&ps.id.0);
                 m.sticky_geom.remove(&ps.id.0);
                 m.sent_slot_meta.remove(&ps.id.0);
+                m.sent_text_hashes.remove(&ps.id.0);
                 remove_sent_subtree(&mut m.sent_prints, &mut m.sent_sub_children, ps.id);
                 removed_top_ids.push(ps.id);
                 remaining -= 1;
@@ -361,6 +381,7 @@ pub(super) fn build_delta_batch(
                     m.live_sigs.remove(&id);
                     m.sticky_geom.remove(&id);
                     m.sent_slot_meta.remove(&id);
+                    m.sent_text_hashes.remove(&id);
                     remove_sent_subtree(&mut m.sent_prints, &mut m.sent_sub_children, AkId(id));
                     removed_top_ids.push(AkId(id));
                 }

@@ -390,7 +390,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn is_primary_target_without_selectable(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         // A secondary-only child must not obscure primary input or background blur.
-        n.has_primary_handler() || n.input.is_some() || n.role() == "textbox"
+        n.has_primary_handler() || (!n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox"))
             || (n.role() == "button" && n.vis_flags.hit()) || n.window_drag() != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
             || self.is_line_widget_child(i)
             || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i))
@@ -681,8 +681,7 @@ impl RuntimeCore {
                 || h.pointer_lock.is_some()
                 || h.has_long_press()
                 || h.modal.is_some()
-        }) || n.input.is_some()
-            || n.role() == "textbox"
+        }) || (!n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox"))
             || (n.role() == "button" && n.vis_flags.hit())
             || n.window_drag() != crate::el::WindowDrag::None
             || self.is_line_widget_child(i)

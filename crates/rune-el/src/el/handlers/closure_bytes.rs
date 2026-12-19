@@ -272,6 +272,7 @@ impl HandlersRare {
     fn split_closure_heap_bytes_dedup(&self, seen: &mut HashSet<usize>) -> (usize, usize, usize) {
         let (mut sealed_bytes, mut sealed_count) = (0usize, 0usize);
         count_opt_rc(&self.on_a11y_action, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_a11y_text_action, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_magic_tap, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_window_focus, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_spellcheck_languages, seen, &mut sealed_bytes, &mut sealed_count);

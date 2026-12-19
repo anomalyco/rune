@@ -124,6 +124,7 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
         .on_focus_group_move(|_: &mut (), _, _: &mut Tx| {})
         .on_focus_group_move_handler(|_, _, _| {})
         .on_a11y_action(|_: &mut (), _, _: a11y::Action, _: &mut Tx| false)
+        .on_a11y_text_action(|_: &mut (), _: a11y::A11yTextAction, _: &mut Tx| false)
         .on_magic_tap(|_: &mut (), _: &mut Tx| false)
         .on_at_bottom(|_: &mut (), _| {})
         .on_growth_settled(|_: &mut ()| {})

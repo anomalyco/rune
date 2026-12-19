@@ -74,6 +74,7 @@ pub mod virtual_list;
 mod visual;
 #[doc(hidden)] pub mod visuals;
 
+pub use crate::a11y::A11yTextAction;
 pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Orientation};
 #[doc(hidden)] pub use a11y::{A11y, A11yMore, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
@@ -109,7 +110,7 @@ pub use handlers::{
     SwipeEdge, SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TouchHandler,
     TxHandler, ValueHandler, VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
 };
-#[doc(hidden)] pub use handlers::{A11yActionFn, ActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
+#[doc(hidden)] pub use handlers::{A11yActionFn, A11yTextActionFn, ActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(any(test, feature = "test-helpers"), target_os = "ios"))]
 #[doc(hidden)] pub use handlers::altitude_azimuth_to_tilt;
 #[cfg(any(any(test, feature = "test-helpers"), target_os = "android"))]

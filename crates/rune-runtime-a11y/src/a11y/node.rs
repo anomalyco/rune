@@ -240,7 +240,7 @@ fn role_with_text(
         (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
         [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j))).hash(&mut h);
         (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
-            m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.flags.has(WalkFlags::DELEGATED_A11Y)).hash(&mut h);
+            m.proxy.actions, m.proxy.text_actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.flags.has(WalkFlags::DELEGATED_A11Y)).hash(&mut h);
         if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
         [m.controls.as_deref(), m.owns.as_deref()].map(|k| k.and_then(|k| rels.related_target(view, i, k)).map(|j| nodes[j].id.0)).hash(&mut h);
         m.labelled_by
@@ -337,7 +337,7 @@ fn role_with_text(
     }
     let handlers = n.handlers.get();
     (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
-        handlers.is_some_and(|h| h.modal.is_some()), view.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
+        handlers.is_some_and(|h| h.modal.is_some()), view.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary()), handlers.and_then(|h| h.rare_get()).is_some_and(|r| r.on_a11y_text_action.is_some())).hash(&mut h);
     if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()) {
         actions.len().hash(&mut h);
         for action in actions {
@@ -704,6 +704,7 @@ fn role_with_text(
                 }
             }
             super::actions::push_custom_actions(handlers, &mut node);
+            super::actions::push_text_actions(view, i, &mut node);
         }
         return node;
     }
@@ -712,7 +713,7 @@ fn role_with_text(
     if focusable && !n.inert() && view.allowed(i) { node.add_action(Ak::Focus); }
     // What a pointer or keyboard user can do to it, routed to the same handlers.
     if actionable {
-        if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.flags.has(WalkFlags::DELEGATED_A11Y) && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }
+        if handlers.is_some_and(|h| h.on_press.is_some()) || (input.is_some() && !n.is_delegated_text_provider()) || (w.flags.has(WalkFlags::DELEGATED_A11Y) && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }
         if handlers.is_some_and(|h| h.on_secondary_press.is_some()) || view.has_image_menu(i) { node.add_action(Ak::ShowContextMenu); }
         super::actions::push_custom_actions(handlers, &mut node);
         if n.a11y.expanded.is_some() && handlers.is_some_and(|h| h.on_press.is_some()) {
@@ -732,6 +733,8 @@ fn role_with_text(
                 node.add_action(Ak::ReplaceSelectedText);
             }
             if !secure { node.add_action(Ak::SetTextSelection); }
+        } else if input.is_some() {
+            super::actions::push_text_actions(view, i, &mut node);
         } else if view.is_caret_browsing_node(n) && !secure {
             node.add_action(Ak::SetTextSelection);
         }

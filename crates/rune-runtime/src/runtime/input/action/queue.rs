@@ -510,10 +510,7 @@ impl IntoIterator for ActionQueue {
 
 /// Like [`live_only_handler`], additionally returning `Some("on_ime")` when `app_ime` marks an
 /// IME action as targeting [`App::on_ime`](crate::App::on_ime) rather than a focused text field.
-#[doc(hidden)] pub fn live_only_handler_for(
-    action: &Action,
-    app_ime: bool,
-) -> Option<&'static str> {
+#[doc(hidden)] pub fn live_only_handler_for(action: &Action, app_ime: bool) -> Option<&'static str> {
     Some(match action {
         Action::WindowFocus(_) => "on_window_focus",
         Action::AnimComplete { .. } => "on_anim_complete",
@@ -558,6 +555,7 @@ impl IntoIterator for ActionQueue {
         Action::Touch(..) => "on_touch",
         Action::GestureArena(..) => "on_gesture_arena",
         Action::A11y(_, crate::runtime::semantic::A11yAct::Delegate(_)) => "on_a11y_action",
+        Action::A11y(_, crate::runtime::semantic::A11yAct::DelegateText(_)) => "on_a11y_text_action",
         Action::A11y(_, crate::runtime::semantic::A11yAct::CustomAction(_)) => "a11y_action",
         Action::AppDrag(ev)
             if matches!(

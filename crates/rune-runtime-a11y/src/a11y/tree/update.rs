@@ -449,6 +449,7 @@ fn prepare_full_or_incremental(
                 sent_top_ids: std::mem::take(&mut tree.sent_top_ids),
                 sent_sub_children: std::mem::take(&mut tree.sent_sub_children),
                 sent_slot_meta: std::mem::take(&mut tree.sent_slot_meta),
+                sent_text_hashes: std::mem::take(&mut tree.sent_text_hashes),
                 sticky_geom: std::mem::take(&mut tree.sticky_geom),
             },
             Arc::clone(&tree.shared_heap_bytes),
@@ -456,27 +457,39 @@ fn prepare_full_or_incremental(
         )
     };
     let heap_bytes = procwatch::gauges_enabled().then_some(heap_bytes_slot);
-    let (batch, had_defer_candidates) = if full {
-        (
-            build_full_batch(&mut mirror, found, nodes, deferred_texts, pass, heap_bytes),
-            false,
-        )
-    } else {
-        let root_changed = changed.first().copied().unwrap_or(false);
-        build_delta_batch(
-            &mut mirror,
-            found,
-            cache.prev_walk_slots(),
-            root_changed,
-            nodes,
-            &defer_candidates,
-            deferred_texts,
-            &kept_boxes,
-            &mut sub_stack,
-            pass,
-            heap_bytes,
-            Some(deferred_reconcile_slot),
-        )
+    let (batch, had_defer_candidates) = {
+        let view_nodes = host.view().nodes();
+        if full {
+            (
+                build_full_batch(
+                    &mut mirror,
+                    view_nodes,
+                    found,
+                    nodes,
+                    deferred_texts,
+                    pass,
+                    heap_bytes,
+                ),
+                false,
+            )
+        } else {
+            let root_changed = changed.first().copied().unwrap_or(false);
+            build_delta_batch(
+                &mut mirror,
+                view_nodes,
+                found,
+                cache.prev_walk_slots(),
+                root_changed,
+                nodes,
+                &defer_candidates,
+                deferred_texts,
+                &kept_boxes,
+                &mut sub_stack,
+                pass,
+                heap_bytes,
+                Some(deferred_reconcile_slot),
+            )
+        }
     };
 
     {
@@ -488,6 +501,7 @@ fn prepare_full_or_incremental(
         tree.sent_top_ids = mirror.sent_top_ids;
         tree.sent_sub_children = mirror.sent_sub_children;
         tree.sent_slot_meta = mirror.sent_slot_meta;
+        tree.sent_text_hashes = mirror.sent_text_hashes;
         tree.sticky_geom = mirror.sticky_geom;
         tree.stamp = Some(stamp);
         tree.drawn_gen = if had_defer_candidates || prebuild_suppressed {

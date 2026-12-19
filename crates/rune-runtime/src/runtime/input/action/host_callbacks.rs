@@ -110,9 +110,11 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn clear_a11y_proxy_actions(&mut self) {
-        self.frame
-            .queue
-            .retain(|a| !matches!(a, Action::A11y(_, A11yAct::Delegate(del)) if del.proxy.is_some()));
+        self.frame.queue.retain(|a| match a {
+            Action::A11y(_, A11yAct::Delegate(del)) => del.proxy.is_none(),
+            Action::A11y(_, A11yAct::DelegateText(_)) => false,
+            _ => true,
+        });
     }
 
     #[doc(hidden)] pub fn clear_revisioned_a11y_actions(&mut self) {
