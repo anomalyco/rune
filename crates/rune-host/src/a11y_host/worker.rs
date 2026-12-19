@@ -24,7 +24,8 @@ use std::time::Duration;
 use rune_a11y::{Node as AkNode, NodeId as AkId};
 use rune_runtime::a11y::batch::A11yCommitBatch;
 
-/// Maximum number of queued urgent operations before the oldest entry is evicted.
+/// Maximum number of queued urgent operations before the oldest entry is evicted (`HostFocus`
+/// lives in a dedicated non-evictable slot outside this queue).
 #[doc(hidden)]
 pub const MAX_URGENT_OPS: usize = 64;
 
@@ -88,6 +89,7 @@ pub trait WorkerTarget: Send + 'static {
 
 #[derive(Default)]
 struct MailboxState {
+    pending_host_focus: Option<(bool, u64)>,
     urgent: VecDeque<UrgentA11yOp>,
     batches: VecDeque<QueuedBatch>,
     wake_on_idle: bool,
@@ -113,15 +115,14 @@ const _: () = {
     assert_send_sync::<WorkerMailbox>();
 };
 
-fn push_urgent_locked(queue: &mut VecDeque<UrgentA11yOp>, op: UrgentA11yOp) {
+fn push_urgent_locked(state: &mut MailboxState, op: UrgentA11yOp) {
+    let queue = &mut state.urgent;
     match &op {
-        UrgentA11yOp::HostFocus { seq, .. } => {
-            if queue.iter().any(|item| {
-                matches!(item, UrgentA11yOp::HostFocus { seq: existing, .. } if *existing > *seq)
-            }) {
-                return;
+        UrgentA11yOp::HostFocus { focused, seq } => {
+            if state.pending_host_focus.is_none_or(|(_, prev)| *seq >= prev) {
+                state.pending_host_focus = Some((*focused, *seq));
             }
-            queue.retain(|item| !matches!(item, UrgentA11yOp::HostFocus { .. }));
+            return;
         }
         UrgentA11yOp::FocusOnly { .. } => {
             if let Some(UrgentA11yOp::FocusOnly { .. }) = queue.back() {
@@ -180,11 +181,12 @@ impl WorkerMailbox {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).batches.len()
     }
 
-    /// Returns the number of queued (not yet popped) urgent operations.
+    /// Returns the number of queued (not yet popped) urgent operations (including pending host focus).
     #[inline]
     #[doc(hidden)]
     pub fn queued_urgent_len(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).urgent.len()
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.urgent.len() + usize::from(state.pending_host_focus.is_some())
     }
 
     /// Gate called on the UI thread before extracting a tree snapshot.
@@ -226,7 +228,7 @@ impl WorkerMailbox {
         if state.shutdown {
             return false;
         }
-        push_urgent_locked(&mut state.urgent, op);
+        push_urgent_locked(&mut state, op);
         self.busy.store(true, Ordering::Release);
         drop(state);
         self.condvar.notify_one();
@@ -267,7 +269,7 @@ impl WorkerMailbox {
         {
             match queued.batch {
                 A11yCommitBatch::FocusOnly { focus } => {
-                    push_urgent_locked(&mut state.urgent, UrgentA11yOp::FocusOnly { focus });
+                    push_urgent_locked(&mut state, UrgentA11yOp::FocusOnly { focus });
                 }
                 A11yCommitBatch::AnnounceOnly {
                     focus,
@@ -276,7 +278,7 @@ impl WorkerMailbox {
                     announcer,
                 } => {
                     push_urgent_locked(
-                        &mut state.urgent,
+                        &mut state,
                         UrgentA11yOp::AnnounceOnly {
                             focus,
                             pass,
@@ -446,6 +448,7 @@ impl A11yWorkerHandle {
         let mut state = running.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
         state.wake_on_idle = false;
+        state.pending_host_focus = None;
         state.urgent.clear();
         state.batches.clear();
         running.mailbox.condvar.notify_one();
@@ -533,6 +536,10 @@ fn run_loop<T: WorkerTarget>(mailbox: &WorkerMailbox, target: &mut T, wake: &cra
                 if state.shutdown {
                     mailbox.busy.store(false, Ordering::Release);
                     return;
+                }
+                if let Some((focused, seq)) = state.pending_host_focus.take() {
+                    mailbox.busy.store(true, Ordering::Release);
+                    break Some(WorkItem::Urgent(UrgentA11yOp::HostFocus { focused, seq }));
                 }
                 if let Some(op) = state.urgent.pop_front() {
                     mailbox.busy.store(true, Ordering::Release);

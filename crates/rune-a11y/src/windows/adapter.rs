@@ -90,6 +90,7 @@ impl Debug for State {
 #[derive(Debug)]
 pub struct Adapter {
     state: State,
+    context_gen: u64,
     scroll_offset_handler: Option<ScrollOffsetHandler>,
     action_batch_handler: Option<ActionBatchHandler>,
     reactivate_handler: Option<ReactivateHandler>,
@@ -130,6 +131,7 @@ impl Adapter {
         };
         Self {
             state,
+            context_gen: 0,
             scroll_offset_handler: None,
             action_batch_handler: None,
             reactivate_handler: None,
@@ -175,6 +177,14 @@ impl Adapter {
     /// Returns whether this thread is currently inside [`Self::with_uia_raise_guard`].
     #[inline]
     pub fn in_uia_raise() -> bool { in_uia_raise() }
+
+    /// Monotonic generation incremented on every context activation or deactivation.
+    #[inline]
+    pub fn context_generation(&self) -> u64 { self.context_gen }
+
+    /// Returns `true` when `lparam` targets UI Automation, `OBJID_CLIENT`, or a positive ID.
+    #[inline]
+    pub fn is_wm_getobject_target(lparam: LPARAM) -> bool { let o = normalize_objid(lparam); o >= 0 || o == UiaRootObjectId || o == OBJID_CLIENT }
 
     #[inline]
     fn context(&self) -> Option<&Arc<Context>> {
@@ -313,10 +323,7 @@ impl Adapter {
         lparam: LPARAM,
         activation_handler: &mut H,
     ) -> Option<impl Into<LRESULT> + use<H>> {
-        let objid = normalize_objid(lparam);
-        if objid < 0 && objid != UiaRootObjectId && objid != OBJID_CLIENT {
-            return None;
-        }
+        if !Self::is_wm_getobject_target(lparam) { return None; }
 
         let now = now();
         let (hwnd, platform_node) = match &mut self.state {
@@ -340,10 +347,8 @@ impl Adapter {
                     context.note_uia_query();
                     let node_id = context.read_tree().root_id();
                     let platform_node = context.get_or_create_platform_node(node_id).ok()?;
-                    self.state = State::Active {
-                        context,
-                        activated_at: now,
-                    };
+                    self.state = State::Active { context, activated_at: now };
+                    self.context_gen = self.context_gen.wrapping_add(1);
                     (hwnd, platform_node)
                 }
                 None => {
@@ -367,10 +372,8 @@ impl Adapter {
                     );
                     context.note_uia_query();
                     let platform_node = context.get_or_create_placeholder_root().ok()?;
-                    self.state = State::Placeholder {
-                        context,
-                        activated_at: now,
-                    };
+                    self.state = State::Placeholder { context, activated_at: now };
+                    self.context_gen = self.context_gen.wrapping_add(1);
                     (hwnd, platform_node)
                 }
             },
@@ -572,11 +575,8 @@ impl Adapter {
         let hwnd = context.hwnd;
         let is_window_focused = context.read_tree().is_host_focused();
         let action_handler = Arc::clone(&context.action_handler);
-        self.state = State::Inactive {
-            hwnd,
-            is_window_focused,
-            action_handler,
-        };
+        self.state = State::Inactive { hwnd, is_window_focused, action_handler };
+        self.context_gen = self.context_gen.wrapping_add(1);
         Some(nodes)
     }
 }
@@ -795,6 +795,7 @@ impl QueuedEvents {
                         &display_string,
                         &activity_id,
                         raise_notification,
+                        || cancel.is_some_and(|c| c.load(Ordering::Acquire)),
                         |el, event_id| raise_event(el, event_id).ok(),
                     )
                     .ok();

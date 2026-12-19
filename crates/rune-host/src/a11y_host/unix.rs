@@ -65,6 +65,9 @@ impl WorkerTarget for UnixWorkerTarget {
     fn enter_thread(&self) {}
 
     fn apply_urgent(&mut self, op: UrgentA11yOp, shutting_down: &AtomicBool) {
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         match op {
             UrgentA11yOp::HostFocus { focused, .. } => {
                 let pending = self
@@ -72,10 +75,8 @@ impl WorkerTarget for UnixWorkerTarget {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .update_window_focus_state_deferred(focused);
-                if !shutting_down.load(Ordering::Acquire)
-                    && let Some(pending) = pending
-                {
-                    pending.flush();
+                if let Some(pending) = pending {
+                    pending.flush_until(shutting_down);
                 }
             }
             UrgentA11yOp::Bounds { outer, inner } => {
@@ -108,7 +109,13 @@ impl WorkerTarget for UnixWorkerTarget {
     }
 
     fn apply_batch(&mut self, mut queued: QueuedBatch, shutting_down: &AtomicBool) {
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         queued.batch.expand_deferred();
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let (pending, needs_reconcile) = {
             let mut adapter = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut commit = LinuxCommit {
@@ -123,9 +130,9 @@ impl WorkerTarget for UnixWorkerTarget {
             return;
         }
         if let Some(pending) = pending {
-            pending.flush();
+            pending.flush_until(shutting_down);
         }
-        if needs_reconcile {
+        if needs_reconcile && !shutting_down.load(Ordering::Acquire) {
             (self.wake)();
         }
     }

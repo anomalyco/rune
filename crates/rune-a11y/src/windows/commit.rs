@@ -55,40 +55,71 @@ impl CommitHandle {
         apply_reset: &mut dyn FnMut(&mut A11yTree),
         apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
     ) -> (Option<QueuedEvents>, bool) {
+        self.commit_shared_full_if(shared, apply_reset, apply_diff, &|| true)
+    }
+
+    /// Like [`Self::commit_shared_full`], skipping all mutation if `allow()` returns `false`
+    /// before or immediately after acquiring the tree write lock.
+    pub fn commit_shared_full_if(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut A11yTree),
+        apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+        allow: &dyn Fn() -> bool,
+    ) -> (Option<QueuedEvents>, bool) {
+        if !allow() {
+            return (None, false);
+        }
         if self.is_dormant() {
             apply_reset(&mut shared.write());
             return (None, false);
         }
+        let context = &self.context;
         if self.placeholder {
-            *shared = self.context.tree.clone();
-            self.context.with_write_tree_full(true, |tree| {
-                let is_window_focused = tree.is_host_focused();
-                apply_reset(tree);
-                tree.set_host_focused(is_window_focused);
-                self.context.clear_pending_scroll_offsets();
-                // Publish `root_id` strictly before clearing `is_placeholder` so concurrent
-                // `WM_GETOBJECT` reads never observe `!is_placeholder` with the placeholder ID.
-                self.context.root_id.store(tree.root_id().0, Ordering::Release);
-                self.context.is_placeholder.store(false, Ordering::SeqCst);
-            });
-            let result = self
-                .context
-                .read_tree()
-                .focus()
-                .and_then(|node| focus_event(&self.context, node.id()))
-                .map(|ev| QueuedEvents::from_queue(vec![ev]));
+            let Some(()) = context.with_write_tree_full_if(
+                true,
+                || allow() && !context.is_dormant() && !context.is_disconnected(),
+                |tree| {
+                    let is_window_focused = tree.is_host_focused();
+                    apply_reset(tree);
+                    tree.set_host_focused(is_window_focused);
+                    context.clear_pending_scroll_offsets();
+                    // Publish `root_id` strictly before clearing `is_placeholder` so concurrent
+                    // `WM_GETOBJECT` reads never observe `!is_placeholder` with the placeholder ID.
+                    context.root_id.store(tree.root_id().0, Ordering::Release);
+                    context.is_placeholder.store(false, Ordering::SeqCst);
+                },
+            ) else {
+                return (None, false);
+            };
+            *shared = context.tree.clone();
+            let result = allow()
+                .then(|| {
+                    context
+                        .read_tree()
+                        .focus()
+                        .and_then(|node| focus_event(context, node.id()))
+                        .map(|ev| QueuedEvents::from_queue(vec![ev]))
+                })
+                .flatten();
             self.placeholder = false;
             (result, true)
         } else {
-            if !self.context.tree.ptr_eq(shared) {
-                *shared = self.context.tree.clone();
+            let mut handler = AdapterChangeHandler::new(context);
+            let Some(()) = context.with_write_tree_full_if(
+                true,
+                || allow() && !context.is_dormant() && !context.is_disconnected(),
+                |tree| {
+                    apply_diff(tree, &mut handler);
+                    context.clear_pending_scroll_offsets();
+                    handler.finish(tree);
+                },
+            ) else {
+                return (None, false);
+            };
+            if !context.tree.ptr_eq(shared) {
+                *shared = context.tree.clone();
             }
-            let mut handler = AdapterChangeHandler::new(&self.context);
-            self.context.with_write_tree_full(true, |tree| {
-                apply_diff(tree, &mut handler);
-                self.context.clear_pending_scroll_offsets();
-                handler.finish(tree);
-            });
             (Some(QueuedEvents::from_queue(handler.queue)), false)
         }
     }
@@ -100,34 +131,67 @@ impl CommitHandle {
         shared: &mut SharedA11yTree,
         apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
     ) -> Option<QueuedEvents> {
+        self.commit_shared_delta_if(shared, apply, &|| true)
+    }
+
+    /// Like [`Self::commit_shared_delta`], skipping all mutation if `allow()` returns `false`
+    /// before or immediately after acquiring the tree write lock.
+    pub fn commit_shared_delta_if(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+        allow: &dyn Fn() -> bool,
+    ) -> Option<QueuedEvents> {
+        if !allow() {
+            return None;
+        }
         if self.placeholder || self.is_dormant() {
             apply(&mut shared.write(), &mut NoopChangeHandler);
             return None;
         }
-        if !self.context.tree.ptr_eq(shared) {
-            *shared = self.context.tree.clone();
-        }
         let mut handler = AdapterChangeHandler::new(&self.context);
         {
             let mut tree = self.context.write_tree();
+            if !allow() || self.is_dormant() {
+                return None;
+            }
             apply(&mut tree, &mut handler);
             self.context.clear_pending_scroll_offsets();
             handler.finish(&tree);
+        }
+        if !self.context.tree.ptr_eq(shared) {
+            *shared = self.context.tree.clone();
         }
         Some(QueuedEvents::from_queue(handler.queue))
     }
 
     /// Updates host keyboard-focus state on the underlying tree outside the host adapter mutex.
     pub fn update_window_focus_state(&self, is_focused: bool) -> Option<QueuedEvents> {
-        if self.context.is_disconnected() {
+        self.update_window_focus_state_if(is_focused, &|| true)
+    }
+
+    /// Like [`Self::update_window_focus_state`], skipping mutation if `allow()` returns `false`
+    /// before or immediately after acquiring the tree write lock.
+    pub fn update_window_focus_state_if(
+        &self,
+        is_focused: bool,
+        allow: &dyn Fn() -> bool,
+    ) -> Option<QueuedEvents> {
+        if !allow() || self.context.is_disconnected() {
             return None;
         }
         if self.placeholder || self.context.is_dormant() {
-            self.context.write_tree().set_host_focused(is_focused);
+            let mut tree = self.context.write_tree();
+            if allow() && !self.context.is_disconnected() {
+                tree.set_host_focused(is_focused);
+            }
             return None;
         }
         let mut handler = AdapterChangeHandler::new(&self.context);
         let mut tree = self.context.write_tree();
+        if !allow() || self.context.is_disconnected() {
+            return None;
+        }
         tree.update_host_focus(is_focused, &mut handler);
         handler.finish(&tree);
         Some(QueuedEvents::from_queue(handler.queue))

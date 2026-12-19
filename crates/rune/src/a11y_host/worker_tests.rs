@@ -8,7 +8,9 @@ use std::time::Duration;
 use rune_a11y::{Node, NodeId, Role};
 use rune_runtime::a11y::batch::{A11yCommitBatch, BatchNode, NO_DEFERRED_TEXT};
 
-use crate::a11y_host::worker::{A11yWorkerHandle, QueuedBatch, UrgentA11yOp, WorkerTarget};
+use crate::a11y_host::worker::{
+    A11yWorkerHandle, MAX_URGENT_OPS, QueuedBatch, UrgentA11yOp, WorkerTarget,
+};
 
 #[derive(Default)]
 struct Gate {
@@ -712,5 +714,75 @@ fn overlay_sync_behind_busy_worker_stays_bounded_and_focus_only_enters_urgent() 
         std::thread::yield_now();
     }
     assert!(wakes.load(Ordering::Acquire) >= 1, "busy overlay skip must wake once idle");
+    assert!(worker.shutdown());
+}
+
+#[test]
+fn worker_preserves_host_focus_across_urgent_queue_overflow() {
+    let gate = Arc::new(Gate::default());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let applied = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let host_focused = Arc::new(AtomicBool::new(true));
+    let mut worker = A11yWorkerHandle::new();
+    let gate_c = Arc::clone(&gate);
+    let log_c = Arc::clone(&log);
+    let applied_c = Arc::clone(&applied);
+    let focused_c = Arc::clone(&host_focused);
+    worker
+        .ensure_spawned(
+            move || RecordingTarget {
+                log: log_c,
+                gate_first_batch: Some(gate_c),
+                gated_once: false,
+                applied: applied_c,
+                host_focused: Some(focused_c),
+                saw_shutting_down: None,
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn worker");
+
+    assert!(worker.submit_batch(delta_batch(1)));
+    gate.wait_until_entered(1);
+
+    // Keep highest seq in the dedicated slot and ensure stale seq does not overwrite it.
+    assert!(worker.submit_urgent(UrgentA11yOp::HostFocus { focused: true, seq: 1 }));
+    assert!(worker.submit_urgent(UrgentA11yOp::HostFocus { focused: false, seq: 3 }));
+    assert!(worker.submit_urgent(UrgentA11yOp::HostFocus { focused: true, seq: 2 }));
+
+    let overflow = MAX_URGENT_OPS + 16;
+    for i in 0..overflow {
+        assert!(worker.submit_urgent(UrgentA11yOp::AnnounceOnly {
+            focus: NodeId(1000 + i as u64),
+            pass: i as u32,
+            print: i as u64,
+            announcer: Node::new(Role::Status),
+        }));
+    }
+    assert!(worker.submit_batch(delta_batch(2)));
+    assert_eq!(worker.queued_urgent_len(), MAX_URGENT_OPS + 1);
+
+    gate.release();
+    wait_for_count(&applied, MAX_URGENT_OPS + 3);
+
+    assert!(!host_focused.load(Ordering::Acquire), "HostFocus(false) must survive overflow");
+    let events = log.lock().unwrap().clone();
+    let focus_pos = events
+        .iter()
+        .position(|e| *e == Event::UrgentHostFocus(false))
+        .expect("HostFocus(false) preserved");
+    assert!(!events.contains(&Event::UrgentHostFocus(true)));
+    let first_urgent_pos = events
+        .iter()
+        .position(|e| matches!(e, Event::UrgentFocus(_)))
+        .expect("surviving urgent op");
+    let delta2_pos = events
+        .iter()
+        .position(|e| *e == Event::BatchDelta(2))
+        .expect("queued delta");
+    assert!(focus_pos < first_urgent_pos, "pending_host_focus must drain ahead of urgent ops");
+    assert!(first_urgent_pos < delta2_pos, "urgent ops must drain ahead of queued batches");
+    assert!(!events.contains(&Event::UrgentFocus(1000)), "oldest urgent op should be evicted");
+    assert!(events.contains(&Event::UrgentFocus(1000 + (overflow - 1) as u64)));
     assert!(worker.shutdown());
 }

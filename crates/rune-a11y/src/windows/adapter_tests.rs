@@ -384,6 +384,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         &display,
         &activity,
         Some(mock_ok),
+        || false,
         |_, _| {
             fallback_called = true;
             Ok(())
@@ -409,6 +410,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         &display,
         &activity,
         None,
+        || false,
         |el, event_id| {
             assert_eq!(el.as_raw(), element.as_raw());
             fallback_event = Some(event_id);
@@ -426,6 +428,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         &display,
         &activity,
         Some(mock_not_impl),
+        || false,
         |_, event_id| {
             fallback_event = Some(event_id);
             Ok(())
@@ -442,6 +445,7 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
         &display,
         &activity,
         Some(mock_fail),
+        || false,
         |_, _| {
             fallback_called = true;
             Ok(())
@@ -450,6 +454,10 @@ fn raise_notification_with_uses_uia_api_and_falls_back_when_unavailable_or_unimp
     .unwrap_err();
     assert!(!fallback_called);
     assert_eq!(err, HResult::E_FAIL);
+
+    let (mut checks, mut canceled_fallback) = (0usize, false);
+    raise_notification_with(&element, NotificationKind_Other, NotificationProcessing_All, &display, &activity, Some(mock_not_impl), || { checks += 1; checks > 1 }, |_, _| { canceled_fallback = true; Ok(()) }).unwrap();
+    assert_eq!((checks, canceled_fallback), (2, false));
 
     assert!(
         resolve_uia_raise_notification_event().is_some(),

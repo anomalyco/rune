@@ -2,7 +2,7 @@
 
 use core::fmt::{self, Debug, Formatter};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rune_dbus::WakeSender;
@@ -550,6 +550,16 @@ impl PendingMessages {
     /// Sends all buffered messages onto the AT-SPI2 wakeup channel. Call outside all mutexes.
     pub fn flush(self) {
         for msg in self.messages {
+            drop(self.sender.try_send(msg));
+        }
+    }
+
+    /// Like [`Self::flush`], stopping immediately before the next send once `cancel` is set.
+    pub fn flush_until(self, cancel: &AtomicBool) {
+        for msg in self.messages {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
             drop(self.sender.try_send(msg));
         }
     }

@@ -588,8 +588,20 @@ impl Context {
     /// Mutates `tree` under its write lock and, when `full` commits a post-wake snapshot, drains
     /// and dispatches buffered dormant actions whose target still exists with the same role.
     pub(crate) fn with_write_tree_full<R>(&self, full: bool, f: impl FnOnce(&mut A11yTree) -> R) -> R {
+        self.with_write_tree_full_if(full, || true, f).expect("unconditional write must run")
+    }
+
+    /// Like [`Self::with_write_tree_full`], aborting before mutating if `allow()` returns `false`
+    /// once the write lock is acquired.
+    pub(crate) fn with_write_tree_full_if<R>(
+        &self,
+        full: bool,
+        allow: impl FnOnce() -> bool,
+        f: impl FnOnce(&mut A11yTree) -> R,
+    ) -> Option<R> {
         let (result, ready) = {
             let mut tree = self.write_tree();
+            if !allow() { return None; }
             let result = f(&mut tree);
             if full {
                 self.root_id.store(tree.root_id().0, Ordering::Release);
@@ -602,7 +614,7 @@ impl Context {
                 self.dispatch_action(entry.action);
             }
         }
-        result
+        Some(result)
     }
 
     /// Submits `action` immediately, or buffers it (bounded, keyed by target node and role) while

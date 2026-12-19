@@ -319,6 +319,17 @@ where
     }
 }
 
+struct DeferredActivation {
+    enqueued: bool,
+}
+
+impl rune_a11y::ActivationHandler for DeferredActivation {
+    fn request_initial_tree(&mut self) -> Option<rune_a11y::TreeUpdate> {
+        self.enqueued = true;
+        None
+    }
+}
+
 #[doc(hidden)]
 pub fn handle_wm_getobject_with<F: FnOnce() -> bool>(
     shared: &SharedState,
@@ -329,29 +340,51 @@ pub fn handle_wm_getobject_with<F: FnOnce() -> bool>(
 ) -> Option<impl Into<LRESULT> + use<F>> {
     let mut is_iconic = Some(is_iconic);
     loop {
-        // Held strictly around provider lookup/placeholder creation (never across `is_iconic`,
-        // worker tree commits, or `UiaReturnRawElementProvider`).
-        let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.adapter.is_active()
-            && let Some(check) = is_iconic.take()
-        {
-            drop(guard);
-            if check() {
-                return None;
+        let (res, wake_inbox) = {
+            // Held strictly around provider lookup/placeholder creation (never across `is_iconic`,
+            // worker tree commits, `Shared::wake` / `PostMessageW`, or `UiaReturnRawElementProvider`).
+            let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.adapter.is_active()
+                && let Some(check) = is_iconic.take()
+            {
+                drop(guard);
+                if check() {
+                    return None;
+                }
+                continue;
             }
-            continue;
-        }
-        let s = &mut *guard;
-        let was_active = s.adapter.is_active();
-        let res = s
-            .adapter
-            .handle_wm_getobject(wparam, lparam, &mut s.activation);
-        if res.is_some()
-            && !s.adapter.is_dormant()
-            && (!was_active || !rune_a11y::windows::Adapter::in_uia_raise())
-        {
-            let traversed = s.adapter.has_tree_traversed();
-            let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now, traversed });
+            let s = &mut *guard;
+            let was_active = s.adapter.is_active();
+            let mut need_wake = false;
+            if was_active
+                && s.adapter.is_dormant()
+                && !rune_a11y::windows::Adapter::in_uia_raise()
+                && rune_a11y::windows::Adapter::is_wm_getobject_target(lparam)
+                && s.adapter.wake_from_dormant()
+            {
+                s.activation.0.enqueue(Inbox::activate);
+                need_wake = true;
+            }
+            let mut activation = DeferredActivation { enqueued: false };
+            let res = s
+                .adapter
+                .handle_wm_getobject(wparam, lparam, &mut activation);
+            if activation.enqueued {
+                s.activation.0.enqueue(Inbox::activate);
+                need_wake = true;
+            }
+            if res.is_some()
+                && !s.adapter.is_dormant()
+                && (!was_active || !rune_a11y::windows::Adapter::in_uia_raise())
+            {
+                let traversed = s.adapter.has_tree_traversed();
+                let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now, traversed });
+            }
+            (res, need_wake.then(|| Arc::clone(&s.activation.0)))
+        };
+        // `SharedState::state` is dropped strictly before waking the host (`PostMessageW`).
+        if let Some(inbox) = wake_inbox {
+            inbox.wake();
         }
         return res;
     }

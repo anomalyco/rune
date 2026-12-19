@@ -16,6 +16,7 @@ use crate::a11y::tree::{Changes, TreeCommitTarget};
 
 struct WinCommit<'a> {
     handle: &'a mut CommitHandle,
+    allow: &'a dyn Fn() -> bool,
     events: Option<QueuedEvents>,
     promoted: bool,
 }
@@ -27,9 +28,12 @@ impl TreeCommitTarget for WinCommit<'_> {
         apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
         apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
-        let (events, promoted) = self
-            .handle
-            .commit_shared_full(shared, apply_reset, apply_diff);
+        let (events, promoted) = self.handle.commit_shared_full_if(
+            shared,
+            apply_reset,
+            apply_diff,
+            self.allow,
+        );
         self.events = events;
         self.promoted |= promoted;
     }
@@ -39,7 +43,7 @@ impl TreeCommitTarget for WinCommit<'_> {
         shared: &mut rune_a11y::SharedA11yTree,
         apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
-        self.events = self.handle.commit_shared_delta(shared, apply);
+        self.events = self.handle.commit_shared_delta_if(shared, apply, self.allow);
     }
 }
 
@@ -52,17 +56,47 @@ pub(crate) struct WinWorkerTarget {
     pub(super) tree: rune_a11y::SharedA11yTree,
     pub(super) wake: crate::Waker,
     pub(super) applied_focus_seq: u64,
+    pub(super) session_id: u64,
+    pub(super) context_gen: u64,
 }
 
 impl WinWorkerTarget {
-    fn apply_host_focus_seq(&mut self, focused: bool, seq: u64) -> Option<QueuedEvents> {
-        if seq <= self.applied_focus_seq {
+    #[inline]
+    fn is_active_session(&self, shutting_down: &AtomicBool) -> bool {
+        !shutting_down.load(Ordering::Acquire) && self.shared.is_worker_session(self.session_id)
+    }
+
+    fn take_bound_handle(&self, shutting_down: &AtomicBool) -> Option<CommitHandle> {
+        if !self.is_active_session(shutting_down) {
             return None;
         }
-        self.applied_focus_seq = seq;
+        let s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active_session(shutting_down)
+            || s.adapter.context_generation() != self.context_gen
+        {
+            return None;
+        }
+        s.adapter.take_commit_handle()
+    }
+
+    fn apply_host_focus_seq(
+        &mut self,
+        focused: bool,
+        seq: u64,
+        shutting_down: &AtomicBool,
+    ) -> Option<QueuedEvents> {
+        if seq <= self.applied_focus_seq || !self.is_active_session(shutting_down) {
+            return None;
+        }
         let handle = {
             let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.is_active_session(shutting_down)
+                || s.adapter.context_generation() != self.context_gen
+            {
+                return None;
+            }
             let next = HostFocus::from_bool(focused);
+            self.applied_focus_seq = seq;
             if s.focus == next {
                 return None;
             }
@@ -72,8 +106,12 @@ impl WinWorkerTarget {
             }
             s.adapter.take_commit_handle()?
         };
+        let shared = &self.shared;
+        let session_id = self.session_id;
         // `SharedState::state` is released before acquiring `SharedA11yTree::write()`.
-        handle.update_window_focus_state(focused)
+        handle.update_window_focus_state_if(focused, &|| {
+            !shutting_down.load(Ordering::Acquire) && shared.is_worker_session(session_id)
+        })
     }
 }
 
@@ -85,10 +123,15 @@ impl WorkerTarget for WinWorkerTarget {
     }
 
     fn apply_urgent(&mut self, op: UrgentA11yOp, shutting_down: &AtomicBool) {
+        if !self.is_active_session(shutting_down) {
+            return;
+        }
         match op {
             UrgentA11yOp::HostFocus { focused, seq } => {
-                if let Some(events) = self.apply_host_focus_seq(focused, seq) {
-                    events.raise_until(shutting_down);
+                if let Some(events) = self.apply_host_focus_seq(focused, seq, shutting_down) {
+                    if self.is_active_session(shutting_down) {
+                        events.raise_until(shutting_down);
+                    }
                 }
             }
             UrgentA11yOp::FocusOnly { focus } => {
@@ -122,7 +165,7 @@ impl WorkerTarget for WinWorkerTarget {
                 );
             }
             UrgentA11yOp::FlushWinEvents { now } => {
-                if !shutting_down.load(Ordering::Acquire) {
+                if self.is_active_session(shutting_down) {
                     let _ = emit_win_events_unlocked(
                         self.hwnd,
                         &self.win_events,
@@ -134,7 +177,7 @@ impl WorkerTarget for WinWorkerTarget {
                 }
             }
             UrgentA11yOp::NotifyStructure { now } => {
-                if !shutting_down.load(Ordering::Acquire)
+                if self.is_active_session(shutting_down)
                     && emit_win_events_unlocked(
                         self.hwnd,
                         &self.win_events,
@@ -146,7 +189,7 @@ impl WorkerTarget for WinWorkerTarget {
                         now,
                         Some(shutting_down),
                     )
-                    && !shutting_down.load(Ordering::Acquire)
+                    && self.is_active_session(shutting_down)
                 {
                     (self.wake)();
                 }
@@ -155,21 +198,32 @@ impl WorkerTarget for WinWorkerTarget {
     }
 
     fn apply_batch(&mut self, mut queued: QueuedBatch, shutting_down: &AtomicBool) {
+        if !self.is_active_session(shutting_down) {
+            return;
+        }
         // Expand deferred `Role::TextRun` payloads strictly before acquiring any lock.
         queued.batch.expand_deferred();
+        if !self.is_active_session(shutting_down) {
+            return;
+        }
         let focus_events = queued
             .host_focus
-            .and_then(|(focused, seq)| self.apply_host_focus_seq(focused, seq));
-        let handle = {
-            let s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.adapter.take_commit_handle()
-        };
+            .and_then(|(focused, seq)| self.apply_host_focus_seq(focused, seq, shutting_down));
+        let handle = self.take_bound_handle(shutting_down);
         // `SharedState::state` is dropped before running the tree transaction so `WM_GETOBJECT`
         // on the UI thread never blocks behind a worker commit.
         let (batch_events, changes, active, needs_reconcile) =
-            if let Some(mut handle) = handle.filter(|h| !h.is_dormant()) {
+            if let Some(mut handle) = handle.filter(|h| !h.is_dormant())
+                && self.is_active_session(shutting_down)
+            {
+                let shared = &self.shared;
+                let session_id = self.session_id;
+                let allow = || {
+                    !shutting_down.load(Ordering::Acquire) && shared.is_worker_session(session_id)
+                };
                 let mut commit = WinCommit {
                     handle: &mut handle,
+                    allow: &allow,
                     events: None,
                     promoted: false,
                 };
@@ -177,9 +231,13 @@ impl WorkerTarget for WinWorkerTarget {
                     .batch
                     .commit_to_target(&mut self.tree, &mut commit, None);
                 let (events, promoted) = (commit.events, commit.promoted);
-                if promoted {
+                if promoted && self.is_active_session(shutting_down) {
                     let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    s.adapter.finish_placeholder_promotion(&handle);
+                    if self.is_active_session(shutting_down)
+                        && s.adapter.context_generation() == self.context_gen
+                    {
+                        s.adapter.finish_placeholder_promotion(&handle);
+                    }
                 }
                 drop(handle);
                 (
@@ -191,18 +249,22 @@ impl WorkerTarget for WinWorkerTarget {
             } else {
                 (None, Changes::default(), false, false)
             };
-        if shutting_down.load(Ordering::Acquire) {
+        if !self.is_active_session(shutting_down) {
             return;
         }
         // All Rust locks (`SharedState::state` and `SharedA11yTree`) are dropped before UIA FFI.
         if let Some(events) = focus_events {
-            events.raise_until(shutting_down);
+            if self.is_active_session(shutting_down) {
+                events.raise_until(shutting_down);
+            }
         }
         if let Some(events) = batch_events {
-            events.raise_until(shutting_down);
+            if self.is_active_session(shutting_down) {
+                events.raise_until(shutting_down);
+            }
         }
         let armed_win_event = active
-            && !shutting_down.load(Ordering::Acquire)
+            && self.is_active_session(shutting_down)
             && emit_win_events_unlocked(
                 self.hwnd,
                 &self.win_events,
@@ -211,7 +273,7 @@ impl WorkerTarget for WinWorkerTarget {
                 crate::time::now(),
                 Some(shutting_down),
             );
-        if (armed_win_event || needs_reconcile) && !shutting_down.load(Ordering::Acquire) {
+        if (armed_win_event || needs_reconcile) && self.is_active_session(shutting_down) {
             (self.wake)();
         }
     }

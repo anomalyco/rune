@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -82,6 +82,8 @@ fn raise_events(events: QueuedEvents) {
     worker_active: AtomicBool,
     /// Last host-focus state sent to the active worker (`0` = unset, `1` = false, `2` = true).
     last_worker_focus: AtomicU8,
+    /// Monotonic session token bumped on detach/respawn so detached workers cannot mutate new state.
+    worker_session: AtomicU64,
     worker_mailbox: Mutex<Option<Arc<WorkerMailbox>>>,
 }
 
@@ -136,6 +138,7 @@ impl SharedState {
             destroyed: AtomicBool::new(false),
             worker_active: AtomicBool::new(false),
             last_worker_focus: AtomicU8::new(0),
+            worker_session: AtomicU64::new(0),
             worker_mailbox: Mutex::new(None),
         }
     }
@@ -149,7 +152,17 @@ impl SharedState {
     fn detach_worker(&self) {
         self.worker_active.store(false, Ordering::Release);
         self.last_worker_focus.store(0, Ordering::Release);
+        self.worker_session.fetch_add(1, Ordering::AcqRel);
         *self.worker_mailbox.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn begin_worker_session(&self) -> u64 {
+        self.worker_session.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[inline]
+    pub(super) fn is_worker_session(&self, session_id: u64) -> bool {
+        self.worker_session.load(Ordering::Acquire) == session_id
     }
 
     fn try_send_host_focus(&self, focused: bool) -> bool {
@@ -460,6 +473,14 @@ impl Adapter {
     }
 
     pub(crate) fn make_worker_target(&self, wake: crate::Waker) -> WinWorkerTarget {
+        let session_id = self.shared.begin_worker_session();
+        let context_gen = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adapter
+            .context_generation();
         WinWorkerTarget {
             hwnd: self.hwnd,
             shared: Arc::clone(&self.shared),
@@ -467,6 +488,8 @@ impl Adapter {
             tree: rune_a11y::SharedA11yTree::empty(),
             wake,
             applied_focus_seq: 0,
+            session_id,
+            context_gen,
         }
     }
 
@@ -479,9 +502,12 @@ impl Adapter {
     }
 
     pub(super) fn mark_disconnected_for_shutdown(&self) {
-        if let Ok(s) = self.shared.state.try_lock() {
-            s.adapter.mark_disconnected_for_shutdown();
-        }
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adapter
+            .mark_disconnected_for_shutdown();
     }
 
     pub(super) fn sync_changed_focus_to_worker(&self) {

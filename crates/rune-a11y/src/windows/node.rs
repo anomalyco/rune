@@ -28,7 +28,7 @@ use super::com::*;
 use super::context::Context;
 use super::patterns;
 use super::util::{
-    StrWrapper, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
+    StrWrapper, StringBuffer, Variant, element_not_available, element_not_enabled, invalid_operation,
     chrome_document_framework_enabled, framework_id_for, not_implemented,
     safe_array_from_i32_slice, toolkit_description, window_title,
 };
@@ -528,7 +528,7 @@ unsafe extern "system" fn simple_get_property_value(
     let body = || {
         // SAFETY: `this` is non-null slot 0 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 0>(this)).inner };
-        node.resolve_with_tree_and_context(|node, tree, context| {
+        let (variant, title_hwnd) = node.resolve_with_tree_and_context(|node, tree, context| {
             if !node.is_root() {
                 context.mark_tree_traversed();
             }
@@ -538,9 +538,7 @@ unsafe extern "system" fn simple_get_property_value(
             if result.is_empty() {
                 if node.is_root() {
                     match property_id {
-                        UIA_NamePropertyId => {
-                            result = window_title(context.hwnd, &mut buffer).into();
-                        }
+                        UIA_NamePropertyId => return Ok((result, Some(context.hwnd))),
                         UIA_NativeWindowHandlePropertyId => {
                             result = (context.hwnd.0.addr() as i32).into();
                         }
@@ -580,8 +578,14 @@ unsafe extern "system" fn simple_get_property_value(
                     _ => (),
                 }
             }
-            Ok(result.into_raw())
-        })
+            Ok((result, None))
+        })?;
+        // Tree read lock is dropped before `window_title` invokes `DefWindowProcW`.
+        if let Some(hwnd) = title_hwnd {
+            let mut buffer = StringBuffer::acquire();
+            return Ok(Variant::from(window_title(hwnd, &mut buffer)).into_raw());
+        }
+        Ok(variant.into_raw())
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, VARIANT::default(), body) }
