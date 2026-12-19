@@ -262,7 +262,7 @@ impl RuntimeCore {
     /// Logical `[x, y, w, h]` of `node_idx` from the latest paint (falling back to layout target).
     #[doc(hidden)] pub fn source_drag_rect(&self, node_idx: usize) -> Option<[f32; 4]> {
         if let Some(d) = self.paint.drawn.get(node_idx).copied() && (d[2] > 0.0 || d[3] > 0.0) {
-            return Some(d);
+            return Some(self.spatial_offset_xywh(node_idx, d));
         }
         let _ = self.tree.get_node(node_idx)?;
         let t = self.node_target(node_idx);

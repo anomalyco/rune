@@ -232,12 +232,14 @@ impl PaintNativeViewCoreExt for RuntimeCore {
         turned: Option<([f32; 4], [f32; 4])>,
         in_isolated_layer: bool,
     ) -> bool {
-        let Some(nv) = self.tree.nodes[i].native_view.as_ref() else {
-            return false;
-        };
-        let placement = match nv.placement() {
-            NativeViewPlacement::Under if nv.has_windows_hwnd_child() => NativeViewPlacement::Above,
-            other => other,
+        let placement = {
+            let Some(nv) = self.tree.nodes[i].native_view.as_ref() else {
+                return false;
+            };
+            match nv.placement() {
+                NativeViewPlacement::Under if nv.has_windows_hwnd_child() => NativeViewPlacement::Above,
+                other => other,
+            }
         };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
             return false;
@@ -254,7 +256,16 @@ impl PaintNativeViewCoreExt for RuntimeCore {
         if placement == NativeViewPlacement::Under && in_isolated_layer {
             return false;
         }
+        // OS-hosted native views need exact window-space frames and viewport clips every scroll
+        // frame, so spill enclosing spatial scopes instead of deferring translation to the GPU.
+        if self.paint.spatial.has_open() {
+            self.spill_active_spatial();
+            return false;
+        }
         let n = &self.tree.nodes[i];
+        let Some(nv) = n.native_view.as_ref() else {
+            return false;
+        };
         let id = n.id;
         let view_id = nv.view_id();
         let weak = nv.downgrade();

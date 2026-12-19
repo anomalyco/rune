@@ -680,7 +680,8 @@ impl RuntimeCore {
         let Some(&(_, rest)) = self.pointer.hover_hold.flight_rests.iter().find(|&&(fid, _)| fid == id) else {
             return false;
         };
-        let Some(&d) = self.paint.drawn.get(k) else { return false };
+        let Some(d) = self.paint.drawn.get(k).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0) else { return false };
+        let d = self.spatial_offset_xywh(k, d);
         x >= d[0] && x < d[0] + d[2] && y >= d[1] && y < d[1] + d[3]
             && x >= rest[0] && x < rest[2] && y >= rest[1] && y < rest[3]
     }

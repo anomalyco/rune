@@ -68,6 +68,7 @@ impl RuntimeCore {
             })
             && let Some(d) = self.paint.drawn.get(old_i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)
         {
+            let d = self.spatial_offset_xywh(old_i, d);
             let z = self.paint.drawn_scale.get(old_i).copied().unwrap_or(1.0);
             if let Some(r) = self.link_first_rect_in_box(
                 i,
