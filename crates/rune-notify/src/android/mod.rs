@@ -48,6 +48,7 @@ use super::{Click, Notification};
 
 pub(super) use self::delivered::{delivered, remove_group};
 pub(super) use self::host::app_focused;
+pub(super) use self::permissions::interruptions_allowed;
 pub use self::requests::on_request_permissions_result;
 pub(super) use self::requests::{permission, request_permission};
 
