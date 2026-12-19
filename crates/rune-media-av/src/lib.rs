@@ -24,6 +24,8 @@ pub use audio::AudioBackend;
 pub use audio::AudioClip;
 pub use audio::AudioClipError;
 pub use audio::AudioClipPlayer;
+pub use audio::AudioDeviceEvent;
+pub use audio::AudioDeviceWatcher;
 pub use audio::AudioEvent;
 pub use audio::AudioInputCallback;
 pub use audio::AudioInputConfig;

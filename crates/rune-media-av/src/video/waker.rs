@@ -18,6 +18,13 @@ impl WakerSlot {
         drop(old);
     }
 
+    /// Clears the installed waker so no subsequent [`tell`](Self::tell) invokes it.
+    pub(crate) fn clear(&self) {
+        // Drop the cleared waker outside the lock in case its captures inspect this handle.
+        let old = lock(&self.0).take();
+        drop(old);
+    }
+
     /// Calls the waker if `generation` is news to it. Call with no other locks held: the waker
     /// runs app code.
     pub(crate) fn tell(&self, generation: u64) {

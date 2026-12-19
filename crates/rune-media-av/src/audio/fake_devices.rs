@@ -6,6 +6,7 @@
 use super::input::{AudioInputDevice, clean_device_string, normalize_input_devices};
 use super::output_devices::normalize_output_devices;
 use super::silent::SilentDevice;
+use super::watcher::{AudioDeviceEvent, WatcherShared};
 use super::{
     AudioBackend, AudioOutput, AudioOutputDevice, AudioOutputError, ClockFn, SinkDevice, SinkError,
     SinkWaker, ValidatedSpec,
@@ -29,6 +30,7 @@ struct FakeAudioState {
     inputs: Vec<AudioInputDevice>,
     outputs: Vec<AudioOutputDevice>,
     sinks: Vec<Weak<FakeSinkHandle>>,
+    watchers: Vec<Weak<WatcherShared>>,
 }
 
 impl FakeAudioState {
@@ -49,6 +51,47 @@ impl FakeAudioState {
             }
         });
         to_wake
+    }
+
+    fn collect_watchers(&mut self) -> Vec<Arc<WatcherShared>> {
+        let mut live = Vec::with_capacity(self.watchers.len());
+        self.watchers.retain(|weak| {
+            if let Some(shared) = weak.upgrade() {
+                live.push(shared);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    }
+
+    fn take_notifications(
+        &mut self,
+        events: Vec<AudioDeviceEvent>,
+    ) -> (Vec<Arc<WatcherShared>>, Vec<AudioDeviceEvent>) {
+        if events.is_empty() {
+            (Vec::new(), events)
+        } else {
+            (self.collect_watchers(), events)
+        }
+    }
+}
+
+fn default_output_id(outputs: &[AudioOutputDevice]) -> Option<String> {
+    outputs.iter().find(|dev| dev.is_default).map(|dev| dev.id.clone())
+}
+
+fn default_input_id(inputs: &[AudioInputDevice]) -> Option<String> {
+    inputs.iter().find(|dev| dev.is_default).map(|dev| dev.id.clone())
+}
+
+fn notify_watchers(watchers: Vec<Arc<WatcherShared>>, events: Vec<AudioDeviceEvent>) {
+    if watchers.is_empty() || events.is_empty() {
+        return;
+    }
+    for watcher in watchers {
+        watcher.push_many(events.iter().cloned());
     }
 }
 
@@ -74,8 +117,9 @@ thread_local! {
 /// [`list_audio_output_devices`](super::list_audio_output_devices),
 /// [`list_audio_output_devices_async`](super::list_audio_output_devices_async),
 /// [`list_audio_input_devices`](super::list_audio_input_devices),
-/// [`list_audio_input_devices_async`](super::list_audio_input_devices_async), and
-/// [`AudioOutput::open`] read from this catalog instead of host audio hardware. Clones share the
+/// [`list_audio_input_devices_async`](super::list_audio_input_devices_async),
+/// [`AudioOutput::open`], and [`AudioDeviceWatcher::open`](super::AudioDeviceWatcher::open) read
+/// from and subscribe to this catalog instead of host audio hardware. Clones share the
 /// same underlying state, so removing an output while a stream is pinned to it transitions that
 /// stream to [`AudioOutputState::DeviceLost`](super::AudioOutputState::DeviceLost).
 ///
@@ -143,11 +187,14 @@ impl FakeAudioDevices {
     }
 
     /// Adds or replaces an output device. If `device.is_default()` is `true`, clears the previous
-    /// default output flag first.
+    /// default output flag first. Notifies live [`AudioDeviceWatcher`](super::AudioDeviceWatcher)
+    /// handles when the normalized list or default changes.
     pub fn add_output(&self, device: AudioOutputDevice) {
         let cleaned_id = clean_device_string(&device.id);
-        let to_wake = {
+        let (to_wake, watchers, events) = {
             let mut g = lock(&self.state);
+            let prev_default = default_output_id(&g.outputs);
+            let prev_outputs = g.outputs.clone();
             let mut list = std::mem::take(&mut g.outputs);
             if !cleaned_id.is_empty() {
                 list.retain(|existing| existing.id != cleaned_id);
@@ -159,28 +206,47 @@ impl FakeAudioDevices {
             }
             list.push(device);
             g.outputs = normalize_output_devices(list);
-            g.disconnect_missing_sinks()
+            let mut events = Vec::new();
+            if g.outputs != prev_outputs {
+                events.push(AudioDeviceEvent::OutputDevicesChanged);
+            }
+            let next_default = default_output_id(&g.outputs);
+            if next_default != prev_default {
+                events.push(AudioDeviceEvent::DefaultOutputChanged(next_default));
+            }
+            let to_wake = g.disconnect_missing_sinks();
+            let (watchers, events) = g.take_notifications(events);
+            (to_wake, watchers, events)
         };
         wake_sinks(to_wake);
+        notify_watchers(watchers, events);
     }
 
     /// Removes the output device with matching `id`, marking any open pinned [`AudioOutput`]
     /// stream on that device as lost. Returns `true` if a device was removed.
     pub fn remove_output(&self, id: &str) -> bool {
         let target = clean_device_string(id);
-        let (removed, to_wake) = {
+        let (removed, to_wake, watchers, events) = {
             let mut g = lock(&self.state);
+            let prev_default = default_output_id(&g.outputs);
             let before = g.outputs.len();
             g.outputs.retain(|dev| dev.id != target);
             let removed = g.outputs.len() != before;
-            let to_wake = if removed {
-                g.disconnect_missing_sinks()
+            let (to_wake, events) = if removed {
+                let mut events = vec![AudioDeviceEvent::OutputDevicesChanged];
+                let next_default = default_output_id(&g.outputs);
+                if next_default != prev_default {
+                    events.push(AudioDeviceEvent::DefaultOutputChanged(next_default));
+                }
+                (g.disconnect_missing_sinks(), events)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            (removed, to_wake)
+            let (watchers, events) = g.take_notifications(events);
+            (removed, to_wake, watchers, events)
         };
         wake_sinks(to_wake);
+        notify_watchers(watchers, events);
         removed
     }
 
@@ -188,17 +254,28 @@ impl FakeAudioDevices {
     /// `false` if `Some(id)` does not match any output device in this catalog.
     pub fn set_default_output(&self, id: Option<&str>) -> bool {
         let target = id.map(clean_device_string);
-        let mut g = lock(&self.state);
-        if let Some(ref target_id) = target
-            && !g.outputs.iter().any(|dev| dev.id == *target_id)
-        {
-            return false;
-        }
-        let mut list = std::mem::take(&mut g.outputs);
-        for dev in &mut list {
-            dev.is_default = target.as_deref() == Some(dev.id.as_str());
-        }
-        g.outputs = normalize_output_devices(list);
+        let (watchers, events) = {
+            let mut g = lock(&self.state);
+            if let Some(ref target_id) = target
+                && !g.outputs.iter().any(|dev| dev.id == *target_id)
+            {
+                return false;
+            }
+            let prev_default = default_output_id(&g.outputs);
+            let mut list = std::mem::take(&mut g.outputs);
+            for dev in &mut list {
+                dev.is_default = target.as_deref() == Some(dev.id.as_str());
+            }
+            g.outputs = normalize_output_devices(list);
+            let next_default = default_output_id(&g.outputs);
+            let events = if next_default != prev_default {
+                vec![AudioDeviceEvent::DefaultOutputChanged(next_default)]
+            } else {
+                Vec::new()
+            };
+            g.take_notifications(events)
+        };
+        notify_watchers(watchers, events);
         true
     }
 
@@ -206,18 +283,154 @@ impl FakeAudioDevices {
     /// streams whose device ID is no longer present.
     pub fn set_outputs(&self, devices: impl IntoIterator<Item = AudioOutputDevice>) {
         let normalized = normalize_output_devices(devices.into_iter().collect());
-        let to_wake = {
+        let (to_wake, watchers, events) = {
             let mut g = lock(&self.state);
+            let prev_default = default_output_id(&g.outputs);
+            let changed = g.outputs != normalized;
             g.outputs = normalized;
-            g.disconnect_missing_sinks()
+            let mut events = Vec::new();
+            if changed {
+                events.push(AudioDeviceEvent::OutputDevicesChanged);
+            }
+            let next_default = default_output_id(&g.outputs);
+            if next_default != prev_default {
+                events.push(AudioDeviceEvent::DefaultOutputChanged(next_default));
+            }
+            let to_wake = g.disconnect_missing_sinks();
+            let (watchers, events) = g.take_notifications(events);
+            (to_wake, watchers, events)
         };
         wake_sinks(to_wake);
+        notify_watchers(watchers, events);
+    }
+
+    /// Adds or replaces an input device. If `device.is_default()` is `true`, clears the previous
+    /// default input flag first.
+    pub fn add_input(&self, device: AudioInputDevice) {
+        let cleaned_id = clean_device_string(&device.id);
+        let (watchers, events) = {
+            let mut g = lock(&self.state);
+            let prev_default = default_input_id(&g.inputs);
+            let prev_inputs = g.inputs.clone();
+            let mut list = std::mem::take(&mut g.inputs);
+            if !cleaned_id.is_empty() {
+                list.retain(|existing| existing.id != cleaned_id);
+            }
+            if device.is_default {
+                for existing in &mut list {
+                    existing.is_default = false;
+                }
+            }
+            list.push(device);
+            g.inputs = normalize_input_devices(list);
+            let mut events = Vec::new();
+            if g.inputs != prev_inputs {
+                events.push(AudioDeviceEvent::InputDevicesChanged);
+            }
+            let next_default = default_input_id(&g.inputs);
+            if next_default != prev_default {
+                events.push(AudioDeviceEvent::DefaultInputChanged(next_default));
+            }
+            g.take_notifications(events)
+        };
+        notify_watchers(watchers, events);
+    }
+
+    /// Removes the input device with matching `id`. Returns `true` if a device was removed.
+    pub fn remove_input(&self, id: &str) -> bool {
+        let target = clean_device_string(id);
+        let (removed, watchers, events) = {
+            let mut g = lock(&self.state);
+            let prev_default = default_input_id(&g.inputs);
+            let before = g.inputs.len();
+            g.inputs.retain(|dev| dev.id != target);
+            let removed = g.inputs.len() != before;
+            let events = if removed {
+                let mut events = vec![AudioDeviceEvent::InputDevicesChanged];
+                let next_default = default_input_id(&g.inputs);
+                if next_default != prev_default {
+                    events.push(AudioDeviceEvent::DefaultInputChanged(next_default));
+                }
+                events
+            } else {
+                Vec::new()
+            };
+            let (watchers, events) = g.take_notifications(events);
+            (removed, watchers, events)
+        };
+        notify_watchers(watchers, events);
+        removed
+    }
+
+    /// Sets the default input device by `id` (or clears the default flag when `None`). Returns
+    /// `false` if `Some(id)` does not match any input device in this catalog.
+    pub fn set_default_input(&self, id: Option<&str>) -> bool {
+        let target = id.map(clean_device_string);
+        let (watchers, events) = {
+            let mut g = lock(&self.state);
+            if let Some(ref target_id) = target
+                && !g.inputs.iter().any(|dev| dev.id == *target_id)
+            {
+                return false;
+            }
+            let prev_default = default_input_id(&g.inputs);
+            let mut list = std::mem::take(&mut g.inputs);
+            for dev in &mut list {
+                dev.is_default = target.as_deref() == Some(dev.id.as_str());
+            }
+            g.inputs = normalize_input_devices(list);
+            let next_default = default_input_id(&g.inputs);
+            let events = if next_default != prev_default {
+                vec![AudioDeviceEvent::DefaultInputChanged(next_default)]
+            } else {
+                Vec::new()
+            };
+            g.take_notifications(events)
+        };
+        notify_watchers(watchers, events);
+        true
     }
 
     /// Replaces all input devices in this catalog.
     pub fn set_inputs(&self, devices: impl IntoIterator<Item = AudioInputDevice>) {
         let normalized = normalize_input_devices(devices.into_iter().collect());
-        lock(&self.state).inputs = normalized;
+        let (watchers, events) = {
+            let mut g = lock(&self.state);
+            let prev_default = default_input_id(&g.inputs);
+            let changed = g.inputs != normalized;
+            g.inputs = normalized;
+            let mut events = Vec::new();
+            if changed {
+                events.push(AudioDeviceEvent::InputDevicesChanged);
+            }
+            let next_default = default_input_id(&g.inputs);
+            if next_default != prev_default {
+                events.push(AudioDeviceEvent::DefaultInputChanged(next_default));
+            }
+            g.take_notifications(events)
+        };
+        notify_watchers(watchers, events);
+    }
+
+    /// Injects a deterministic [`AudioDeviceEvent`] into all live
+    /// [`AudioDeviceWatcher`](super::AudioDeviceWatcher) handles attached to this catalog without
+    /// modifying the stored device lists.
+    pub fn emit_event(&self, event: AudioDeviceEvent) {
+        let watchers = lock(&self.state).collect_watchers();
+        for watcher in watchers {
+            watcher.push(event.clone());
+        }
+    }
+
+    pub(super) fn register_watcher(&self, shared: &Arc<WatcherShared>) {
+        let mut g = lock(&self.state);
+        g.watchers.retain(|weak| weak.strong_count() > 0);
+        g.watchers.push(Arc::downgrade(shared));
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_watcher_count(&self) -> usize {
+        lock(&self.state).collect_watchers().len()
     }
 
     /// Installs this catalog on the current thread (cloning its shared handle) and returns a
