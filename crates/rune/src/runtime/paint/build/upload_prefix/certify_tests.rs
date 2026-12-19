@@ -887,21 +887,14 @@ fn retained_post_slot_interior_spans_small_prefix_and_invalidate_idle_gate() {
 #[test]
 fn small_prefix_and_small_suffix_certify_alongside_interior_clean_spans() {
     struct SplitScene { early: LiveText, mid_dirty: LiveText }
-    fn group(key: &str, count: usize) -> El {
-        let mut c = col().key(key).w_full();
-        for i in 0..count {
-            c = c.child(el().key(format!("{key}-{i}")).size(12.0, 2.0).fill(rgb(0.2 + (i % 3) as f32 * 0.1, 0.3, 0.5)));
-        }
-        c
-    }
     fn view(s: &SplitScene, _: &mut Cx<SplitScene>) -> El {
         let font = TextStyle::new(11.0, 400.0);
         col().key("root").size(240.0, 420.0).fill(rgb(0.05, 0.06, 0.09))
-            .child(group("lead", 10))
+            .child(solid_block("lead", 10))
             .child(text("aa").key("early").size(40.0, 12.0).font(font).color(Color::WHITE).live_text(&s.early))
-            .child(group("mid-clean", 72))
+            .child(solid_block("mid-clean", 72))
             .child(text("bb").key("mid-dirty").size(40.0, 12.0).font(font).color(Color::WHITE).live_text(&s.mid_dirty))
-            .child(group("tail-small", 12))
+            .child(solid_block("tail-small", 12))
     }
 
     let mut rt = Runtime::new(
@@ -928,5 +921,73 @@ fn small_prefix_and_small_suffix_certify_alongside_interior_clean_spans() {
     assert!(same(&rt.instances[suf..], &prev[suf..]));
     for &sp in p.clean_spans() {
         assert!(same(&rt.instances[sp.start as usize..sp.end as usize], &prev[sp.start as usize..sp.end as usize]));
+    }
+}
+
+fn solid_block(prefix: &str, count: usize) -> El {
+    (0..count).fold(col().key(prefix).w_full(), |c, i| {
+        c.child(el().key(format!("{prefix}-{i}")).size(12.0, 2.0).fill(rgb(0.2 + (i % 3) as f32 * 0.1, 0.3, 0.5)))
+    })
+}
+
+#[test]
+fn multi_retained_mutating_certifies_suffix_and_mid_span_and_shift_fails_closed() {
+    use crate::present::{RetainedLayerId, RetainedLayerSpec};
+    struct S { flip: bool, extra: usize }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let dot = el().key("ra-dot").size(8.0, 8.0).fill(if s.flip { rgb(0.9, 0.2, 0.2) } else { rgb(0.2, 0.9, 0.2) });
+        let ra = col().key("ra").size(200.0, 100.0).retained_layer(RetainedLayerSpec::new(RetainedLayerId(9211))).child(dot).child(solid_block("ra-i", 20 + s.extra));
+        let rb = col().key("rb").size(200.0, 100.0).retained_layer(RetainedLayerSpec::new(RetainedLayerId(9212))).child(solid_block("rb-i", 20));
+        col().key("root").size(320.0, 640.0).fill(rgb(0.06, 0.07, 0.10)).child(solid_block("lead", 64)).child(ra).child(solid_block("mid", 40)).child(rb).child(solid_block("trail", 40))
+    }
+    let mut rt = Runtime::new(S { flip: false, extra: 0 }, view, (320.0, 640.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true); rt.set_paint_keep_copies(true); rt.frame(0.0);
+    let (ra_s, ra_e, rb_s) = {
+        let b = rt.core().paint.present.as_deref().expect("present bridge");
+        assert_eq!((b.contents.len(), b.shifts.entries.len()), (2, 2));
+        let (e0, e1) = (b.shifts.entries[0], b.shifts.entries[1]);
+        (e0.z_slot, e0.z_slot + e0.inserted, e1.z_slot + e0.inserted)
+    };
+    // 1. Mutate retained layer 1 in place (same length): mid span and trailing suffix both certify.
+    let prev1 = rt.instances.clone();
+    rt.update(|s, tx| { s.flip = true; tx.instant(); }); rt.frame(1.0 / 60.0);
+    assert_eq!(rt.instances.len(), prev1.len());
+    let p1 = rt.upload_prefix_proof().expect("multi-retained same-len proof");
+    assert!(p1.base_stream_gen != 0 && p1.prefix_len <= ra_s && p1.suffix_len >= 40, "p1={p1:?}");
+    assert!(p1.clean_spans().iter().any(|sp| sp.start as usize >= ra_e && (sp.end as usize) <= rb_s && sp.len() >= 40), "spans={:?}", p1.clean_spans());
+    let suf1 = rt.instances.len() - p1.suffix_len;
+    assert!(same(&rt.instances[..p1.prefix_len], &prev1[..p1.prefix_len]) && same(&rt.instances[suf1..], &prev1[suf1..]));
+    assert!(p1.clean_spans().iter().all(|sp| ((sp.end as usize) <= ra_s || (sp.start as usize) >= ra_e) && same(&rt.instances[sp.start as usize..sp.end as usize], &prev1[sp.start as usize..sp.end as usize])));
+    // 2. Grow retained layer 1 (total_len != prev_len): suffix and shifted spans fail closed.
+    let prev2 = rt.instances.clone();
+    rt.update(|s, tx| { s.extra = 4; tx.instant(); }); rt.frame(1.0 / 60.0);
+    assert_ne!(rt.instances.len(), prev2.len());
+    let p2 = rt.upload_prefix_proof().expect("multi-retained shifted proof");
+    assert!(p2.base_stream_gen != 0 && p2.prefix_len >= 64 && p2.prefix_len <= ra_s && p2.suffix_len == 0 && p2.clean_spans().iter().all(|sp| (sp.end as usize) <= ra_s), "p2={p2:?}");
+    assert!(same(&rt.instances[..p2.prefix_len], &prev2[..p2.prefix_len]));
+}
+
+#[test]
+fn lifted_tail_certifies_unchanged_suffix_and_fails_closed_on_change() {
+    struct S { early: bool, raised: bool, middle: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let early = el().key("early").size(10.0, 10.0).fill(if s.early { rgb(0.9, 0.2, 0.2) } else { rgb(0.2, 0.2, 0.9) });
+        let badge = el().key("badge").raise().size(20.0, 12.0).fill(if s.raised { rgb(0.1, 0.8, 0.4) } else { rgb(0.8, 0.4, 0.1) });
+        let root = col().key("root").size(320.0, 480.0).fill(rgb(0.06, 0.07, 0.10)).child(early);
+        if s.middle { root.child(badge).child(solid_block("body", 72)) } else { root.child(solid_block("body", 72)).child(badge) }
+    }
+    for middle in [false, true] {
+        let mut rt = Runtime::new(S { early: false, raised: false, middle }, view, (320.0, 480.0), Env::new(true, 1.0));
+        rt.set_paint_keep_strict(true); rt.set_paint_keep_copies(true); rt.frame(0.0);
+        assert!(rt.core().paint.keep.or_init().in_lifted);
+        let prev1 = rt.instances.clone();
+        rt.update(|s, tx| { s.early = true; tx.instant(); }); rt.frame(1.0 / 60.0);
+        let p1 = rt.upload_prefix_proof().expect("lifted suffix proof");
+        assert!(rt.instances.len() == prev1.len() && p1.base_stream_gen != 0 && p1.prefix_len < 4 && p1.suffix_len >= 73, "middle={middle} p1={p1:?}");
+        let suf1 = rt.instances.len() - p1.suffix_len;
+        assert!(same(&rt.instances[..p1.prefix_len], &prev1[..p1.prefix_len]) && same(&rt.instances[suf1..], &prev1[suf1..]));
+        let prev2 = rt.instances.clone();
+        rt.update(|s, tx| { s.raised = true; tx.instant(); }); rt.frame(1.0 / 60.0);
+        assert_eq!((rt.instances.len(), rt.upload_prefix_proof().expect("lifted dirty proof").suffix_len), (prev2.len(), 0));
     }
 }

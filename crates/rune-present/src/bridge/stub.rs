@@ -112,6 +112,14 @@ impl PresentBridge {
     }
 
     #[inline]
+    pub fn has_pose_diverged_baseline(&self) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn clear_pose_diverged_baseline(&mut self, _submitted_len: usize) {}
+
+    #[inline]
     pub fn has_captured_id(&self, _id: RetainedLayerId) -> bool {
         used()
     }

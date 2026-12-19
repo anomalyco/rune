@@ -16,8 +16,66 @@ use crate::render::upload::prefix::{
     MAX_UPLOAD_CLEAN_SPANS, PrefixExclusionRanges, UploadCleanSpan, span_disjoint_from_ranges,
 };
 
-use super::certify::{exported_inh_exact_eq, has_layer_or_effect_inst};
+use super::certify::{exported_inh_exact_eq, has_layer_or_effect_inst, pass0_inst_end};
 use super::*;
+
+#[doc(hidden)] pub use rune_present::composite::CompositeShift;
+
+/// Maximum inline retained shift entries tracked across frames for post-retained certification.
+#[doc(hidden)] pub const MAX_RETAINED_SHIFT_SLOTS: usize = 8;
+
+/// Validates and coalesces sorted non-empty retained shift entries into strictly increasing
+/// `(z_slot, inserted)` slots, returning `None` on overflow (`> 8`), unsorted/out-of-bounds
+/// entries, or `base_len + sum(inserted) != comp_len`.
+#[doc(hidden)] pub fn collect_coalesced_shifts(
+    entries: &[rune_present::composite::CompositeShift],
+    base_len: usize,
+    comp_len: usize,
+) -> Option<([(u32, u32); MAX_RETAINED_SHIFT_SLOTS], u8)> {
+    if entries.len() > MAX_RETAINED_SHIFT_SLOTS || comp_len > u32::MAX as usize {
+        return None;
+    }
+    let mut out = [(0u32, 0u32); MAX_RETAINED_SHIFT_SLOTS];
+    let (mut len, mut total_ins) = (0usize, 0usize);
+    for &e in entries {
+        if e.inserted == 0 { continue; }
+        if e.z_slot > base_len { return None; }
+        total_ins = total_ins.checked_add(e.inserted)?;
+        let (z, ins) = (u32::try_from(e.z_slot).ok()?, u32::try_from(e.inserted).ok()?);
+        if len > 0 {
+            let prev = &mut out[len - 1];
+            if z < prev.0 { return None; }
+            if z == prev.0 {
+                prev.1 = prev.1.checked_add(ins)?;
+                continue;
+            }
+        }
+        out[len] = (z, ins);
+        len += 1;
+    }
+    (base_len.checked_add(total_ins) == Some(comp_len)).then_some((out, len as u8))
+}
+
+/// Invokes `f(base_start, base_end, shift)` for each disjoint non-empty post-retained base
+/// segment in `[0..shared_base)` whose cumulative retained insertion offset matches (`shift > 0`).
+#[doc(hidden)] pub fn for_each_matched_shift_segment(
+    cur: &[(u32, u32)],
+    prev: &[(u32, u32)],
+    shared_base: usize,
+    mut f: impl FnMut(usize, usize, usize),
+) {
+    let (mut b, mut ci, mut pi, mut c_shift, mut p_shift) = (0, 0, 0, 0usize, 0usize);
+    while b < shared_base {
+        while ci < cur.len() && cur[ci].0 as usize == b { c_shift += cur[ci].1 as usize; ci += 1; }
+        while pi < prev.len() && prev[pi].0 as usize == b { p_shift += prev[pi].1 as usize; pi += 1; }
+        let next_c = cur.get(ci).map_or(shared_base, |s| (s.0 as usize).min(shared_base));
+        let next_p = prev.get(pi).map_or(shared_base, |s| (s.0 as usize).min(shared_base));
+        let next_b = next_c.min(next_p);
+        if next_b <= b { break; }
+        if c_shift == p_shift && c_shift > 0 { f(b, next_b, c_shift); }
+        b = next_b;
+    }
+}
 
 /// Minimum contiguous instance count required to emit an interior clean span (`32` instances).
 #[doc(hidden)] pub const MIN_CLEAN_SPAN_INSTANCES: usize = 32;
@@ -311,33 +369,32 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
     ) -> PrefixExclusionRanges {
         let mut out = PrefixExclusionRanges::EMPTY;
         let k = self.paint.keep.or_init();
+        let bridge = self.paint.present.as_deref().filter(|b| b.has_base_stream());
         let mut note = |idx: u32| {
             let i = idx as usize;
-            if coord_shift > 0
-                && let Some((ret_start, ret_end, ret_at_depth_zero)) = retained_slot
-            {
-                if i >= ret_end {
-                    let base_i = i - coord_shift;
+            if coord_shift > 0 {
+                if let Some((ret_start, ret_end, ret_at_depth_zero)) = retained_slot {
+                    if i >= ret_end {
+                        if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i - coord_shift) {
+                            out.push(lo + coord_shift, (hi + coord_shift).max(i + 1));
+                        } else if k.has_lifted { out.mark_overflow(); } else { out.push(i, i + 1); }
+                    } else if i >= ret_start {
+                        if ret_at_depth_zero { out.push(ret_start, ret_end); } else { out.mark_overflow(); }
+                    } else if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i) {
+                        out.push(lo, (if hi > ret_start { hi + coord_shift } else { hi }).max(i + 1));
+                    } else if k.has_lifted { out.mark_overflow(); } else { out.push(i, i + 1); }
+                } else if let Some(b) = bridge && let Some(base_i) = b.shifts.base_index_for(i) {
                     if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(base_i) {
-                        out.push(lo + coord_shift, (hi + coord_shift).max(i + 1));
-                    } else if k.has_lifted {
-                        out.mark_overflow();
-                    } else {
-                        out.push(i, i + 1);
-                    }
-                } else if i >= ret_start {
-                    if ret_at_depth_zero {
-                        out.push(ret_start, ret_end);
-                    } else {
-                        out.mark_overflow();
-                    }
-                } else if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i) {
-                    let hi_comp = if hi > ret_start { hi + coord_shift } else { hi };
-                    out.push(lo, hi_comp.max(i + 1));
-                } else if k.has_lifted {
-                    out.mark_overflow();
+                        let (Ok(lo_u), Ok(hi_m1)) = (u32::try_from(lo), u32::try_from(hi.saturating_sub(1))) else {
+                            out.mark_overflow();
+                            return;
+                        };
+                        let lo_c = b.shifts.offset_for(lo_u) as usize;
+                        let hi_c = if hi > lo { (b.shifts.offset_for(hi_m1) as usize).saturating_add(1) } else { lo_c };
+                        out.push(lo_c, hi_c.max(i + 1));
+                    } else if k.has_lifted { out.mark_overflow(); } else { out.push(i, i + 1); }
                 } else {
-                    out.push(i, i + 1);
+                    out.mark_overflow();
                 }
                 return;
             }
@@ -428,11 +485,13 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
 
         let custom_exclusions = self.collect_custom_draw_exclusions(coord_shift, retained_slot);
         let custom_exact = custom_exclusions.as_exact_slice();
-        let (custom_lo, mut custom_hi) = custom_bounds;
+        let (mut custom_lo, mut custom_hi) = custom_bounds;
         if custom_exact.is_none() && custom_hi > 0 && custom_lo < custom_hi {
             if coord_shift > 0 {
-                if k.has_lifted || retained_slot.is_some_and(|(rs, _, _)| custom_hi > rs) {
-                    custom_hi = self.instances.len();
+                if let Some((rs, _, _)) = retained_slot {
+                    if k.has_lifted || custom_hi > rs { custom_hi = self.instances.len(); }
+                } else {
+                    (custom_lo, custom_hi) = (0, self.instances.len());
                 }
             } else if let Some((_, hi)) = self.enclosing_layer_bounds_for_instance(custom_hi - 1) {
                 custom_hi = custom_hi.max(hi);
@@ -655,15 +714,15 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         (out_spans, best_len as u8, any_layers)
     }
 
-    /// Scans post-retained base ranges `[ret_end..suffix_start)` when `cur_s.inserted == prev_s.inserted`
-    /// and merges any certified stationary spans into `clean_spans`.
+    /// Scans a matched post-retained base segment `(seg_b0, seg_b1, shift)` clipped to
+    /// `comp_window` and merges any certified stationary spans into `clean_spans`.
     #[allow(clippy::too_many_arguments)]
     fn merge_post_retained_clean_spans(
         &self,
         n: usize,
         tree_order: bool,
-        base_len: usize,
-        ret_slot: (usize, usize, bool),
+        seg: (usize, usize, usize),
+        retained_slot: Option<(usize, usize, bool)>,
         comp_window: (usize, usize),
         custom_bounds: (usize, usize),
         loop_dirty_bounds: (usize, usize),
@@ -672,43 +731,31 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         prefix_has_layers: &mut bool,
         proof_compared: &mut u64,
     ) {
-        let (ret_start, inserted, ret_at_depth_zero) = ret_slot;
-        let ret_end = ret_start + inserted;
-        let post_comp_start = comp_window.0.max(ret_end);
-        let post_comp_end = comp_window.1;
+        let (seg_b0, seg_b1, shift) = seg;
+        let post_comp_start = comp_window.0.max(seg_b0.saturating_add(shift));
+        let post_comp_end = comp_window.1.min(seg_b1.saturating_add(shift));
         if post_comp_end.saturating_sub(post_comp_start) < MIN_CLEAN_SPAN_INSTANCES {
             return;
         }
         let k = self.paint.keep.or_init();
-        let post_base_start = post_comp_start - inserted;
+        let post_base_start = post_comp_start - shift;
         let post_base_cap = if k.has_lifted {
-            k.recs.first().map_or(0, |r| r.inst_end(&k.rec_extras) as usize)
+            pass0_inst_end(self, n, tree_order).unwrap_or(0)
         } else {
-            base_len
+            seg_b1
         };
-        let post_base_end = (post_comp_end - inserted)
-            .min(post_base_cap)
-            .min(base_len)
-            .min(k.instances.len());
+        let post_base_end = (post_comp_end - shift).min(post_base_cap).min(seg_b1).min(k.instances.len());
         let (post_spans, post_count, post_has_layers) = self.collect_interior_clean_spans_shifted(
-            n,
-            tree_order,
-            post_base_start,
-            post_base_end,
-            inserted,
-            Some((ret_start, ret_end, ret_at_depth_zero)),
-            custom_bounds,
-            loop_dirty_bounds,
-            proof_compared,
+            n, tree_order, post_base_start, post_base_end, shift, retained_slot,
+            custom_bounds, loop_dirty_bounds, proof_compared,
         );
         for &sp in &post_spans[..post_count as usize] {
-            merge_clean_span(
-                clean_spans,
-                span_count,
-                sp,
-                post_has_layers,
-                prefix_has_layers,
-            );
+            #[cfg(debug_assertions)]
+            debug_assert!(crate::render::upload::same(
+                &self.instances[sp.start as usize..sp.end as usize],
+                &k.instances[sp.start as usize - shift..sp.end as usize - shift],
+            ));
+            merge_clean_span(clean_spans, span_count, sp, post_has_layers, prefix_has_layers);
         }
     }
 }
@@ -718,5 +765,5 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
     fn collect_custom_draw_exclusions(&self, coord_shift: usize, retained_slot: Option<(usize, usize, bool)>) -> PrefixExclusionRanges;
     fn collect_interior_clean_spans(&self, n: usize, tree_order: bool, win_start: usize, win_end: usize, custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), proof_compared: &mut u64) -> ([UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS], u8, bool);
     fn collect_interior_clean_spans_shifted(&self, n: usize, tree_order: bool, win_start: usize, win_end: usize, coord_shift: usize, retained_slot: Option<(usize, usize, bool)>, custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), proof_compared: &mut u64) -> ([UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS], u8, bool);
-    fn merge_post_retained_clean_spans(&self, n: usize, tree_order: bool, base_len: usize, ret_slot: (usize, usize, bool), comp_window: (usize, usize), custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), clean_spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS], span_count: &mut u8, prefix_has_layers: &mut bool, proof_compared: &mut u64);
+    fn merge_post_retained_clean_spans(&self, n: usize, tree_order: bool, seg: (usize, usize, usize), retained_slot: Option<(usize, usize, bool)>, comp_window: (usize, usize), custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), clean_spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS], span_count: &mut u8, prefix_has_layers: &mut bool, proof_compared: &mut u64);
 }
