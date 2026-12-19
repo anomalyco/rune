@@ -167,10 +167,10 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             false
         };
         let block_atlas_glide = next_gliding && next_subpx && rt.text.draws_outline_glides();
-        let (prev_vp, cur_vp) = match rt.paint.retained_capture_cull_px() {
-            Some(cull) => (cull, cull),
-            None => (k.prev_vp, k.vp),
-        };
+        let (prev_vp, cur_vp) = rt.paint.retained_capture_cull_px().map_or_else(
+            || if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) },
+            |cull| (cull, cull),
+        );
         let vp_edges = super::super::reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
         let clip_edges = super::super::reclip::changed_edges(plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip);
         let (old_group_rect, old_fade_origin, old_paint_fade_origin, old_growth_bottom) = match k.inh.get(k.old[parent] as usize) {

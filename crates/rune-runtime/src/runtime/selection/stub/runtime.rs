@@ -64,16 +64,11 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn drawn_box(&self, i: usize) -> [f32; 4] {
-        let r = self
-            .paint
-            .drawn
-            .get(i)
-            .filter(|d| d[2] > 0.0 || d[3] > 0.0)
-            .map_or_else(
-                || self.target_box_in_window(i),
-                |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]],
-            );
-        self.offset_rect_for_presented(i, r)
+        if let Some(d) = self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0) {
+            return self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]);
+        }
+        let fb = self.target_box_in_window(i);
+        if self.paint.has_active_retained_layers() { self.offset_rect_for_presented(i, fb) } else { fb }
     }
 
     fn on_press_keeps(&self, i: usize) -> OnPress {

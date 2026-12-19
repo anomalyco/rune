@@ -267,7 +267,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if st.slack.height() != 0.0 { return false; }
         let (has_scroll_y_state, drawn_y) = if n.scroll.is_some() {
             let (_, lag) = self.stuck_offset_with_lag(a.i, a.presented_bottom_pt).unwrap_or((st.offset, 0.0));
-            if lag != 0.0 { return false; }
+            if lag != 0.0 || st.paint_drawn_y != f64::from(st.paint_drawn_y as f32) || st.paint_drawn_y.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD { return false; }
             (true, st.paint_drawn_y)
         } else { (false, 0.0) };
         let drawn_x = if n.scroll_axes.x() { f64::from(st.drawn_x) } else { 0.0 };
@@ -355,7 +355,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             || self.motion.growth_active() || self.scene.store().has_pending_sets()
             || !self.scene.changed().is_empty() || !self.images.all_shown_current()
             || self.virtual_viewport_uncovered() || !self.idle_paint_eligible()
-            || self.text.has_pending_smoothing_change()
+            || self.text.has_pending_smoothing_change() || self.help_changes() || self.has_visible_help()
             || non_spatial_scroll_mix(&self.scroll.scrolls, &self.paint.spatial.entries) != stamp.non_spatial_scroll_mix
             || self.compute_idle_paint_stamp_with_scroll_mix(Some(0)) != stamp.idle_base
         {
@@ -381,6 +381,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 if lag != 0.0 || st.snap_phase.needs_sample(commit_gen, st.pinned(), s) { return false; }
                 let held = self.bottom_offset(e.node_idx, e.presented_bottom_pt).is_some_and(|b| (off - b).abs() < 0.5);
                 let (dy, hold) = st.drawn.draw(off, st.offset, st.pinned(), s);
+                if dy != f64::from(dy as f32) || dy.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD { return false; }
                 next_holds[sid] = Some((held, hold, dy, off));
                 dy
             } else { 0.0 };
@@ -400,6 +401,21 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 next_fade_len += 1;
             }
         }
+        let ime_prev = if self.ime_area.is_some() {
+            let fi = self.focused_editable_input().filter(|_| !self.focused_ime_is_secure()).and_then(|_| self.focused_index());
+            let Some(fi) = fi else { return false; };
+            let sid = self.paint.spatial.cur_sid_of(fi);
+            if sid != 0 {
+                let Some(sn) = self.paint.spatial.nodes().get(usize::from(sid)) else { return false; };
+                Some((sid, sn.offset))
+            } else { None }
+        } else { None };
+        #[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
+        let prev_nodes = {
+            let mut buf = [([0.0f32; 2], NO_CLIP); MAX_SPATIAL_NODES];
+            for (dst, src) in buf.iter_mut().zip(self.paint.spatial.nodes()).take(len) { *dst = (src.offset, src.clip); }
+            buf
+        };
         let prev_hash = self.paint.spatial.content_hash();
         let committed = if always_snap {
             for sid in 1..len {
@@ -414,14 +430,25 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         } else {
             try_commit_spatial_rigid_scroll(self, len, s, vp, &next_offsets, (&next_fade_sids, &next_fades, next_fade_len))
         };
-        // On failure, `build.rs:48` immediately calls `begin_pass(false, ...)` and discards the
-        // mutated `offset_pt`/`rigid_corr_px`/`fade`/`nodes` while `prev_scopes` keys stay untouched.
+        // On failure, `flatten_within_populated` restores prior `nodes[1..].(offset, clip)` so
+        // `build.rs:48`'s `begin_pass(false, ...)` snapshots accurate `prev_scopes` geometry.
         if !committed { return false; }
+        if let Some((ime_sid, prev_off)) = ime_prev
+            && s.is_finite() && s > 0.0
+            && let Some(sn) = self.paint.spatial.nodes().get(usize::from(ime_sid))
+            && sn.offset != prev_off
+            && let Some(area) = &mut self.ime_area
+        {
+            area[0] += (sn.offset[0] - prev_off[0]) / s;
+            area[1] += (sn.offset[1] - prev_off[1]) / s;
+        }
         if self.paint.spatial.content_hash() != prev_hash {
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
             self.paint.bump_drawn_gen();
             #[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
-            { self.tree.drag_hit_gen = self.tree.drag_hit_gen.wrapping_add(1); }
+            if self.spatial_pure_scroll_drag_changed(&prev_nodes[..len]) {
+                self.tree.drag_hit_gen = self.tree.drag_hit_gen.wrapping_add(1);
+            }
         }
         let mut stuck_changed = false;
         for sid in 1..len {
@@ -463,7 +490,14 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let held = if skip { None } else { self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y)) };
         if !skip {
             self.frame.queue.observe_since(queued);
+            let prev_inst_len = self.instances.len();
             self.update_help();
+            if self.instances.len() != prev_inst_len {
+                if self.track_marks { self.marks.resize(self.instances.len(), 0); }
+                self.invalidate_upload_prefix();
+                self.paint.spatial.clear_draw_chunks(false);
+                self.paint.spatial.pure_scroll_stamp = None;
+            }
         }
         let interaction = !skip
             && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || self.kbd.armed_space.is_held() || !self.pointer.active_tracks_empty() || self.pointer.captured())

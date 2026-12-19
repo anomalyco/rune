@@ -642,6 +642,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 valid_end = j;
             }
             if (k.scan_flags[j] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
+                || (self.paint.spatial.prev_had_spatial && self.paint.spatial.prev_sid_of(j) != 0)
                 || (has_sticky
                     && (nodes[j].sticky.is_some() || self.scroll.sticky_frame.is_ancestor(j)))
             {

@@ -571,9 +571,12 @@ impl RuntimeCore {
         }
         let id = self.tree.node(i).id;
         let st = self.scroll.scrolls.get(&id)?;
-        let clip = self
-            .screen_clip_of_parent(self.tree.node(i).parent())
-            .map(|v| v / self.env.scale);
+        let clip = self.presented_clip_for(
+            i,
+            self.screen_clip_of_parent(self.tree.node(i).parent())
+                .map(|v| v / self.env.scale),
+            false,
+        );
         let [left, top, right, bottom] = intersect(
             intersect(self.drawn_edges(i), clip),
             [0.0, 0.0, self.viewport.0, self.viewport.1],

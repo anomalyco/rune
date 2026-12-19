@@ -340,7 +340,7 @@ fn plan_layout_shift(
     { return None; }
     let group_rect_moved = pcold.group_rect.map(f32::to_bits) != old_gr.map(f32::to_bits);
     if pcold.group_rect != [old_gr[0] + ddx, old_gr[1] + ddy, old_gr[2] + ddx, old_gr[3] + ddy] && (pcold.group_hidden || (sr.flags & shift::INNER_GROUP_HIDDEN) != 0) { return None; }
-    let ((prev_vp, cur_vp), is_visible, non_pow2_hits) = ((k.prev_vp, k.vp), (sr.flags & shift::ANY_SEEN) != 0, !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0);
+    let ((prev_vp, cur_vp), is_visible, non_pow2_hits) = (if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) }, (sr.flags & shift::ANY_SEEN) != 0, !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0);
     let vp_edges = reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
     if (vp_edges != 0 && !pow2 && slack_text.is_none()) || (is_visible && !r.layout_vis())
         || (non_pow2_hits && ((r.range_mask & RANGE_OVERLAY) != 0 || rt.tree.has_hover_scale || rt.tree.has_group_scale || pcold.group_hidden || (sr.flags & shift::INNER_GROUP_HIDDEN) != 0))
@@ -351,7 +351,7 @@ fn plan_layout_shift(
     let mut stack = [(0usize, None::<pixel_snap::Parent>, false, 1.0f32, 0.0f32); MAX_STACK_DEPTH];
     for d in 0..len {
         let (j, old_j, n) = (i + d, o + d, &rt.tree.nodes[i + d]);
-        if store.is_node_animating(n.id) || store.get(n.id, prop::OFFSET).is_some()
+        if rt.paint.spatial.prev_sid_of(old_j) != rt.paint.spatial.cur_sid() || store.is_node_animating(n.id) || store.get(n.id, prop::OFFSET).is_some()
             || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_dy_at(j) != 0.0
             || rt.paint.row_dy_exact_at(j) != 0.0 || rt.paint.row_phase_pt_at(j) != 0.0
             || (ddy != 0.0 && (k.prev[old_j].sub_err() || rt.virtual_child_sub_err(j) != 0.0 || rt.virtual_growth_origin(j) != 0.0))

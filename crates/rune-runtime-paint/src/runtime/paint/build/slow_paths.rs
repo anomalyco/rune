@@ -9,6 +9,22 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
+#[inline]
+fn offset_ime_for_spatial(
+    spatial: &crate::runtime::paint::spatial::SpatialTree,
+    s: f32,
+    area: [f32; 4],
+) -> [f32; 4] {
+    let sid = spatial.cur_sid();
+    if sid == 0 || !(s.is_finite() && s > 0.0) {
+        return area;
+    }
+    match spatial.nodes().get(usize::from(sid)) {
+        Some(sn) => [area[0] + sn.offset[0] / s, area[1] + sn.offset[1] / s, area[2], area[3]],
+        None => area,
+    }
+}
+
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct TurnBuildResult {
     #[doc(hidden)] pub node_turn: Option<Turn>,
@@ -440,7 +456,12 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                 .is_some_and(|input| !input.edit.is_secure())
                 && !self.is_node_read_only(i)
             {
-                self.ime_area = Some(transform_ime_area(area, node_turn, s));
+                let out = transform_ime_area(area, node_turn, s);
+                self.ime_area = Some(if node_turn.is_none() && area.iter().all(|v| v.is_finite()) {
+                    offset_ime_for_spatial(&self.paint.spatial, s, out)
+                } else {
+                    out
+                });
                 self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
                 self.edit.ime_purpose = crate::ImePurpose::Normal;
             }
@@ -475,7 +496,12 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                 Some(r)
             };
             if let Some(ime_rect) = ime_rect {
-                self.ime_area = Some(transform_ime_px(ime_rect, node_turn, s));
+                let out = transform_ime_px(ime_rect, node_turn, s);
+                self.ime_area = Some(if node_turn.is_none() && ime_rect.iter().all(|v| v.is_finite()) {
+                    offset_ime_for_spatial(&self.paint.spatial, s, out)
+                } else {
+                    out
+                });
                 self.edit.ime_option_as_alt = n.ime_option_as_alt();
                 self.edit.ime_purpose = n.ime_purpose();
             }

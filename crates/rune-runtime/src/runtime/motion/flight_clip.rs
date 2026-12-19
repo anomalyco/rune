@@ -1,7 +1,10 @@
 //! Per-flight source-to-destination clip and soft-edge fade interpolation for lifted `El::matched`
 //! flights.
 use super::*;
-use crate::runtime::paint::soft_edges::fade_extent;
+use crate::render::SpatialNode;
+use crate::runtime::paint::soft_edges::{fade_extent, inherit_fade};
+use crate::runtime::paint::spatial::{SpatialTree, has_nonzero_fade, translate_clip};
+use crate::runtime::rect::intersect;
 
 /// Half of `NO_CLIP` (`1e6`), well beyond any real window or layout coordinate.
 const UNBOUNDED_EDGE: f32 = 5e5;
@@ -113,6 +116,46 @@ fn fade_edge_px_to_pt(w_px: f32, inv_scale: f32) -> f32 {
     fade.iter().any(|&w| w > crate::render::STOP_FADE_BIAS)
 }
 
+#[inline]
+fn spatial_child_sid(spatial: &SpatialTree, pi: usize) -> u16 {
+    let owned = spatial.scroll_scope_owned_by(pi);
+    if owned != 0 { owned } else { spatial.cur_sid_of(pi) }
+}
+
+/// Flattened spatial offset (logical points) applied to children of built parent `parent`.
+#[inline]
+pub(super) fn spatial_child_offset_pt(
+    parent: Option<usize>,
+    paint: &paint_state::PaintState,
+    scale: f32,
+) -> [f32; 2] {
+    let nodes = paint.spatial.nodes();
+    let Some(pi) = parent.filter(|_| !nodes.is_empty()) else { return [0.0; 2] };
+    let sid = spatial_child_sid(&paint.spatial, pi);
+    if sid == 0 {
+        return [0.0; 2];
+    }
+    let s = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+    nodes.get(usize::from(sid)).map_or([0.0; 2], |sn| [sn.offset[0] / s, sn.offset[1] / s])
+}
+
+#[inline]
+fn spatial_child_clip_px(nodes: &[SpatialNode], sid: u16, clip_px: [f32; 4]) -> [f32; 4] {
+    let Some(first) = nodes.get(usize::from(sid)) else { return clip_px };
+    let mut clip = translate_clip(clip_px, first.offset);
+    let mut cur = usize::from(sid);
+    for _ in 0..5 {
+        let Some(sn) = nodes.get(cur) else { break };
+        clip = intersect(clip, sn.clip);
+        let next = ((sn.meta >> 8) & 0xFF) as usize;
+        if next == 0 || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    clip
+}
+
 /// Captures the clip and soft edges a departing element was seen in (in logical points) from its
 /// built parent. Under a turned parent, whose fade lies in its own space, starts hard.
 #[doc(hidden)] pub fn seen_of(
@@ -120,10 +163,11 @@ fn fade_edge_px_to_pt(w_px: f32, inv_scale: f32) -> f32 {
     paint: &paint_state::PaintState,
     scale: f32,
 ) -> Seen {
-    let clip = clip_px_to_pt(
-        screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch),
-        scale,
-    );
+    let raw_clip_px = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
+    let nodes = paint.spatial.nodes();
+    let child_sid = if nodes.is_empty() { 0 } else { parent.map_or(0, |pi| spatial_child_sid(&paint.spatial, pi)) };
+    let clip_px = if child_sid != 0 { spatial_child_clip_px(nodes, child_sid, raw_clip_px) } else { raw_clip_px };
+    let clip = clip_px_to_pt(clip_px, scale);
     let Some(h) = parent.and_then(|pi| paint.inh_scratch.get(pi)) else {
         return Seen { clip, fade: [0.0; 4], fade_origin: NO_CLIP };
     };
@@ -131,10 +175,24 @@ fn fade_edge_px_to_pt(w_px: f32, inv_scale: f32) -> f32 {
         return Seen { clip, fade: [0.0; 4], fade_origin: NO_CLIP };
     }
     let cold = paint.inh_cold_of(h);
+    let (fade_px, fade_origin_px) = if child_sid != 0 {
+        let node_off = nodes.get(usize::from(child_sid)).map_or([0.0; 2], |sn| sn.offset);
+        let local_origin = translate_clip(cold.fade_origin, node_off);
+        if let Some((_, _, mut f, mut o)) = paint.spatial.active_fade_window(child_sid) {
+            if has_nonzero_fade(cold.fade) {
+                inherit_fade(&mut f, &mut o, clip_px, local_origin, cold.fade);
+            }
+            (f, o)
+        } else {
+            (cold.fade, local_origin)
+        }
+    } else {
+        (cold.fade, cold.fade_origin)
+    };
     Seen {
         clip,
-        fade: fade_px_to_pt(cold.fade, scale),
-        fade_origin: clip_px_to_pt(cold.fade_origin, scale),
+        fade: fade_px_to_pt(fade_px, scale),
+        fade_origin: clip_px_to_pt(fade_origin_px, scale),
     }
 }
 

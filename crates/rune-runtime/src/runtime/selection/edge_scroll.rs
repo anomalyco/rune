@@ -478,7 +478,7 @@ impl RuntimeCore {
     fn edge_of(&self, i: usize, horizontal: bool, at: f32) -> Option<Edge> {
         let id = self.tree.node(i).id;
         let st = self.scroll.scrolls.get(&id)?;
-        let clip = self.screen_clip_of_parent(self.tree.node(i).parent()).map(|v| v / self.env.scale);
+        let clip = self.presented_clip_for(i, self.screen_clip_of_parent(self.tree.node(i).parent()).map(|v| v / self.env.scale), false);
         let vis_h = if !horizontal && self.edit.handle_drag.is_active() {
             let kb = self.host.keyboard_inset();
             if kb > 0.0 { (self.viewport.1 - kb / self.host.zoom.k.max(1e-3)).max(0.0) } else { self.viewport.1 }
