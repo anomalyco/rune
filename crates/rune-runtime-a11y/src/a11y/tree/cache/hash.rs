@@ -289,7 +289,7 @@ impl InhState {
 fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
     let Some(n) = view.nodes().get(i) else { return };
     (
-        [n.local.w.to_bits(), n.local.h.to_bits()],
+        { let (w, h_dim) = view.node_size(n); [w.to_bits(), h_dim.to_bits()] },
         view.node_inset(n).map(f32::to_bits),
     )
         .hash(h);
@@ -352,7 +352,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
     )
         .hash(&mut h);
     (
-        [n.local.w.to_bits(), n.local.h.to_bits()],
+        { let (w, h_dim) = view.node_size(n); [w.to_bits(), h_dim.to_bits()] },
         view.node_inset(n).map(f32::to_bits),
     )
         .hash(&mut h);
@@ -401,7 +401,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
         modal_mask.is_none_or(|m| m.visible(i)),
         view.allowed(i),
         modal_mask.is_some() && view.is_scoped_modal(i),
-        n.text_cut(view.node_tables(), view.scale()),
+        n.text_cut(view.geom(), view.scale()),
         n.target == [0.0; 4],
         n.hidden(),
         is_tf,

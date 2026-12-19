@@ -332,7 +332,7 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
         scale: f32,
     ) -> Option<f32> {
         let n = &self.tree.nodes[i];
-        let rest_h = if self.is_exiting(n.id) { 0.0 } else { n.local.h };
+        let rest_h = if self.is_exiting(n.id) { 0.0 } else { self.node_h(n) };
         let own_phase = self.paint.row_phase_pt_at(i);
         let after_delta = self.paint.row_after_phase_pt_at(i) - own_phase;
         let after_phase = if (after_delta != 0.0 || (row_h >= 0.0 && (row_h - rest_h).abs() > 1e-4))

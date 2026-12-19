@@ -175,7 +175,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn fit_anchor_offset(&self) -> f32 {
         let Some(root) = self.tree.nodes.first() else { return 0.0 };
-        self.fit_anchor_offset_for(root.local.h, self.host.resize_anchor)
+        self.fit_anchor_offset_for(self.node_h(root), self.host.resize_anchor)
     }
 
     /// The root's natural height at the current width, in window points (the view's times its
@@ -183,7 +183,7 @@ impl RuntimeCore {
     /// height.
     #[doc(hidden)] pub fn content_height(&mut self, app: &dyn ViewDriver) -> f32 {
         let measured = self.measure_pass(app, &Tx::default(), false);
-        let height = measured.nodes.first().map_or(self.viewport.1, |root| root.local.h);
+        let height = measured.nodes.first().map_or(self.viewport.1, |root| measured.geom().h(root));
         self.discard_measured(measured);
         self.host.content_height_from(height)
     }
@@ -194,7 +194,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn measure_content(&mut self, app: &dyn ViewDriver) -> (f32, f32) {
         let measured = self.measure_pass(app, &Tx::default(), false);
         let zoom = measured.zoom;
-        let size = measured.nodes.first().map_or(self.viewport, |root| (root.local.w, root.local.h));
+        let size = measured.nodes.first().map_or(self.viewport, |root| measured.geom().size(root));
         self.discard_measured(measured);
         (size.0 * zoom, size.1 * zoom)
     }
@@ -204,7 +204,8 @@ impl RuntimeCore {
     #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
     #[doc(hidden)] pub fn committed_content_size(&self) -> Option<(f32, f32)> {
         let root = self.tree.nodes.first()?;
-        Some((root.local.w * self.host.zoom.k, root.local.h * self.host.zoom.k))
+        let (w, h) = self.node_size(root);
+        Some((w * self.host.zoom.k, h * self.host.zoom.k))
     }
 
     /// Someone resized a window that fits its content (not a page's band) to `height`: it

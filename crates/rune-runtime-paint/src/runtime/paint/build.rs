@@ -401,7 +401,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 raw_edges[3] = raw_edges[1] + row_h;
             }
             if self.tree.has_sticky {
-                pose::update_sticky_frame(&mut self.scroll.sticky_frame, i, n, self.tree.tables.node_inset(n), raw_edges);
+                pose::update_sticky_frame(&mut self.scroll.sticky_frame, i, n, self.tree.geom(&self.commit.layout).inset(n), raw_edges);
             }
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
@@ -428,7 +428,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             // Land a sub-quantum size residual before snapping both edges. Otherwise a
             // translating/scaling box can alternate between neighbouring widths at rest.
             if !snap_disabled {
-                for (axis, target) in [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)].into_iter().enumerate() {
+                for (axis, target) in { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); [nw * size_frac[0].unwrap_or(1.0), nh * size_frac[1].unwrap_or(1.0)] }.into_iter().enumerate() {
                     let target = grid(target, s);
                     if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
                         rect_pt[axis + 2] = rect_pt[axis] + target;
@@ -437,8 +437,8 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             // A matched flight scales its laid-out content uniformly to cover the moving rect,
             // centred: `k` and the centring offset in points. A launch flies at its own size.
-            let cover = if is_flight && n.local.w > 0.0 && n.local.h > 0.0 {
-                motion_cold::flight_cover_cold(self.motion.launches(), node_id, n, rect_pt, sc)
+            let cover = if is_flight && { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); nw > 0.0 && nh > 0.0 } {
+                motion_cold::flight_cover_cold(self.motion.launches(), node_id, n, self.tree.geom(&self.commit.layout).size(n), rect_pt, sc)
             } else { None };
             let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             let base_can_snap = !snap_disabled && p.transform.rotate == 0.0 && !own_has_3d && !n.vis.has_layer_affine() && press_xy.is_none();
@@ -539,7 +539,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold_snap.scroll_rigid_err, pcold_snap.snap_phase, pcold_snap.snap_phase_err, s)];
             let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold_snap.rigid_corr, pcold_snap.rigid_gliding);
             let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold_snap.in_scroll);
-            let sz = [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)];
+            let sz = { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); [nw * size_frac[0].unwrap_or(1.0), nh * size_frac[1].unwrap_or(1.0)] };
             let sp = scroll_pose::resolve_scroll_pose_y(
                 &self.scene, n.id, masked_pose.map(|mp| mp.exact), r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
                 n.vis.origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, pcold_snap, rigid[1],
@@ -632,7 +632,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             } else { None };
             let m = filter_margin + 2.0;
             let n = &self.tree.nodes[i];
-            let vis_r = paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s);
+            let vis_r = paint_content::clip::expand_text_line_layout_x(n, self.tree.geom(&self.commit.layout).inset(n), screen_r, sc, s);
             let eff_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
             let mut visible = match node_turn {
                 None => {
@@ -694,7 +694,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             };
             let n = &self.tree.nodes[i];
             let paint_visible = clip[2] > clip[0] && clip[3] > clip[1] && if in_cache {
-                motion_cold::in_cache_paint_visible_cold(n, self.tree.tables.node_inset(n), r, w, h, sc, s, clip, filter_margin, direct_shape_turn)
+                motion_cold::in_cache_paint_visible_cold(n, self.tree.geom(&self.commit.layout).inset(n), r, w, h, sc, s, clip, filter_margin, direct_shape_turn)
             } else {
                 visible
             };

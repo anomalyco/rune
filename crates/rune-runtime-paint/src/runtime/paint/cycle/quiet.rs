@@ -608,6 +608,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         self.paint
             .slide_poses(
                 &self.tree.nodes,
+                self.tree.geom(&self.commit.layout),
                 &self.motion,
                 &self.scene,
                 &self.instances,
@@ -661,6 +662,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         self.apply_rotations_with(&turns, &mut patched, false);
         self.paint.apply_slides(
             &self.tree.nodes,
+            self.tree.geom(&self.commit.layout),
             &self.scene,
             &mut self.instances,
             &mut patched,

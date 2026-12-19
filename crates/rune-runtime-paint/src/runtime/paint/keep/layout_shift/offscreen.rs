@@ -9,6 +9,7 @@ use super::*;
 #[doc(hidden)] pub fn offscreen_node_rect_px(
     p: &rune_motion::Presented,
     n: &Node,
+    geom: types::NodeGeom<'_>,
     dx: f32,
     dy: f32,
     row_h: f32,
@@ -22,7 +23,7 @@ use super::*;
     if row_h >= 0.0 {
         rect_pt[3] = rect_pt[1] + row_h;
     }
-    for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
+    let (nw, nh) = geom.size(n); for (axis, target) in [nw, nh].into_iter().enumerate() {
         let target = grid(target, s);
         if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
             rect_pt[axis + 2] = rect_pt[axis] + target;
@@ -350,7 +351,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             {
                 return None;
             }
-            let (rect_pt, sr) = offscreen_node_rect_px(&p, n, pinh.dx, pinh.dy, row_h, s);
+            let (rect_pt, sr) = offscreen_node_rect_px(&p, n, self.geom(), pinh.dx, pinh.dy, row_h, s);
             if !sr.iter().all(|v| v.is_finite())
                 || !(sr[2] < eff_clip[0] - 2.0
                     || sr[0] > eff_clip[2] + 2.0
@@ -389,6 +390,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 offscreen_node_rect_px(
                     &self.scene.presented(n.id).unwrap(),
                     n,
+                    self.tree.geom(&self.commit.layout),
                     pinh.dx,
                     pinh.dy,
                     row_h,

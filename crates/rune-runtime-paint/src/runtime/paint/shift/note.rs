@@ -122,7 +122,7 @@ impl NotePainted {
         let full_h = text_height(spec, flow, s);
         let er = crate::runtime::paint::content::clip::expand_text_line_layout_x(
             n,
-            rt.tree.tables.node_inset(n),
+            rt.node_inset(n),
             info.r,
             1.0,
             s,

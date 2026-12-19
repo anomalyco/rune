@@ -89,6 +89,7 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
 #[doc(hidden)] pub fn scrollport_logical_end(
     cache: &mut HashMap<(usize, bool), f64>,
     nodes: &[Node],
+    geom: super::types::NodeGeom<'_>,
     virtuals: &HashMap<String, VirtualList>,
     si: usize,
     horizontal: bool,
@@ -98,9 +99,9 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
         super::children(nodes, si)
             .map(|c| {
                 if horizontal {
-                    f64::from(nodes[c].target[0] + nodes[c].local.w)
+                    f64::from(nodes[c].target[0] + geom.w(&nodes[c]))
                 } else {
-                    f64::from(nodes[c].target[1] + nodes[c].local.h)
+                    f64::from(nodes[c].target[1] + geom.h(&nodes[c]))
                         + virtual_omitted_under_in(nodes, virtuals, c, vp_path)
                 }
             })
@@ -119,6 +120,7 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn row_has_unsettled_nested_virtual(
     nodes: &[Node],
+    geom: super::types::NodeGeom<'_>,
     virtuals: &HashMap<String, VirtualList>,
     row_idx: usize,
     scroll_idx: usize,
@@ -148,9 +150,9 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
                 let vp = if inner.viewport > 0.0 {
                     inner.viewport
                 } else if horizontal {
-                    nodes[scroll_idx].local.w
+                    geom.w(&nodes[scroll_idx])
                 } else {
-                    nodes[scroll_idx].local.h
+                    geom.h(&nodes[scroll_idx])
                 };
                 (inner.extent()
                     + inner.tail
@@ -189,6 +191,7 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn unsettled_nested_rows(
     nodes: &[Node],
+    geom: super::types::NodeGeom<'_>,
     virtuals: &HashMap<String, VirtualList>,
     path: &str,
     ci: usize,
@@ -221,7 +224,7 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
         && (pin_bottom || (!kept && scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
     let mut out = Vec::new();
     for c in super::children(nodes, ci) {
-        if row_has_unsettled_nested_virtual(nodes, virtuals, c, si, &v.scroll_path, horizontal, raw_off, held) {
+        if row_has_unsettled_nested_virtual(nodes, geom, virtuals, c, si, &v.scroll_path, horizontal, raw_off, held) {
             out.push(c);
         }
     }

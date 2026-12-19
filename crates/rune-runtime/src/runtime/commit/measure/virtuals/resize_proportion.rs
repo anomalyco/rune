@@ -87,6 +87,7 @@ enum AfterLayout {
         first: input.first,
         reduced_motion: input.reduced_motion,
         viewport: input.viewport,
+        geom: input.geom,
     };
     let motion = input.motion;
     let outcome = if proportions.is_empty() {
@@ -208,6 +209,7 @@ fn needs_resized_window_retry(
 #[doc(hidden)] pub struct ConfirmInput<'a> {
     pub committing: bool,
     pub nodes: &'a [Node],
+    pub geom: super::types::NodeGeom<'a>,
     pub list_idx: usize,
     pub scroll_idx: usize,
     pub list_path: &'a str,
@@ -410,8 +412,9 @@ impl ResizeProportions {
             entry.phase = Phase::Yielded;
             return AfterLayout::Inactive;
         }
-        let resized = (scroll.local.w - entry.old_size.0).abs() > SIZE_EPS
-            || (scroll.local.h - entry.old_size.1).abs() > SIZE_EPS;
+        let (sw, sh) = input.geom.size(scroll);
+        let resized = (sw - entry.old_size.0).abs() > SIZE_EPS
+            || (sh - entry.old_size.1).abs() > SIZE_EPS;
         if !resized {
             if entry.phase == Phase::Predicted {
                 if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -518,7 +521,7 @@ impl RuntimeCore {
                     idx,
                     Entry {
                         id: n.id,
-                        old_size: (n.local.w, n.local.h),
+                        old_size: self.tree.geom(&self.commit.layout).size(n),
                         old_offset: st.offset,
                         old_max: st.max,
                         proportion,

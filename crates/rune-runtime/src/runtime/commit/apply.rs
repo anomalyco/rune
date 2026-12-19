@@ -35,7 +35,7 @@ impl RuntimeCore {
             self.scroll.clear_scoped_anchor_skips();
         }
         let _apply_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, in_place_retained, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: taffy, mut nodes, local_overrides: next_overrides, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, in_place_retained, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let prev_nodes_gen_before = self.tree.nodes_gen();
         let prev_nodes_len = self.tree.nodes.len();
@@ -169,15 +169,16 @@ impl RuntimeCore {
         let anchor_unchanged = anchor == prev_anchor;
         self.host.committed_resize_anchor = anchor;
         let fit_ride = if self.host.content_sizing.fits_height() && !self.host.native_overlay && self.host.page.is_none() { anchor.vertical_fraction() } else { 0.0 };
-        let old_fit_offset = if in_place_info.is_some() { 0.0 } else { self.tree.nodes.first().map_or(0.0, |r| self.fit_anchor_offset_for(r.local.h, prev_anchor)) };
-        let new_fit_offset = nodes.first().map_or(0.0, |r| self.fit_anchor_offset_for(r.local.h, anchor));
+        let old_fit_offset = if in_place_info.is_some() { 0.0 } else { self.tree.nodes.first().map_or(0.0, |r| self.fit_anchor_offset_for(self.tree.prev_geom(&taffy).h(r), prev_anchor)) };
+        let new_fit_offset = nodes.first().map_or(0.0, |r| self.fit_anchor_offset_for(types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]).h(r), anchor));
         let fit_shift = old_fit_offset - new_fit_offset;
-        if self.host.content_sizing.fits_any() && let Some(root) = nodes.first() { self.fit_window((root.local.w, root.local.h), tx, first); }
+        if self.host.content_sizing.fits_any() && let Some(root) = nodes.first() { let rsz = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]).size(root); self.fit_window(rsz, tx, first); }
         scratch.old_finder.reset();
         let mut held = std::mem::take(&mut scratch.held);
         let animated_holds = !instant && !tx.relayout && !tx.window_step;
-        let holds = if in_place_info.is_none() && scan::any_landing_hold_changing(&nodes, &self.scene, &next_summary, animated_holds, self.reduced_motion) {
-            self.motion.landing_holds(&nodes, &self.tree.nodes, self.paint.seen(), &self.scene, animated_holds, self.reduced_motion, &mut held, &mut scratch.old_finder)
+        let holds = if in_place_info.is_none() && scan::any_landing_hold_changing(&nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]), &self.scene, &next_summary, animated_holds, self.reduced_motion) {
+            let ng = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]);
+            self.motion.landing_holds(&nodes, ng, &self.tree.nodes, self.paint.seen(), &self.scene, animated_holds, self.reduced_motion, &mut held, &mut scratch.old_finder)
         } else { held.clear(); Vec::new() };
 
         // What drew nothing last frame has no exit to show (`unseen_presence.rs`).
@@ -203,7 +204,7 @@ impl RuntimeCore {
         // Growth stacks: rows of a stack that existed before grow; a new stack mounts settled.
         if !next_summary.growth.is_empty() {
             self.apply_growth_stacks(
-                &next_summary.growth, &nodes, &taffy, tx, &mut scratch, &held, &drew_nothing,
+                &next_summary.growth, &nodes, &taffy, &next_overrides, tx, &mut scratch, &held, &drew_nothing,
                 first, concealing, instant, cut, now, scale, &mut live_by_id, &mut exit_parents,
             );
         }
@@ -249,7 +250,7 @@ impl RuntimeCore {
             self.commit.clean_apply_spans_with_summary(
                 &self.tree, &self.scene, &self.motion, &flying_idx, &live_by_id, Some(&next_summary), &scratch.entering_ids, assume_old_present, old_present_len,
                 eager_scroll_culls.as_deref().unwrap_or(&[]),
-                &nodes, &memo_reused, can_skip_apply && fit_ride == 0.0, |i| self.reorder_jump(&nodes, i), &mut skip_spans,
+                &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::with_overrides(&taffy, &next_overrides), &memo_reused, can_skip_apply && fit_ride == 0.0, |i| self.reorder_jump(&nodes, i), &mut skip_spans,
             );
         }
         #[cfg(any(test, feature = "test-helpers"))]
@@ -265,7 +266,7 @@ impl RuntimeCore {
         if !first && in_place_info.is_none() && !matches!(kind, relayout::CommitKind::Relayout) {
             let old_preorder = prev_summary_valid && !scratch.prev_summary.flags.has_non_preorder();
             unkeyed::check_unkeyed_shifts_with_summary(
-                &self.tree.nodes[..old_present_len], &nodes, &memo_reused, &self.tree.node_index, &taffy,
+                &self.tree.nodes[..old_present_len], &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]), &memo_reused, &self.tree.node_index, &taffy,
                 &mut self.commit.key_diagnostics.warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
                 &mut scratch.unkeyed_touched, &mut unkeyed_snap,
                 &next_summary.unkeyed_out_of_flow, !next_summary.flags.has_non_preorder(), old_preorder,
@@ -331,7 +332,8 @@ impl RuntimeCore {
             let i = cur_i;
             if live_row.is_some_and(|(root, _)| nodes[i].parent().is_none_or(|p| p < root)) { live_row = None; }
             let id = nodes[i].id;
-            let mut scene_rect = nodes[i].local;
+            let node_local = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]).local(&nodes, i);
+            let mut scene_rect = node_local;
             let parent_virtual = if has_virtuals {
                 nodes[i]
                     .parent()
@@ -359,7 +361,7 @@ impl RuntimeCore {
                 && in_place_info.is_none()
                 && slid.is_empty()
                 && top_moved.is_empty()
-                && paint_tracks::unchanged_node_resting(&self.tree, &self.scene, &self.motion, &nodes, i, old, scene_rect, parent_virtual, || self.reorder_jump(&nodes, i))
+                && paint_tracks::unchanged_node_resting(&self.tree, &self.scene, &self.motion, &nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]), self.tree.prev_geom(&taffy), i, old, scene_rect, parent_virtual, || self.reorder_jump(&nodes, i))
             {
                 continue;
             }
@@ -438,10 +440,10 @@ impl RuntimeCore {
                 let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !nodes[i].virtual_mount();
                 if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
-                    && !(reflow && !tx.relayout && !has_parent_virtual && nodes[i].in_flow() && apply_scratch::precedes_reflowing_sibling(&nodes, i, &self.scene))
+                    && !(reflow && !tx.relayout && !has_parent_virtual && nodes[i].in_flow() && apply_scratch::precedes_reflowing_sibling(&nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]), i, &self.scene))
                 {
                     apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &nodes, i, scene_rect, fit_ride, &rides_y);
-                    if join_edge { self.join_reflow_edge(&nodes, i); }
+                    if join_edge { self.join_reflow_edge(&nodes, types::NodeGeom::with_overrides(&taffy, &next_overrides), i); }
                     if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
                     continue;
                 }
@@ -453,7 +455,7 @@ impl RuntimeCore {
                 if let Some(pid) = parent_id { spec = spec.parent(pid); }
                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
-                if join_edge { self.join_reflow_edge(&nodes, i); }
+                if join_edge { self.join_reflow_edge(&nodes, types::NodeGeom::with_overrides(&taffy, &next_overrides), i); }
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
             } else if tx.commit.lands() { self.scene.enter_now(id); }
             if nodes.get(i + 1).and_then(Node::parent) == Some(i)
@@ -481,7 +483,7 @@ impl RuntimeCore {
             if was_present && !was_exiting && !lands
                 && flying_idx.contains(id)
                 && landing.contains(&id)
-                && self.motion.flying.iter().any(|f| f.0 == id && (f.1 != nodes[i].local || nodes[i].parent().is_some_and(|p| slid.get(p).copied().unwrap_or(false))))
+                && self.motion.flying.iter().any(|f| f.0 == id && (f.1 != node_local || nodes[i].parent().is_some_and(|p| slid.get(p).copied().unwrap_or(false))))
             {
                 self.motion.land_flight(&mut self.scene, id, tracing);
                 flying_idx.rebuild(&self.motion.flying);
@@ -583,8 +585,8 @@ impl RuntimeCore {
                         (keeps_flights && !nodes[i].instant_changes())
                             .then(|| {
                                 flying_idx.position(id)
-                                    .filter(|&idx| self.motion.flying[idx].1 == nodes[i].local)
-                                    .or_else(|| self.motion.flying.iter().position(|f| f.0 == id && f.1 == nodes[i].local))
+                                    .filter(|&idx| self.motion.flying[idx].1 == node_local)
+                                    .or_else(|| self.motion.flying.iter().position(|f| f.0 == id && f.1 == node_local))
                             })
                             .flatten()
                     } else { flying_idx.position(id) };
@@ -620,8 +622,8 @@ impl RuntimeCore {
                     // Keep a matched flight on its one screen path, even where a growth row
                     // owns its place; retarget it only if its layout moved, or an ancestor's
                     // under a slide its path doesn't ride, so an unrelated commit doesn't re-time it.
-                    if self.motion.flying[f].1 != nodes[i].local || nodes[i].parent().is_some_and(|p| slid.get(p).copied().unwrap_or(false)) {
-                        self.motion.flying[f].1 = nodes[i].local;
+                    if self.motion.flying[f].1 != node_local || nodes[i].parent().is_some_and(|p| slid.get(p).copied().unwrap_or(false)) {
+                        self.motion.flying[f].1 = node_local;
                         // A growth row's instant vertical place would land the whole flight.
                         let la = if let Some(&anim) = nodes[i].matched_motion.as_deref() {
                             LayoutAnim::new(anim)
@@ -677,7 +679,7 @@ impl RuntimeCore {
                         if reflow && changed { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
                     }
                     if (reflow || (reflowing && !land_reflow)) && nodes[i].has_text() {
-                        self.track_reflow_text(&nodes, i, old, reflowing, was, &scratch.departing_glides);
+                        let old_h = old.map_or(0.0, |j| self.tree.prev_geom(&taffy).h(&self.tree.nodes[j])); self.track_reflow_text(&nodes, types::NodeGeom::with_overrides(&taffy, &next_overrides), old_h, i, old, reflowing, was, &scratch.departing_glides);
                     }
                 }
                 let quiet = (lands && !riding) || out_of_sight || hidden_snap;
@@ -784,11 +786,11 @@ impl RuntimeCore {
         let mut flights_may_have_changed = !arrivals.is_empty() || self.motion.has_matched();
         if flights_may_have_changed {
             let old_root_dy = if self.host.page.is_some() { -self.page_offset() } else { old_fit_offset };
-            self.motion.match_elements(&self.tree, &self.paint, &mut self.scene, &mut self.commit, &nodes, &arrivals, tx, instant, self.reduced_motion, old_root_dy, self.env.scale);
+            self.motion.match_elements(&self.tree, self.tree.prev_geom(&taffy), &self.paint, &mut self.scene, &mut self.commit, &nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]), &arrivals, tx, instant, self.reduced_motion, old_root_dy, self.env.scale);
         }
         arrivals.clear();
         if self.motion.launches().pending() {
-            self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, &self.commit, tx, instant, now, self.env.scale, self.reduced_motion, tracing);
+            self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]), &self.commit, tx, instant, now, self.env.scale, self.reduced_motion, tracing);
             flights_may_have_changed = true;
         }
         if flights_may_have_changed && any_gone {
@@ -817,6 +819,7 @@ impl RuntimeCore {
                 kind,
                 taffy,
                 nodes,
+                next_overrides,
                 titlebar,
                 memo_flattened,
                 memo_reused,

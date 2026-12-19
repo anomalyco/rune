@@ -263,7 +263,7 @@ impl RuntimeCore {
             self.cancel_glide_reveal_for(id);
             return false;
         }
-        let viewport_h = f64::from(self.tree.nodes[s_idx].local.h);
+        let viewport_h = f64::from(self.node_h(&self.tree.nodes[s_idx]));
         let Some((offset, mode)) = self.scroll.scrolls.get(&id).map(|st| (st.offset, st.mode)) else {
             self.cancel_glide_reveal_for(id);
             return false;
@@ -518,7 +518,7 @@ impl RuntimeCore {
                     let rid = self.tree.nodes[row].id;
                     let presented_top = stack.presented_row_top(&stack.order, &self.motion.grows, rid)?;
                     let r_top = f64::from(self.tree.nodes[c].target[1] - parent.target[1]) + presented_top;
-                    let r_h = self.motion.grows.get(&rid).map_or(self.tree.nodes[row].local.h, |g| g.h);
+                    let r_h = self.motion.grows.get(&rid).map_or(self.node_h(&self.tree.nodes[row]), |g| g.h);
                     if i == row && is_whole_node {
                         Some((r_top, f64::from(r_h)))
                     } else {
@@ -533,7 +533,7 @@ impl RuntimeCore {
                 .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path) + end_pad)
                 .reduce(f64::max)
                 .unwrap_or(0.0);
-            Some((parent.path.to_string(), top + origin, height, f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
+            Some((parent.path.to_string(), top + origin, height, f64::from(self.node_h(parent)), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }

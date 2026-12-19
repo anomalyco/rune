@@ -164,7 +164,7 @@ impl RuntimeCore {
                     .pointer()
                     .and_then(|(px, py)| self.scroll_at_axis(px, py, horiz))
                     .and_then(|id| self.tree.node_index.get(&id))
-                    .map(|&i| self.tree.nodes[i].local);
+                    .map(|&i| self.node_local(i));
                 let (window, scroller) = if horiz {
                     (self.viewport.0, viewport.map(|r| r.w))
                 } else {

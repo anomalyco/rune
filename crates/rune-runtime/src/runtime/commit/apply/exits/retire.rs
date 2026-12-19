@@ -117,6 +117,10 @@ fn finish_exit_slots(
 #[doc(hidden)] pub fn retire_removed_nodes(
     node_index: &mut NodeIndex,
     exit_slots: &mut HashMap<NodeId, NodeId>,
+    exiting_boxes: &mut HashMap<NodeId, rune_layout::BoxLayout>,
+    prev_overrides: &HashMap<NodeId, MRect>,
+    next_overrides: &HashMap<NodeId, MRect>,
+    hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
     tables: &types::NodeTables,
     scene: &mut Scene,
     taffy: &LayoutEngine,
@@ -164,10 +168,20 @@ fn finish_exit_slots(
     let old_ids = &scratch.old_ids;
     let culled = &scratch.culled;
     let text_epoch = text.text_epoch();
+    let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes);
+    let new_geom = types::NodeGeom::curr(taffy, next_overrides, exiting_boxes, &[]);
     let collapses = plan_hold_layout_collapses(
         node_index, tables, scene, taffy, virtuals, flying, reduced_motion,
-        nodes, old_nodes, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
+        nodes, old_nodes, old_geom, new_geom, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
     );
+    let mut retiring_boxes: HashMap<NodeId, rune_layout::BoxLayout> = HashMap::default();
+    for (oi, old) in old_nodes.iter().enumerate() {
+        if !old.is_moved_stub() && !old.geom_flags.is_exiting() && !node_index.contains_key(&old.id) && scene.contains(old.id) {
+            let r = old_geom.local(old_nodes, oi);
+            let inset = old_geom.inset(old);
+            retiring_boxes.insert(old.id, rune_layout::BoxLayout { x: r.x, y: r.y, w: r.w, h: r.h, inset });
+        }
+    }
     let declared_cut_old = if landed.is_some() {
         crate::runtime::motion::landed::collect_cut_declared(old_nodes, old_ids, nodes, present_len, node_index)
     } else { HashSet::default() };
@@ -319,7 +333,13 @@ fn finish_exit_slots(
             rare.live.clear();
             rare.native_view = None;
         }
-        let old_ins = tables.node_inset(&old);
+        let old_box = if old.geom_flags.is_exiting() {
+            exiting_boxes.get(&old.id).copied().unwrap_or(rune_layout::BoxLayout::ZERO)
+        } else {
+            retiring_boxes.remove(&old.id).unwrap_or(rune_layout::BoxLayout::ZERO)
+        };
+        let old_w = old_box.w;
+        let old_ins = old_box.inset;
         // Exit visuals outlive their model. Never call an accessor captured by
         // a deleted row while normalizing a later focus change.
         if old.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
@@ -349,7 +369,7 @@ fn finish_exit_slots(
                         let spec = &mut tn.spec;
                         spec.replace_content(input.edit.display().0.into());
                         if input.edit.is_hidden_multiline() { spec.wrap = false; }
-                        let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
+                        let w = (old_w - old_ins[0] - old_ins[2]).max(0.0);
                         let wrap = spec.wrap.then_some(w * scale);
                         tn.layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
                         cold.elided = None;
@@ -363,7 +383,7 @@ fn finish_exit_slots(
         {
             let spec = &mut tn.spec;
             spec.conceal();
-            let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
+            let w = (old_w - old_ins[0] - old_ins[2]).max(0.0);
             let wrap = spec.wrap.then_some(w * scale);
             let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec));
             let mut elided = None;
@@ -376,14 +396,26 @@ fn finish_exit_slots(
             tn.epoch = text.text_epoch();
             old.set_elided(elided);
         }
+        exiting_boxes.insert(old.id, old_box);
+        old.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::EXITING);
         // A resize that laid the tree out again took the text layouts before the view ran.
-        if old.text_layout().is_none() { relayout::lay_out_text_in_place(text, &mut old, tables, scale); }
+        if old.text_layout().is_none() {
+            let ex_geom = types::NodeGeom::curr(taffy, next_overrides, exiting_boxes, &[]);
+            relayout::lay_out_text_in_place(text, &mut old, tables, ex_geom, scale);
+        }
         if let Some(collapsed_local) = collapse {
-            old.local = collapsed_local;
+            if let Some(b) = exiting_boxes.get_mut(&old.id) {
+                (b.x, b.y, b.w, b.h) = (collapsed_local.x, collapsed_local.y, collapsed_local.w, collapsed_local.h);
+            }
             old.set_collapsing(true);
         }
         node_index.insert(old.id, nodes.len());
         nodes.push(old);
+    }
+    if nodes.len() == present_len {
+        exiting_boxes.clear();
+    } else if !exiting_boxes.is_empty() {
+        exiting_boxes.retain(|id, _| node_index.get(id).is_some_and(|&i| i >= present_len));
     }
     finish_exit_slots(
         node_index,

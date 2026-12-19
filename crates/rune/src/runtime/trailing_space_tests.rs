@@ -42,7 +42,7 @@ fn point_at_byte<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f
     let cur = crate::text::Cursor::from_byte_index(l, shaped, crate::text::Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let r = rect_of(rt, key);
-    let ins = rt.tree.tables.node_inset(n);
+    let ins = rt.node_inset(n);
     (
         r[0] + ins[0] + (x0 + adv * 0.35) / s,
         r[1] + ins[1] + (piece.y + (bb.y0 + bb.y1) * 0.5) / s,

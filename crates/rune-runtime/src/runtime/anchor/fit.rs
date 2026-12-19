@@ -92,9 +92,10 @@ fn clamp_max_height(style: &mut rune_layout::CompactStyle, max_h: f32) {
     }
 }
 
-#[doc(hidden)] pub fn is_suppressed(n: &Node) -> bool {
-    n.local.x.to_bits() == 0.0_f32.to_bits()
-        && n.local.y.to_bits() == 0.0_f32.to_bits()
+#[doc(hidden)] pub fn is_suppressed(n: &Node, nodes: &[Node], geom: crate::runtime::types::NodeGeom<'_>) -> bool {
+    let l = geom.local_of(nodes, n);
+    l.x.to_bits() == 0.0_f32.to_bits()
+        && l.y.to_bits() == 0.0_f32.to_bits()
         && n.target.map(f32::to_bits) == [0.0_f32.to_bits(); 4]
         && n.cold
             .get()
@@ -118,20 +119,20 @@ impl Measurement<'_> {
                 (t, 1.0)
             } else {
                 let Some(j) = anchor_index(nodes, i, a) else { continue };
-                let raw = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
+                let geom = self.curr_geom(taffy); let raw = sticky::anchored_target(nodes, geom, self.scrolls, self.virtuals, j, self.viewport, inset_win);
                 // It draws `k` times its layout size beside where the anchor draws.
                 let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
-                let target = if k == 1.0 { raw } else { zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, raw, self.viewport, inset_win) };
+                let target = if k == 1.0 { raw } else { zoomed_rect(nodes, geom, self.scrolls, self.virtuals, j, raw, self.viewport, inset_win) };
                 (target, k)
             };
             if !rect_all_finite(target) { continue; }
             let b = boundary_index(nodes, i);
-            let bounds = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
+            let geom = self.curr_geom(taffy); let bounds = anchor_bounds_zoomed(nodes, geom, self.scrolls, self.virtuals, b, self.viewport, win);
             if !rect_all_finite(bounds) { continue; }
             let zoomed;
             let a = if k == 1.0 && a.gap.is_finite() { a } else { zoomed = zoomed_gap(a, k); &zoomed };
             let vertical = matches!(a.side, Side::Top | Side::Bottom);
-            let (main_len, cross_len) = if vertical { (n.local.h, n.local.w) } else { (n.local.w, n.local.h) };
+            let (nw, nh) = geom.size(n); let (main_len, cross_len) = if vertical { (nh, nw) } else { (nw, nh) };
             if !main_len.is_finite() || !cross_len.is_finite() { continue; }
             let main_bound = fit_bound(a, target, main_len * k, bounds)
                 .and_then(|bound| unzoom_fit_bound(bound, k));
@@ -173,6 +174,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn above_placement_and_fit_unchanged(
         &self,
         nodes: &[Node],
+        geom: crate::runtime::types::NodeGeom<'_>,
         i: usize,
         a: &Anchor,
         j: Option<usize>,
@@ -187,16 +189,16 @@ impl Measurement<'_> {
         };
         let (target, key_j) = if a.rect.is_some() {
             let Some(t) = a.explicit_target() else {
-                return is_suppressed(n);
+                return is_suppressed(n, nodes, geom);
             };
             (t, None)
         } else {
             let Some(j) = j else {
-                return is_suppressed(n);
+                return is_suppressed(n, nodes, geom);
             };
             let t = sticky::anchored_target(
                 nodes,
-                self.tables,
+                geom,
                 self.scrolls,
                 self.virtuals,
                 j,
@@ -208,7 +210,7 @@ impl Measurement<'_> {
         let bounds = if key_j.is_none() {
             anchor_bounds_zoomed(
                 nodes,
-                self.tables,
+                geom,
                 self.scrolls,
                 self.virtuals,
                 b,
@@ -218,7 +220,7 @@ impl Measurement<'_> {
         } else {
             anchor_bounds(
                 nodes,
-                self.tables,
+                geom,
                 self.scrolls,
                 self.virtuals,
                 b,
@@ -226,9 +228,9 @@ impl Measurement<'_> {
                 win,
             )
         };
-        let (w, h) = (n.local.w, n.local.h);
+        let nl = geom.local(nodes, i); let (w, h) = (nl.w, nl.h);
         if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
-            return is_suppressed(n);
+            return is_suppressed(n, nodes, geom);
         }
         let clean_a;
         let a_base = if a.gap.is_finite() {
@@ -240,7 +242,7 @@ impl Measurement<'_> {
         let Some((ax, ay, mut side, mut align)) =
             anchor_position_finite(a_base, target, (w, h), bounds)
         else {
-            return is_suppressed(n);
+            return is_suppressed(n, nodes, geom);
         };
         let k = if key_j.is_some() {
             sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale))
@@ -250,7 +252,7 @@ impl Measurement<'_> {
         if let Some(j) = key_j && (k - 1.0).abs() > 1e-5 {
             let zt = zoomed_rect(
                 nodes,
-                self.tables,
+                geom,
                 self.scrolls,
                 self.virtuals,
                 j,
@@ -260,7 +262,7 @@ impl Measurement<'_> {
             );
             let zb = anchor_bounds_zoomed(
                 nodes,
-                self.tables,
+                geom,
                 self.scrolls,
                 self.virtuals,
                 b,
@@ -284,10 +286,10 @@ impl Measurement<'_> {
         let ly = ay - py;
         let expected_target = [ax, ay, ax + w, ay + h];
         if !lx.is_finite() || !ly.is_finite() || !rect_all_finite(expected_target) {
-            return is_suppressed(n);
+            return is_suppressed(n, nodes, geom);
         }
-        let resolved_ok = n.local.x.to_bits() == lx.to_bits()
-            && n.local.y.to_bits() == ly.to_bits()
+        let resolved_ok = nl.x.to_bits() == lx.to_bits()
+            && nl.y.to_bits() == ly.to_bits()
             && n.target.map(f32::to_bits) == expected_target.map(f32::to_bits)
             && n.cold
                 .get()
@@ -301,7 +303,7 @@ impl Measurement<'_> {
             let fit_target = match key_j {
                 Some(j) if k != 1.0 => zoomed_rect(
                     nodes,
-                    self.tables,
+                    geom,
                     self.scrolls,
                     self.virtuals,
                     j,
@@ -313,7 +315,7 @@ impl Measurement<'_> {
             };
             let fit_bounds = anchor_bounds_zoomed(
                 nodes,
-                self.tables,
+                geom,
                 self.scrolls,
                 self.virtuals,
                 b,

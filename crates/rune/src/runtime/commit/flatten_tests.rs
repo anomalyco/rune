@@ -67,6 +67,7 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, ty
         path_ids: &mut path_ids,
         next_id: &mut next_id,
         tables: &mut tables,
+        prev_overrides: None,
         foreground,
         live_clock: None,
         lands: false,
@@ -130,7 +131,7 @@ fn assert_nodes_match(
         if let (Some(ta), Some(tb)) = (taffy_owned, taffy_borrowed) {
             assert_eq!(ta.style(a.taffy), tb.style(b.taffy), "node {i} style");
         } else {
-            assert_eq!(a.local, b.local, "node {i} local");
+            assert_eq!(a.geom_flags, b.geom_flags, "node {i} geom_flags");
             assert_eq!(a.target, b.target, "node {i} target");
         }
     }
@@ -173,6 +174,9 @@ fn memo_children_and_plain_children_flatten_to_matching_node_tables() {
     plain.frame(0.0);
     memoed.frame(0.0);
     assert_nodes_match(&plain.tree.nodes, &plain.tree.tables, &memoed.tree.nodes, &memoed.tree.tables, None, None);
+    for i in 0..plain.tree.nodes.len() {
+        assert_eq!(plain.node_local(i), memoed.node_local(i), "node {i} local");
+    }
 }
 
 #[test]
@@ -531,7 +535,7 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
 #[test]
 fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
 
     types::NodeColdSlot::clear_extra_pool();
     fn view(tick: &u32, _: &mut Cx<u32>) -> El {
@@ -838,7 +842,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     assert_eq!(rt.tree.nodes.len(), fresh.tree.nodes.len());
     for (a, b) in rt.tree.nodes.iter().zip(&fresh.tree.nodes) {
         assert_eq!(a.path, b.path);
-        assert_eq!(a.local, b.local, "local rect mismatch at {}", a.path);
+        assert_eq!(rt.node_local_of(a), fresh.node_local_of(b), "local rect mismatch at {}", a.path);
         assert_eq!(a.target.map(f32::to_bits), b.target.map(f32::to_bits), "target mismatch at {}", a.path);
     }
 

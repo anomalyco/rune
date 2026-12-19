@@ -429,9 +429,9 @@ fn anchored_margin_sanitizes_negative_non_finite_and_extreme_values() {
 
 #[test]
 fn anchored_margin_builder_edges_and_abi_invariants() {
-    // ABI invariants: El stays 160 bytes, Node stays 136 bytes, Tx <= 400, Anchor stays 64 bytes.
+    // ABI invariants: El stays 160 bytes, Node stays <= 120 bytes, Tx <= 400, Anchor stays 64 bytes.
     assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
     assert_eq!(std::mem::size_of::<crate::el::Anchor>(), 64);
 

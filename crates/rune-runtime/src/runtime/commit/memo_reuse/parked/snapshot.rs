@@ -384,8 +384,7 @@ fn build_parked_subtree(
         n.taffy = PARKED_TAFFY_SENTINEL;
         n.epoch = 0;
         n.target = [0.0; 4];
-        n.local = MRect::ZERO;
-        n.clear_inset();
+        n.geom_flags = types::NodeGeomFlags::ZERO;
         n.set_parent(rel_parent);
         n.set_scale_track(false);
         n.set_group_fade(false);

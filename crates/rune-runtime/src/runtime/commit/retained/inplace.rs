@@ -176,8 +176,13 @@ fn el_matches_inplace_topology(
 /// Restores an uncommitted [`InPlaceRetainedPatch`] back into `old_nodes[start..end]` and dirties
 /// the host container up to root `0` so the subsequent retry pass re-measures cleanly.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn restore_in_place_patch(
     old_nodes: &mut [Node],
+    prev_overrides: &HashMap<NodeId, MRect>,
+    new_overrides: &HashMap<NodeId, MRect>,
+    exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
+    hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
     patch: &mut InPlaceRetainedPatch,
     memo_reused: &[memo_reuse::ReusedSpan],
     departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
@@ -204,6 +209,8 @@ pub fn restore_in_place_patch(
         memo_reuse::restore_moved_nodes(
             old_nodes,
             &mut patch.old_interior,
+            types::NodeGeom::prev(layout, prev_overrides, exiting_boxes, hidden_boxes),
+            types::NodeGeom::with_overrides(layout, new_overrides),
             &adjusted,
             departing_glides,
         );
@@ -401,7 +408,7 @@ impl RuntimeCore {
                         && n.input
                             .as_ref()
                             .is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
-                        && (input::focus::node_sized(&self.tree.nodes, j) || n.input.is_some())
+                        && (input::focus::node_sized(&self.tree.nodes, self.geom(), j) || n.input.is_some())
                         && input::focus::node_visible(&self.tree.nodes, j)
                         && !input::focus::ancestor_disabled(&self.tree.nodes, j)
                 });
@@ -600,6 +607,7 @@ impl Measurement<'_> {
                 path_ids: &mut *self.path_ids,
                 next_id: &mut *self.next_id,
                 tables: &mut *self.tables,
+                prev_overrides: Some(self.prev_overrides),
                 foreground: self.defaults.foreground,
                 live_clock: Some((self.live_clock, self.clock)),
                 lands: false,
@@ -659,6 +667,8 @@ impl Measurement<'_> {
             memo_reuse::restore_moved_nodes(
                 self.nodes,
                 &mut scratch,
+                types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes),
+                types::NodeGeom::with_overrides(taffy, &self.next_overrides),
                 &inner_reused,
                 self.departing_glides,
             );
@@ -686,6 +696,8 @@ impl Measurement<'_> {
             memo_reuse::restore_moved_nodes(
                 self.nodes,
                 &mut scratch,
+                types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes),
+                types::NodeGeom::with_overrides(taffy, &self.next_overrides),
                 &inner_reused,
                 self.departing_glides,
             );
@@ -714,6 +726,10 @@ impl Measurement<'_> {
             };
             rollback_after_partial_finish(
                 self.nodes,
+                self.prev_overrides,
+                self.exiting_boxes,
+                self.hidden_boxes,
+                &mut self.next_overrides,
                 self.departing_glides,
                 self.memo_reuse,
                 taffy,
@@ -737,13 +753,26 @@ impl Measurement<'_> {
             );
         }
 
-        place_spliced_subtree(taffy, self.nodes, self.tables, container_idx, end);
+        self.next_overrides = if self.prev_overrides.is_empty() {
+            HashMap::default()
+        } else {
+            let mut m = self.prev_overrides.clone();
+            for old in &scratch[1..] {
+                if old.geom_flags.has_local_override() { m.remove(&old.id); }
+            }
+            m
+        };
+        place_spliced_subtree(taffy, self.nodes, &mut self.next_overrides, container_idx, end);
         let bumped_reused_epoch = layout_in_place_interior_text(
             taffy,
             text,
             self.nodes,
             &scratch[1..],
             self.tables,
+            self.prev_overrides,
+            self.exiting_boxes,
+            self.hidden_boxes,
+            &mut self.next_overrides,
             self.departing_glides,
             start,
             end,
@@ -753,6 +782,10 @@ impl Measurement<'_> {
         if text.text_epoch() != text_epoch {
             rollback_after_partial_finish(
                 self.nodes,
+                self.prev_overrides,
+                self.exiting_boxes,
+                self.hidden_boxes,
+                &mut self.next_overrides,
                 self.departing_glides,
                 self.memo_reuse,
                 taffy,
@@ -768,12 +801,18 @@ impl Measurement<'_> {
         self.node_index
             .set_last_solve_meta(computed, bumped_reused_epoch);
 
-        let focus_ok = self.focused_controls_survived(plans, self.nodes);
-        let bounds_ok = rect_close(scratch[0].local, self.nodes[container_idx].local)
+        let (old_g, new_g) = (self.prev_geom(taffy), self.curr_geom(taffy));
+        let focus_ok = self.focused_controls_survived(plans, self.nodes, new_g);
+        let c_parent = scratch[0].parent().map(|p| &self.nodes[p]);
+        let bounds_ok = rect_close(old_g.local_with_parent(&scratch[0], c_parent), new_g.local(self.nodes, container_idx))
             && arr_close(scratch[0].target, self.nodes[container_idx].target);
         if !focus_ok || !bounds_ok {
             rollback_after_partial_finish(
                 self.nodes,
+                self.prev_overrides,
+                self.exiting_boxes,
+                self.hidden_boxes,
+                &mut self.next_overrides,
                 self.departing_glides,
                 self.memo_reuse,
                 taffy,
@@ -854,6 +893,10 @@ fn recycle_scratch(
 #[allow(clippy::too_many_arguments)]
 fn rollback_after_partial_finish(
     nodes: &mut [Node],
+    prev_overrides: &HashMap<NodeId, MRect>,
+    exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
+    hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
+    next_overrides: &mut HashMap<NodeId, MRect>,
     departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
     memo_reuse: &mut memo_reuse::MemoReuseCache,
     taffy: &mut LayoutEngine,
@@ -866,6 +909,14 @@ fn rollback_after_partial_finish(
 ) {
     mark_plans_dirty_to_root(taffy, nodes, plans, true);
     nodes[start..end].swap_with_slice(&mut scratch[1..]);
-    memo_reuse::restore_moved_nodes(nodes, &mut scratch, &inner_reused, departing_glides);
+    memo_reuse::restore_moved_nodes(
+        nodes,
+        &mut scratch,
+        types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes),
+        types::NodeGeom::with_overrides(taffy, next_overrides),
+        &inner_reused,
+        departing_glides,
+    );
+    next_overrides.clear();
     recycle_scratch(memo_reuse, scratch, pending, inner_reused);
 }

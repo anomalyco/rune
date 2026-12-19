@@ -44,15 +44,15 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(
             a.target, b.target,
             "{step}: node[{idx}] target ({})",
             a.path
         );
         assert_eq!(
-            memo_rt.tree.tables.node_inset(a),
-            fresh_rt.tree.tables.node_inset(b),
+            memo_rt.node_inset(a),
+            fresh_rt.node_inset(b),
             "{step}: node[{idx}] inset ({})",
             a.path
         );

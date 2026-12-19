@@ -74,6 +74,8 @@ impl types::TreeState {
         shrink_vec(&mut self.built_ids, 64);
         shrink_map(&mut self.path_ids, 64);
         shrink_map(&mut self.exit_slots, 16);
+        shrink_map(&mut self.local_overrides, 16);
+        shrink_map(&mut self.exiting_boxes, 16);
         shrink_vec(&mut self.aspect_snap, 16);
         self.exit_mask.rest(live);
         shrink_vec(&mut self.versioned_shape_nodes, 16);
@@ -223,12 +225,29 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn release_hidden(&mut self) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.drop_images();
+        let mut hidden_boxes = Vec::with_capacity(self.tree.nodes.len());
+        if !self.tree.nodes.is_empty() {
+            let geom = self.geom();
+            for (i, n) in self.tree.nodes.iter().enumerate() {
+                if !n.geom_flags.is_exiting() {
+                    let r = geom.local(&self.tree.nodes, i);
+                    let inset = geom.inset(n);
+                    hidden_boxes.push((n.id, rune_layout::BoxLayout { x: r.x, y: r.y, w: r.w, h: r.h, inset }));
+                }
+            }
+            hidden_boxes.sort_unstable_by_key(|&(id, _)| id.0);
+        }
         for node in &mut self.tree.nodes {
+            if !node.geom_flags.is_exiting() {
+                node.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HIDDEN_BOX);
+            }
             if node.has_text() {
                 node.set_text_layout(None);
                 node.set_text_epoch(0);
             }
         }
+        self.tree.hidden_boxes = hidden_boxes;
+        self.tree.local_overrides = HashMap::default();
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
         self.tree.nodes_changed();

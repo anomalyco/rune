@@ -538,10 +538,10 @@ fn finish_text_layout(n: &mut Node, layout: Option<TextLayout>, elided: Option<t
 }
 
 /// Lays `n`'s text out again at the width it was laid out at.
-#[doc(hidden)] pub fn lay_out_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, scale: f32) {
-    let ins = tables.node_inset(n);
-    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
-    lay_out_text_inner(text, n, tables, w, scale, false);
+#[doc(hidden)] pub fn lay_out_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, scale: f32) {
+    let ins = geom.inset(n);
+    let w = (geom.w(n) - ins[0] - ins[2]).max(0.0);
+    lay_out_text_inner(text, n, tables, geom, w, scale, false);
 }
 
 impl RuntimeCore {
@@ -571,7 +571,7 @@ impl RuntimeCore {
             {
                 let id = self.tree.nodes[i].id;
                 if self.motion.wrap_glides.remove(&id).is_some() {
-                    self.motion.reflow_widths.insert(id, tracks::ReflowState { width: self.tree.nodes[i].local.w, live: false });
+                    self.motion.reflow_widths.insert(id, tracks::ReflowState { width: self.tree.geom(&self.commit.layout).w(&self.tree.nodes[i]), live: false });
                     self.tree.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                     self.paint.record_moved([id]);
                     wrapped = true;
@@ -585,7 +585,7 @@ impl RuntimeCore {
             let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else { return false };
             let moving = scene.store().is_animating(id, prop::FRAME);
             if moving && let Some(f) = scene.get(id, prop::FRAME) {
-                let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.tables.node_inset(&tree.nodes[p]));
+                let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.geom(&commit.layout).inset(&tree.nodes[p]));
                 glide.sample(f, pad);
             }
             tree.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
@@ -603,35 +603,34 @@ impl RuntimeCore {
             }
             let moving = scene.store().is_animating(id, prop::FRAME);
             let frame = moving.then(|| scene.get(id, prop::FRAME)).flatten();
-            let w = frame.map_or(tree.nodes[i].local.w, |f| f.w);
+            let cur_local = tree.geom(&commit.layout).local(&tree.nodes, i);
+            let w = frame.map_or(cur_local.w, |f| f.w);
             if w != last.width || (!moving && last.live) {
+                let geom = types::NodeGeom::curr(&commit.layout, &tree.local_overrides, &tree.exiting_boxes, &tree.hidden_boxes);
                 let n = &mut tree.nodes[i];
                 if !moving && n.text_spec().is_some_and(|s| s.cold.live.is_none()) {
                     text_layout::release_non_paragraph_layout(n);
                 }
-                let ins = tree.tables.node_inset(n);
+                let ins = geom.inset(n);
                 let width = (w - ins[0] - ins[2]).max(0.0);
-                lay_out_text_inner(text, n, &tree.tables, width, scale, moving);
+                lay_out_text_inner(text, n, &tree.tables, geom, width, scale, moving);
                 n.epoch = crate::runtime::paint::state::next_epoch();
                 paint.record_moved([id]);
                 if tree.nodes[i].text_spec().is_some_and(text_layout::needs_inline_placement)
                     && commit.layout.mounted_node_index(id.0) == Some(i)
                 {
-                    let saved_local = tree.nodes[i].local;
-                    if let Some(f) = frame {
-                        tree.nodes[i].local.w = f.w;
-                        tree.nodes[i].local.h = f.h;
-                    }
+                    let saved = frame.map(|f| types::save_and_override_local(&mut tree.local_overrides, &mut tree.nodes[i], MRect::new(cur_local.x, cur_local.y, f.w, f.h)));
                     inline::place_inline_children_live(
                         &mut commit.layout,
                         text,
                         &mut tree.nodes[..present_len],
-                        &mut tree.tables,
+                        &tree.tables,
+                        &mut tree.local_overrides,
                         scene,
                         i,
                         scale,
                     );
-                    tree.nodes[i].local = saved_local;
+                    if let Some(s) = saved { types::restore_local_override(&mut tree.local_overrides, &mut tree.nodes[i], s); }
                     inline_placed = true;
                 }
                 *last = tracks::ReflowState { width: w, live: moving };
@@ -648,20 +647,20 @@ impl RuntimeCore {
 
 /// Lays a wrapped, truncated, or line-clamped `live_text` node out at its existing content
 /// width without inserting per-tick layouts or elisions into the shared commit caches.
-#[doc(hidden)] pub fn lay_out_live_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, scale: f32) {
-    let ins = tables.node_inset(n);
-    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
-    lay_out_text_inner(text, n, tables, w, scale, true);
+#[doc(hidden)] pub fn lay_out_live_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, scale: f32) {
+    let ins = geom.inset(n);
+    let w = (geom.w(n) - ins[0] - ins[2]).max(0.0);
+    lay_out_text_inner(text, n, tables, geom, w, scale, true);
 }
 
 /// Lays `n`'s live text out at content width `w` without shared cache insertion.
-#[doc(hidden)] pub fn lay_out_live_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32) {
-    lay_out_text_inner(text, n, tables, w, scale, true);
+#[doc(hidden)] pub fn lay_out_live_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, w: f32, scale: f32) {
+    lay_out_text_inner(text, n, tables, geom, w, scale, true);
 }
 
 /// Lays `n`'s text out at its content width `w`.
-#[doc(hidden)] pub fn lay_out_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32) {
-    lay_out_text_inner(text, n, tables, w, scale, false);
+#[doc(hidden)] pub fn lay_out_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, w: f32, scale: f32) {
+    lay_out_text_inner(text, n, tables, geom, w, scale, false);
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -674,7 +673,7 @@ thread_local! {
     LAY_OUT_TEXT_CALLS.with(|c| c.replace(0))
 }
 
-fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32, live: bool) {
+fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, geom: types::NodeGeom<'_>, w: f32, scale: f32, live: bool) {
     #[cfg(any(test, feature = "test-helpers"))]
     LAY_OUT_TEXT_CALLS.with(|c| c.set(c.get() + 1));
     n.clear_tabular_layout();
@@ -720,8 +719,9 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
         } else {
             (text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec)), None)
         };
-        let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
-            .then(|| { let ins = tables.node_inset(n); (n.local.h - ins[1] - ins[3]).max(0.0) * scale });
+        let nh = geom.h(n);
+        let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && nh > 0.0)
+            .then(|| { let ins = geom.inset(n); (nh - ins[1] - ins[3]).max(0.0) * scale });
         let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(layout, cols, scale, Some(w * scale), col_h));
         return finish_text_layout(n, Some(TextLayout::Columns(col_layout)), elided, text.text_epoch());
     }

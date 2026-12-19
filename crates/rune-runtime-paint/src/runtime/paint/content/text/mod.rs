@@ -39,9 +39,10 @@ impl PaintContentTextCoreExt for RuntimeCore {
         let (node_id, color, tk, raster, zk, zr) = {
             let n = &self.tree.nodes[i];
             let color = text_tint(n, text_color, group, press_to, pressed);
+            let (nw, nh) = self.node_size(n);
             let (zk, zr) = match cover {
                 Some((k, c)) => (k, [r[0] + c[0] * s, r[1] + c[1] * s,
-                    r[0] + (c[0] + n.local.w * k) * s, r[1] + (c[1] + n.local.h * k) * s]),
+                    r[0] + (c[0] + nw * k) * s, r[1] + (c[1] + nh * k) * s]),
                 None => (sc, r),
             };
             let tk = if cover.is_some() { 1.0 } else { sc };
@@ -67,7 +68,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
                 return None;
             };
             let flow = laid.view();
-            let raw_ins = self.tree.tables.node_inset(n);
+            let raw_ins = self.node_inset(n);
             let ins = raw_ins.map(|v| v * zk * s);
             let zr = if cover.is_none() && n.input.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
                 [zr[0] + exact_off[0], zr[1] + exact_off[1], zr[2] + exact_off[0], zr[3] + exact_off[1]]
@@ -78,8 +79,8 @@ impl PaintContentTextCoreExt for RuntimeCore {
             let (y0, y1) = (zr[1] + ins[1], zr[3] - ins[3]);
             let height = text_height(spec, flow, s);
             let mut dx = 0.0;
-            if spec.wrap && n.in_flow() && n.input.is_none() && n.has_zero_inset() && cover.is_none()
-                && b.raw_size != [n.local.w, n.local.h]
+            if spec.wrap && n.in_flow() && n.input.is_none() && raw_ins.map(f32::to_bits) == [0u32; 4] && cover.is_none()
+                && b.raw_size != [nw, nh]
                 && let Some(p) = n.parent()
                 && self.tree.nodes[p].vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
                 && !self.motion.reflow_widths.contains_key(&node_id)
@@ -93,27 +94,27 @@ impl PaintContentTextCoreExt for RuntimeCore {
                     _ => 0.0,
                 };
                 let [w, h] = b.raw_size;
-                let dw = (n.local.w - w) * s;
+                let dw = (nw - w) * s;
                 dx = self.motion.wrap_glides.get(&node_id).and_then(|g| g.line_shift()).unwrap_or(-dw * anchor);
                 if snaps && dw != 0.0 && tk == 1.0 && scale_motion == ScaleMotion::Still {
                     // Follow the same exact sample as the width. The snapped box
                     // eases between two rounding corrections during reflow.
                     x0 = r_exact[0] + (b.rigid_shift[0] - b.rigid[0]);
                 }
-                if dw != 0.0 || h < n.local.h {
+                if dw != 0.0 || h < nh {
                     // Left, right and bottom clearance gained by landing,
                     // relative to the translated ink, in layout pixels.
                     // A rounded mask can carry the rectangular cut on a layer.
                     let clip = self.paint.inh_clip_of(&self.paint.inh_scratch[p]);
                     rtl_opening = flow.flow() == Flow::Rtl && dw + dx != 0.0;
-                    opening = Some(Opening { gain: [-dx, dw + dx, (n.local.h - h) * s], clip, words: Vec::new() });
+                    opening = Some(Opening { gain: [-dx, dw + dx, (nh - h) * s], clip, words: Vec::new() });
                 }
             }
             let line_x = |left: f32, right: f32, k: f32| {
                 // Resolve the measured origin before translating it. Wrapped RTL
                 // Start already follows the right edge in text_x_flow; passing
                 // the moving edge here would apply the width change twice.
-                let right = if opening.is_some() { left + n.local.w * s * k } else { right };
+                let right = if opening.is_some() { left + nw * s * k } else { right };
                 text_x_flow(spec, left, right, text_width(flow.full_width() * k), flow, k) + dx * k
             };
             let origin = [line_x(x0, x1, tk), text_y(spec, y0, y1, height * tk)];

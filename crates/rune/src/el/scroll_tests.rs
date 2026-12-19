@@ -80,7 +80,7 @@ fn scroll_anchor_and_no_scroll_anchor_override_each_other() {
     assert_eq!(std::mem::size_of::<ScrollEdges>(), 120);
     assert_eq!(std::mem::size_of::<crate::El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
     assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
@@ -185,7 +185,7 @@ fn overscroll_behavior_builders_and_invariants() {
 
     assert_eq!(std::mem::size_of::<crate::El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 
@@ -208,7 +208,7 @@ fn keyboard_dismiss_mode_defaults_to_none_and_updates_in_cold_storage() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<crate::El>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
     }
 }
 
@@ -268,7 +268,7 @@ fn always_bounce_bitmask_builders_equality_and_size_lock() {
     assert_eq!(std::mem::size_of::<ScrollEdges>(), 120);
     assert_eq!(std::mem::size_of::<crate::El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 120);
     assert!(std::mem::size_of::<crate::el::ElCold>() <= 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

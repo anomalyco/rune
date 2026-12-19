@@ -93,7 +93,7 @@ impl LayoutStore {
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    pub(super) fn mark_box_written(&mut self, idx: usize) {
+    pub(super) fn mark_new_box_written(&mut self, idx: usize) {
         if !self.boxes_clean_since_apply {
             return;
         }
@@ -102,19 +102,140 @@ impl LayoutStore {
             self.box_written_slots.resize(word + 1, 0);
         }
         let bit = 1u64 << (idx & 63);
-        if self.phase == CommitPhase::PartialFlattening
-            && word < self.partial.saved_box_written_len
-            && (self.box_written_slots[word] & bit) == 0
-        {
-            self.partial.box_written_undo.push((word, self.box_written_slots[word]));
+        if (self.box_written_slots[word] & bit) == 0 {
+            if self.phase == CommitPhase::PartialFlattening
+                && word < self.partial.saved_box_written_len
+            {
+                self.partial.box_written_undo.push((word, self.box_written_slots[word]));
+            }
+            self.box_written_slots[word] |= bit;
         }
-        self.box_written_slots[word] |= bit;
+    }
+
+    /// Marks `idx` written since the last `clear_box_written`, saving its prior `BoxLayout`
+    /// into `prev_boxes` on the first write so old-vs-new diffing can recover committed geometry.
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn mark_box_written(&mut self, idx: usize) {
+        if !self.boxes_clean_since_apply {
+            return;
+        }
+        let word = idx >> 6;
+        if word >= self.box_written_slots.len() {
+            self.box_written_slots.resize(word + 1, 0);
+        }
+        let bit = 1u64 << (idx & 63);
+        if (self.box_written_slots[word] & bit) == 0 {
+            if self.phase == CommitPhase::PartialFlattening
+                && word < self.partial.saved_box_written_len
+            {
+                self.partial.box_written_undo.push((word, self.box_written_slots[word]));
+            }
+            self.box_written_slots[word] |= bit;
+            if let Some(&old) = self.boxes.get(idx) {
+                let prev = self.prev_boxes.get_mut();
+                if prev.is_empty() {
+                    *self.prev_boxes_sorted.get_mut() = true;
+                } else if prev.last().is_some_and(|&(last_idx, _)| last_idx >= idx as u32) {
+                    *self.prev_boxes_sorted.get_mut() = false;
+                }
+                prev.push((idx as u32, old));
+            }
+        }
+    }
+
+    /// Snapshots a retiring slot's pre-commit `BoxLayout` keyed by `key` before clearing it.
+    pub(super) fn record_retired_slot(&mut self, key: u64, slot_id: u32) {
+        if !self.boxes_clean_since_apply {
+            return;
+        }
+        let prev = self.prev_box_layout(SlotId(slot_id));
+        self.mark_box_written(slot_id as usize);
+        if key != 0 {
+            let retired = self.retired_boxes.get_mut();
+            if retired.is_empty() {
+                *self.retired_boxes_sorted.get_mut() = true;
+            } else if retired.last().is_some_and(|&(last_key, _)| last_key >= key) {
+                *self.retired_boxes_sorted.get_mut() = false;
+            }
+            retired.push((key, prev));
+        }
     }
 
     #[inline]
     pub fn clear_box_written(&mut self) {
         self.box_written_slots.fill(0);
         self.boxes_clean_since_apply = true;
+        self.prev_boxes.get_mut().clear();
+        *self.prev_boxes_sorted.get_mut() = true;
+        self.retired_boxes.get_mut().clear();
+        *self.retired_boxes_sorted.get_mut() = true;
+    }
+
+    /// Restores every slot overwritten since the last `clear_box_written` back to its saved
+    /// pre-commit `BoxLayout` and resets the dirty bitset (used for in-place reflow rollback).
+    pub fn restore_prev_boxes(&mut self) {
+        let prev = self.prev_boxes.get_mut();
+        for &(idx, old_box) in prev.iter() {
+            if let Some(slot) = self.boxes.get_mut(idx as usize) {
+                *slot = old_box;
+            }
+        }
+        self.clear_box_written();
+    }
+
+    #[inline]
+    pub fn prev_box_layout(&self, slot: SlotId) -> BoxLayout {
+        let idx = slot.0 as usize;
+        if !self.boxes_clean_since_apply || !self.is_box_written(slot) {
+            return self.boxes.get(idx).copied().unwrap_or(BoxLayout::ZERO);
+        }
+        let prev = self.prev_boxes.borrow();
+        if prev.is_empty() {
+            return BoxLayout::ZERO;
+        }
+        let target = slot.0;
+        if self.prev_boxes_sorted.get() {
+            return prev
+                .binary_search_by_key(&target, |&(k, _)| k)
+                .map_or(BoxLayout::ZERO, |i| prev[i].1);
+        }
+        if prev.len() <= 16 || self.phase == CommitPhase::PartialFlattening {
+            return prev.iter().find(|&&(k, _)| k == target).map_or(BoxLayout::ZERO, |&(_, b)| b);
+        }
+        drop(prev);
+        let mut prev = self.prev_boxes.borrow_mut();
+        prev.sort_unstable_by_key(|&(k, _)| k);
+        self.prev_boxes_sorted.set(true);
+        prev.binary_search_by_key(&target, |&(k, _)| k)
+            .map_or(BoxLayout::ZERO, |i| prev[i].1)
+    }
+
+    #[inline]
+    pub fn retired_box(&self, key: u64) -> Option<BoxLayout> {
+        if key == 0 {
+            return None;
+        }
+        let retired = self.retired_boxes.borrow();
+        if retired.is_empty() {
+            return None;
+        }
+        if self.retired_boxes_sorted.get() {
+            return retired.binary_search_by_key(&key, |&(k, _)| k).ok().map(|i| retired[i].1);
+        }
+        if retired.len() <= 16 || self.phase == CommitPhase::PartialFlattening {
+            return retired.iter().find(|&&(k, _)| k == key).map(|&(_, b)| b);
+        }
+        drop(retired);
+        let mut retired = self.retired_boxes.borrow_mut();
+        retired.sort_by_key(|&(k, _)| k);
+        retired.dedup_by_key(|(k, _)| *k);
+        self.retired_boxes_sorted.set(true);
+        retired.binary_search_by_key(&key, |&(k, _)| k).ok().map(|i| retired[i].1)
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn try_box_layout(&self, id: SlotId) -> BoxLayout {
+        self.boxes.get(id.0 as usize).copied().unwrap_or(BoxLayout::ZERO)
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -140,19 +261,27 @@ impl LayoutStore {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn clear_box_layout(&mut self, idx: usize) {
+        self.mark_box_written(idx);
         self.boxes[idx] = BoxLayout::ZERO;
         if !self.uniform_grids.is_empty() {
             self.uniform_grids.remove(&(idx as u64));
         }
-        self.mark_box_written(idx);
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_box_layout(&mut self, idx: usize, l: &Layout) {
         let next = BoxLayout::from_layout(l);
         if !self.boxes[idx].bit_eq(&next) {
-            self.boxes[idx] = next;
             self.mark_box_written(idx);
+            self.boxes[idx] = next;
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn set_box_x(&mut self, idx: usize, next_x: f32) {
+        if self.boxes[idx].x.to_bits() != next_x.to_bits() {
+            self.mark_box_written(idx);
+            self.boxes[idx].x = next_x;
         }
     }
 

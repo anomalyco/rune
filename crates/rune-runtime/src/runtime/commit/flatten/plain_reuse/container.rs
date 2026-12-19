@@ -111,7 +111,6 @@ fn begin_plain_container_body<'e>(
         cold: types::NodeColdSlot::default(),
         vis: Visual::default(),
         target: [0.0; 4],
-        local: MRect::ZERO,
         taffy: old_taffy,
         epoch: 0,
         flags: node_flags,
@@ -120,7 +119,7 @@ fn begin_plain_container_body<'e>(
         vis_flags,
         hover_within_idx: matched.hw_idx,
         motion_idx: old_motion_idx,
-        inset_idx: types::NodeTables::ZERO_INSET,
+        geom_flags: types::NodeGeomFlags::ZERO,
         layout_flags: old_layout_flags,
         lang_idx: matched.lang_idx,
     });

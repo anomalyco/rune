@@ -315,7 +315,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             t = t.max(elapsed);
         }
         let step_dt = (t - self.t) as f32;
-        self.paint.slide_poses(&self.tree.nodes, &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, rewind_active, t)?;
+        self.paint.slide_poses(&self.tree.nodes, self.tree.geom(&self.commit.layout), &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, rewind_active, t)?;
         let mut seq_vals = self
             .paint
             .keep
@@ -402,7 +402,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             self.paint.keep.or_insert().cycles.seq_vals_scratch = seq_vals;
         }
         self.apply_rotations(&turns, patched);
-        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, patched, false);
+        self.paint.apply_slides(&self.tree.nodes, self.tree.geom(&self.commit.layout), &self.scene, &mut self.instances, patched, false);
         let icon_wake = if has_icons { self.sample_icon_slots(patched) } else { None };
         self.apply_opacity_plan(&opacity_plan, &offset_plan, wall, patched);
         self.scroll.scroll_motion_frame = if scroll_steps.is_empty() { 0 } else {

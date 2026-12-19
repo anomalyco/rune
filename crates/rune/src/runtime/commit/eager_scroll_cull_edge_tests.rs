@@ -310,7 +310,7 @@ fn scoped_key_path_scroll_into_view_materializes_only_target_row() {
         !read_title.deferred_offscreen(),
         "cx.layout(\"row-180/title\") must pin row-180"
     );
-    assert!(read_title.local.w > 0.0 && read_title.local.h > 0.0);
+    let (rw, rh) = culled.node_size(read_title); assert!(rw > 0.0 && rh > 0.0);
 
     // Reveal `"row-0/title"` while row 250 is far offscreen: only row-0 matches, NOT row-250!
     culled.update(|_, tx| {

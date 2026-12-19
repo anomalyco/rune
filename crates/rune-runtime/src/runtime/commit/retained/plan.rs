@@ -206,7 +206,7 @@ impl SplicePlan {
 }
 
 impl Measurement<'_> {
-    pub(super) fn focused_controls_survived(&self, plans: &[SplicePlan], nodes: &[Node]) -> bool {
+    pub(super) fn focused_controls_survived(&self, plans: &[SplicePlan], nodes: &[Node], geom: types::NodeGeom<'_>) -> bool {
         plans.iter().all(|plan| {
             let Some(expected) = plan.expected_focused_control.as_ref() else {
                 return true;
@@ -220,7 +220,7 @@ impl Measurement<'_> {
             n.id == expected.id
                 && n.path.as_str() == expected.path.as_str()
                 && input::focus::node_takes_focus(n, self.defaults.web_focus)
-                && input::focus::node_sized(nodes, idx)
+                && input::focus::node_sized(nodes, geom, idx)
                 && input::focus::node_visible(nodes, idx)
                 && !input::focus::ancestor_disabled(nodes, idx)
                 && !in_focus_follows_group(nodes, idx, self.defaults.web_focus)
@@ -372,7 +372,7 @@ impl Measurement<'_> {
                     || n.id == NodeId(0)
                     || !has_explicit_key_chain(self.nodes, old_idx, idx)
                     || !focused_control_node_eligible(n, self.defaults.web_focus)
-                    || !input::focus::node_sized(self.nodes, idx)
+                    || !input::focus::node_sized(self.nodes, self.prev_geom(self.layout), idx)
                     || !input::focus::node_visible(self.nodes, idx)
                     || input::focus::ancestor_disabled(self.nodes, idx)
                     || in_focus_follows_group(self.nodes, idx, self.defaults.web_focus)

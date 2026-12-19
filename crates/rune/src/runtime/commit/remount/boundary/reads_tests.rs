@@ -48,7 +48,7 @@ fn changed_width_falls_back_and_updates_the_subscriber() {
 
     let width = |rt: &Runtime<()>, key: &str| {
         let nodes = &rt.core().tree.nodes;
-        nodes[key_index::scan_first(nodes, key).unwrap()].local.w
+        rt.core().node_local(key_index::scan_first(nodes, key).unwrap()).w
     };
     let initial = width(&candidate, "rows");
     let before = candidate.stats.remount_cross_boundary_reasons.layout_read;
@@ -102,12 +102,14 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
         );
     }
 
-    let width = nodes[list].local.w;
+    let base_geom = rt.geom();
+    let base_rect = base_geom.local(&nodes, list);
+    let width = base_rect.w;
     // The view observes width alone. Its previously seen height need not match.
     seen.insert("rows".into(), Some([0.0, 0.0, width, 1.0]));
     let proof = validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap();
     assert_eq!(
-        proof.check_list_projections(&nodes, &[list], &reads, &seen),
+        proof.check_list_projections(&nodes, base_geom, &[list], &reads, &seen),
         Ok(())
     );
     // A second projection shares the selector but still observes a changed height.
@@ -119,18 +121,24 @@ fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
     );
     let both = validate_layout_reads(&nodes, &both_reads, &seen, vp, nodes.len(), &[list]).unwrap();
     assert_eq!(
-        both.check_list_projections(&nodes, &[list], &both_reads, &seen),
+        both.check_list_projections(&nodes, base_geom, &[list], &both_reads, &seen),
         Err(LAYOUT_READ)
     );
-    nodes[list].local.w += 1.0;
+    let mut wide_ov = crate::runtime::HashMap::default();
+    let saved_ov = crate::runtime::types::save_and_override_local(
+        &mut wide_ov,
+        &mut nodes[list],
+        crate::runtime::MRect::new(base_rect.x, base_rect.y, width + 1.0, base_rect.h),
+    );
+    let wide_geom = crate::runtime::types::NodeGeom::with_overrides(&rt.commit.layout, &wide_ov);
     assert_eq!(
-        proof.check_list_projections(&nodes, &[list], &reads, &seen),
+        proof.check_list_projections(&nodes, wide_geom, &[list], &reads, &seen),
         Err(LAYOUT_READ)
     );
-    nodes[list].local.w = width;
+    crate::runtime::types::restore_local_override(&mut wide_ov, &mut nodes[list], saved_ov);
     nodes[vp].key = nodes[list].key.clone();
     assert_eq!(
-        proof.check_list_projections(&nodes, &[list], &reads, &seen),
+        proof.check_list_projections(&nodes, base_geom, &[list], &reads, &seen),
         Err(SHADOW_CHECK)
     );
 }

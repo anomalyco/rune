@@ -331,14 +331,14 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
         .nodes
         .iter()
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("e-")))
-        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), ert.node_local_of(n)))
         .collect();
     let fresh_rows: Vec<_> = fresh_ert
         .tree
         .nodes
         .iter()
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("e-")))
-        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), fresh_ert.node_local_of(n)))
         .collect();
     assert!(resized_rows.len() > 10, "resized viewport must mount > 10 rows");
     assert_eq!(resized_rows, fresh_rows, "single-list resize must match freshly mounted rows & rects");
@@ -401,7 +401,7 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
         .nodes
         .iter()
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
-        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), rt.node_local_of(n)))
         .collect();
     while rt.frame(1.0 / 60.0) || rt.wake_deadline().is_some() {}
 
@@ -414,14 +414,14 @@ fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
         .nodes
         .iter()
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
-        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), rt.node_local_of(n)))
         .collect();
     let fresh_rows: Vec<_> = fresh
         .tree
         .nodes
         .iter()
         .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
-        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), fresh.node_local_of(n)))
         .collect();
     assert_eq!(
         immediate_rows, fresh_rows,

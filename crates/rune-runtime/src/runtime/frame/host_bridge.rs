@@ -338,7 +338,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
-        self.tree.trace_goals()
+        self.tree.trace_goals(&self.commit.layout)
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

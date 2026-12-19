@@ -266,6 +266,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn slide_anchor(
         &mut self,
         _nodes: &[Node],
+        _geom: types::NodeGeom<'_>,
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
         _s: f32,
@@ -282,6 +283,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn note_slide(
         &mut self,
         _nodes: &[Node],
+        _geom: types::NodeGeom<'_>,
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
         _instances_len: usize,
@@ -360,8 +362,8 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn slide_glides(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _reduced_motion: bool, _i: usize) -> bool;
     fn slide_pair(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _i: usize) -> bool;
     fn slide_counter_parent(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _i: usize) -> Option<usize>;
-    fn slide_anchor(&mut self, _nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
-    fn note_slide(&mut self, _nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
+    fn slide_anchor(&mut self, _nodes: &[Node], _geom: types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
+    fn note_slide(&mut self, _nodes: &[Node], _geom: types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
     fn marquee_snaps(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
     fn note_marquee(&mut self, _nodes: &[Node], _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
 }

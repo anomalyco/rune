@@ -181,8 +181,7 @@ use super::*;
                 old_p.map(|p| new_start + (p - flat.start))
             });
             n.target = [0.0; 4];
-            n.local = MRect::ZERO;
-            n.clear_inset();
+            n.geom_flags = types::NodeGeomFlags::ZERO;
             n
         } else {
             let old = &ctx.old_nodes[old_idx];

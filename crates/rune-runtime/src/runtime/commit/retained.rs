@@ -100,7 +100,7 @@ impl Measurement<'_> {
         if dirty_plans {
             mark_plans_dirty_to_root(&mut taffy, &nodes, plans, true);
         }
-        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
+        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&taffy, &self.next_overrides), &reused, self.departing_glides);
         self.node_index.rebuild(self.nodes.len());
         for (i, n) in self.nodes.iter().enumerate() {
             self.node_index.insert(n.id, i);
@@ -443,6 +443,7 @@ impl Measurement<'_> {
             if let Some(ready) = in_place_ready {
                 (taffy, Vec::new(), ready.pending, ready.reused, Vec::new(), false, Some(ready.patch))
             } else {
+        self.next_overrides = if self.prev_overrides.is_empty() { HashMap::default() } else { let mut m = self.prev_overrides.clone(); for plan in &plans { for old in &self.nodes[plan.old_idx..plan.subtree_end] { if old.geom_flags.has_local_override() { m.remove(&old.id); } } } m };
         let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
         on_spine.resize(old_len, false);
@@ -547,6 +548,7 @@ impl Measurement<'_> {
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
                     tables: &mut *self.tables,
+                    prev_overrides: Some(self.prev_overrides),
                     foreground: self.defaults.foreground,
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: false,
@@ -763,7 +765,7 @@ impl Measurement<'_> {
                     }
                     let j = anchor::anchor_index(&nodes, ni, a);
                     let b = anchor::boundary_index(&nodes, ni);
-                    self.above_placement_and_fit_unchanged(&nodes, ni, a, j, b)
+                    self.above_placement_and_fit_unchanged(&nodes, self.curr_geom(&taffy), ni, a, j, b)
                 });
         }
         #[cfg(debug_assertions)]
@@ -794,10 +796,10 @@ impl Measurement<'_> {
             };
             return self.rollback_splice(taffy, nodes, &plans, pending, reused, true, reason);
         } else {
+            self.next_overrides.clear();
             for n in &mut nodes {
                 n.target = [0.0; 4];
-                n.local = MRect::ZERO;
-                n.clear_inset();
+                n.geom_flags = types::NodeGeomFlags::ZERO;
             }
             mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, can_subtree);
             if text.text_epoch() != text_epoch {
@@ -812,28 +814,29 @@ impl Measurement<'_> {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
 
-        let focus_fallback = (!self.focused_controls_survived(&plans, &nodes))
+        let focus_fallback = (!self.focused_controls_survived(&plans, &nodes, self.curr_geom(&layout)))
             .then_some(RetainedFallbackReason::FocusOrIme);
         let mut bounds_ok = focus_fallback.is_none()
             && (!too_many_siblings
                 || plans
                     .iter()
                     .all(|p| has_definite_size(layout.style(nodes[p.new_idx].taffy))));
+        let (old_g, new_g) = (self.prev_geom(&layout), self.curr_geom(&layout));
         if bounds_ok {
             bounds_ok = plans.iter().all(|p| {
-                rect_close(self.nodes[p.old_idx].local, nodes[p.new_idx].local)
+                rect_close(old_g.local(self.nodes, p.old_idx), new_g.local(&nodes, p.new_idx))
                     && arr_close(self.nodes[p.old_idx].target, nodes[p.new_idx].target)
             });
         }
         if bounds_ok {
             bounds_ok = spine_nodes.iter().all(|&(oi, ni)| {
-                rect_close(self.nodes[oi].local, nodes[ni].local)
+                rect_close(old_g.local(self.nodes, oi), new_g.local(&nodes, ni))
                     && arr_close(self.nodes[oi].target, nodes[ni].target)
             });
         }
         if bounds_ok {
             bounds_ok = spine_siblings.iter().all(|&(oi, ni)| {
-                rect_close(self.nodes[oi].local, nodes[ni].local)
+                rect_close(old_g.local(self.nodes, oi), new_g.local(&nodes, ni))
                     && arr_close(self.nodes[oi].target, nodes[ni].target)
             });
         }
@@ -843,8 +846,8 @@ impl Measurement<'_> {
         {
             let in_dirty = |p: &str| plans.iter().any(|plan| path_eq_or_under(p, &plan.path));
             let dirty_retry = any_dirty_virtual
-                && self.measure_virtuals_matching(&nodes, tx.commit.pins_bottom(), Some(tx), in_dirty);
-            if dirty_retry || self.windows_move_excluding(&nodes, in_dirty) {
+                && self.measure_virtuals_matching(&nodes, &layout, tx.commit.pins_bottom(), Some(tx), in_dirty);
+            if dirty_retry || self.windows_move_excluding(&nodes, &layout, in_dirty) {
                 bounds_ok = false;
             }
         }
@@ -881,7 +884,7 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Retained,
             layout,
             owns_layout: true,
-            nodes,
+            nodes, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,

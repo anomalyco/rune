@@ -577,29 +577,21 @@ fn subtree_has_escaping_fixed(
 #[doc(hidden)] pub fn place_subtree(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
-    tables: &mut types::NodeTables,
+    overrides: &mut HashMap<NodeId, MRect>,
     start: usize,
     end: usize,
 ) {
     for i in (start + 1)..end {
         let mut l = taffy.box_layout(nodes[i].taffy);
-        if let Some(p) = nodes[i]
+        let rtl_parent = nodes[i]
             .parent()
-            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
-        {
-            l.x = nodes[p].local.w - l.x - l.w;
+            .is_some_and(|p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing);
+        if rtl_parent && let Some(p) = nodes[i].parent() {
+            l.x = types::NodeGeom::with_overrides(taffy, overrides).w(&nodes[p]) - l.x - l.w;
         }
-        if nodes[i].flow() == Flow::Rtl {
-            l.inset.swap(0, 2);
-        }
-        nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-        let (px, py) = nodes[i]
-            .parent()
-            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-        let x = px + l.x;
-        let y = py + l.y;
-        nodes[i].target = [x, y, x + l.w, y + l.h];
-        tables.set_node_inset(&mut nodes[i], l.inset);
+        types::set_placed_geom(overrides, &mut nodes[i], rtl_parent);
+        let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+        nodes[i].target = [px + l.x, py + l.y, px + l.x + l.w, py + l.y + l.h];
     }
 }
 
@@ -675,6 +667,7 @@ fn subtree_has_escaping_fixed(
 #[doc(hidden)] pub fn snap_reflow_chain(
     taffy: &LayoutEngine,
     nodes: &[Node],
+    geom: types::NodeGeom<'_>,
     node_index: &NodeIndex,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     scene: &mut Scene,
@@ -689,7 +682,7 @@ fn subtree_has_escaping_fixed(
         if n.has_live_rect() || !scene.store().is_animating(n.id, prop::FRAME) {
             return;
         }
-        let mut r = n.local;
+        let mut r = geom.local(nodes, idx);
         if !virtuals.is_empty()
             && let Some(p) = n.parent()
             && let Some(v) = virtuals.get(nodes[p].path.as_str())

@@ -39,7 +39,7 @@ impl RuntimeCore {
     /// The document's height in points: the root's laid-out height.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub fn page_height(&self) -> f32 {
-        self.tree.nodes.first().map_or(self.viewport.1, |root| root.local.h.max(0.0))
+        self.tree.nodes.first().map_or(self.viewport.1, |root| self.node_h(root).max(0.0))
     }
 
     /// The band's size in points: the canvas covers `band` points of the document, of which

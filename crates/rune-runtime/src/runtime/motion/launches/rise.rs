@@ -34,7 +34,7 @@ const MAX_DELAY: f32 = 96.0;
 
 impl Rise {
     #[doc(hidden)] pub fn new(
-        top: f32, across: f32, below: f32, clearance: f32, nodes: &[Node], i: usize,
+        top: f32, across: f32, below: f32, clearance: f32, nodes: &[Node], geom: types::NodeGeom<'_>, i: usize,
     ) -> Option<Self> {
         if !(clearance > 0.0 && clearance.is_finite()) { return None; }
         // Leave the vertical leg alone. Give a long return more time to bring
@@ -48,7 +48,7 @@ impl Rise {
         let viewport = vertical_viewport(nodes, i);
         // When returning a whole viewport, keep the opening leg upright
         // until it clears anything floating over the bottom edge.
-        if viewport.is_some_and(|v| below + clearance > nodes[v].local.h) {
+        if viewport.is_some_and(|v| below + clearance > geom.h(&nodes[v])) {
             delay = delay.max(3.0);
         }
         if across < -1.0 && let Some(key) = nodes[i].key.as_deref()

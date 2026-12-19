@@ -391,7 +391,7 @@ impl RuntimeCore {
             let (a, b) = (a.min(len), b.min(len));
             if a >= b { return; }
             let [x, y, w, h] = self.laid_out(nodes, j);
-            let tf = super::selection::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, [x, y, x + w, y + h], 1.0);
+            let tf = super::selection::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, [x, y, x + w, y + h], 1.0);
             pt.for_each_range_box(a, b, |r| out.push(tf.rect_xywh(r)));
             return;
         }
@@ -403,7 +403,7 @@ impl RuntimeCore {
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
         let [x, y, w, h] = self.laid_out(nodes, j);
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, [x, y, x + w, y + h], s, 1.0);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, [x, y, x + w, y + h], s, 1.0);
         for (bb, _) in flow.range_boxes(a, b, true) {
             let (x0, y0) = (ox + bb.x0 / s, oy + bb.y0 / s);
             out.push([x0, y0, (bb.x1 - bb.x0) / s, (bb.y1 - bb.y0) / s]);

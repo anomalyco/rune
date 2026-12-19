@@ -379,7 +379,7 @@ impl RuntimeCore {
             self.live_named(scope, key)
                 .map(|i| {
                     let y0 = self.tree.nodes[i].target[1];
-                    (i, false, if center { y0 + self.tree.nodes[i].local.h * 0.5 } else { y0 })
+                    (i, false, if center { y0 + self.node_h(&self.tree.nodes[i]) * 0.5 } else { y0 })
                 })
                 .or_else(|| {
                     let (i, [_, y0, _, y1]) = if center {
@@ -400,7 +400,7 @@ impl RuntimeCore {
                 let (n, vn) = (&self.tree.nodes[i], &self.tree.nodes[v]);
                 let start = match vn.flow() {
                     crate::el::Flow::Ltr => n.target[0] - vn.target[0],
-                    crate::el::Flow::Rtl => vn.target[2] - (n.target[0] + n.local.w),
+                    crate::el::Flow::Rtl => vn.target[2] - (n.target[0] + self.node_w(n)),
                 };
                 return Some((v, true, (f64::from(start) - at).max(0.0)));
             }

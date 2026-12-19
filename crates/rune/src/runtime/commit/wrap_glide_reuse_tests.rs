@@ -140,7 +140,7 @@ fn wrap_glide_memo_keeps_moved_spans_clean_fast_path_and_width_promotion_parity(
     moved_node.set_text_layout(None);
     let mut new_nodes = vec![moved_node];
     let spans = [ReusedSpan { new_start: 0, old_start: idx, len: 1, same_path: true, moved: true }];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &spans, &mut departing);
+    restore_moved_nodes(&mut old_nodes, &mut new_nodes, rt.geom(), rt.geom(), &spans, &mut departing);
     assert!(departing.is_empty(), "restore_moved_nodes must clear departing_glides");
     let restored = old_nodes[idx].glide_layout().expect("restored node keeps original glide_layout");
     assert!(std::rc::Rc::ptr_eq(restored, &orig_layout));

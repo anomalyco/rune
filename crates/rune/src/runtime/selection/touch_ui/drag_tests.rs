@@ -6,7 +6,7 @@ fn display_cell_left<S: 'static>(rt: &Runtime<S>, key: &str, display_byte: usize
     let i = c.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
     let n = &c.tree.nodes[i];
     let (spec, flow, s) = (n.text_spec().unwrap(), n.text_layout().unwrap().view(), c.env.scale);
-    let [mut ox, _] = links::origin(c.tree.tables.node_inset(n), spec, flow, c.drawn_box(i), s, 1.0);
+    let [mut ox, _] = links::origin(c.node_inset(n), spec, flow, c.drawn_box(i), s, 1.0);
     if n.input.as_deref().is_some_and(|inp| inp.single_line) {
         ox -= c.edit.single_line_scroll(&n.path);
     }

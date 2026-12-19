@@ -138,42 +138,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn has_table_overflow(&self) -> bool {
         self.motion_idx == NodeTables::OVERFLOW
             || self.hover_within_idx == NodeTables::OVERFLOW
-            || self.inset_idx == NodeTables::OVERFLOW
             || self.lang_idx == NodeTables::OVERFLOW
-    }
-    #[inline(always)] #[doc(hidden)] pub const fn has_zero_inset(&self) -> bool {
-        self.inset_idx == NodeTables::ZERO_INSET
-    }
-    #[inline] #[doc(hidden)] pub fn clear_inset(&mut self) {
-        if self.inset_idx == NodeTables::OVERFLOW
-            && let Some(r) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-        {
-            r.inset_overflow = None;
-        }
-        self.inset_idx = NodeTables::ZERO_INSET;
-    }
-    #[inline] #[doc(hidden)] pub fn copy_inset_from(&mut self, other: &Self) {
-        if other.inset_idx == NodeTables::OVERFLOW {
-            let val = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow);
-            self.cold_mut().rare_mut().inset_overflow = val;
-        } else if self.inset_idx == NodeTables::OVERFLOW
-            && let Some(r) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-        {
-            r.inset_overflow = None;
-        }
-        self.inset_idx = other.inset_idx;
-    }
-    #[inline] #[doc(hidden)] pub fn same_inset_bits(&self, other: &Self) -> bool {
-        if self.inset_idx != other.inset_idx {
-            return false;
-        }
-        if self.inset_idx == NodeTables::OVERFLOW {
-            let a = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow).unwrap_or([0.0; 4]);
-            let b = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow).unwrap_or([0.0; 4]);
-            a.map(f32::to_bits) == b.map(f32::to_bits)
-        } else {
-            true
-        }
     }
     #[inline] #[doc(hidden)] pub fn same_motion(&self, other: &Self) -> bool {
         if self.motion_idx != other.motion_idx {
@@ -278,7 +243,6 @@ impl Node {
             cold: NodeColdSlot::NONE,
             vis: Visual::default(),
             target: old.target,
-            local: old.local,
             taffy: old.taffy,
             epoch: old.epoch,
             flags: NodeFlags::moved_stub(old.flags),
@@ -287,7 +251,7 @@ impl Node {
             vis_flags: crate::el::VisualFlags::default(),
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
             motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
-            inset_idx: if old.inset_idx == NodeTables::OVERFLOW { NodeTables::ZERO_INSET } else { old.inset_idx },
+            geom_flags: old.geom_flags,
             layout_flags: old.layout_flags,
             lang_idx: NodeTables::NO_LANG,
         }

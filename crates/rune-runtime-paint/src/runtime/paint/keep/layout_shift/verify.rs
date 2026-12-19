@@ -93,7 +93,7 @@ use super::*;
         let mut exp_cold = old_h.cold.checked_sub(1).map_or(InhCold::DEFAULT, |c| k.inh_cold[c as usize]);
         if has_hover || sp.group_rect_moved {
             exp_cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                shift_group_rect(rt.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], [n.local.w, n.local.h], rt.paint.row_h_at(idx), s, exp_cold.group_hidden.then_some(ent_gr))
+                shift_group_rect(rt.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], { let (w, h) = rt.node_size(n); [w, h] }, rt.paint.row_h_at(idx), s, exp_cold.group_hidden.then_some(ent_gr))
             } else { ent_gr };
         }
         if sp.fade_origin_changed { (exp_cold.fade_origin, exp_cold.paint_fade_origin) = (sp.outer_fade_origin, sp.outer_paint_fade_origin); }

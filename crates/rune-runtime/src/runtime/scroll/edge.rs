@@ -135,7 +135,7 @@ impl RuntimeCore {
             return f;
         }
         if let Some([inset, _]) = n.vis.growth_card {
-            let hidden = n.local.h * k - (r[3] - r[1]);
+            let hidden = self.node_h(n) * k - (r[3] - r[1]);
             // Independently rounded resting edges can lose a pixel. Keep
             // that last pixel of fade only at the enclosing fold's edge.
             let at_edge = || n.parent()
@@ -258,7 +258,7 @@ impl RuntimeCore {
         let height = if row_h >= 0.0 { row_h } else { p.rect.h };
         let shift = sticky::shift(crate::el::StickyEdge::Top, inset, [top, top + height, left, left + p.rect.w], frame);
         let (band, hidden) = (frame[0] + inset, frame[0] + inset - top);
-        let pad_bottom = if self.tree.nodes[section].virtual_list() { 0.0 } else { self.tree.tables.node_inset(&self.tree.nodes[section])[3] };
+        let pad_bottom = if self.tree.nodes[section].virtual_list() { 0.0 } else { self.node_inset(&self.tree.nodes[section])[3] };
         let next_top = frame[3] + pad_bottom;
         if shift <= 0.0 { return; }
         let pushed = next_top - band < height;

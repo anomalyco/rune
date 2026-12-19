@@ -14,9 +14,9 @@ impl RuntimeCore {
     ) -> f32 {
         let n = &self.tree.nodes[viewport_idx];
         match basis {
-            crate::el::FarFromBottomBasis::Viewport => min.max(n.local.h),
+            crate::el::FarFromBottomBasis::Viewport => min.max(self.node_h(n)),
             crate::el::FarFromBottomBasis::Frame(k) => {
-                let mut tall = n.local.h;
+                let mut tall = self.node_h(n);
                 let mut cur = viewport_idx;
                 let mut limit = self.tree.nodes.len();
                 while limit > 0 {
@@ -25,7 +25,7 @@ impl RuntimeCore {
                         .or_else(|| self.tree.nodes[cur].parent());
                     let Some(p) = next else { break };
                     if self.tree.nodes[p].key.as_deref() == Some(k.as_ref()) {
-                        tall = self.tree.nodes[p].local.h;
+                        tall = self.node_h(&self.tree.nodes[p]);
                         break;
                     }
                     cur = p;

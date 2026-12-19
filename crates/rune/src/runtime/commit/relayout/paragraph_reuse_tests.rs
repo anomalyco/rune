@@ -166,9 +166,12 @@ fn height_only_and_fixed_width_relayout_preserves_by_line_epoch_and_paint_keep()
     let mut moved_p = Node::take_moved(&mut old_nodes[pi]);
     let mut moved_s = Node::take_moved(&mut old_nodes[si]);
     let mut moved_x = Node::take_moved(&mut old_nodes[xi]);
-    moved_p.local.w += 40.0;
-    moved_s.local.w += 40.0;
-    moved_x.local.w += 40.0;
+    let old_geom = rb.core().geom();
+    let mut new_ov = crate::runtime::HashMap::default();
+    for (m, orig_i) in [(&mut moved_p, pi), (&mut moved_s, si), (&mut moved_x, xi)] {
+        let r = rb.core().node_local(orig_i);
+        crate::runtime::types::set_local_override(&mut new_ov, m, crate::runtime::MRect::new(r.x, r.y, r.w + 40.0, r.h));
+    }
     moved_x.set_text_layout(Some(TextLayout::Paragraphs(saved_pl.clone())));
     let mut new_nodes = vec![moved_p, moved_s, moved_x];
     let spans = [
@@ -176,7 +179,8 @@ fn height_only_and_fixed_width_relayout_preserves_by_line_epoch_and_paint_keep()
         ReusedSpan { new_start: 1, old_start: si, len: 1, same_path: true, moved: true },
         ReusedSpan { new_start: 2, old_start: xi, len: 1, same_path: true, moved: true },
     ];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &spans, &mut Default::default());
+    let new_geom = crate::runtime::types::NodeGeom::with_overrides(&rb.core().commit.layout, &new_ov);
+    restore_moved_nodes(&mut old_nodes, &mut new_nodes, old_geom, new_geom, &spans, &mut Default::default());
     assert!(matches!(
         old_nodes[pi].text_layout(),
         Some(TextLayout::Paragraphs(p)) if p.id() == saved_pl.id()

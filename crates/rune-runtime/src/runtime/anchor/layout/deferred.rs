@@ -1,7 +1,7 @@
 //! Deferred anchored-overlay placement and `DEFERRED_OFFSCREEN` reused-span fast placement.
 
 use super::{
-    MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_index,
+    LayoutEngine, MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_index,
     anchor_position, anchor_position_finite, boundary_index, clean_viewport_bounds,
     clear_resolved_anchor, in_subtree, inherited_zoom, propagate_placed_subtree_with,
     rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap, zoomed_rect,
@@ -79,14 +79,9 @@ impl Measurement<'_> {
             let p = nodes[ni].parent().expect("can_copy requires Some(parent)");
             let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
             let target = [px, py, px, py];
-            if nodes[ni].local != MRect::ZERO {
-                nodes[ni].local = MRect::ZERO;
-            }
+            crate::runtime::types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
             if nodes[ni].target.map(f32::to_bits) != target.map(f32::to_bits) {
                 nodes[ni].target = target;
-            }
-            if nodes[ni].inset_idx != crate::runtime::types::NodeTables::ZERO_INSET {
-                nodes[ni].clear_inset();
             }
             if !reuse_index {
                 self.node_index.insert(id, ni);
@@ -112,15 +107,17 @@ impl Measurement<'_> {
     /// another deferred overlay), then updates their descendants' target rects to match. Cyclic
     /// overlays that never resolve are suppressed at `[0.0; 4]`.
     #[doc(hidden)] pub fn place_deferred(
-        &self,
+        &mut self,
+        taffy: &LayoutEngine,
         nodes: &mut [Node],
         deferred: &mut Vec<(usize, Option<usize>, Option<usize>)>,
     ) {
-        self.place_deferred_with(nodes, deferred, &mut |_| {});
+        self.place_deferred_with(taffy, nodes, deferred, &mut |_| {});
     }
 
     fn place_deferred_with(
-        &self,
+        &mut self,
+        taffy: &LayoutEngine,
         nodes: &mut [Node],
         deferred: &mut Vec<(usize, Option<usize>, Option<usize>)>,
         on_cleared: &mut impl FnMut(usize),
@@ -148,7 +145,7 @@ impl Measurement<'_> {
                 let Some(target) = (match j {
                     Some(j) => Some(sticky::anchored_target(
                         nodes,
-                        self.tables,
+                        self.curr_geom(taffy),
                         self.scrolls,
                         self.virtuals,
                         j,
@@ -157,15 +154,15 @@ impl Measurement<'_> {
                     )),
                     None => a.explicit_target(),
                 }) else {
-                    clear_resolved_anchor(&mut nodes[i]);
-                    propagate_placed_subtree_with(nodes, i, on_cleared);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
                     progressed = true;
                     continue;
                 };
                 let bounds = if j.is_none() {
                     anchor_bounds_zoomed(
                         nodes,
-                        self.tables,
+                        self.curr_geom(taffy),
                         self.scrolls,
                         self.virtuals,
                         b,
@@ -175,7 +172,7 @@ impl Measurement<'_> {
                 } else {
                     anchor_bounds(
                         nodes,
-                        self.tables,
+                        self.curr_geom(taffy),
                         self.scrolls,
                         self.virtuals,
                         b,
@@ -183,10 +180,10 @@ impl Measurement<'_> {
                         win,
                     )
                 };
-                let (w, h) = (nodes[i].local.w, nodes[i].local.h);
+                let (w, h) = self.curr_geom(taffy).size(&nodes[i]);
                 if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
-                    clear_resolved_anchor(&mut nodes[i]);
-                    propagate_placed_subtree_with(nodes, i, on_cleared);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
                     progressed = true;
                     continue;
                 }
@@ -200,8 +197,8 @@ impl Measurement<'_> {
                 let Some((x, y, mut side, mut align)) =
                     anchor_position_finite(a_base, target, (w, h), bounds)
                 else {
-                    clear_resolved_anchor(&mut nodes[i]);
-                    propagate_placed_subtree_with(nodes, i, on_cleared);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
                     progressed = true;
                     continue;
                 };
@@ -210,7 +207,7 @@ impl Measurement<'_> {
                     if (k - 1.0).abs() > 1e-5 {
                         let zt = zoomed_rect(
                             nodes,
-                            self.tables,
+                            self.curr_geom(taffy),
                             self.scrolls,
                             self.virtuals,
                             j,
@@ -220,7 +217,7 @@ impl Measurement<'_> {
                         );
                         let zb = anchor_bounds_zoomed(
                             nodes,
-                            self.tables,
+                            self.curr_geom(taffy),
                             self.scrolls,
                             self.virtuals,
                             b,
@@ -241,14 +238,14 @@ impl Measurement<'_> {
                 let (px, py) = nodes[i]
                     .parent()
                     .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                let _ = store_resolved_anchor(&mut nodes[i], (x, y), (px, py), (w, h), (side, align));
-                propagate_placed_subtree_with(nodes, i, on_cleared);
+                let _ = store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, (x, y), (px, py), (w, h), (side, align));
+                propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
                 progressed = true;
             }
             if !progressed {
                 for (i, _, _) in next {
-                    clear_resolved_anchor(&mut nodes[i]);
-                    propagate_placed_subtree_with(nodes, i, on_cleared);
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides);
+                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, i, on_cleared);
                 }
                 break;
             }
@@ -261,7 +258,7 @@ impl Measurement<'_> {
     /// rooted in `moved_roots`, leaving independent overlays and subtrees beneath unmoved `above`
     /// overlays untouched. Each overlay is queued at most once; cycles stay bounded and suppressed
     /// via `place_deferred_with`.
-    #[doc(hidden)] pub fn re_resolve_moved_overlays(&self, nodes: &mut [Node], moved_roots: &[usize]) {
+    #[doc(hidden)] pub fn re_resolve_moved_overlays(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], moved_roots: &[usize]) {
         let mut candidates = Vec::new();
         for i in 0..nodes.len() {
             if nodes[i].deferred_offscreen() {
@@ -318,7 +315,7 @@ impl Measurement<'_> {
             if batch.is_empty() {
                 break;
             }
-            self.place_deferred_with(nodes, &mut batch, &mut |cleared| {
+            self.place_deferred_with(taffy, nodes, &mut batch, &mut |cleared| {
                 if !moved[cleared] {
                     moved[cleared] = true;
                     has_new_roots = true;

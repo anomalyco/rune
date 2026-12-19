@@ -10,7 +10,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn help_target_truncated(&self, i: usize, target: Option<&str>) -> bool {
         let s = self.env.scale;
         let Some(target) = target else {
-            return self.tree.nodes[i].text_cut(&self.tree.tables, s);
+            return self.tree.nodes[i].text_cut(self.geom(), s);
         };
         if target.is_empty() {
             return false;
@@ -51,7 +51,7 @@ impl RuntimeCore {
                 best = Some((j, opacity));
             }
         }
-        best.is_some_and(|(j, _)| nodes[j].text_cut(&self.tree.tables, s))
+        best.is_some_and(|(j, _)| nodes[j].text_cut(self.geom(), s))
     }
 
     /// Resolved node-level tooltip text for `i` after applying `help_cut`, `help_cut_target`, and

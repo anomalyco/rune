@@ -99,20 +99,20 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 /// its ancestors, for `El::anchored`.
 #[doc(hidden)] pub fn anchored_target(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     j: usize,
     viewport: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
-    anchored_target_inner(nodes, tables, scrolls, virtuals, j, viewport, win, 0)
+    anchored_target_inner(nodes, geom, scrolls, virtuals, j, viewport, win, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn anchored_target_inner(
     nodes: &[Node],
-    tables: &types::NodeTables,
+    geom: types::NodeGeom<'_>,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     j: usize,
@@ -128,7 +128,7 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
         (f64::from(raw[2]) + sx) as f32,
         (f64::from(raw[3]) + sy) as f32,
     ];
-    let [mut dx, mut dy] = target_shift(nodes, tables, scrolls, virtuals, j);
+    let [mut dx, mut dy] = target_shift(nodes, geom, scrolls, virtuals, j);
     if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
         && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
         && let Some(a) = &nodes[anc].above
@@ -137,16 +137,16 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
             a.explicit_target()
         } else {
             super::anchor_index(nodes, anc, a).map(|k| {
-                anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, win, depth + 1)
+                anchored_target_inner(nodes, geom, scrolls, virtuals, k, viewport, win, depth + 1)
             })
         };
         if let Some(at) = target {
             let b = crate::runtime::anchor::boundary_index(nodes, anc);
             let anc_win = if a.backdrop { crate::runtime::anchor::clean_viewport_bounds(viewport) } else { win };
             let bounds = if a.rect.is_some() {
-                crate::runtime::anchor::anchor_bounds_zoomed_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1)
+                crate::runtime::anchor::anchor_bounds_zoomed_depth(nodes, geom, scrolls, virtuals, b, viewport, anc_win, depth + 1)
             } else {
-                crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1)
+                crate::runtime::anchor::anchor_bounds_depth(nodes, geom, scrolls, virtuals, b, viewport, anc_win, depth + 1)
             };
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             if crate::runtime::anchor::rect_all_finite(at) && crate::runtime::anchor::rect_all_finite(bounds) && w.is_finite() && h.is_finite() {
@@ -169,7 +169,7 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 impl requests::ScrollTables {
     /// Read prior scene targets before this commit applies new frames. A section borrows
     /// only the height it actually lost, never height lost by its siblings or ancestors.
-    #[doc(hidden)] pub fn capture_fold_sections(&mut self, nodes: &[Node], row: usize, prev_remaining: f32, scene: &Scene) {
+    #[doc(hidden)] pub fn capture_fold_sections(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, row: usize, prev_remaining: f32, scene: &Scene) {
         let mut captured = HashSet::default();
         for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent().is_some_and(|p| p >= row)) {
             if nodes[i].sticky.as_ref().is_none_or(|s| !s.is_top()) { continue; }
@@ -183,9 +183,10 @@ impl requests::ScrollTables {
             } else { 0.0 };
             // Static sections may have no property track yet; their scene base is the
             // prior frame until the commit applies the new layout.
+            let ph = geom.h(&nodes[p]);
             let old_h = scene.store().target(nodes[p].id, prop::FRAME)
-                .or_else(|| scene.get(nodes[p].id, prop::FRAME)).map_or(nodes[p].local.h, |r| r.h);
-            let lost = (old_h + prev - nodes[p].local.h).max(0.0);
+                .or_else(|| scene.get(nodes[p].id, prop::FRAME)).map_or(ph, |r| r.h);
+            let lost = (old_h + prev - ph).max(0.0);
             if lost > 0.5 {
                 self.fold_sections.insert(key, lost);
             } else {
@@ -336,7 +337,7 @@ impl RuntimeCore {
             if depth > 0 && frame[0].is_finite() {
                 frame[0] += virtual_sticky_stack_inset(&self.tree.nodes, Some(&self.scroll), v, i, p, row_idx, depth, |an| {
                     let rh = self.paint.row_h_at(an);
-                    if rh >= 0.0 { rh } else { self.scene.presented(self.tree.nodes[an].id).map_or(self.tree.nodes[an].local.h, |pr| pr.rect.h) }
+                    if rh >= 0.0 { rh } else { self.scene.presented(self.tree.nodes[an].id).map_or_else(|| self.node_h(&self.tree.nodes[an]), |pr| pr.rect.h) }
                 });
             }
         }
@@ -393,7 +394,7 @@ impl RuntimeCore {
                 .take_while(|&a| Some(a) != viewport)
                 .find(|&a| self.paint.row_h_at(a) >= 0.0)
                 .unwrap_or(p);
-            let content_bottom = |a: usize| self.tree.nodes[a].target[3] - self.tree.tables.node_inset(&self.tree.nodes[a])[3];
+            let content_bottom = |a: usize| self.tree.nodes[a].target[3] - self.node_inset(&self.tree.nodes[a])[3];
             frame[2] = f32::NEG_INFINITY;
             frame[3] = self.scroll.sticky_frame[r][3] - (content_bottom(r) - content_bottom(p));
         }
@@ -454,7 +455,7 @@ impl RuntimeCore {
             return (0.0, 0.0);
         }
         let nodes = &self.tree.nodes;
-        let tables = &self.tree.tables;
+        let geom = self.tree.geom(&self.commit.layout);
         let scrolls = &self.scroll.scrolls;
         let virtuals = &self.commit.virtuals;
         let s = scroll_idx;
@@ -478,7 +479,7 @@ impl RuntimeCore {
                     return;
                 }
                 let (left, right, band_w, dx) =
-                    sticky_horizontal_axis(nodes, tables, scrolls, (a, p, s), (edge, inset), 0.0);
+                    sticky_horizontal_axis(nodes, geom, scrolls, (a, p, s), (edge, inset), 0.0);
                 if edge == StickyEdge::Left && dx > 0.0 {
                     leading = leading.max(f64::from((right + dx).max(0.0)));
                 } else if edge == StickyEdge::Right && dx < 0.0 {
@@ -497,7 +498,7 @@ impl RuntimeCore {
                 }
                 let (top, bottom, band_h, dy) = sticky_vertical_axis(
                     nodes,
-                    tables,
+                    geom,
                     scrolls,
                     virtuals,
                     (a, p, s),
@@ -635,7 +636,7 @@ impl RuntimeCore {
                 0.0
             };
         let t0 = f64::from(node.target[1]) - st_y + origin;
-        let h = f64::from(node.local.h);
+        let h = f64::from(self.node_h(node));
         if !t0.is_finite() || !h.is_finite() || h < 0.0 {
             return Err(());
         }
@@ -648,16 +649,16 @@ impl RuntimeCore {
             if depth > 0 {
                 depth_zero = false;
                 stack_inset = f64::from(virtual_sticky_stack_inset(
-                    nodes, Some(&self.scroll), v, node_idx, p, row_idx, depth, |an| nodes[an].local.h,
+                    nodes, Some(&self.scroll), v, node_idx, p, row_idx, depth, |an| self.node_h(&nodes[an]),
                 ));
                 if !stack_inset.is_finite() { return Err(()); }
             }
-            let pins = self.tree.tables.node_inset(&nodes[p]);
+            let pins = self.node_inset(&nodes[p]);
             f64::from(nodes[p].target[1]) - st_y + f64::from(pins[1] - v.taffy_before())
                 + p_origin
                 + sec_end
         } else {
-            let pins = self.tree.tables.node_inset(&nodes[p]);
+            let pins = self.node_inset(&nodes[p]);
             let p_extra = if nodes[p].virtual_list() {
                 self.commit
                     .virtuals
@@ -681,7 +682,7 @@ impl RuntimeCore {
                     a,
                     Some(viewport_idx),
                 );
-                let a_pins = self.tree.tables.node_inset(&nodes[a]);
+                let a_pins = self.node_inset(&nodes[a]);
                 let a_bot = f64::from(nodes[a].target[3]) - st_y - f64::from(a_pins[3]) + a_origin;
                 b0 = b0.min(a_bot);
             }

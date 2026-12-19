@@ -569,20 +569,22 @@ fn child_definite_in_flex_parent(
 #[inline]
 #[doc(hidden)] pub fn grid_width_invariant_for_boundary(
     nodes: &[Node],
+    geom: types::NodeGeom<'_>,
     v: &crate::el::virtual_list::VirtualList,
     old_list_idx: usize,
 ) -> bool {
     let Some(list_node) = nodes.get(old_list_idx) else {
         return false;
     };
+    let lw = geom.w(list_node);
     !list_node.hidden()
-        && list_node.local.w.is_finite()
-        && list_node.local.w > 0.0
+        && lw.is_finite()
+        && lw > 0.0
         && v.grid_cols > 0
         && v.grid_scroll_x_path.is_none()
         && v.mounted.as_ref().map_or(!v.is_col_windowed(), |m| m.matches_col_window(v))
         && (!v.has_grid_full_rows()
-            || (v.grid_avail_w.is_finite() && (list_node.local.w - v.grid_avail_w).abs() <= 0.5))
+            || (v.grid_avail_w.is_finite() && (lw - v.grid_avail_w).abs() <= 0.5))
 }
 
 #[inline]

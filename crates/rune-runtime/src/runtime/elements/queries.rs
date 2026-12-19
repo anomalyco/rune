@@ -376,7 +376,7 @@ impl RuntimeCore {
             .cold
             .caret_style
             .map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = crate::runtime::selection::positioned::PositionedTransform::from_window_box(
                 ins, pt, rect, z,

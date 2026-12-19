@@ -142,7 +142,6 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             ime_purpose: meta.ime_purpose,
             motion_overflow: meta.motion_overflow,
             hover_within_overflow: meta.hover_within_overflow,
-            inset_overflow: None,
             lang_overflow: meta.lang_overflow,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
@@ -261,7 +260,6 @@ macro_rules! node_cold_from {
                 ime_purpose: $m.ime_purpose,
                 motion_overflow: $m.motion_overflow,
                 hover_within_overflow: $m.hover_within_overflow,
-                inset_overflow: None,
                 lang_overflow: $m.lang_overflow,
                 scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]

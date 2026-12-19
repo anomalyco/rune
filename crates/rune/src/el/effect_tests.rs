@@ -140,7 +140,7 @@ fn effect_slot_equality_and_size_locks_hold() {
         assert_eq!(std::mem::size_of::<Visual>(), 32);
         assert!(std::mem::size_of::<VisualCold>() <= 128);
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 136);
+        assert!(std::mem::size_of::<Node>() <= 120);
     }
 }
 

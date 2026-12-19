@@ -446,7 +446,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
             let exp = if pow2 {
                 [b[0] + ddx, b[1] + ddy, b[2] + ddx, b[3] + ddy]
             } else {
-                match super::layout_shift::node_hit_xy_bounds(&self.tree, &self.paint, &self.scene, id, r, outer_clip, s, for_hit) {
+                match super::layout_shift::node_hit_xy_bounds(&self.tree, self.tree.geom(&self.commit.layout), &self.paint, &self.scene, id, r, outer_clip, s, for_hit) {
                     Some(bounds) => bounds,
                     None => return false,
                 }

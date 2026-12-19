@@ -900,3 +900,71 @@ fn partial_commit_tail_unmount_then_trim_in_place_and_full_flatten() {
     assert!(!st.needs_children_compact());
     assert_eq!(st.mounted_node_index(cur_key), Some(1));
 }
+
+#[test]
+fn prev_boxes_retired_boxes_restore_and_partial_abort_preserve_committed_geometry() {
+    let mut st = LayoutStore::new();
+
+    // Commit 1: root (200x100) with a (key 2, 60x20) and b (key 3, 40x30).
+    st.begin_commit();
+    let ma = st.begin_children();
+    let (a, da) = st.sync_node(2, 1, fixed_style(60.0, 20.0), None, false, ma, false);
+    let mb = st.begin_children();
+    let (b, db) = st.sync_node(3, 2, fixed_style(40.0, 30.0), None, false, mb, false);
+    let mr = st.begin_children();
+    st.push_child(a);
+    st.push_child(b);
+    let (root, _) = st.sync_node(1, 0, fixed_style(200.0, 100.0), None, false, mr, da || db);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+    st.clear_box_written();
+
+    let a0 = st.box_layout(a);
+    let b0 = st.box_layout(b);
+    assert_eq!((a0.w, a0.h), (60.0, 20.0));
+    assert_eq!((b0.w, b0.h), (40.0, 30.0));
+    assert!(st.prev_box_layout(a).bit_eq(&a0));
+    assert!(st.retired_box(3).is_none());
+
+    // Aborted partial commit must leave committed boxes and prev/retired logs untouched.
+    st.begin_partial_commit([root, a]);
+    let ma2 = st.begin_children();
+    let (a_tmp, da2) = st.sync_node(2, 1, fixed_style(90.0, 25.0), None, false, ma2, false);
+    assert_eq!(a_tmp, a);
+    let mr2 = st.begin_children();
+    st.push_child(a_tmp);
+    st.push_child(b);
+    st.sync_node(1, 0, fixed_style(200.0, 100.0), None, false, mr2, da2);
+    st.abort_partial_commit();
+    assert!(st.boxes_clean_since_apply());
+    assert!(st.box_layout(a).bit_eq(&a0));
+    assert!(st.prev_box_layout(a).bit_eq(&a0));
+
+    // Commit 2: resize a (keeping its SlotId), unmount b (key 3), mount c (key 4).
+    st.begin_commit();
+    let ma3 = st.begin_children();
+    let (a2, _) = st.sync_node(2, 1, fixed_style(90.0, 25.0), None, false, ma3, false);
+    assert_eq!(a2, a);
+    let mc = st.begin_children();
+    let (c, _) = st.sync_node(4, 2, fixed_style(15.0, 12.0), None, false, mc, false);
+    let mr3 = st.begin_children();
+    st.push_child(a2);
+    st.push_child(c);
+    st.sync_node(1, 0, fixed_style(200.0, 100.0), None, false, mr3, true);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+
+    assert_eq!((st.box_layout(a).w, st.box_layout(a).h), (90.0, 25.0));
+    assert!(st.prev_box_layout(a).bit_eq(&a0), "prev_box_layout must recover pre-write shared slot");
+    assert_eq!((st.box_layout(c).w, st.box_layout(c).h), (15.0, 12.0));
+    assert!(
+        st.retired_box(3).is_some_and(|rb| rb.bit_eq(&b0)),
+        "retired_box must preserve unmounted key 3 geometry"
+    );
+
+    // Restoring prev_boxes rolls a back to a0 and clears the write log.
+    st.restore_prev_boxes();
+    assert!(st.boxes_clean_since_apply());
+    assert!(st.box_layout(a).bit_eq(&a0));
+    assert!(st.retired_box(3).is_none());
+}

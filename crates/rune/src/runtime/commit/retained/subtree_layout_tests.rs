@@ -20,13 +20,14 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
     );
     for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at node {i}");
+        let (la, lb) = (rt_iso.node_local(i), rt_full.node_local(i));
         assert_eq!(
-            [a.local.x.to_bits(), a.local.y.to_bits(), a.local.w.to_bits(), a.local.h.to_bits()],
-            [b.local.x.to_bits(), b.local.y.to_bits(), b.local.w.to_bits(), b.local.h.to_bits()],
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local rect mismatch at node {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.local,
-            b.local,
+            la,
+            lb,
         );
         assert_eq!(
             a.target.map(f32::to_bits),
@@ -36,7 +37,7 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             a.target,
             b.target,
         );
-        let (a_ins, b_ins) = (rt_iso.core().tree.tables.node_inset(a), rt_full.core().tree.tables.node_inset(b));
+        let (a_ins, b_ins) = (rt_iso.core().node_inset(a), rt_full.core().node_inset(b));
         assert_eq!(
             a_ins.map(f32::to_bits),
             b_ins.map(f32::to_bits),

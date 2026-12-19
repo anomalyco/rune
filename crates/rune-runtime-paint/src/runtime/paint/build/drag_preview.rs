@@ -48,7 +48,7 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 fn clone_visual_node(
     old: &Node,
     inset: [f32; 4],
-    preview_tables: &mut types::NodeTables,
+    exiting_boxes: &mut HashMap<NodeId, rune_layout::BoxLayout>,
     id: NodeId,
     parent: Option<usize>,
     (local, target): (MRect, [f32; 4]),
@@ -78,7 +78,7 @@ fn clone_visual_node(
             r.retired_size_frac = 0;
             (r.looping, r.above, r.above_boundary, r.portal, r.span_y_of, r.resolved_anchor) = (None, None, None, None, None, None);
             (r.sticky, r.growth, r.glide, r.matched, r.matched_motion, r.native_view) = (None, None, None, None, None, None);
-            (r.motion_overflow, r.hover_within_overflow, r.inset_overflow, r.lang_overflow) = (None, None, None, None);
+            (r.motion_overflow, r.hover_within_overflow, r.lang_overflow) = (None, None, None);
         }
     }
     let mut node_flags = types::NodeFlags::default();
@@ -115,25 +115,25 @@ fn clone_visual_node(
             }
         }
     }
-    let mut node = Node {
+    exiting_boxes.insert(id, rune_layout::BoxLayout { x: local.x, y: local.y, w: local.w, h: local.h, inset });
+    Node {
         id, path: old.path.clone(), key: old.key.clone(),
         handlers: Default::default(), cold,
         vis,
-        target, local, taffy: old.taffy, epoch: old.epoch,
+        target, taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
         vis_flags: old.vis_flags, layout_flags: old.layout_flags,
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::NONE_MOTION,
-        inset_idx: types::NodeTables::ZERO_INSET, lang_idx: types::NodeTables::NO_LANG,
-    };
-    preview_tables.set_node_inset(&mut node, inset);
-    node
+        geom_flags: types::NodeGeomFlags(types::NodeGeomFlags::EXITING), lang_idx: types::NodeTables::NO_LANG,
+    }
 }
 
 /// Populates a settled `Scene` for `nodes`, optionally copying live presented values from
 /// `live_scene` (when snapshotting a live source subtree, along with per-node baked scales).
 fn populate_preview_scene(
     nodes: &[Node],
+    geom: types::NodeGeom<'_>,
     root_opacity_override: Option<f32>,
     live_scene: Option<(&Scene, &[NodeId], &[f32])>,
 ) -> Scene {
@@ -150,7 +150,7 @@ fn populate_preview_scene(
             Some(p) => p.radius.0,
             None => n.vis.radii(),
         };
-        let mut spec = NodeSpec::new(n.local).opacity(opacity).radius(Corners(radii)).transition(Transition::none());
+        let mut spec = NodeSpec::new(geom.local(nodes, i)).opacity(opacity).radius(Corners(radii)).transition(Transition::none());
         if let Some(p) = n.parent() { spec = spec.parent(nodes[p].id); }
         scene.insert(n.id, spec, Mount::Initial);
 
@@ -233,7 +233,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             old_nodes: &mut [], old_present_len: 0, old_node_index: &empty_index, old_cursor: 0,
             committing: false, committed: &empty_committed, committed_lists: &empty_lists, committed_siblings: None, parked: None, retained: None,
             pending: Vec::new(), reused: Vec::new(),
-            path_ids: &mut path_ids, next_id: &mut next_id, tables: &mut tables,
+            path_ids: &mut path_ids, next_id: &mut next_id, tables: &mut tables, prev_overrides: None,
             foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
         };
         let (root_id, _) = flatten::flatten_with_buf(
@@ -255,39 +255,46 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
 
+        let mut local_overrides = HashMap::default();
         let mut node_index = NodeIndex::default();
         node_index.rebuild(nodes.len());
         for i in 0..nodes.len() {
             node_index.insert(nodes[i].id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
+            let rtl_parent = nodes[i].parent().is_some_and(|p| nodes[p].flow() == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing);
+            let root_shifted = i == 0 && (l.x.to_bits() != 0 || l.y.to_bits() != 0);
             if i == 0 { l.x = 0.0; l.y = 0.0; }
-            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow() == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
-                l.x = nodes[p].local.w - l.x - l.w;
+            if rtl_parent && let Some(p) = nodes[i].parent() {
+                let pw = types::NodeGeom::with_overrides(&taffy, &local_overrides).w(&nodes[p]);
+                l.x = pw - l.x - l.w;
             }
-            if nodes[i].flow() == crate::el::Flow::Rtl { l.inset.swap(0, 2); }
-            nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
+            if root_shifted {
+                types::set_local_override(&mut local_overrides, &mut nodes[i], MRect::new(0.0, 0.0, l.w, l.h));
+            } else {
+                types::set_placed_geom(&mut local_overrides, &mut nodes[i], rtl_parent);
+            }
             let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
             let (x, y) = (px + l.x, py + l.y);
             nodes[i].target = [x, y, x + l.w, y + l.h];
-            tables.set_node_inset(&mut nodes[i], l.inset);
             nodes[i].set_inert(true);
             nodes[i].set_selection_off(true);
         }
         for i in 0..nodes.len() {
             if nodes[i].text().is_none() { continue; }
-            let ins = tables.node_inset(&nodes[i]);
-            let w = (nodes[i].local.w - ins[0] - ins[2]).max(0.0);
-            relayout::lay_out_text(&mut self.text, &mut nodes[i], &tables, w, scale);
+            let geom = types::NodeGeom::with_overrides(&taffy, &local_overrides);
+            let ins = geom.inset(&nodes[i]);
+            let w = (geom.w(&nodes[i]) - ins[0] - ins[2]).max(0.0);
+            relayout::lay_out_text(&mut self.text, &mut nodes[i], &tables, geom, w, scale);
             if nodes[i].text().is_some_and(|t| {
                 !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()
             }) {
-                inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &mut tables, i, scale);
+                inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &tables, &mut local_overrides, i, scale);
             }
         }
 
         let size = nodes.first().map_or([0.0, 0.0], |r| [(r.target[2] - r.target[0]).max(0.0), (r.target[3] - r.target[1]).max(0.0)]);
-        let scene = populate_preview_scene(&nodes, None, None);
-        PreparedDragPreview { nodes, tables, node_index, scene, baked_stroke_scales: Vec::new(), size, scale, use_grab_offset, opacity: opacity.clamp(0.0, 1.0) }
+        let scene = populate_preview_scene(&nodes, types::NodeGeom::with_overrides(&taffy, &local_overrides), None, None);
+        PreparedDragPreview { nodes, tables, layout: taffy, local_overrides, exiting_boxes: HashMap::default(), node_index, scene, baked_stroke_scales: Vec::new(), size, scale, use_grab_offset, opacity: opacity.clamp(0.0, 1.0) }
     }
 
     /// Builds a compact system-styled pill `PreparedDragPreview` for `El::drag_preview_label`.
@@ -331,7 +338,8 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let mut node_index = NodeIndex::default();
         node_index.rebuild(live_order.len());
 
-        let mut tables = types::NodeTables::default();
+        let tables = types::NodeTables::default();
+        let mut exiting_boxes = HashMap::default();
         for (new_idx, &old_idx) in live_order.iter().enumerate() {
             let old = &self.tree.nodes[old_idx];
             let new_parent = if new_idx == 0 { None } else { old.parent().and_then(|p| old_to_new.get(&p).copied()) };
@@ -364,13 +372,15 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             node_index.insert(id, new_idx);
             old_ids.push(old.id);
             baked_scales.push(baked_scale);
-            let old_inset = self.tree.tables.node_inset(old);
-            nodes.push(clone_visual_node(old, old_inset, &mut tables, id, new_parent, (local, target), baked_scale));
+            let old_inset = self.node_inset(old);
+            nodes.push(clone_visual_node(old, old_inset, &mut exiting_boxes, id, new_parent, (local, target), baked_scale));
         }
 
-        let scene = populate_preview_scene(&nodes, Some(1.0), Some((&self.scene, &old_ids, &baked_scales)));
+        let layout = LayoutEngine::with_capacity(0);
+        let local_overrides = HashMap::default();
+        let scene = populate_preview_scene(&nodes, types::NodeGeom::curr(&layout, &local_overrides, &exiting_boxes, &[]), Some(1.0), Some((&self.scene, &old_ids, &baked_scales)));
         Some(PreparedDragPreview {
-            nodes, tables, node_index, scene, baked_stroke_scales,
+            nodes, tables, layout, local_overrides, exiting_boxes, node_index, scene, baked_stroke_scales,
             size: [root_rect[2], root_rect[3]],
             scale: self.env.scale,
             use_grab_offset: true,
@@ -439,11 +449,12 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let s = self.env.scale;
         // Cross-window Retina <-> non-Retina drags: re-shape preview text at this window's scale.
         if (prepared.scale - s).abs() > 1e-4 {
+            let geom = types::NodeGeom::curr(&prepared.layout, &prepared.local_overrides, &prepared.exiting_boxes, &[]);
             for n in &mut prepared.nodes {
                 if n.text().is_some() {
-                    let ins = prepared.tables.node_inset(n);
-                    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
-                    relayout::lay_out_text(&mut self.text, n, &prepared.tables, w, s);
+                    let ins = geom.inset(n);
+                    let w = (geom.w(n) - ins[0] - ins[2]).max(0.0);
+                    relayout::lay_out_text(&mut self.text, n, &prepared.tables, geom, w, s);
                 }
             }
             prepared.scale = s;
@@ -468,6 +479,10 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let root_inh = self.root_inh();
         let saved_nodes = std::mem::replace(&mut self.tree.nodes, std::mem::take(&mut prepared.nodes));
         let saved_tables = std::mem::replace(&mut self.tree.tables, std::mem::take(&mut prepared.tables));
+        let saved_layout = std::mem::replace(&mut self.commit.layout, std::mem::replace(&mut prepared.layout, LayoutEngine::with_capacity(0)));
+        let saved_overrides = std::mem::replace(&mut self.tree.local_overrides, std::mem::take(&mut prepared.local_overrides));
+        let saved_exiting = std::mem::replace(&mut self.tree.exiting_boxes, std::mem::take(&mut prepared.exiting_boxes));
+        let saved_hidden = std::mem::take(&mut self.tree.hidden_boxes);
         let saved_index = std::mem::replace(&mut self.tree.node_index, std::mem::take(&mut prepared.node_index));
         let saved_scene = std::mem::replace(&mut self.scene, std::mem::take(&mut prepared.scene));
         let saved_has_sticky = std::mem::replace(&mut self.tree.has_sticky, false);
@@ -526,6 +541,10 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         (self.tree.has_dissolve, self.tree.has_sticky) = (saved_has_dissolve, saved_has_sticky);
         prepared.scene = std::mem::replace(&mut self.scene, saved_scene);
         prepared.node_index = std::mem::replace(&mut self.tree.node_index, saved_index);
+        self.tree.hidden_boxes = saved_hidden;
+        prepared.exiting_boxes = std::mem::replace(&mut self.tree.exiting_boxes, saved_exiting);
+        prepared.local_overrides = std::mem::replace(&mut self.tree.local_overrides, saved_overrides);
+        prepared.layout = std::mem::replace(&mut self.commit.layout, saved_layout);
         prepared.tables = std::mem::replace(&mut self.tree.tables, saved_tables);
         prepared.nodes = std::mem::replace(&mut self.tree.nodes, saved_nodes);
         self.pointer.app_drag.preview.set_drawn_occluders(drawn_occluders);

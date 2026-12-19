@@ -79,10 +79,8 @@ fn node_height_is_auto<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
 #[test]
 fn animated_size_preserves_el_node_and_tx_sizes() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(
-        std::mem::size_of::<crate::runtime::Node>(),
-        136,
-        "Node must remain 136 bytes"
+    assert!(std::mem::size_of::<crate::runtime::Node>() <= 120,
+        "Node must remain <= 120 bytes"
     );
     assert!(
         std::mem::size_of::<Tx>() <= 400,

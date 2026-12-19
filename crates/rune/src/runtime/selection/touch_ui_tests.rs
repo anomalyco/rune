@@ -793,7 +793,7 @@ fn field_byte_pt<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f
     let i = c.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
     let n = &c.tree.nodes[i];
     let (spec, flow, s) = (n.text().unwrap(), n.text_layout().unwrap().view(), c.env.scale);
-    let [ox, oy] = crate::runtime::text_origin(c.tree.tables.node_inset(n), spec, flow, c.drawn_box(i), s, 1.0);
+    let [ox, oy] = crate::runtime::text_origin(c.node_inset(n), spec, flow, c.drawn_box(i), s, 1.0);
     let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);
     (ox + bb.x0 / s + 1.0, oy + ((bb.y0 + bb.y1) * 0.5) / s)
 }

@@ -174,6 +174,7 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
     applied_snap: &mut f32,
     scene_x: &mut f32,
     nodes: &[Node],
+    geom: types::NodeGeom<'_>,
     scene: &Scene,
     instances: &mut [Instance],
     recs: &mut [PaintRec],
@@ -221,7 +222,7 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
                 0.0,
                 true,
                 false,
-                nodes[j].local.w,
+                geom.w(&nodes[j]),
                 s,
             );
             if drawn[j][0].to_bits() != dx0.to_bits() || drawn[j][2].to_bits() != dw.to_bits() {

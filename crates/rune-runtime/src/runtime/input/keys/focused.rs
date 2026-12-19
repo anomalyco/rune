@@ -55,7 +55,7 @@ impl RuntimeCore {
             return Some(l);
         }
         let allow_custom = !n.has_unmasked_secret();
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
         let inp = n.input.as_ref()?;
         let is_masked = inp.edit.is_masked();

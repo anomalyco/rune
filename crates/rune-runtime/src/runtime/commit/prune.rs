@@ -669,6 +669,7 @@ impl RuntimeCore {
         remap.clear();
         self.commit.apply_scratch.remap = remap;
         self.tree.prune_exit_slots();
+        self.tree.prune_exiting_boxes();
         if present_unchanged && self.commit.memo.present_len == old_present_len {
             self.commit.apply_scratch.prev_summary.mark_valid(
                 self.tree.nodes_gen(),

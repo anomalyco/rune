@@ -78,8 +78,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: flags mismatch at node {i} ({p:?})"
         );
         assert_eq!(
-            rect_bits(a.local),
-            rect_bits(b.local),
+            rect_bits(cand_core.node_local(i)),
+            rect_bits(ref_core.node_local(i)),
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
@@ -88,8 +88,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: target mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            cand_core.tree.tables.node_inset(a).map(f32::to_bits),
-            ref_core.tree.tables.node_inset(b).map(f32::to_bits),
+            cand_core.node_inset(a).map(f32::to_bits),
+            ref_core.node_inset(b).map(f32::to_bits),
             "{label}: inset mismatch at {i} ({p:?})"
         );
         assert_eq!(
@@ -125,12 +125,12 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 (
                     a.text_epoch(),
                     a.elided.is_some(),
-                    a.text_cut(&cand_core.tree.tables, scale)
+                    a.text_cut(cand_core.geom(), scale)
                 ),
                 (
                     b.text_epoch(),
                     b.elided.is_some(),
-                    b.text_cut(&ref_core.tree.tables, scale)
+                    b.text_cut(ref_core.geom(), scale)
                 ),
                 "{label}: text state mismatch at {i} ({p:?})"
             );
@@ -149,17 +149,17 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 "{label}: text metrics mismatch at {i} ({p:?})"
             );
             let (ea, oa) = text_layout::text_extent(
-                cand_core.tree.tables.node_inset(a),
+                cand_core.node_inset(a),
                 sa,
                 va,
-                [a.target[0], a.target[1], a.local.w, a.local.h],
+                { let (w, h) = cand_core.node_size(a); [a.target[0], a.target[1], w, h] },
                 scale,
             );
             let (eb, ob) = text_layout::text_extent(
-                ref_core.tree.tables.node_inset(b),
+                ref_core.node_inset(b),
                 sb,
                 vb,
-                [b.target[0], b.target[1], b.local.w, b.local.h],
+                { let (w, h) = ref_core.node_size(b); [b.target[0], b.target[1], w, h] },
                 scale,
             );
             assert_eq!(

@@ -66,7 +66,7 @@ fn node_in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
     false
 }
 
-fn apply_masked_span_y(nodes: &mut [Node], i: usize) {
+fn apply_masked_span_y(nodes: &mut [Node], layout: &LayoutEngine, overrides: &mut HashMap<NodeId, MRect>, i: usize) {
     let Some(parent) = nodes[i].parent() else { return };
     let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
     let mut found = None;
@@ -83,8 +83,8 @@ fn apply_masked_span_y(nodes: &mut [Node], i: usize) {
     let y0 = nodes[j].target[1];
     let h = (nodes[j].target[3] - y0).max(0.0);
     let dy = y0 - nodes[i].target[1];
-    nodes[i].local.y = y0 - py;
-    nodes[i].local.h = h;
+    let cur = types::NodeGeom::with_overrides(layout, overrides).local(nodes, i);
+    types::set_local_override(overrides, &mut nodes[i], MRect::new(cur.x, y0 - py, cur.w, h));
     nodes[i].target[1] = y0;
     nodes[i].target[3] = y0 + h;
     if dy != 0.0 {
@@ -106,7 +106,10 @@ struct SavedNodeText {
 
 struct MaskedSnapshotGuard<'a> {
     core: &'a mut RuntimeCore,
-    saved_geom: Vec<(MRect, [f32; 4], [f32; 4])>,
+    saved_geom: Vec<(types::NodeGeomFlags, [f32; 4], MRect, [f32; 4])>,
+    saved_layout: LayoutEngine,
+    saved_overrides: HashMap<NodeId, MRect>,
+    saved_hidden: Vec<(NodeId, rune_layout::BoxLayout)>,
     saved_text: Vec<SavedNodeText>,
     saved_inh: Vec<Inh>,
     saved_inh_clips: Vec<([f32; 4], [f32; 4])>,
@@ -146,12 +149,14 @@ impl Drop for MaskedSnapshotGuard<'_> {
             rec.masked_pass = false;
             rec.masked_poses.clear();
         }
+        self.core.commit.layout = std::mem::replace(&mut self.saved_layout, LayoutEngine::with_capacity(0));
         let tree = &mut self.core.tree;
-        for (i, (local, target, inset)) in self.saved_geom.drain(..).enumerate() {
+        tree.local_overrides = std::mem::take(&mut self.saved_overrides);
+        tree.hidden_boxes = std::mem::take(&mut self.saved_hidden);
+        for (i, (geom_flags, target, _, _)) in self.saved_geom.drain(..).enumerate() {
             if let Some(n) = tree.nodes.get_mut(i) {
-                n.local = local;
+                n.geom_flags = geom_flags;
                 n.target = target;
-                tree.tables.set_node_inset(n, inset);
             }
         }
         for saved in self.saved_text.drain(..) {
@@ -363,10 +368,15 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             })
             .unwrap_or_default();
 
-        let saved_geom: Vec<(MRect, [f32; 4], [f32; 4])> = self.tree.nodes[..present_len]
+        let cur_geom = self.geom();
+        let saved_geom: Vec<(types::NodeGeomFlags, [f32; 4], MRect, [f32; 4])> = self.tree.nodes[..present_len]
             .iter()
-            .map(|n| (n.local, n.target, self.tree.tables.node_inset(n)))
+            .enumerate()
+            .map(|(i, n)| (n.geom_flags, n.target, cur_geom.local(&self.tree.nodes, i), cur_geom.inset(n)))
             .collect();
+        let saved_layout = std::mem::replace(&mut self.commit.layout, taffy);
+        let saved_overrides = std::mem::take(&mut self.tree.local_overrides);
+        let saved_hidden = std::mem::take(&mut self.tree.hidden_boxes);
         let saved_inh = std::mem::take(&mut self.paint.inh_scratch);
         let saved_inh_clips = std::mem::take(&mut self.paint.inh_clips);
         let saved_inh_cold = std::mem::take(&mut self.paint.inh_cold);
@@ -404,6 +414,9 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         let mut guard = MaskedSnapshotGuard {
             core: self,
             saved_geom,
+            saved_layout,
+            saved_overrides,
+            saved_hidden,
             saved_text: Vec::new(),
             saved_inh,
             saved_inh_clips,
@@ -440,31 +453,29 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         // Apply masked Taffy geometry to `nodes[..present_len]` (restored on guard drop).
         let mut span_y = Vec::new();
         {
-            let tree = &mut guard.core.tree;
+            let RuntimeCore { tree, commit, .. } = &mut *guard.core;
+            let taffy = &commit.layout;
             for i in 0..present_len {
                 let mut l = taffy.box_layout(tree.nodes[i].taffy);
-                if let Some(p) = tree.nodes[i]
+                let rtl_parent = tree.nodes[i]
                     .parent()
-                    .filter(|&p| tree.nodes[p].flow() == crate::el::Flow::Rtl && tree.nodes[i].pin() == crate::el::Pin::Flowing)
-                {
-                    l.x = tree.nodes[p].local.w - l.x - l.w;
+                    .is_some_and(|p| tree.nodes[p].flow() == crate::el::Flow::Rtl && tree.nodes[i].pin() == crate::el::Pin::Flowing);
+                if rtl_parent && let Some(p) = tree.nodes[i].parent() {
+                    let pw = types::NodeGeom::with_overrides(taffy, &tree.local_overrides).w(&tree.nodes[p]);
+                    l.x = pw - l.x - l.w;
                 }
-                if tree.nodes[i].flow() == crate::el::Flow::Rtl {
-                    l.inset.swap(0, 2);
-                }
-                tree.nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
+                types::set_placed_geom(&mut tree.local_overrides, &mut tree.nodes[i], rtl_parent);
                 let (px, py) = tree.nodes[i]
                     .parent()
                     .map_or((0.0, 0.0), |p| (tree.nodes[p].target[0], tree.nodes[p].target[1]));
                 let (x, y) = (px + l.x, py + l.y);
                 tree.nodes[i].target = [x, y, x + l.w, y + l.h];
-                tree.tables.set_node_inset(&mut tree.nodes[i], l.inset);
                 if tree.nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
                     span_y.push(i);
                 }
             }
             for i in span_y {
-                apply_masked_span_y(&mut tree.nodes[..present_len], i);
+                apply_masked_span_y(&mut tree.nodes[..present_len], taffy, &mut tree.local_overrides, i);
             }
         }
 
@@ -481,10 +492,11 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             else {
                 continue;
             };
-            let (old_local, _, old_ins) = guard.saved_geom[i];
-            let new_ins = guard.core.tree.tables.node_inset(&guard.core.tree.nodes[i]);
+            let (_, _, old_local, old_ins) = guard.saved_geom[i];
+            let new_geom = guard.core.geom();
+            let new_ins = new_geom.inset(&guard.core.tree.nodes[i]);
             let old_w = (old_local.w - old_ins[0] - old_ins[2]).max(0.0);
-            let new_w = (guard.core.tree.nodes[i].local.w - new_ins[0] - new_ins[2]).max(0.0);
+            let new_w = (new_geom.w(&guard.core.tree.nodes[i]) - new_ins[0] - new_ins[2]).max(0.0);
             if width_sensitive && (new_w - old_w).abs() > 1e-4 {
                 let n = &guard.core.tree.nodes[i];
                 guard.saved_text.push(SavedNodeText {
@@ -493,22 +505,25 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
                     elided: n.elided,
                     epoch: n.text_epoch(),
                 });
-                let RuntimeCore { text, tree, .. } = &mut *guard.core;
+                let RuntimeCore { text, tree, commit, .. } = &mut *guard.core;
+                let g = types::NodeGeom::curr(&commit.layout, &tree.local_overrides, &tree.exiting_boxes, &tree.hidden_boxes);
                 crate::runtime::commit::relayout::lay_out_text(
                     text,
                     &mut tree.nodes[i],
                     &tree.tables,
+                    g,
                     new_w,
                     scale,
                 );
             }
             if has_inline {
-                let RuntimeCore { text, tree, .. } = &mut *guard.core;
+                let RuntimeCore { text, tree, commit, .. } = &mut *guard.core;
                 crate::runtime::commit::inline::place_inline_children(
-                    &mut taffy,
+                    &mut commit.layout,
                     text,
                     &mut tree.nodes[..present_len],
-                    &mut tree.tables,
+                    &tree.tables,
+                    &mut tree.local_overrides,
                     i,
                     scale,
                 );
@@ -539,11 +554,12 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
                 .map_or(0.0, |v| v.scene_before() as f32);
             let off = [parent_off[0] + own_off[0], parent_off[1] + own_off[1] - virtual_before];
             acc_off.push(off);
+            let (nw, nh) = guard.core.node_size(n);
             let exact = rune_motion::Rect::new(
                 n.target[0] + off[0],
                 n.target[1] + off[1],
-                n.local.w,
-                n.local.h,
+                nw,
+                nh,
             );
             let snapped = rune_motion::snap::snap_rect(exact, scale);
             let af = guard

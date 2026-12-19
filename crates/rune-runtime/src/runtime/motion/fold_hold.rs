@@ -22,11 +22,11 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
 /// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, effective_top_inset)`, if no
 /// nested scroll/growth/clipping/partial-height container or preceding non-ancestor block sits
 /// between row `j` and the header.
-#[doc(hidden)] pub fn fold_leading_top_header(nodes: &[Node], tables: &types::NodeTables, j: usize, end: usize) -> Option<(usize, f32)> {
+#[doc(hidden)] pub fn fold_leading_top_header(nodes: &[Node], geom: types::NodeGeom<'_>, j: usize, end: usize) -> Option<(usize, f32)> {
     let h = (j + 1..end).find(|&i| {
         nodes[i].in_flow() && nodes[i].sticky.as_ref().is_some_and(|st| st.is_top())
     })?;
-    let row_content_bottom = nodes[j].target[3] - tables.node_inset(&nodes[j])[3] - 0.5;
+    let row_content_bottom = nodes[j].target[3] - geom.inset(&nodes[j])[3] - 0.5;
     let valid_chain = std::iter::successors(nodes[h].parent(), |&p| nodes[p].parent())
         .take_while(|&p| p > j)
         .all(|p| {
@@ -235,7 +235,7 @@ impl RuntimeCore {
             }
             let fold_doc_y = f64::from(self.tree.nodes[fi].target[1] - self.tree.nodes[i].target[1])
                 + self.virtual_layout_origin_between(fi, i);
-            let hdr_h = f64::from(self.tree.nodes[hi].local.h);
+            let hdr_h = f64::from(self.node_h(&self.tree.nodes[hi]));
             if fold_doc_y + f64::from(g.h) <= st.offset + f64::from(h.inset) + hdr_h + 1e-3 {
                 let end = st.laid().unwrap_or(st.max).max(0.0);
                 return Some((hdr_doc_y - f64::from(h.inset)).clamp(0.0, end));
@@ -330,7 +330,7 @@ impl RuntimeCore {
             })
             .reduce(f32::max)
             .unwrap_or(nodes[c].target[1] + stack_h);
-        (nodes[s].target[3] - self.tree.tables.node_inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
+        (nodes[s].target[3] - self.node_inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents
@@ -396,7 +396,7 @@ impl RuntimeCore {
             Some((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale)
         }).flatten();
         let shown = raw_row_y.unwrap_or(0.0).max(0.0);
-        let leading_hdr = fold_leading_top_header(nodes, &self.tree.tables, j, end);
+        let leading_hdr = fold_leading_top_header(nodes, self.geom(), j, end);
         let hdr_shown = match (raw_row_y, leading_hdr) {
             (Some(ry), Some((h, inset))) => {
                 (ry + (nodes[h].target[1] - nodes[j].target[1]).max(0.0) - inset).max(shown)

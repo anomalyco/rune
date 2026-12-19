@@ -374,7 +374,7 @@ fn press_scale_xy_preserves_size_budgets_and_hot_handlers_storage() {
     {
         assert!(std::mem::size_of::<crate::el::Handlers>() <= 128);
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 136);
+        assert!(std::mem::size_of::<Node>() <= 120);
     }
     assert_eq!(P_PRESS_SCALE.id.0, 79);
     assert_eq!(P_PRESS_SCALE_Y.id.0, 114);

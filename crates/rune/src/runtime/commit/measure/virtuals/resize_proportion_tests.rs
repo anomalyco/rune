@@ -31,7 +31,7 @@ fn mounted_rows<S: 'static>(rt: &Runtime<S>, prefix: &str) -> Vec<(String, f32, 
         .iter()
         .filter_map(|n| {
             let k = n.key.as_deref()?;
-            k.starts_with(prefix).then(|| (k.to_owned(), n.target[1], n.target[1] + n.local.h))
+            k.starts_with(prefix).then(|| (k.to_owned(), n.target[1], n.target[1] + rt.geom().h(n)))
         })
         .collect();
     rows.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -48,7 +48,7 @@ fn assert_viewport_covered<S: 'static>(
 ) {
     let vp = node_by_key(rt, scroll_key).expect("scroll viewport");
     let vp_top = vp.target[1];
-    let vp_h = vp.local.h;
+    let vp_h = rt.geom().h(vp);
     let off = scroll_offset(rt, scroll_key) as f32;
     let view_lo = vp_top + off;
     let view_hi = view_lo + vp_h;
@@ -490,7 +490,7 @@ fn explicit_scroll_requests_win_while_other_viewports_and_scroll_x_do_not_suppre
     rt.frame(1.0 / 60.0);
     let s5 = node_by_key(&rt, "s5").expect("s5 mounted after scroll_into_view");
     let off = scroll_offset(&rt, "deck") as f32;
-    assert!(s5.target[1] >= off - 0.5 && s5.target[1] + s5.local.h <= off + 600.5, "s5 visible");
+    assert!(s5.target[1] >= off - 0.5 && s5.target[1] + rt.geom().h(s5) <= off + 600.5, "s5 visible");
 
     // Move back to 50%, then same-frame Tx::scroll_to_bottom_instant wins.
     let max_1000 = scroll_max(&rt, "deck");

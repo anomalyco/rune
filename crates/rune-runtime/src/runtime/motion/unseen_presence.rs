@@ -638,7 +638,7 @@ impl RuntimeCore {
             };
             let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
                 (Some(st), Some(sp)) => {
-                    let ins = self.tree.tables.node_inset(n);
+                    let ins = self.node_inset(n);
                     let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
                     let (want_x, want_y) = (n.scroll_axes.x(), n.scroll_axes.y());
                     let mut max_x = 0.0_f64;

@@ -453,6 +453,7 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
 /// recorded in `summary` instead of scanning every `Node`.
 #[doc(hidden)] pub fn any_landing_hold_changing(
     nodes: &[Node],
+    geom: types::NodeGeom<'_>,
     scene: &Scene,
     summary: &TreeScanSummary,
     animated: bool,
@@ -466,7 +467,7 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
         !n.has_live_rect()
             && scene.get(n.id, prop::FRAME).is_some_and(|drawn| {
                 let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
-                (was.w - n.local.w).abs().partial_cmp(&0.5) != Some(std::cmp::Ordering::Less)
+                (was.w - geom.w(n)).abs().partial_cmp(&0.5) != Some(std::cmp::Ordering::Less)
             })
     })
 }
