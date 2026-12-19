@@ -24,7 +24,7 @@ use rune_core::time::now;
 use rune_win32::Win32::Foundation::{
     HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_FAILED, WAIT_OBJECT_0,
 };
-use rune_win32::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use rune_win32::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DwmGetWindowAttribute};
 use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use rune_win32::Win32::System::Threading::WaitForMultipleObjects;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
@@ -492,7 +492,7 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
             size_of::<u32>() as u32,
         )
     };
-    hr >= 0 && cloaked != 0
+    hr >= 0 && (cloaked & !DWM_CLOAKED_SHELL) != 0
 }
 
 /// Returns `true` if `target_pid` currently owns any visible, uncloaked, unowned, non-console

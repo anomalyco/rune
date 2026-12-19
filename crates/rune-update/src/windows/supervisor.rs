@@ -238,8 +238,7 @@ pub(crate) fn run_apply_args_inner(
         match step(&mut state, event) {
             HandoffEffect::WaitOldExit { .. } => {
                 let wait_ms = resolve_exit_wait_ms(&effective_cfg);
-                // Parent teardown never holds `.install.lock`; pre-acquire before waiting to
-                // overlap exit, retrying in `PublishSwap` if another installer holds it.
+                // Pre-acquire before waiting (parent never holds it); retry in `PublishSwap` if busy.
                 if args.wait != 0 && install_lock.is_none() {
                     let lock_began = rune_core::time::now();
                     install_lock = crate::tx::InstallLock::acquire(&args.root, false).ok();
@@ -373,6 +372,7 @@ pub(crate) fn run_apply_args_inner(
                         timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
                         timing.place_us = Some(crate::apply::elapsed_us_since(place_began));
                         if !matched {
+                            log.flush_and_disable_buffering();
                             let before = counting.sha256_calls();
                             let rec = recovery::recover_post_publish_mismatch_with(
                                 args,
