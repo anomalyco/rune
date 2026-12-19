@@ -494,13 +494,13 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn finish(self, text: &mut TextSystem, tx: &Tx) -> Measured { self.finish_from(text, tx, 0) }
 
     #[doc(hidden)] pub fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
+        let had_memo_cull_overlap = flatten::plain_reuse::DeferTextPatchGuard::has_memo_cull_overlap(&self);
         let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = loop {
-            passes += 1;
-            self.pass = Pass::of(passes);
+            passes += 1; self.pass = Pass::of(passes);
             self.abandon_build_staging();
             // Degenerate zero-height runs fall back to a full measurement instead of
             // an unbounded retry loop. Normal transcripts need one pass.
-            let vm = self.measure_view(text, tx, self.pass.forced());
+            let vm = self.measure_view(text, tx, self.pass.forced(), had_memo_cull_overlap);
             if !self.measure_virtuals(&vm.nodes, &vm.layout, tx.commit.pins_bottom(), Some(tx)) || self.pass.forced() { break vm; }
             self.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
         };
@@ -545,7 +545,7 @@ impl Measurement<'_> {
         }
     }
 
-    fn measure_view(&mut self, text: &mut TextSystem, tx: &Tx, force_all: bool) -> ViewMeasured {
+    fn measure_view(&mut self, text: &mut TextSystem, tx: &Tx, force_all: bool, had_memo_cull_overlap: bool) -> ViewMeasured {
         let scale = self.env.scale;
         let fresh_cx = |this: &Self| this.fresh_cx();
         let mut keep_windows = true;
@@ -669,7 +669,7 @@ impl Measurement<'_> {
                 let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
                 path_buf.clear();
                 self.memo_reuse.parked.begin_flatten();
-                let defer_patch = flatten::plain_reuse::DeferTextPatchGuard::for_measurement(self);
+                let defer_patch = flatten::plain_reuse::DeferTextPatchGuard::for_measurement(self, had_memo_cull_overlap);
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
                     old_present_len: self.memo.present_len,

@@ -643,7 +643,7 @@ impl RuntimeCore {
                     // never from `prop::FRAME`. When size (w, h) is unchanged and not already
                     // animating, land immediately so a commit after scroll neither starts a phantom
                     // frame spring (marking descendants `ANCESTOR_ANIMATED`) nor sets `slid[i]`.
-                    let frame_anim = if nodes[i].above.is_some()
+                    let mut frame_anim = if nodes[i].above.is_some()
                         && !self.scene.store().is_animating(id, prop::FRAME)
                         && was.is_some_and(|r| r.w == scene_rect.w && r.h == scene_rect.h)
                     {
@@ -651,6 +651,30 @@ impl RuntimeCore {
                     } else {
                         layout_anim
                     };
+                    if frame_anim != LayoutAnim::INSTANT
+                        && let Some(rare) = nodes[i].cold.get().and_then(|c| c.rare.get())
+                    {
+                        let (mut sx, mut sy) = (false, false);
+                        for b in &rare.live {
+                            if b.is_declarative() && b.enter.is_none_or(|a| a.is_instant()) {
+                                match b.property {
+                                    crate::live::Property::Width => sx = true,
+                                    crate::live::Property::Height => sy = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if sx || sy {
+                            let idle = !self.scene.store().is_animating(id, prop::FRAME);
+                            if sx || (idle && was.is_some_and(|r| r.x == scene_rect.x && r.w == scene_rect.w)) {
+                                frame_anim.x = Anim::INSTANT;
+                            }
+                            if sy || (idle && was.is_some_and(|r| r.y == scene_rect.y && r.h == scene_rect.h)) {
+                                frame_anim.y = Anim::INSTANT;
+                            }
+                            frame_anim.lead = None;
+                        }
+                    }
                     let ry = if fit_ride != 0.0 && (i == 0 || rides_i) { fit_ride } else { 0.0 };
                     if was.is_some_and(|r| {
                         (frame_anim.x != Anim::INSTANT && r.x != scene_rect.x)
