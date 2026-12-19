@@ -29,6 +29,8 @@ pub use rune_core::{Waker, tok};
 #[cfg(feature = "full-runtime")]
 mod app;
 #[cfg(feature = "full-runtime")]
+mod compute_module;
+#[cfg(feature = "full-runtime")]
 mod flight;
 #[cfg(feature = "full-runtime")]
 mod frame;
@@ -811,14 +813,26 @@ pub mod live {
     pub use rune_shape::LiveShape;
 }
 #[cfg(feature = "full-runtime")]
+pub mod task {
+    pub use crate::compute_module::{
+        ComputeModule, ComputeModuleSpec, ModuleConfig, ModuleError, ModuleExports, ModuleStatus,
+        WireError,
+    };
+    pub use rune_core::task::*;
+}
+#[cfg(feature = "full-runtime")]
+pub use compute_module::{
+    ComputeModule, ComputeModuleSpec, ModuleConfig, ModuleError, ModuleExports, ModuleStatus,
+};
+#[cfg(feature = "full-runtime")]
 pub use rune_core::{
     BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder, DateSep,
     DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
     DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
     Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
     color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
-    marks, network, on_diagnostic, prefs, process, selector, sync, tap_diagnostics, task, theme,
-    time, tok, tracked,
+    marks, network, on_diagnostic, prefs, process, selector, sync, tap_diagnostics, theme, time,
+    tok, tracked,
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_shape as shape;

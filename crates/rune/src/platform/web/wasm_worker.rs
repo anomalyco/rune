@@ -15,7 +15,7 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use crate::Waker;
 use crate::machine::Attempt;
 
-pub use super::web_math::wasm_worker::{
+pub use super::wasm_worker::{
     DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_INIT_DEADLINE_MS, DEFAULT_MAX_BACKOFF_MS,
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_QUEUED,
     DEFAULT_MAX_WASM_BYTES, DEFAULT_REQUEST_DEADLINE_MS, MIN_WASM_BYTES, WASM_MAGIC,
@@ -24,7 +24,7 @@ pub use super::web_math::wasm_worker::{
     decode_request_frame, encode_reply_frame, encode_request_frame, validate_module_url,
     validate_wasm_bytes,
 };
-use super::web_math::wasm_worker::{WorkerEffect, WorkerEvent, WorkerMachine, drive_machine};
+use super::wasm_worker::{WorkerEffect, WorkerEvent, WorkerMachine, drive_machine};
 
 #[wasm_bindgen(module = "/src/platform/web/wasm_worker.js")]
 extern "C" {

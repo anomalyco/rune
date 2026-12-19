@@ -6,9 +6,14 @@
 //! check, stale-reply guard, deadline timeout, backoff, and teardown transition compiles and runs
 //! in native unit tests off `wasm32`.
 
+#![cfg_attr(not(test), allow(dead_code))]
+
 use std::fmt;
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[path = "wasm_worker/state.rs"]
 mod state;
+#[cfg(any(target_arch = "wasm32", test))]
 #[allow(unused_imports)]
 pub(crate) use state::{
     WorkerEffect, WorkerEvent, WorkerMachine, WorkerState, backoff_ms, drive_machine,
@@ -368,6 +373,7 @@ pub enum WasmWorkerError {
     WorkerCrashed,
     GuestFailed,
     Wire(WireError),
+    Unsupported,
     Disposed,
 }
 
@@ -386,6 +392,7 @@ impl fmt::Display for WasmWorkerError {
             Self::WorkerCrashed => f.write_str("wasm worker crashed"),
             Self::GuestFailed => f.write_str("wasm guest reported an error"),
             Self::Wire(err) => write!(f, "wasm worker wire error: {err}"),
+            Self::Unsupported => f.write_str("compute module backend is unsupported on this target"),
             Self::Disposed => f.write_str("wasm worker has been terminated"),
         }
     }
