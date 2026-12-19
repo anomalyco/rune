@@ -1,0 +1,1 @@
+- Fixed a startup index/underflow panic in `rune-text`'s ASCII punctuation fast-path audit (`#10212`) when a punctuation glyph sits at the first or last position of a contextual rule sequence (`then_some` -> `then`).
