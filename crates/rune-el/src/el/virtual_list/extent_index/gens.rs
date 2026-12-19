@@ -147,12 +147,25 @@ impl LeafGens {
             *self = match other {
                 Self::Uniform(g) => Self::Uniform(g),
                 Self::Mixed(mut v) => {
-                    if skip_first && !v.is_empty() {
-                        v.drain(..1);
+                    if skip_first {
+                        let collapsed = v
+                            .get(1..)
+                            .and_then(<[u32]>::split_first)
+                            .filter(|&(&first, rest)| rest.iter().all(|&g| g == first))
+                            .map(|(&first, _)| first);
+                        if let Some(first) = collapsed {
+                            Self::Uniform(first)
+                        } else {
+                            if !v.is_empty() {
+                                v.drain(..1);
+                            }
+                            Self::Mixed(v)
+                        }
+                    } else {
+                        let mut out = Self::Mixed(v);
+                        out.collapse();
+                        out
                     }
-                    let mut out = Self::Mixed(v);
-                    out.collapse();
-                    out
                 }
             };
             return;
@@ -392,3 +405,7 @@ impl LeafGens {
         MergedLeaf::Two(a_runs, a_gens, right_runs, right_gens)
     }
 }
+
+#[cfg(test)]
+#[path = "gens_tests.rs"]
+mod gens_tests;

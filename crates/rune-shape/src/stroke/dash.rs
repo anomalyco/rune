@@ -343,7 +343,9 @@ pub(super) fn dash_polyline_into(
                 let added = (f_en - (f_st + skip)) as u32;
                 out.pts.extend_from_within(f_st + skip..f_en);
                 out.pieces[last_idx].len += added;
-                out.pieces.remove(0);
+                // Moves the merged seam piece to index 0 in O(1), keeping forward cyclic contour
+                // order; both `expand.rs` consumers are independent of piece start index.
+                out.pieces.swap_remove(0);
             }
         }
     }
@@ -528,3 +530,7 @@ fn initial_dash_state(dash: &[f32], period: f64, offset: f64) -> (usize, f64) {
     }
     (0, f64::from(dash[0]))
 }
+
+#[cfg(test)]
+#[path = "dash_seam_tests.rs"]
+mod dash_seam_tests;

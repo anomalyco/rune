@@ -1,8 +1,12 @@
 //! String wiping, byte-range extraction, concealment, and text-case remapping on [`TextSpec`].
 
+use rune_core::SmallVec;
+
 use crate::text::{Link, Span};
 
 use super::{SharedSpans, TextCold, TextSpec, TextStr};
+
+type Cut<'a> = (u32, u32, Option<&'a str>);
 
 /// What [`TextSpec::extract_slice`] reads from a text's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +107,16 @@ fn wipe_text_helps(helps: &mut Vec<crate::el::TextHelp>) {
     list.truncate(write);
 }
 
-/// Emits the sub-ranges of `a..b` outside sorted disjoint `reps` into `cuts`.
+/// Emits the sub-ranges of `a..b` outside the sorted disjoint prefix `cuts[..rep_count]` into
+/// `cuts`.
 fn push_uncopied_outside_reps<'a>(
     mut a: u32,
     b: u32,
-    reps: &[(u32, u32, Option<&'a str>)],
-    cuts: &mut Vec<(u32, u32, Option<&'a str>)>,
+    rep_count: usize,
+    cuts: &mut SmallVec<Cut<'a>, 8>,
 ) {
-    for &(ra, rb, _) in reps {
+    for i in 0..rep_count {
+        let (ra, rb, _) = cuts[i];
         if rb <= a { continue; }
         if ra >= b { break; }
         if ra > a {
@@ -271,11 +277,10 @@ impl TextSpec {
                 || (how.a11y_ranges && !self.cold.source_a11y_replacements.is_empty()));
         if use_source_cuts && let Some(src) = &self.cold.source {
             let (sa, sb) = src.source_range(start, end)?;
-            let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > sa && a < sb;
-            let mut a11y_reps: Vec<(u32, u32, Option<&str>)> = Vec::new();
+            let mut cuts: SmallVec<Cut<'a>, 8> = SmallVec::new();
             if how.a11y_ranges {
                 if !self.cold.source_a11y_replacements.is_empty() {
-                    a11y_reps.extend(
+                    cuts.extend(
                         self.cold
                             .source_a11y_replacements
                             .iter()
@@ -283,7 +288,7 @@ impl TextSpec {
                             .map(|(a, b, l)| (*a, *b, (*a >= sa && !l.is_empty()).then_some(l.as_str()))),
                     );
                 } else {
-                    a11y_reps.extend(
+                    cuts.extend(
                         self.cold
                             .a11y_replacements
                             .iter()
@@ -295,38 +300,38 @@ impl TextSpec {
                     );
                 }
             }
-            let mut cuts = if how.labels || how.drop_uncopied {
-                let mut cuts = a11y_reps.clone();
-                if how.labels {
-                    cuts.extend(
-                        self.labelled_images()
-                            .filter_map(|(a, b, l)| {
-                                let (la, lb) = src.source_range(a, b)?;
-                                let hit = a11y_reps.iter().any(|&(ra, rb, _)| ra < lb && la < rb);
-                                (la < lb && !hit).then_some((la, lb, Some(l)))
-                            })
-                            .filter(within),
-                    );
-                }
-                if how.drop_uncopied {
-                    if !self.cold.source_uncopied.is_empty() {
-                        for &(a, b) in &self.cold.source_uncopied {
-                            if b > sa && a < sb {
-                                push_uncopied_outside_reps(a, b, &a11y_reps, &mut cuts);
-                            }
-                        }
-                    } else {
-                        for &(a, b) in &self.cold.uncopied {
-                            if let Some((ua, ub)) = src.source_range(a, b) && ua < ub && ub > sa && ua < sb {
-                                push_uncopied_outside_reps(ua, ub, &a11y_reps, &mut cuts);
-                            }
+            let rep_count = cuts.len();
+            if how.labels {
+                for (a, b, l) in self.labelled_images() {
+                    if let Some((la, lb)) = src.source_range(a, b)
+                        && la < lb
+                        && lb > sa
+                        && la < sb
+                    {
+                        let hit = cuts[..rep_count]
+                            .iter()
+                            .any(|&(ra, rb, _)| ra < lb && la < rb);
+                        if !hit {
+                            cuts.push((la, lb, Some(l)));
                         }
                     }
                 }
-                cuts
-            } else {
-                a11y_reps
-            };
+            }
+            if how.drop_uncopied {
+                if !self.cold.source_uncopied.is_empty() {
+                    for &(a, b) in &self.cold.source_uncopied {
+                        if b > sa && a < sb {
+                            push_uncopied_outside_reps(a, b, rep_count, &mut cuts);
+                        }
+                    }
+                } else {
+                    for &(a, b) in &self.cold.uncopied {
+                        if let Some((ua, ub)) = src.source_range(a, b) && ua < ub && ub > sa && ua < sb {
+                            push_uncopied_outside_reps(ua, ub, rep_count, &mut cuts);
+                        }
+                    }
+                }
+            }
             if cuts.is_empty() {
                 return src.text.get(sa as usize..sb as usize).map(std::borrow::Cow::Borrowed);
             }
@@ -347,10 +352,9 @@ impl TextSpec {
         } else {
             content.get(a as usize..b as usize)
         };
-        let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > start && a < end;
-        let mut a11y_reps: Vec<(u32, u32, Option<&str>)> = Vec::new();
+        let mut cuts: SmallVec<Cut<'a>, 8> = SmallVec::new();
         if how.a11y_ranges && !self.cold.a11y_replacements.is_empty() {
-            a11y_reps.extend(
+            cuts.extend(
                 self.cold
                     .a11y_replacements
                     .iter()
@@ -358,27 +362,26 @@ impl TextSpec {
                     .map(|(a, b, l)| (*a, *b, (*a >= start && !l.is_empty()).then_some(l.as_str()))),
             );
         }
-        let mut cuts = if how.labels || how.drop_uncopied {
-            let mut cuts = a11y_reps.clone();
-            if how.labels {
-                cuts.extend(
-                    self.labelled_images()
-                        .filter(|&(a, b, _)| !a11y_reps.iter().any(|&(ra, rb, _)| ra < b && a < rb))
-                        .map(|(a, b, l)| (a, b, Some(l)))
-                        .filter(within),
-                );
-            }
-            if how.drop_uncopied {
-                for &(a, b) in &self.cold.uncopied {
-                    if b > start && a < end {
-                        push_uncopied_outside_reps(a, b, &a11y_reps, &mut cuts);
+        let rep_count = cuts.len();
+        if how.labels {
+            for (a, b, l) in self.labelled_images() {
+                if b > start && a < end {
+                    let hit = cuts[..rep_count]
+                        .iter()
+                        .any(|&(ra, rb, _)| ra < b && a < rb);
+                    if !hit {
+                        cuts.push((a, b, Some(l)));
                     }
                 }
             }
-            cuts
-        } else {
-            a11y_reps
-        };
+        }
+        if how.drop_uncopied {
+            for &(a, b) in &self.cold.uncopied {
+                if b > start && a < end {
+                    push_uncopied_outside_reps(a, b, rep_count, &mut cuts);
+                }
+            }
+        }
         if cuts.is_empty() {
             return slice(start, end).map(std::borrow::Cow::Borrowed);
         }
@@ -608,13 +611,21 @@ impl TextSpec {
                 let _ = self.spans.as_mut_slice();
             }
             let mut spans = Vec::new();
+            let mut bounds: SmallVec<u32, 8> = SmallVec::new();
             for span in &self.spans {
-                let mut bounds = vec![span.start, span.end];
+                bounds.clear();
+                bounds.push(span.start);
+                bounds.push(span.end);
                 for &(a, b, _, _) in &self.cold.rings {
                     bounds.extend([a, b].into_iter().filter(|&p| span.start < p && p < span.end));
                 }
-                rune_core::sort::sort_u32(&mut bounds);
-                bounds.dedup();
+                rune_core::sort::sort_u32(bounds.as_mut_slice());
+                let mut prev = None;
+                bounds.retain(|&p| {
+                    let keep = prev != Some(p);
+                    prev = Some(p);
+                    keep
+                });
                 spans.extend(bounds.windows(2).map(|w| Span { start: w[0], end: w[1], ..span.clone() }));
             }
             self.spans = SharedSpans::from_vec(spans);
@@ -677,3 +688,7 @@ impl TextSpec {
         self.cold.source = Some(Box::new(source));
     }
 }
+
+#[cfg(test)]
+#[path = "ranges_scratch_tests.rs"]
+mod ranges_scratch_tests;
