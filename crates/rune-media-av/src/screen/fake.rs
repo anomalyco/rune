@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    CaptureState, MediaPermission, ScreenCaptureConfig, ScreenCaptureError, ScreenListOptions,
-    ScreenPickerKind, ScreenSourceInfo, ScreenTarget, clean_string, normalize_sources,
+    CaptureState, MAX_THUMBNAIL_SIDE, MediaPermission, ScreenCaptureConfig, ScreenCaptureError,
+    ScreenListOptions, ScreenPickerKind, ScreenSourceInfo, ScreenTarget, clean_string,
+    fit_thumbnail_size, normalize_sources,
 };
 use crate::lock::lock;
 use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
@@ -131,7 +132,8 @@ impl FakeScreenCapture {
         self
     }
 
-    /// Registers a thumbnail for `source_id` (builder style).
+    /// Registers a thumbnail for `source_id` (builder style). Scaled down to fit
+    /// `max_size.min(4096)` when queried via [`ScreenSource::thumbnail`](super::ScreenSource::thumbnail).
     #[must_use]
     pub fn thumbnail(self, source_id: impl Into<String>, pixels: Pixels) -> Self {
         self.set_thumbnail(source_id, pixels);
@@ -207,7 +209,8 @@ impl FakeScreenCapture {
         lock(&self.state).sources = normalized;
     }
 
-    /// Registers or replaces the thumbnail returned for `source_id`.
+    /// Registers or replaces the thumbnail returned for `source_id`. Scaled down to fit
+    /// `max_size.min(4096)` when queried via [`ScreenSource::thumbnail`](super::ScreenSource::thumbnail).
     pub fn set_thumbnail(&self, source_id: impl Into<String>, pixels: Pixels) {
         let key = clean_string(&source_id.into());
         if !key.is_empty() {
@@ -439,8 +442,49 @@ pub(super) fn installed_sources(options: &ScreenListOptions) -> Option<Vec<Scree
     })
 }
 
-pub(super) fn installed_thumbnail(source_id: &str) -> Option<Option<Pixels>> {
-    installed().map(|fake| lock(&fake.state).thumbnails.get(source_id).cloned())
+fn fit_fake_thumbnail(pixels: Pixels, max_size: u32) -> Option<Pixels> {
+    let cap = max_size.min(MAX_THUMBNAIL_SIDE);
+    if cap == 0 {
+        return None;
+    }
+    let (w, h) = pixels.size();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if w <= cap && h <= cap {
+        return Some(pixels);
+    }
+    pixels.with_rgba(|sw, sh, src| {
+        let expected = (sw as usize).checked_mul(sh as usize)?.checked_mul(4)?;
+        if sw == 0 || sh == 0 || src.len() < expected {
+            return None;
+        }
+        let [tw, th] = fit_thumbnail_size(sw, sh, cap);
+        let out_len = (tw as usize).checked_mul(th as usize)?.checked_mul(4)?;
+        let mut out = Vec::with_capacity(out_len);
+        let sw_usize = sw as usize;
+        let sw_u64 = u64::from(sw);
+        let sh_u64 = u64::from(sh);
+        let tw_u64 = u64::from(tw);
+        let th_u64 = u64::from(th);
+        for y in 0..th {
+            let sy = ((u64::from(y) * sh_u64) / th_u64) as usize;
+            let row = sy * sw_usize;
+            for x in 0..tw {
+                let sx = ((u64::from(x) * sw_u64) / tw_u64) as usize;
+                let off = (row + sx) * 4;
+                out.extend_from_slice(&src[off..off + 4]);
+            }
+        }
+        Some(Pixels::from_rgba(tw, th, out))
+    })?
+}
+
+pub(super) fn installed_thumbnail(source_id: &str, max_size: u32) -> Option<Option<Pixels>> {
+    installed().map(|fake| {
+        let pixels = lock(&fake.state).thumbnails.get(source_id).cloned()?;
+        fit_fake_thumbnail(pixels, max_size)
+    })
 }
 
 pub(super) fn start_installed(

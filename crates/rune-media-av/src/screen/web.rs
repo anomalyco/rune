@@ -74,7 +74,7 @@ pub(super) fn fallback_poll_interval_ms(fps: u32) -> i32 {
 mod dom {
     use super::{
         classify_display_media_error, classify_display_media_permission, cursor_constraint,
-        fallback_poll_interval_ms, self_surface_constraint,
+        fallback_poll_interval_ms, format_dom_error, self_surface_constraint,
     };
     use crate::native_surface::NativeSurface;
     use crate::screen::{
@@ -99,8 +99,6 @@ mod dom {
     const PERM_DENIED: u8 = 2;
     const PERM_RESTRICTED: u8 = 3;
 
-    const MAX_TRACKS: u32 = 128;
-
     static CACHED_PERMISSION: AtomicU8 = AtomicU8::new(PERM_UNDETERMINED);
     static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -113,6 +111,7 @@ mod dom {
 
     struct ActiveWebSession {
         stream: JsValue,
+        initial_tracks: Vec<JsValue>,
         media: web_sys::HtmlMediaElement,
         video: web_sys::HtmlVideoElement,
         detached: Rc<Cell<bool>>,
@@ -121,6 +120,17 @@ mod dom {
         poll_handle: Option<(i32, Closure<dyn FnMut()>)>,
         on_ended: Closure<dyn FnMut(web_sys::Event)>,
         ended_targets: Vec<(web_sys::EventTarget, &'static str)>,
+    }
+
+    fn clear_media_src(media: &web_sys::HtmlMediaElement) {
+        media.pause().ok();
+        js_sys::Reflect::set(
+            media.as_ref(),
+            &JsValue::from_str("srcObject"),
+            &JsValue::NULL,
+        )
+        .ok();
+        media.load();
     }
 
     impl Drop for ActiveWebSession {
@@ -138,15 +148,9 @@ mod dom {
                     .remove_event_listener_with_callback(event, cb_fn)
                     .ok();
             }
-            self.media.pause().ok();
-            js_sys::Reflect::set(
-                self.media.as_ref(),
-                &JsValue::from_str("srcObject"),
-                &JsValue::NULL,
-            )
-            .ok();
-            self.media.load();
-            stop_tracks(&self.stream);
+            clear_media_src(&self.media);
+            let retained = std::mem::take(&mut self.initial_tracks);
+            stop_tracks(&self.stream, &retained);
         }
     }
 
@@ -172,6 +176,26 @@ mod dom {
             .flatten();
         // Drop outside `SESSIONS`'s `RefCell` borrow so synchronous DOM events cannot re-enter.
         drop(removed);
+    }
+
+    fn fail_web_session(
+        session_id: u64,
+        detached: &Cell<bool>,
+        state: &CaptureState,
+        err: ScreenCaptureError,
+        defer_remove: bool,
+    ) {
+        if detached.replace(true) || state.is_stopped() {
+            return;
+        }
+        state.fail(err);
+        if defer_remove {
+            spawn_local(async move {
+                remove_session(session_id);
+            });
+        } else {
+            remove_session(session_id);
+        }
     }
 
     fn load_permission() -> MediaPermission {
@@ -229,17 +253,24 @@ mod dom {
             return Vec::new();
         }
         let arr = js_sys::Array::from(&list);
-        let len = arr.length().min(MAX_TRACKS);
+        let len = arr.length();
         (0..len).map(|idx| arr.get(idx)).collect()
     }
 
-    fn stop_tracks(stream: &JsValue) {
+    fn stop_track(track: &JsValue) {
+        if let Ok(stop) = js_sys::Reflect::get(track, &JsValue::from_str("stop"))
+            && let Ok(stop) = stop.dyn_into::<js_sys::Function>()
+        {
+            stop.call0(track).ok();
+        }
+    }
+
+    fn stop_tracks(stream: &JsValue, retained: &[JsValue]) {
+        for track in retained {
+            stop_track(track);
+        }
         for track in get_tracks(stream, "getTracks") {
-            if let Ok(stop) = js_sys::Reflect::get(&track, &JsValue::from_str("stop"))
-                && let Ok(stop) = stop.dyn_into::<js_sys::Function>()
-            {
-                stop.call0(&track).ok();
-            }
+            stop_track(&track);
         }
     }
 
@@ -282,9 +313,9 @@ mod dom {
         video: &web_sys::HtmlVideoElement,
         cb: &Closure<dyn FnMut(f64, JsValue)>,
         handle: &Cell<Option<u32>>,
-    ) {
+    ) -> bool {
         if handle.get().is_some() {
-            return;
+            return true;
         }
         let Some(func) = js_sys::Reflect::get(
             video.as_ref(),
@@ -292,13 +323,16 @@ mod dom {
         )
         .ok()
         .and_then(|v| v.dyn_into::<js_sys::Function>().ok()) else {
-            return;
+            return false;
         };
-        if let Ok(id) = func.call1(video.as_ref(), cb.as_ref())
-            && let Some(num) = id.as_f64()
-        {
-            handle.set(Some(num as u32));
-        }
+        let Ok(id) = func.call1(video.as_ref(), cb.as_ref()) else {
+            return false;
+        };
+        let Some(num) = id.as_f64().filter(|n| n.is_finite()) else {
+            return false;
+        };
+        handle.set(Some(num as u32));
+        true
     }
 
     fn cancel_rvfc(video: &web_sys::HtmlVideoElement, handle: &Cell<Option<u32>>) {
@@ -342,6 +376,7 @@ mod dom {
     fn attach_stream(
         session_id: u64,
         stream: JsValue,
+        initial_tracks: Vec<JsValue>,
         fps: u32,
         surface: NativeSurface,
         capture_state: &Arc<CaptureState>,
@@ -375,12 +410,6 @@ mod dom {
             |_| ScreenCaptureError::Backend("couldn't bind MediaStream to <video>".into()),
         )?;
 
-        if let Ok(play_promise) = media.play() {
-            spawn_local(async move {
-                JsFuture::from(play_promise).await.ok();
-            });
-        }
-
         let detached = Rc::new(Cell::new(false));
         let rvfc_handle = Rc::new(Cell::new(None));
         let rvfc_slot: RvfcSlot = Rc::new(RefCell::new(None));
@@ -388,6 +417,7 @@ mod dom {
 
         let poll_handle = if has_rvfc(&video) {
             let detached_c = Rc::clone(&detached);
+            let state_c = Arc::clone(capture_state);
             let video_c = video.clone();
             let media_c = media.clone();
             let surface_c = surface.clone();
@@ -400,14 +430,36 @@ mod dom {
                 }
                 handle_c.set(None);
                 push_video_frame(&video_c, &media_c, &surface_c, &seq_c);
-                if let Some(slot) = slot_weak.upgrade()
-                    && let Ok(guard) = slot.try_borrow()
-                    && let Some(cb_ref) = guard.as_ref()
-                {
-                    arm_rvfc(&video_c, cb_ref, &handle_c);
+                if detached_c.get() {
+                    return;
+                }
+                let armed = slot_weak
+                    .upgrade()
+                    .and_then(|slot| {
+                        let guard = slot.try_borrow().ok()?;
+                        let cb_ref = guard.as_ref()?;
+                        Some(arm_rvfc(&video_c, cb_ref, &handle_c))
+                    })
+                    .unwrap_or(false);
+                if !armed {
+                    fail_web_session(
+                        session_id,
+                        &detached_c,
+                        &state_c,
+                        ScreenCaptureError::Backend(
+                            "couldn't re-register requestVideoFrameCallback for screen capture"
+                                .into(),
+                        ),
+                        true,
+                    );
                 }
             });
-            arm_rvfc(&video, &cb, &rvfc_handle);
+            if !arm_rvfc(&video, &cb, &rvfc_handle) {
+                clear_media_src(&media);
+                return Err(ScreenCaptureError::Backend(
+                    "couldn't register requestVideoFrameCallback for screen capture".into(),
+                ));
+            }
             *rvfc_slot.borrow_mut() = Some(cb);
             None
         } else {
@@ -422,13 +474,18 @@ mod dom {
                 }
                 push_video_frame(&video_c, &media_c, &surface_c, &seq_c);
             });
-            window
+            let id = window
                 .set_interval_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     fallback_poll_interval_ms(fps),
                 )
-                .ok()
-                .map(|id| (id, cb))
+                .map_err(|_| {
+                    clear_media_src(&media);
+                    ScreenCaptureError::Backend(
+                        "couldn't register polling timer for screen capture".into(),
+                    )
+                })?;
+            Some((id, cb))
         };
 
         let detached_end = Rc::clone(&detached);
@@ -459,10 +516,9 @@ mod dom {
             }
         }
 
-        push_video_frame(&video, &media, &surface, &frame_seq);
-
-        Ok(ActiveWebSession {
+        let active = ActiveWebSession {
             stream,
+            initial_tracks,
             media,
             video,
             detached,
@@ -471,7 +527,36 @@ mod dom {
             poll_handle,
             on_ended,
             ended_targets,
-        })
+        };
+
+        // Dropping `active` on error cleans up callbacks, listeners, `srcObject`, and tracks.
+        let play_promise = active.media.play().map_err(|err| {
+            let msg = js_prop_str(&err, "message");
+            ScreenCaptureError::Backend(format_dom_error(
+                "couldn't start screen capture playback",
+                &msg,
+            ))
+        })?;
+        let detached_play = Rc::clone(&active.detached);
+        let state_play = Arc::clone(capture_state);
+        spawn_local(async move {
+            if let Err(err) = JsFuture::from(play_promise).await {
+                let msg = js_prop_str(&err, "message");
+                fail_web_session(
+                    session_id,
+                    &detached_play,
+                    &state_play,
+                    ScreenCaptureError::Backend(format_dom_error(
+                        "screen capture playback failed",
+                        &msg,
+                    )),
+                    false,
+                );
+            }
+        });
+
+        push_video_frame(&active.video, &active.media, &surface, &frame_seq);
+        Ok(active)
     }
 
     pub(in crate::screen) fn permission() -> MediaPermission {
@@ -547,6 +632,7 @@ mod dom {
         spawn_local(async move {
             match JsFuture::from(promise).await {
                 Ok(stream) => {
+                    let initial_tracks = get_tracks(&stream, "getTracks");
                     let still_pending = !state.is_stopped()
                         && SESSIONS
                             .try_with(|map| {
@@ -554,20 +640,33 @@ mod dom {
                             })
                             .unwrap_or(false);
                     if !still_pending {
-                        stop_tracks(&stream);
                         remove_session(session_id);
+                        stop_tracks(&stream, &initial_tracks);
                         return;
                     }
                     store_permission(MediaPermission::Granted);
-                    match attach_stream(session_id, stream.clone(), fps, surface, &state) {
+                    match attach_stream(
+                        session_id,
+                        stream.clone(),
+                        initial_tracks.clone(),
+                        fps,
+                        surface,
+                        &state,
+                    ) {
                         Ok(active) => {
                             let replaced = SESSIONS
                                 .try_with(|map| {
                                     let mut map = map.borrow_mut();
-                                    if matches!(map.get(&session_id), Some(WebSession::Pending)) {
+                                    if !state.is_stopped()
+                                        && matches!(map.get(&session_id), Some(WebSession::Pending))
+                                    {
                                         map.insert(session_id, WebSession::Active(active));
                                         None
                                     } else {
+                                        if matches!(map.get(&session_id), Some(WebSession::Pending))
+                                        {
+                                            map.remove(&session_id);
+                                        }
                                         Some(active)
                                     }
                                 })
@@ -576,9 +675,11 @@ mod dom {
                             drop(replaced);
                         }
                         Err(err) => {
-                            stop_tracks(&stream);
                             remove_session(session_id);
-                            state.fail(err);
+                            stop_tracks(&stream, &initial_tracks);
+                            if !state.is_stopped() {
+                                state.fail(err);
+                            }
                         }
                     }
                 }

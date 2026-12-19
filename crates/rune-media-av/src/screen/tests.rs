@@ -13,9 +13,9 @@ use super::web::{
     fallback_poll_interval_ms, self_surface_constraint,
 };
 use super::{
-    FakeScreenCapture, MediaPermission, ScreenCapture, ScreenCaptureConfig, ScreenCaptureError,
-    ScreenListOptions, ScreenPickerKind, ScreenSource, ScreenSourceInfo, ScreenSourceKind,
-    ScreenTarget, fit_thumbnail_size, normalize_sources,
+    FakeScreenCapture, MAX_THUMBNAIL_SIDE, MediaPermission, ScreenCapture, ScreenCaptureConfig,
+    ScreenCaptureError, ScreenListOptions, ScreenPickerKind, ScreenSource, ScreenSourceInfo,
+    ScreenSourceKind, ScreenTarget, fit_thumbnail_size, normalize_sources,
 };
 use crate::MicPermission;
 use rune_image::Pixels;
@@ -489,4 +489,39 @@ fn apple_and_web_pure_helpers() {
     assert_eq!(fallback_poll_interval_ms(30), 33);
     assert_eq!(fallback_poll_interval_ms(120), 16);
     assert_eq!(fallback_poll_interval_ms(0), 1000);
+}
+
+#[test]
+fn fake_thumbnail_respects_max_size_bounds() {
+    let pixel = [10u8, 20, 30, 255];
+    let fake = FakeScreenCapture::new()
+        .thumbnail("wide", Pixels::from_rgba(16, 8, pixel.repeat(16 * 8)))
+        .thumbnail("tall", Pixels::from_rgba(4, 20, pixel.repeat(4 * 20)))
+        .thumbnail("empty", Pixels::new())
+        .thumbnail("huge", Pixels::from_rgba(4200, 2, vec![255; 4200 * 2 * 4]));
+    let _guard = fake.install();
+
+    assert!(thumb_sync("wide", 0).is_none());
+    assert!(super::fake::installed_thumbnail("wide", 0).is_some_and(|px| px.is_none()));
+    assert!(thumb_sync("empty", 32).is_none());
+
+    let scaled_wide = thumb_sync("wide", 8).expect("downscaled wide thumbnail");
+    let (w, h, rgba) = scaled_wide.to_rgba().expect("rgba bytes");
+    assert_eq!((w, h), (8, 4));
+    assert_eq!(rgba, pixel.repeat(8 * 4));
+
+    let tiny = thumb_sync("wide", 1).expect("1px bounded thumbnail");
+    assert_eq!(tiny.size(), (1, 1));
+
+    let exact = thumb_sync("wide", 16).expect("exact-fit thumbnail");
+    assert_eq!(exact.size(), (16, 8));
+
+    let unscaled = thumb_sync("wide", 64).expect("never upscaled thumbnail");
+    assert_eq!(unscaled.size(), (16, 8));
+
+    let scaled_tall = thumb_sync("tall", 10).expect("downscaled tall thumbnail");
+    assert_eq!(scaled_tall.size(), (2, 10));
+
+    let capped = thumb_sync("huge", MAX_THUMBNAIL_SIDE * 2).expect("capped huge thumbnail");
+    assert_eq!(capped.size(), (MAX_THUMBNAIL_SIDE, 2));
 }

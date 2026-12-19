@@ -14,7 +14,9 @@
 //!
 //! - **macOS (`macos-media`):** `CGPreflightScreenCaptureAccess` / `CGRequestScreenCaptureAccess`
 //!   (public CoreGraphics symbols resolved via `dlsym`) and runtime-loaded `ScreenCaptureKit`
-//!   (`SCShareableContent`, `SCContentFilter` with `excludingWindows:`, `SCStream` delivering
+//!   (`SCShareableContent`, `SCContentFilter` with application-level self-exclusion via
+//!   `initWithDisplay:excludingApplications:exceptingWindows:` when no foreign-process windows are
+//!   listed in `exclude_window_numbers` and `excludingWindows:` otherwise, `SCStream` delivering
 //!   zero-copy `CVPixelBuffer` frames into [`NativeSurface`], and `SCScreenshotManager` thumbnails
 //!   on macOS 14+). Requires macOS 12.3+ at runtime; older macOS versions and iOS are never
 //!   hard-linked against `ScreenCaptureKit`.
@@ -169,7 +171,7 @@ impl ScreenSource {
             return;
         }
         let clamped = max_size.min(MAX_THUMBNAIL_SIDE);
-        if let Some(thumb) = fake::installed_thumbnail(&cleaned) {
+        if let Some(thumb) = fake::installed_thumbnail(&cleaned, clamped) {
             callback(thumb);
             return;
         }
@@ -203,15 +205,17 @@ impl CaptureState {
     }
 
     pub(super) fn fail(&self, err: ScreenCaptureError) {
-        self.stopped.store(true, Ordering::Release);
-        let mut slot = lock(&self.error);
-        if slot.is_none() {
-            *slot = Some(err);
+        {
+            let mut slot = lock(&self.error);
+            if slot.is_none() {
+                *slot = Some(err);
+            }
         }
+        self.stopped.store(true, Ordering::Release);
     }
 }
 
-pub(super) enum ActiveBackend {
+enum ActiveBackend {
     Fake(#[allow(dead_code)] fake::FakeSessionHandle),
     #[cfg(all(target_os = "macos", feature = "macos-media"))]
     Apple(#[allow(dead_code)] apple::AppleSession),
@@ -525,7 +529,6 @@ fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Computes downscaled dimensions fitting inside `max_size` while preserving aspect ratio.
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), test))]
 pub(super) fn fit_thumbnail_size(width: u32, height: u32, max_size: u32) -> [u32; 2] {
     let cap = max_size.clamp(1, MAX_THUMBNAIL_SIDE);
     if width == 0 || height == 0 {

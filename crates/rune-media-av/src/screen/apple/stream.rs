@@ -5,8 +5,9 @@
 
 use super::imp::{
     content_array, error_description, fetch_shareable_content, find_display, find_window,
-    instances_respond_to, load_sck, lookup_sck_symbol, make_display_filter, make_stream_config,
-    make_window_filter, permission, read_window, responds_to_obj, sck_class,
+    instances_respond_to, load_sck, lookup_sck_symbol, make_display_filter,
+    make_display_filter_excluding_app, make_stream_config, make_window_filter, permission,
+    read_window, responds_to_obj, sck_class,
 };
 use super::{
     ParsedSourceId, classify_sck_error_code, is_complete_frame_status, parse_source_id,
@@ -101,19 +102,39 @@ fn sample_status_is_complete(sample: &CMSampleBuffer) -> bool {
     is_complete_frame_status(num.integer_value())
 }
 
+fn find_application_by_pid(content: &AnyObject, pid: u32) -> Option<Retained<AnyObject>> {
+    let target_pid = i32::try_from(pid).ok()?;
+    let apps = content_array(content, sel!(applications))?;
+    for idx in 0..apps.count() {
+        let Some(app) = apps.object_at_index(idx) else {
+            continue;
+        };
+        if !responds_to_obj(app.as_ptr(), sel!(processID)) {
+            continue;
+        }
+        // SAFETY: Verified `app` is a live `SCRunningApplication` responding to `processID`.
+        let app_pid: i32 = unsafe { msg_send![app.as_ptr(), processID] };
+        if app_pid == target_pid {
+            return Some(app);
+        }
+    }
+    None
+}
+
 fn collect_excluded_windows(
     content: &AnyObject,
     current_pid: u32,
     exclude_self: bool,
     excluded_ids: &[u32],
-) -> Vec<Retained<AnyObject>> {
+) -> (Vec<Retained<AnyObject>>, bool) {
     if !exclude_self && excluded_ids.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Some(windows) = content_array(content, sel!(windows)) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut out = Vec::new();
+    let mut has_foreign = false;
     for idx in 0..windows.count() {
         let Some(win_obj) = windows.object_at_index(idx) else {
             continue;
@@ -126,10 +147,13 @@ fn collect_excluded_windows(
             exclude_self,
             excluded_ids,
         ) {
+            if win.owner_pid <= 0 || win.owner_pid as u32 != current_pid {
+                has_foreign = true;
+            }
             out.push(win.obj);
         }
     }
-    out
+    (out, has_foreign)
 }
 
 fn filter_point_pixel_scale(filter: &Retained<AnyObject>) -> f32 {
@@ -179,6 +203,8 @@ struct OutputIvars {
     frame_seq: AtomicU64,
 }
 
+// SAFETY: Registered as `-[RuneScreenStreamOutput dealloc]` (`v@:`); invoked once by the
+// Objective-C runtime with a live, uniquely owned `this` pointer during deallocation.
 unsafe extern "C-unwind" fn stream_output_dealloc(this: *mut AnyObject, _cmd: Sel) {
     // SAFETY: `this` is a `RuneScreenStreamOutput` being deallocated; `_rune_ivars` holds
     // null or a uniquely owned `Box<OutputIvars>` stored by `new_stream_output`.
@@ -212,6 +238,8 @@ unsafe fn load_output_ivars<'a>(this: *mut AnyObject) -> Option<&'a OutputIvars>
     }
 }
 
+// SAFETY: Registered as `SCStreamOutput`'s `stream:didOutputSampleBuffer:ofType:` (`v@:@@q`);
+// ScreenCaptureKit supplies a live `this` and a null or live `sample` pointer for this call.
 unsafe extern "C-unwind" fn stream_did_output_sample_buffer(
     this: *mut AnyObject,
     _cmd: Sel,
@@ -250,6 +278,8 @@ unsafe extern "C-unwind" fn stream_did_output_sample_buffer(
     .ok();
 }
 
+// SAFETY: Registered as `SCStreamDelegate`'s `stream:didStopWithError:` (`v@:@@`);
+// ScreenCaptureKit supplies a live `this` and a null or live `error` pointer for this call.
 unsafe extern "C-unwind" fn stream_did_stop_with_error(
     this: *mut AnyObject,
     _cmd: Sel,
@@ -362,15 +392,16 @@ fn new_stream_output(ivars: OutputIvars) -> Option<Retained<AnyObject>> {
     Some(obj)
 }
 
+struct LiveStream {
+    stream: SendObjc,
+    delegate: SendObjc,
+    queue: SerialQueue,
+}
+
 enum StreamPhase {
-    Starting {
-        cancelled: bool,
-    },
-    Running {
-        stream: SendObjc,
-        delegate: SendObjc,
-        queue: SerialQueue,
-    },
+    Starting(Option<LiveStream>),
+    Running(LiveStream),
+    Stopping(Option<LiveStream>),
     Stopped,
 }
 
@@ -382,16 +413,21 @@ struct MacStreamShared {
 
 fn fail_capture(shared: &Arc<MacStreamShared>, err: ScreenCaptureError) {
     shared.stream_ended.store(true, Ordering::Release);
-    shared.capture_state.fail(err);
     let prev = mem::replace(&mut *lock(&shared.phase), StreamPhase::Stopped);
+    if !matches!(prev, StreamPhase::Stopping(_) | StreamPhase::Stopped)
+        && !shared.capture_state.is_stopped()
+    {
+        shared.capture_state.fail(err);
+    }
     drop(prev);
 }
 
-fn stop_sc_stream(stream: SendObjc, delegate: SendObjc, queue: SerialQueue) {
+fn stop_sc_stream(live: LiveStream) {
+    let stream = live.stream.clone();
     if !responds_to_obj(stream.0.as_ptr(), sel!(stopCaptureWithCompletionHandler:)) {
         return;
     }
-    let keep = Mutex::new(Some((stream.clone(), delegate, queue)));
+    let keep = Mutex::new(Some(live));
     let block = RcBlock::new(move |_error: *mut NSError| {
         let taken = lock(&keep).take();
         drop(taken);
@@ -400,6 +436,44 @@ fn stop_sc_stream(stream: SendObjc, delegate: SendObjc, queue: SerialQueue) {
     // `stream`, `delegate`, and `queue` alive until ScreenCaptureKit finishes stopping.
     let (): () =
         unsafe { msg_send![stream.0.as_ptr(), stopCaptureWithCompletionHandler: block.as_ptr()] };
+}
+
+fn finish_start_capture(shared: &Arc<MacStreamShared>, err: Option<ScreenCaptureError>) {
+    let (report_err, to_stop, to_drop) = {
+        let mut phase = lock(&shared.phase);
+        match (err, mem::replace(&mut *phase, StreamPhase::Stopped)) {
+            (Some(err), StreamPhase::Starting(live)) => (Some(err), None, live),
+            (Some(err), StreamPhase::Running(live)) => (Some(err), None, Some(live)),
+            (Some(_), StreamPhase::Stopping(live)) => (None, None, live),
+            (Some(_), StreamPhase::Stopped) => (None, None, None),
+            (None, StreamPhase::Starting(Some(live))) => {
+                if shared.stream_ended.load(Ordering::Acquire) {
+                    (None, None, Some(live))
+                } else {
+                    *phase = StreamPhase::Running(live);
+                    (None, None, None)
+                }
+            }
+            (None, StreamPhase::Stopping(live)) => (None, live, None),
+            (None, StreamPhase::Running(live)) => {
+                *phase = StreamPhase::Running(live);
+                (None, None, None)
+            }
+            (None, StreamPhase::Starting(None) | StreamPhase::Stopped) => (None, None, None),
+        }
+    };
+    if let Some(err) = report_err {
+        shared.stream_ended.store(true, Ordering::Release);
+        if !shared.capture_state.is_stopped() {
+            shared.capture_state.fail(err);
+        }
+    }
+    drop(to_drop);
+    if let Some(live) = to_stop
+        && !shared.stream_ended.swap(true, Ordering::AcqRel)
+    {
+        stop_sc_stream(live);
+    }
 }
 
 pub(in crate::screen) struct AppleSession {
@@ -412,22 +486,18 @@ impl Drop for AppleSession {
         let to_stop = {
             let mut phase = lock(&self.shared.phase);
             match mem::replace(&mut *phase, StreamPhase::Stopped) {
-                StreamPhase::Starting { .. } => {
-                    *phase = StreamPhase::Starting { cancelled: true };
+                StreamPhase::Starting(live) | StreamPhase::Stopping(live) => {
+                    *phase = StreamPhase::Stopping(live);
                     None
                 }
-                StreamPhase::Running {
-                    stream,
-                    delegate,
-                    queue,
-                } => Some((stream, delegate, queue)),
+                StreamPhase::Running(live) => Some(live),
                 StreamPhase::Stopped => None,
             }
         };
-        if let Some((stream, delegate, queue)) = to_stop
+        if let Some(live) = to_stop
             && !self.shared.stream_ended.swap(true, Ordering::AcqRel)
         {
-            stop_sc_stream(stream, delegate, queue);
+            stop_sc_stream(live);
         }
     }
 }
@@ -446,15 +516,50 @@ fn resolve_filter(
                     "screen source '{source_id}' was not found"
                 ))
             })?;
-            let excluded = collect_excluded_windows(
-                content,
-                current_pid,
-                config.exclude_self,
-                &config.exclude_window_numbers,
-            );
-            let filter = make_display_filter(&display, &excluded).ok_or_else(|| {
-                ScreenCaptureError::Backend("failed to create SCContentFilter".into())
-            })?;
+            // Use application-level exclusion when `exclude_self` is set and no foreign-process
+            // windows are listed, so windows opened later by this process stay excluded.
+            // `initWithDisplay:excludingApplications:exceptingWindows:` has no `excludingWindows:`
+            // parameter, so fall back to `excludingWindows:` for foreign windows or if unavailable.
+            let mut excluded = None;
+            let app_filter = if config.exclude_self {
+                let has_foreign = if config.exclude_window_numbers.is_empty() {
+                    false
+                } else {
+                    let (wins, foreign) = collect_excluded_windows(
+                        content,
+                        current_pid,
+                        true,
+                        &config.exclude_window_numbers,
+                    );
+                    excluded = Some(wins);
+                    foreign
+                };
+                if has_foreign {
+                    None
+                } else {
+                    find_application_by_pid(content, current_pid)
+                        .and_then(|app| make_display_filter_excluding_app(&display, &app))
+                }
+            } else {
+                None
+            };
+            let filter = match app_filter {
+                Some(filter) => filter,
+                None => {
+                    let wins = excluded.unwrap_or_else(|| {
+                        collect_excluded_windows(
+                            content,
+                            current_pid,
+                            config.exclude_self,
+                            &config.exclude_window_numbers,
+                        )
+                        .0
+                    });
+                    make_display_filter(&display, &wins).ok_or_else(|| {
+                        ScreenCaptureError::Backend("failed to create SCContentFilter".into())
+                    })?
+                }
+            };
             Ok((filter, w, h))
         }
         ParsedSourceId::Window(wid) => {
@@ -502,7 +607,7 @@ pub(in crate::screen) fn start(
     }
 
     let shared = Arc::new(MacStreamShared {
-        phase: Mutex::new(StreamPhase::Starting { cancelled: false }),
+        phase: Mutex::new(StreamPhase::Starting(None)),
         capture_state: state,
         stream_ended: Arc::new(AtomicBool::new(false)),
     });
@@ -512,13 +617,16 @@ pub(in crate::screen) fn start(
     let current_pid = std::process::id();
 
     fetch_shareable_content(true, false, move |content, error| {
-        if shared_cb.capture_state.is_stopped()
-            || !matches!(
-                *lock(&shared_cb.phase),
-                StreamPhase::Starting { cancelled: false }
-            )
         {
-            return;
+            let mut phase = lock(&shared_cb.phase);
+            if shared_cb.capture_state.is_stopped()
+                || !matches!(*phase, StreamPhase::Starting(None))
+            {
+                if matches!(*phase, StreamPhase::Stopping(None)) {
+                    *phase = StreamPhase::Stopped;
+                }
+                return;
+            }
         }
         if let Some(err_ref) = error {
             let msg = error_description(err_ref, "failed to query shareable screen content");
@@ -638,31 +746,38 @@ pub(in crate::screen) fn start(
             return;
         }
 
-        let stream_for_start = {
+        let stream_for_start = stream.clone();
+        let mut live = Some(LiveStream {
+            stream: SendObjc(stream),
+            delegate: SendObjc(delegate),
+            queue,
+        });
+        let start_now = {
             let mut phase = lock(&shared_cb.phase);
             if shared_cb.capture_state.is_stopped()
-                || !matches!(*phase, StreamPhase::Starting { cancelled: false })
+                || !matches!(*phase, StreamPhase::Starting(None))
             {
                 *phase = StreamPhase::Stopped;
-                return;
+                false
+            } else {
+                *phase = StreamPhase::Starting(live.take());
+                true
             }
-            let cloned = stream.clone();
-            *phase = StreamPhase::Running {
-                stream: SendObjc(stream),
-                delegate: SendObjc(delegate),
-                queue,
-            };
-            cloned
         };
+        drop(live);
+        if !start_now {
+            return;
+        }
 
         let shared_start = Arc::clone(&shared_cb);
         let start_block = RcBlock::new(move |error: *mut NSError| {
             autoreleasepool(|| {
                 // SAFETY: `error` is null or a live `NSError *` during the completion handler.
-                if let Some(err_ref) = unsafe { error.as_ref() } {
+                let err = unsafe { error.as_ref() }.map(|err_ref| {
                     let msg = error_description(err_ref, "failed to start screen capture");
-                    fail_capture(&shared_start, classify_sck_error_code(err_ref.code(), msg));
-                }
+                    classify_sck_error_code(err_ref.code(), msg)
+                });
+                finish_start_capture(&shared_start, err);
             });
         });
         // SAFETY: Verified `stream_for_start` responds to `startCaptureWithCompletionHandler:`;

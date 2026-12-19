@@ -441,6 +441,38 @@ pub(super) mod imp {
         unsafe { Retained::from_retained(raw) }
     }
 
+    pub(super) fn make_display_filter_excluding_app(
+        display: &Retained<AnyObject>,
+        app: &Retained<AnyObject>,
+    ) -> Option<Retained<AnyObject>> {
+        let cls = sck_class(c"SCContentFilter")?;
+        if !instances_respond_to(
+            cls,
+            sel!(initWithDisplay:excludingApplications:exceptingWindows:),
+        ) {
+            return None;
+        }
+        let app_ptrs = [app.as_ptr().cast_const()];
+        // SAFETY: `app_ptrs` holds one live retained `SCRunningApplication` pointer.
+        let apps = unsafe { NSArray::from_ptrs(&app_ptrs) };
+        // SAFETY: An empty slice produces a valid empty `NSArray<SCWindow *>`.
+        let empty = unsafe { NSArray::from_ptrs(&[]) };
+        // SAFETY: `cls` instances respond to
+        // `initWithDisplay:excludingApplications:exceptingWindows:`; `display`, `apps`, and
+        // `empty` are live Objective-C objects.
+        let raw: *mut AnyObject = unsafe {
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            msg_send![
+                alloc,
+                initWithDisplay: display.as_ptr(),
+                excludingApplications: apps.as_ptr(),
+                exceptingWindows: empty.as_ptr()
+            ]
+        };
+        // SAFETY: `raw` is `+1` retained per the `init` method family, or null.
+        unsafe { Retained::from_retained(raw) }
+    }
+
     pub(super) fn make_window_filter(window: &Retained<AnyObject>) -> Option<Retained<AnyObject>> {
         let cls = sck_class(c"SCContentFilter")?;
         if !instances_respond_to(cls, sel!(initWithDesktopIndependentWindow:)) {
