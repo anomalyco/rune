@@ -334,7 +334,8 @@ impl SurfaceDamageTracker {
             }
         }
 
-        let mut matched_prev = vec![false; self.committed.len()];
+        let mut matched_prev: rune_core::SmallVec<bool, 16> =
+            std::iter::repeat_n(false, self.committed.len()).collect();
         for (idx, curr) in self.latest.iter().enumerate() {
             let match_idx = if self
                 .committed

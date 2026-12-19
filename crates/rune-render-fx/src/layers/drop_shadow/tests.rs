@@ -580,7 +580,7 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     };
     assert_eq!(spares_before, 2);
     let mut enc3 = device.create_command_encoder(&Default::default());
-    let mut recorded = Vec::new();
+    let mut recorded = rune_alloc::SmallBuf::new();
     let target0 = renderer.layers_fx().targets[0].as_ref().expect("layer target");
     renderer.encode_drop_shadow_blurs(&mut enc3, 0, target0, &mut recorded);
     assert!(renderer.layers_fx().drop_shadow.cache[ci].encode_sync.has_unsubmitted_readers());

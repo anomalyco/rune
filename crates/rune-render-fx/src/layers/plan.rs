@@ -12,6 +12,9 @@ use super::*;
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "plan_isolated_tests.rs"]
+mod plan_isolated_tests;
 
 /// A layer's scope, as the planning walk recorded it.
 #[derive(Clone, Copy, Debug)]
@@ -196,12 +199,12 @@ pub fn isolated_surfaces<S>(
     if draws.is_empty() || instances.is_empty() {
         return out;
     }
-    let mut order: Vec<(u32, usize)> = draws
+    let mut order: rune_alloc::SmallVec<(u32, usize), 8> = draws
         .iter()
         .enumerate()
         .map(|(i, d)| (d.before_instance, i))
         .collect();
-    rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
+    rune_core::sort::small_sort_unstable_by(order.as_mut_slice(), |a, b| a.0 < b.0);
 
     // Pre-scan only when at least one `Kind::Layer` carries a non-normal `BlendMode`: mark each
     // direct parent `Kind::Layer` whose visible child has `!blend_mode.is_normal()` so it isolates
@@ -211,7 +214,7 @@ pub fn isolated_surfaces<S>(
         .any(|i| !i.layer_blend_mode().is_normal())
         .then(|| {
             let mut flags = vec![false; instances.len()];
-            let mut open: Vec<(usize, bool)> = Vec::new();
+            let mut open: rune_alloc::SmallVec<(usize, bool), 16> = rune_alloc::SmallVec::new();
             for (idx, inst) in instances.iter().enumerate() {
                 match inst.kind() {
                     Some(Kind::Layer) => {
@@ -234,7 +237,7 @@ pub fn isolated_surfaces<S>(
             flags
         });
 
-    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut stack: rune_alloc::SmallVec<(bool, bool), 16> = rune_alloc::SmallVec::new();
     let mut isolated_depth = 0usize;
     let mut cursor = 0usize;
 

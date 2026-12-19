@@ -245,7 +245,7 @@ impl LayersEncodeFxExt for crate::Renderer {
         // `RenderPassTimestampWrites { beginning: None, end: None }` on continuation draws.
         let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
-        let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
+        let mut recorded_targets: rune_alloc::SmallBuf<(Arc<TargetEncodeSync>, u64), 8> = rune_alloc::SmallBuf::new();
         let mut read_tiled = false;
 
         let encode_mask = damage_rects.filter(|_| !fx.plan.is_empty()).map(|rects| {
@@ -373,7 +373,7 @@ impl LayersEncodeFxExt for crate::Renderer {
         self.encode_blur_atlas_depth(encoder, depth, &mut first, begin_ts, &mut recorded_targets);
         }
         if !recorded_targets.is_empty() {
-            self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
+            self.layers.encode_tracker.record_encoder_buf(encoder, recorded_targets);
         }
         if read_tiled {
             self.record_tiled_layer_reads(encoder);

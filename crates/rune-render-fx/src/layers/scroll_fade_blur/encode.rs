@@ -6,6 +6,8 @@ use crate::layers::fx_ext::LayersCutoutFxExt as _;
 use std::ops::Range;
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
+
 use super::super::encode::TargetEncodeSync;
 use super::super::plan::Disposition;
 use super::super::{LayersFxSlotExt as _, Target};
@@ -32,7 +34,7 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
         let layer_fmt = self.layer_format();
         let pass1_pipeline = pipelines.get_pass1(layer_fmt);
         let l = fx.plan[layer_index];
-        let mut recorded: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
+        let mut recorded: SmallBuf<(Arc<TargetEncodeSync>, u64), 4> = SmallBuf::new();
         for (edge, slot) in active.strips.iter().enumerate() {
             let Some(st) = slot else { continue };
             if st.skip_render {
@@ -128,7 +130,7 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
             recorded.push((Arc::clone(&st.src.encode_sync), seq));
         }
         if !recorded.is_empty() {
-            self.layers.encode_tracker.record_encoder(encoder, recorded);
+            self.layers.encode_tracker.record_encoder_buf(encoder, recorded);
         }
     }
 

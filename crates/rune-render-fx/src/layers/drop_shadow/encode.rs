@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use rune_alloc::SmallBuf;
+
 use super::gpu::{ActiveDropShadow, CompositeBindRef, sync_busy};
 use super::{MAX_DROP_SHADOWS, checked_viewport};
 use crate::layers::{LayersFxSlotExt as _, Target};
@@ -59,7 +61,7 @@ impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
         encoder: &mut rune_gpu::CommandEncoder,
         layer_index: usize,
         target: &Target,
-        recorded_targets: &mut Vec<(Arc<TargetEncodeSync>, u64)>,
+        recorded_targets: &mut SmallBuf<(Arc<TargetEncodeSync>, u64), 8>,
     ) {
         let Some(fx) = self.layers.fx.layers_ref() else {
             return;
@@ -191,7 +193,7 @@ impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(in crate::layers) trait LayersDropShadowEncodeLayerFxExt {
-    fn encode_drop_shadow_blurs(&self, p0: &mut rune_gpu::CommandEncoder, p1: usize, p2: &Target, p3: &mut Vec<(Arc<TargetEncodeSync>, u64)>);
+    fn encode_drop_shadow_blurs(&self, p0: &mut rune_gpu::CommandEncoder, p1: usize, p2: &Target, p3: &mut SmallBuf<(Arc<TargetEncodeSync>, u64), 8>);
     fn draw_drop_shadow_pass_with_bind(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: &rune_gpu::BindGroup, p5: usize);
 }
 
