@@ -144,9 +144,11 @@ fi
 # Build with the toolchain's own cargo rather than a `cargo` wrapper on PATH, which may run
 # the build on another machine and leave no wasm here. Set CARGO to choose a cargo binary.
 cargo=${CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}
+cargo=${cargo%$'\r'}
 # Calling the toolchain's cargo directly skips rustup's proxy, so pin the toolchain for the
 # rustc it runs too: build scripts compile outside the repo, where rust-toolchain.toml can't reach.
 if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>/dev/null); then
+    toolchain=${toolchain%$'\r'}
     export RUSTUP_TOOLCHAIN=${toolchain%% *}
 fi
 build_std_cargo_args=()
@@ -159,6 +161,7 @@ if $build_std; then
             rustc_bin="$cargo_dir/rustc"
         else
             rustc_bin=$(rustup which rustc 2>/dev/null || command -v rustc || true)
+            rustc_bin=${rustc_bin%$'\r'}
         fi
     fi
     if [[ -z $rustc_bin ]]; then
@@ -196,9 +199,13 @@ print(m["workspace_root"]); print(m["target_directory"]); print(t["name"])
 print("example" if sys.argv[2] else "lib" if "cdylib" in t["crate_types"] else "bin")
 ' "$package" "$example" <<< "$meta")
 root=$(sed -n '1p' <<< "$selection")
+root=${root%$'\r'}
 target=$(sed -n '2p' <<< "$selection")
+target=${target%$'\r'}
 name=$(sed -n '3p' <<< "$selection")
+name=${name%$'\r'}
 kind=$(sed -n '4p' <<< "$selection")
+kind=${kind%$'\r'}
 if $dev; then
     # The debug profile without debug info, with dependencies at opt-level 1: an edit rebuilds
     # only this package, unoptimized, while Rune and the rest stay fast at run time.
@@ -207,6 +214,7 @@ if $dev; then
         --config 'profile.web-dev.package."*".opt-level=1')
     # `"*"` covers only non-members, so name the workspace members this package depends on.
     while IFS= read -r member; do
+        member=${member%$'\r'}
         [[ -n $member ]] && build+=(--config "profile.web-dev.package.\"$member\".opt-level=1")
     done < <(python3 -c '
 import json,sys
@@ -262,7 +270,9 @@ artifact="$target/wasm32-unknown-unknown/$profile/${name//-/_}.wasm"
 if [[ $kind == example ]]; then args=(--example "$name"); artifact="$target/wasm32-unknown-unknown/$profile/examples/$name.wasm"; fi
 if [[ $kind == bin ]]; then args=(--bin "$name"); artifact="$target/wasm32-unknown-unknown/$profile/$name.wasm"; fi
 version=$(python3 -c 'import sys,tomllib; print(next(p["version"] for p in tomllib.load(open(sys.argv[1],"rb"))["package"] if p["name"]=="wasm-bindgen"))' "$root/Cargo.lock")
-if ! command -v wasm-bindgen >/dev/null || [[ $(wasm-bindgen --version) != "wasm-bindgen $version" ]]; then
+version=${version%$'\r'}
+wasm_bindgen_version=
+if ! command -v wasm-bindgen >/dev/null || ! wasm_bindgen_version=$(wasm-bindgen --version) || [[ ${wasm_bindgen_version%$'\r'} != "wasm-bindgen $version" ]]; then
     echo "Install the matching CLI: cargo install wasm-bindgen-cli --version $version --locked" >&2
     exit 2
 fi
@@ -3113,6 +3123,7 @@ PY
 }
 while true; do
     started=$(python3 -c 'import time; print(time.time())')
+    started=${started%$'\r'}
     build_once || echo "Build failed; waiting for the next change." >&2
     wait_for_change "$started"
 done

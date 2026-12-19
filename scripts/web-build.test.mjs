@@ -4362,3 +4362,206 @@ test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and 
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+test('handles CRLF output from Windows python3, wasm-bindgen, and rustup in --dev, target selection, and version checks (#10290)', () => {
+    const realPython3 = execFileSync('which', ['python3'], { encoding: 'utf8' }).trim();
+    const ws = makeStubWorkspace();
+    try {
+        const bin = join(ws.dir, 'bin');
+        const target = join(ws.dir, 'target');
+        const cargoArgsPath = join(ws.dir, 'cargo-args');
+        const toolchainLogPath = join(ws.dir, 'toolchain-env');
+
+        // Wrap real python3 to emit CRLF on stdout, matching native Windows Python in Git Bash.
+        const crlfPythonPath = join(bin, 'python3');
+        writeFileSync(
+            crlfPythonPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+"${realPython3}" "$@" | sed 's/$/\\r/'
+`,
+        );
+        chmodSync(crlfPythonPath, 0o755);
+
+        // Stub workspace with transitive path dependencies (procwatch -> dep-leaf) and an example target.
+        const meta = JSON.stringify({
+            workspace_root: ws.dir,
+            target_directory: target,
+            packages: [
+                {
+                    name: 'demo',
+                    manifest_path: join(ws.dir, 'Cargo.toml'),
+                    dependencies: [
+                        { name: 'procwatch', path: join(ws.dir, 'crates/procwatch'), kind: null },
+                        { name: 'external-dep', path: null, kind: null },
+                        { name: 'dev-only', path: join(ws.dir, 'crates/dev-only'), kind: 'dev' },
+                    ],
+                    targets: [
+                        { name: 'demo', kind: ['cdylib'], crate_types: ['cdylib'] },
+                        { name: 'web_ex', kind: ['example'], crate_types: ['bin'] },
+                    ],
+                },
+                {
+                    name: 'procwatch',
+                    manifest_path: join(ws.dir, 'crates/procwatch/Cargo.toml'),
+                    dependencies: [
+                        { name: 'dep-leaf', path: join(ws.dir, 'crates/dep-leaf'), kind: null },
+                    ],
+                    targets: [{ name: 'procwatch', kind: ['lib'], crate_types: ['lib'] }],
+                },
+                {
+                    name: 'dep-leaf',
+                    manifest_path: join(ws.dir, 'crates/dep-leaf/Cargo.toml'),
+                    dependencies: [],
+                    targets: [{ name: 'dep_leaf', kind: ['lib'], crate_types: ['lib'] }],
+                },
+                {
+                    name: 'dev-only',
+                    manifest_path: join(ws.dir, 'crates/dev-only/Cargo.toml'),
+                    dependencies: [],
+                    targets: [{ name: 'dev_only', kind: ['lib'], crate_types: ['lib'] }],
+                },
+                {
+                    name: 'solo',
+                    manifest_path: join(ws.dir, 'crates/solo/Cargo.toml'),
+                    dependencies: [],
+                    targets: [{ name: 'solo', kind: ['bin'], crate_types: ['bin'] }],
+                },
+            ],
+        });
+
+        const cargoPath = join(bin, 'cargo');
+        writeFileSync(
+            cargoPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+    cat <<'JSON'
+${meta}
+JSON
+    exit 0
+fi
+if [[ "\${1:-}" == "build" ]]; then
+    printf '%s\\n' "\${RUSTUP_TOOLCHAIN:-}" > "${toPosix(toolchainLogPath)}"
+    : > "${toPosix(cargoArgsPath)}"
+    profile=release
+    ex_name=
+    bin_name=
+    for ((i = 1; i <= $#; i++)); do
+        arg="\${!i}"
+        printf '%s\\0' "$arg" >> "${toPosix(cargoArgsPath)}"
+        if [[ "$arg" == "--profile" ]]; then
+            next=$((i + 1))
+            profile="\${!next}"
+        elif [[ "$arg" == "--example" ]]; then
+            next=$((i + 1))
+            ex_name="\${!next}"
+        elif [[ "$arg" == "--bin" ]]; then
+            next=$((i + 1))
+            bin_name="\${!next}"
+        fi
+    done
+    if [[ -n $ex_name ]]; then
+        artifact_dir="${toPosix(target)}/wasm32-unknown-unknown/\${profile}/examples"
+        mkdir -p "$artifact_dir"
+        printf '\\0asm\\1\\0\\0\\0' > "$artifact_dir/\${ex_name}.wasm"
+        : > "$artifact_dir/\${ex_name}.d"
+    elif [[ -n $bin_name ]]; then
+        artifact_dir="${toPosix(target)}/wasm32-unknown-unknown/\${profile}"
+        mkdir -p "$artifact_dir"
+        printf '\\0asm\\1\\0\\0\\0' > "$artifact_dir/\${bin_name}.wasm"
+        : > "$artifact_dir/\${bin_name}.d"
+    else
+        artifact_dir="${toPosix(target)}/wasm32-unknown-unknown/\${profile}"
+        mkdir -p "$artifact_dir"
+        printf '\\0asm\\1\\0\\0\\0' > "$artifact_dir/demo.wasm"
+        : > "$artifact_dir/demo.d"
+    fi
+    exit 0
+fi
+echo "unexpected cargo args: $*" >&2
+exit 1
+`,
+        );
+        chmodSync(cargoPath, 0o755);
+
+        // Stub rustup emitting CRLF so CARGO and RUSTUP_TOOLCHAIN discovery are covered too.
+        const rustupPath = join(bin, 'rustup');
+        writeFileSync(
+            rustupPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "which" && "\${2:-}" == "cargo" ]]; then
+    printf '%s\\r\\n' "${toPosix(cargoPath)}"
+    exit 0
+fi
+if [[ "\${1:-}" == "show" && "\${2:-}" == "active-toolchain" ]]; then
+    printf 'stable-x86_64-pc-windows-msvc\\r\\n'
+    exit 0
+fi
+exit 1
+`,
+        );
+        chmodSync(rustupPath, 0o755);
+
+        const envWithCrlfTools = { ...ws.env };
+        delete envWithCrlfTools.CARGO;
+        delete envWithCrlfTools.RUSTUP_TOOLCHAIN;
+
+        // 1. --dev with workspace members and LF wasm-bindgen vs CRLF python3.
+        execFileSync('bash', [SCRIPT, 'demo', '--dev', '--out', ws.out], {
+            cwd: ws.dir,
+            env: envWithCrlfTools,
+            stdio: 'pipe',
+        });
+        const devArgs = readFileSync(cargoArgsPath, 'utf8').split('\0').filter(Boolean);
+        assert.ok(
+            !devArgs.some((a) => a.includes('\r')),
+            `cargo args must not contain CR bytes: ${JSON.stringify(devArgs)}`,
+        );
+        assert.ok(devArgs.includes('profile.web-dev.debug=0'), devArgs.join(' '));
+        assert.ok(devArgs.includes('profile.web-dev.package."*".opt-level=1'), devArgs.join(' '));
+        assert.ok(devArgs.includes('profile.web-dev.package."procwatch".opt-level=1'), devArgs.join(' '));
+        assert.ok(devArgs.includes('profile.web-dev.package."dep-leaf".opt-level=1'), devArgs.join(' '));
+        assert.ok(!devArgs.some((a) => a.includes('"demo"')), 'root package must not get opt-level=1');
+        assert.ok(!devArgs.some((a) => a.includes('"dev-only"')), 'dev-dependencies must not get opt-level=1');
+        assert.equal(readFileSync(toolchainLogPath, 'utf8'), 'stable-x86_64-pc-windows-msvc\n');
+
+        // 2. --dev on a bin package with zero workspace dependencies (empty CRLF line from python3)
+        //    and CRLF output from wasm-bindgen --version.
+        const bindgenPath = join(bin, 'wasm-bindgen');
+        const origBindgen = readFileSync(bindgenPath, 'utf8');
+        writeFileSync(
+            bindgenPath,
+            origBindgen.replace('echo "wasm-bindgen 0.2.129"', 'printf "wasm-bindgen 0.2.129\\r\\n"'),
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const soloOut = join(ws.dir, 'out-solo');
+        execFileSync('bash', [SCRIPT, 'solo', '--dev', '--no-html', '--out', soloOut], {
+            cwd: ws.dir,
+            env: envWithCrlfTools,
+            stdio: 'pipe',
+        });
+        const soloArgs = readFileSync(cargoArgsPath, 'utf8').split('\0').filter(Boolean);
+        assert.ok(!soloArgs.some((a) => a.includes('\r')), JSON.stringify(soloArgs));
+        assert.ok(soloArgs.includes('--bin') && soloArgs.includes('solo'), soloArgs.join(' '));
+        assert.ok(
+            !soloArgs.some((a) => a.includes('profile.web-dev.package."".opt-level=1')),
+            `empty member line must not emit blank package config: ${soloArgs.join(' ')}`,
+        );
+
+        // 3. --example target selection with CRLF python3 output.
+        const exOut = join(ws.dir, 'out-example');
+        execFileSync('bash', [SCRIPT, 'demo', '--example', 'web_ex', '--dev', '--no-html', '--out', exOut], {
+            cwd: ws.dir,
+            env: envWithCrlfTools,
+            stdio: 'pipe',
+        });
+        const exArgs = readFileSync(cargoArgsPath, 'utf8').split('\0').filter(Boolean);
+        assert.ok(!exArgs.some((a) => a.includes('\r')), JSON.stringify(exArgs));
+        assert.ok(exArgs.includes('--example') && exArgs.includes('web_ex'), exArgs.join(' '));
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});

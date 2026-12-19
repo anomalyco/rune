@@ -1,0 +1,1 @@
+- Web: `scripts/web-build.sh` now strips trailing carriage returns (`\r`) from `python3`, `wasm-bindgen`, and `rustup` output, so `--dev` no longer passes trailing CR bytes in `--config profile.web-dev.package."<member>".opt-level=1` and multi-line target selection (`root`, `target`, `name`, `kind`) works with native Windows Python under Git Bash (#10290).
