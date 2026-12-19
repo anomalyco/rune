@@ -339,15 +339,12 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             }
             if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
                 let s = self.env.scale;
-                let subpx_x = pcold.rigid_gliding[0] && {
-                    let rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
-                    (rx - rx.round()).abs() >= 1.0 / 256.0
-                };
-                let subpx_y = pcold.rigid_gliding[1] && {
-                    let ry = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
-                    (ry - ry.round()).abs() >= 1.0 / 256.0
-                };
-                if !self.text.draws_outline_glides() || !(subpx_x || subpx_y) || pcold.rigid_corr != [0.0; 2] {
+                let rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
+                let ry = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
+                let [ex, ey] = pixel_snap::rigid_shift_px([rx, ry], pcold.rigid_corr, pcold.rigid_gliding);
+                let subpx = (pcold.rigid_gliding[0] && (ex - ex.round()).abs() >= 1.0 / 256.0)
+                    || (pcold.rigid_gliding[1] && (ey - ey.round()).abs() >= 1.0 / 256.0);
+                if !self.text.draws_outline_glides() || !subpx || !shift::rigid_corr_shift_safe(pcold, pcold, pcold) {
                     if self.paint.keep.or_init().track_reasons {
                         self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::SubpixelShift);
                     }
@@ -727,7 +724,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
-        if (self.paint.keep.or_init().prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
+        if (self.paint.keep.or_init().prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 {
             for j in i..end {
                 if self.tree.nodes[j].text().is_some() {
                     self.text.keep_outline_moving(self.tree.nodes[j].id.0);

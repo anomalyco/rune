@@ -143,6 +143,9 @@ impl NotePainted {
     let mut has_marker = false;
     let mut img_insts = 0usize;
     let mut has_outlines = false;
+    let mut has_clipped_shadow = false;
+    let has_outer_shadow =
+        !n.vis.shadows.is_empty() || rt.motion.has_retreating_shadows(n.id) || n.sticky.is_some();
     // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
     // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
     // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
@@ -150,6 +153,33 @@ impl NotePainted {
     let start = rec.inst_start as usize;
     let capture_slot = rec.capture_slot();
     let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
+    let inh_i = rt.paint.inh_scratch[i];
+    let linear_gliding_icon = shift_vis
+        && info.visible
+        && capture_slot == 0
+        && rt.instances.len() > start
+        && (info.sc - 1.0).abs() < 1e-5
+        && inh_i.scale_motion == ScaleMotion::Still
+        && !inh_i.snap_off()
+        && !inh_i.in_cache()
+        && c.cover == [0.0; 2]
+        && (c.rigid_gliding[0] || c.rigid_gliding[1])
+        && c.rigid_corr[0].is_finite()
+        && c.rigid_corr[1].is_finite()
+        && pixel_snap::quantize_px(c.rigid_corr[0]) == c.rigid_corr[0]
+        && pixel_snap::quantize_px(c.rigid_corr[1]) == c.rigid_corr[1]
+        && (info.r[2] - info.r[0]).min(info.r[3] - info.r[1]) > 1e-4
+        && (info.rect_pt[2] - info.rect_pt[0]).min(info.rect_pt[3] - info.rect_pt[1]) * s > 1.0 / 64.0
+        && n.text().is_none()
+        && n.scroll.is_none()
+        && !n.scroll_axes.x()
+        && n.looping.is_none()
+        && !n.vis_flags.no_pixel_snap()
+        && n.vis.cold.get().is_none_or(|vc| !vc.hairline && vc.growth_card.is_none())
+        && rt.text.draws_outline_glides()
+        && n.vis.icon.as_ref().is_some_and(|(ic, _)| {
+            rt.text.icon_kind_source(ic) == crate::text::IconKind::Mono
+        });
     for q in &rt.instances[start..] {
         let kind = q.params[1];
         if kind == KIND_LAYER_END {
@@ -170,6 +200,21 @@ impl NotePainted {
             }
         } else if kind == KIND_BACKDROP_BLUR {
             inst_keep_ok = false;
+        } else if (kind == KIND_SHADOW
+            || (has_outer_shadow
+                && kind == KIND_RECT
+                && q.params[0] == 0.0
+                && q.border == [0.0; 4]))
+            && q.fade == [0; 4]
+            && q.uv[2] <= 0.0
+            && (q.uv[2] < 0.0
+                || ((info.r[2] - info.r[0]) >= 96.0 && (info.r[3] - info.r[1]) >= 96.0))
+            && (q.clip[0] > info.r[0] - 1.0
+                || q.clip[1] > info.r[1] - 1.0
+                || q.clip[2] < info.r[2] + 1.0
+                || q.clip[3] < info.r[3] + 1.0)
+        {
+            has_clipped_shadow = true;
         } else if kind == KIND_GLYPH {
             if q.radii[3] > 0.0 {
                 has_outline_glyph = true;
@@ -179,7 +224,24 @@ impl NotePainted {
                     inst_keep_ok = false;
                 }
             } else {
-                has_atlas_glyph = true;
+                // Resting static monochrome SVG icons (`paint_leaf_icon` -> `icon_on_grid`) add
+                // `eff_shift` linearly without baking sub-pixel phase into their atlas entry.
+                // Once `icon_inst` emits the 1-texel filtered apron (`uv[2] > 0.0`), record them
+                // under `HAS_OUTLINE_GLYPH` (leaving `has_outlines` false) so fractional
+                // `rigid_gliding` shifts reuse the subtree while whole-pixel transitions
+                // (`!next_subpx`) still repaint cleanly onto the unfiltered quad.
+                if linear_gliding_icon
+                    && q.params[0] == 0.0
+                    && q.uv[2] > 0.0
+                    && q.rect[2] == q.uv[2]
+                    && q.rect[3] == q.uv[3]
+                    && pixel_snap::quantize_px(q.rect[0]) == q.rect[0]
+                    && pixel_snap::quantize_px(q.rect[1]) == q.rect[1]
+                {
+                    has_outline_glyph = true;
+                } else {
+                    has_atlas_glyph = true;
+                }
                 let (page, texels) = (
                     q.params[2] as u16,
                     (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32,
@@ -217,8 +279,14 @@ impl NotePainted {
         || n.input.as_ref().is_some_and(|i| i.single_line);
     let has_press_oy = n.handlers.get().is_some_and(|h| h.press_offset.is_some())
         && rt.scene.get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0) != 0.0;
-    let sub_half_px_box =
-        info.visible && (info.r[3] - info.r[1]) < 0.5 && (rt.instances.len() > start || inner_clip);
+    let is_hairline = n.vis.cold.get().is_some_and(|vc| vc.hairline);
+    let sub_half_px_box = info.visible
+        && (rt.instances.len() > start || inner_clip)
+        && ((info.r[2] - info.r[0]) <= 0.5
+            || (info.r[3] - info.r[1]) <= 0.5
+            || (is_hairline
+                && ((info.rect_pt[2] - info.rect_pt[0]) * info.sc * s < 0.5
+                    || (info.rect_pt[3] - info.rect_pt[1]) * info.sc * s < 0.5)));
     let has_virtual_sub_err = rt.virtual_child_sub_err(i) != 0.0;
     let non_uniform_scroll = n.scroll.is_some()
         || rt.paint.row_dy_at(i) != 0.0
@@ -238,6 +306,10 @@ impl NotePainted {
     if non_uniform_scroll { flags |= HAS_NON_UNIFORM_SCROLL_CHILD; }
     if has_atlas_glyph { flags |= HAS_ATLAS_GLYPH; }
     if has_outline_glyph { flags |= HAS_OUTLINE_GLYPH; }
+    let mut extra_flags = 0u8;
+    if has_clipped_shadow { extra_flags |= HAS_CLIPPED_SHADOW; }
+    if has_outlines { extra_flags |= HAS_TRUE_OUTLINE; }
+    if sub_half_px_box { extra_flags |= HAS_SUB_HALF_PX; }
 
     let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
     let contain = contain::classify_node(rt, i, info, c);
@@ -247,6 +319,7 @@ impl NotePainted {
     sr.cull = cull;
     sr.flags = flags;
     sr.contain = contain;
+    sr.extra_flags = extra_flags;
 
     NotePainted {
         layout_vis,

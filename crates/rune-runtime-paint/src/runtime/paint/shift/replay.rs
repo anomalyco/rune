@@ -196,8 +196,7 @@ fn shifted_child_inh_keys(
     } else {
         0
     };
-    let rigid_glide_changed =
-        plan.mode == ShiftMode::Offscreen && plan.growth_bottom_base_xor != expected_gb_xor;
+    let rigid_glide_changed = plan.growth_bottom_base_xor != expected_gb_xor;
     let (new_rigid_gliding, new_rigid_corr) = if rigid_glide_changed {
         root_parent.map_or(([false; 2], [0.0; 2]), |pr| {
             let pc = rt.paint.inh_cold_of(&rt.paint.inh_scratch[pr]);
@@ -498,7 +497,7 @@ fn shifted_child_inh_keys(
     let (r, bases) = rt.begin_kept_copy(o);
     if plan.mode == ShiftMode::Visible {
         copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
-        if (plan.flags & HAS_OUTLINE_GLYPH) != 0 {
+        if (rt.paint.keep.or_init().prev_shift[o].extra_flags & HAS_TRUE_OUTLINE) != 0 {
             for j in i..end { if rt.tree.nodes[j].text().is_some() { rt.text.keep_outline_moving(rt.tree.nodes[j].id.0); } }
             rt.paint.keep.or_insert().has_outlines = true;
         }

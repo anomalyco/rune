@@ -492,6 +492,8 @@ fn plan_layout_shift(
     } else {
         let (is_int, no_inner) = (shift_x == shift_x.trunc() && shift_y == shift_y.trunc(), (sr.flags & (shift::INNER_CLIP | shift::HAS_LAYER)) == 0);
         if ((sr.flags & shift::HAS_ATLAS_GLYPH) != 0 && !is_int) || ((sr.flags & shift::HAS_UNBOXED_SHAPE) != 0 && (!is_int || !pow2))
+            || (!is_int && (sr.extra_flags & (shift::HAS_CLIPPED_SHADOW | shift::HAS_SUB_HALF_PX)) != 0)
+            || ((sr.extra_flags & shift::HAS_SUB_HALF_PX) != 0 && (shift_x != ddx_px || shift_y != ddy_px))
             || ((sr.flags & shift::HAS_OUTLINE_GLYPH) != 0 && (ddy != 0.0 || !any_gliding || !rt.text.draws_outline_glides() || common_outline_rebase.is_none()))
             || ((sr.flags & shift::INNER_ROUND) != 0 && (sr.flags & shift::HAS_TEXT_FADE) != 0)
             || ((clip_changed || fade_changed) && (reclip::blocked_by_mask_or_fade(pcold, (old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip), (old_fo, old_pfo), no_inner)
@@ -650,8 +652,10 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                         rebase_outline_glyph_x(q, src, prev_ox, cur_ox, d_int);
                     }
                 }
-                for j in i..end { if self.tree.nodes[j].text().is_some() { self.text.keep_outline_moving(self.tree.nodes[j].id.0); } }
-                self.paint.keep.or_insert().has_outlines = true;
+                if (self.paint.keep.or_init().prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 {
+                    for j in i..end { if self.tree.nodes[j].text().is_some() { self.text.keep_outline_moving(self.tree.nodes[j].id.0); } }
+                    self.paint.keep.or_insert().has_outlines = true;
+                }
             }
         }
         self.paint.copy_kept_drawn_scale(i, o, len);

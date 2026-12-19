@@ -213,7 +213,11 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
             || !f32_same(next_old_h.dy, first_old_h.dy)
             || !f32_same(next_old_h.rigid[1], first_old_h.rigid[1])
             || (plan.has_scroll_err && (sr_next.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)
-            || (!is_int_shift && (sr_next.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0)
+            || (!is_int_shift
+                && ((sr_next.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0
+                    || (sr_next.extra_flags & (HAS_CLIPPED_SHADOW | HAS_SUB_HALF_PX)) != 0))
+            || ((sr_next.extra_flags & HAS_SUB_HALF_PX) != 0
+                && (plan.shift_x != plan.ddx_px || plan.shift_y != plan.ddy_px))
             || (block_atlas_glide && (sr_next.flags & HAS_ATLAS_GLYPH) != 0)
         {
             break;
