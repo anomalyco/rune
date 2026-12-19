@@ -343,3 +343,234 @@ fn copy_html_emits_blockquote_hr_table_sections_and_task_checkboxes() {
     assert!(html.contains("<input type=\"checkbox\" disabled> Todo"), "{html}");
     assert!(html.contains("<input type=\"checkbox\" disabled aria-checked=\"mixed\"> Half"), "{html}");
 }
+
+#[test]
+fn selection_copy_html_works_without_selection_copy_and_respects_nearest_provider() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        HtmlOnly,
+        Passthrough,
+        HtmlNone,
+        DeclineCopy,
+        NestedInnerHtml,
+    }
+    struct App {
+        mode: Mode,
+        paths: Rc<RefCell<Vec<String>>>,
+        html_calls: Rc<Cell<usize>>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let paths = s.paths.clone();
+        let calls = s.html_calls.clone();
+        let record_html = move |sel: &crate::TextSelection| {
+            calls.set(calls.get() + 1);
+            *paths.borrow_mut() = sel.texts().iter().map(|t| t.path().to_owned()).collect();
+            Some(format!("<div>{}</div>", sel.text()))
+        };
+        let kids = [
+            crate::text("Alpha").key("a").selectable(true),
+            crate::text("Beta").key("b").selectable(true),
+        ];
+        match s.mode {
+            Mode::HtmlOnly => col()
+                .key("doc")
+                .size(200.0, 200.0)
+                .selection_group(true)
+                .children(kids)
+                .selection_copy_html(record_html),
+            Mode::Passthrough => col()
+                .key("doc")
+                .size(200.0, 200.0)
+                .selection_group(true)
+                .children(kids)
+                .selection_copy(|sel| Some(sel.text().to_owned()))
+                .selection_copy_html(record_html),
+            Mode::HtmlNone => col()
+                .key("doc")
+                .size(200.0, 200.0)
+                .selection_group(true)
+                .children(kids)
+                .selection_copy_html(|_| None),
+            Mode::DeclineCopy => col()
+                .key("doc")
+                .size(200.0, 200.0)
+                .selection_group(true)
+                .children(kids)
+                .selection_copy(|_| None)
+                .selection_copy_html(record_html),
+            Mode::NestedInnerHtml => col()
+                .key("outer")
+                .size(200.0, 200.0)
+                .selection_copy(|_| Some("OUTER".to_owned()))
+                .child(
+                    col()
+                        .key("doc")
+                        .selection_group(true)
+                        .children(kids)
+                        .selection_copy_html(record_html),
+                ),
+        }
+    }
+    let run = |mode: Mode| {
+        let paths = Rc::new(RefCell::new(Vec::new()));
+        let html_calls = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            App { mode, paths: paths.clone(), html_calls: html_calls.clone() },
+            view,
+            (200.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.select_all_text("doc"));
+        rt.frame(0.0);
+        let copied = rt.copy_content();
+        (copied, paths.borrow().clone(), html_calls.get())
+    };
+
+    let (only, only_paths, _) = run(Mode::HtmlOnly);
+    let (pass, pass_paths, _) = run(Mode::Passthrough);
+    assert_eq!(only, pass);
+    assert_eq!(only, Some(("Alpha\nBeta".to_owned(), Some("<div>Alpha\nBeta</div>".to_owned()))));
+    assert_eq!(only_paths, pass_paths);
+    assert_eq!(only_paths, vec!["a", "b"]);
+
+    let (none_html, _, _) = run(Mode::HtmlNone);
+    assert_eq!(none_html, Some(("Alpha\nBeta".to_owned(), None)));
+
+    let (declined, _, calls) = run(Mode::DeclineCopy);
+    assert_eq!(calls, 0, "declining selection_copy must skip paired selection_copy_html");
+    let (d_text, d_html) = declined.expect("drawn fallback");
+    assert_eq!(d_text, "Alpha\nBeta");
+    assert!(d_html.is_some_and(|h| h.contains("Alpha") && h.contains("Beta")));
+
+    let (nested, nested_paths, _) = run(Mode::NestedInnerHtml);
+    assert_eq!(nested, Some(("Alpha\nBeta".to_owned(), Some("<div>Alpha\nBeta</div>".to_owned()))));
+    assert_eq!(nested_paths, vec!["a", "b"]);
+}
+
+#[test]
+fn selection_copy_html_alone_handles_virtual_host_and_inner_doc_copy_precedence() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use crate::{
+        GrowthSpec, ScrollSpec, SelectionCopyBudget, SelectionCopyStep, TextStyle,
+        VirtualSelectionEndpoint, text,
+    };
+
+    struct App {
+        passthrough: bool,
+        doc_copy: bool,
+        paths: Rc<RefCell<Vec<String>>>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let doc_copy = s.doc_copy;
+        let mut list = col()
+            .key("list")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .selection_group(true)
+            .virtual_rows(
+                20,
+                60.0,
+                |_: &App, i| format!("r{i}").into(),
+                move |_, i| {
+                    let row = text(format!("item {i}")).font(style).w(140.0).h(60.0).selectable(true);
+                    if doc_copy && i == 0 {
+                        row.selection_copy_html(|sel| Some(format!("<i>{}</i>", sel.text())))
+                    } else {
+                        row
+                    }
+                },
+            );
+        if doc_copy {
+            list = list.virtual_document_copy(1, |_| Some("DOC".to_owned()));
+        } else {
+            let paths = s.paths.clone();
+            if s.passthrough {
+                list = list.selection_copy(|sel| Some(sel.text().to_owned()));
+            }
+            list = list.selection_copy_html(move |sel| {
+                *paths.borrow_mut() = sel.texts().iter().map(|t| t.path().to_owned()).collect();
+                Some(format!("<pre>{}</pre>", sel.text()))
+            });
+        }
+        col().key("root").size(160.0, 140.0).child(
+            col()
+                .key("scroll")
+                .size(160.0, 140.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+    let finish_incremental = |rt: &Runtime<App>| {
+        let mut job = rt.begin_selection_copy().expect("copy job");
+        for _ in 0..200 {
+            match rt.step_selection_copy(&mut job, SelectionCopyBudget::rows(4)) {
+                SelectionCopyStep::Pending(_) => {}
+                SelectionCopyStep::Complete(res) => {
+                    return (res.text().to_owned(), res.html().map(str::to_owned));
+                }
+                SelectionCopyStep::Invalidated(why) => panic!("unexpected invalidation: {why:?}"),
+            }
+        }
+        panic!("incremental copy did not complete");
+    };
+    let run_pair = |passthrough: bool| {
+        let paths = Rc::new(RefCell::new(Vec::new()));
+        let mut rt = Runtime::new(
+            App { passthrough, doc_copy: false, paths: paths.clone() },
+            view,
+            (160.0, 140.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.select_all_text("list"));
+        rt.frame(0.0);
+        let sync_all = rt.copy_content().expect("sync select-all");
+        let all_paths = paths.borrow().clone();
+        let inc_all = finish_incremental(&rt);
+        assert_eq!(sync_all, inc_all);
+
+        let lp = "root/scroll/list";
+        assert!(rt.set_virtual_selection(
+            VirtualSelectionEndpoint::new(lp, "r1", "", 0),
+            VirtualSelectionEndpoint::new(lp, "r15", "", 4),
+        ));
+        let sync_host = rt.copy_content().expect("sync host copy");
+        let host_paths = paths.borrow().clone();
+        let inc_host = finish_incremental(&rt);
+        assert_eq!(sync_host, inc_host);
+        (sync_all, all_paths, sync_host, host_paths)
+    };
+
+    let only = run_pair(false);
+    let pass = run_pair(true);
+    assert_eq!(only, pass);
+    assert_eq!(only.1.first().map(String::as_str), Some("r0"));
+    assert_eq!(only.1.last().map(String::as_str), Some("r19"));
+    assert_eq!(only.3.first().map(String::as_str), Some("r1"));
+
+    // Inner mounted HTML-only provider takes precedence over outer virtual_document_copy.
+    let mut rt = Runtime::new(
+        App { passthrough: false, doc_copy: true, paths: Rc::new(RefCell::new(Vec::new())) },
+        view,
+        (160.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let lp = "root/scroll/list";
+    assert!(rt.set_virtual_selection(
+        VirtualSelectionEndpoint::new(lp, "r0", "", 0),
+        VirtualSelectionEndpoint::new(lp, "r0", "", 4),
+    ));
+    assert_eq!(rt.copy_content(), Some(("item".to_owned(), Some("<i>item</i>".to_owned()))));
+    assert!(rt.set_virtual_selection(
+        VirtualSelectionEndpoint::new(lp, "r0", "", 0),
+        VirtualSelectionEndpoint::new(lp, "r1", "", 4),
+    ));
+    assert_eq!(rt.copy_content(), Some(("DOC".to_owned(), None)));
+}

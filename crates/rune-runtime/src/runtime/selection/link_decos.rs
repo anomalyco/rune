@@ -252,13 +252,13 @@ impl RuntimeCore {
         out
     }
 
-    /// Each inline icon of node `i` that has a name or a tooltip (`InlineIcon::label`,
-    /// `InlineIcon::help`): its pill's index and the icon's own square in window points
-    /// (x0, y0, x1, y1), for border box `rect`.
+    /// Each inline icon of node `i` with a name or tooltip (`InlineIcon::label`,
+    /// `InlineIcon::help`) or inline image with a tooltip (`InlineImage::help`): its pill's index
+    /// and its box in window points (x0, y0, x1, y1), for border box `rect`.
     #[doc(hidden)] pub fn inline_icon_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else { return Vec::new() };
-        let said = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_none() && (b.label.is_some() || b.help.is_some()));
+        let said = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.help.is_some() || (b.replace.is_none() && b.label.is_some()));
         if !spec.cold.pills.iter().any(said) { return Vec::new(); }
         let flow = laid.view();
         let s = self.env.scale;

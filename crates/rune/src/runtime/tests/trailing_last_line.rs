@@ -489,3 +489,51 @@ fn memo_reuse_replace_inline_composition_and_noop_guards() {
     let ts_node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-ts")).unwrap();
     assert_eq!(ts_node.text_spec().unwrap().content, "12:55");
 }
+
+#[test]
+fn trailing_layout_uses_last_paragraph_metrics_for_paragraph_flow() {
+    use crate::el::Flow;
+    use crate::runtime::commit::inline::trailing_layout;
+    use crate::text::{Alignment, TextDir, TextInput, TextLayout, TextSystem};
+
+    let mut ts = TextSystem::default();
+    let style = body_style();
+    let make_para = |ts: &mut TextSystem, content: &str, max_w: Option<f32>, dir: TextDir| {
+        let spec = text(content).font(style).wrap().text.unwrap();
+        let input = TextInput { by_paragraph: true, dir, ..TextInput::plain(content, &[], style) };
+        let laid = ts.layout_text(&input, false, 1.0, max_w, Alignment::Start, None);
+        assert!(matches!(laid, TextLayout::Paragraphs(_)), "expected ParagraphLayout for {content:?}");
+        (spec, laid)
+    };
+
+    // Short last paragraph fits on the last paragraph's line (not y=0, not width=0).
+    let short_text = "First paragraph line\nSecond paragraph line\nHi";
+    let (spec, laid) = make_para(&mut ts, short_text, Some(240.0), TextDir::Fixed(Flow::Ltr));
+    let tp = trailing_layout(laid.view(), &spec, Flow::Ltr, Some(short_text), 8.0, 32.0, 14.0, Some(240.0), 1.0);
+    assert!(tp.on_last_line, "short last paragraph should fit: {tp:?}");
+    assert!(tp.y >= 30.0, "trailing child should sit on paragraph 3, not line 0: {tp:?}");
+    assert!(tp.min_width > 40.0, "min_width must include last paragraph width: {tp:?}");
+    assert!((tp.x - 208.0).abs() < 0.5, "trailing child aligns to container right edge: {tp:?}");
+
+    // Long last paragraph drops below when container is narrower than last line + gap + child.
+    let long_text = "First\nThis closing line is wide enough to overflow";
+    let (spec_l, laid_l) = make_para(&mut ts, long_text, Some(400.0), TextDir::Fixed(Flow::Ltr));
+    let fit_tight = trailing_layout(laid_l.view(), &spec_l, Flow::Ltr, Some(long_text), 8.0, 60.0, 14.0, None, 1.0);
+    let tight_w = fit_tight.min_width - 10.0;
+    let tp_over = trailing_layout(laid_l.view(), &spec_l, Flow::Ltr, Some(long_text), 8.0, 60.0, 14.0, Some(tight_w), 1.0);
+    assert!(!tp_over.on_last_line, "overflowing last paragraph should drop below: {tp_over:?}");
+    assert!(tp_over.total_height > fit_tight.total_height + 10.0);
+
+    // Mixed LTR-then-RTL paragraphs inspect the last paragraph's direction (not the first).
+    let mixed = "Hello\nمرحبا";
+    let (spec_m, laid_m) = make_para(&mut ts, mixed, Some(240.0), TextDir::Plaintext(None));
+    let tp_m = trailing_layout(laid_m.view(), &spec_m, Flow::Ltr, Some(mixed), 8.0, 32.0, 14.0, Some(240.0), 1.0);
+    assert!(!tp_m.on_last_line, "RTL last paragraph must drop below: {tp_m:?}");
+
+    // Trailing blank paragraph sits below the preceding line and fits cleanly.
+    let blank = "Hello\n";
+    let (spec_b, laid_b) = make_para(&mut ts, blank, Some(240.0), TextDir::Fixed(Flow::Ltr));
+    let tp_b = trailing_layout(laid_b.view(), &spec_b, Flow::Ltr, Some(blank), 8.0, 32.0, 14.0, Some(240.0), 1.0);
+    assert!(tp_b.on_last_line, "trailing blank paragraph should fit: {tp_b:?}");
+    assert!(tp_b.y >= 15.0, "trailing blank paragraph sits below line 0: {tp_b:?}");
+}

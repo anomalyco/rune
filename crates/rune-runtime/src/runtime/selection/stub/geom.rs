@@ -361,7 +361,7 @@ impl RuntimeCore {
         let said = |p: &PillChip| {
             p.bare
                 .as_deref()
-                .is_some_and(|b| b.replace.is_none() && (b.label.is_some() || b.help.is_some()))
+                .is_some_and(|b| b.help.is_some() || (b.replace.is_none() && b.label.is_some()))
         };
         if !spec.cold.pills.iter().any(said) {
             return Vec::new();

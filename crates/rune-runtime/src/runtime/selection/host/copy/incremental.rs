@@ -306,20 +306,13 @@ impl RuntimeCore {
             truncated: row_limit_reached || byte_limit_reached,
         };
         let (text, html) =
-            if let Some((p, copy_fn)) = self.host_selection_copy_provider(list_node, &st.anchor, &st.focus) {
+            if let Some(p) = self.host_selection_copy_provider(list_node, &st.anchor, &st.focus) {
                 let base = self.tree.nodes[p].path.as_str();
                 for piece in &mut sel.texts {
                     strip_base_in_place(&mut piece.path, base);
                 }
-                if let Some(custom) = copy_fn(&sel) {
-                    let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                        Some(h_fn) => h_fn(&sel),
-                        None => self.copy_html(),
-                    };
-                    (custom, html)
-                } else {
-                    (sel.text.clone(), self.copy_html())
-                }
+                self.run_selection_copy_hooks(p, &sel)
+                    .unwrap_or_else(|| (sel.text.clone(), self.copy_html()))
             } else {
                 (sel.text.clone(), self.copy_html())
             };

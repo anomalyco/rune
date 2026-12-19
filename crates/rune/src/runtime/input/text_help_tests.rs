@@ -639,3 +639,55 @@ fn dir_by_paragraph_and_positioned_text_and_struct_sizes() {
     assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+
+#[test]
+fn inline_image_help_shows_tooltip_over_its_box_without_emitting_a11y_image() {
+    use crate::{InlineImage, Pixels};
+    use rune_a11y::Role;
+
+    fn view(px: &Pixels, _: &mut Cx<Pixels>) -> El {
+        let label = text("see $a$ $b$ $c$ end")
+            .key("doc")
+            .font(TextStyle::new(16.0, 400.0).lh(22.0))
+            .help("Whole line")
+            .inline_image(
+                4..7,
+                InlineImage::new(px.clone(), 20.0, 12.0, 4.0).label("alpha").help("Image title"),
+            )
+            .inline_image(8..11, InlineImage::new(px.clone(), 20.0, 12.0, 4.0).label("beta"))
+            .inline_image(12..15, InlineImage::new(px.clone(), 20.0, 12.0, 4.0).help(""));
+        el().w_full()
+            .h_full()
+            .child(el().pin(Some(10.0), Some(10.0), None, None).child(label))
+    }
+
+    let px = Pixels::new();
+    px.set(20, 16, vec![255; 20 * 16 * 4]);
+    let mut rt = Runtime::new(px, view, (420.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let i = node_by_key(&rt, "doc");
+    let e = rt.drawn_box(i);
+    let boxes = rt.core().inline_icon_boxes(i, e);
+    assert_eq!(boxes.len(), 1, "only the inline image with non-empty help gets a box: {boxes:?}");
+    let (pill_idx, b) = boxes[0];
+    assert_eq!(pill_idx, 0);
+    assert!(
+        (b[2] - b[0] - 20.0).abs() < 1.0 && (b[3] - b[1] - 16.0).abs() < 1.0,
+        "inline image box should match 20x16: {b:?}",
+    );
+
+    let (mx, my) = mid(b);
+    let (tip, tip_rect) = rest(&mut rt, mx, my).expect("inline image tooltip");
+    assert_eq!(tip, "Image title");
+    assert!(tip_rect[1] >= b[3], "tooltip {tip_rect:?} should anchor under image {b:?}");
+
+    let (fallback, _) = rest(&mut rt, e[2] - 4.0, (e[1] + e[3]) * 0.5).expect("element help");
+    assert_eq!(fallback, "Whole line");
+
+    let tree = rt.accessibility_tree();
+    assert!(
+        !tree.nodes.iter().any(|(_, n)| n.role() == Role::Image),
+        "inline images must not emit separate Role::Image accessibility nodes",
+    );
+}
