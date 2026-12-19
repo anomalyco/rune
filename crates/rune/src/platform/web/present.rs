@@ -180,6 +180,9 @@ impl Running {
         }) {
             return false;
         }
+        if !rt.prepare_pose_arm_staging() {
+            return false;
+        }
         let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();
         let mut deferred_reason: Option<PoseRejectReason> = None;
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {

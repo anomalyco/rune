@@ -4,6 +4,7 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
+use rune_present::PoseDirtySubreason;
 
 use super::fallback::apply_composite_shifts;
 use super::virtual_window::coverage_allows_refill_arm;
@@ -350,98 +351,82 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
 
     /// Checks whether the runtime has zero unrelated pending work so a `PoseOnly` frame may run
     /// without swallowing commits, input, live updates, effects, native surfaces, or overlays.
-    #[cold] #[inline(never)]
+    #[inline]
     fn can_pose_only_frame_with_options(
         &self,
         allow_touch_coast: bool,
         ignore_frame_poll_due: bool,
     ) -> Result<(), PoseRejectReason> {
+        self.check_pose_only_frame_with_options(allow_touch_coast, ignore_frame_poll_due)
+            .map_err(|(reason, _)| reason)
+    }
+
+    #[cold] #[inline(never)]
+    fn check_pose_only_frame_with_options(
+        &self,
+        allow_touch_coast: bool,
+        ignore_frame_poll_due: bool,
+    ) -> Result<(), (PoseRejectReason, Option<(PoseDirtySubreason, u16)>)> {
+        use super::wheel_pose::guard;
+        let dirty = |sub, mask| (PoseRejectReason::UnrelatedDirtyOrCommit, Some((sub, mask)));
         let Some(bridge) = self.paint.present.as_deref() else {
-            return Err(PoseRejectReason::NoArmedLayer);
+            return Err((PoseRejectReason::NoArmedLayer, None));
         };
         if !self.captured_drawn_rects_unsubscribed() {
-            return Err(PoseRejectReason::UnsupportedSubtree);
+            return Err((PoseRejectReason::UnsupportedSubtree, None));
         }
         let touch_coasting = self.touch_coast_animating();
         let wheel_easing = !bridge.has_pending_pose_wheel() && self.any_wheel_ease_active();
         let wheel_pose = if wheel_easing {
             if !bridge.has_base_stream() || bridge.contents.len() != 1 {
-                return Err(PoseRejectReason::NoArmedLayer);
+                return Err((PoseRejectReason::NoArmedLayer, None));
             }
             let Some(armed) = bridge.armed_pose_layer() else {
-                return Err(PoseRejectReason::NoArmedLayer);
+                return Err((PoseRejectReason::NoArmedLayer, None));
             };
-            self.can_pose_only_wheel_ease(armed)?
-        } else {
-            false
-        };
-        let bridge_ready =
-            bridge.can_take_pose_only_frame() && !self.bridge_ready_is_deferred_touch_pan(bridge);
+            self.can_pose_only_wheel_ease(armed).map_err(|r| {
+                let mask = if r == PoseRejectReason::UnrelatedDirtyOrCommit {
+                    guard::pose_blocking_anim_sources(self, self.now_clock(), self.only_armed_chrome_opacity_tracks_active(), false)
+                } else { 0 };
+                (r, (r == PoseRejectReason::UnrelatedDirtyOrCommit).then_some((PoseDirtySubreason::AnimationActive, mask)))
+            })?
+        } else { false };
+        let bridge_ready = bridge.can_take_pose_only_frame() && !self.bridge_ready_is_deferred_touch_pan(bridge);
         let coast_pose = if allow_touch_coast && touch_coasting && !wheel_pose && !bridge_ready {
             if !bridge.has_base_stream() || bridge.contents.len() != 1 {
-                return Err(PoseRejectReason::NoArmedLayer);
+                return Err((PoseRejectReason::NoArmedLayer, None));
             }
             let Some(armed) = bridge.armed_pose_layer() else {
-                return Err(PoseRejectReason::NoArmedLayer);
+                return Err((PoseRejectReason::NoArmedLayer, None));
             };
-            self.can_pose_only_touch_coast(armed)?;
+            self.can_pose_only_touch_coast(armed).map_err(|r| {
+                (r, (r == PoseRejectReason::UnrelatedDirtyOrCommit).then_some((PoseDirtySubreason::AnimationActive, 0)))
+            })?;
             true
-        } else {
-            false
-        };
+        } else { false };
         if touch_coasting && !coast_pose {
-            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+            return Err(dirty(PoseDirtySubreason::AnimationActive, 0));
         }
         let quiet_present_pose = !bridge_ready && self.has_pending_after_presented()
             && bridge.armed_pose_layer().is_some() && bridge.has_base_stream() && bridge.contents.len() == 1;
-        if !bridge_ready && !coast_pose && !wheel_pose && !quiet_present_pose { return Err(PoseRejectReason::NoArmedLayer); }
-        if let Some(armed) = bridge.armed_pose_layer() {
-            self.verify_armed_virtual_window_live_for_slide(armed, None)?;
+        if !bridge_ready && !coast_pose && !wheel_pose && !quiet_present_pose {
+            return Err((PoseRejectReason::NoArmedLayer, None));
         }
-        let capture_blocks = if self.touch_pan_active() {
-            self.pointer.has_non_pan_capture()
-        } else {
-            self.pointer.captured()
-        };
-        if capture_blocks
-            || self.pointer.drags_open > 0
-            || self.has_active_drag_out()
-            || self.text_selection().is_some_and(|(_, r)| !r.is_empty())
-        {
-            return Err(PoseRejectReason::DragOrResizeActive);
+        if let Some(armed) = bridge.armed_pose_layer() {
+            self.verify_armed_virtual_window_live_for_slide(armed, None).map_err(|r| {
+                (r, (r == PoseRejectReason::UnrelatedDirtyOrCommit).then_some((PoseDirtySubreason::VirtualWindowShift, 0)))
+            })?;
+        }
+        let capture_blocks = if self.touch_pan_active() { self.pointer.has_non_pan_capture() } else { self.pointer.captured() };
+        if capture_blocks || self.pointer.drags_open > 0 || self.has_active_drag_out() || self.text_selection().is_some_and(|(_, r)| !r.is_empty()) {
+            return Err((PoseRejectReason::DragOrResizeActive, None));
         }
         let now_clock = self.now_clock();
-        let caret_blink_due = self.edit.caret_blink.is_pulsing()
-            || self
-                .edit
-                .caret_blink
-                .due()
-                .is_some_and(|(_, due)| due <= now_clock);
-        let frame_poll_due = !ignore_frame_poll_due
-            && self
-                .frame
-                .next_wake_deadline(self.clock)
-                .is_some_and(|due| due <= now_clock);
-        let other_poll_due = self
-            .non_frame_poll_wake_deadline()
-            .is_some_and(|due| due <= now_clock);
-        let timer_or_loop_due = caret_blink_due
-            || self.motion.loop_wake().is_some_and(|w| w.0 <= now_clock)
-            || frame_poll_due
-            || other_poll_due;
-        let retained_range = self.armed_retained_node_range();
-        if self.needs_commit()
-            || self.has_pending_input()
-            || self.live_pending()
-            || self.has_dirty_active_or_retained_shape(retained_range)
-            || self.has_pending_frame_captures()
-            || self.has_pending_subtree_captures()
-            || timer_or_loop_due
-        {
-            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+        if let Some((sub, mask)) = guard::check_pose_dirty_gate(self, now_clock, ignore_frame_poll_due) {
+            return Err(dirty(sub, mask));
         }
         if self.has_post_composite_overlays() {
-            return Err(PoseRejectReason::PostCompositeOverlay);
+            return Err((PoseRejectReason::PostCompositeOverlay, None));
         }
         if !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
@@ -450,25 +435,15 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
             || !self.paint.effect_backdrops.is_empty()
             || !self.dirty_images_safe_for_pose_only()
         {
-            return Err(PoseRejectReason::CompositorOrEffectPass);
+            return Err((PoseRejectReason::CompositorOrEffectPass, None));
         }
         if self.armed_chrome_hit_target_missing() {
-            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+            return Err(dirty(PoseDirtySubreason::HoverOrCursorDirty, 0));
         }
-        let chrome_fade = self.only_armed_chrome_opacity_tracks_active();
         let deferred_fill = (bridge.has_pending_pose_wheel() || wheel_pose || coast_pose)
             && self.armed_scrollport_sole_virtual_fill();
-        let allowed = self.pose_frame_allowed_anim_sources(now_clock)
-            | if chrome_fade { crate::runtime::AnimSource::TRACKS } else { 0 }
-            | if deferred_fill { crate::runtime::AnimSource::VIRTUAL_FILL } else { 0 };
-        let sources = self.motion.anim_sources();
-        if (sources & !allowed) != 0 {
-            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
-        }
-        if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose && !chrome_fade && !deferred_fill {
-            let only_exempt_paced = sources != 0 && self.paced_loops_exempt_for_pose_frame(now_clock)
-                && (sources & !super::wheel_pose::PACED_LOOP_ANIM_SOURCES) == 0;
-            if !only_exempt_paced { return Err(PoseRejectReason::UnrelatedDirtyOrCommit); }
+        if let Some((sub, mask)) = guard::check_pose_anim_gate(self, now_clock, bridge.is_animating(), wheel_pose, coast_pose, deferred_fill) {
+            return Err(dirty(sub, mask));
         }
         Ok(())
     }
@@ -770,6 +745,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
     fn node_declares_retained_layer(&self, viewport_id: NodeId) -> bool;
     fn viewport_allows_pose_only_scroll_impl(&self, viewport_id: NodeId) -> bool;
     fn can_pose_only_frame_with_options(&self, allow_touch_coast: bool, ignore_frame_poll_due: bool) -> Result<(), PoseRejectReason>;
+    fn check_pose_only_frame_with_options(&self, allow_touch_coast: bool, ignore_frame_poll_due: bool) -> Result<(), (PoseRejectReason, Option<(PoseDirtySubreason, u16)>)>;
     fn step_retained_pose_only_with_dt(&mut self, explicit_dt_s: Option<f64>, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
     fn step_retained_pose_only_inner(&mut self, app: Option<&mut dyn crate::runtime::AppDriver>, explicit_dt_s: Option<f64>, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
     fn last_composited_present_frame_id(&self) -> Option<crate::present::FrameId>;

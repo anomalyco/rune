@@ -247,6 +247,10 @@ impl CyclePaint {
     #[inline(always)]
     #[doc(hidden)] pub fn other_deadline(&mut self) {}
     #[inline(always)]
+    #[doc(hidden)] pub fn has_deferrable_ambient_loops(&self) -> bool {
+        false
+    }
+    #[inline(always)]
     #[doc(hidden)] pub fn record(
         &mut self,
         _node: usize,

@@ -297,6 +297,7 @@ static IN_CRATE_RETAINED_PRESENT_HOOKS: RetainedPresentHooks = RetainedPresentHo
     retained_present_animating: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::retained_present_animating,
     retained_present_wake_deadline: <RuntimeCore as paint_mod::retained::pose::PaintRetainedPoseCoreExt>::retained_present_wake_deadline,
     has_continuous_pose_blocker: <RuntimeCore as paint_mod::retained::wheel_pose::blockers::PaintRetainedWheelPoseBlockersCoreExt>::has_continuous_pose_blocker,
+    prepare_pose_arm_staging: <RuntimeCore as paint_mod::retained::wheel_pose::blockers::PaintRetainedWheelPoseBlockersCoreExt>::prepare_pose_arm_staging,
     ..DEFAULT_RETAINED_PRESENT_HOOKS
 };
 

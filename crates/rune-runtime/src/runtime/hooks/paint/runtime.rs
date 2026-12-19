@@ -142,6 +142,7 @@ impl RuntimeCore {
     #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     #[inline(always)] #[doc(hidden)] pub fn wants_present_feedback(&self) -> bool { super::has_active_retained_layers(&self.paint) }
     #[inline(always)] #[doc(hidden)] pub fn has_continuous_pose_blocker(&self) -> bool { super::has_continuous_pose_blocker(self) }
+    #[inline(always)] #[doc(hidden)] pub fn prepare_pose_arm_staging(&mut self) -> bool { super::prepare_pose_arm_staging(self) }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]

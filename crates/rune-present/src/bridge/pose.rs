@@ -16,6 +16,7 @@ use crate::virtual_window::POSE_MAX_REARM_COMMITS;
 
 mod chrome;
 mod plan;
+mod telemetry;
 mod unpainted;
 
 /// Explicit state machine tracking GPU pose-arming attempts against
@@ -93,6 +94,7 @@ pub(super) enum PoseArmYield {
         consecutive_zero_pose_arms: u8,
         transient_wake_exempt_used: bool,
         large_step_exemptions: u8,
+        suppression_recorded: bool,
     },
 }
 
@@ -228,14 +230,20 @@ impl PresentBridge {
         } = self.pose_arm_yield
         {
             let next = prior_zero_yield_arms.saturating_add(1);
+            let mut suppression_recorded = false;
+            if next >= Self::MAX_ZERO_YIELD_REARMS {
+                if self.wants_lazy_pose_arm() {
+                    self.pose_telemetry.record_zero_yield_suppression();
+                    suppression_recorded = true;
+                }
+                self.clear_lazy_pose_arm();
+            }
             self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
                 consecutive_zero_pose_arms: next,
                 transient_wake_exempt_used,
                 large_step_exemptions,
+                suppression_recorded,
             };
-            if next >= Self::MAX_ZERO_YIELD_REARMS {
-                self.clear_lazy_pose_arm();
-            }
         }
     }
 
@@ -243,27 +251,18 @@ impl PresentBridge {
     fn note_transient_wake_arm_disarmed(&mut self) {
         if let PoseArmYield::ArmedUnproven {
             prior_zero_yield_arms,
-            transient_wake_exempt_used,
+            transient_wake_exempt_used: false,
             large_step_exemptions,
         } = self.pose_arm_yield
         {
-            if !transient_wake_exempt_used {
-                self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
-                    consecutive_zero_pose_arms: prior_zero_yield_arms,
-                    transient_wake_exempt_used: true,
-                    large_step_exemptions,
-                };
-            } else {
-                let next = prior_zero_yield_arms.saturating_add(1);
-                self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
-                    consecutive_zero_pose_arms: next,
-                    transient_wake_exempt_used: true,
-                    large_step_exemptions,
-                };
-                if next >= Self::MAX_ZERO_YIELD_REARMS {
-                    self.clear_lazy_pose_arm();
-                }
-            }
+            self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
+                consecutive_zero_pose_arms: prior_zero_yield_arms,
+                transient_wake_exempt_used: true,
+                large_step_exemptions,
+                suppression_recorded: false,
+            };
+        } else {
+            self.note_zero_yield_arm_disarmed();
         }
     }
 
@@ -280,6 +279,7 @@ impl PresentBridge {
                     consecutive_zero_pose_arms: prior_zero_yield_arms,
                     transient_wake_exempt_used,
                     large_step_exemptions: large_step_exemptions.saturating_add(1),
+                    suppression_recorded: false,
                 };
             } else {
                 self.note_zero_yield_arm_disarmed();
@@ -328,6 +328,15 @@ impl PresentBridge {
         }
         if self.consecutive_zero_pose_arms() >= Self::MAX_ZERO_YIELD_REARMS {
             self.clear_lazy_pose_arm();
+            if let PoseArmYield::ZeroYieldStreak {
+                suppression_recorded,
+                ..
+            } = &mut self.pose_arm_yield
+                && !*suppression_recorded
+            {
+                *suppression_recorded = true;
+                self.pose_telemetry.record_zero_yield_suppression();
+            }
             return;
         }
         self.lazy_pose_arm = LazyPoseArmRequest::Pending {
@@ -430,36 +439,6 @@ impl PresentBridge {
         used() && core::mem::take(&mut self.pose_burst_needs_hover_refresh)
     }
 
-    /// Records one wheel frame evaluated against the pose-only fast path.
-    #[inline]
-    pub fn record_pose_wheel_frame(&mut self) {
-        if !used() {
-            return;
-        }
-        self.pose_telemetry.record_wheel_frame();
-    }
-
-    /// Records a pose-only rejection reason in telemetry.
-    #[inline]
-    pub fn record_pose_rejection(&mut self, reason: PoseRejectReason) {
-        if !used() {
-            return;
-        }
-        self.pose_telemetry.record_rejected(reason);
-    }
-
-    /// Atomically records a `PoseRejectReason::NoArmedLayer` rejection together with its exact
-    /// granular [`PoseNoArmedReason`] sub-reason so rejection totals and sub-reasons never diverge.
-    #[inline]
-    pub fn record_pose_no_armed_rejection(&mut self, subreason: PoseNoArmedReason) {
-        if !used() {
-            return;
-        }
-        self.pose_telemetry
-            .record_rejected(PoseRejectReason::NoArmedLayer);
-        self.pose_telemetry.record_no_armed_subreason(subreason);
-    }
-
     /// Marks whether a pose-eligible wheel delta arrived since the last frame.
     #[inline]
     pub fn set_pending_pose_wheel(&mut self, pending: bool) {
@@ -500,6 +479,7 @@ impl PresentBridge {
                 consecutive_zero_pose_arms,
                 transient_wake_exempt_used,
                 large_step_exemptions,
+                ..
             } => (consecutive_zero_pose_arms, transient_wake_exempt_used, large_step_exemptions),
         };
         let effect = step_pose_fast_path(
@@ -519,6 +499,7 @@ impl PresentBridge {
                 consecutive_zero_pose_arms: prior.saturating_add(1),
                 transient_wake_exempt_used: exempt_used,
                 large_step_exemptions,
+                suppression_recorded: false,
             };
         }
         effect

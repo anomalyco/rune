@@ -295,6 +295,10 @@ impl Host {
         {
             return false;
         }
+        if !self.app.rt_mut().prepare_pose_arm_staging() {
+            return false;
+        }
+        let rt = self.app.rt();
         let Some((gpu, renderer)) = self.gpu.as_mut() else {
             return false;
         };
