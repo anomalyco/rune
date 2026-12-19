@@ -197,6 +197,7 @@ fn run_drag_frame_inner<S: DragSeam>(
 
     {
         let _up = StageGuard::enter(FrameStage::Upload);
+        crate::frame::encoded::begin_sampled_surfaces(&consumers.frame_reports, renderer);
         let rt = consumers.app.rt_mut();
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, _rt| {
             renderer.set_punched_surfaces(Vec::new());
@@ -252,7 +253,7 @@ fn run_drag_frame_inner<S: DragSeam>(
         drag.signal_after_d3d12(&gpu.queue)?
     };
     profile.mark_submitted();
-    let encoded = consumers.frame_reports.stamp();
+    let encoded = crate::frame::encoded::stamp_encoded(&mut consumers.frame_reports, renderer);
     let is_begin = phase == DragFramePhase::Begin;
     if is_begin {
         // Suppress `WM_ERASEBKGND` before the first `BeginPaint` runs on standard-frame windows;

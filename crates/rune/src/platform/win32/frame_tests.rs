@@ -10,8 +10,8 @@ use crate::runtime::{DragHit, DragHitKind};
 
 use super::{
     CaptionDoubleClickGuard, DragHitSync, HitWindow, UnframedAction, adjust_track_height,
-    client_hit, custom_borders, dpi_scaled_outer_size, drag_hit_code, nccalcsize_restored,
-    outer_size, owned_button, suppress_caption_double_click, unframed_action,
+    client_hit, custom_borders, dpi_scaled_outer_size, drag_hit_code, frame_thickness, nccalcsize_restored,
+    outer_size, owned_button, suppress_caption_double_click, top_resize_thickness, unframed_action,
 };
 
 fn caption() -> Caption {
@@ -65,6 +65,27 @@ fn the_client_hit_test_finds_the_top_edge_and_the_buttons() {
     assert_eq!(client_hit(&at(caption(), 400, 18), &[]), HTCLIENT);
     let fixed = HitWindow { resizable: false, ..at(caption(), 775, 2) };
     assert_eq!(client_hit(&fixed, &[]), HTCLOSE, "no top resize edge on a window that doesn't resize");
+}
+
+#[test]
+fn top_resize_thickness_omits_padded_border_so_compact_titlebar_controls_stay_clickable() {
+    for dpi in [96u32, 120, 144, 192] {
+        let top = top_resize_thickness(dpi);
+        let full = frame_thickness(dpi);
+        assert!(top >= 1, "dpi {dpi}: top resize band must remain at least 1 px");
+        assert!(top <= full, "dpi {dpi}: top resize band ({top}) must not exceed full frame thickness ({full})");
+    }
+    let edge = top_resize_thickness(96);
+    assert_eq!(edge, 4, "96 DPI SM_CYFRAME is 4 px");
+    let hits = [
+        DragHit { rect: [20.0, 4.0, 100.0, 32.0], drag: false, double_click: false },
+        DragHit { rect: [0.0, 0.0, 800.0, 36.0], drag: true, double_click: true },
+    ];
+    let with_edge = |x, y| HitWindow { edge, ..at(caption(), x, y) };
+    assert_eq!(client_hit(&with_edge(400, edge - 1), &hits), HTTOP);
+    assert_eq!(client_hit(&with_edge(50, edge), &hits), HTCLIENT, "button top clears SM_CYFRAME");
+    assert_eq!(client_hit(&with_edge(400, edge), &hits), HTCAPTION, "bare titlebar clears SM_CYFRAME");
+    assert_eq!(client_hit(&with_edge(775, edge), &hits), HTCLOSE, "close button clears SM_CYFRAME");
 }
 
 fn standard_96() -> RECT {

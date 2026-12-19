@@ -35,5 +35,7 @@ pub use frame::VideoFrame;
 pub use frame::VideoFrameBuilder;
 pub use frame::WeakVideoFrame;
 pub use native_surface::NativeSurface;
+pub use native_surface::NativeSurfaceId;
+pub use native_surface::SampledSurfaceFrame;
 pub use native_surface::SurfaceFit;
 pub use native_surface::SurfacePlace;

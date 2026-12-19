@@ -429,3 +429,180 @@ fn skipped_gate_off_advances_seq_without_emitting_and_gate_on_delivers_reason() 
     reports.end_attempt(saved);
     assert_eq!(*obs_seen.borrow(), vec![(1, FrameOutcome::Skipped, Some(FrameSkip::Surface))]);
 }
+
+#[test]
+fn sampled_surfaces_skip_collection_when_unobserved_or_gate_off() {
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sample = crate::SampledSurfaceFrame {
+        surface_id: crate::NativeSurfaceId::from_non_zero(NonZeroU64::new(4).unwrap()),
+        frame_id: 12,
+    };
+    let calls = Rc::new(AtomicUsize::new(0));
+    let bump = || {
+        let c = calls.clone();
+        move |out: &mut Vec<crate::SampledSurfaceFrame>| {
+            c.fetch_add(1, Ordering::Relaxed);
+            out.push(sample);
+        }
+    };
+
+    // No hook at all.
+    let mut none = FrameReports::new(None, Some("main"));
+    none.collect_sampled_surfaces(bump());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // Only presentation sequence tracking (no on_frame_encoded hook or observation consumer).
+    let mut seq_only = FrameReports::with_presented_seq(None, true, Some("main"));
+    seq_only.collect_sampled_surfaces(bump());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // Gated observer starts disabled: no collection while gate is off.
+    let gate = crate::FrameGate::new(false);
+    let obs_seen = Rc::new(RefCell::new(Vec::<Vec<crate::SampledSurfaceFrame>>::new()));
+    let o_ref = obs_seen.clone();
+    let slot = crate::frame::stage::ObservationSlot::new(crate::frame::stage::ObservationRegistration {
+        gate: gate.clone(),
+        hook: Box::new(move |obs| {
+            if let crate::FrameObservation::Encoded(f) = obs {
+                o_ref.borrow_mut().push(f.sampled_surfaces().to_vec());
+            }
+        }),
+    });
+    let mut gated = FrameReports::with_observability(None, true, Some(slot), Some("main"));
+    let t0 = crate::time::now();
+    let saved = gated.begin_attempt(Some(gate.state()));
+    gated.collect_sampled_surfaces(bump());
+    gated.drawn(gated.stamp(), None, t0, 0.2);
+    gated.end_attempt(saved);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(obs_seen.borrow().is_empty());
+
+    // Enabling the gate collects once and delivers on FrameObservation::Encoded.
+    gate.set_enabled(true);
+    let saved = gated.begin_attempt(Some(gate.state()));
+    gated.collect_sampled_surfaces(bump());
+    let stamp = gated.stamp();
+    assert!(stamp.is_some());
+    gated.drawn(stamp, None, t0, 0.2);
+    gated.end_attempt(saved);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(*obs_seen.borrow(), vec![vec![sample]]);
+}
+
+#[test]
+fn sampled_surfaces_correlate_with_present_feedback_and_preserve_missing_timestamps() {
+    use std::collections::HashMap;
+    use std::num::NonZeroU64;
+
+    let sid = crate::NativeSurfaceId::from_non_zero(NonZeroU64::new(7).unwrap());
+    let frame_a = crate::SampledSurfaceFrame { surface_id: sid, frame_id: 1 };
+    let frame_b = crate::SampledSurfaceFrame { surface_id: sid, frame_id: 2 };
+    let frame_c = crate::SampledSurfaceFrame { surface_id: sid, frame_id: 3 };
+
+    let (log, hook) = logging();
+    let mut encoded = FrameReports::with_presented_seq(Some(hook), true, Some("player"));
+    let presented_log = Rc::new(RefCell::new(Vec::<(u64, Option<crate::time::Instant>)>::new()));
+    let p_ref = presented_log.clone();
+    let mut presented = crate::frame::presented::FramePresentReports::new(
+        Some(Box::new(move |p| p_ref.borrow_mut().push((p.seq(), p.presented_at())))),
+        Some("player"),
+    );
+    let t0 = crate::time::now();
+    let t = |ms: u64| t0 + Duration::from_millis(ms);
+
+    // seq 0: Drawn with no sampled surfaces -> empty slice.
+    let s0 = encoded.drawn(Some(t(1)), None, t(0), 0.2).unwrap();
+    // seq 1 & seq 2: B drawn twice while UI changes (before presentation feedback arrives).
+    encoded.collect_sampled_surfaces(|out| out.push(frame_b));
+    let s1 = encoded.drawn(Some(t(2)), None, t(1), 0.2).unwrap();
+    presented.push_pending(10, s1);
+    encoded.collect_sampled_surfaces(|out| out.push(frame_b));
+    let s2 = encoded.drawn(Some(t(3)), None, t(2), 0.2).unwrap();
+    presented.push_pending(11, s2);
+    // seq 3: Unchanged -> empty slice.
+    encoded.unchanged(None);
+    // seq 4: Skipped clears latched surface and never leaks into seq 5.
+    encoded.collect_sampled_surfaces(|out| out.push(frame_c));
+    encoded.skipped(FrameSkip::Covered);
+    // seq 5: Drawn with no new surface -> empty slice (no leak from seq 4).
+    let s5 = encoded.drawn(Some(t(5)), None, t(4), 0.2).unwrap();
+    // seq 6: Drawn with missing stamp clears latched surface (no leak into seq 7).
+    encoded.collect_sampled_surfaces(|out| out.push(frame_c));
+    let _s6 = encoded.drawn(None, None, t(5), 0.2).unwrap();
+    let s7 = encoded.drawn(Some(t(7)), None, t(6), 0.2).unwrap();
+
+    // Nested attempt isolation: inner aborted attempt restores outer latched sample.
+    let outer = encoded.begin_attempt(None);
+    encoded.collect_sampled_surfaces(|out| out.push(frame_a));
+    let inner = encoded.begin_attempt(None);
+    encoded.collect_sampled_surfaces(|out| out.push(frame_c));
+    encoded.end_attempt(inner);
+    let s8 = encoded.drawn(Some(t(8)), None, t(7), 0.2).unwrap();
+    encoded.end_attempt(outer);
+
+    // Draw C later, then deliver presentation feedback for B's two earlier drawables.
+    encoded.collect_sampled_surfaces(|out| out.push(frame_c));
+    let s9 = encoded.drawn(Some(t(9)), None, t(8), 0.2).unwrap();
+    presented.push_pending(12, s9);
+    presented.apply_completions([(10, Some(t(16))), (11, None), (12, Some(t(32)))]);
+
+    let by_seq: HashMap<u64, Vec<crate::SampledSurfaceFrame>> = log
+        .borrow()
+        .iter()
+        .map(|f| (f.seq(), f.sampled_surfaces().to_vec()))
+        .collect();
+    assert!(by_seq[&s0].is_empty());
+    assert_eq!(by_seq[&s1], vec![frame_b]);
+    assert_eq!(by_seq[&s2], vec![frame_b]);
+    assert!(by_seq[&3].is_empty());
+    assert!(by_seq[&4].is_empty());
+    assert!(by_seq[&s5].is_empty());
+    assert!(by_seq[&s7].is_empty());
+    assert_eq!(by_seq[&s8], vec![frame_a]);
+    assert_eq!(by_seq[&s9], vec![frame_c]);
+    assert_eq!(
+        *presented_log.borrow(),
+        vec![(s1, Some(t(16))), (s2, None), (s9, Some(t(32)))]
+    );
+}
+
+#[test]
+fn merge_sampled_surfaces_accumulates_deduplicated_shutter_subframes() {
+    use std::num::NonZeroU64;
+
+    let sid = |n| crate::NativeSurfaceId::from_non_zero(NonZeroU64::new(n).unwrap());
+    let a = crate::SampledSurfaceFrame { surface_id: sid(1), frame_id: 10 };
+    let b = crate::SampledSurfaceFrame { surface_id: sid(2), frame_id: 20 };
+    let c = crate::SampledSurfaceFrame { surface_id: sid(1), frame_id: 11 };
+
+    let mut unobserved = FrameReports::new(None, Some("shutter"));
+    let mut called = false;
+    unobserved.merge_sampled_surfaces(|out| {
+        called = true;
+        out.push(a);
+    });
+    assert!(!called);
+
+    let (log, hook) = logging();
+    let mut reports = FrameReports::new(Some(hook), Some("shutter"));
+    let t0 = crate::time::now();
+    let saved = reports.begin_attempt(None);
+    reports.merge_sampled_surfaces(|out| out.push(a));
+    reports.merge_sampled_surfaces(|out| out.extend([b, a]));
+    reports.merge_sampled_surfaces(|_| {});
+    reports.merge_sampled_surfaces(|out| out.extend([c, b]));
+    let s0 = reports.drawn(Some(t0 + Duration::from_millis(16)), None, t0, 1.0).unwrap();
+    reports.end_attempt(saved);
+
+    // Next averaged frame starts empty after the burst finishes reporting.
+    let saved = reports.begin_attempt(None);
+    reports.merge_sampled_surfaces(|out| out.push(c));
+    let s1 = reports.drawn(Some(t0 + Duration::from_millis(32)), None, t0, 1.0).unwrap();
+    reports.end_attempt(saved);
+
+    let entries = log.borrow();
+    assert_eq!(entries[s0 as usize].sampled_surfaces(), &[a, b, c]);
+    assert_eq!(entries[s1 as usize].sampled_surfaces(), &[c]);
+}

@@ -178,6 +178,7 @@ impl Layers {
             .saturating_add(vec_cap_bytes(&self.tiled.active))
             .saturating_add(vec_cap_bytes(&self.tiled.retained))
             .saturating_add(vec_cap_bytes(&self.tiled.by_layer))
+            .saturating_add(self.tiled.resize_heap_bytes())
             .saturating_add(self.blur_atlas.scratch.heap_bytes());
         for al in &self.tiled.active {
             bytes = bytes.saturating_add(vec_cap_bytes(&al.tiles));
@@ -254,6 +255,10 @@ impl LayersRestSpareFxExt for crate::Renderer {
     /// `(stamp & 15) == 0` spare-expiry sweep and resyncing CPU leases when spares evict.
     fn tick_retained_age_and_expire_spares(&mut self, device: &rune_gpu::Device) {
         self.layers.tick_retained_age();
+        let frame_seq = self.layers.frame_seq;
+        if let Some(next_seq) = self.layers.fx.layers_mut().map(|fx| fx.tiled.tick_kept_frame(frame_seq)) {
+            self.layers.frame_seq = next_seq;
+        }
         if self.maybe_expire_aged_spares(device) {
             self.sync_layers_and_staging_gauges();
         }
@@ -401,6 +406,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
                     resident.remove(&al.node);
                 }
                 fx.tiled.by_layer.clear();
+                fx.tiled.clear_resize_flight();
                 fx.plan.clear();
                 fx.inline_cutouts.clear();
                 fx.planner.dispositions.clear();

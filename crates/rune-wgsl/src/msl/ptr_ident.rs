@@ -446,7 +446,7 @@ impl<'a> MslWriter<'a> {
                 }
                 (AddressSpace::Function, AccessMode::ReadWrite)
             }
-            Expr::Unary { op: UnOp::Deref, expr: base }
+            Expr::Unary { op: UnOp::Deref | UnOp::AddrOf, expr: base }
             | Expr::Member { base, .. }
             | Expr::Index { base, .. } => {
                 if let Some(Type::Ptr { space, access, .. }) = self.resolve_expr_type(base) {
@@ -595,7 +595,7 @@ impl<'a> MslWriter<'a> {
     }
 
     pub(super) fn emit_assign_expr(&mut self, lhs: &Expr, op: AssignOp, rhs: &Expr) -> String {
-        let l = self.emit_expr(lhs);
+        let l = self.emit_lvalue_expr(lhs);
         let lhs_ty = (!matches!(op, AssignOp::Shl | AssignOp::Shr))
             .then(|| self.resolve_msl_expr_type(lhs, None))
             .flatten();

@@ -11,7 +11,7 @@ use super::FrameSkip;
 use super::input::InputLatency;
 use super::{
     CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
-    FramePacingCode, OnFrameEncoded,
+    FramePacingCode, OnFrameEncoded, SampledSurfaceFrame,
 };
 use crate::timing::build::{FrameAcquireTiming, ObserverSession, PresentWorkerTiming};
 use crate::timing::fast_paths::FrameFastPaths;
@@ -53,6 +53,7 @@ pub struct SavedAttempt {
     pending_present_frame_id: Option<FrameId>,
     pending_drawable_seq: Option<u64>,
     pending_presented_translation: Option<Vec2>,
+    saved_sampled: bool,
 }
 
 /// A window's hook(s) and the count it numbers reports with.
@@ -79,6 +80,8 @@ struct Reporter {
     pending_present_frame_id: Option<FrameId>,
     pending_drawable_seq: Option<u64>,
     pending_presented_translation: Option<Vec2>,
+    pending_sampled_surfaces: Vec<SampledSurfaceFrame>,
+    saved_sampled_surfaces: Vec<Vec<SampledSurfaceFrame>>,
 }
 
 impl Reporter {
@@ -146,6 +149,8 @@ impl FrameReports {
                 pending_present_frame_id: None,
                 pending_drawable_seq: None,
                 pending_presented_translation: None,
+                pending_sampled_surfaces: Vec::new(),
+                saved_sampled_surfaces: Vec::new(),
             })
         }))
     }
@@ -153,6 +158,13 @@ impl FrameReports {
     pub fn begin_attempt(&mut self, obs_state: Option<(bool, u64)>) -> SavedAttempt {
         let Some(r) = self.0.as_mut() else {
             return SavedAttempt::default();
+        };
+        let saved_sampled = if r.pending_sampled_surfaces.is_empty() {
+            false
+        } else {
+            r.saved_sampled_surfaces
+                .push(std::mem::take(&mut r.pending_sampled_surfaces));
+            true
         };
         let saved = SavedAttempt {
             obs_attempt: r.obs_attempt,
@@ -164,6 +176,7 @@ impl FrameReports {
             pending_present_frame_id: r.pending_present_frame_id.take(),
             pending_drawable_seq: r.pending_drawable_seq.take(),
             pending_presented_translation: r.pending_presented_translation.take(),
+            saved_sampled,
         };
         let (enabled, epoch) = obs_state.unwrap_or((false, 0));
         r.obs_attempt = AttemptDemand::Latched { enabled, epoch };
@@ -188,6 +201,11 @@ impl FrameReports {
             r.pending_present_frame_id = saved.pending_present_frame_id;
             r.pending_drawable_seq = saved.pending_drawable_seq;
             r.pending_presented_translation = saved.pending_presented_translation;
+            if saved.saved_sampled {
+                r.pending_sampled_surfaces = r.saved_sampled_surfaces.pop().unwrap_or_default();
+            } else {
+                r.pending_sampled_surfaces.clear();
+            }
         }
     }
 
@@ -266,6 +284,40 @@ impl FrameReports {
             r.pending_present_frame_id = present_frame_id;
             r.pending_drawable_seq = drawable_seq;
             r.pending_presented_translation = presented_translation;
+        }
+    }
+
+    /// Invokes `collect` only when an encoded-frame hook or active gated observation consumer is
+    /// subscribed, latching deduplicated sampled native-surface frames for the immediately
+    /// following `Drawn` report.
+    #[inline]
+    pub fn collect_sampled_surfaces(
+        &mut self,
+        collect: impl FnOnce(&mut Vec<SampledSurfaceFrame>),
+    ) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            r.pending_sampled_surfaces.clear();
+            collect(&mut r.pending_sampled_surfaces);
+        }
+    }
+
+    /// Appends deduplicated sampled native-surface frames in first-seen order onto any already
+    /// latched for the current `Drawn` frame when an encoded-frame hook or active gated
+    /// observation consumer is subscribed.
+    #[inline]
+    pub fn merge_sampled_surfaces(&mut self, collect: impl FnOnce(&mut Vec<SampledSurfaceFrame>)) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            let mut batch = Vec::new();
+            collect(&mut batch);
+            for sample in batch {
+                if !r.pending_sampled_surfaces.contains(&sample) {
+                    r.pending_sampled_surfaces.push(sample);
+                }
+            }
         }
     }
 
@@ -436,7 +488,7 @@ impl FrameReports {
             .map(|_| rune_core::time::now())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub fn wanted(&self) -> bool {
         self.0.as_deref().is_some_and(Reporter::wanted)
     }
@@ -495,6 +547,7 @@ impl FrameReports {
             r.pending_drawable_seq.take(),
             r.pending_presented_translation.take(),
         );
+        let mut sampled_surfaces = std::mem::take(&mut r.pending_sampled_surfaces);
         r.obs_attempt = AttemptDemand::Unlatched;
         if (deliver_legacy || deliver_obs)
             && let Some(at) = at
@@ -518,8 +571,13 @@ impl FrameReports {
                 pacing_code,
                 paint_passes,
                 present_meta,
+                sampled_surfaces,
             );
         } else {
+            sampled_surfaces.clear();
+            if sampled_surfaces.capacity() > 0 {
+                r.pending_sampled_surfaces = sampled_surfaces;
+            }
             r.input.clear();
             r.seq += 1;
         }
@@ -603,6 +661,7 @@ impl FrameReports {
                 FramePacingCode::Unknown,
                 paint_passes,
                 present_meta,
+                Vec::new(),
             );
         } else {
             r.seq += 1;
@@ -632,6 +691,7 @@ impl FrameReports {
         r.pending_present_frame_id = None;
         r.pending_drawable_seq = None;
         r.pending_presented_translation = None;
+        r.pending_sampled_surfaces.clear();
         let exec_path = std::mem::take(&mut r.pending_exec_path);
         let pacing_code = std::mem::take(&mut r.pending_pacing_code);
         let paint_passes = r.pending_paint_passes.take().unwrap_or(1);
@@ -656,6 +716,7 @@ impl FrameReports {
                 pacing_code,
                 paint_passes,
                 (None, None, None),
+                Vec::new(),
             );
         } else {
             r.seq += 1;
@@ -680,6 +741,7 @@ impl FrameReports {
         pacing_code: FramePacingCode,
         paint_passes: u8,
         present_meta: (Option<FrameId>, Option<u64>, Option<Vec2>),
+        sampled_surfaces: Vec<SampledSurfaceFrame>,
     ) {
         let Some(r) = &mut self.0 else { return };
         let (outcome, skipped) = match outcome {
@@ -713,6 +775,7 @@ impl FrameReports {
             present_frame_id: present_meta.0,
             drawable_seq: present_meta.1,
             presented_translation: present_meta.2,
+            sampled_surfaces,
         };
         r.seq += 1;
         if deliver_legacy && let Some(hook) = r.hook.as_mut() {
@@ -720,6 +783,11 @@ impl FrameReports {
         }
         if deliver_obs && let Some(obs) = r.obs.as_ref() {
             obs.deliver_encoded(&frame);
+        }
+        let mut buf = frame.sampled_surfaces;
+        buf.clear();
+        if buf.capacity() > 0 && r.pending_sampled_surfaces.is_empty() {
+            r.pending_sampled_surfaces = buf;
         }
     }
 }

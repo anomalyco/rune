@@ -237,6 +237,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         let (wp, hp) = (s.wp, s.hp);
         let encoder = {
             let g = s.gpu.as_mut().unwrap();
+            crate::frame::encoded::begin_sampled_surfaces(&s.reports, &mut g.renderer);
             prepare_gpu_resources(&mut g.renderer, &g.gpu, self.app.rt_mut(), (wp, hp), false);
             g.gpu.device.create_command_encoder(&Default::default())
         };
@@ -475,8 +476,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                         ui.note_first_frame_submitted();
                     }
                     g.in_flight.push(submission);
+                    self.encoded_stamp = crate::frame::encoded::stamp_encoded(&mut s.reports, &g.renderer);
                 }
-                self.encoded_stamp = s.reports.stamp();
                 s.finish_gpu_submit(prepared.gpu_frame, prepared.shot.shot);
                 if self.want_pixels
                     && let Some(g) = s.gpu.as_mut()

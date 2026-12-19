@@ -11,7 +11,7 @@ use crate::frame::stage::{FrameStage, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::Missed;
-use super::{Browser, Running, Wake, after, draw::HandingOver, full_faces, gpu::{self, Draw}, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent}}};
+use super::{Browser, Running, Wake, after, draw::HandingOver, full_faces, gpu::{self, Draw}, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent, handover_gpu_flip_samples_presented}}};
 mod loops;
 mod quiet;
 pub(super) use super::panic_hook::run_with_island_recovery;
@@ -47,7 +47,7 @@ impl<'a> WebFrameHost<'a> {
             touch: web_math::present::WebFrameTouch::Untouched,
             frame_decision: web_math::present::WebFrameDecision::Full,
             pose_plan: None, encoded_present_frame_id: None, pose_only_drawn: false,
-            drawn: false, flip_synced_gpu: false, handover_gpu_error: false, retry_handover: false,
+            drawn: false, flip_drawn: false, flip_synced_gpu: false, handover_gpu_error: false, retry_handover: false,
             in_raf, reclaimed_in_raf, reclaim_was_untouched, pure_reclaim_stepped: false, gpu_presented_gen: None,
             cpu_needs_gpu_at: None, fatal_error: None, fatal_kind: FrameFatalKind::Generic, should_end: false, try_gpu_came: false,
         }
@@ -78,6 +78,7 @@ struct WebFrameHost<'a> {
     encoded_present_frame_id: Option<crate::present::FrameId>,
     pose_only_drawn: bool,
     drawn: bool,
+    flip_drawn: bool,
     flip_synced_gpu: bool,
     handover_gpu_error: bool,
     retry_handover: bool,
@@ -336,6 +337,7 @@ impl FrameHost for WebFrameHost<'_> {
             let (Draw::Gpu(side), WebDrawable::Gpu(frame)) = (&mut self.r.draw, drawable) else {
                 return RenderPrep::Abort;
             };
+            side.renderer.core.set_collect_sampled_surfaces(self.r.frame_reports.wanted());
             if pose_only {
                 return RenderPrep::Ready(PreparedWeb::Gpu(gpu::prepare_gpu_pose_frame(side, frame, self.r.whole_frames, fid)));
             }
@@ -382,6 +384,7 @@ impl FrameHost for WebFrameHost<'_> {
                 let rt = self.r.app.rt_mut();
                 let gpu = if draw_gpu {
                     if flipping { side.damage.reset(); }
+                    side.renderer.core.set_collect_sampled_surfaces(flipping && self.r.frame_reports.wanted());
                     match gpu::acquire_texture(side) {
                         Ok(frame) => {
                             let paint_native = web_math::cpu_canvas::cpu_effective_native_size(self.r.size, rt.viewport, rt.env.scale);
@@ -489,11 +492,14 @@ impl FrameHost for WebFrameHost<'_> {
                     };
                     gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
                     if !gpu_failed && submitted.present_ok {
+                        let checking_gpu = side.renderer.checking_gpu();
+                        if handover_gpu_flip_samples_presented(flipping, checking_gpu, self.drawn) {
+                            crate::frame::encoded::collect_sampled_surfaces(&mut self.r.frame_reports, &side.renderer); self.flip_drawn = true;
+                        } else if flipping { side.renderer.core.set_collect_sampled_surfaces(false); }
                         if side.backend == rune_gpu::Backend::BrowserWebGpu {
                             self.gpu_presented_gen = Some(side.surface_generation());
                         }
                         let mut copy = submitted.copy;
-                        let checking_gpu = side.renderer.checking_gpu();
                         let effects = state.step(seq, HandoverEvent::GpuSubmitted {
                             checking_gpu,
                             now: Instant::now(),
@@ -540,6 +546,7 @@ impl FrameHost for WebFrameHost<'_> {
                 let window = self.window;
                 let submitted = gpu::submit_gpu_frame(side, &self.r.in_canvas, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 if submitted.present_ok {
+                    crate::frame::encoded::collect_sampled_surfaces(&mut self.r.frame_reports, &side.renderer);
                     if side.backend == rune_gpu::Backend::BrowserWebGpu {
                         self.gpu_presented_gen = Some(side.surface_generation());
                     }
@@ -592,7 +599,7 @@ impl FrameHost for WebFrameHost<'_> {
         // post-report work (`sync_band`, `sync_web_images`, `inspect_frame`, `on_ready`).
         let saved = self.frame_scope.saved_attempt();
         self.frame_scope.end();
-        let frame_seq = if self.drawn {
+        let frame_seq = if self.drawn || self.flip_drawn {
             let at = self.r.frame_reports.stamp().map(|_| submitted);
             let cache = if self.ran_loop_step || self.pose_only_drawn { crate::FrameCacheCounts::default() } else { self.r.app.rt().cache_counts() };
             self.r.frame_reports.set_cache_counts(cache);

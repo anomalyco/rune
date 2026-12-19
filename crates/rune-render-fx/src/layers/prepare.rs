@@ -178,7 +178,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                 fx.retained.push(slot.take().unwrap());
             }
         }
-        fx.tiled.park_active_to_retained();
+        self.layers.frame_seq = fx.tiled.park_active_to_retained_at(self.layers.frame_seq);
         fx.plan.clear();
         fx.stack.clear();
         self.layers.plan.clear();

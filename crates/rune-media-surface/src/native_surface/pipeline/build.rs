@@ -245,6 +245,8 @@ impl SurfaceRenderer {
             sampler_nearest,
             importer: SurfaceImporter::new(device),
             draws: Vec::new(),
+            collect_samples: std::sync::atomic::AtomicBool::new(false),
+            sampled_surfaces: std::sync::Mutex::new(super::submit::SampledSurfaceLog::default()),
             punched: Vec::new(),
             punch: None,
             #[cfg(not(target_arch = "wasm32"))]

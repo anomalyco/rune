@@ -5,8 +5,8 @@ use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
 use crate::latin::ShapedGlyph;
-use crate::ot::aat::feat::has_ranged_aat_feature;
-use crate::ot::aat::{FeatureSelector, TAG_TRAK, collect_aat_selectors, select_aat_tables, step_budget};
+#[cfg(feature = "aat")]
+use crate::ot::aat::AatPlan;
 use crate::ot::buffer::{
     BufferClusterLevel, LazyContext, enforce_monotone_clusters, flip_rtl_to_native_ltr,
     is_non_decreasing_clusters, merge_grapheme_clusters, populate_glyphs, vec_bytes,
@@ -16,7 +16,7 @@ use crate::ot::context::{BufEdit, OuterContext};
 use crate::ot::fallback::position_marks_fallback;
 use crate::ot::features::{
     Feature, RangedPlan, TAG_DNOM, TAG_FRAC, TAG_NUMR, TAG_RAND, TAG_RVRN, globals_match,
-    is_kern_enabled_at, is_trak_enabled_at,
+    is_kern_enabled_at,
 };
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
@@ -255,11 +255,8 @@ pub struct ShapePlan {
     gpos_lookups: Vec<LookupEntry>,
     global_features: Vec<FeatureSetting>,
     ranged: RangedPlan,
-    aat_selectors: Vec<FeatureSelector>,
-    use_morx: bool,
-    use_kerx: bool,
-    use_trak: bool,
-    trak_default: bool,
+    #[cfg(feature = "aat")]
+    aat: AatPlan,
     kern_enabled: bool,
     use_legacy_kern: bool,
 }
@@ -342,8 +339,6 @@ impl ShapePlan {
         let is_rtl = direction.is_rtl();
         let gsub = tv.gsub()?;
         let gpos = tv.gpos()?;
-        let has_gpos_table = tv.has_gpos();
-        let (use_morx, use_kerx) = select_aat_tables(tv.morx().is_some(), tv.kerx().is_some(), gsub.is_some(), has_gpos_table);
         let script = resolve_script_tag(gsub.as_ref(), gpos.as_ref(), script);
         let mut complex = ComplexShaper::from_script(script);
         // Match HarfBuzz `ot/shaper/mod.rs`: fall back to the default shaper when USE's `GSUB`
@@ -359,6 +354,12 @@ impl ShapePlan {
             .iter()
             .any(|f| matches!(f.tag, TAG_FRAC | TAG_NUMR | TAG_DNOM));
         let ranged = RangedPlan::build(raw_features, is_rtl, enable_auto_frac)?;
+        #[cfg(feature = "aat")]
+        let aat = AatPlan::compile(tv, gsub.is_some(), globals, raw_features, &ranged)?;
+        #[cfg(feature = "aat")]
+        let (use_morx, use_kerx) = (aat.use_morx, aat.use_kerx);
+        #[cfg(not(feature = "aat"))]
+        let (use_morx, use_kerx) = (false, false);
         let mut gsub_lookups = Vec::new();
         if !use_morx && let Some(gsub) = gsub {
             if complex == ComplexShaper::Default {
@@ -407,26 +408,6 @@ impl ShapePlan {
             && !has_gpos_kern
             && !use_kerx
             && tv.has_kern();
-        let trak_default = globals
-            .iter()
-            .rev()
-            .find(|s| s.tag == TAG_TRAK)
-            .is_none_or(|s| s.value != 0);
-        let use_trak = tv.has_trak() && (trak_default || ranged.is_ranged_tag(TAG_TRAK));
-        let mut aat_selectors = Vec::new();
-        if use_morx {
-            let feat = tv.feat();
-            if !raw_features.is_empty() {
-                collect_aat_selectors(raw_features, feat.as_ref(), &mut aat_selectors)?;
-            } else if !globals.is_empty() {
-                let mut conv = Vec::new();
-                try_reserve(&mut conv, globals.len())?;
-                for &g in globals {
-                    conv.push(Feature::from(g));
-                }
-                collect_aat_selectors(&conv, feat.as_ref(), &mut aat_selectors)?;
-            }
-        }
         let mut global_features = Vec::new();
         try_reserve(&mut global_features, globals.len())?;
         global_features.extend_from_slice(globals);
@@ -441,11 +422,8 @@ impl ShapePlan {
             gpos_lookups,
             global_features,
             ranged,
-            aat_selectors,
-            use_morx,
-            use_kerx,
-            use_trak,
-            trak_default,
+            #[cfg(feature = "aat")]
+            aat,
             kern_enabled,
             use_legacy_kern,
         })
@@ -456,22 +434,25 @@ impl ShapePlan {
         self.ranged.covers_ranged(features) && globals_match(&self.global_features, features)
     }
 
-    /// Returns `true` when this plan executes an AAT `morx` table.
+    /// Returns `true` when this plan executes an AAT `morx` table (always `false` without `aat`).
     #[inline]
     pub const fn has_morx(&self) -> bool {
-        self.use_morx
+        #[cfg(feature = "aat")] { self.aat.use_morx }
+        #[cfg(not(feature = "aat"))] { false }
     }
 
-    /// Returns `true` when this plan executes an AAT `kerx` table.
+    /// Returns `true` when this plan executes an AAT `kerx` table (always `false` without `aat`).
     #[inline]
     pub const fn has_kerx(&self) -> bool {
-        self.use_kerx
+        #[cfg(feature = "aat")] { self.aat.use_kerx }
+        #[cfg(not(feature = "aat"))] { false }
     }
 
-    /// Returns `true` when this plan has an enabled AAT `trak` table.
+    /// Returns `true` when this plan has an enabled AAT `trak` table (always `false` without `aat`).
     #[inline]
     pub const fn has_trak(&self) -> bool {
-        self.use_trak
+        #[cfg(feature = "aat")] { self.aat.use_trak }
+        #[cfg(not(feature = "aat"))] { false }
     }
 
     /// Returns the OpenType script tag configured on this plan.
@@ -615,7 +596,7 @@ impl ShapePlan {
         let input_monotone =
             !flipped && cluster_level.is_monotone() && is_non_decreasing_clusters(&buf.glyphs);
         normalize_missing_glyphs(
-            cmap, self.complex, self.use_morx, cluster_level, &mut buf.glyphs,
+            cmap, self.complex, self.has_morx(), cluster_level, &mut buf.glyphs,
             &mut buf.complex_scratch,
         )?;
         let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, target_rtl, is_rtl);
@@ -628,16 +609,9 @@ impl ShapePlan {
             .saturating_mul(1024)
             .saturating_add(MAX_LOOKUP_OPS);
 
-        if self.use_morx {
-            if let Some(morx) = tv.morx() {
-                let feat = has_ranged_aat_feature(features).then(|| tv.feat()).flatten();
-                let mut aat_budget = step_budget(input_len);
-                morx.apply(
-                    is_rtl, &self.aat_selectors, features, feat.as_ref(), &mut buf.glyphs,
-                    max_len, &mut aat_budget,
-                )?;
-            }
-        } else {
+        #[cfg(feature = "aat")]
+        self.aat.apply_morx(tv, is_rtl, features, input_len, max_len, &mut buf.glyphs)?;
+        if !self.has_morx() {
             complex::preprocess(
                 self.complex, self.script, cmap, outer, &mut buf.glyphs,
                 &mut buf.complex_scratch, self.has_thai_ot, max_len,
@@ -667,7 +641,7 @@ impl ShapePlan {
 
         let has_gpos_table = tv.has_gpos();
         // Match HarfBuzz `ZeroWidthMarks::ByGdefEarly` for USE (`use_.rs`, `shape.rs`).
-        if !self.use_morx && !self.use_kerx && self.complex == ComplexShaper::Use
+        if !self.has_morx() && !self.has_kerx() && self.complex == ComplexShaper::Use
             && let Some(gd) = gdef.as_ref()
         {
             let adjust_offsets = !has_gpos_table && !is_rtl;
@@ -713,16 +687,12 @@ impl ShapePlan {
                     );
                 }
             }
-        } else if self.use_kerx
-            && buf.glyphs.len() >= 2
-            && let Some(kerx) = tv.kerx()
-        {
-            let ankr = tv.ankr();
-            let mut aat_budget = step_budget(buf.glyphs.len());
-            kerx.apply(
-                &tv.font, ankr.as_ref(), coords, is_rtl,
-                |cl| is_kern_enabled_at(self.kern_enabled, features, cl as usize),
-                &mut buf.glyphs, &mut buf.glyf_scratch, &mut aat_budget,
+        }
+        #[cfg(feature = "aat")]
+        if self.gpos_lookups.is_empty() {
+            self.aat.apply_kerx(
+                tv, coords, is_rtl, self.kern_enabled, features, &mut buf.glyphs,
+                &mut buf.glyf_scratch,
             );
         }
 
@@ -760,14 +730,10 @@ impl ShapePlan {
             );
         }
 
-        if let Some(pt) = point_size
-            && self.use_trak
-            && let Some(trak) = tv.trak()
-        {
-            trak.apply_horizontal(
-                pt, |cl| is_trak_enabled_at(self.trak_default, features, cl), &mut buf.glyphs,
-            );
-        }
+        #[cfg(feature = "aat")]
+        self.aat.apply_trak(tv, point_size, features, &mut buf.glyphs);
+        #[cfg(not(feature = "aat"))]
+        let _ = point_size;
 
         if has_hidden_ignorables {
             zero_width_default_ignorables(&mut buf.glyphs);

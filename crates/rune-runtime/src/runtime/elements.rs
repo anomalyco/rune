@@ -606,6 +606,31 @@ impl RuntimeCore {
         }).collect()
     }
 
+    /// Unscaled local laid-out text bounds `[x, y, w, h]` (layout points from the element's
+    /// top-left border edge) for each presented, non-secure, non-empty text node whose bounds are
+    /// finite and non-degenerate, keyed by element path, for `--tree` JSON.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)]
+    pub fn presented_ink_bounds_by_path(&self) -> HashMap<String, [f32; 4]> {
+        let s = self.env.scale;
+        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+            if self.tree.node_is_secure(i) {
+                return None;
+            }
+            self.scene.presented(n.id)?;
+            let spec = n.text_spec()?;
+            if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
+                return None;
+            }
+            let flow = n.text_layout()?.view();
+            let ins = self.tree.tables.node_inset(n);
+            let (rect, _) = commit::text_layout::text_extent(ins, spec, flow, [0.0, 0.0, n.local.w, n.local.h], s);
+            let out = [rect.x, rect.y, rect.w, rect.h];
+            (out.into_iter().all(f32::is_finite) && rect.w > 0.0 && rect.h > 0.0)
+                .then(|| (n.path.to_string(), out))
+        }).collect()
+    }
+
     pub fn presented_pose(&self, key: &str) -> Option<Pose> {
         let i = self.presented_index(key)?;
         let n = &self.tree.nodes[i];
