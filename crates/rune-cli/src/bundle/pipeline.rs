@@ -13,7 +13,7 @@ use crate::bundle::archive::{hash_file, non_symlink_metadata};
 use crate::bundle::config::{ResolvedBundleConfig, resolve_bundle_config};
 use crate::bundle::{
     AppImageArgs, AppImageRuntimeReceipt, BundleArch, BundleArgs, BundleArtifact, BundleFormat,
-    BundleOutcome, BundleReceipt, BundleTargetOs, CommandSpec, linux, macos, windows,
+    BundleOutcome, BundleReceipt, BundleTargetOs, CommandSpec, MsixArgs, linux, macos, windows,
 };
 use crate::cargo_program;
 
@@ -26,6 +26,15 @@ pub fn run(args: &BundleArgs) -> Result<(), CliError> {
 pub fn run_with_appimage(
     args: &BundleArgs,
     appimage_args: &AppImageArgs,
+) -> Result<(), CliError> {
+    run_with_extras(args, appimage_args, &MsixArgs::default())
+}
+
+/// CLI entry point for `rune bundle` with optional sidecar [`AppImageArgs`] and [`MsixArgs`].
+pub fn run_with_extras(
+    args: &BundleArgs,
+    appimage_args: &AppImageArgs,
+    msix_args: &MsixArgs,
 ) -> Result<(), CliError> {
     let cwd = env::current_dir()
         .map_err(|err| error_fmt(format_args!("failed to read current directory: {err}")))?;
@@ -43,7 +52,12 @@ pub fn run_with_appimage(
         linux::AppImageOptions::default()
     };
     let host_os = BundleTargetOs::current().unwrap_or(BundleTargetOs::Linux);
-    let outcome = execute_bundle_for_host_with_options(&cfg, host_os, &appimage_opts)?;
+    let outcome = execute_bundle_for_host_with_extras(
+        &cfg,
+        host_os,
+        &appimage_opts,
+        msix_args.appinstaller_url.as_deref(),
+    )?;
     let receipt = &outcome.receipt;
 
     if cfg.json {
@@ -67,6 +81,15 @@ pub fn run_with_appimage(
                 None => String::new(),
             };
             println!("  [runtime  ] {}{info}", rt.path.display());
+        }
+        if cfg.target_os == BundleTargetOs::Windows
+            && cfg.formats.contains(&BundleFormat::Msix)
+            && msix_args.appinstaller_url.is_some()
+        {
+            println!(
+                "  [installer] {}",
+                windows::planned_appinstaller_path(&cfg).display()
+            );
         }
         if !cfg.dry_run {
             println!("  [receipt  ] {}", receipt_path(&cfg).display());
@@ -146,8 +169,19 @@ pub fn execute_bundle_for_host_with_options(
     host_os: BundleTargetOs,
     appimage_opts: &linux::AppImageOptions,
 ) -> Result<BundleOutcome, CliError> {
+    execute_bundle_for_host_with_extras(cfg, host_os, appimage_opts, None)
+}
+
+/// Executes packaging with an explicit `host_os`, [`linux::AppImageOptions`], and optional
+/// Windows `--appinstaller-url`.
+pub fn execute_bundle_for_host_with_extras(
+    cfg: &ResolvedBundleConfig,
+    host_os: BundleTargetOs,
+    appimage_opts: &linux::AppImageOptions,
+    appinstaller_url: Option<&str>,
+) -> Result<BundleOutcome, CliError> {
     if cfg.dry_run {
-        return build_dry_run_receipt(cfg, host_os, appimage_opts);
+        return build_dry_run_receipt(cfg, host_os, appimage_opts, appinstaller_url);
     }
 
     let binary = resolve_or_build_binary(cfg)?;
@@ -164,7 +198,8 @@ pub fn execute_bundle_for_host_with_options(
             (res.artifacts, res.signed, res.notarized)
         }
         BundleTargetOs::Windows => {
-            let res = windows::package_windows(cfg, &binary, host_os)?;
+            let res =
+                windows::package_windows_with_options(cfg, &binary, host_os, appinstaller_url)?;
             (res.artifacts, res.signed, false)
         }
         BundleTargetOs::Linux => {
@@ -227,6 +262,7 @@ fn build_dry_run_receipt(
     cfg: &ResolvedBundleConfig,
     host_os: BundleTargetOs,
     appimage_opts: &linux::AppImageOptions,
+    appinstaller_url: Option<&str>,
 ) -> Result<BundleOutcome, CliError> {
     let mut appimage_runtime = None;
     let (signed, notarized) = match cfg.target_os {
@@ -239,6 +275,11 @@ fn build_dry_run_receipt(
         }
         BundleTargetOs::Windows => {
             let method = windows::resolve_windows_sign_method(cfg)?;
+            if cfg.formats.contains(&BundleFormat::Msix)
+                && let Some(url) = appinstaller_url
+            {
+                windows::validate_appinstaller_url(url)?;
+            }
             (method.is_some(), false)
         }
         BundleTargetOs::Linux => {

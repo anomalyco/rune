@@ -115,11 +115,15 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
 
 /// Parses OS-native `argv` (including `argv[0]`) and executes the requested subcommand.
 pub fn run_os(argv: &[OsString]) -> Result<(), CliError> {
-    let (cmd, appimage) = args::parse_os_with_appimage(argv)?;
-    run_command(cmd, &appimage)
+    let (cmd, appimage, msix) = args::parse_os_with_extras(argv)?;
+    run_command(cmd, &appimage, &msix)
 }
 
-fn run_command(command: args::Command, appimage: &bundle::AppImageArgs) -> Result<(), CliError> {
+fn run_command(
+    command: args::Command,
+    appimage: &bundle::AppImageArgs,
+    msix: &bundle::MsixArgs,
+) -> Result<(), CliError> {
     match command {
         args::Command::Help(topic) => match topic.as_deref() {
             None => {
@@ -173,7 +177,7 @@ fn run_command(command: args::Command, appimage: &bundle::AppImageArgs) -> Resul
         args::Command::Replay(opts) => replay::run(&opts),
         args::Command::Inspect(cmd) => inspect::run(&cmd),
         args::Command::Android(cmd) => android::run(&cmd),
-        args::Command::Bundle(opts) => bundle::run_with_appimage(&opts, appimage),
+        args::Command::Bundle(opts) => bundle::run_with_extras(&opts, appimage, msix),
         args::Command::Split(opts) => split::run(&opts),
         args::Command::External(opts) => external::run(&opts),
     }

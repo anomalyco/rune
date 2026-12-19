@@ -7,6 +7,7 @@ pub(crate) mod rng;
 mod handoff_machine_torture;
 mod mac_team_policy_tests;
 mod machine_torture;
+mod msix_guard_tests;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 mod plist_version_key_tests;
 #[cfg(feature = "in-app")]

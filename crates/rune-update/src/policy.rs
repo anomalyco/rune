@@ -85,3 +85,23 @@ pub fn opt_in_active(
     non_empty(update_feed).is_some()
         || (accepts_legacy_release_url && non_empty(release_url).is_some())
 }
+
+/// Win32 `ERROR_SUCCESS` (`0`): `GetCurrentPackageFullName` succeeded with package identity.
+pub const WIN32_ERROR_SUCCESS: u32 = 0;
+/// Win32 `ERROR_INSUFFICIENT_BUFFER` (`122`): `GetCurrentPackageFullName` reported a packaged
+/// process whose full name exceeds the caller's zero-length probe buffer.
+pub const WIN32_ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+/// Win32 `APPMODEL_ERROR_NO_PACKAGE` (`15700`): `GetCurrentPackageFullName` reported that the
+/// current process has no MSIX/AppX package identity.
+pub const APPMODEL_ERROR_NO_PACKAGE: u32 = 15_700;
+
+/// Classifies a Win32 return code from `GetCurrentPackageFullName(&mut 0, null)` as externally
+/// managed (`true`) or a normal unpackaged install (`false`).
+///
+/// - `APPMODEL_ERROR_NO_PACKAGE` (`15700`) returns `false` (unpackaged).
+/// - `ERROR_SUCCESS` (`0`) and `ERROR_INSUFFICIENT_BUFFER` (`122`) return `true` (MSIX/AppX).
+/// - Any other error code fails safe and returns `true` so self-update stays dormant when package
+///   identity cannot be ruled out.
+pub const fn is_windows_package_managed_status(code: u32) -> bool {
+    code != APPMODEL_ERROR_NO_PACKAGE
+}

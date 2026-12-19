@@ -223,10 +223,24 @@ pub fn parse_os_with_dirs(argv: &[OsString], dirs: &[PathBuf]) -> Result<Command
     parse_os_impl(argv, Some(dirs))
 }
 
+#[cfg(test)]
 pub(crate) fn parse_os_with_appimage(
     argv: &[OsString],
 ) -> Result<(Command, crate::bundle::AppImageArgs), CliError> {
-    parse_os_impl_with_appimage(argv, None)
+    parse_os_impl_with_extras(argv, None).map(|(cmd, appimage, _)| (cmd, appimage))
+}
+
+pub(crate) fn parse_os_with_extras(
+    argv: &[OsString],
+) -> Result<
+    (
+        Command,
+        crate::bundle::AppImageArgs,
+        crate::bundle::MsixArgs,
+    ),
+    CliError,
+> {
+    parse_os_impl_with_extras(argv, None)
 }
 
 fn os_args_to_utf8(cmd: &str, args: &[OsString]) -> Result<Vec<String>, CliError> {
@@ -247,13 +261,20 @@ fn parse_os_impl(
     argv: &[OsString],
     explicit_dirs: Option<&[PathBuf]>,
 ) -> Result<Command, CliError> {
-    parse_os_impl_with_appimage(argv, explicit_dirs).map(|(cmd, _)| cmd)
+    parse_os_impl_with_extras(argv, explicit_dirs).map(|(cmd, _, _)| cmd)
 }
 
-fn parse_os_impl_with_appimage(
+fn parse_os_impl_with_extras(
     argv: &[OsString],
     explicit_dirs: Option<&[PathBuf]>,
-) -> Result<(Command, crate::bundle::AppImageArgs), CliError> {
+) -> Result<
+    (
+        Command,
+        crate::bundle::AppImageArgs,
+        crate::bundle::MsixArgs,
+    ),
+    CliError,
+> {
     let mut slice = argv.get(1..).unwrap_or(&[]);
     if let Some(exe) = argv.first() {
         let stem = std::path::Path::new(exe).file_stem();
@@ -265,7 +286,11 @@ fn parse_os_impl_with_appimage(
     }
 
     let Some(first_os) = slice.first() else {
-        return Ok((Command::Help(None), crate::bundle::AppImageArgs::default()));
+        return Ok((
+            Command::Help(None),
+            crate::bundle::AppImageArgs::default(),
+            crate::bundle::MsixArgs::default(),
+        ));
     };
     let Some(first) = first_os.to_str() else {
         return Err(usage_fmt(format_args!(
@@ -304,7 +329,7 @@ fn parse_os_impl_with_appimage(
         "inspect" => crate::inspect::parse_inspect(&os_args_to_utf8("inspect", &slice[1..])?),
         "android" => crate::android::parse_android(&os_args_to_utf8("android", &slice[1..])?),
         "bundle" => {
-            return crate::bundle::parse_bundle_with_appimage(&os_args_to_utf8(
+            return crate::bundle::parse_bundle_with_extras(&os_args_to_utf8(
                 "bundle",
                 &slice[1..],
             )?);
@@ -327,6 +352,7 @@ fn parse_os_impl_with_appimage(
                             args: slice[1..].to_vec(),
                         }),
                         crate::bundle::AppImageArgs::default(),
+                        crate::bundle::MsixArgs::default(),
                     ));
                 }
             }
@@ -335,5 +361,9 @@ fn parse_os_impl_with_appimage(
             )))
         }
     }?;
-    Ok((cmd, crate::bundle::AppImageArgs::default()))
+    Ok((
+        cmd,
+        crate::bundle::AppImageArgs::default(),
+        crate::bundle::MsixArgs::default(),
+    ))
 }
