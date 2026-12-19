@@ -424,12 +424,12 @@ pub struct SurfaceRenderer {
     draws: Vec<Prepared>,
     collect_samples: std::sync::atomic::AtomicBool,
     sampled_surfaces: std::sync::Mutex<submit::SampledSurfaceLog>,
-    /// Surfaces whose place is punched out (by key), and the pipeline that does it: the video's
-    /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
+    /// Surfaces whose place is punched out (by key), and format-keyed pipelines that do it: the
+    /// video's coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha.
     punched: Vec<usize>,
-    punch: Option<rune_gpu::RenderPipeline>,
+    punch: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     #[cfg(not(target_arch = "wasm32"))]
-    punch_building: Option<std::sync::mpsc::Receiver<rune_gpu::RenderPipeline>>,
+    punch_building: Option<(rune_gpu::TextureFormat, std::sync::mpsc::Receiver<rune_gpu::RenderPipeline>)>,
     srgb_blend: bool,
     /// Current Extended Dynamic Range headroom multiplier (`>= 1.0`, default `1.0`).
     /// Applied on floating-point linear targets when tone-mapping `Transfer::Pq` and

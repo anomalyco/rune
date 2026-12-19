@@ -340,8 +340,8 @@ impl Renderer {
     }
 
     /// Uploads a [`ScaledPaint`](crate::ScaledPaint)'s images, surfaces, element shaders, fade
-    /// stops, glyph atlas changes, and instances at `scaled.size`, lazily registering the
-    /// `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
+    /// stops, glyph atlas changes, and instances at `scaled.size` for destination `format`, lazily
+    /// registering the `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
     #[cfg(feature = "native-surface")]
     #[inline]
     pub fn prepare_scaled<S: rune_render_core::scaled::ScaledSurface>(
@@ -351,12 +351,13 @@ impl Renderer {
         images: &mut rune_image::pixels::ImageAtlas,
         atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
         scaled: &rune_render_core::ScaledPaint<S>,
+        format: rune_gpu::TextureFormat,
     ) {
         if !scaled.surfaces.is_empty() {
             surface_backend::ensure_surface_backend_hooks();
         }
         self.core
-            .prepare_scaled(device, queue, images, atlas, scaled);
+            .prepare_scaled(device, queue, images, atlas, scaled, format);
     }
 
     /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view`, lazily

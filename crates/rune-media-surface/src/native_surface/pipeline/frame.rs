@@ -424,9 +424,8 @@ impl SurfaceRenderer {
                     self.draws.push(p);
                 }
             }
+            let punch = self.punch_for(self.target_format).is_some() && self.punched.contains(&key);
             let p = &mut self.draws[count];
-            let punch =
-                self.punch.is_some() && self.target_format == self.format && self.punched.contains(&key);
             p.punch = punch;
             *p.isolated.get_mut() = false;
             p.rect = d.rect;
@@ -578,7 +577,7 @@ impl SurfaceRenderer {
         format: rune_gpu::TextureFormat,
         blend: Blend,
     ) {
-        match (&self.punch, self.draws[index].punch && format == self.format) {
+        match (self.punch_for(format), self.draws[index].punch && format == self.target_format) {
             (Some(punch), true) => {
                 self.draws[index]
                     .drawn

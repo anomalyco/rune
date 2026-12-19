@@ -81,26 +81,29 @@ pub(crate) const fn is_hdr10_transfer(transfer: rune_image::Transfer) -> bool {
     matches!(transfer, rune_image::Transfer::Pq | rune_image::Transfer::Hlg)
 }
 
-/// Whether a single painted surface draw is visibly on-screen and carries an HDR10 transfer.
+/// Whether a single painted surface draw has visible fitted video pixels and an HDR10 transfer.
 ///
-/// Preloaded surfaces (`transfer == None`), zero/non-finite opacity draws (ignoring the Smart
-/// Invert sign bit in `opacity`), zero-sized rects, non-finite geometry, and draws clipped
-/// completely outside `clip` or `viewport` return `false`.
+/// Preloaded surfaces (`frame == None`), zero-sized frames, zero/non-finite opacity draws
+/// (ignoring the Smart Invert sign bit in `opacity`), zero-sized rects, non-finite geometry, and
+/// draws whose fitted video rect (cropped to `rect`, `clip`, and `viewport`, matching
+/// `SurfaceRenderer::prepare`) is empty (e.g. clipped letterbox/pillarbox bars) return `false`.
 #[inline]
 pub(crate) fn draw_is_visible_hdr10(
     rect: [f32; 4],
     clip: [f32; 4],
     opacity: f32,
     viewport: (u32, u32),
-    transfer: Option<rune_image::Transfer>,
+    fit: rune_image::SurfaceFit,
+    place: rune_image::SurfacePlace,
+    frame: Option<(rune_image::Transfer, [u32; 2])>,
 ) -> bool {
-    let Some(transfer) = transfer else {
-        return false;
-    };
-    if !is_hdr10_transfer(transfer) || !opacity.is_finite() || opacity.abs() <= 0.0 {
-        return false;
-    }
-    if viewport.0 == 0
+    let Some((transfer, display_size)) = frame else { return false; };
+    if !is_hdr10_transfer(transfer)
+        || display_size[0] == 0
+        || display_size[1] == 0
+        || !opacity.is_finite()
+        || opacity.abs() <= 0.0
+        || viewport.0 == 0
         || viewport.1 == 0
         || !rect.iter().all(|v| v.is_finite())
         || !clip.iter().all(|v| v.is_finite())
@@ -109,10 +112,14 @@ pub(crate) fn draw_is_visible_hdr10(
     {
         return false;
     }
-    let x0 = rect[0].max(clip[0]).max(0.0);
-    let y0 = rect[1].max(clip[1]).max(0.0);
-    let x1 = (rect[0] + rect[2]).min(clip[2]).min(viewport.0 as f32);
-    let y1 = (rect[1] + rect[3]).min(clip[3]).min(viewport.1 as f32);
+    let image = rune_image::place::image_rect(rect, display_size, fit, place);
+    if !image.iter().all(|v| v.is_finite()) || image[2] <= 0.0 || image[3] <= 0.0 {
+        return false;
+    }
+    let x0 = rect[0].max(image[0]).max(clip[0]).max(0.0);
+    let y0 = rect[1].max(image[1]).max(clip[1]).max(0.0);
+    let x1 = (rect[0] + rect[2]).min(image[0] + image[2]).min(clip[2]).min(viewport.0 as f32);
+    let y1 = (rect[1] + rect[3]).min(image[1] + image[3]).min(clip[3]).min(viewport.1 as f32);
     x1 > x0 && y1 > y0
 }
 
@@ -491,7 +498,10 @@ pub(crate) fn any_visible_hdr10_surface(
     viewport: (u32, u32),
 ) -> bool {
     draws.iter().any(|d| {
-        draw_is_visible_hdr10(d.rect, d.clip, d.opacity, viewport, d.surface.latest_transfer())
+        draw_is_visible_hdr10(
+            d.rect, d.clip, d.opacity, viewport, d.fit, d.place,
+            d.surface.latest_transfer_and_display_size(),
+        )
     })
 }
 

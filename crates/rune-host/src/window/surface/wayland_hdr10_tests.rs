@@ -2,7 +2,7 @@ use rune_gpu::{
     SurfaceCapabilities, SurfaceColorSpace, SurfaceColorSpaces, SurfaceFormatCapabilities,
     TextureFormat,
 };
-use rune_image::{PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer};
+use rune_image::{Align, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, SurfaceFit, SurfacePlace, Transfer};
 
 use super::{
     COMPOSE_FORMAT, HDR10_HEADROOM, Hdr10Action, Hdr10Phase, SWAPCHAIN_COLOR_SPACE,
@@ -66,29 +66,74 @@ fn transfer_and_visibility_filter_matches_settled_v1_contract() {
     let rect = [10.0, 20.0, 100.0, 50.0];
     let clip = [0.0, 0.0, 800.0, 600.0];
     let vp = (800, 600);
+    let fit = SurfaceFit::Fit;
+    let place = SurfacePlace::CENTRED;
+    let pq = Some((Transfer::Pq, [100, 50]));
 
-    assert!(draw_is_visible_hdr10(rect, clip, 1.0, vp, Some(Transfer::Pq)));
-    assert!(draw_is_visible_hdr10(rect, clip, 0.25, vp, Some(Transfer::Hlg)));
+    assert!(draw_is_visible_hdr10(rect, clip, 1.0, vp, fit, place, pq));
+    assert!(draw_is_visible_hdr10(rect, clip, 0.25, vp, fit, place, Some((Transfer::Hlg, [100, 50]))));
     // Negative opacity encodes Smart Invert while remaining visible.
-    assert!(draw_is_visible_hdr10(rect, clip, -0.5, vp, Some(Transfer::Pq)));
+    assert!(draw_is_visible_hdr10(rect, clip, -0.5, vp, fit, place, pq));
 
-    // Preloaded (no frame), zero/NaN opacity, and non-HDR transfers do not promote.
-    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, vp, None));
-    assert!(!draw_is_visible_hdr10(rect, clip, 0.0, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10(rect, clip, -0.0, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10(rect, clip, f32::NAN, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, vp, Some(Transfer::Linear)));
-    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, vp, Some(Transfer::Srgb)));
+    // Preloaded (no frame), zero-sized frames, zero/NaN opacity, and non-HDR transfers do not promote.
+    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, vp, fit, place, None));
+    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, vp, fit, place, Some((Transfer::Pq, [0, 50]))));
+    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, vp, fit, place, Some((Transfer::Pq, [100, 0]))));
+    assert!(!draw_is_visible_hdr10(rect, clip, 0.0, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10(rect, clip, -0.0, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10(rect, clip, f32::NAN, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, vp, fit, place, Some((Transfer::Linear, [100, 50]))));
+    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, vp, fit, place, Some((Transfer::Srgb, [100, 50]))));
 
     // Zero-sized, off-screen, clipped, non-finite, and zero-viewport draws do not promote.
-    assert!(!draw_is_visible_hdr10([10.0, 10.0, 0.0, 50.0], clip, 1.0, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10([10.0, 10.0, 50.0, -1.0], clip, 1.0, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10([900.0, 10.0, 50.0, 50.0], clip, 1.0, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10(rect, [200.0, 0.0, 300.0, 100.0], 1.0, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10([f32::NAN, 0.0, 50.0, 50.0], clip, 1.0, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10(rect, [0.0, 0.0, f32::INFINITY, 100.0], 1.0, vp, Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, (0, 600), Some(Transfer::Pq)));
-    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, (800, 0), Some(Transfer::Pq)));
+    assert!(!draw_is_visible_hdr10([10.0, 10.0, 0.0, 50.0], clip, 1.0, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10([10.0, 10.0, 50.0, -1.0], clip, 1.0, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10([900.0, 10.0, 50.0, 50.0], clip, 1.0, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10(rect, [200.0, 0.0, 300.0, 100.0], 1.0, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10([f32::NAN, 0.0, 50.0, 50.0], clip, 1.0, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10(rect, [0.0, 0.0, f32::INFINITY, 100.0], 1.0, vp, fit, place, pq));
+    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, (0, 600), fit, place, pq));
+    assert!(!draw_is_visible_hdr10(rect, clip, 1.0, (800, 0), fit, place, pq));
+}
+
+#[test]
+fn fitted_video_rect_prevents_letterbox_and_cropped_fill_hdr_promotion() {
+    let vp = (800, 600);
+    let centred = SurfacePlace::CENTRED;
+    let wide = Some((Transfer::Pq, [100, 50]));
+    let tall = Some((Transfer::Pq, [50, 100]));
+
+    // Fit (contain) letterbox: [0, 0, 100, 100] with 2:1 video fits into [0, 25, 100, 50].
+    let node = [0.0, 0.0, 100.0, 100.0];
+    assert!(!draw_is_visible_hdr10(node, [0.0, 0.0, 100.0, 25.0], 1.0, vp, SurfaceFit::Fit, centred, wide));
+    assert!(!draw_is_visible_hdr10(node, [0.0, 75.0, 100.0, 100.0], 1.0, vp, SurfaceFit::Fit, centred, wide));
+    assert!(draw_is_visible_hdr10(node, [0.0, 0.0, 100.0, 26.0], 1.0, vp, SurfaceFit::Fit, centred, wide));
+    // Viewport edge clipping that exposes only the top letterbox bar must not promote.
+    assert!(!draw_is_visible_hdr10([0.0, 575.0, 100.0, 100.0], [0.0, 0.0, 800.0, 600.0], 1.0, vp, SurfaceFit::Fit, centred, wide));
+    // Anchoring to Start places the fitted rect at [0, 0, 100, 50].
+    let top_left = SurfacePlace::anchored(Align::Start, Align::Start);
+    assert!(draw_is_visible_hdr10(node, [0.0, 0.0, 100.0, 25.0], 1.0, vp, SurfaceFit::Fit, top_left, wide));
+    assert!(!draw_is_visible_hdr10(node, [0.0, 50.0, 100.0, 100.0], 1.0, vp, SurfaceFit::Fit, top_left, wide));
+
+    // Fit (contain) pillarbox: [0, 0, 100, 100] with 1:2 video fits into [25, 0, 50, 100].
+    assert!(!draw_is_visible_hdr10(node, [0.0, 0.0, 25.0, 100.0], 1.0, vp, SurfaceFit::Fit, centred, tall));
+    assert!(draw_is_visible_hdr10(node, [0.0, 0.0, 26.0, 100.0], 1.0, vp, SurfaceFit::Fit, centred, tall));
+
+    // Fill (cover): [100, 0, 100, 100] with 2:1 video overflows to [50, 0, 200, 100], cropped to node.
+    let fill_node = [100.0, 0.0, 100.0, 100.0];
+    assert!(!draw_is_visible_hdr10(fill_node, [50.0, 0.0, 100.0, 100.0], 1.0, vp, SurfaceFit::Fill, centred, Some((Transfer::Pq, [200, 100]))));
+    assert!(draw_is_visible_hdr10(fill_node, [99.0, 0.0, 101.0, 100.0], 1.0, vp, SurfaceFit::Fill, centred, Some((Transfer::Pq, [200, 100]))));
+    assert!(draw_is_visible_hdr10(fill_node, [100.0, 0.0, 200.0, 25.0], 1.0, vp, SurfaceFit::Fill, centred, Some((Transfer::Pq, [200, 100]))));
+
+    // Stretch (fill) covers the entire node rectangle.
+    assert!(draw_is_visible_hdr10(node, [0.0, 0.0, 100.0, 25.0], 1.0, vp, SurfaceFit::Stretch, centred, wide));
+    assert!(!draw_is_visible_hdr10(node, [100.0, 0.0, 200.0, 100.0], 1.0, vp, SurfaceFit::Stretch, centred, wide));
+
+    // Unscaled 10x10 frame centred in 100x100 node occupies [45, 45, 10, 10].
+    let unscaled = SurfacePlace { anchor: [Align::Center; 2], unscaled: true };
+    let small = Some((Transfer::Pq, [10, 10]));
+    assert!(!draw_is_visible_hdr10(node, [0.0, 0.0, 45.0, 100.0], 1.0, vp, SurfaceFit::Stretch, unscaled, small));
+    assert!(draw_is_visible_hdr10(node, [45.0, 45.0, 46.0, 46.0], 1.0, vp, SurfaceFit::Stretch, unscaled, small));
 }
 
 #[test]

@@ -168,6 +168,13 @@ pub(crate) fn sanitize_edr_headroom(h: f32) -> f32 {
     if h.is_finite() && h >= 1.0 { h } else { 1.0 }
 }
 
+/// Effective EDR headroom for `format`: sanitized `h` on linear float targets, else `1.0` (SDR).
+#[cfg(feature = "media")]
+#[inline]
+pub(crate) fn edr_headroom_for_target(format: rune_gpu::TextureFormat, srgb_blend: bool, h: f32) -> f32 {
+    if !srgb_blend && matches!(format, rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float) { sanitize_edr_headroom(h) } else { 1.0 }
+}
+
 impl Renderer {
     /// Sets the active display EDR headroom (`>= 1.0`; non-finite or `< 1.0` clamps to `1.0`).
     #[inline]
@@ -357,7 +364,7 @@ impl Renderer {
     /// The punch pipeline has compiled (`set_punched_surfaces`).
     #[cfg(all(target_os = "windows", feature = "media"))]
     pub fn surface_punch_ready(&mut self) -> bool {
-        self.surfaces.as_mut().is_some_and(|s| s.punch_ready())
+        let format = self.format; self.surfaces.as_mut().is_some_and(|s| { s.set_target_format(format); s.punch_ready() })
     }
 
     /// Whether the last frame drew surface `key` inside an isolated layer; None when it didn't
@@ -384,25 +391,20 @@ impl Renderer {
     #[cfg(feature = "media")]
     #[doc(hidden)]
     pub fn prepare_surfaces_generic<S: rune_image::place::SurfaceRevision>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        draws: &[rune_image::place::SurfaceDraw<S>],
-        viewport: (u32, u32),
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+        draws: &[rune_image::place::SurfaceDraw<S>], viewport: (u32, u32),
     ) {
-        self.prepare_surfaces_for_format_generic(device, queue, draws, viewport, self.format);
+        self.prepare_surfaces_for_format_generic(device, queue, draws, viewport, self.format, self.uploads.edr_headroom);
     }
 
-    /// Prepares native-surface draws targeting an explicit composition `target_format`.
+    /// Prepares native-surface draws targeting an explicit `target_format` and `headroom`.
     #[cfg(feature = "media")]
     pub(crate) fn prepare_surfaces_for_format_generic<S: rune_image::place::SurfaceRevision>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        draws: &[rune_image::place::SurfaceDraw<S>],
-        viewport: (u32, u32),
-        target_format: rune_gpu::TextureFormat,
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
+        draws: &[rune_image::place::SurfaceDraw<S>], viewport: (u32, u32),
+        target_format: rune_gpu::TextureFormat, headroom: f32,
     ) {
+        let headroom = edr_headroom_for_target(target_format, self.srgb_blend, headroom);
         let built = match &self.surfaces_building {
             Some(building) => building.try_finish(device),
             None => None,
@@ -430,7 +432,7 @@ impl Renderer {
                 }
                 surfaces.set_srgb_blend(self.srgb_blend);
                 surfaces.set_target_format(target_format);
-                surfaces.set_edr_headroom(self.uploads.edr_headroom);
+                surfaces.set_edr_headroom(headroom);
                 surfaces.set_staging(self.uploads.staging(device, queue));
                 surfaces.set_collect_sampled_surfaces(self.uploads.collect_sampled_surfaces);
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -455,7 +457,7 @@ impl Renderer {
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
             s.set_target_format(target_format);
-            s.set_edr_headroom(self.uploads.edr_headroom);
+            s.set_edr_headroom(headroom);
             #[cfg(any(test, feature = "test-hooks"))]
             if !draws.is_empty() && s.add_format(device, target_format) { self.uploads.surface_format_compiles += 1; }
             #[cfg(not(any(test, feature = "test-hooks")))]
