@@ -263,7 +263,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
-            + self.advance_bounds.as_deref().map_or(0, std::mem::size_of_val)
+            + self.advance_bounds.as_deref().map_or(0, AdvanceBounds::heap_bytes)
     }
 
     /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides

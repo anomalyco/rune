@@ -49,10 +49,12 @@ impl AdvanceBounds {
     #[inline]
     pub(crate) fn is_exact_single_pair(&self, b1: u8, b2: u8) -> bool {
         (ASCII_START..0x7f).contains(&b1)
-            && self
-                .exact_pair_mask
-                .as_deref()
-                .is_some_and(|m| has_byte(m[usize::from(b1 - ASCII_START)], b2))
+            && self.exact_pair_mask.as_deref().is_some_and(|m| has_byte(m[usize::from(b1 - ASCII_START)], b2))
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(self) + self.exact_pair_mask.as_deref().map_or(0, std::mem::size_of_val)
     }
 }
 
