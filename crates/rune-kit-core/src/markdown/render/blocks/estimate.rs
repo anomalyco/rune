@@ -47,7 +47,11 @@ pub(super) fn top_level_margin_top(
     style: &MarkdownStyle,
 ) -> f32 {
     if i == 0 {
-        return 0.0;
+        return if style.lead_heading_margin && matches!(cur, Block::Heading(..)) {
+            collapsed(cur, style, 0, false).0
+        } else {
+            0.0
+        };
     }
     let Some((prev_i, prev_b)) = prev else {
         return 0.0;
@@ -279,17 +283,19 @@ fn estimate_block_content_height(
                     total += font.line_px() + 4.0 + 16.0 + 1.0 + lines * font.line_px();
                 }
                 (Block::Para(inl), _) => {
+                    let font = if list_depth > 0 { style.list_body() } else { style.body };
                     let lines = estimate_wrapped_lines(
                         &inl.text,
-                        style.body.size,
+                        font.size,
                         avail_w,
                         PROPORTIONAL_CHAR_EM,
                         cfg.wrap_anywhere,
                     );
-                    total += lines * style.body.line_px();
+                    total += lines * font.line_px();
                 }
                 (Block::Heading(level, inl), _) => {
-                    let font = style.headings[(*level as usize).clamp(1, 6) - 1];
+                    let idx = (*level as usize).clamp(1, 6) - 1;
+                    let font = style.headings[idx];
                     let lines = estimate_wrapped_lines(
                         &inl.text,
                         font.size,
@@ -297,7 +303,8 @@ fn estimate_block_content_height(
                         HEADING_CHAR_EM,
                         cfg.wrap_anywhere,
                     );
-                    total += lines * font.line_px();
+                    let rule_h = style.heading_rule[idx].map_or(0.0, |(_, pad)| pad + 1.0);
+                    total += lines * font.line_px() + rule_h;
                 }
                 (Block::Code(code), _) => {
                     let font = style.code_block;
@@ -453,7 +460,10 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
     (
         f32_bits(style.body.size),
         f32_bits(style.body.line_px()),
+        style.list_item_line_height.map(f32_bits),
         style.headings.map(|f| (f32_bits(f.size), f32_bits(f.line_px()))),
+        style.heading_rule.map(|r| r.map(|(_, pad)| f32_bits(pad))),
+        style.lead_heading_margin,
         f32_bits(style.code_block.size),
         f32_bits(style.code_block.line_px()),
         style.code_block_pad.map(f32_bits),

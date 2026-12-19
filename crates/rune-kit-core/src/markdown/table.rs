@@ -625,7 +625,8 @@ impl Renderer<'_> {
             };
             let shortcuts = self.shortcut_hits(&resolved);
             let link_pills = self.resolve_link_pills(&resolved);
-            let mut highlights = self.text_highlights_ranked(&inl.text, maps.get(j));
+            let mut highlights = self.linked_code_chip_highlights(&code_ranges, &link_pills);
+            highlights.extend(self.text_highlights_ranked(&inl.text, maps.get(j)));
             let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
             let kind =
                 if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
