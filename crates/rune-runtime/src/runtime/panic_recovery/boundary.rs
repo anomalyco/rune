@@ -6,107 +6,144 @@
 //! unsaved state stay intact. Imperative `&mut S` event handlers continue to unwind to the window
 //! boundary so shared mutable state cannot be left half-updated.
 
+#[cfg(not(panic = "abort"))]
 use std::any::Any;
+#[cfg(not(panic = "abort"))]
 use std::cell::{Cell, RefCell};
 use std::hash::Hash;
+#[cfg(not(panic = "abort"))]
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(not(panic = "abort"))]
 use std::rc::Rc;
-
-use rune_core::FxHashMap;
 
 use crate::el::El;
 use crate::memo::IntoMemoKey;
-use crate::memo::provided::IdNode;
 
 use super::super::RuntimeCore;
 use super::super::commit::Measurement;
+#[cfg(not(panic = "abort"))]
 use super::{
-    LocationScopeGuard, PanicPhase, PanicRecovery, PanicReport, RecoveryEffect, RecoveryEvent,
-    RecoveryState, format_panic_context, panic_message, step, take_captured_location,
+    LocationScopeGuard, PanicPhase, RecoveryEffect, RecoveryEvent, RecoveryState,
+    format_panic_context, panic_message, step, take_captured_location,
 };
+use super::{PanicRecovery, PanicReport};
 
-struct BoundaryEntry {
-    reset_hash: u64,
-    state: RecoveryState,
-    /// Bumped whenever this boundary transitions out of a latched state so any enclosing `memo`
-    /// or `region` that cached its fallback invalidates without evicting sibling memos.
-    epoch: Rc<Cell<u64>>,
-}
-
-impl BoundaryEntry {
-    fn new(reset_hash: u64) -> Self {
-        Self {
-            reset_hash,
-            state: RecoveryState::Healthy,
-            epoch: Rc::new(Cell::new(0)),
-        }
-    }
-
-    #[inline]
-    fn bump_epoch(&self) {
-        self.epoch.set(self.epoch.get().wrapping_add(1));
-    }
-}
-
-#[derive(Default)]
-struct BoundaryStore {
-    entries: FxHashMap<Rc<str>, BoundaryEntry>,
-}
+#[cfg(not(panic = "abort"))]
+mod checkpoint;
+#[cfg(not(panic = "abort"))]
+mod store;
+#[cfg(not(panic = "abort"))]
+use checkpoint::MemoCheckpoint;
+#[cfg(not(panic = "abort"))]
+use store::{BoundaryEntry, BoundaryStore, MAX_TRACKED_BOUNDARIES};
 
 /// Cold per-window storage for deferred `on_panic` notifications and tripped [`panic_boundary`]
 /// entries, allocated only after a panic occurs so [`PanicRecovery`] stays within 40 bytes.
 #[derive(Default)]
 pub(super) struct PanicRecoveryCold {
     pending_notifies: Vec<PanicReport>,
+    #[cfg(not(panic = "abort"))]
     boundaries: Option<Box<BoundaryStore>>,
 }
 
 impl PanicRecoveryCold {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.pending_notifies.is_empty()
-            && self.boundaries.as_deref().is_none_or(|b| b.entries.is_empty())
+        #[cfg(not(panic = "abort"))]
+        {
+            self.pending_notifies.is_empty()
+                && self.boundaries.as_deref().is_none_or(|b| b.entries.is_empty())
+        }
+        #[cfg(panic = "abort")]
+        {
+            self.pending_notifies.is_empty()
+        }
     }
 }
 
+#[cfg(not(panic = "abort"))]
 struct BoundaryScope {
     store: Option<Box<BoundaryStore>>,
     window_key: Option<Rc<str>>,
     capture_location: bool,
     clock: f64,
     committing: bool,
+    full_commit: bool,
+    commit_seq: u64,
+    /// Lazily allocated generation cell tracked by memos that observe a speculative fallback (or
+    /// speculative reset) during a non-committing measurement; bumped when this scope drops so
+    /// the speculative result cannot persist into the next committing render.
+    speculative_epoch: Option<Rc<Cell<u64>>>,
     pending_notifies: Vec<PanicReport>,
 }
 
+#[cfg(not(panic = "abort"))]
+impl BoundaryScope {
+    #[inline]
+    fn speculative_epoch(&mut self) -> Rc<Cell<u64>> {
+        Rc::clone(
+            self.speculative_epoch
+                .get_or_insert_with(|| Rc::new(Cell::new(0))),
+        )
+    }
+}
+
+#[cfg(not(panic = "abort"))]
+impl Drop for BoundaryScope {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(epoch) = &self.speculative_epoch {
+            epoch.set(epoch.get().wrapping_add(1));
+        }
+    }
+}
+
+#[cfg(not(panic = "abort"))]
 thread_local! {
     static BOUNDARY_SCOPES: RefCell<Vec<BoundaryScope>> = const { RefCell::new(Vec::new()) };
 }
 
 /// RAII scope guard linking [`panic_boundary`] calls during a view build to the active window's
 /// [`PanicRecovery`] store without borrowing it across user closures.
+#[cfg(not(panic = "abort"))]
 #[must_use]
 pub(crate) struct BoundaryScopeGuard(bool);
 
+/// Zero-size no-op scope guard used when `panic = "abort"` bypasses unwind recovery.
+#[cfg(panic = "abort")]
+#[must_use]
+pub(crate) struct BoundaryScopeGuard;
+
 impl BoundaryScopeGuard {
+    #[cfg(not(panic = "abort"))]
     #[inline]
     pub(crate) fn finish(mut self, panic: &mut PanicRecovery) {
         self.0 = false;
-        let Some(scope) = BOUNDARY_SCOPES.try_with(|s| s.borrow_mut().pop()).ok().flatten() else {
+        let Some(scope) = BOUNDARY_SCOPES
+            .try_with(|s| s.borrow_mut().pop())
+            .ok()
+            .flatten()
+        else {
             return;
         };
         panic.restore_boundary_scope(scope);
     }
+
+    #[cfg(panic = "abort")]
+    #[inline]
+    pub(crate) fn finish(self, _panic: &mut PanicRecovery) {}
 }
 
+#[cfg(not(panic = "abort"))]
 impl Drop for BoundaryScopeGuard {
     #[inline]
     fn drop(&mut self) {
         if self.0 {
-            BOUNDARY_SCOPES
-                .try_with(|s| {
-                    s.borrow_mut().pop();
-                })
-                .ok();
+            let popped = BOUNDARY_SCOPES
+                .try_with(|s| s.borrow_mut().pop())
+                .ok()
+                .flatten();
+            drop(popped);
         }
     }
 }
@@ -137,6 +174,7 @@ impl PanicRecovery {
         notifies
     }
 
+    #[cfg(not(panic = "abort"))]
     pub(super) fn clear_boundaries(&mut self) {
         if let Some(cold) = self.cold.as_deref_mut() {
             cold.boundaries = None;
@@ -144,23 +182,99 @@ impl PanicRecovery {
         }
     }
 
+    #[cfg(panic = "abort")]
+    #[inline]
+    pub(super) fn clear_boundaries(&mut self) {}
+
+    /// Sweeps expired `Recovering` entries and unseen `Panicked` entries no longer pinned by any
+    /// cached enclosing memo (for example after `MemoCache` drops cold entries on trim or rest).
+    #[cfg(not(panic = "abort"))]
+    pub(crate) fn trim_boundaries(&mut self, now: Option<f64>) {
+        let Some(cold) = self.cold.as_deref_mut() else {
+            return;
+        };
+        if let Some(store) = cold.boundaries.as_deref_mut() {
+            if let Some(clock) = now {
+                store.last_clock = store.last_clock.max(clock);
+            }
+            store.prune(store.last_clock, true, true);
+            if store.entries.is_empty() {
+                cold.boundaries = None;
+            }
+        }
+        self.prune_cold();
+    }
+
+    #[cfg(panic = "abort")]
+    #[inline]
+    pub(crate) fn trim_boundaries(&mut self, _now: Option<f64>) {}
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn tracked_boundary_count(&self) -> usize {
+        #[cfg(not(panic = "abort"))]
+        {
+            self.cold
+                .as_deref()
+                .and_then(|c| c.boundaries.as_deref())
+                .map_or(0, |b| b.entries.len())
+        }
+        #[cfg(panic = "abort")]
+        {
+            0
+        }
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_tracked_boundary(&self, key: &str) -> bool {
+        #[cfg(not(panic = "abort"))]
+        {
+            self.cold
+                .as_deref()
+                .and_then(|c| c.boundaries.as_deref())
+                .is_some_and(|b| b.entries.contains_key(key))
+        }
+        #[cfg(panic = "abort")]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    #[cfg(not(panic = "abort"))]
     #[inline]
     fn take_boundaries(&mut self) -> Option<Box<BoundaryStore>> {
         self.cold.as_deref_mut().and_then(|c| c.boundaries.take())
     }
 
-    fn restore_boundary_scope(&mut self, scope: BoundaryScope) {
-        if let Some(store) = scope.store
-            && !store.entries.is_empty()
-        {
-            self.cold_mut().boundaries = Some(store);
+    #[cfg(not(panic = "abort"))]
+    fn restore_boundary_scope(&mut self, mut scope: BoundaryScope) {
+        if let Some(mut store) = scope.store.take() {
+            if scope.committing {
+                store.last_clock = scope.clock;
+                if !self.is_panicked() {
+                    if scope.full_commit {
+                        store.full_commit_seq = scope.commit_seq;
+                    }
+                    store.prune(scope.clock, scope.full_commit, true);
+                }
+            }
+            if !store.entries.is_empty() {
+                self.cold_mut().boundaries = Some(store);
+            }
         }
         if !scope.pending_notifies.is_empty() && !self.is_panicked() {
-            self.cold_mut().pending_notifies.extend(scope.pending_notifies);
+            self.cold_mut()
+                .pending_notifies
+                .extend(scope.pending_notifies.drain(..));
         }
         self.prune_cold();
     }
 
+    #[cfg(not(panic = "abort"))]
     fn boundary_is_repeat(&self, key: &str) -> bool {
         self.cold
             .as_deref()
@@ -172,6 +286,7 @@ impl PanicRecovery {
             })
     }
 
+    #[cfg(not(panic = "abort"))]
     fn recover_boundary(&mut self, key: &str, now: f64) -> bool {
         let Some(cold) = self.cold.as_deref_mut() else {
             return false;
@@ -179,6 +294,7 @@ impl PanicRecovery {
         let Some(store) = cold.boundaries.as_deref_mut() else {
             return false;
         };
+        let next_touch = store.touch_counter.saturating_add(1);
         let Some(entry) = store.entries.get_mut(key) else {
             return false;
         };
@@ -186,30 +302,51 @@ impl PanicRecovery {
         let rebuild = effects.into_iter().any(|e| e == RecoveryEffect::Rebuild);
         if rebuild {
             entry.bump_epoch();
+            entry.touch_seq = next_touch;
+            store.touch_counter = next_touch;
+            store.last_clock = store.last_clock.max(now);
         }
         rebuild
     }
 }
 
 impl Measurement<'_> {
+    #[cfg(not(panic = "abort"))]
     #[inline]
-    pub(crate) fn enter_boundaries(&mut self) -> BoundaryScopeGuard {
+    pub(crate) fn enter_boundaries(&mut self, full: bool) -> BoundaryScopeGuard {
+        let store = self.panic.take_boundaries();
+        let full_commit = full && self.committing && !self.panic.is_panicked();
+        let commit_seq = match store.as_deref() {
+            Some(s) if full_commit => s.full_commit_seq.saturating_add(1),
+            Some(s) => s.full_commit_seq,
+            None => u64::from(full_commit),
+        };
         let scope = BoundaryScope {
-            store: self.panic.take_boundaries(),
+            store,
             window_key: self.window_key.clone(),
             capture_location: self.panic.capture_location(),
             clock: self.clock,
             committing: self.committing,
+            full_commit,
+            commit_seq,
+            speculative_epoch: None,
             pending_notifies: Vec::new(),
         };
         BOUNDARY_SCOPES.with_borrow_mut(|s| s.push(scope));
         BoundaryScopeGuard(true)
+    }
+
+    #[cfg(panic = "abort")]
+    #[inline]
+    pub(crate) fn enter_boundaries(&mut self, _full: bool) -> BoundaryScopeGuard {
+        BoundaryScopeGuard
     }
 }
 
 impl RuntimeCore {
     /// Clears a latched [`panic_boundary`] keyed `key` on this window so the next commit retries
     /// building its subtree.
+    #[cfg(not(panic = "abort"))]
     pub(crate) fn recover_panic_boundary(&mut self, key: &str) {
         if key.is_empty() {
             return;
@@ -225,81 +362,13 @@ impl RuntimeCore {
             self.frame.set_poll_capped(false);
         }
     }
-}
 
-struct InnerMemoCheckpoint {
-    path_len: usize,
-    nested_len: usize,
-    reads_len: usize,
-    parent_nested_len: usize,
-    retained_region: u64,
-    verifying: bool,
-    env: u64,
-    provided: Option<Rc<IdNode>>,
-}
-
-struct MemoCheckpoint {
-    scopes_len: usize,
-    inner: Option<InnerMemoCheckpoint>,
-}
-
-impl MemoCheckpoint {
+    #[cfg(panic = "abort")]
     #[inline]
-    fn capture() -> Self {
-        crate::memo::SCOPES.with_borrow(|scopes| {
-            let inner = scopes.last().map(|s| InnerMemoCheckpoint {
-                path_len: s.path.len(),
-                nested_len: s.nested.len(),
-                reads_len: s.reads.len(),
-                parent_nested_len: s.nested.last().map_or(0, Vec::len),
-                retained_region: s.retained_region,
-                verifying: s.verifying,
-                env: s.env,
-                provided: s.provided.clone(),
-            });
-            Self {
-                scopes_len: scopes.len(),
-                inner,
-            }
-        })
-    }
-
-    #[inline]
-    fn is_verifying(&self) -> bool {
-        self.inner.as_ref().is_some_and(|i| i.verifying)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn rewind(self) {
-        crate::memo::SCOPES
-            .try_with(|scopes| {
-                let Ok(mut scopes) = scopes.try_borrow_mut() else {
-                    return;
-                };
-                scopes.truncate(self.scopes_len);
-                let (Some(inner), Some(s)) = (self.inner, scopes.last_mut()) else {
-                    return;
-                };
-                s.path.truncate(inner.path_len);
-                s.nested.truncate(inner.nested_len);
-                if let Some(parent) = s.nested.last_mut() {
-                    parent.truncate(inner.parent_nested_len);
-                }
-                while s.reads.len() > inner.reads_len {
-                    if let Some(reads) = s.reads.pop() {
-                        crate::memo::reads::recycle_reads(reads);
-                    }
-                }
-                s.retained_region = inner.retained_region;
-                s.verifying = inner.verifying;
-                s.env = inner.env;
-                s.provided = inner.provided;
-            })
-            .ok();
-    }
+    pub(crate) fn recover_panic_boundary(&mut self, _key: &str) {}
 }
 
+#[cfg(not(panic = "abort"))]
 enum EntryAction {
     Latched {
         report: PanicReport,
@@ -309,49 +378,69 @@ enum EntryAction {
         capture_location: bool,
         in_scope: bool,
         was_recovering: bool,
+        speculative_epoch: Option<Rc<Cell<u64>>>,
     },
 }
 
+#[cfg(not(panic = "abort"))]
+#[inline]
+fn run_action(capture_location: bool, in_scope: bool, was_recovering: bool) -> EntryAction {
+    EntryAction::Run {
+        capture_location,
+        in_scope,
+        was_recovering,
+        speculative_epoch: None,
+    }
+}
+
+#[cfg(not(panic = "abort"))]
 fn before_build(
     key: &str,
     hash_reset: &dyn Fn() -> u64,
     verifying: bool,
 ) -> (EntryAction, Option<u64>) {
+    enum Lookup {
+        Done(EntryAction),
+        NeedHash,
+    }
+    let lookup = BOUNDARY_SCOPES.with_borrow(|scopes| {
+        let Some(scope) = scopes.last() else {
+            return Lookup::Done(run_action(false, false, false));
+        };
+        let has_entry = scope
+            .store
+            .as_deref()
+            .is_some_and(|store| store.entries.contains_key(key));
+        if has_entry {
+            Lookup::NeedHash
+        } else {
+            Lookup::Done(run_action(scope.capture_location, true, false))
+        }
+    });
+    if let Lookup::Done(action) = lookup {
+        return (action, None);
+    }
+    // Hash `reset_key` outside any `BOUNDARY_SCOPES` borrow so a user `Hash` impl that re-enters
+    // `panic_boundary` cannot trigger a `RefCell` borrow panic.
+    let reset_hash = hash_reset();
     BOUNDARY_SCOPES.with_borrow_mut(|scopes| {
         let Some(scope) = scopes.last_mut() else {
-            return (
-                EntryAction::Run {
-                    capture_location: false,
-                    in_scope: false,
-                    was_recovering: false,
-                },
-                None,
-            );
+            return (run_action(false, false, false), Some(reset_hash));
         };
         let capture_location = scope.capture_location;
         let committing = scope.committing;
+        let commit_seq = scope.commit_seq;
         let Some(store) = scope.store.as_deref_mut() else {
-            return (
-                EntryAction::Run {
-                    capture_location,
-                    in_scope: true,
-                    was_recovering: false,
-                },
-                None,
-            );
+            return (run_action(capture_location, true, false), Some(reset_hash));
         };
-        let Some(entry) = store.entries.get(key) else {
-            return (
-                EntryAction::Run {
-                    capture_location,
-                    in_scope: true,
-                    was_recovering: false,
-                },
-                None,
-            );
+        let Some((reset_changed, is_active)) = store
+            .entries
+            .get(key)
+            .map(|e| (e.reset_hash != reset_hash, e.state != RecoveryState::Healthy))
+        else {
+            return (run_action(capture_location, true, false), Some(reset_hash));
         };
-        let reset_hash = hash_reset();
-        if entry.reset_hash != reset_hash {
+        if reset_changed {
             if committing && !verifying {
                 if let Some(removed) = store.entries.remove(key) {
                     removed.bump_epoch();
@@ -359,44 +448,42 @@ fn before_build(
                 if store.entries.is_empty() {
                     scope.store = None;
                 }
+                return (run_action(capture_location, true, false), Some(reset_hash));
             }
+            let speculative_epoch =
+                (!committing && !verifying && is_active).then(|| scope.speculative_epoch());
             return (
                 EntryAction::Run {
                     capture_location,
                     in_scope: true,
                     was_recovering: false,
+                    speculative_epoch,
                 },
                 Some(reset_hash),
             );
         }
-        match &entry.state {
-            RecoveryState::Panicked { report } => (
-                EntryAction::Latched {
-                    report: (**report).clone(),
-                    epoch: (!verifying).then(|| Rc::clone(&entry.epoch)),
-                },
-                Some(reset_hash),
-            ),
-            RecoveryState::Recovering { .. } => (
-                EntryAction::Run {
-                    capture_location,
-                    in_scope: true,
-                    was_recovering: true,
-                },
-                Some(reset_hash),
-            ),
-            RecoveryState::Healthy => (
-                EntryAction::Run {
-                    capture_location,
-                    in_scope: true,
-                    was_recovering: false,
-                },
-                Some(reset_hash),
-            ),
+        let next_touch = (committing && !verifying).then(|| store.next_touch());
+        let entry = store
+            .entries
+            .get_mut(key)
+            .expect("boundary entry present after lookup");
+        if let Some(touch) = next_touch {
+            entry.last_seen_commit = commit_seq;
+            entry.touch_seq = touch;
         }
+        let action = match &entry.state {
+            RecoveryState::Panicked { report } => EntryAction::Latched {
+                report: (**report).clone(),
+                epoch: (!verifying).then(|| Rc::clone(&entry.epoch)),
+            },
+            RecoveryState::Recovering { .. } => run_action(capture_location, true, true),
+            RecoveryState::Healthy => run_action(capture_location, true, false),
+        };
+        (action, Some(reset_hash))
     })
 }
 
+#[cfg(not(panic = "abort"))]
 #[cold]
 #[inline(never)]
 fn note_boundary_healthy(key: &str) {
@@ -426,6 +513,7 @@ fn note_boundary_healthy(key: &str) {
     });
 }
 
+#[cfg(not(panic = "abort"))]
 #[cold]
 #[inline(never)]
 fn record_boundary_panic(
@@ -463,11 +551,28 @@ fn record_boundary_panic(
                 location,
                 context,
             );
-            return (report, None);
+            // Track this scope's transient epoch on any enclosing `memo` / `region` built during a
+            // non-committing measurement; `BoundaryScope::drop` bumps it once the probe ends so
+            // the speculative fallback cannot stay cached into the next committing render.
+            let epoch = (persist && !scope.committing).then(|| scope.speculative_epoch());
+            return (report, epoch);
         }
-        let store = scope.store.get_or_insert_with(Default::default);
-        if !store.entries.contains_key(key) {
-            store.entries.insert(Rc::from(key), BoundaryEntry::new(reset_hash));
+        let commit_seq = scope.commit_seq;
+        let store = scope
+            .store
+            .get_or_insert_with(|| Box::new(BoundaryStore::new(commit_seq, now)));
+        let is_new = !store.entries.contains_key(key);
+        if is_new {
+            store.evict_to(MAX_TRACKED_BOUNDARIES.saturating_sub(1), now, commit_seq);
+            let touch = store.next_touch();
+            store
+                .entries
+                .insert(Rc::from(key), BoundaryEntry::new(reset_hash, commit_seq, touch));
+        } else {
+            let touch = store.next_touch();
+            let entry = store.entries.get_mut(key).expect("existing boundary entry");
+            entry.last_seen_commit = commit_seq;
+            entry.touch_seq = touch;
         }
         let entry = store.entries.get_mut(key).expect("inserted boundary entry");
         entry.reset_hash = reset_hash;
@@ -502,6 +607,7 @@ fn attach_key_if_absent(mut el: El, key: &str) -> El {
     el
 }
 
+#[cfg(not(panic = "abort"))]
 #[cfg_attr(debug_assertions, track_caller)]
 fn panic_boundary_inner(
     key: &str,
@@ -512,7 +618,7 @@ fn panic_boundary_inner(
     let checkpoint = MemoCheckpoint::capture();
     let verifying = checkpoint.is_verifying();
     let (action, reset_hash) = before_build(key, hash_reset, verifying);
-    let (capture_location, in_scope, was_recovering) = match action {
+    let (capture_location, in_scope, was_recovering, speculative_epoch) = match action {
         EntryAction::Latched { report, epoch } => {
             if let Some(epoch) = epoch {
                 crate::memo::track_generation(&epoch);
@@ -523,8 +629,12 @@ fn panic_boundary_inner(
             capture_location,
             in_scope,
             was_recovering,
-        } => (capture_location, in_scope, was_recovering),
+            speculative_epoch,
+        } => (capture_location, in_scope, was_recovering, speculative_epoch),
     };
+    if let Some(epoch) = &speculative_epoch {
+        crate::memo::track_generation(epoch);
+    }
     let loc_guard = LocationScopeGuard::enter(capture_location);
     match catch_unwind(AssertUnwindSafe(build)) {
         Ok(el) => {
@@ -545,7 +655,7 @@ fn panic_boundary_inner(
                 location,
                 in_scope && !verifying,
             );
-            if let Some(epoch) = epoch {
+            if let Some(epoch) = epoch.or(speculative_epoch) {
                 crate::memo::track_generation(&epoch);
             }
             attach_key_if_absent(fallback(&report), key)
@@ -582,12 +692,20 @@ pub fn panic_boundary(
     build: impl FnOnce() -> El,
     fallback: impl FnOnce(&PanicReport) -> El,
 ) -> El {
-    let mut build = Some(build);
-    let mut fallback = Some(fallback);
-    panic_boundary_inner(
-        key.memo_key_str(),
-        &|| crate::memo::hash_of(&reset_key),
-        &mut || build.take().expect("panic_boundary builds once")(),
-        &mut |report| fallback.take().expect("panic_boundary fallback builds once")(report),
-    )
+    #[cfg(panic = "abort")]
+    {
+        let _ = (reset_key, fallback);
+        attach_key_if_absent(build(), key.memo_key_str())
+    }
+    #[cfg(not(panic = "abort"))]
+    {
+        let mut build = Some(build);
+        let mut fallback = Some(fallback);
+        panic_boundary_inner(
+            key.memo_key_str(),
+            &|| crate::memo::hash_of(&reset_key),
+            &mut || build.take().expect("panic_boundary builds once")(),
+            &mut |report| fallback.take().expect("panic_boundary fallback builds once")(report),
+        )
+    }
 }

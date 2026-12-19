@@ -370,7 +370,7 @@ impl Measurement<'_> {
         }
 
         let capture_loc = self.panic.enabled() && self.panic.capture_location();
-        let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries();
+        let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries(false);
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
             &kept_rows,

@@ -361,6 +361,7 @@ impl CommitState {
         self.recent_virtuals.trim_unused(now_s);
         self.layout_seen.trim_unused(now_s);
         self.layout.trim_in_place(false);
+        self.panic.trim_boundaries(Some(now_s));
         self.shrink_tables();
         self.sync_layout_gauge();
     }
@@ -377,6 +378,7 @@ impl CommitState {
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
         self.layout.trim_in_place(false);
+        self.panic.trim_boundaries(None);
         self.shrink_tables();
         self.sync_layout_gauge();
     }
@@ -393,6 +395,7 @@ impl CommitState {
         }
         self.layout_seen.flush_cold();
         self.layout.trim_in_place(true);
+        self.panic.trim_boundaries(None);
         self.shrink_tables();
         self.sync_layout_gauge();
     }

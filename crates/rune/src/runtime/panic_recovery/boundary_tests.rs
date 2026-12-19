@@ -510,4 +510,313 @@ mod unwind {
         assert_eq!(report.phase(), PanicPhase::Handler);
         assert_eq!(report.message(), "handler boom");
     }
+
+    #[test]
+    fn non_committing_measure_panic_does_not_persist_into_next_commit() {
+        struct State {
+            broken: bool,
+            version: u32,
+            wrapped_builds: Rc<Cell<u32>>,
+            fallbacks: Rc<Cell<u32>>,
+            notified: usize,
+        }
+        let spec = AppSpec::new(
+            "boundary-speculative",
+            (320.0, 200.0),
+            || State {
+                broken: true,
+                version: 0,
+                wrapped_builds: Rc::new(Cell::new(0)),
+                fallbacks: Rc::new(Cell::new(0)),
+                notified: 0,
+            },
+            |s: &State, _| {
+                let broken = s.broken;
+                let wb = Rc::clone(&s.wrapped_builds);
+                let fb = Rc::clone(&s.fallbacks);
+                col().key("root").child(memo("wrapped", s.version, move || {
+                    wb.set(wb.get() + 1);
+                    col().child(panic_boundary(
+                        "card",
+                        0u32,
+                        || {
+                            if broken {
+                                panic!("speculative boom");
+                            }
+                            text("ok").key("card-ok")
+                        },
+                        |_| {
+                            fb.set(fb.get() + 1);
+                            text("fb").key("card-fb")
+                        },
+                    ))
+                }))
+            },
+        );
+        let mut rt = App::new(spec)
+            .on_panic(|s, _, _| s.notified += 1)
+            .headless_runtime((320.0, 200.0), Env::default());
+
+        // Non-committing probe runs the boundary inside `memo("wrapped", 0)` and panics.
+        let _ = rt.content_height();
+        assert_eq!(rt.state.wrapped_builds.get(), 1);
+        assert_eq!(rt.state.fallbacks.get(), 1);
+        assert_eq!(rt.state.notified, 0);
+        assert!(!rt.core().commit.panic.has_tracked_boundary("card"));
+        assert!(rt.panic_report().is_none());
+
+        // Fixing the panic without changing `memo`'s version must NOT reuse the speculative
+        // fallback on the next committing render.
+        rt.state.broken = false;
+        rt.frame(0.0);
+        assert_eq!(rt.state.wrapped_builds.get(), 2);
+        assert!(has_key(&rt, "card-ok"));
+        assert!(!has_key(&rt, "card-fb"));
+        assert_eq!(rt.state.notified, 0);
+
+        // Same invariant when probing a fresh memo version after a committed frame.
+        rt.state.broken = true;
+        rt.state.version = 1;
+        let _ = rt.content_height();
+        assert_eq!(rt.state.wrapped_builds.get(), 3);
+        rt.update(|s, _| s.broken = false);
+        rt.frame(0.016);
+        assert_eq!(rt.state.wrapped_builds.get(), 4);
+        assert!(has_key(&rt, "card-ok"));
+        assert!(!has_key(&rt, "card-fb"));
+        assert_eq!(rt.state.notified, 0);
+    }
+
+    #[test]
+    fn boundary_retention_is_bounded_sweeps_unmounted_and_preserves_cached_memo() {
+        struct State {
+            row_count: usize,
+            show_memo: bool,
+            memo_broken: bool,
+            memo_ver: u32,
+            tick: u32,
+        }
+        let spec = AppSpec::new(
+            "boundary-retention",
+            (320.0, 200.0),
+            || State {
+                row_count: 300,
+                show_memo: false,
+                memo_broken: true,
+                memo_ver: 0,
+                tick: 0,
+            },
+            |s: &State, _| {
+                let mut root = col().key("root").child(text(format!("{}", s.tick)).key("tick"));
+                for i in 0..s.row_count {
+                    root = root.child(panic_boundary(
+                        format!("row-{i}"),
+                        0u32,
+                        || -> El { panic!("row boom") },
+                        |_| el().key(format!("fb-{i}")),
+                    ));
+                }
+                if s.show_memo {
+                    let broken = s.memo_broken;
+                    root = root.child(memo("kept-memo", s.memo_ver, move || {
+                        col().child(panic_boundary(
+                            "memo-card",
+                            0u32,
+                            || {
+                                if broken {
+                                    panic!("memo boom");
+                                }
+                                text("ok").key("memo-ok")
+                            },
+                            |_| text("fb").key("memo-fb"),
+                        ))
+                    }));
+                }
+                root
+            },
+        );
+        let mut rt = App::new(spec).headless_runtime((320.0, 200.0), Env::default());
+        rt.frame(0.0);
+        assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 256);
+
+        // Unmounting all 300 rows sweeps them on the next full commit; only `memo-card` remains.
+        rt.update(|s, _| {
+            s.row_count = 0;
+            s.show_memo = true;
+            s.tick = 1;
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 1);
+        assert!(rt.core().commit.panic.has_tracked_boundary("memo-card"));
+
+        // A full commit where `kept-memo` is a cache hit (and `rest`) must keep `memo-card`.
+        rt.update(|s, _| s.tick = 2);
+        rt.frame(0.016);
+        assert!(rt.core().commit.panic.has_tracked_boundary("memo-card"));
+        rt.rest();
+        assert!(rt.core().commit.panic.has_tracked_boundary("memo-card"));
+
+        // Recovering `memo-card` clears it once past `REPEAT_WINDOW_SECS` without needing another
+        // rebuild of `kept-memo`.
+        rt.state.memo_broken = false;
+        rt.recover_panic_at("memo-card");
+        rt.frame(0.016);
+        assert!(has_key(&rt, "memo-ok"));
+        rt.core_mut()
+            .commit
+            .trim_unused(crate::runtime::panic_recovery::REPEAT_WINDOW_SECS + 10.0);
+        assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 0);
+
+        // Unmounting a tripped memoized boundary sweeps it once `rest` flushes the cold memo.
+        rt.update(|s, _| {
+            s.memo_broken = true;
+            s.memo_ver = 1;
+        });
+        rt.frame(0.016);
+        assert!(rt.core().commit.panic.has_tracked_boundary("memo-card"));
+        rt.update(|s, _| s.show_memo = false);
+        rt.frame(0.016);
+        rt.rest();
+        assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 0);
+    }
+
+    #[test]
+    fn reset_key_hash_reentering_panic_boundary_does_not_borrow_panic() {
+        struct ReentrantKey(u32);
+        impl std::hash::Hash for ReentrantKey {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                let _ = panic_boundary("inside-hash-ok", 0u32, || el(), |_| el());
+                let _ = panic_boundary(
+                    "inside-hash-boom",
+                    0u32,
+                    || -> El { panic!("nested hash boom") },
+                    |_| el(),
+                );
+                self.0.hash(state);
+            }
+        }
+        struct State {
+            broken: bool,
+            key: u32,
+        }
+        let spec = AppSpec::new(
+            "boundary-reentrant-hash",
+            (320.0, 200.0),
+            || State { broken: true, key: 1 },
+            |s: &State, _| {
+                panic_boundary(
+                    "card",
+                    ReentrantKey(s.key),
+                    || {
+                        if s.broken {
+                            panic!("card boom");
+                        }
+                        text("ok").key("card-ok")
+                    },
+                    |_| text("fb").key("card-fb"),
+                )
+            },
+        );
+        let mut rt = App::new(spec).headless_runtime((320.0, 200.0), Env::default());
+        rt.frame(0.0);
+        assert!(has_key(&rt, "card-fb"));
+
+        // Re-running while latched hashes `ReentrantKey` during `before_build`.
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(has_key(&rt, "card-fb"));
+
+        // Changing `reset_key` resets cleanly without a `RefCell` borrow panic.
+        rt.update(|s, _| {
+            s.broken = false;
+            s.key = 2;
+        });
+        rt.frame(0.016);
+        assert!(has_key(&rt, "card-ok"));
+    }
+
+    #[test]
+    fn unwind_restores_enclosing_reads_and_replayed_state() {
+        use crate::KeyboardShift;
+        use crate::memo::reads::Read;
+
+        struct State {
+            base_policy: Option<KeyboardShift>,
+            outer_ver: u32,
+        }
+        let spec = AppSpec::new(
+            "boundary-reads-rollback",
+            (320.0, 200.0),
+            || State {
+                base_policy: Some(KeyboardShift::Enabled),
+                outer_ver: 0,
+            },
+            |s: &State, _| {
+                let base_policy = s.base_policy;
+                let ver = s.outer_ver;
+                col().key("root").child(memo("outer", ver, move || {
+                    if let Some(policy) = base_policy {
+                        crate::memo::record_keyboard_shift(policy);
+                    }
+                    let child = panic_boundary(
+                        "bad",
+                        ver,
+                        || -> El {
+                            crate::memo::record_keyboard_shift(KeyboardShift::Disabled);
+                            let _ = crate::memo::window_size();
+                            panic!("reads leak boom");
+                        },
+                        |_| text("fb").key("fb"),
+                    );
+                    crate::memo::SCOPES.with_borrow(|scopes| {
+                        let scope = scopes.last().expect("active memo scope");
+                        assert_eq!(scope.replayed.keyboard_shift, base_policy);
+                        assert!(!scope.replayed.window_size.width);
+                        assert!(!scope.replayed.window_size.height);
+                        let reads = scope.reads.last().expect("enclosing memo reads");
+                        assert!(!reads.cx.iter().any(|r| matches!(
+                            r,
+                            Read::KeyboardShift(KeyboardShift::Disabled) | Read::WindowSize(_)
+                        )));
+                        if let Some(policy) = base_policy {
+                            assert!(reads.cx.iter().any(|r| {
+                                matches!(r, Read::KeyboardShift(p) if *p == policy)
+                            }));
+                        } else {
+                            assert!(!reads.cx.iter().any(|r| matches!(r, Read::KeyboardShift(_))));
+                        }
+                    });
+                    col().child(child)
+                }))
+            },
+        );
+        let mut rt = App::new(spec).headless_runtime((320.0, 200.0), Env::default());
+        rt.frame(0.0);
+        assert!(has_key(&rt, "fb"));
+        assert_eq!(rt.core().commit.defaults.keyboard_shift, KeyboardShift::Enabled);
+        assert!(!rt.core().app_handles_keyboard());
+        assert!(!rt.core().commit.window_size_read().width);
+        assert!(!rt.core().commit.window_size_read().height);
+
+        // Cached replay of `outer` must preserve `Enabled` and no leaked `WindowSize` read.
+        rt.invalidate();
+        rt.frame(0.016);
+        assert_eq!(rt.core().commit.defaults.keyboard_shift, KeyboardShift::Enabled);
+        assert!(!rt.core().app_handles_keyboard());
+        assert!(!rt.core().commit.window_size_read().width);
+        assert!(!rt.core().commit.window_size_read().height);
+
+        // Without a prior policy, a panicked subtree's `Disabled` call must not leak either.
+        rt.update(|s, _| {
+            s.base_policy = None;
+            s.outer_ver = 1;
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.core().commit.defaults.keyboard_shift, KeyboardShift::Auto);
+        assert!(!rt.core().app_handles_keyboard());
+        rt.invalidate();
+        rt.frame(0.016);
+        assert_eq!(rt.core().commit.defaults.keyboard_shift, KeyboardShift::Auto);
+        assert!(!rt.core().app_handles_keyboard());
+    }
 }
