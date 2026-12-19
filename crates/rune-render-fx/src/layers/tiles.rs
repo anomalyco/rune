@@ -288,8 +288,17 @@ impl TiledLayers {
     }
 
     #[inline]
-    pub(crate) fn tick_kept_frame(&mut self) {
-        self.resize.tick_kept_frame();
+    pub(crate) fn begin_resize_frame(&mut self, frame_seq: u64) -> u64 {
+        let seq = self.resize.next_frame_seq(frame_seq);
+        self.resize.begin_frame(seq);
+        seq
+    }
+
+    #[inline]
+    pub(crate) fn tick_kept_frame(&mut self, frame_seq: u64) -> u64 {
+        let seq = self.resize.next_frame_seq(frame_seq);
+        self.resize.tick_kept_frame(seq);
+        seq
     }
 
     #[inline]
@@ -302,6 +311,13 @@ impl TiledLayers {
         self.resize.heap_bytes()
     }
 
+    /// Parks confirmed active tiles and advances resize-flight tracking to monotonic `frame_seq`.
+    #[inline]
+    pub(crate) fn park_active_to_retained_at(&mut self, frame_seq: u64) -> u64 {
+        self.park_active_to_retained();
+        self.begin_resize_frame(frame_seq)
+    }
+
     /// Moves confirmed active tiles into the retained LRU pool at the start of `prepare_layers`.
     ///
     /// Tiles whose recorded render pass has not been confirmed through `Renderer::before_submit`
@@ -310,7 +326,6 @@ impl TiledLayers {
     /// never be matched as cache hits or advertised as resident.
     pub fn park_active_to_retained(&mut self) {
         self.by_layer.clear();
-        self.resize.begin_frame();
         self.retained.retain(RetainedTile::is_confirmed);
         let confirmed: usize = self
             .active

@@ -255,8 +255,9 @@ impl LayersRestSpareFxExt for crate::Renderer {
     /// `(stamp & 15) == 0` spare-expiry sweep and resyncing CPU leases when spares evict.
     fn tick_retained_age_and_expire_spares(&mut self, device: &rune_gpu::Device) {
         self.layers.tick_retained_age();
-        if let Some(fx) = self.layers.fx.layers_mut() {
-            fx.tiled.tick_kept_frame();
+        let frame_seq = self.layers.frame_seq;
+        if let Some(next_seq) = self.layers.fx.layers_mut().map(|fx| fx.tiled.tick_kept_frame(frame_seq)) {
+            self.layers.frame_seq = next_seq;
         }
         if self.maybe_expire_aged_spares(device) {
             self.sync_layers_and_staging_gauges();

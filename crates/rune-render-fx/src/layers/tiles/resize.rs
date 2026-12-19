@@ -19,6 +19,9 @@ pub(super) const RESIZE_CHANGE_WINDOW: u8 = 2;
 /// `RESIZE_COOL_FRAMES - 1` steady frames and promotes back to `Disposition::Tiled` on the
 /// `RESIZE_COOL_FRAMES`-th steady frame with unchanged `layer_size`.
 pub(super) const RESIZE_COOL_FRAMES: u8 = 2;
+/// Maximum monotonic `frame_seq` gap (`frame_seq.saturating_sub(last_seq)`) before a tracked entry
+/// expires as stale so isolated resizes separated by skipped frames never count as consecutive.
+pub(super) const RESIZE_STALE_GAP: u64 = 3;
 /// Warm capacity floor kept in [`TileResizeTracker::entries`] across `shrink_scratch`.
 const MAX_WARM_RESIZE_ENTRIES: usize = 8;
 
@@ -63,7 +66,7 @@ pub(super) fn layer_can_inline_on_resize(l: &Layer, plan: &[Layer]) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct TileResizeEntry {
     node: u64,
-    seen_gen: u64,
+    last_seq: u64,
     last_size: [u32; 2],
     change_window: u8,
     cool_frames: u8,
@@ -73,9 +76,8 @@ struct TileResizeEntry {
 #[derive(Default)]
 pub(super) struct TileResizeTracker {
     entries: Vec<TileResizeEntry>,
-    frame_gen: u64,
+    frame_seq: u64,
     deferred: bool,
-    active_timers: bool,
 }
 
 impl TileResizeTracker {
@@ -96,7 +98,6 @@ impl TileResizeTracker {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.deferred = false;
-        self.active_timers = false;
     }
 
     pub(super) fn shrink(&mut self) {
@@ -106,39 +107,77 @@ impl TileResizeTracker {
         }
     }
 
-    /// Starts a new prepared frame, pruning nodes absent from the previous prepared frame and
-    /// clearing [`Self::has_deferred`].
-    pub(super) fn begin_frame(&mut self) {
-        let prev = self.frame_gen;
-        self.frame_gen = self.frame_gen.wrapping_add(1);
-        self.deferred = false;
-        if self.entries.is_empty() {
-            return;
-        }
-        let before = self.entries.len();
-        self.entries.retain(|e| e.seen_gen == prev);
-        if self.entries.len() != before {
-            self.active_timers = self
-                .entries
-                .iter()
-                .any(|e| e.change_window > 0 || e.cool_frames > 0);
+    /// Returns `frame_seq` when it advances past the last observed frame (preserving gaps across
+    /// skipped frames), or `self.frame_seq.saturating_add(1)` for callers driving `Renderer`
+    /// without an external monotonic frame counter.
+    #[inline]
+    pub(super) fn next_frame_seq(&self, frame_seq: u64) -> u64 {
+        if frame_seq > self.frame_seq {
+            frame_seq
+        } else {
+            self.frame_seq.saturating_add(1)
         }
     }
 
-    /// Advances resize-window and cooldown timers on a frame that reused its prior layer plan
-    /// (including `PoseOnly` and loop-patched frames). Keeps `deferred` intact so the next full
-    /// prepare can promote any cooled-down layer back to `Disposition::Tiled`.
-    pub(super) fn tick_kept_frame(&mut self) {
-        if !self.active_timers {
+    /// Starts a new prepared frame at monotonic `frame_seq`, pruning absent nodes and any entry
+    /// with `frame_seq.saturating_sub(last_seq) > RESIZE_STALE_GAP`, decaying surviving timers by
+    /// elapsed skipped frames, and clearing [`Self::has_deferred`].
+    pub(super) fn begin_frame(&mut self, frame_seq: u64) {
+        self.deferred = false;
+        let seq = frame_seq.max(self.frame_seq);
+        let elapsed = seq.saturating_sub(self.frame_seq);
+        if elapsed == 0 {
             return;
         }
-        let mut any = false;
-        for entry in &mut self.entries {
-            entry.change_window = entry.change_window.saturating_sub(1);
-            entry.cool_frames = entry.cool_frames.saturating_sub(1);
-            any |= entry.change_window > 0 || entry.cool_frames > 0;
+        let prev = self.frame_seq;
+        self.frame_seq = seq;
+        if self.entries.is_empty() {
+            return;
         }
-        self.active_timers = any;
+        if elapsed > RESIZE_STALE_GAP {
+            self.entries.clear();
+            return;
+        }
+        let skipped = elapsed.saturating_sub(1) as u8;
+        self.entries.retain_mut(|e| {
+            let keep = e.last_seq == prev && seq.saturating_sub(e.last_seq) <= RESIZE_STALE_GAP;
+            if keep && skipped > 0 {
+                e.change_window = e.change_window.saturating_sub(skipped);
+                e.cool_frames = e.cool_frames.saturating_sub(skipped);
+            }
+            keep
+        });
+    }
+
+    /// Advances resize-window and cooldown timers on a frame at monotonic `frame_seq` that reused
+    /// its prior layer plan (including `PoseOnly` and loop-patched frames). Keeps `deferred`
+    /// intact so the next full prepare can promote any cooled-down layer back to
+    /// `Disposition::Tiled`.
+    pub(super) fn tick_kept_frame(&mut self, frame_seq: u64) {
+        let seq = frame_seq.max(self.frame_seq);
+        let elapsed = seq.saturating_sub(self.frame_seq);
+        if elapsed == 0 {
+            return;
+        }
+        let prev = self.frame_seq;
+        self.frame_seq = seq;
+        if self.entries.is_empty() {
+            return;
+        }
+        if elapsed > RESIZE_STALE_GAP {
+            self.entries.clear();
+            return;
+        }
+        let decay = elapsed as u8;
+        self.entries.retain_mut(|e| {
+            let keep = e.last_seq == prev && seq.saturating_sub(e.last_seq) <= RESIZE_STALE_GAP;
+            if keep {
+                e.last_seq = seq;
+                e.change_window = e.change_window.saturating_sub(decay);
+                e.cool_frames = e.cool_frames.saturating_sub(decay);
+            }
+            keep
+        });
     }
 
     /// Observes `layer_size` for `node` during the current prepared frame and returns `true` when
@@ -152,41 +191,37 @@ impl TileResizeTracker {
         layer_size: [u32; 2],
         allow_inline: bool,
     ) -> bool {
-        let frame_gen = self.frame_gen;
-        let mut recompute_timers = false;
+        let frame_seq = self.frame_seq;
         let in_flight = if let Some(entry) = self.entries.iter_mut().find(|e| e.node == node) {
-            if entry.seen_gen != frame_gen {
-                entry.seen_gen = frame_gen;
-                if entry.last_size != layer_size {
+            if entry.last_seq != frame_seq {
+                let stale = frame_seq.saturating_sub(entry.last_seq) > RESIZE_STALE_GAP;
+                entry.last_seq = frame_seq;
+                if stale {
+                    entry.last_size = layer_size;
+                    entry.change_window = 0;
+                    entry.cool_frames = 0;
+                } else if entry.last_size != layer_size {
                     entry.last_size = layer_size;
                     if entry.change_window > 0 || entry.cool_frames > 0 {
                         entry.cool_frames = RESIZE_COOL_FRAMES;
                     }
                     entry.change_window = RESIZE_CHANGE_WINDOW;
-                    self.active_timers = true;
                 } else if entry.change_window > 0 || entry.cool_frames > 0 {
                     entry.change_window = entry.change_window.saturating_sub(1);
                     entry.cool_frames = entry.cool_frames.saturating_sub(1);
-                    recompute_timers = entry.change_window == 0 && entry.cool_frames == 0;
                 }
             }
             entry.cool_frames > 0
         } else {
             self.entries.push(TileResizeEntry {
                 node,
-                seen_gen: frame_gen,
+                last_seq: frame_seq,
                 last_size: layer_size,
                 change_window: 0,
                 cool_frames: 0,
             });
             false
         };
-        if recompute_timers {
-            self.active_timers = self
-                .entries
-                .iter()
-                .any(|e| e.change_window > 0 || e.cool_frames > 0);
-        }
         let defer = allow_inline && in_flight;
         if defer {
             self.deferred = true;

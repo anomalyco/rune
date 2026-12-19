@@ -383,10 +383,11 @@ impl Layers {
     }
 
     /// Snapshots active non-in-place layers (turned, `free`, blurred, element-shaded, masked,
-    /// motion-blurred, drop-shadowed, scroll-fade-blurred, or per-layer `fade_stops`) after
-    /// `prepare_layers` settles dispositions so GPU partial damage can allow disjoint dirty rects
-    /// and covered self-contained/pointwise updates while failing closed on any unsafe overlap,
-    /// pending compile, or non-finite geometry.
+    /// motion-blurred, drop-shadowed, scroll-fade-blurred, per-layer `fade_stops`, or tiled
+    /// `Disposition::Tiled` backing) after `prepare_layers` settles dispositions so GPU partial
+    /// damage allows disjoint dirty rects and covered self-contained/pointwise updates while
+    /// requiring full-rect coverage on `Tiled <-> Inline` backing transitions (preventing mixed
+    /// LCD inline vs. grayscale offscreen rasterization) and failing closed on unsafe overlaps.
     pub(crate) fn record_hazards(
         &self,
         hazards: &mut crate::hash_bits::LayerHazards,
@@ -413,17 +414,14 @@ impl Layers {
                 Some(
                     d @ (Disposition::Render { .. }
                     | Disposition::Cached { .. }
+                    | Disposition::Tiled { .. }
                     | Disposition::ScrollFadeBlur { .. }
                     | Disposition::BlurAtlas { .. }),
                 ) => d,
-                Some(
-                    Disposition::Inline
-                    | Disposition::InlineCutout(_)
-                    | Disposition::Skip
-                    | Disposition::Tiled { .. },
-                )
+                Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip)
                 | None => continue,
             };
+            let is_tiled = matches!(disp, Disposition::Tiled { .. });
             let is_sfb = matches!(disp, Disposition::ScrollFadeBlur { .. });
             let has_effect = is_sfb
                 || l.shader.is_some()
@@ -431,7 +429,7 @@ impl Layers {
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
                 || l.fade_stops.is_some();
-            if !has_effect && l.turn.is_none() && !l.free && l.blur == 0.0 {
+            if !is_tiled && !has_effect && l.turn.is_none() && !l.free && l.blur == 0.0 {
                 continue;
             }
             let Some(effect_sig) = self.layer_effect_sig(pending, page_bindings, image_content_gen, i, l, is_sfb) else {
@@ -501,10 +499,16 @@ impl Layers {
                         content_size: [f32_bits(t.content_size[0]), f32_bits(t.content_size[1])],
                     }
                 }
-                Disposition::Inline
-                | Disposition::InlineCutout(_)
-                | Disposition::Skip
-                | Disposition::Tiled { .. } => continue,
+                // `Target::identity` is strictly `>= 1`, so `0` is distinct from monolithic
+                // `Disposition::Cached` targets; unchanged-envelope tiled frames stay equal without
+                // hashing all child instances, while `Tiled <-> Inline` transitions add or remove
+                // the entry and require full-rect coverage.
+                Disposition::Tiled { .. } => LayerContentSig::Cached {
+                    target_identity: 0,
+                    cache: None,
+                    content_size: [0, 0],
+                },
+                Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip => continue,
             };
             let partial_mode = if is_sfb
                 || l.turn.is_some()
