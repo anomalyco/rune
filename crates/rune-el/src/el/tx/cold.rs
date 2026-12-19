@@ -601,27 +601,16 @@ impl TxCold {
     /// encloses `scroll_path`, and keyed-anchor offset requests (`ScrollKeyAnchor != None`) return
     /// `true` because their target viewport cannot be proven disjoint without inspecting the tree.
     #[doc(hidden)] pub fn scroll_affects_path(&self, scroll_path: &str) -> bool {
-        self.scroll_affects_path_inner(scroll_path, true, true)
+        self.scroll_affects_path_inner(scroll_path, true)
     }
 
     /// Like [`Self::scroll_affects_path`], skipping keyed-anchor offset requests
     /// (`ScrollKeyAnchor != None`) so callers inspecting `scroll_offsets` can validate them directly.
     #[doc(hidden)] pub fn scroll_affects_path_ignoring_anchored(&self, scroll_path: &str) -> bool {
-        self.scroll_affects_path_inner(scroll_path, false, true)
+        self.scroll_affects_path_inner(scroll_path, false)
     }
 
-    /// Like [`Self::scroll_affects_path`], skipping `scroll_to` reveals so callers inspecting
-    /// reveals against committed nodes can ignore reveals targeting nodes outside `scroll_path`.
-    #[doc(hidden)] pub fn scroll_affects_path_ignoring_reveals(&self, scroll_path: &str) -> bool {
-        self.scroll_affects_path_inner(scroll_path, true, false)
-    }
-
-    fn scroll_affects_path_inner(
-        &self,
-        scroll_path: &str,
-        include_anchored: bool,
-        include_reveals: bool,
-    ) -> bool {
+    fn scroll_affects_path_inner(&self, scroll_path: &str, include_anchored: bool) -> bool {
         use crate::runtime::{ScrollKeyAnchor, element_path};
         if !self.scrolls() {
             return false;
@@ -629,11 +618,7 @@ impl TxCold {
         if scroll_path.is_empty() {
             return true;
         }
-        (include_reveals
-            && self
-                .scroll_to
-                .iter()
-                .any(|r| element_path::in_scope(scroll_path, r.scope.as_deref())))
+        self.scroll_to.iter().any(|r| element_path::in_scope(scroll_path, r.scope.as_deref()))
             || self.scroll_bottom.iter().any(|(k, _)| scroll_selector_targets(scroll_path, k))
             || self.scroll_pages.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
             || self.scroll_offsets.iter().any(|r| {
@@ -648,15 +633,20 @@ impl TxCold {
             || self.scroll_releases.iter().any(|k| scroll_selector_targets(scroll_path, k))
     }
 
-    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
-    /// can stay zero-commit while still committing any other queued frame work.
-    #[doc(hidden)] pub fn non_reveal_frame_work(&self) -> bool {
+    /// Whether any non-reveal scroll request is queued (failing closed across selector targets).
+    #[doc(hidden)] pub fn non_reveal_scrolls(&self) -> bool {
         !self.scroll_bottom.is_empty()
             || !self.scroll_pages.is_empty()
             || !self.scroll_offsets.is_empty()
             || !self.scroll_flings.is_empty()
             || !self.scroll_stops.is_empty()
             || !self.scroll_releases.is_empty()
+    }
+
+    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
+    /// can stay zero-commit while still committing any other queued frame work.
+    #[doc(hidden)] pub fn non_reveal_frame_work(&self) -> bool {
+        self.non_reveal_scrolls()
             || !self.keep_on_screen.is_empty()
             || !self.text_flights.is_empty()
             || !self.launches.is_empty()

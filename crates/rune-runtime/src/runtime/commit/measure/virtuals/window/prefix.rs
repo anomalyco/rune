@@ -51,7 +51,7 @@ pub(super) fn has_pending_scroll_request(m: &Measurement<'_>, scroll_path: &str,
     let Some(cold) = tx.cold().filter(|c| c.scrolls()) else {
         return false;
     };
-    if cold.scroll_affects_path_ignoring_reveals(scroll_path) {
+    if cold.non_reveal_scrolls() {
         return true;
     }
     let present_len = m.memo.present_len.min(m.nodes.len());
