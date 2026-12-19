@@ -2367,7 +2367,7 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
     };
 
     const fetchCounts = new Map();
-    let failFirstSettings = true;
+    let failFirstSettings = false;
     const mockFetch = async (url, init) => {
         fetchCounts.set(url, (fetchCounts.get(url) ?? 0) + 1);
         if (url.endsWith('hung_headers.444444444444.wasm')) {
@@ -2413,11 +2413,16 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
     });
     assert.equal(typeof fakeWindow.__runeSplitLoad, 'function');
 
-    // 1) Stalled mainReady (before bindMain is ever called) settles with SplitLoadError(TIMEOUT)
+    // 1) Stalled mainReady (before bindMain is ever called) fetches settings + shared eagerly and settles with SplitLoadError(TIMEOUT)
     await assert.rejects(
         () => fakeWindow.__runeSplitLoad('settings', { timeoutMs: 40 }),
         (err) => err instanceof SplitLoadError && err.code === 'TIMEOUT',
     );
+    assert.equal(fetchCounts.get('https://example.test/app/settings.222222222222.wasm'), 1);
+    assert.equal(fetchCounts.get('https://example.test/app/shared.111111111111.wasm'), 1);
+    loader.reset();
+    fetchCounts.clear();
+    failFirstSettings = true;
 
     // 2) compileMain + bindMain with matching main rune_build_id publishes __runeBuildId
     const mainModule = await loader.compileMain('https://example.test/app/app_bg.wasm');
@@ -2650,11 +2655,14 @@ PY
         const cleanEnv = { ...ws.env, RUNE_CLI: toPosix(fakeRune) };
         delete cleanEnv.CARGO_PROFILE_RELEASE_LTO;
 
-        const jsonOut = execFileSync(
+        const buildRes = spawnSync(
             'bash',
             [SCRIPT, 'demo', '--split', '--dual-gpu', '--report-json', '--out', ws.out],
-            { cwd: ws.dir, env: cleanEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+            { cwd: ws.dir, env: cleanEnv, encoding: 'utf8' },
         );
+        assert.equal(buildRes.status, 0, buildRes.stderr);
+        assert.match(buildRes.stderr, /--dual-gpu is deprecated/);
+        const jsonOut = buildRes.stdout;
 
         // 1. Default --webgl-lto is thin under --split --dual-gpu while WebGPU stays fat.
         const ltoLines = readFileSync(ltoLog, 'utf8').trim().split(/\r?\n/);
@@ -2686,9 +2694,57 @@ PY
         assert.equal(stamped.webgpu.manifest, sha256_16(join(ws.out, 'split-manifest.json')));
         assert.equal(stamped.webgl.manifest, sha256_16(join(ws.out, 'split-manifest-webgl.json')));
 
-        // 4. index.html boots via bootRune() (not raw single-variant split script).
+        // 4. index.html boots via bootRune() (not raw single-variant split script) and preloads loader, chunk-loader, and predicted variant only (no chunks).
         const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        const loaderHash = sha256_16(join(ws.out, 'loader.js'));
         assert.match(html, /bootRune\(\)/);
+        assert.ok(html.includes(`<link rel="modulepreload" href="./loader.js?v=${loaderHash}">`), html);
+        assert.ok(html.includes(`<link rel="modulepreload" href="./chunk-loader.js?v=${stamped.chunkLoader}">`), html);
+        assert.ok(!html.includes(gpuMan.shared.file), 'dual-gpu split index.html must not preload shared chunk');
+        assert.ok(!html.includes(gpuMan.chunks[0].file), 'dual-gpu split index.html must not preload feature chunks');
+        assert.ok(!html.includes(glMan.shared.file), 'dual-gpu split index.html must not preload webgl shared chunk');
+        assert.ok(!html.includes(glMan.chunks[0].file), 'dual-gpu split index.html must not preload webgl feature chunks');
+
+        const inlineMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(inlineMatch, 'dual-gpu split index.html must emit inline preload script');
+        const runInline = (env) => {
+            const links = [];
+            const fn = new Function('WebAssembly', 'location', 'navigator', 'sessionStorage', 'localStorage', 'document', 'URLSearchParams', inlineMatch[1]);
+            fn(
+                env.WebAssembly,
+                env.location ?? { search: '' },
+                env.navigator ?? {},
+                env.sessionStorage,
+                env.localStorage,
+                {
+                    head: { appendChild(el) { links.push(el); } },
+                    createElement() { return {}; },
+                },
+                URLSearchParams,
+            );
+            return links;
+        };
+        assert.deepEqual(runInline({ WebAssembly: undefined }), []);
+        assert.deepEqual(
+            runInline({ WebAssembly: { validate: () => true }, navigator: { gpu: { requestAdapter: () => {} } } }),
+            [
+                { rel: 'modulepreload', href: `./app.js?v=${stamped.webgpu.js}` },
+                { rel: 'preload', href: `./app_bg.wasm?v=${stamped.webgpu.wasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+                { rel: 'preload', href: `./split-manifest.json?v=${stamped.webgpu.manifest}`, as: 'fetch', crossOrigin: 'anonymous' },
+            ],
+        );
+        assert.deepEqual(
+            runInline({
+                WebAssembly: { validate: () => true },
+                navigator: { gpu: { requestAdapter: () => {} } },
+                localStorage: { getItem: (k) => (k === 'rune:last-gpu-variant' ? 'webgl' : null) },
+            }),
+            [
+                { rel: 'modulepreload', href: `./app-webgl.js?v=${stamped.webgl.js}` },
+                { rel: 'preload', href: `./app-webgl_bg.wasm?v=${stamped.webgl.wasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+                { rel: 'preload', href: `./split-manifest-webgl.json?v=${stamped.webgl.manifest}`, as: 'fetch', crossOrigin: 'anonymous' },
+            ],
+        );
 
         // 5. --report-json includes both WebGPU top-level split and top-level webgl.split!
         const report = JSON.parse(jsonOut);
@@ -4088,6 +4144,131 @@ PY
                 }
             }
         }
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and inline preload script matches predictGpuVariant', async () => {
+    const { LAST_VARIANT_STORAGE_KEY, FALLBACK_STORAGE_KEY, predictGpuVariant } = await import('./web-loader.mjs');
+    const help = execFileSync('bash', [SCRIPT, '--help'], { encoding: 'utf8' });
+    assert.match(help, /--dual-gpu, --split-webgl\r?\n\s+\[deprecated\]/);
+    assert.match(help, /--webgl-feature FEATURE\r?\n\s+\[deprecated\]/);
+    assert.match(help, /--webgl-lto fat\|thin\s+\[deprecated\]/);
+
+    const ws = makeStubWorkspace();
+    try {
+        const res = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, res.stderr);
+        assert.match(res.stderr, /--dual-gpu is deprecated/);
+        assert.doesNotMatch(res.stdout, /deprecated/i);
+
+        const loaderHash = sha256_16(join(ws.out, 'loader.js'));
+        const gpuJs = sha256_16(join(ws.out, 'app.js'));
+        const gpuWasm = sha256_16(join(ws.out, 'app_bg.wasm'));
+        const glJs = sha256_16(join(ws.out, 'app-webgl.js'));
+        const glWasm = sha256_16(join(ws.out, 'app-webgl_bg.wasm'));
+
+        const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        assert.ok(html.includes(`<link rel="modulepreload" href="./loader.js?v=${loaderHash}">`), html);
+        assert.ok(!html.includes('chunk-loader.js'), 'non-split --dual-gpu must not preload chunk-loader.js');
+        assert.ok(html.includes(`import { bootRune } from './loader.js?v=${loaderHash}';`), html);
+        assert.ok(html.includes('await bootRune();'), html);
+
+        const inlineMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(inlineMatch, 'non-split --dual-gpu index.html must emit inline preload script');
+        const execInline = (env) => {
+            const links = [];
+            const fn = new Function('WebAssembly', 'location', 'navigator', 'sessionStorage', 'localStorage', 'document', 'URLSearchParams', inlineMatch[1]);
+            fn(
+                env.WebAssembly,
+                { search: env.search ?? '' },
+                env.navigator,
+                env.sessionStorage,
+                env.localStorage,
+                {
+                    head: { appendChild(el) { links.push(el); } },
+                    createElement() { return {}; },
+                },
+                URLSearchParams,
+            );
+            return links;
+        };
+
+        // Guarded by WebAssembly.validate: no links emitted and no storage touched when absent.
+        let touched = 0;
+        const spyStore = { getItem() { touched += 1; return null; } };
+        assert.deepEqual(execInline({ WebAssembly: undefined, sessionStorage: spyStore, localStorage: spyStore }), []);
+        assert.deepEqual(execInline({ WebAssembly: {}, sessionStorage: spyStore, localStorage: spyStore }), []);
+        assert.equal(touched, 0);
+
+        const mkStore = (entries = {}) => {
+            const map = new Map(Object.entries(entries));
+            return {
+                getItem: (k) => (map.has(k) ? map.get(k) : null),
+                removeItem: (k) => { map.delete(k); },
+                snapshot: () => Object.fromEntries(map),
+            };
+        };
+        const throwStore = { getItem() { throw new Error('blocked'); } };
+        const gpuNav = { gpu: { requestAdapter: () => {} } };
+
+        const cases = [
+            { search: '?renderer=webgpu', navigator: {}, session: { [FALLBACK_STORAGE_KEY]: '1' }, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgl' } },
+            { search: '?renderer=webgl2', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: gpuNav, session: { [FALLBACK_STORAGE_KEY]: '1' }, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: {}, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: { gpu: {} }, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgl' } },
+            { search: '', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'webgpu' } },
+            { search: '', navigator: gpuNav, session: {}, local: {} },
+            { search: '', navigator: gpuNav, session: {}, local: { [LAST_VARIANT_STORAGE_KEY]: 'bogus' } },
+            { search: '', navigator: gpuNav, throwing: true },
+        ];
+        for (const c of cases) {
+            const ss = c.throwing ? throwStore : mkStore(c.session);
+            const ls = c.throwing ? throwStore : mkStore(c.local);
+            const expected = predictGpuVariant({
+                search: c.search,
+                navigator: c.navigator,
+                storage: ss,
+                localStorage: ls,
+            });
+            const links = execInline({
+                WebAssembly: { validate: () => true },
+                search: c.search,
+                navigator: c.navigator,
+                sessionStorage: ss,
+                localStorage: ls,
+            });
+            const wantLinks = expected === 'webgl'
+                ? [
+                    { rel: 'modulepreload', href: `./app-webgl.js?v=${glJs}` },
+                    { rel: 'preload', href: `./app-webgl_bg.wasm?v=${glWasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+                ]
+                : [
+                    { rel: 'modulepreload', href: `./app.js?v=${gpuJs}` },
+                    { rel: 'preload', href: `./app_bg.wasm?v=${gpuWasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+                ];
+            assert.deepEqual(links, wantLinks, JSON.stringify(c));
+            if (!c.throwing && c.session[FALLBACK_STORAGE_KEY] === '1') {
+                assert.equal(ss.snapshot()[FALLBACK_STORAGE_KEY], '1', 'inline preload must not consume fallback marker');
+            }
+        }
+
+        // --report-json stdout stays pure JSON even with the deprecation note on stderr.
+        const jsonRes = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--report-json', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(jsonRes.status, 0, jsonRes.stderr);
+        assert.match(jsonRes.stderr, /--dual-gpu is deprecated/);
+        assert.doesNotThrow(() => JSON.parse(jsonRes.stdout));
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

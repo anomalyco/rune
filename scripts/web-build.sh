@@ -41,11 +41,15 @@ Options:
   --no-html              Do not generate or update index.html
   --names                Keep the wasm function-name section in release builds
   --dual-gpu, --split-webgl
-                         Build slim WebGPU (app) and WebGL2 fallback (app-webgl) variants
-                         with runtime loader.js selection (composable with --split)
+                         [deprecated] Compatibility shim emitting app and app-webgl variants
+                         with runtime loader.js selection (composable with --split). The WebGL2
+                         GPU renderer was retired; rune/webgl is a no-op alias and a single
+                         build already falls back to CpuPainter when WebGPU is unavailable.
   --webgl-feature FEATURE
-                         Cargo feature for the WebGL2 variant (default: crate webgl or rune/webgl)
-  --webgl-lto fat|thin   LTO mode for the WebGL2 variant (default: thin under --split --dual-gpu)
+                         [deprecated] Cargo feature for the app-webgl variant (default: crate
+                         webgl or rune/webgl; no-op since WebGL2 renderer retirement)
+  --webgl-lto fat|thin   [deprecated] LTO mode for the app-webgl variant (default: thin under
+                         --split --dual-gpu)
   -h, --help             Show this help message
 EOF
 }
@@ -277,8 +281,28 @@ write_html() {
             reload='<script src="reload.js"></script>'
             load="const v = Date.now(); const { bootRune } = await import('./loader.js?v=' + v); await bootRune({ cacheBust: v });"
         else
-            local loader_hash
+            local loader_hash gpu_js_hash gpu_wasm_hash gl_js_hash gl_wasm_hash
+            local chunk_loader_hash='' gpu_manifest_hash='' gl_manifest_hash=''
+            local preload_links preload_map preload_script
             loader_hash=$(file_sha256_16 "$out/loader.js") || return 1
+            gpu_js_hash=$(file_sha256_16 "$out/app.js") || return 1
+            gpu_wasm_hash=$(file_sha256_16 "$out/app_bg.wasm") || return 1
+            gl_js_hash=$(file_sha256_16 "$out/app-webgl.js") || return 1
+            gl_wasm_hash=$(file_sha256_16 "$out/app-webgl_bg.wasm") || return 1
+            preload_links="<link rel=\"modulepreload\" href=\"./loader.js?v=${loader_hash}\">"
+            if $split; then
+                chunk_loader_hash=$(file_sha256_16 "$out/chunk-loader.js") || return 1
+                gpu_manifest_hash=$(file_sha256_16 "$out/split-manifest.json") || return 1
+                gl_manifest_hash=$(file_sha256_16 "$out/split-manifest-webgl.json") || return 1
+                preload_links="${preload_links}
+<link rel=\"modulepreload\" href=\"./chunk-loader.js?v=${chunk_loader_hash}\">"
+                preload_map="{webgpu:{js:'./app.js?v=${gpu_js_hash}',wasm:'./app_bg.wasm?v=${gpu_wasm_hash}',manifest:'./split-manifest.json?v=${gpu_manifest_hash}'},webgl:{js:'./app-webgl.js?v=${gl_js_hash}',wasm:'./app-webgl_bg.wasm?v=${gl_wasm_hash}',manifest:'./split-manifest-webgl.json?v=${gl_manifest_hash}'}}"
+            else
+                preload_map="{webgpu:{js:'./app.js?v=${gpu_js_hash}',wasm:'./app_bg.wasm?v=${gpu_wasm_hash}'},webgl:{js:'./app-webgl.js?v=${gl_js_hash}',wasm:'./app-webgl_bg.wasm?v=${gl_wasm_hash}'}}"
+            fi
+            preload_script="<script>(()=>{if(typeof WebAssembly!=='object'||typeof WebAssembly.validate!=='function')return;let v='';try{const r=(new URLSearchParams(location.search).get('renderer')||'').trim().toLowerCase();if(r==='webgl'||r==='webgl2')v='webgl';else if(r==='webgpu')v='webgpu';}catch{}if(!v){try{if(sessionStorage.getItem('rune:gpu-fallback-webgl')==='1')v='webgl';}catch{}}if(!v){let g;try{g=navigator&&navigator.gpu;}catch{}if(!g||typeof g.requestAdapter!=='function')v='webgl';else{try{const l=localStorage.getItem('rune:last-gpu-variant');if(l==='webgl'||l==='webgpu')v=l;}catch{}if(!v)v='webgpu';}}const m=(${preload_map})[v];const h=document.head||document.documentElement;if(!m||!h)return;const add=(r,href,a)=>{const e=document.createElement('link');e.rel=r;e.href=href;if(a){e.as=a;e.crossOrigin='anonymous';}h.appendChild(e);};add('modulepreload',m.js);add('preload',m.wasm,'fetch');if(m.manifest)add('preload',m.manifest,'fetch');})();</script>"
+            preload="${preload_links}
+${preload_script}"
             import="import { bootRune } from './loader.js?v=${loader_hash}';"
             load="await bootRune();"
         fi
@@ -2223,6 +2247,7 @@ PY
 
 resolved_webgl_feature=
 if $dual_gpu; then
+    echo "note: --dual-gpu is deprecated (the WebGL2 GPU renderer was retired; rune/webgl is a no-op alias). Drop --dual-gpu to ship a single build (or --split alone) with automatic CpuPainter fallback." >&2
     resolved_webgl_feature=$(resolve_webgl_feature)
     validate_dual_gpu_features "$resolved_webgl_feature" ${features[@]+"${features[@]}"}
 fi

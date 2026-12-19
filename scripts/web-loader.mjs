@@ -1,10 +1,11 @@
 // Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`.
-// Probes `navigator.gpu` before fetching any wasm so WebGPU browsers load only the slim
-// `app.js` / `app_bg.wasm` build, while browsers without a working WebGPU adapter load
-// `app-webgl.js` / `app-webgl_bg.wasm` directly.
+// After checking WebAssembly support, predicts the variant and starts speculative fetches
+// in parallel with `navigator.gpu.requestAdapter()` (remembering the resolved variant in
+// `localStorage`), aborting and discarding speculative responses on misprediction.
 
 export const FALLBACK_STORAGE_KEY = 'rune:gpu-fallback-webgl';
 export const FALLBACK_ATTEMPTED_KEY = 'rune:gpu-fallback-webgl-attempted';
+export const LAST_VARIANT_STORAGE_KEY = 'rune:last-gpu-variant';
 export const FORCE_WEBGL_GLOBAL = '__runeForceWebGL';
 export const WEBGPU_READY_GLOBAL = '__runeWebGpuReady';
 export const SPLIT_FALLBACK_STAGES = Object.freeze(['init', 'shader', 'handover_timeout', 'device_lost']);
@@ -226,6 +227,36 @@ function safeSessionStorage(storage) {
     }
 }
 
+/**
+ * Returns `options.localStorage` when explicitly supplied, or `globalThis.localStorage` in browser
+ * contexts. Returns `null` when both `window` and `document` are absent so Node 22/24's throwing
+ * `globalThis.localStorage` getter is never touched outside a browser, and swallows storage errors.
+ */
+export function safeLocalStorage(options) {
+    if (options && typeof options === 'object' && options.localStorage !== undefined) {
+        return options.localStorage;
+    }
+    if (typeof globalThis.window === 'undefined' && typeof globalThis.document === 'undefined') {
+        return null;
+    }
+    try {
+        return typeof globalThis.localStorage === 'object' ? globalThis.localStorage : null;
+    } catch {
+        return null;
+    }
+}
+
+function rememberGpuVariant(variant, options) {
+    if (variant !== 'webgpu' && variant !== 'webgl') return;
+    const ls = safeLocalStorage(options);
+    if (!ls) return;
+    try {
+        ls.setItem(LAST_VARIANT_STORAGE_KEY, variant);
+    } catch {
+        // Ignore storage errors (e.g. restricted private browsing contexts or quota).
+    }
+}
+
 function resolveGlobal(options) {
     const target = options.global !== undefined ? options.global : globalThis;
     return target && typeof target === 'object' ? target : null;
@@ -297,7 +328,52 @@ function parseRendererOverride(search) {
 }
 
 /**
- * Picks `'webgpu'` or `'webgl'` without fetching either wasm binary.
+ * Synchronously predicts `'webgpu'` or `'webgl'` for speculative preloading without awaiting
+ * `navigator.gpu.requestAdapter()` or consuming the one-shot fallback marker.
+ *
+ * Precedence:
+ * 1. Explicit `?renderer=webgl` / `?renderer=webgl2` / `?renderer=webgpu` query override.
+ * 2. One-shot `sessionStorage` fallback marker (`FALLBACK_STORAGE_KEY === '1'`) -> `'webgl'`.
+ * 3. Absent `navigator.gpu` or `requestAdapter` -> `'webgl'`.
+ * 4. Remembered `localStorage` variant (`LAST_VARIANT_STORAGE_KEY` `'webgl'` or `'webgpu'`).
+ * 5. Default when `navigator.gpu.requestAdapter` is available -> `'webgpu'`.
+ */
+export function predictGpuVariant(options = {}) {
+    const nav = options.navigator !== undefined ? options.navigator : globalThis.navigator;
+    const search = options.search !== undefined ? options.search : (globalThis.location?.search ?? '');
+    const override = parseRendererOverride(search);
+    if (override) return override;
+
+    const storage = safeSessionStorage(options.storage);
+    try {
+        if (storage && storage.getItem(FALLBACK_STORAGE_KEY) === '1') {
+            return 'webgl';
+        }
+    } catch {
+        // Ignore storage errors (e.g. restricted private browsing contexts).
+    }
+
+    const gpu = nav?.gpu;
+    if (!gpu || typeof gpu.requestAdapter !== 'function') {
+        return 'webgl';
+    }
+
+    const ls = safeLocalStorage(options);
+    try {
+        const remembered = ls?.getItem(LAST_VARIANT_STORAGE_KEY);
+        if (remembered === 'webgl' || remembered === 'webgpu') {
+            return remembered;
+        }
+    } catch {
+        // Ignore storage errors (e.g. restricted private browsing contexts).
+    }
+
+    return 'webgpu';
+}
+
+/**
+ * Picks `'webgpu'` or `'webgl'` without fetching either wasm binary, and persists non-override
+ * outcomes to `localStorage` under `LAST_VARIANT_STORAGE_KEY` for future preload predictions.
  *
  * Precedence:
  * 1. Explicit `?renderer=webgl` / `?renderer=webgl2` / `?renderer=webgpu` query override.
@@ -320,6 +396,7 @@ export async function selectGpuVariant(options = {}) {
     try {
         if (storage && storage.getItem(FALLBACK_STORAGE_KEY) === '1') {
             storage.removeItem(FALLBACK_STORAGE_KEY);
+            rememberGpuVariant('webgl', options);
             return { variant: 'webgl', reason: 'fallback-reload' };
         }
     } catch {
@@ -328,16 +405,20 @@ export async function selectGpuVariant(options = {}) {
 
     const gpu = nav?.gpu;
     if (!gpu || typeof gpu.requestAdapter !== 'function') {
+        rememberGpuVariant('webgl', options);
         return { variant: 'webgl', reason: 'no-navigator-gpu' };
     }
 
     try {
         const adapter = await gpu.requestAdapter();
         if (adapter) {
+            rememberGpuVariant('webgpu', options);
             return { variant: 'webgpu', reason: 'webgpu-adapter' };
         }
+        rememberGpuVariant('webgl', options);
         return { variant: 'webgl', reason: 'no-adapter' };
     } catch (error) {
+        rememberGpuVariant('webgl', options);
         return { variant: 'webgl', reason: 'adapter-error', error };
     }
 }
@@ -406,6 +487,7 @@ export function attachInitFallbackReload(options = {}) {
         } catch {
             return;
         }
+        rememberGpuVariant('webgl', options);
         options.onFallback?.(event);
         event.preventDefault?.();
         loc.reload();
@@ -422,13 +504,24 @@ function resolveWasmUrl(wasmPath) {
     return new URL(wasmPath, import.meta.url).href;
 }
 
-async function loadVariant(variant, options) {
+function requestUrlKey(input) {
+    if (typeof input === 'string') return input;
+    if (input instanceof URL) return input.href;
+    if (input && typeof input === 'object' && typeof input.url === 'string') return input.url;
+    return String(input);
+}
+
+async function loadVariant(variant, options, internal = {}) {
     applyRendererHint(variant, options);
     const paths = variantPaths(variant, options);
     const importModule = options.importModule ?? ((specifier) => import(specifier));
 
     if (paths.manifest && paths.chunkLoader) {
-        const chunkLoaderMod = await importModule(paths.chunkLoader);
+        const chunkLoaderMod = await (
+            internal.chunkLoaderPromise && internal.chunkLoaderPath === paths.chunkLoader
+                ? internal.chunkLoaderPromise
+                : importModule(paths.chunkLoader)
+        );
         const createSplitLoader = chunkLoaderMod?.createSplitLoader;
         if (typeof createSplitLoader !== 'function') {
             throw new Error(`Rune split loader ${paths.chunkLoader} did not export createSplitLoader`);
@@ -475,20 +568,28 @@ async function loadVariant(variant, options) {
     if (typeof init !== 'function') {
         throw new Error(`Rune variant ${paths.js} did not export a default init function`);
     }
-    await (paths.wasm.includes('?v=') ? init({ module_or_path: resolveWasmUrl(paths.wasm) }) : init());
+    const wasmUrl = resolveWasmUrl(paths.wasm);
+    const prefetchedWasm = internal.takeSpeculative?.(wasmUrl);
+    if (prefetchedWasm) {
+        await init({ module_or_path: prefetchedWasm });
+    } else {
+        await (paths.wasm.includes('?v=') ? init({ module_or_path: wasmUrl }) : init());
+    }
     return { paths, splitLoader: null };
 }
 
 /**
  * Verifies WebAssembly support and required features via `checkWasmSupport`, then selects and
- * boots either the slim WebGPU build (`app.js`) or the WebGL2 fallback build (`app-webgl.js`),
+ * boots either the primary build (`app.js`) or the compatibility build (`app-webgl.js`),
  * composing with `chunk-loader.js` on split builds. When WebAssembly is unsupported, no GPU probe,
  * storage read, listener, reload, or module/wasm fetch runs: `onUnsupported(unsupported, result)`
  * is awaited if provided (returning `result` unless `throwOnUnsupported === true`), otherwise a
- * `WasmUnsupportedError` is thrown. In the WebGPU happy path, the WebGL2 bundle is never fetched.
- * On non-split builds, WebGPU init errors fall back to WebGL2 in-page; on split builds, fallback
- * always goes through a one-shot `sessionStorage` reload so page globals and wasm tables never
- * mix across variants.
+ * `WasmUnsupportedError` is thrown. Once WebAssembly support passes, the predicted variant's wasm
+ * (plus manifest and shared `chunk-loader.js` import on split builds) starts in parallel with
+ * `selectGpuVariant(options)` and is aborted and discarded if the probe chooses the other variant.
+ * On non-split builds, WebGPU init errors fall back to `app-webgl.js` in-page; on split builds,
+ * fallback always goes through a one-shot `sessionStorage` reload so page globals and wasm tables
+ * never mix across variants.
  */
 export async function bootRune(options = {}) {
     const wasmSupport = await checkWasmSupport(options);
@@ -514,12 +615,112 @@ export async function bootRune(options = {}) {
         throw error;
     }
 
-    const selection = await selectGpuVariant(options);
+    const importModule = options.importModule ?? ((specifier) => import(specifier));
+    const predicted = predictGpuVariant(options);
+    const predictedPaths = variantPaths(predicted, options);
+    const fetchImpl = typeof options.fetch === 'function'
+        ? options.fetch
+        : (options.fetch !== null && typeof globalThis.window !== 'undefined' && typeof globalThis.fetch === 'function'
+            ? globalThis.fetch.bind(globalThis)
+            : null);
+
+    let chunkLoaderPromise = null;
+    if (predictedPaths.manifest && predictedPaths.chunkLoader) {
+        try {
+            chunkLoaderPromise = Promise.resolve(importModule(predictedPaths.chunkLoader));
+        } catch (error) {
+            chunkLoaderPromise = Promise.reject(error);
+        }
+        chunkLoaderPromise.catch(() => {});
+    }
+
+    const speculative = new Map();
+    const startSpeculative = (url) => {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const init = controller ? { signal: controller.signal } : undefined;
+        let promise;
+        try {
+            promise = Promise.resolve(fetchImpl(url, init));
+        } catch (error) {
+            promise = Promise.reject(error);
+        }
+        promise.catch(() => {});
+        speculative.set(url, { promise, controller });
+    };
+    const abortSpeculative = () => {
+        for (const entry of speculative.values()) {
+            try {
+                entry.controller?.abort();
+            } catch {
+                // Ignore abort errors on custom fetch mocks.
+            }
+            entry.promise.then((res) => res?.body?.cancel?.().catch(() => {}), () => {});
+        }
+        speculative.clear();
+    };
+    const takeSpeculative = (input, init) => {
+        const key = requestUrlKey(input);
+        const entry = speculative.get(key);
+        if (!entry) return null;
+        speculative.delete(key);
+        if (init?.signal && entry.controller) {
+            if (init.signal.aborted) {
+                try {
+                    entry.controller.abort(init.signal.reason);
+                } catch {
+                    // Ignore abort errors on custom fetch mocks.
+                }
+            } else {
+                init.signal.addEventListener(
+                    'abort',
+                    () => {
+                        try {
+                            entry.controller.abort(init.signal.reason);
+                        } catch {
+                            // Ignore abort errors on custom fetch mocks.
+                        }
+                    },
+                    { once: true },
+                );
+            }
+        }
+        return entry.promise;
+    };
+
+    if (fetchImpl) {
+        startSpeculative(resolveWasmUrl(predictedPaths.wasm));
+        if (predictedPaths.manifest) {
+            startSpeculative(resolveWasmUrl(predictedPaths.manifest));
+        }
+    }
+
+    let selection;
+    try {
+        selection = await selectGpuVariant(options);
+    } catch (error) {
+        abortSpeculative();
+        throw error;
+    }
+
     const storage = safeSessionStorage(options.storage);
     const isSplit = Boolean(variantPaths(selection.variant, options).manifest);
     const allowFallback = selection.variant === 'webgpu'
         && selection.reason !== 'query-override'
         && options.fallbackOnError !== false;
+
+    const matchedPrediction = selection.variant === predicted;
+    if (!matchedPrediction) {
+        abortSpeculative();
+    }
+    const hasSpeculative = matchedPrediction && speculative.size > 0;
+    const loadOptions = hasSpeculative && isSplit
+        ? { ...options, fetch: (input, init) => takeSpeculative(input, init) ?? fetchImpl(input, init) }
+        : options;
+    const loadInternal = {
+        chunkLoaderPromise,
+        chunkLoaderPath: predictedPaths.chunkLoader ?? null,
+        takeSpeculative: hasSpeculative && !isSplit ? takeSpeculative : null,
+    };
 
     let detachFallback = null;
     let detachReadyHook = null;
@@ -546,6 +747,7 @@ export async function bootRune(options = {}) {
         const onReady = () => {
             if (fallbackTriggered) return;
             clearFallbackMarkers(storage);
+            rememberGpuVariant('webgpu', options);
             detachReadyHook?.();
             options.onWebGpuReady?.();
         };
@@ -555,12 +757,14 @@ export async function bootRune(options = {}) {
     }
 
     try {
-        const loaded = await loadVariant(selection.variant, options);
+        const loaded = await loadVariant(selection.variant, loadOptions, loadInternal);
+        abortSpeculative();
         activeSplitLoader = loaded.splitLoader;
         return loaded.splitLoader
             ? { ...selection, paths: loaded.paths, splitLoader: loaded.splitLoader }
             : { ...selection, paths: loaded.paths };
     } catch (primaryError) {
+        abortSpeculative();
         detachFallback?.();
         detachReadyHook?.();
         if (!allowFallback) {
@@ -589,6 +793,7 @@ export async function bootRune(options = {}) {
                     canReload = false;
                 }
                 if (canReload) {
+                    rememberGpuVariant('webgl', options);
                     options.onFallback?.({
                         type: 'runegpufallback',
                         detail: { stage: 'init', reason: String(primaryError?.message ?? primaryError) },
@@ -606,6 +811,7 @@ export async function bootRune(options = {}) {
             throw primaryError;
         }
         const loaded = await loadVariant('webgl', options);
+        rememberGpuVariant('webgl', options);
         return { variant: 'webgl', reason: 'webgpu-init-error', error: primaryError, paths: loaded.paths };
     }
 }

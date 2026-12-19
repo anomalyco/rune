@@ -461,3 +461,370 @@ test('compileMain + external getManifest publish __runeBuildId and __runeSplitCh
     assert.equal(target[BUILD_ID_GLOBAL], MAIN_BUILD_ID);
     loader.destroy();
 });
+
+test('load() fetches and compiles requested chunk and declared shared in parallel before bindMain, instantiating only after bindMain', async () => {
+    const defer = () => {
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        return { promise, resolve, reject };
+    };
+    const wasmResponse = (bytes) => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        async arrayBuffer() {
+            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        },
+    });
+    const makeAdderMain = (buildId = MAIN_BUILD_ID) => new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(4, [1, 0x70, 0x00, 4]),
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(6, [1, 0x7f, 0x01, 0x41, ...encodeU32(1024), 0x0b]),
+        ...encodeSec(7, [
+            4,
+            ...encodeStr('memory'), 0x02, 0,
+            ...encodeStr('__indirect_function_table'), 0x01, 0,
+            ...encodeStr('__stack_pointer'), 0x03, 0,
+            ...encodeStr('add_ten'), 0x00, 0,
+        ]),
+        ...encodeSec(10, [1, 7, 0, 0x20, 0, 0x41, 10, 0x6a, 0x0b]),
+        ...(buildId ? encodeCustom('rune_build_id', buildId) : []),
+    ]);
+    const sharedWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
+        ...encodeSec(2, [
+            2,
+            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
+        ]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('shared_double'), 0x00, 1]),
+        ...encodeSec(10, [1, 9, 0, 0x20, 0, 0x10, 0, 0x41, 2, 0x6c, 0x0b]),
+    ]);
+    const settingsWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
+        ...encodeSec(2, [
+            5,
+            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('__rune_main'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
+            ...encodeStr('__rune_main'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
+            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('__rune_shared'), ...encodeStr('shared_double'), 0x00, 0,
+        ]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('run'), 0x00, 2]),
+        ...encodeSec(10, [1, 9, 0, 0x20, 0, 0x10, 1, 0x41, 1, 0x6a, 0x0b]),
+    ]);
+    const mainWasm = makeAdderMain(MAIN_BUILD_ID);
+    const sharedHash = sha256Hex(sharedWasm);
+    const settingsHash = sha256Hex(settingsWasm);
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: mainWasm.length, brotli_bytes: null },
+        shared: {
+            name: 'shared',
+            file: 'shared.111111111111.wasm',
+            hash: '1'.repeat(64),
+            sha256: sharedHash,
+            raw_bytes: sharedWasm.length,
+            brotli_bytes: null,
+            imports: ['main'],
+            split_points: [],
+        },
+        chunks: [
+            {
+                name: 'settings',
+                file: 'settings.222222222222.wasm',
+                hash: '2'.repeat(64),
+                sha256: settingsHash,
+                raw_bytes: settingsWasm.length,
+                brotli_bytes: null,
+                imports: ['main', 'shared'],
+                split_points: ['open_settings'],
+            },
+        ],
+    };
+
+    const settingsStarted = defer();
+    const sharedStarted = defer();
+    const settingsGate = defer();
+    const sharedGate = defer();
+    const settingsCompiled = defer();
+    const sharedCompiled = defer();
+    const counts = { settings: 0, shared: 0 };
+
+    const origCompile = WebAssembly.compile;
+    let compileCount = 0;
+    WebAssembly.compile = async function (bytes) {
+        compileCount += 1;
+        const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        const digest = sha256Hex(view);
+        const mod = await origCompile.call(this, bytes);
+        if (digest === settingsHash) settingsCompiled.resolve(mod);
+        if (digest === sharedHash) sharedCompiled.resolve(mod);
+        return mod;
+    };
+
+    const loader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: (url) => {
+            if (url.endsWith('settings.222222222222.wasm')) {
+                counts.settings += 1;
+                settingsStarted.resolve();
+                return settingsGate.promise;
+            }
+            if (url.endsWith('shared.111111111111.wasm')) {
+                counts.shared += 1;
+                sharedStarted.resolve();
+                return sharedGate.promise;
+            }
+            return Promise.resolve({ ok: false, status: 404 });
+        },
+    });
+
+    try {
+        let settled = false;
+        const loadPromise = loader.load('settings').then((res) => {
+            settled = true;
+            return res;
+        });
+
+        await Promise.all([settingsStarted.promise, sharedStarted.promise]);
+        assert.deepEqual(counts, { settings: 1, shared: 1 });
+
+        // Resolve settings before shared to verify settings compiles without blocking on shared.
+        settingsGate.resolve(wasmResponse(settingsWasm));
+        await settingsCompiled.promise;
+        assert.equal(settled, false);
+
+        sharedGate.resolve(wasmResponse(sharedWasm));
+        await sharedCompiled.promise;
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(settled, false, 'load() must not instantiate before bindMain()');
+
+        const mainModule = await origCompile.call(WebAssembly, mainWasm);
+        const mainInst = await WebAssembly.instantiate(mainModule);
+        loader.bindMain(mainInst.exports, { mainModule });
+
+        const loaded = await loadPromise;
+        assert.equal(loaded.buildId, MAIN_BUILD_ID);
+        assert.equal(loaded.exports.run(5), 31);
+        assert.deepEqual(counts, { settings: 1, shared: 1 });
+        assert.equal(compileCount, 2);
+    } finally {
+        WebAssembly.compile = origCompile;
+        loader.destroy();
+    }
+});
+
+test('createSplitLoader supports options.prefetchChunks before bindMain, fails closed early on known stale/missing shared, and resets compiling/compiled caches cleanly', async () => {
+    const defer = () => {
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        return { promise, resolve, reject };
+    };
+    const wasmResponse = (bytes) => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        async arrayBuffer() {
+            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        },
+    });
+    const chartsWasm = makeChartsChunkWasm();
+    const chartsHash = sha256Hex(chartsWasm);
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: mainWasm.length, brotli_bytes: null },
+        shared: null,
+        chunks: [
+            {
+                name: 'charts',
+                file: 'charts.bbbbbbbbbbbb.wasm',
+                hash: 'b'.repeat(64),
+                sha256: chartsHash,
+                raw_bytes: chartsWasm.length,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: ['render_chart'],
+            },
+            {
+                name: 'needs_shared',
+                file: 'needs_shared.cccccccccccc.wasm',
+                hash: 'c'.repeat(64),
+                raw_bytes: chartsWasm.length,
+                brotli_bytes: null,
+                imports: ['main', 'shared'],
+                split_points: [],
+            },
+        ],
+    };
+
+    // 1. options.prefetchChunks triggers manifest + chunk fetch once before bindMain and deduplicates duplicates/unknowns.
+    const manifestGate = defer();
+    const chartsStarted = defer();
+    const counts = { manifest: 0, charts: 0 };
+    const preLoader = createSplitLoader({
+        global: {},
+        manifestUrl: 'https://example.test/app/split-manifest.json',
+        baseUrl: 'https://example.test/app',
+        prefetchChunks: ['charts', 'charts', '', null, 'unknown_chunk'],
+        fetch: async (url) => {
+            if (url.endsWith('split-manifest.json')) {
+                counts.manifest += 1;
+                return manifestGate.promise;
+            }
+            if (url.endsWith('charts.bbbbbbbbbbbb.wasm')) {
+                counts.charts += 1;
+                chartsStarted.resolve();
+                return wasmResponse(chartsWasm);
+            }
+            return { ok: false, status: 404 };
+        },
+    });
+    try {
+        manifestGate.resolve({ ok: true, status: 200, json: async () => manifest });
+        await chartsStarted.promise;
+        assert.deepEqual(counts, { manifest: 1, charts: 1 });
+
+        const mainModule = await WebAssembly.compile(mainWasm);
+        const mainInst = await WebAssembly.instantiate(mainModule);
+        preLoader.bindMain(mainInst.exports, { mainModule });
+
+        const loaded = await preLoader.load('render_chart');
+        assert.equal(loaded.exports.__rune_split_impl_charts_render(5), 12);
+        assert.deepEqual(counts, { manifest: 1, charts: 1 });
+    } finally {
+        preLoader.destroy();
+    }
+
+    // 2. destroy() before bindMain with pending prefetchChunks clears pending deadlines cleanly.
+    const abortedLoader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        prefetchChunks: ['charts'],
+        fetch: async () => wasmResponse(chartsWasm),
+    });
+    abortedLoader.destroy();
+
+    // 3. Fail closed early with STALE when main build_id is already known (before bindMain), with zero chunk fetches.
+    let staleFetches = 0;
+    const staleLoader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        mainBuildId: 'fedcba9876543210',
+        fetch: async () => {
+            staleFetches += 1;
+            return wasmResponse(chartsWasm);
+        },
+    });
+    try {
+        await assert.rejects(
+            () => staleLoader.load('charts'),
+            (err) => err instanceof SplitLoadError
+                && err.code === 'STALE'
+                && err.expected === MAIN_BUILD_ID
+                && err.found === 'fedcba9876543210',
+        );
+        assert.equal(staleFetches, 0);
+    } finally {
+        staleLoader.destroy();
+    }
+
+    // 4. Fail closed early with COMPILE when entry.imports includes 'shared' and manifest.shared is null (zero fetches).
+    let missingSharedFetches = 0;
+    const missingSharedLoader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: async () => {
+            missingSharedFetches += 1;
+            return wasmResponse(chartsWasm);
+        },
+    });
+    try {
+        await assert.rejects(
+            () => missingSharedLoader.load('needs_shared'),
+            (err) => err instanceof SplitLoadError && err.code === 'COMPILE',
+        );
+        assert.equal(missingSharedFetches, 0);
+    } finally {
+        missingSharedLoader.destroy();
+    }
+
+    // 5. Concurrent reset() during an in-flight compile does not let the old failing/stale fetch clobber the new attempt.
+    const firstStarted = defer();
+    const secondStarted = defer();
+    const firstGate = defer();
+    const secondGate = defer();
+    let attempt = 0;
+    const raceLoader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: () => {
+            attempt += 1;
+            if (attempt === 1) {
+                firstStarted.resolve();
+                return firstGate.promise;
+            }
+            secondStarted.resolve();
+            return secondGate.promise;
+        },
+    });
+    try {
+        const firstLoad = raceLoader.load('charts');
+        firstLoad.catch(() => {});
+        await firstStarted.promise;
+
+        raceLoader.reset();
+
+        const secondLoad = raceLoader.load('charts');
+        await secondStarted.promise;
+        assert.equal(attempt, 2);
+
+        // Fail the superseded first fetch; it must not poison or delete the active second compile.
+        firstGate.resolve({ ok: false, status: 503 });
+        await assert.rejects(() => firstLoad, (err) => err instanceof SplitLoadError && err.code === 'FETCH' && err.status === 503);
+
+        // A concurrent caller after first failed still joins the second compile (no third fetch).
+        const thirdLoad = raceLoader.load('charts');
+        secondGate.resolve(wasmResponse(chartsWasm));
+
+        const mainModule = await WebAssembly.compile(mainWasm);
+        const mainInst = await WebAssembly.instantiate(mainModule);
+        raceLoader.bindMain(mainInst.exports, { mainModule });
+
+        const [res2, res3] = await Promise.all([secondLoad, thirdLoad]);
+        assert.strictEqual(res2, res3);
+        assert.equal(res2.exports.__rune_split_impl_charts_render(3), 10);
+        assert.equal(attempt, 2);
+
+        // reset() clears compiled and loaded caches so a subsequent load fetches fresh bytes.
+        raceLoader.reset();
+        const res4 = await raceLoader.load('charts');
+        assert.equal(res4.exports.__rune_split_impl_charts_render(4), 11);
+        assert.equal(attempt, 3);
+    } finally {
+        raceLoader.destroy();
+    }
+});
