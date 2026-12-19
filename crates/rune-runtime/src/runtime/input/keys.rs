@@ -261,7 +261,7 @@ impl RuntimeCore {
         let read_only = self.focused_input_read_only();
         let key_platform = self.kbd.key_platform;
         let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
-        // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
+        // Inside a list item or code block, Tab (and Shift+Tab in nested lists) edits by default.
         if !ext_mod && self.try_focused_tab_edit(app, ev, read_only, key_platform, one) {
             return Handled;
         }
@@ -362,21 +362,22 @@ impl RuntimeCore {
         key_platform: crate::KeyPlatform,
         one: &mut Tx,
     ) -> bool {
-        if ev.key == crate::edit::Key::Tab
-            && !ev.mods.cmd
-            && !ev.mods.alt
-            && !ev.mods.ctrl
-            && !read_only
-            && self.focused_input().is_some_and(|i| {
-                !i.single_line
-                    && !i.edit.is_secure()
-                    && (i.edit.selection_in_list() || (!ev.mods.shift && i.edit.active_block() == crate::edit::Block::Code))
-            })
-        {
-            let layout = self.focused_layout();
-            return self.with_focused(app, crate::InputCause::Typed, |e| { let v = layout.as_ref().map(TextLayout::view); e.key_in_on(ev, v.as_ref().map(|f| crate::text::EditFlowRef(f)), key_platform) }, one);
+        if ev.key != crate::edit::Key::Tab || ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || read_only || self.focused_input_disabled() {
+            return false;
         }
-        false
+        let Some(i) = self.focused_input().filter(|i| !i.single_line && !i.edit.is_secure()) else {
+            return false;
+        };
+        #[cfg(feature = "text-edit")]
+        let handles = i.access.as_ref().and_then(|a| a(app.states())).is_some_and(|e| {
+            !e.is_secure() && !e.is_plain()
+                && if ev.mods.shift { e.can_outdent_list() } else { e.selection_in_list() || e.active_block() == crate::edit::Block::Code }
+        });
+        #[cfg(not(feature = "text-edit"))]
+        let handles = { let _ = i; false };
+        if !handles { return false; }
+        let layout = self.focused_layout();
+        self.with_focused(app, crate::InputCause::Typed, |e| { let v = layout.as_ref().map(TextLayout::view); e.key_in_on(ev, v.as_ref().map(|f| crate::text::EditFlowRef(f)), key_platform) }, one)
     }
 
     #[allow(clippy::too_many_arguments)]

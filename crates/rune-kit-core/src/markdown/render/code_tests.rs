@@ -824,3 +824,60 @@ fn crlf_diff_fence_highlights_clamp_to_stripped_lines_and_skip_empty_cr_rows() {
         "CRLF diff highlights must clamp to stripped lines and preserve raw line offsets: {marks:?}",
     );
 }
+
+#[test]
+fn fenced_code_blocks_label_trimmed_language_and_leave_unlabeled_none() {
+    use std::rc::Rc;
+
+    use crate::markdown::Source;
+    use crate::markdown::render::test_renderer;
+
+    let doc = "```rust\nlet x = 1;\n```\n\n```ts,ignore\nconst y = 2;\n```\n\n```\nplain\n```\n";
+    for scroll_wide in [false, true] {
+        let mut rt = Runtime::new(
+            (MarkdownStyle::neutral(true), scroll_wide),
+            |(style, wide): &(MarkdownStyle, bool), _: &mut Cx<(MarkdownStyle, bool)>| {
+                col().w(360.0).child(Markdown::new(doc).scroll_wide(*wide).render(style))
+            },
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let labels: Vec<Option<String>> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.role == "code")
+            .map(|e| e.label)
+            .collect();
+        assert_eq!(
+            labels,
+            vec![Some("rust".into()), Some("ts".into()), None],
+            "scroll_wide={scroll_wide}",
+        );
+    }
+
+    let mut rt = Runtime::new(
+        MarkdownStyle::neutral(true),
+        |style: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
+            let md = Markdown::new("");
+            let r = test_renderer(&md, style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+            let padded = Source { lang: Some("  py  ".into()), len: 1, coloured: 1, open: false };
+            let blank = Source { lang: Some("   ".into()), len: 1, coloured: 1, open: false };
+            col()
+                .w(360.0)
+                .child(r.code("x", Some(&padded), None, false))
+                .child(r.code("x", Some(&blank), None, false))
+                .child(r.code("x", None, None, false))
+        },
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let labels: Vec<Option<String>> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.role == "code")
+        .map(|e| e.label)
+        .collect();
+    assert_eq!(labels, vec![Some("py".into()), None, None]);
+}

@@ -165,6 +165,22 @@ impl TextEdit {
         self.model_index(d)
     }
 
+    /// Whether at least one list item in the current selection sits above nesting level `0`.
+    #[doc(hidden)]
+    pub fn can_outdent_list(&self) -> bool {
+        if self.secure || self.is_single_line() || self.blocks.is_empty() {
+            return false;
+        }
+        let (a, b) = self.range();
+        let first = self.line_of_byte(a);
+        let last = if b > a && self.text.as_bytes().get(b - 1) == Some(&b'\n') {
+            self.line_of_byte(b - 1)
+        } else {
+            self.line_of_byte(b)
+        };
+        (first..=last.max(first)).any(|i| self.blocks.get(i).list_level().is_some_and(|l| l > 0))
+    }
+
     /// Applies one key. `layout` is the field's layout for the current text (device px).
     pub fn key(&mut self, ev: &KeyEvent, layout: Option<&dyn EditParagraph>) -> EditOutcome {
         let single = layout.map(SingleFlow);
@@ -324,11 +340,13 @@ impl TextEdit {
                 }
             }
             Key::Tab => {
-                if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() {
+                if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() && !self.is_plain() {
                     if self.active_block() == Block::Code && !m.shift {
                         self.insert_with("\t", EditKind::Text, EditOrigin::User);
                     } else if m.shift {
-                        self.outdent_list();
+                        if self.can_outdent_list() {
+                            self.outdent_list();
+                        }
                     } else {
                         self.indent_list();
                     }

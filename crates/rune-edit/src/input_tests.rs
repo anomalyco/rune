@@ -964,3 +964,33 @@ fn paragraph_navigation_platform_semantics_selection_multi_caret_and_secure() {
     sec.key_in_on(&key(Key::Up, opt_s), None, KeyPlatform::Mac); assert_eq!((sec.anchor, sec.focus), (0, sec.text.len()));
     sec.key_in_on(&key(Key::Down, ctrl_cmd), None, KeyPlatform::Linux); assert_eq!((sec.anchor, sec.focus), (sec.text.len(), sec.text.len()));
 }
+
+#[test]
+fn can_outdent_list_and_shift_tab_at_depth_zero() {
+    let shift_tab = key(Key::Tab, Mods { shift: true, ..Mods::default() });
+    let mut e = TextEdit::new("plain");
+    assert!(!e.can_outdent_list());
+    e.key(&plain(Key::Tab), None);
+    e.key(&shift_tab, None);
+    assert_eq!(e.text.as_str(), "plain");
+    let mut code = TextEdit::from_parts("let x = 1;", vec![], vec![Block::Code]).rich();
+    assert!(!code.can_outdent_list());
+    code.key(&shift_tab, None);
+    assert_eq!(code.text.as_str(), "let x = 1;");
+    let mut list = TextEdit::from_parts("a\nb", vec![], vec![Block::Bullet(0), Block::Bullet(1)]).rich();
+    list.set_caret(1);
+    assert!(!list.can_outdent_list());
+    list.set_selection(0, 2); // trailing '\n' stays on line 0
+    assert!(!list.can_outdent_list());
+    let rev = list.content_revision();
+    list.key(&shift_tab, None);
+    assert_eq!(list.blocks(), &[Block::Bullet(0), Block::Bullet(1)]);
+    assert_eq!(list.content_revision(), rev);
+    list.set_selection(0, list.text.len());
+    assert!(list.can_outdent_list());
+    list.key(&shift_tab, None);
+    assert_eq!(list.blocks(), &[Block::Bullet(0), Block::Bullet(0)]);
+    assert!(!list.can_outdent_list());
+    list.undo();
+    assert_eq!(list.blocks(), &[Block::Bullet(0), Block::Bullet(1)]);
+}
