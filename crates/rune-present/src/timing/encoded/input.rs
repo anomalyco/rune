@@ -72,10 +72,18 @@ impl InputLatency {
         };
     }
 
-    /// Drops stale pending/latched input when a frame is skipped.
+    /// Drops stale pending/latched input when a frame is skipped, returning `true` iff any
+    /// pending, latched, or post-latch input timestamp was cleared.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn on_skipped(&mut self) {
+    pub(super) fn on_skipped(&mut self) -> bool {
+        let retired = matches!(
+            self.state,
+            InputState::Pending(_)
+                | InputState::Latched { .. }
+                | InputState::LatchedNone { next: Some(_) }
+        );
         self.state = InputState::Idle;
+        retired
     }
 
     pub(super) fn clear(&mut self) {

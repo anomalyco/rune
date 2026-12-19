@@ -606,3 +606,100 @@ fn merge_sampled_surfaces_accumulates_deduplicated_shutter_subframes() {
     assert_eq!(entries[s0 as usize].sampled_surfaces(), &[a, b, c]);
     assert_eq!(entries[s1 as usize].sampled_surfaces(), &[c]);
 }
+
+#[test]
+fn skipped_frames_report_retired_input_and_isolate_buffered_worker_skips() {
+    let (log, hook) = logging();
+    let mut reports = FrameReports::new(Some(hook), Some("main"));
+    let t0 = crate::time::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+
+    // 1. Timeout with no input (`Idle` and `LatchedNone { next: None }`) -> `false`.
+    reports.skipped(FrameSkip::Timeout);
+    reports.latch_input();
+    reports.skipped(FrameSkip::Timeout);
+
+    // 2. Pre-latch input (`Pending`) -> `Timeout` clears it and reports `true`; repeat is `false`.
+    reports.note_input_dispatch(ms(10));
+    reports.skipped(FrameSkip::Timeout);
+    reports.skipped(FrameSkip::Timeout);
+    reports.latch_input();
+    reports.drawn(Some(ms(28)), None, ms(26), 1.0);
+
+    // 3. Latched + post-latch input coalesced into one retired-input skip (`true`); both cleared.
+    reports.note_input_dispatch(ms(40));
+    reports.latch_input();
+    reports.note_input_dispatch(ms(46));
+    reports.skipped(FrameSkip::Timeout);
+    reports.latch_input();
+    reports.drawn(Some(ms(60)), None, ms(58), 1.0);
+
+    // 4. Latched-only (`Latched { next: None }`) and idle-latched post-latch (`LatchedNone { Some }`).
+    reports.note_input_dispatch(ms(70));
+    reports.latch_input();
+    reports.skipped(FrameSkip::Timeout);
+    reports.latch_input();
+    reports.note_input_dispatch(ms(80));
+    reports.skipped(FrameSkip::Timeout);
+    reports.latch_input();
+    reports.drawn(Some(ms(95)), None, ms(93), 1.0);
+
+    // 5. `Covered` and `Surface` also clear and report `true`; `Unchanged` reports `false`.
+    reports.note_input_dispatch(ms(100));
+    reports.skipped(FrameSkip::Covered);
+    reports.latch_input();
+    reports.drawn(Some(ms(30_100)), None, ms(30_100), 0.5);
+    reports.note_input_dispatch(ms(30_200));
+    reports.skipped(FrameSkip::Surface);
+    reports.skipped(FrameSkip::Surface);
+    reports.note_input_dispatch(ms(30_300));
+    reports.latch_input();
+    reports.unchanged(None);
+
+    // 6. Buffered worker timeout reports `false` without disturbing pending UI input; draw measures it.
+    reports.note_input_dispatch(ms(30_400));
+    reports.skipped_buffered(
+        FrameSkip::Timeout,
+        ms(30_405),
+        crate::frame::stage::FrameExecPath::SkippedTimeout,
+    );
+    reports.latch_input();
+    reports.drawn(Some(ms(30_414)), None, ms(30_412), 1.0);
+
+    // 7. Subsequent new dispatch after a timeout-retired skip measures normally.
+    reports.note_input_dispatch(ms(30_500));
+    reports.skipped(FrameSkip::Timeout);
+    reports.note_input_dispatch(ms(30_520));
+    reports.latch_input();
+    reports.drawn(Some(ms(30_531)), None, ms(30_529), 1.0);
+
+    let got: Vec<_> = log
+        .borrow()
+        .iter()
+        .map(|f| (f.outcome(), f.skipped(), f.retired_input(), f.input_to_frame()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), false, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), false, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), true, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), false, None),
+            (FrameOutcome::Drawn, None, false, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), true, None),
+            (FrameOutcome::Drawn, None, false, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), true, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), true, None),
+            (FrameOutcome::Drawn, None, false, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Covered), true, None),
+            (FrameOutcome::Drawn, None, false, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Surface), true, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Surface), false, None),
+            (FrameOutcome::Unchanged, None, false, None),
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), false, None),
+            (FrameOutcome::Drawn, None, false, Some(Duration::from_millis(14))),
+            (FrameOutcome::Skipped, Some(FrameSkip::Timeout), true, None),
+            (FrameOutcome::Drawn, None, false, Some(Duration::from_millis(11))),
+        ],
+    );
+}
