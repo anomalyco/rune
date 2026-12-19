@@ -578,3 +578,101 @@ fn overlay_opacity_ramp_materializes_and_clears_hit_and_occluder() {
     assert!(!rt.core().hit.hits.iter().any(|&(id, _)| id == press_id), "hit must vanish at 0.0");
     assert!(rt.core().paint.present.as_deref().unwrap().contents[0].overlay_occluders.is_empty(), "occluder must vanish at 0.0");
 }
+
+#[test]
+fn close_ineligible_memo_for_auto_matches_env_and_digest_across_unrelated_commits() {
+    use super::virtual_window::auto_retained_layer_id;
+    use crate::present::{FallbackReason, LayerTraits};
+
+    #[derive(Clone)]
+    struct State {
+        sibling_tick: u64,
+        inner_rev: u64,
+        wrap_opacity: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let vp = crate::memo("auto-memo-vp", s.inner_rev, || {
+            col()
+                .key("auto-vp")
+                .size(200.0, 140.0)
+                .fill(BOX_BG)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(el().w_full().h(600.0).fill(BOX_BG))
+        });
+        let mut wrap = el().key("auto-wrap").absolute(16.0, 36.0).size(200.0, 140.0).child(vp);
+        if (s.wrap_opacity - 1.0).abs() > 1e-4 {
+            wrap = wrap.opacity(s.wrap_opacity);
+        }
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                el().key("auto-sib")
+                    .absolute(16.0, 4.0)
+                    .size(200.0, 24.0)
+                    .child(text(format!("tick {}", s.sibling_tick)).color(Color::WHITE)),
+            )
+            .child(wrap)
+    }
+
+    let mut rt = Runtime::new(
+        State { sibling_tick: 0, inner_rev: 0, wrap_opacity: 1.0 },
+        view,
+        (260.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let find_vp = |rt: &Runtime<State>| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("auto-vp"))
+            .expect("auto-vp")
+    };
+    let vp_idx = find_vp(&rt);
+    let auto_id = auto_retained_layer_id(rt.core().tree.nodes[vp_idx].id);
+    let traits = LayerTraits::SUPPORTED_2D.with_non_rectangular_clip();
+    let env = rt.core().close_ineligible_memo_env(vp_idx);
+    let digest = rt.core().close_ineligible_memo_digest(vp_idx);
+    rt.core_mut().record_close_ineligible_memo(
+        auto_id,
+        [0.0, 0.0],
+        [200.0, 140.0],
+        traits,
+        FallbackReason::NonRectangularClip,
+    );
+    rt.core().record_close_memo_digest(auto_id, env, digest);
+    assert_eq!(
+        rt.core().close_ineligible_memo_for_auto(vp_idx),
+        Some((traits, FallbackReason::NonRectangularClip))
+    );
+
+    // Same-`nodes_gen` environment change (e.g. DPI scale) invalidates immediately.
+    rt.core_mut().env.scale = 2.0;
+    assert_eq!(rt.core().close_ineligible_memo_for_auto(vp_idx), None);
+    rt.core_mut().env.scale = 1.0;
+
+    // Unrelated sibling commit bumps `nodes_gen` without invalidating the auto-pose memo.
+    let ng0 = rt.core().tree.nodes_gen();
+    rt.update(|s, _| s.sibling_tick += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_ne!(rt.core().tree.nodes_gen(), ng0);
+    let vp_idx = find_vp(&rt);
+    assert_eq!(
+        rt.core().close_ineligible_memo_for_auto(vp_idx),
+        Some((traits, FallbackReason::NonRectangularClip))
+    );
+
+    // Ancestor visual change invalidates via env; inner subtree change invalidates via digest.
+    rt.update(|s, _| s.wrap_opacity = 0.6);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().close_ineligible_memo_for_auto(find_vp(&rt)), None);
+
+    rt.update(|s, _| {
+        s.wrap_opacity = 1.0;
+        s.inner_rev += 1;
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().close_ineligible_memo_for_auto(find_vp(&rt)), None);
+}

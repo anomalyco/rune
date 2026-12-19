@@ -7,6 +7,7 @@ use rune_motion::{NodeId, Vec2};
 use rune_present::PoseDirtySubreason;
 
 use super::fallback::apply_composite_shifts;
+use super::stick_bottom_blocks_pose_at;
 use super::virtual_window::coverage_allows_refill_arm;
 use crate::present::{
     PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge, PresentRect, PropertyUpdate,
@@ -294,13 +295,8 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
             let Some(st) = self.scroll.scrolls.get(&n.id) else {
                 return false;
             };
-            let eval_y = target_y.unwrap_or(st.offset);
             if st.laid().is_some()
-                || (sc.stick_bottom
-                    && (st.pinned()
-                        || st.slack.height() != 0.0
-                        || st.slack.moving()
-                        || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+                || (sc.stick_bottom && stick_bottom_blocks_pose_at(st, target_y))
             {
                 return false;
             }

@@ -675,6 +675,9 @@ fn detect_subtree_traits_evaluates_stick_bottom_against_active_wheel_target() {
             break;
         }
     }
+    // Advance past `WheelLock`'s `RUN_IDLE` (0.5 s) so the unphased precise scroll does not
+    // coerce the following notched event back into a precise jump (`DeltaKind::Precise`).
+    let _ = rt.frame(0.6);
     assert!(!rt.core().detect_subtree_traits(root_idx, args).1);
     rt.core_mut().scroll.scrolls.get_mut(&root_id).unwrap().max = f64::NAN;
     assert!(

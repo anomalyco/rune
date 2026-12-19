@@ -7,7 +7,7 @@ use rune_motion::NodeId;
 
 use crate::present::LayerTraits;
 use crate::runtime::RuntimeCore;
-use crate::runtime::paint::retained::RetainedOpenArgs;
+use crate::runtime::paint::retained::{RetainedOpenArgs, stick_bottom_blocks_pose};
 use crate::runtime::paint::retained::virtual_window::{
     has_blocking_viewport_root_observer, has_non_visible_rows_observer,
 };
@@ -174,15 +174,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
             if j == root_idx
                 && let Some(sc) = node.scroll
                 && self.scroll.scrolls.get(&node.id).is_none_or(|st| {
-                    let wheel = st.mode.wheel();
-                    let eval_y = wheel.map_or(st.offset, |c| c.target());
-                    st.laid().is_some()
-                        || (sc.stick_bottom
-                            && (st.pinned()
-                                || st.slack.height() != 0.0
-                                || st.slack.moving()
-                                || wheel.is_some_and(|c| c.ends_at_end() || !c.target().is_finite())
-                                || !(eval_y < st.max - crate::runtime::scroll::bottom::AT_BOTTOM)))
+                    st.laid().is_some() || (sc.stick_bottom && stick_bottom_blocks_pose(st))
                 })
             {
                 pose_blocked = true;
