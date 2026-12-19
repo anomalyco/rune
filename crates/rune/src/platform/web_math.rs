@@ -36,7 +36,8 @@ pub(crate) use startup::{
     CONFIGURE_MAX_FAILURES, CONFIGURE_RETRY_BASE, GPU_START_QUIET, GPU_START_QUIET_LIMIT,
     GpuStartPhase, GpuStartup, GpuStartupEffect, GpuStartupEvent, SurfaceHealth,
     SurfaceHealthEffect, SurfaceHealthEvent, WebResizeSurfaceAction, WebStartupWake,
-    gpu_reveal_needs_redraw, initial_web_suspended, needs_ready_yield, plan_web_surface_resize,
+    gpu_reveal_needs_redraw, gpu_reveal_needs_redraw_for, initial_web_suspended, needs_ready_yield,
+    plan_web_surface_resize,
     should_report_surface_loss, should_unconfigure_web_surface, web_startup_wake,
     web_surface_covered,
 };

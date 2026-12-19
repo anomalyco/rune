@@ -907,7 +907,21 @@ export async function fetchBytes(
     const abortPromise = new Promise((_, reject) => {
         abortReject = reject;
     });
-    abortPromise.catch(() => {});
+    const abortSettled = abortPromise.catch(() => {});
+
+    // Avoid hanging on a stuck ReadableStream/body cancel after timeout or external abort.
+    const settleCancel = (cancel) => {
+        let pending;
+        try {
+            pending = cancel();
+        } catch {
+            return Promise.resolve();
+        }
+        const wrapped = Promise.resolve(pending);
+        wrapped.catch(() => {});
+        if (aborted) return Promise.resolve();
+        return Promise.race([wrapped, abortSettled]);
+    };
 
     const triggerAbort = (reason) => {
         if (aborted) return;
@@ -915,7 +929,7 @@ export async function fetchBytes(
         const reader = activeReader;
         activeReader = null;
         if (reader) {
-            try { reader.cancel(reason).catch(() => {}); } catch {}
+            try { Promise.resolve(reader.cancel(reason)).catch(() => {}); } catch {}
         }
         if (controller && !controller.signal.aborted) {
             controller.abort(reason);
@@ -951,14 +965,14 @@ export async function fetchBytes(
         }, () => {});
         const response = await raceAbort(fetchPromise);
         if (!response.ok) {
-            await cancelFetchBody(response.body);
+            await settleCancel(() => cancelFetchBody(response.body));
             throw new Error(`HTTP ${response.status}`);
         }
         const declared = parseFetchContentLength(response.headers);
         if (declared !== null && declared > cap) {
             const err = fetchSizeLimitError(cap);
-            await cancelFetchBody(response.body);
             if (controller && !controller.signal.aborted) controller.abort(err);
+            await settleCancel(() => cancelFetchBody(response.body));
             throw err;
         }
         if (response.body && typeof response.body.getReader === 'function') {
@@ -990,9 +1004,10 @@ export async function fetchBytes(
                     total += chunk.byteLength;
                 }
             } finally {
-                if (activeReader === reader) activeReader = null;
-                if (!completed) {
-                    try { await reader.cancel(); } catch {}
+                const wasActive = activeReader === reader;
+                if (wasActive) activeReader = null;
+                if (!completed && wasActive) {
+                    await settleCancel(() => reader.cancel());
                 }
                 try { reader.releaseLock(); } catch {}
             }

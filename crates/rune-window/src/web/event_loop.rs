@@ -495,14 +495,10 @@ impl RunnerCore {
             let (core, weak_canvas) = (weak_core.clone(), weak_canvas.clone());
             move |intersecting| {
                 let Some(core) = core.upgrade() else { return };
-                let fire = weak_canvas.upgrade().is_some_and(|canvas| {
-                    let prev = canvas.borrow_mut().is_intersecting.replace(intersecting);
-                    is_visible(&core.document) && (prev != Some(intersecting) || (!intersecting && prev.is_none()))
-                });
-                if fire {
-                    core.push_event(QueuedEvent::Window {
-                        window_id, event: WindowEvent::Occluded(!intersecting),
-                    });
+                if let Some(occluded) = weak_canvas.upgrade().and_then(|canvas| {
+                    canvas.borrow_mut().occlusion.on_intersection(intersecting, is_visible(&core.document))
+                }) {
+                    core.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(occluded) });
                 }
             }
         });
@@ -545,15 +541,10 @@ impl RunnerCore {
                     let visible = is_visible(&core.document);
                     for (window_id, weak) in canvases {
                         let Some(canvas) = weak.upgrade() else { continue };
-                        let fire = matches!(
-                            (visible, canvas.borrow().is_intersecting),
-                            (false, Some(true) | None) | (true, Some(true))
-                        );
+                        let occluded = canvas.borrow_mut().occlusion.on_visibility(visible);
                         drop(canvas);
-                        if fire {
-                            core.push_event(QueuedEvent::Window {
-                                window_id, event: WindowEvent::Occluded(!visible),
-                            });
+                        if let Some(occluded) = occluded {
+                            core.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(occluded) });
                         }
                     }
                 }

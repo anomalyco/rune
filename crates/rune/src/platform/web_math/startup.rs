@@ -338,6 +338,20 @@ pub(crate) const fn gpu_reveal_needs_redraw(
     base_reveal_redraw || (!hidden && !suspended && surface_unconfigured)
 }
 
+/// Like [`gpu_reveal_needs_redraw`], and also requires a redraw on reveal when Frame 0 has not yet
+/// presented (`!presented`, for example when a skipped redraw while occluded cleared `dirty` on an
+/// already-configured `Draw::Gpu` surface).
+#[inline]
+pub(crate) const fn gpu_reveal_needs_redraw_for(
+    base_reveal_redraw: bool,
+    surface_unconfigured: bool,
+    presented: bool,
+    hidden: bool,
+    suspended: bool,
+) -> bool {
+    gpu_reveal_needs_redraw(base_reveal_redraw, surface_unconfigured || !presented, hidden, suspended)
+}
+
 /// Action `resize_surface` should take for a GPU-backed web canvas on a non-zero resize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebResizeSurfaceAction {

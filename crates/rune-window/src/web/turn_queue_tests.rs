@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use super::enter_web_external_turn;
 use super::web_turn_queue::{
-    TurnQueue, dedup_focus_change, external_turn_depth, register_external_turn_wake_hook,
-    should_defer_sync_wake,
+    TurnQueue, WebOcclusionState, dedup_focus_change, external_turn_depth,
+    register_external_turn_wake_hook, should_defer_sync_wake,
 };
 
 type MicrotaskQueue = RefCell<VecDeque<Box<dyn FnOnce()>>>;
@@ -497,4 +497,40 @@ fn panic_unwind_resets_depth_skips_wakes_and_allows_subsequent_turn() {
     assert_eq!(runner.pending_microtasks(), 1);
     runner.flush_microtasks();
     assert_eq!(runner.log(), ["Ping(1)", "Ping(2)", "Wake(App)"]);
+}
+
+#[test]
+fn web_occlusion_state_balances_unknown_visibility_and_preserves_offscreen() {
+    // Hide then reveal before IntersectionObserver fires: emits Occluded(true) then Occluded(false).
+    let mut s = WebOcclusionState::default();
+    assert_eq!(s.on_visibility(false), Some(true));
+    assert_eq!(s.on_visibility(false), None);
+    assert_eq!(s.on_visibility(true), Some(false));
+    assert_eq!(s.on_visibility(true), None);
+    // Subsequent onscreen intersection does not duplicate Occluded(false); offscreen flips to true.
+    assert_eq!(s.on_intersection(true, true), None);
+    assert_eq!(s.on_intersection(false, true), Some(true));
+
+    // Reveal without a prior emitted Occluded(true) while intersection is unknown stays silent.
+    let mut fresh = WebOcclusionState::default();
+    assert_eq!(fresh.on_visibility(true), None);
+
+    // Confirmed offscreen canvas stays occluded across tab hide/reveal until it intersects.
+    let mut offscreen = WebOcclusionState::default();
+    assert_eq!(offscreen.on_intersection(false, true), Some(true));
+    assert_eq!(offscreen.on_visibility(false), None);
+    assert_eq!(offscreen.on_visibility(true), None);
+    assert_eq!(offscreen.on_intersection(true, true), Some(false));
+
+    // Intersection recorded while hidden is respected on subsequent visibility reveal.
+    let mut hidden_off = WebOcclusionState::default();
+    assert_eq!(hidden_off.on_visibility(false), Some(true));
+    assert_eq!(hidden_off.on_intersection(false, false), None);
+    assert_eq!(hidden_off.on_visibility(true), None);
+
+    let mut hidden_on = WebOcclusionState::default();
+    assert_eq!(hidden_on.on_intersection(true, false), None);
+    assert_eq!(hidden_on.on_visibility(true), Some(false));
+    assert_eq!(hidden_on.on_visibility(false), Some(true));
+    assert_eq!(hidden_on.on_visibility(true), Some(false));
 }

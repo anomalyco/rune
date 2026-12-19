@@ -229,9 +229,9 @@ impl Browser {
         self.apply_handover_effects(effects);
     }
 
-    /// The initial empty-queue WebGL2 barrier exhausted `FINISH_LIMIT` of active animation-frame
-    /// polling without resolving. Ignores stale wakes from a superseded device, already-completed
-    /// barriers, or a lost device (handled by `lost_device`).
+    /// The initial empty-queue WebGPU or WebGL2 barrier exhausted `FINISH_LIMIT` without resolving.
+    /// Ignores stale wakes from a superseded device, already-completed barriers, or a lost device
+    /// (handled by `lost_device`).
     pub(super) fn on_handover_built_timeout(&mut self, device_key: u64) {
         let should_timeout = {
             let running = self.running.borrow();

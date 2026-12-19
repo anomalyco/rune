@@ -1,8 +1,8 @@
 //! Hand-over pixel drift readback, GPU queue completion barriers, and WebGL2 `requestAnimationFrame`
 //! sync polling.
 
-use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
-use wasm_bindgen::JsCast;
+use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}, time::Duration};
+use wasm_bindgen::{JsCast, closure::Closure};
 use rune_window::event_loop::EventLoopProxy;
 use crate::time::Instant;
 use super::{Wake, gpu::GpuSide};
@@ -76,10 +76,108 @@ pub(super) fn drift_wanted() -> bool {
     js_sys::Reflect::get(&js_sys::global(), &"__runeDrift".into()).is_ok_and(|v| js_sys::Array::is_array(&v))
 }
 
+type TimeoutCleanup = RefCell<Option<super::panic_hook::CleanupGuard>>;
+
+fn cancel_timeout_slot(window: &web_sys::Window, handle: &Cell<Option<i32>>, cleanup: &TimeoutCleanup) {
+    if let Some(id) = handle.take() {
+        window.clear_timeout_with_handle(id);
+    }
+    if let Ok(mut slot) = cleanup.try_borrow_mut() {
+        let _ = slot.take();
+    }
+}
+
+struct BarrierTimeoutCancel {
+    window: web_sys::Window,
+    handle: Rc<Cell<Option<i32>>>,
+    cleanup: Rc<TimeoutCleanup>,
+}
+
+impl BarrierTimeoutCancel {
+    fn cancel(&self) {
+        cancel_timeout_slot(&self.window, &self.handle, &self.cleanup);
+    }
+}
+
+/// One-shot WebGPU barrier timeout cancelled when the barrier resolves, drops, or panics.
+struct BarrierTimeout {
+    window: web_sys::Window,
+    handle: Rc<Cell<Option<i32>>>,
+    cleanup: Rc<TimeoutCleanup>,
+    _closure: Closure<dyn FnMut()>,
+}
+
+impl BarrierTimeout {
+    fn arm(
+        done: &Rc<Cell<bool>>,
+        timeout: Duration,
+        proxy: EventLoopProxy<Wake>,
+        wake: Wake,
+    ) -> Option<Self> {
+        if super::panic_hook::is_panicked() {
+            return None;
+        }
+        let window = web_sys::window()?;
+        let handle = Rc::new(Cell::new(None::<i32>));
+        let cleanup: Rc<TimeoutCleanup> = Rc::default();
+        let weak_done: Weak<Cell<bool>> = Rc::downgrade(done);
+        let cb_handle = Rc::clone(&handle);
+        let cb_cleanup = Rc::clone(&cleanup);
+        let mut pending = Some((proxy, wake));
+        let closure = Closure::<dyn FnMut()>::new(move || {
+            cb_handle.set(None);
+            if let Ok(mut slot) = cb_cleanup.try_borrow_mut() {
+                let _ = slot.take();
+            }
+            if super::panic_hook::is_panicked() {
+                return;
+            }
+            // Leave `done` false so `on_handover_built_timeout` sees the barrier still pending
+            // (and still ignores this wake if `on_submitted_work_done` races ahead before dispatch).
+            if weak_done.upgrade().is_some_and(|flag| !flag.get())
+                && let Some((proxy, wake)) = pending.take()
+            {
+                proxy.send_event(wake).ok();
+            }
+        });
+        let delay_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let Ok(timer_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            closure.as_ref().unchecked_ref(),
+            delay_ms,
+        ) else {
+            return None;
+        };
+        handle.set(Some(timer_id));
+        let cleanup_win = window.clone();
+        let cleanup_handle = Rc::clone(&handle);
+        *cleanup.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
+            if let Some(id) = cleanup_handle.take() {
+                cleanup_win.clear_timeout_with_handle(id);
+            }
+        }));
+        Some(Self { window, handle, cleanup, _closure: closure })
+    }
+
+    fn cancel_handle(&self) -> BarrierTimeoutCancel {
+        BarrierTimeoutCancel {
+            window: self.window.clone(),
+            handle: Rc::clone(&self.handle),
+            cleanup: Rc::clone(&self.cleanup),
+        }
+    }
+}
+
+impl Drop for BarrierTimeout {
+    fn drop(&mut self) {
+        cancel_timeout_slot(&self.window, &self.handle, &self.cleanup);
+    }
+}
+
 /// Keeps an active `on_submitted_work_done` callback barrier alive. Dropping it cancels any
-/// further WebGL2 rAF polling for that barrier and suppresses stale wake delivery.
+/// pending WebGL2 rAF polling or WebGPU timeout timer and suppresses stale wake delivery.
 pub(super) struct DoneBarrier {
     done: Rc<Cell<bool>>,
+    _timeout: Option<BarrierTimeout>,
 }
 
 impl DoneBarrier {
@@ -91,7 +189,7 @@ impl DoneBarrier {
 impl Drop for DoneBarrier {
     fn drop(&mut self) {
         // The queue callback retains its own `Rc` clone until it runs or the device drops, so
-        // flip the shared flag here to cancel any pending `poll_until_done` animation frame.
+        // flip the shared flag here before `_timeout` drops to cancel pending polling/timers.
         self.done.set(true);
     }
 }
@@ -104,8 +202,9 @@ pub(super) fn when_done(side: &GpuSide, proxy: &EventLoopProxy<Wake>, event: Wak
     when_done_with_timeout(side, proxy, event, None)
 }
 
-/// Like [`when_done`], and sends `timeout` on `proxy` if WebGL2 polling exhausts `FINISH_LIMIT`
-/// of active animation-frame polling without the barrier resolving.
+/// Like [`when_done`], and sends `timeout` on `proxy` if the barrier does not resolve within
+/// `FINISH_LIMIT` (active animation-frame polling on WebGL2, or a cancellable browser timer on
+/// WebGPU).
 pub(super) fn when_done_or_timeout(
     side: &GpuSide,
     proxy: &EventLoopProxy<Wake>,
@@ -121,18 +220,34 @@ fn when_done_with_timeout(
     event: Wake,
     on_timeout: Option<(EventLoopProxy<Wake>, Wake)>,
 ) -> DoneBarrier {
+    use super::web_math::handover_machine::{BarrierWaitKind, barrier_wait_kind};
     let done = Rc::new(Cell::new(false));
-    let set = PageOnly((done.clone(), proxy.clone()));
+    let wait_kind = barrier_wait_kind(side.backend, on_timeout.is_some());
+    let (timeout, poll_timeout) = match wait_kind {
+        BarrierWaitKind::Timer => (
+            on_timeout.and_then(|(timeout_proxy, wake)| {
+                BarrierTimeout::arm(&done, FINISH_LIMIT, timeout_proxy, wake)
+            }),
+            None,
+        ),
+        BarrierWaitKind::DevicePoll => (None, on_timeout),
+        BarrierWaitKind::None => (None, None),
+    };
+    let cancel = timeout.as_ref().map(BarrierTimeout::cancel_handle);
+    let set = PageOnly((done.clone(), proxy.clone(), cancel));
     side.gpu.queue.on_submitted_work_done(move || {
-        let PageOnly((done, proxy)) = &set;
+        let PageOnly((done, proxy, cancel)) = &set;
         if !done.replace(true) {
+            if let Some(cancel) = cancel {
+                cancel.cancel();
+            }
             proxy.send_event(event).ok();
         }
     });
-    if super::web_math::needs_device_poll(side.backend) {
-        poll_until_done(side.gpu.device.clone(), &done, FINISH_LIMIT, on_timeout);
+    if wait_kind == BarrierWaitKind::DevicePoll {
+        poll_until_done(side.gpu.device.clone(), &done, FINISH_LIMIT, poll_timeout);
     }
-    DoneBarrier { done }
+    DoneBarrier { done, _timeout: timeout }
 }
 
 /// Drives `wgpu-core` callbacks on WebGL2 from `requestAnimationFrame` turns (WebGL2 sync

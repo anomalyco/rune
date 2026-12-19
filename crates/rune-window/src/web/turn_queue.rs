@@ -123,6 +123,52 @@ pub(crate) fn dedup_focus_change(has_focus: &Cell<bool>, next: bool) -> bool {
     has_focus.replace(next) != next
 }
 
+/// Tracks `IntersectionObserver` overlap and the last emitted `WindowEvent::Occluded` edge for
+/// one web canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WebOcclusionState {
+    is_intersecting: Option<bool>,
+    emitted_occluded: Option<bool>,
+}
+
+impl WebOcclusionState {
+    #[inline]
+    fn emit(&mut self, occluded: bool) -> Option<bool> {
+        if self.emitted_occluded == Some(occluded) {
+            None
+        } else {
+            self.emitted_occluded = Some(occluded);
+            Some(occluded)
+        }
+    }
+
+    /// Records an `IntersectionObserver` callback and returns any `Occluded(bool)` edge to emit.
+    #[inline]
+    pub(crate) fn on_intersection(&mut self, intersecting: bool, doc_visible: bool) -> Option<bool> {
+        let prev = self.is_intersecting.replace(intersecting);
+        if doc_visible && (prev != Some(intersecting) || (!intersecting && prev.is_none())) {
+            self.emit(!intersecting)
+        } else {
+            None
+        }
+    }
+
+    /// Records a `visibilitychange` update and returns any `Occluded(bool)` edge to emit.
+    ///
+    /// Balances hiding on `(visible = false, is_intersecting = None)` by emitting
+    /// `Occluded(false)` on `(visible = true, is_intersecting = None)` only when the last emitted
+    /// edge was `Occluded(true)`, while keeping confirmed offscreen canvases
+    /// (`is_intersecting == Some(false)`) occluded.
+    #[inline]
+    pub(crate) fn on_visibility(&mut self, visible: bool) -> Option<bool> {
+        let fire = matches!(
+            (visible, self.is_intersecting),
+            (false, Some(true) | None) | (true, Some(true))
+        ) || (visible && self.is_intersecting.is_none() && self.emitted_occluded == Some(true));
+        if fire { self.emit(!visible) } else { None }
+    }
+}
+
 /// Returns the current nesting depth of active [`ExternalTurnGuard`] scopes on this thread.
 #[inline]
 pub(crate) fn external_turn_depth() -> u32 {
