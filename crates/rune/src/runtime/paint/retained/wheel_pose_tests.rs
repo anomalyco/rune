@@ -190,8 +190,7 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
             .notch(true),
     );
     if rt.core().can_pose_only_frame().is_ok() {
-        // Bezier `WheelCurve::Chromium` consumes its fresh frame with zero displacement before
-        // stepping on the next tick; advance past that fresh tick so preflight observes motion.
+        // Advance once if the first fresh step still stays inside painted coverage.
         let _ = rt.present_step_pose_headless([240, 190]).unwrap();
     }
     let preflight = rt.core().can_pose_only_frame();

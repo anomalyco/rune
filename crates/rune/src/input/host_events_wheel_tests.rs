@@ -115,13 +115,14 @@ fn fractional_macos_line_delta_eases_and_respects_reduced_motion_glide_toggle_an
     // First fractional notch: -0.3 lines * 40 pt = -12 pt -> target y = 12.0.
     send_wheel_for_platform(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -0.3), GesturePhase::Moved, 1.0, true, false);
     assert!(rt.frame(DT), "first frame after macOS fractional notch must schedule easing");
-    assert_eq!(scroll_offset(&rt, "board").0, 0.0, "ease starts from rest on its first frame");
+    let first = scroll_offset(&rt, "board").0;
+    assert!(first > 0.0 && first < 12.0, "ease must advance on its first frame, got {first}");
 
     // Stack an accelerated multi-line notch mid-ease: -3.5 lines * 40 pt = -140 pt -> target y = 152.0.
     send_wheel_for_platform(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -3.5), GesturePhase::Moved, 1.0, true, false);
     assert!(rt.frame(DT), "second frame must still be easing");
     let mid = scroll_offset(&rt, "board").0;
-    assert!(mid > 0.0 && mid < 152.0, "expected intermediate eased offset in (0, 152), got {mid}");
+    assert!(mid > first && mid < 152.0, "expected intermediate eased offset in ({first}, 152), got {mid}");
 
     let mut settled = false;
     for _ in 0..30 {
@@ -228,13 +229,14 @@ fn macos_host_wheel_path_eases_fractional_lines_and_keeps_trackpad_pixel_deltas_
     // Real winit -> host_events::wheel path with fractional macOS LineDelta (-0.3 * 40 = -12 pt).
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -0.3), GesturePhase::Moved, 2.0, ModifiersState::empty());
     assert!(rt.frame(DT), "real macOS wheel() must ease fractional LineDelta");
-    assert_eq!(scroll_offset(&rt, "board").0, 0.0);
+    let first = scroll_offset(&rt, "board").0;
+    assert!(first > 0.0 && first < 12.0, "ease must advance on its first frame, got {first}");
 
     // Second accelerated LineDelta (-3.5 * 40 = -140 pt -> total 152 pt).
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -3.5), GesturePhase::Moved, 2.0, ModifiersState::empty());
     assert!(rt.frame(DT));
     let mid = scroll_offset(&rt, "board").0;
-    assert!(mid > 0.0 && mid < 152.0, "expected intermediate eased offset in (0, 152), got {mid}");
+    assert!(mid > first && mid < 152.0, "expected intermediate eased offset in ({first}, 152), got {mid}");
 
     let mut settled = false;
     for _ in 0..30 {
@@ -274,10 +276,11 @@ fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_dire
     let (redraw, used) = send_web(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -3.0), false);
     assert!(redraw && used == Some(true));
     assert!(rt.frame(DT), "Firefox 3-line detent must schedule WheelCurve easing");
-    assert_eq!(scroll_offset(&rt, "board").0, 0.0, "ease begins from rest on its first frame");
+    let first = scroll_offset(&rt, "board").0;
+    assert!(first > 0.0 && first < 120.0, "ease must advance on its first frame, got {first}");
     assert!(rt.frame(DT));
     let mid = scroll_offset(&rt, "board").0;
-    assert!(mid > 0.0 && mid < 120.0, "expected intermediate eased offset in (0, 120), got {mid}");
+    assert!(mid > first && mid < 120.0, "expected intermediate eased offset in ({first}, 120), got {mid}");
 
     // Stacking a second 3-line detent mid-ease smoothly retargets to 240 pt.
     let (redraw, _) = send_web(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -3.0), false);

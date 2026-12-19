@@ -158,10 +158,11 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
         phase: GesturePhase::Moved, cancelled: false, precise: false, notch, pinch: true,
     });
     assert!(rt.frame(DT), "first frame after notch starts glide");
-    assert_eq!(scroll_offset(&rt, "list").0, 0.0, "Chromium curve begins from rest on frame 0");
+    let first = scroll_offset(&rt, "list").0;
+    assert!(first > 0.0 && first < 120.0, "Chromium curve moves on frame 0: {first}");
     assert!(rt.frame(DT), "second frame steps mid-glide");
     let mid = scroll_offset(&rt, "list").0;
-    assert!(mid > 0.0 && mid < 120.0, "notch must glide instead of jumping in one frame: {mid}");
+    assert!(mid > first && mid < 120.0, "notch must glide instead of jumping in one frame: {mid}");
     settle(&mut rt, 30);
     assert!((scroll_offset(&rt, "list").0 - 120.0).abs() < 1e-3);
 
