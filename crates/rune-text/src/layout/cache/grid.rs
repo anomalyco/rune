@@ -37,10 +37,9 @@ pub(crate) struct GridLayoutCache {
 
 impl GridLayoutCache {
     pub(crate) fn with_tracker(tracker: LayoutTrackerHandle) -> Self {
-        Self {
-            inner: Cache::with_tracker(tracker),
-            clock: 0,
-        }
+        let mut inner = Cache::with_tracker(tracker);
+        inner.disable_prob_ring();
+        Self { inner, clock: 0 }
     }
 
     #[inline]

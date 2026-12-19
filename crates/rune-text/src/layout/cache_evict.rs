@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Shaped-layout cache stale SLRU eviction budgets and ghost ring.
 
+use super::prob_ring::ProbRing;
 use super::{Cache, CacheValue, Entry};
 
 
@@ -345,28 +346,57 @@ impl SlruPlan {
     }
 }
 
-#[derive(Default)]
 struct ProbTracker {
     has: bool,
     oldest: u32,
     bytes: u64,
+    ring: Option<Box<ProbRing>>,
+    rebuild_ring: bool,
+    ring_overflow: bool,
 }
 
 impl ProbTracker {
     #[inline]
-    fn record<T>(&mut self, e: &Entry<T>, g: u32) {
+    fn for_cache<T>(cache: &Cache<T>) -> Self {
+        Self {
+            has: false,
+            oldest: 0,
+            bytes: 0,
+            ring: None,
+            rebuild_ring: cache.should_rebuild_prob_ring(),
+            ring_overflow: false,
+        }
+    }
+
+    #[inline]
+    fn record<T>(&mut self, key: u64, e: &Entry<T>, g: u32) {
         if !e.is_promoted() {
-            if !self.has || g.wrapping_sub(e.used) > g.wrapping_sub(self.oldest) {
+            let age = g.wrapping_sub(e.used);
+            if !self.has || age > g.wrapping_sub(self.oldest) {
                 self.has = true;
                 self.oldest = e.used;
             }
             self.bytes = self.bytes.saturating_add(e.cost as u64);
+            if self.rebuild_ring && !self.ring_overflow {
+                if age > PROB_MAX_AGE_COMMITS
+                    || !self
+                        .ring
+                        .get_or_insert_with(ProbRing::new_boxed)
+                        .push(key, e.used)
+                {
+                    self.ring_overflow = true;
+                    self.ring = None;
+                }
+            }
         }
     }
 
     #[inline]
     fn sync<T>(self, cache: &mut Cache<T>) {
         cache.sync_prob_scan(self.has, self.oldest, self.bytes);
+        if self.has && self.rebuild_ring && !self.ring_overflow {
+            cache.restore_prob_ring(self.ring);
+        }
     }
 }
 
@@ -417,14 +447,22 @@ pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32
         }
     }
     let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget, None);
-    let mut pt = ProbTracker::default();
-    cache.retain(|_, e| {
+    let mut pt = ProbTracker::for_cache(cache);
+    let mut demoted = false;
+    cache.retain(|&k, e| {
+        let was_promoted = e.is_promoted();
         let keep = e.used == g || e.value.is_pinned() || plan.keep(e, g.wrapping_sub(e.used));
         if keep {
-            pt.record(e, g);
+            if was_promoted && !e.is_promoted() {
+                demoted = true;
+            }
+            pt.record(k, e, g);
         }
         keep
     });
+    if demoted {
+        cache.mark_prob_ring_overflow();
+    }
     pt.sync(cache);
     shrink_oversized_map(cache, budget);
 }
@@ -450,12 +488,12 @@ fn scan_stale<T: CachePinned>(cache: &Cache<T>, g: u32, max_age: Option<u32>) ->
         has_over_age: false,
         stale_bytes: 0,
         prob_stale_bytes: 0,
-        prob: ProbTracker::default(),
+        prob: ProbTracker::for_cache(cache),
     };
-    for e in cache.values() {
+    for (&k, e) in cache.iter() {
         let promoted = e.is_promoted();
         if !promoted {
-            out.prob.record(e, g);
+            out.prob.record(k, e, g);
         }
         if e.used == g || e.value.is_pinned() {
             continue;
@@ -547,12 +585,40 @@ pub(super) fn evict_shared_slru(
             .prob_bytes()
             .saturating_add(paragraphs.prob_bytes())
             .min(max_stale);
-        if l_prob_ok
-            && p_prob_ok
-            && max_stale <= entry_budget as u64
-            && max_prob_stale <= prob_cap as u64
-        {
-            return;
+        if max_stale <= entry_budget as u64 && max_prob_stale <= prob_cap as u64 {
+            if l_prob_ok && p_prob_ok {
+                return;
+            }
+            if (l_prob_ok || !layouts.prob_ring_overflow())
+                && (p_prob_ok || !paragraphs.prob_ring_overflow())
+            {
+                let mut evicted = false;
+                if !l_prob_ok {
+                    evicted |= layouts.evict_expired_prob_with_ghost(shapes, g, recycle, recycle);
+                }
+                if !p_prob_ok {
+                    evicted |=
+                        paragraphs.evict_expired_prob_with_ghost(layouts, g, recycle, recycle);
+                }
+                if evicted {
+                    shrink_oversized_shared(layouts, paragraphs, budget);
+                }
+                let stale_after = layouts
+                    .total_bytes()
+                    .saturating_add(paragraphs.total_bytes())
+                    .saturating_sub(
+                        layouts
+                            .used_gen_bytes(g)
+                            .saturating_add(paragraphs.used_gen_bytes(g)),
+                    );
+                let prob_after = layouts
+                    .prob_bytes()
+                    .saturating_add(paragraphs.prob_bytes())
+                    .min(stale_after);
+                if stale_after <= entry_budget as u64 && prob_after <= prob_cap as u64 {
+                    return;
+                }
+            }
         }
     }
     let l_scan = scan_stale(layouts, g, max_age);
@@ -576,23 +642,34 @@ pub(super) fn evict_shared_slru(
         collect_slru_items(paragraphs, g, max_age, &mut prot, &mut prob);
         Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, Some(prob_cap)))
     };
+    let mut l_demoted = false;
     layouts.retain_evicting_with_ghost(shapes, recycle, recycle, |_, e| {
-        if e.used == g || e.value.is_pinned() {
+        let was_promoted = e.is_promoted();
+        let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {
             let age = g.wrapping_sub(e.used);
             !is_over_age(e, age, max_age) && plan.as_mut().is_none_or(|p| p.keep(e, age))
+        };
+        if keep && was_promoted && !e.is_promoted() {
+            l_demoted = true;
         }
+        keep
     });
+    if l_demoted {
+        layouts.mark_prob_ring_overflow();
+    }
     // Record probationary totals after `retain_evicting_with_ghost` so Stage-1 ownership
     // transfers credited to surviving siblings are not overwritten with pre-transfer costs.
-    let mut l_prob = ProbTracker::default();
-    for e in layouts.values() {
-        l_prob.record(e, g);
+    let mut l_prob = ProbTracker::for_cache(layouts);
+    for (&k, e) in layouts.iter() {
+        l_prob.record(k, e, g);
     }
     l_prob.sync(layouts);
-    let mut p_prob = ProbTracker::default();
-    paragraphs.retain_evicting_with_ghost(layouts, recycle, recycle, |_, e| {
+    let mut p_prob = ProbTracker::for_cache(paragraphs);
+    let mut p_demoted = false;
+    paragraphs.retain_evicting_with_ghost(layouts, recycle, recycle, |&k, e| {
+        let was_promoted = e.is_promoted();
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {
@@ -600,10 +677,16 @@ pub(super) fn evict_shared_slru(
             !is_over_age(e, age, max_age) && plan.as_mut().is_none_or(|p| p.keep(e, age))
         };
         if keep {
-            p_prob.record(e, g);
+            if was_promoted && !e.is_promoted() {
+                p_demoted = true;
+            }
+            p_prob.record(k, e, g);
         }
         keep
     });
+    if p_demoted {
+        paragraphs.mark_prob_ring_overflow();
+    }
     p_prob.sync(paragraphs);
     shrink_oversized_shared(layouts, paragraphs, budget);
 }
@@ -661,8 +744,10 @@ pub(super) fn evict_stale_to<T: CacheValue>(
         }
         Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, None))
     };
-    let mut pt = ProbTracker::default();
-    cache.retain(|_, e| {
+    let mut pt = ProbTracker::for_cache(cache);
+    let mut demoted = false;
+    cache.retain(|&k, e| {
+        let was_promoted = e.is_promoted();
         let keep = if keep_always(e) {
             true
         } else {
@@ -670,10 +755,16 @@ pub(super) fn evict_stale_to<T: CacheValue>(
             age < max_age && plan.as_mut().is_none_or(|p| p.keep(e, age))
         };
         if keep {
-            pt.record(e, g);
+            if was_promoted && !e.is_promoted() {
+                demoted = true;
+            }
+            pt.record(k, e, g);
         }
         keep
     });
+    if demoted {
+        cache.mark_prob_ring_overflow();
+    }
     pt.sync(cache);
     shrink_oversized_map(cache, budget);
 }

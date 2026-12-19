@@ -626,7 +626,7 @@ impl<T: CacheValue> Cache<T> {
         }
         self.note_used_after_insert(v_used, v_cost);
         if !v_promoted {
-            self.note_prob_entry(v_used, v_cost);
+            self.note_prob_entry(k, v_used, v_cost);
         }
         self.bytes += added;
         self.direct_bytes += added_direct;
@@ -683,6 +683,7 @@ impl<T: CacheValue> Cache<T> {
             l1.invalidate_all();
         }
         self.l1_len = self.map.len();
+        self.clear_prob_if_empty();
         self.sync_gauge();
     }
 
@@ -698,6 +699,7 @@ impl<T: CacheValue> Cache<T> {
         self.ghost = None;
         self.l1 = None;
         self.l1_len = 0;
+        self.reset_prob_ring();
         self.has_probationary = false;
         self.used_gen = 0;
         self.used_gen_bytes = 0;

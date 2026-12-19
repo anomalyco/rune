@@ -11,7 +11,7 @@ use super::retire::{RETIRE_SYNC_SHAPED_CAP, RetiredEntryMode};
 use super::tracker::{apply_cost_delta, shaped_heap_bytes, stage2_heap_bytes};
 #[cfg(test)]
 use super::layout_heap_bytes;
-use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex};
+use super::{Cache, CacheValue, Entry, KeyMap, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex};
 use crate::{BrokenParagraph, ParagraphLayout, ShapedParagraph};
 
 /// Maximum single-owner `Rc<BrokenParagraph>` boxes held in the recycle pool.
@@ -501,6 +501,7 @@ impl Cache<Rc<BrokenParagraph>> {
         }
         if let Some(l1) = self.l1.as_deref_mut() { l1.invalidate_all(); }
         self.l1_len = self.map.len();
+        self.clear_prob_if_empty();
         self.sync_gauge();
     }
 
@@ -557,12 +558,18 @@ impl Cache<Rc<BrokenParagraph>> {
     }
 
     pub(super) fn retain_evicting_with_ghost(
-        &mut self,
-        shapes: &mut ShapeIndex,
-        recycle: bool,
-        record_ghost: bool,
+        &mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool,
         mut keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool,
     ) {
+        self.evict_with_ghost_inner(shapes, recycle, record_ghost, |map, on_evict| {
+            for (k, e) in map.extract_if(|k, e| !keep(k, e)) { on_evict(k, e); }
+        });
+    }
+
+    pub(super) fn evict_with_ghost_inner(
+        &mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool,
+        extract: impl FnOnce(&mut KeyMap<Entry<Rc<BrokenParagraph>>>, &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>)),
+    ) -> bool {
         let mut evicted = false;
         let mut recorded_ghost = false;
         let mut shared_evicted: Vec<(Arc<crate::ShapedParagraph>, u32, u64)> = Vec::new();
@@ -575,8 +582,8 @@ impl Cache<Rc<BrokenParagraph>> {
         let pool = &mut self.recycle;
         let ghost = &mut self.ghost;
         let l1 = &mut self.l1;
-        let mut release = |mut tr: Option<&mut LayoutTracker>| {
-            for (k, e) in map.extract_if(|k, e| !keep(k, e)) {
+        let release = |mut tr: Option<&mut LayoutTracker>| {
+            extract(map, &mut |k, e| {
                 *bytes -= e.cost as u64;
                 if e.used == used_gen {
                     *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
@@ -606,7 +613,7 @@ impl Cache<Rc<BrokenParagraph>> {
                 if recycle {
                     BrokenParagraphPool::push_rc_deferred(pool, e.value, e.cost as usize);
                 }
-            }
+            });
             if let Some(tr) = tr {
                 tr.prune_detached();
             }
@@ -627,16 +634,13 @@ impl Cache<Rc<BrokenParagraph>> {
             }
         }
         if evicted {
+            self.l1_len = self.map.len();
+            self.clear_prob_if_empty();
             self.sync_gauge();
-            if recorded_ghost
-                && let Some(g) = self.ghost.as_deref_mut()
-            {
-                g.sync_gauge();
-            }
-            if recycle {
-                self.sync_recycled_gauge();
-            }
-            }
+            if recorded_ghost && let Some(g) = self.ghost.as_deref_mut() { g.sync_gauge(); }
+            if recycle { self.sync_recycled_gauge(); }
+        }
+        evicted
     }
 }
 
@@ -651,12 +655,18 @@ impl Cache<Rc<ParagraphLayout>> {
     }
 
     pub(super) fn retain_evicting_with_ghost(
-        &mut self,
-        layouts: &mut Cache<Rc<BrokenParagraph>>,
-        recycle: bool,
-        record_ghost: bool,
+        &mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool,
         mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
     ) {
+        self.evict_with_ghost_inner(layouts, recycle, record_ghost, |map, on_evict| {
+            for (k, e) in map.extract_if(|k, e| !keep(k, e)) { on_evict(k, e); }
+        });
+    }
+
+    pub(super) fn evict_with_ghost_inner(
+        &mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool,
+        extract: impl FnOnce(&mut KeyMap<Entry<Rc<ParagraphLayout>>>, &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>)),
+    ) -> bool {
         let mut evicted = Vec::new();
         let mut to_retire = Vec::new();
         let mut recorded_ghost = false;
@@ -667,8 +677,8 @@ impl Cache<Rc<ParagraphLayout>> {
         let used_gen_bytes = &mut self.used_gen_bytes;
         let prob_bytes = &mut self.prob_bytes;
         let ghost = &mut self.ghost;
-        let mut release = |mut tr: Option<&mut LayoutTracker>| {
-            for (_, e) in map.extract_if(|k, e| !keep(k, e)) {
+        let release = |mut tr: Option<&mut LayoutTracker>| {
+            extract(map, &mut |_, e| {
                 *bytes -= e.cost as u64;
                 if e.used == used_gen {
                     *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
@@ -704,7 +714,7 @@ impl Cache<Rc<ParagraphLayout>> {
                     }
                     evicted.push(e.value);
                 }
-            }
+            });
             if let Some(tr) = tr {
                 tr.prune_detached();
             }
@@ -714,9 +724,8 @@ impl Cache<Rc<ParagraphLayout>> {
         } else {
             release(None);
         }
-        if evicted.is_empty() && to_retire.is_empty() {
-            return;
-        }
+        if evicted.is_empty() && to_retire.is_empty() { return false; }
+        self.clear_prob_if_empty();
         // Active paragraph gauge bytes are already released above before admitting recycled inner
         // `Rc<BrokenParagraph>` boxes into `BrokenParagraphPool` so `LAYOUTS_GAUGE` never double-counts.
         self.sync_gauge();
@@ -766,6 +775,7 @@ impl Cache<Rc<ParagraphLayout>> {
             }
         }
         self.prune_detached();
+        true
     }
 }
 
