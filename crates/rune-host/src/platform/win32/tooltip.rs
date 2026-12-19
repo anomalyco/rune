@@ -2,7 +2,7 @@
 //! (such as embedded WebView2 surfaces) on Windows.
 //!
 //! When a window hosts no child `HWND`s, tooltips stay on the existing inline swapchain path with
-//! zero Win32 allocations or syscalls. When child `HWND`s are present, the tooltip instance slice
+//! zero popup allocations (no `HWND`/DIB). When child `HWND`s are present, the tooltip instance slice
 //! is rasterized through `CpuPainter` into a small top-down 32-bpp premultiplied BGRA `Dib` and
 //! presented via `UpdateLayeredWindowIndirect` (`ULW_ALPHA`, `AC_SRC_OVER` + `AC_SRC_ALPHA`) on an
 //! owned `WS_POPUP` window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
@@ -126,29 +126,44 @@ pub const fn tooltip_slice_gate(
 
 /// Tracks confirmed `WDA_EXCLUDEFROMCAPTURE` state on the tooltip popup `HWND`.
 ///
-/// Failed `SetWindowDisplayAffinity` calls are never cached as applied. When exclusion is required
-/// (`owner_excluded || tooltip_secure`) and `apply(true)` fails, [`Self::sync`] returns `false` so
-/// the caller fails closed (hiding/suppressing the popup rather than showing an unprotected one).
+/// Failed `SetWindowDisplayAffinity` calls are never cached. Around `UpdateLayeredWindowIndirect`,
+/// call [`Self::enable_before_present`] (`false -> true`, fail closed) before submitting pixels and
+/// [`Self::clear_after_present`] (`true -> false`) only after replacement pixels succeed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
-pub struct CaptureExclusion {
-    applied: bool,
-}
+pub struct CaptureExclusion { applied: bool }
 
 impl CaptureExclusion {
     /// Whether `WDA_EXCLUDEFROMCAPTURE` is currently confirmed applied to the popup `HWND`.
-    #[inline]
-    #[doc(hidden)]
+    #[inline] #[doc(hidden)]
     pub const fn is_applied(self) -> bool { self.applied }
+
+    /// Whether a deferred clear (`true -> false`) is pending for this state.
+    #[inline] #[doc(hidden)]
+    pub const fn needs_clear(self, owner_excluded: bool, tooltip_secure: bool) -> bool {
+        self.applied && !(owner_excluded || tooltip_secure)
+    }
 
     /// Reconciles cached affinity against `owner_excluded || tooltip_secure`.
     /// Returns `false` (fail closed) when exclusion is required and `apply(true)` fails.
-    #[inline]
-    #[doc(hidden)]
+    #[inline] #[doc(hidden)]
     pub fn sync(&mut self, owner_excluded: bool, tooltip_secure: bool, apply: impl FnOnce(bool) -> bool) -> bool {
         let required = owner_excluded || tooltip_secure;
         if self.applied == required { return true; }
         if apply(required) { self.applied = required; true } else { !required }
+    }
+
+    /// Enables `WDA_EXCLUDEFROMCAPTURE` before presenting (`false -> true`); defers clears.
+    #[inline] #[doc(hidden)]
+    pub fn enable_before_present(&mut self, owner_excluded: bool, tooltip_secure: bool, apply: impl FnOnce(bool) -> bool) -> bool {
+        if !(owner_excluded || tooltip_secure) { return true; }
+        self.sync(owner_excluded, tooltip_secure, apply)
+    }
+
+    /// Clears `WDA_EXCLUDEFROMCAPTURE` (`true -> false`) strictly after replacement pixels present.
+    #[inline] #[doc(hidden)]
+    pub fn clear_after_present(&mut self, owner_excluded: bool, tooltip_secure: bool, apply: impl FnOnce(bool) -> bool) {
+        if self.needs_clear(owner_excluded, tooltip_secure) && apply(false) { self.applied = false; }
     }
 }
 
@@ -315,6 +330,7 @@ struct HelpTooltipInner {
     hwnd: HWND,
     visible: Cell<bool>,
     capture_exclusion: CaptureExclusion,
+    presented_secure: bool,
     client_bounds: Option<PopupBounds>,
     last_dst: Option<(i32, i32)>,
     last_sig: Option<u64>,
@@ -374,7 +390,8 @@ impl HelpTooltip {
             if !super::is_live_hwnd(inner.hwnd) { return false; }
             let effective = owner_excluded || super::hwnd(owner_window).is_some_and(owner_capture_excluded);
             let hwnd = inner.hwnd;
-            inner.capture_exclusion.sync(effective, rt.help_instances_are_secure(), |ex| {
+            let tooltip_secure = rt.help_instances_are_secure() || inner.presented_secure;
+            inner.capture_exclusion.sync(effective, tooltip_secure, |ex| {
                 super::set_hwnd_exclude_from_capture(hwnd, ex)
             })
         };
@@ -515,6 +532,7 @@ impl HelpTooltip {
                 hwnd,
                 visible: Cell::new(false),
                 capture_exclusion: CaptureExclusion::default(),
+                presented_secure: false,
                 client_bounds: None,
                 last_dst: None,
                 last_sig: None,
@@ -542,19 +560,20 @@ impl HelpTooltipInner {
         tooltip_secure: bool,
     ) -> bool {
         let hwnd = self.hwnd;
-        if !self.capture_exclusion.sync(owner_excluded, tooltip_secure, |ex| {
+        if !self.capture_exclusion.enable_before_present(owner_excluded, tooltip_secure, |ex| {
             super::set_hwnd_exclude_from_capture(hwnd, ex)
         }) {
             return false;
         }
-        if self.visible.get()
+        let clearing = self.capture_exclusion.needs_clear(owner_excluded, tooltip_secure);
+        if !clearing
+            && self.visible.get()
             && self.presenter.has_presented()
             && !rt.text.atlas.has_pending_fills()
             && self.last_sig == Some(frame_signature(rt, bounds))
         {
-            if self.last_dst != Some(dst) && move_popup_hwnd(self.hwnd, dst) {
-                self.last_dst = Some(dst);
-            }
+            self.presented_secure |= tooltip_secure;
+            if self.last_dst != Some(dst) && move_popup_hwnd(self.hwnd, dst) { self.last_dst = Some(dst); }
             return true;
         }
         self.painter.fill_masks(&mut rt.text.atlas);
@@ -564,9 +583,7 @@ impl HelpTooltipInner {
             let Ok((pixels, stride, reallocated)) = self.presenter.ensure_surface(bounds.size) else {
                 return false;
             };
-            if reallocated || self.client_bounds != Some(bounds) {
-                self.painter.forget();
-            }
+            if reallocated || self.client_bounds != Some(bounds) || clearing { self.painter.forget(); }
             let scene = Scene::new(&self.translated, &rt.text.atlas, &rt.images, bounds.size, [0.0; 4])
                 .lcd(false)
                 .srgb_blend(rt.srgb_blend())
@@ -590,16 +607,20 @@ impl HelpTooltipInner {
             clamp_premultiplied_bgra(pixels, bounds.size, stride);
             painted
         };
-        if self.last_dst != Some(dst) || !self.visible.get() || self.client_bounds != Some(bounds) {
+        if clearing || self.last_dst != Some(dst) || !self.visible.get() || self.client_bounds != Some(bounds) {
             self.presenter.invalidate_full();
         }
         let hwnd_raw = self.hwnd.addr() as isize;
-        if self
-            .presenter
-            .present_frame(hwnd_raw, dst, bounds.size, 255, &painted.rects)
-            .is_err()
-        {
+        let Ok(updated) = self.presenter.present_frame(hwnd_raw, dst, bounds.size, 255, &painted.rects) else {
             return false;
+        };
+        if updated {
+            self.presented_secure = tooltip_secure;
+            self.capture_exclusion.clear_after_present(owner_excluded, tooltip_secure, |ex| {
+                super::set_hwnd_exclude_from_capture(hwnd, ex)
+            });
+        } else {
+            self.presented_secure |= tooltip_secure;
         }
         self.last_sig = Some(sig);
         self.client_bounds = Some(bounds);
@@ -619,6 +640,7 @@ fn frame_signature(rt: &RuntimeCore, bounds: PopupBounds) -> u64 {
     h.write_u64(rt.text.atlas.resets());
     h.write_u64(rt.text.atlas.clock());
     h.write_u8(u8::from(rt.srgb_blend()));
+    h.write_u8(u8::from(rt.help_instances_are_secure()));
     let stops = rt.fade_stops();
     h.write_u32(stops[0].to_bits());
     h.write_u32(stops[1].to_bits());

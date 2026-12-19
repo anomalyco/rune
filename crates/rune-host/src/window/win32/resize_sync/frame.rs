@@ -20,7 +20,7 @@ use crate::time::Instant;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
 use crate::window::tooling_hooks::{TraceFrameTiming, TraceHandle};
 use crate::window::DriverBridge;
-use crate::window::chrome::sync_platform_core;
+use crate::window::chrome::platform_sync::{sync_platform_core_without_tooltip, sync_win32_help_tooltip};
 use crate::window::host::draw::display_hz;
 use crate::window::host::render::FrameProfile;
 use crate::window::host::stepping::FrameMove;
@@ -514,9 +514,7 @@ impl Host {
                 phase,
                 || window.pre_present_notify(),
                 |rt| {
-                    tooltip_restored = crate::window::chrome::platform_sync::sync_win32_help_tooltip(
-                        tooltip, &window, minimized, rt,
-                    );
+                    tooltip_restored = sync_win32_help_tooltip(tooltip, &window, minimized, rt);
                 },
             )
         };
@@ -532,7 +530,9 @@ impl Host {
                 .color_scheme
                 .effective_for_window(crate::window::app_color_scheme()),
         };
-        sync_platform_core(
+        // Tooltip routing already ran once before upload/present (in `post_step`); do not retry
+        // it post-present or a failed popup that rendered inline could appear alongside the inline copy.
+        sync_platform_core_without_tooltip(
             l,
             self.app.rt_mut(),
             &mut self.secure_input,

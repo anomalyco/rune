@@ -6,9 +6,23 @@ use crate::window::surface::Win;
 /// help tags and the clipboard. With `ime_waits` the IME is left as it is (`Host::ime_waits`,
 /// or on Windows GPU frames where `sync_ime` runs post-present outside `FrameStage::Redraw`
 /// after releasing the DX12 `SurfaceTexture`).
-#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 #[doc(hidden)] pub fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mut crate::input::secure_input::SecureInput,
     ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme) {
+    sync_platform_core_inner(l, rt, secure_input, ime, ime_waits, clipboard, menu_scheme, true);
+}
+
+/// Variant of [`sync_platform_core`] for callers that already synchronized Win32's layered help
+/// tooltip before upload/present (for example drag-resize frames) so a failed popup rendered inline
+/// is never retried post-present.
+#[cfg(target_os = "windows")]
+#[doc(hidden)] pub fn sync_platform_core_without_tooltip(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mut crate::input::secure_input::SecureInput,
+    ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme) {
+    sync_platform_core_inner(l, rt, secure_input, ime, ime_waits, clipboard, menu_scheme, false);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mut crate::input::secure_input::SecureInput,
+    ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme, sync_tooltip: bool) {
     let focused = l.window.has_focus();
     secure_input.set(rt.has_secure_focus() && focused);
     l.apply_pointer_lock_core(rt, focused);
@@ -69,9 +83,11 @@ use crate::window::surface::Win;
         if let Some(cmd) = rt.take_native_view_focus_command() {
             l.native.native_views.schedule_focus(cmd);
         }
-        let minimized = l.minimized();
-        if sync_win32_help_tooltip(&mut l.native.tooltip, &l.window, minimized, rt) {
-            l.request_redraw();
+        if sync_tooltip {
+            let minimized = l.minimized();
+            if sync_win32_help_tooltip(&mut l.native.tooltip, &l.window, minimized, rt) {
+                l.request_redraw();
+            }
         }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

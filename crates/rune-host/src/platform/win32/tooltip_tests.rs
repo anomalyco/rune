@@ -225,6 +225,66 @@ fn capture_exclusion_mirrors_owner_and_fails_closed() {
 }
 
 #[test]
+fn capture_exclusion_enables_before_present_and_clears_only_after() {
+    let mut excl = CaptureExclusion::default();
+    let mut events = Vec::new();
+
+    // Unexcluded -> unexcluded touches neither hook.
+    assert!(excl.enable_before_present(false, false, |_| panic!("unexpected enable")));
+    assert!(!excl.needs_clear(false, false));
+    excl.clear_after_present(false, false, |_| panic!("unexpected clear"));
+
+    // Enabling (false -> true) runs before present and fails closed on error.
+    assert!(!excl.enable_before_present(false, true, |ex| {
+        assert!(ex);
+        events.push("enable_fail");
+        false
+    }));
+    assert!(!excl.is_applied());
+
+    assert!(excl.enable_before_present(false, true, |ex| {
+        assert!(ex);
+        events.push("enable");
+        true
+    }));
+    events.push("present_secure");
+    excl.clear_after_present(false, true, |_| panic!("must not clear while secure"));
+    assert!(excl.is_applied());
+
+    // Switching to ordinary (true -> false) defers clear until replacement pixels succeed.
+    assert!(excl.enable_before_present(false, false, |_| panic!("must not clear before present")));
+    assert!(excl.needs_clear(false, false));
+    assert!(excl.is_applied());
+
+    // Simulated present failure skips clear_after_present, keeping exclusion enabled (caller hides).
+    assert!(excl.is_applied());
+
+    // Failed WDA_NONE after present keeps exclusion applied and pending retry.
+    events.push("present_ordinary_1");
+    excl.clear_after_present(false, false, |ex| {
+        assert!(!ex);
+        events.push("clear_fail");
+        false
+    });
+    assert!(excl.is_applied());
+    assert!(excl.needs_clear(false, false));
+
+    // Successful present followed by successful WDA_NONE clears exclusion in strict order.
+    events.push("present_ordinary_2");
+    excl.clear_after_present(false, false, |ex| {
+        assert!(!ex);
+        events.push("clear");
+        true
+    });
+    assert!(!excl.is_applied());
+    assert!(!excl.needs_clear(false, false));
+    assert_eq!(
+        events,
+        ["enable_fail", "enable", "present_secure", "present_ordinary_1", "clear_fail", "present_ordinary_2", "clear"]
+    );
+}
+
+#[test]
 fn help_instances_detach_and_restore_round_trip() {
     let mut rt = test_rt();
     rt.track_marks = true;
