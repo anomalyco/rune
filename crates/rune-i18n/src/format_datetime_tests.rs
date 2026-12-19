@@ -9,6 +9,10 @@ use crate::{
 const MAR_3_2026_1405_UTC: i64 = 1_772_546_709_000;
 /// 2026-03-03T23:30:00Z (rolls over to 2026-03-04 at UTC+02:00)
 const MAR_3_2026_2330_UTC: i64 = 1_772_580_600_000;
+/// 2026-03-09T14:05:09Z (Monday)
+const MAR_9_2026_1405_UTC: i64 = 1_773_065_109_000;
+/// 2026-12-19T14:05:09Z (Saturday)
+const DEC_19_2026_1405_UTC: i64 = 1_797_689_109_000;
 
 #[test]
 fn date_time_skeletons_across_locales_and_timezones() {
@@ -177,4 +181,89 @@ fn i18n_date_and_relative_methods_reactively_track_locale_switches() {
     assert!(I18N.set_locale(0));
     assert!(reads3.changed());
     assert!(reads4.changed());
+}
+
+#[test]
+fn un_m49_numeric_region_dates_match_cldr_parents() {
+    for tag in ["es-419", "es_419", "ES-419", "es-Latn-419", "es-419-u-ca-gregory"] {
+        let fmt = LocaleFormats::new(tag);
+        assert_eq!(
+            fmt.date(DEC_19_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc),
+            "19/12/2026",
+            "dec19 for {tag}"
+        );
+        assert_eq!(
+            fmt.date(MAR_9_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc),
+            "9/3/2026",
+            "mar9 for {tag}"
+        );
+    }
+
+    let es_419 = LocaleFormats::new("es-419");
+    assert_eq!(
+        es_419.date_time(DEC_19_2026_1405_UTC, DateSkeleton::YMdJm, TimeZone::Utc),
+        "19/12/2026, 14:05"
+    );
+    assert_eq!(
+        es_419.date(DEC_19_2026_1405_UTC, DateSkeleton::YMMMMd, TimeZone::Utc),
+        "19 de diciembre de 2026"
+    );
+    assert_eq!(es_419.decimal(1_234_567.89, 2), "1,234,567.89");
+    assert_eq!(
+        LocaleFormats::new("es-419-u-hc-h12").date_time(
+            DEC_19_2026_1405_UTC,
+            DateSkeleton::YMdJm,
+            TimeZone::Utc,
+        ),
+        "19/12/2026, 2:05 p. m."
+    );
+
+    for tag in ["en-001", "en-150", "en_001"] {
+        let fmt = LocaleFormats::new(tag);
+        assert_eq!(
+            fmt.date(DEC_19_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc),
+            "19/12/2026",
+            "dec19 for {tag}"
+        );
+        assert_eq!(
+            fmt.date(MAR_9_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc),
+            "09/03/2026",
+            "mar9 for {tag}"
+        );
+        assert_eq!(
+            fmt.date(DEC_19_2026_1405_UTC, DateSkeleton::YMMMMd, TimeZone::Utc),
+            "19 December 2026",
+            "long for {tag}"
+        );
+    }
+
+    // `ar-001` inherits `ar-EG` (`dd/MM/y`) via `likely_region`, not full CLDR `ar-001`
+    // (which uses unpadded `d/M/y` with RTL marks).
+    let ar_001 = LocaleFormats::new("ar-001");
+    assert_eq!(ar_001.date(DEC_19_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc), "19/12/2026");
+    assert_eq!(ar_001.date(MAR_9_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc), "09/03/2026");
+
+    for (tag, dec19, mar9) in [
+        ("es-ES", "19/12/2026", "9/3/2026"),
+        ("es-CO", "19/12/2026", "09/03/2026"),
+        ("es-MX", "19/12/2026", "09/03/2026"),
+        ("pt-PT", "19/12/2026", "09/03/2026"),
+        ("es-US", "12/19/2026", "3/9/2026"),
+        ("en-US", "12/19/2026", "3/9/2026"),
+        ("en-GB", "19/12/2026", "09/03/2026"),
+        ("und", "2026-12-19", "2026-03-09"),
+        ("und-419", "2026-12-19", "2026-03-09"),
+    ] {
+        let fmt = LocaleFormats::new(tag);
+        assert_eq!(
+            fmt.date(DEC_19_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc),
+            dec19,
+            "dec19 for {tag}"
+        );
+        assert_eq!(
+            fmt.date(MAR_9_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc),
+            mar9,
+            "mar9 for {tag}"
+        );
+    }
 }
