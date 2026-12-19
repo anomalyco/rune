@@ -86,9 +86,18 @@ embedded-inter = ["embedded-sans"]
 embedded-mono = ["text-full", "rune-text-fonts/embedded-mono"]
 # Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
 # (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
-# OS system ICU delegation (`icu.dll` on Windows, `libicucore.A.dylib` on Apple, `libicu.so` on
-# Android, `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
+# OS system delegation (`icu.dll` on Windows, public `CoreFoundation` `CFStringTokenizer` on Apple
+# by default or `libicucore.A.dylib` with `apple-private-apis`, `libicu.so` on Android,
+# `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
 segmenter-dictionaries = []
+# macOS/iOS: opt-in `libicucore.A.dylib` `ubrk_*` break-iterator delegation for complex-script
+# word and line segmentation (matching Chromium / `cjdict` on Japanese compounds such as `日本語`).
+# Apple's public SDK headers omit `ubrk.h`, so App Store review may reject an app built with it.
+# Off by default: no `libicucore` or `ubrk_*` symbol names are compiled in on Apple targets, and
+# `rune-text` uses public `CoreFoundation` `CFStringTokenizer` (whose Japanese tokenizer uses
+# Apple's MeCab splitter, splitting compounds such as `日本語` into `日本` + `語`) with
+# `rune-unicode`'s rule-based UAX #29 fallback.
+apple-private-apis = []
 # Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
 png = ["text-full", "rune-image/png", "rune-text-raster/png"]
