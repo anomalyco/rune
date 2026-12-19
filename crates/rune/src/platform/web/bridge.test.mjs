@@ -16278,3 +16278,182 @@ test('mount marks [data-rune-a11y] with translate="no" and class="notranslate" w
         }
     }
 });
+
+test('forwardPointerToCanvas and forwardWheelToCanvas unconditionally pin own offsetX/offsetY against Chromium HiDPI dispatch scaling (#10252)', () => {
+    const origPEDesc = Object.getOwnPropertyDescriptor(globalThis, 'PointerEvent');
+    const origWEDesc = Object.getOwnPropertyDescriptor(globalThis, 'WheelEvent');
+    let dpr = 2;
+    const blinkOffset = (ev, axis) => {
+        const client = axis === 'x' ? ev.clientX : ev.clientY;
+        if (!ev.target) return client;
+        const r = ev.target.getBoundingClientRect();
+        const origin = axis === 'x' ? r.left + (ev.target.clientLeft || 0) : r.top + (ev.target.clientTop || 0);
+        return (client - origin) / dpr;
+    };
+    class BlinkPointerEvent {
+        constructor(type, init = {}) {
+            Object.assign(this, { type, defaultPrevented: false }, init);
+        }
+        get offsetX() { return blinkOffset(this, 'x'); }
+        get offsetY() { return blinkOffset(this, 'y'); }
+        preventDefault() { this.defaultPrevented = true; }
+    }
+    class BlinkWheelEvent {
+        constructor(type, init = {}) {
+            Object.assign(this, { type, defaultPrevented: false }, init);
+        }
+        get offsetX() { return blinkOffset(this, 'x'); }
+        get offsetY() { return blinkOffset(this, 'y'); }
+        preventDefault() { this.defaultPrevented = true; }
+    }
+
+    const mountWithShield = (rect, border) => {
+        const { doc, canvas, h } = setup();
+        canvas.getBoundingClientRect = () => rect;
+        if (border) {
+            canvas.clientLeft = border.left;
+            canvas.clientTop = border.top;
+        }
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '1');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        clipEl.insertBefore(containerEl, null);
+        bridge.attachNativeView(h, '1', clipEl, containerEl, true);
+        const [nums, clips] = packNvUpdates([
+            { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], z: 1 },
+        ]);
+        nums[12] |= 32; // NV_FLAG_UNDER
+        bridge.syncNativeViews(h, dpr, false, nums, clips, true, "path(evenodd, 'M0 0H1600V900H0Z')");
+        return { canvas, h };
+    };
+
+    const assertPinned = (ev, ox, oy, label) => {
+        assert.equal(Object.hasOwn(ev, 'offsetX'), true, `${label}: offsetX must be an own property`);
+        assert.equal(Object.hasOwn(ev, 'offsetY'), true, `${label}: offsetY must be an own property`);
+        const dx = Object.getOwnPropertyDescriptor(ev, 'offsetX');
+        const dy = Object.getOwnPropertyDescriptor(ev, 'offsetY');
+        assert.equal(dx.configurable, true, `${label}: offsetX must be configurable`);
+        assert.equal(dy.configurable, true, `${label}: offsetY must be configurable`);
+        assert.equal(ev.offsetX, ox, `${label}: offsetX`);
+        assert.equal(ev.offsetY, oy, `${label}: offsetY`);
+    };
+
+    Object.defineProperty(globalThis, 'PointerEvent', { value: BlinkPointerEvent, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'WheelEvent', { value: BlinkWheelEvent, configurable: true, writable: true });
+    try {
+        // 1. Full-viewport canvas at (0, 0) across DPR 1 / 1.5 / 2 / 3 (where pre-dispatch
+        //    offsetX/Y equals clientX/Y and previously skipped Object.defineProperty).
+        const pointerTypes = ['pointerover', 'pointermove', 'pointerdown', 'pointerup', 'pointercancel', 'pointerout'];
+        for (const scale of [1, 1.5, 2, 3]) {
+            dpr = scale;
+            const { canvas, h } = mountWithShield({ left: 0, top: 0, right: 1600, bottom: 900, width: 1600, height: 900 });
+            try {
+                const seen = [];
+                for (const type of [...pointerTypes, 'wheel']) {
+                    canvas.addEventListener(type, ev => {
+                        seen.push(ev);
+                        if (type === 'wheel') ev.preventDefault();
+                    });
+                }
+                const cx = scale === 1.5 ? 1234.5 : 1234;
+                const cy = scale === 1.5 ? 28.25 : 28;
+                for (const type of pointerTypes) {
+                    h.nativeViewsShield.dispatchEvent({
+                        type,
+                        clientX: cx,
+                        clientY: cy,
+                        pointerId: 7,
+                        pointerType: 'mouse',
+                        button: type === 'pointermove' ? -1 : 0,
+                        buttons: type === 'pointerdown' ? 1 : 0,
+                        preventDefault() {},
+                    });
+                }
+                let wheelPrevented = false;
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'wheel',
+                    deltaX: 0,
+                    deltaY: 10,
+                    clientX: cx,
+                    clientY: cy,
+                    preventDefault() { wheelPrevented = true; },
+                });
+                assert.equal(seen.length, pointerTypes.length + 1, `dpr=${scale}: all forwarded events delivered`);
+                for (const ev of seen) {
+                    assertPinned(ev, cx, cy, `dpr=${scale} ${ev.type}`);
+                    if (ev.type === 'pointermove') {
+                        const coalesced = ev.getCoalescedEvents();
+                        assert.equal(coalesced.length, 1);
+                        assertPinned(coalesced[0], cx, cy, `dpr=${scale} coalesced pointermove`);
+                    }
+                }
+                assert.equal(wheelPrevented, true, `dpr=${scale}: wheel preventDefault propagates`);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 2. Offset + bordered canvas matches padding-box origin (clientX - rect.left - clientLeft),
+        //    including negative coordinates while captured outside the canvas edge.
+        dpr = 2;
+        {
+            const { canvas, h } = mountWithShield(
+                { left: 40, top: 80, right: 840, bottom: 680, width: 800, height: 600 },
+                { left: 2, top: 3 },
+            );
+            try {
+                const seen = [];
+                canvas.addEventListener('pointerdown', ev => seen.push(ev));
+                canvas.addEventListener('pointermove', ev => seen.push(ev));
+                canvas.addEventListener('wheel', ev => seen.push(ev));
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'pointerdown', clientX: 142.5, clientY: 183.25,
+                    pointerId: 8, pointerType: 'mouse', button: 0, buttons: 1, preventDefault() {},
+                });
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'pointermove', clientX: 10, clientY: 20,
+                    pointerId: 8, pointerType: 'mouse', button: -1, buttons: 1,
+                });
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'wheel', deltaX: 0, deltaY: 12, clientX: 142.5, clientY: 183.25, preventDefault() {},
+                });
+                assert.equal(seen.length, 3);
+                assertPinned(seen[0], 100.5, 100.25, 'offset bordered pointerdown');
+                assertPinned(seen[1], -32, -63, 'negative captured pointermove');
+                assertPinned(seen[2], 100.5, 100.25, 'offset bordered wheel');
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 3. Plain-object fallback (when PointerEvent/WheelEvent globals are absent) still pins offsets.
+        delete globalThis.PointerEvent;
+        delete globalThis.WheelEvent;
+        {
+            const { canvas, h } = mountWithShield({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 });
+            try {
+                const seen = [];
+                canvas.addEventListener('pointerdown', ev => seen.push(ev));
+                canvas.addEventListener('wheel', ev => seen.push(ev));
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'pointerdown', clientX: 250, clientY: 90,
+                    pointerId: 9, pointerType: 'mouse', button: 0, buttons: 1, preventDefault() {},
+                });
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'wheel', deltaX: 0, deltaY: 16, clientX: 250, clientY: 90, preventDefault() {},
+                });
+                assert.equal(seen.length, 2);
+                assertPinned(seen[0], 250, 90, 'fallback pointerdown');
+                assertPinned(seen[1], 250, 90, 'fallback wheel');
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+    } finally {
+        if (origPEDesc) Object.defineProperty(globalThis, 'PointerEvent', origPEDesc);
+        else delete globalThis.PointerEvent;
+        if (origWEDesc) Object.defineProperty(globalThis, 'WheelEvent', origWEDesc);
+        else delete globalThis.WheelEvent;
+    }
+});
