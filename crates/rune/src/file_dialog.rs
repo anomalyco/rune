@@ -39,6 +39,9 @@ use windows::{
     show_folders as native_folders, show_outcome as windows_show_outcome, show_save as native_save,
 };
 #[cfg(test)]
+#[path = "file_dialog/erased_tests.rs"]
+mod erased_tests;
+#[cfg(test)]
 #[path = "file_dialog/handle_tests.rs"]
 mod handle_tests;
 #[cfg(test)]

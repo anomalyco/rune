@@ -249,14 +249,15 @@ pub(crate) fn next_line_span(bytes: &[u8], from: usize) -> (usize, usize, LineEn
     (bytes.len(), bytes.len(), LineEnding::None)
 }
 
-/// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src` (allocates zero
-/// WebAssembly linear memory and matches [`crate::HighlightSession`] token for token).
-pub(crate) fn highlight(src: &str) -> Vec<(Range<usize>, Token)> {
+/// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src`, appending token
+/// runs to `out` without clearing it (allocates zero WebAssembly linear memory and matches
+/// [`crate::HighlightSession`] token for token).
+pub(crate) fn highlight_into(src: &str, out: &mut Vec<(Range<usize>, Token)>) {
     if src.is_empty() {
-        return Vec::new();
+        return;
     }
     let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(src.len() / 6);
+    out.reserve(src.len() / 6);
     let mut line_runs = Vec::new();
     let mut state = LineState::Normal;
     let mut line_start = 0usize;
@@ -283,7 +284,6 @@ pub(crate) fn highlight(src: &str) -> Vec<(Range<usize>, Token)> {
         }
         line_start = next_start;
     }
-    out
 }
 
 /// Scans `line` starting at `start_byte` (`0 <= start_byte <= line.len()`), stopping either at
