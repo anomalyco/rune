@@ -186,7 +186,7 @@ fn unchanged_deferred_offscreen_text_preserves_plain_reuse_proof() {
     );
 }
 
-fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
+fn assert_instances_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
     assert_eq!(rt.paint_keep_mismatches(), 0, "{label}: paint_keep_mismatches");
     let (ia_slice, ib_slice) = (rt.instances(), fresh.instances());
     assert_eq!(ia_slice.len(), ib_slice.len(), "{label}: instance count mismatch");
@@ -216,6 +216,10 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
         assert_eq!(ia.clip.map(f32::to_bits), ib.clip.map(f32::to_bits), "{label}[{idx}].clip");
         assert_eq!(ia.fade, ib.fade, "{label}[{idx}].fade");
     }
+}
+
+fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
+    assert_instances_parity(rt, fresh, label);
     assert_eq!(rt.a11y_json(), fresh.a11y_json(), "{label}: a11y_json mismatch");
     let (a, b) = (rt.core(), fresh.core());
     assert_eq!(a.tree.nodes.len(), b.tree.nodes.len(), "{label}: node count mismatch");
@@ -617,4 +621,380 @@ fn small_container_with_nested_and_memo_child_coalesces_and_rolls_back() {
     let mut fresh2 = Runtime::new(rt.state.clone(), view, (320.0, 200.0), env);
     fresh2.frame(0.0);
     assert_plain_parity(&rt, &fresh2, "nested-color-and-memo-change");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_node_by_key<'a, S: 'static>(
+    rt: &'a Runtime<S>,
+    key: &str,
+) -> &'a crate::runtime::types::Node {
+    rt.core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing node {key}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deferred_offscreen_dirty_text_patches_in_place_and_matches_fresh_on_scroll() {
+    use super::super::{
+        plain_slot_defer_patch_hits, plain_slot_reuse_hits, reset_plain_slot_reuse_hits,
+    };
+    use crate::el::text_fmt;
+    use crate::{Color, ScrollSpec, TextStyle};
+
+    const ROWS: usize = 128;
+    const ROW_H: f32 = 64.0;
+    const FG: Color = Color { r: 0.9, g: 0.92, b: 0.96, a: 1.0 };
+
+    #[derive(Clone)]
+    struct S { tick: u32, wrap_long: bool, direct_scroll: bool }
+
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.foreground(FG);
+        let make_row = |i: usize| {
+            let title = text(format!("row-{i:03}"))
+                .key(format!("title-{i}"))
+                .font(TextStyle::new(12.0, 500.0))
+                .color(Color::WHITE)
+                .w(90.0)
+                .truncate();
+            let meta = if i == 80 && s.wrap_long {
+                text_fmt(format_args!(
+                    "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda #{}",
+                    s.tick
+                ))
+            } else {
+                text_fmt(format_args!("slot-{} #{}", i % 31, s.tick))
+            }
+            .key(format!("meta-{i}"))
+            .font(TextStyle::new(12.0, 400.0))
+            .grow(1.0)
+            .shrink()
+            .wrap();
+            row().key(format!("r{i}")).w_full().h(ROW_H).center_y().child(title).child(meta)
+        };
+        let vp_base = col().key("vp").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default());
+        let vp = if s.direct_scroll {
+            vp_base.children((0..ROWS).map(make_row))
+        } else {
+            vp_base.child(col().key("list").w_full().children((0..ROWS).map(make_row)))
+        };
+        col().key("root").w_full().h_full().child(vp)
+    }
+
+    let init = S { tick: 0, wrap_long: false, direct_scroll: false };
+    let mut rt = Runtime::new(init.clone(), view, (600.0, 240.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    let mut reference = Runtime::new(init, view, (600.0, 240.0), Env::new(true, 1.0));
+    reference.core_mut().commit.eager_scroll_cull.disable_for_test = true;
+    rt.frame(0.0);
+    reference.frame(0.0);
+    assert!(find_node_by_key(&rt, "meta-80").deferred_offscreen());
+    assert!(find_node_by_key(&rt, "meta-80").text_layout().is_none());
+
+    // Commit 1: mutate every row while row 80 stays offscreen, growing meta-80 to multi-line text.
+    reset_plain_slot_reuse_hits();
+    for r in [&mut rt, &mut reference] {
+        r.update(|s, tx| { s.tick = 1; s.wrap_long = true; tx.instant(); });
+        r.frame(1.0 / 60.0);
+    }
+    assert!(
+        plain_slot_defer_patch_hits() >= 80,
+        "expected offscreen dirty rows to patch in place (got {} defer hits, {} reuse hits)",
+        plain_slot_defer_patch_hits(),
+        plain_slot_reuse_hits(),
+    );
+    let m80_1 = find_node_by_key(&rt, "meta-80");
+    assert!(m80_1.deferred_offscreen() && m80_1.text_layout().is_none());
+    let spec_1 = m80_1.text_spec().expect("meta-80 text spec");
+    assert!(spec_1.shape().is_none(), "patched offscreen leaf must defer shape keying");
+    assert!(spec_1.content_str().contains("alpha beta") && spec_1.content_str().ends_with("#1"));
+    assert_eq!(
+        [spec_1.color.r, spec_1.color.g, spec_1.color.b, spec_1.color.a].map(f32::to_bits),
+        [FG.r, FG.g, FG.b, FG.a].map(f32::to_bits),
+    );
+    assert_instances_parity(&rt, &reference, "offscreen-patch-tick-1");
+
+    // Commits 2 & 3: narrow viewport while offscreen and patch again.
+    for r in [&mut rt, &mut reference] {
+        r.set_viewport((300.0, 240.0), 1.0);
+        r.frame(2.0 / 60.0);
+    }
+    reset_plain_slot_reuse_hits();
+    for r in [&mut rt, &mut reference] {
+        r.update(|s, tx| { s.tick = 2; tx.instant(); });
+        r.frame(3.0 / 60.0);
+    }
+    assert!(
+        plain_slot_defer_patch_hits() >= 80,
+        "expected offscreen dirty rows to patch after resize (got {})",
+        plain_slot_defer_patch_hits(),
+    );
+    assert_instances_parity(&rt, &reference, "offscreen-patch-after-resize");
+
+    // Commit 4: scroll patched row 80 into view and verify exact layout & paint parity.
+    let target_y = 78.0 * ROW_H;
+    for r in [&mut rt, &mut reference] {
+        r.update(|_, tx| tx.scroll_to_y("vp", target_y));
+        r.frame(4.0 / 60.0);
+    }
+    let m80_vis = find_node_by_key(&rt, "meta-80");
+    let r80_vis = find_node_by_key(&reference, "meta-80");
+    let short_h = find_node_by_key(&reference, "meta-79").local.h;
+    assert!(!m80_vis.deferred_offscreen() && m80_vis.text_layout().is_some());
+    assert!(m80_vis.text_spec().is_some_and(|t| t.content_str().ends_with("#2")));
+    assert!(m80_vis.local.h > short_h, "wrapped row 80 must grow taller than single-line sibling");
+    assert_eq!(m80_vis.local.x.to_bits(), r80_vis.local.x.to_bits());
+    assert_eq!(m80_vis.local.y.to_bits(), r80_vis.local.y.to_bits());
+    assert_eq!(m80_vis.local.w.to_bits(), r80_vis.local.w.to_bits());
+    assert_eq!(m80_vis.local.h.to_bits(), r80_vis.local.h.to_bits());
+    assert_eq!(m80_vis.target.map(f32::to_bits), r80_vis.target.map(f32::to_bits));
+    assert_instances_parity(&rt, &reference, "scrolled-to-row-80-vs-ref");
+
+    // Compare settled output against a brand-new Runtime built directly at the final state.
+    let mut fresh = Runtime::new(rt.state.clone(), view, (300.0, 240.0), Env::new(true, 1.0));
+    fresh.frame(0.0);
+    fresh.update(|_, tx| tx.scroll_to_y("vp", target_y));
+    fresh.frame(1.0 / 60.0);
+    rt.frame(10.0);
+    fresh.frame(10.0);
+    assert_instances_parity(&rt, &fresh, "scrolled-to-row-80-vs-fresh");
+
+    // Direct-scroll children (no inner wrapper container) hit the owned patch path in iter.rs.
+    let mut direct = Runtime::new(S { tick: 0, wrap_long: false, direct_scroll: true }, view, (600.0, 240.0), Env::new(true, 1.0));
+    direct.set_paint_keep_strict(true);
+    direct.frame(0.0);
+    reset_plain_slot_reuse_hits();
+    direct.update(|s, tx| { s.tick = 1; tx.instant(); });
+    direct.frame(1.0 / 60.0);
+    assert!(
+        plain_slot_defer_patch_hits() >= 80,
+        "direct-scroll offscreen rows must patch in place (got {})",
+        plain_slot_defer_patch_hits(),
+    );
+    assert_eq!(direct.paint_keep_mismatches(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deferred_offscreen_text_patch_gates_a11y_features_and_memo() {
+    use super::super::{plain_slot_defer_patch_hits, reset_plain_slot_reuse_hits};
+    use crate::{Color, ScrollSpec, TextStyle, memo};
+
+    const ROWS: usize = 96;
+    const TARGET: usize = 80;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode { Plain, Selectable, Truncate, ElideMiddle, OnLayout, WrappedMemo }
+    #[derive(Clone)]
+    struct S { tick: u32, mode: Mode }
+
+    fn build_rows(tick: u32, mode: Mode) -> El {
+        col().key("list").w_full().children((0..ROWS).map(|i| {
+            let label = if i == TARGET { format!("target-value-{tick}") } else { format!("steady-{i:03}") };
+            let mut leaf = text(label).key(format!("leaf-{i}")).font(TextStyle::new(12.0, 400.0)).color(Color::WHITE);
+            if i == TARGET {
+                leaf = match mode {
+                    Mode::Plain | Mode::WrappedMemo => leaf,
+                    Mode::Selectable => leaf.selectable(true),
+                    Mode::Truncate => leaf.truncate(),
+                    Mode::ElideMiddle => leaf.elide_middle(),
+                    Mode::OnLayout => leaf.on_layout(|_: &mut S, _| {}),
+                };
+            }
+            row().key(format!("r{i}")).w_full().h(32.0).child(leaf)
+        }))
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let (tick, mode) = (s.tick, s.mode);
+        let content = if mode == Mode::WrappedMemo {
+            memo("memo-list", tick, move || build_rows(tick, mode))
+        } else {
+            build_rows(tick, mode)
+        };
+        col().key("root").w_full().h_full().child(
+            col().key("vp").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content),
+        )
+    }
+
+    let mut t = 0.0;
+    let init = S { tick: 0, mode: Mode::Plain };
+    let mut rt = Runtime::new(init.clone(), view, (600.0, 240.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    let mut reference = Runtime::new(init, view, (600.0, 240.0), Env::new(true, 1.0));
+    reference.core_mut().commit.eager_scroll_cull.disable_for_test = true;
+    rt.frame(t);
+    reference.frame(t);
+
+    for (mode, expect_hits) in [
+        (Mode::Plain, 1u64),
+        (Mode::Selectable, 0),
+        (Mode::Truncate, 0),
+        (Mode::ElideMiddle, 0),
+        (Mode::OnLayout, 0),
+        (Mode::WrappedMemo, 0),
+        (Mode::Plain, 1),
+    ] {
+        t += 1.0 / 60.0;
+        for r in [&mut rt, &mut reference] { r.update(|s, tx| { s.mode = mode; tx.instant(); }); r.frame(t); }
+        t += 1.0 / 60.0;
+        reset_plain_slot_reuse_hits();
+        for r in [&mut rt, &mut reference] { r.update(|s, tx| { s.tick += 1; tx.instant(); }); r.frame(t); }
+        assert_eq!(plain_slot_defer_patch_hits(), expect_hits, "tick {}", rt.state.tick);
+    }
+
+    // Activating accessibility materializes the patched text and disables further deferred patches.
+    for r in [&mut rt, &mut reference] {
+        r.a11y_activate("test");
+        let _ = r.a11y_update();
+    }
+    let expected = format!("target-value-{}", rt.state.tick);
+    let leaf = find_node_by_key(&rt, "leaf-80");
+    assert!(!leaf.deferred_offscreen() && leaf.text_layout().is_some());
+    assert_eq!(leaf.text_spec().unwrap().content_str(), expected);
+    t += 1.0 / 60.0;
+    for r in [&mut rt, &mut reference] {
+        r.frame(t);
+    }
+    assert_eq!(rt.a11y_json(), reference.a11y_json());
+
+    t += 1.0 / 60.0;
+    reset_plain_slot_reuse_hits();
+    for r in [&mut rt, &mut reference] { r.update(|s, tx| { s.tick += 1; tx.instant(); }); r.frame(t); }
+    assert_eq!(plain_slot_defer_patch_hits(), 0, "a11y_active must gate off deferred patching");
+    assert_eq!(rt.a11y_json(), reference.a11y_json());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deferred_offscreen_text_patch_aba_clears_leaf_hash() {
+    use super::super::{plain_slot_defer_patch_hits, reset_plain_slot_reuse_hits};
+    use crate::{Color, ScrollSpec, TextStyle};
+
+    const ROWS: usize = 128;
+    const ROW_H: f32 = 32.0;
+    const A: &str = "short";
+    const B: &str = "much-wider-offscreen-label-0123456789";
+    #[derive(Clone)]
+    struct S { label: &'static str }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let rows = (0..ROWS).map(|i| {
+            let lbl = if i == 2 {
+                text(s.label).key("meta-2")
+            } else {
+                text(format!("row-{i:03}"))
+            };
+            row().key(format!("r{i}")).w_full().h(ROW_H).child(lbl.font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+        });
+        col().key("root").w_full().h_full().child(
+            col().key("vp").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
+                .child(col().key("list").w_full().children(rows)),
+        )
+    }
+
+    let mut rt = Runtime::new(S { label: A }, view, (600.0, 240.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    let mut reference = Runtime::new(S { label: A }, view, (600.0, 240.0), Env::new(true, 1.0));
+    reference.core_mut().commit.eager_scroll_cull.disable_for_test = true;
+    for r in [&mut rt, &mut reference] { r.frame(0.0); }
+    let id = find_node_by_key(&rt, "meta-2").id;
+    let a_hash = rt.core().commit.layout.measure_hash(id.0);
+    let a_w = find_node_by_key(&reference, "meta-2").local.w;
+    assert!(a_hash.flatten().is_some_and(|h| h != 0));
+
+    // Scroll row 2 offscreen, then patch A -> B while deferred.
+    for r in [&mut rt, &mut reference] { r.update(|_, tx| tx.scroll_to_y("vp", 100.0 * ROW_H)); r.frame(1.0 / 60.0); r.frame(2.0 / 60.0); }
+    assert!(find_node_by_key(&rt, "meta-2").deferred_offscreen());
+    reset_plain_slot_reuse_hits();
+    for r in [&mut rt, &mut reference] { r.update(|s, tx| { s.label = B; tx.instant(); }); r.frame(3.0 / 60.0); }
+    assert_eq!(plain_slot_defer_patch_hits(), 1);
+    assert!(find_node_by_key(&rt, "meta-2").deferred_offscreen());
+    assert_eq!(rt.core().commit.layout.measure_hash(id.0), Some(Some(0)));
+
+    // Scroll back in with B, then mutate visible B -> A: cleared leaf hash forces re-measure.
+    for r in [&mut rt, &mut reference] { r.update(|_, tx| tx.scroll_to_y("vp", 0.0)); r.frame(4.0 / 60.0); }
+    let (m_b, r_b) = (find_node_by_key(&rt, "meta-2"), find_node_by_key(&reference, "meta-2"));
+    assert!(!m_b.deferred_offscreen() && m_b.local.w > a_w);
+    assert_eq!(m_b.local.w.to_bits(), r_b.local.w.to_bits());
+    assert_instances_parity(&rt, &reference, "aba-visible-B");
+
+    for r in [&mut rt, &mut reference] { r.update(|s, tx| { s.label = A; tx.instant(); }); r.frame(5.0 / 60.0); }
+    let (m_a, r_a) = (find_node_by_key(&rt, "meta-2"), find_node_by_key(&reference, "meta-2"));
+    assert_eq!(m_a.local.w.to_bits(), a_w.to_bits());
+    assert_eq!(m_a.local.w.to_bits(), r_a.local.w.to_bits());
+    assert_eq!(m_a.target.map(f32::to_bits), r_a.target.map(f32::to_bits));
+    assert_eq!(rt.core().commit.layout.measure_hash(id.0), a_hash);
+    assert_instances_parity(&rt, &reference, "aba-visible-A");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deferred_offscreen_text_patch_child_memo_gate_and_discard_rollback() {
+    use super::super::{plain_slot_defer_patch_hits, reset_plain_slot_reuse_hits};
+    use crate::{Color, ScrollSpec, TextStyle, memo};
+
+    #[derive(Clone)]
+    struct S { label: &'static str, child_memo: bool, unscroll: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let rows = (0..96usize).map(|i| {
+            let r = row().key(format!("r{i}")).w_full().h(32.0);
+            if i == 50 && s.child_memo {
+                r.child(memo("inner-memo", 0u32, || row().key("memo-box").h(20.0).child(text("m").color(Color::WHITE))))
+            } else if i == 80 {
+                r.child(text(s.label).key("leaf-80").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+                    .child(text("sib").key("sib-80").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+            } else {
+                r.child(text(format!("s-{i}")).font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+            }
+        });
+        let vp = col().key("vp").w_full().grow(1.0).min_h(0.0);
+        let vp = if s.unscroll { vp } else { vp.scroll(ScrollSpec::default()) };
+        col().key("root").w_full().h_full().child(vp.child(col().key("list").w_full().children(rows)))
+    }
+
+    let mut rt = Runtime::new(S { label: "old", child_memo: false, unscroll: false }, view, (600.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let leaf0 = find_node_by_key(&rt, "leaf-80");
+    let (id, old_te, old_ne) = (leaf0.id, leaf0.text_epoch(), leaf0.epoch());
+    let (r80_slot, sib_slot) = (find_node_by_key(&rt, "r80").taffy, find_node_by_key(&rt, "sib-80").taffy);
+    let old_hash = rt.core().commit.layout.measure_hash(id.0);
+    assert!(leaf0.deferred_offscreen() && old_hash.flatten().is_some_and(|h| h != 0));
+
+    // Discarded measure (both still-offscreen and woken multi-child row) restores full row state.
+    for unscroll in [false, true] {
+        reset_plain_slot_reuse_hits();
+        rt.update(|s, tx| { s.label = "new"; s.unscroll = unscroll; tx.instant(); });
+        let tx = rt.transaction();
+        let measured = rt.measure(&tx);
+        assert_eq!(plain_slot_defer_patch_hits(), 1);
+        assert_eq!(measured.layout.measure_hash(id.0), Some(Some(0)));
+        assert_eq!(measured.nodes.iter().find(|n| n.id == id).unwrap().text_spec().unwrap().content_str(), "new");
+        if unscroll {
+            let ms = measured.nodes.iter().find(|n| n.key.as_deref() == Some("sib-80")).unwrap();
+            assert!(!ms.deferred_offscreen() && ms.text_layout().is_some());
+        }
+        rt.core_mut().discard_measured(measured);
+        assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
+        let (rl, rs) = (find_node_by_key(&rt, "leaf-80"), find_node_by_key(&rt, "sib-80"));
+        assert_eq!((rl.text_spec().unwrap().content_str(), rl.text_epoch(), rl.epoch()), ("old", old_te, old_ne));
+        assert!(rl.deferred_offscreen() && rl.text_layout().is_none() && rs.deferred_offscreen() && rs.text_layout().is_none());
+        assert_eq!(rt.core().commit.layout.measure_hash(id.0), old_hash);
+        assert!(!rt.core().commit.layout.has_cached_layout(r80_slot) && !rt.core().commit.layout.has_cached_layout(sib_slot));
+    }
+
+    // Child-level memo rooted strictly inside a row disables deferred patching via interval overlap.
+    rt.update(|s, tx| { s.label = "old"; s.unscroll = false; s.child_memo = true; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    let r50_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r50")).unwrap();
+    assert!(rt.core().commit.memo_reuse.flattened.values().any(|f| rt.core().tree.nodes[f.start].parent() == Some(r50_idx)));
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| { s.label = "new"; tx.instant(); });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(plain_slot_defer_patch_hits(), 0);
+    assert_eq!(find_node_by_key(&rt, "leaf-80").text_spec().unwrap().content_str(), "new");
 }

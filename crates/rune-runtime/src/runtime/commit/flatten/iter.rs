@@ -15,6 +15,7 @@ use std::rc::Rc;
 use super::plain_reuse::{
     PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref,
     is_plain_container, is_plain_virtual_container, try_reuse_plain_same_slot,
+    try_reuse_plain_same_slot_owned,
 };
 
 const MAX_RETAINED_STACK_CAP: usize = 32;
@@ -466,7 +467,7 @@ fn enter_step<'e>(
     t: &mut FlattenTarget<'_, '_>,
 ) -> EnterStep<'e> {
     match input {
-        FlattenInput::Owned(el) => {
+        FlattenInput::Owned(mut el) => {
             let el = if try_plain
                 && at.parent.is_some()
                 && at.parent_sx.is_none()
@@ -483,7 +484,7 @@ fn enter_step<'e>(
                         Err(el) => el,
                     }
                 } else if is_plain
-                    && let Some(reused) = try_reuse_plain_same_slot(&el, at, t)
+                    && let Some(reused) = try_reuse_plain_same_slot_owned(&mut el, at, t)
                 {
                     return EnterStep::Done(reused);
                 } else {

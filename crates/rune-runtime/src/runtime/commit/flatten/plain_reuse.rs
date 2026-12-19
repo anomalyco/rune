@@ -12,10 +12,16 @@
 use super::*;
 
 #[doc(hidden)] pub mod container;
+mod defer_patch;
 
 #[doc(hidden)] pub use container::{PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref};
+pub(crate) use defer_patch::{
+    DeferTextPatchGuard, DeferredTextUndo, commit_deferred_text_patches, restore_moved_and_undo,
+};
+use defer_patch::TextMatch;
 
 #[doc(hidden)] pub const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
+const _: () = assert!(MAX_PLAIN_REUSE_CHILDREN <= 4);
 
 /// Returns `true` when `el` has no text and should flatten through [`PlainContainerFrame`]:
 /// either it exceeds [`MAX_PLAIN_REUSE_CHILDREN`] or at least one direct child is itself nested
@@ -65,6 +71,7 @@ fn plain_handlers_match(
 thread_local! {
     static PLAIN_SLOT_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PLAIN_SLOT_COALESCED_MERGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PLAIN_SLOT_DEFER_PATCH_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -78,9 +85,21 @@ thread_local! {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn plain_slot_defer_patch_hits() -> u64 {
+    PLAIN_SLOT_DEFER_PATCH_HITS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn reset_plain_slot_reuse_hits() {
     PLAIN_SLOT_REUSE_HITS.with(|c| c.set(0));
     PLAIN_SLOT_COALESCED_MERGES.with(|c| c.set(0));
+    PLAIN_SLOT_DEFER_PATCH_HITS.with(|c| c.set(0));
+}
+
+#[inline(always)]
+fn record_defer_patch_hit() {
+    #[cfg(any(test, feature = "test-helpers"))]
+    PLAIN_SLOT_DEFER_PATCH_HITS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 #[inline]
@@ -157,82 +176,6 @@ fn plain_vis_eq(a: &Visual, b: &Visual) -> bool {
                 && ab.corners.map(f32::to_bits) == bb.corners.map(f32::to_bits)
                 && ab.border_width.to_bits() == bb.border_width.to_bits()
         })
-}
-
-#[inline]
-fn plain_text_eq(
-    new_t: &TextSpec,
-    old_t: &TextSpec,
-    old_deferred: bool,
-    scale_bits: u32,
-    foreground: Option<Color>,
-) -> bool {
-    let TextSpec {
-        content: _,
-        spans,
-        style_ref: _,
-        cold,
-        shape_key: _,
-        color,
-        shape_scale: _,
-        reveal,
-        max_lines,
-        flags,
-        align,
-        wrap,
-        truncate,
-        truncate_fade,
-        justify,
-        selectable,
-        redacted,
-        exact_lines,
-        by_line,
-        reveal_unit,
-    } = new_t;
-    if cold.get().is_some()
-        || old_t.cold.get().is_some()
-        || !spans.is_empty()
-        || !old_t.spans.is_empty()
-        || *redacted
-        || old_t.redacted
-        || *selectable
-        || old_t.selectable
-        || *reveal >= 0.0
-        || old_t.reveal >= 0.0
-        || new_t.has_display_projection()
-        || old_t.has_display_projection()
-        || new_t.is_input_plain_content()
-        || old_t.is_input_plain_content()
-        || old_t.shape_scale != scale_bits
-        || new_t.content_str() != old_t.content_str()
-    {
-        return false;
-    }
-    let expected_dir =
-        crate::el::step_text_dir(new_t.dir(), crate::el::TextDirEvent::Flatten(None));
-    let mut expected_flags = *flags;
-    // Offscreen deferred text leaves may omit `SHAPE_KEYED` while preserving `shape_scale == scale_bits`;
-    // active/visible leaves always require `SHAPE_KEYED == true`.
-    let expect_keyed = !old_deferred || old_t.flags.has(crate::el::TextFlags::SHAPE_KEYED);
-    expected_flags.set(crate::el::TextFlags::SHAPE_KEYED, expect_keyed);
-    expected_flags.set_dir(expected_dir);
-    let expected_color = match foreground {
-        Some(fg) if !new_t.inked() => fg,
-        _ => *color,
-    };
-    expected_flags == old_t.flags
-        && color_bits_eq(old_t.color, expected_color)
-        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches(new_t.style))
-        && *max_lines == old_t.max_lines
-        && reveal.to_bits() == old_t.reveal.to_bits()
-        && *align == old_t.align
-        && *wrap == old_t.wrap
-        && *truncate == old_t.truncate
-        && *truncate_fade == old_t.truncate_fade
-        && *justify == old_t.justify
-        && *exact_lines == old_t.exact_lines
-        && *by_line == old_t.by_line
-        && *reveal_unit == old_t.reveal_unit
 }
 
 /// Returns `true` when `el` is a post-windowed virtual list/grid container whose `ElCold`
@@ -337,6 +280,7 @@ fn plain_node_matches(
     old: &Node,
     is_root: bool,
     is_virtual: bool,
+    allow_defer_patch: bool,
     expected_flags: types::NodeFlags,
     motion: Spring,
     parent_hover_within_idx: u8,
@@ -388,11 +332,18 @@ fn plain_node_matches(
     }
     match (el.text.as_deref(), old.text()) {
         (None, None) => {}
-        (Some(new_t), Some(old_t)) => {
-            if !plain_text_eq(new_t, old_t, old.deferred_offscreen(), scale_bits, foreground) {
-                return false;
-            }
-        }
+        (Some(new_t), Some(old_t)) => match defer_patch::match_plain_text(
+            new_t,
+            old_t,
+            old.deferred_offscreen(),
+            allow_defer_patch,
+            scale_bits,
+            foreground,
+        ) {
+            TextMatch::Equal => {}
+            TextMatch::DeferPatch if allow_defer_patch => {}
+            TextMatch::DeferPatch | TextMatch::Mismatch => return false,
+        },
         _ => return false,
     }
     taffy.can_reuse(old.id.0, old.taffy) && el.style == *taffy.style(old.taffy)
@@ -587,6 +538,7 @@ fn match_plain_root(
         old_root,
         true,
         is_virtual,
+        false,
         root_flags,
         at.motion,
         hw_idx,
@@ -675,17 +627,12 @@ fn record_reused_span(
 
 
 
-/// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
-/// wrapper->leaf subtree from `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved`
-/// [`memo_reuse::ReusedSpan`], skipping path hashing, Taffy reconciliation, text preparation, and
-/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, mismatched or
-/// `modal` handler, cold metadata, or inherited change.
 #[inline]
-#[doc(hidden)] pub fn try_reuse_plain_same_slot(
+fn match_plain_same_slot(
     el: &El,
     at: Place,
     t: &mut FlattenTarget<'_, '_>,
-) -> Option<(SlotId, bool)> {
+) -> Option<(MatchedPlainRoot, u8)> {
     let child_len = el.children.len();
     if child_len > MAX_PLAIN_REUSE_CHILDREN || (child_len > 0 && el.text.is_some()) {
         return None;
@@ -702,6 +649,7 @@ fn record_reused_span(
     if end < old_limit && old_nodes[end].parent().is_some_and(|p| p >= oi) {
         return None;
     }
+    let mut patch_mask: u8 = 0;
     if child_len > 0 {
         let parent_node = &t.nodes[matched.parent_idx];
         // Fast pre-check over child identity and text content so 1-dirty-leaf rows (e.g. steady
@@ -718,7 +666,13 @@ fn record_reused_span(
             if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text())
                 && nt.content_str() != ot.content_str()
             {
-                return None;
+                if !defer_patch::can_patch_child(
+                    child, old_child, old_nodes[oi].taffy, matched.lang_idx, t.taffy,
+                    patch_mask != 0,
+                ) {
+                    return None;
+                }
+                patch_mask |= 1u8 << k;
             }
         }
         let child_in_row = match at.in_row {
@@ -734,11 +688,13 @@ fn record_reused_span(
                 matched.root_in_whole_rows || child.style.whole_rows_column(),
             );
             let old_child = &old_nodes[oi + 1 + k];
+            let allow_defer_patch = (patch_mask & (1u8 << k)) != 0;
             if !plain_node_matches(
                 child,
                 old_child,
                 false,
                 false,
+                allow_defer_patch,
                 child_flags,
                 at.motion,
                 matched.hw_idx,
@@ -756,6 +712,16 @@ fn record_reused_span(
             );
         }
     }
+    Some((matched, patch_mask))
+}
+
+#[inline]
+fn move_plain_same_slot(
+    matched: MatchedPlainRoot,
+    span_len: usize,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (usize, SlotId) {
+    let oi = matched.oi;
     let new_start = t.nodes.len();
     let root_taffy = t.memo_ctx.old_nodes[oi].taffy;
     let mut batch = [SlotId(0); MAX_PLAIN_REUSE_CHILDREN + 1];
@@ -779,7 +745,55 @@ fn record_reused_span(
         // identical style and `!old.has_table_overflow()`).
         t.nodes.push(n);
     }
-    t.memo_ctx.old_cursor = end;
+    t.memo_ctx.old_cursor = oi + span_len;
     record_reused_span(t, &matched, new_start, span_len);
+    (new_start, root_taffy)
+}
+
+/// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
+/// wrapper->leaf subtree from `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved`
+/// [`memo_reuse::ReusedSpan`], skipping path hashing, Taffy reconciliation, text preparation, and
+/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, mismatched or
+/// `modal` handler, cold metadata, or inherited change.
+///
+/// Inside an active `DeferTextPatchGuard` pass, a 1-level row whose only change is plain leaf
+/// text content on `DEFERRED_OFFSCREEN` children is also reused by patching the moved
+/// [`types::NodeText`] in place.
+#[inline]
+#[doc(hidden)] pub fn try_reuse_plain_same_slot(
+    el: &El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<(SlotId, bool)> {
+    let (matched, patch_mask) = match_plain_same_slot(el, at, t)?;
+    let old_start = matched.oi;
+    let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
+    if patch_mask != 0 {
+        defer_patch::apply_patch_mask(
+            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
+            t.scale.to_bits(), t.memo_ctx.foreground, |k| el.children[k].text.clone(),
+        );
+    }
+    Some((root_taffy, false))
+}
+
+/// Owned counterpart of [`try_reuse_plain_same_slot`] that moves [`crate::cold::SharedBox<TextSpec>`]
+/// payloads out of `el.children` when patching dirty `DEFERRED_OFFSCREEN` leaves, avoiding a
+/// `TextSpec` / string clone when uniquely owned. Leaves `el` untouched when returning `None`.
+#[inline]
+pub(super) fn try_reuse_plain_same_slot_owned(
+    el: &mut El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<(SlotId, bool)> {
+    let (matched, patch_mask) = match_plain_same_slot(el, at, t)?;
+    let old_start = matched.oi;
+    let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
+    if patch_mask != 0 {
+        defer_patch::apply_patch_mask(
+            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
+            t.scale.to_bits(), t.memo_ctx.foreground, |k| el.children[k].text.take(),
+        );
+    }
     Some((root_taffy, false))
 }

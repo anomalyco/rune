@@ -415,8 +415,8 @@ impl Measurement<'_> {
         }
     }
 
-    fn recycle_pass(&mut self, taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
-        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
+    fn recycle_pass(&mut self, mut taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
+        flatten::plain_reuse::restore_moved_and_undo(self.nodes, &mut nodes, &reused, self.departing_glides, &mut self.memo_reuse.defer_patch_undo, &mut taffy);
         nodes.clear();
         *self.spare_nodes = nodes;
         reused.clear(); self.parked_scroll_seed = None;
@@ -669,6 +669,7 @@ impl Measurement<'_> {
                 let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
                 path_buf.clear();
                 self.memo_reuse.parked.begin_flatten();
+                let defer_patch = flatten::plain_reuse::DeferTextPatchGuard::for_measurement(self);
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
                     old_present_len: self.memo.present_len,
@@ -699,7 +700,7 @@ impl Measurement<'_> {
                 );
                 let (pending, reused, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
-                self.memo_reuse.path_scratch = path_buf;
+                self.memo_reuse.path_scratch = path_buf; defer_patch.finish(&mut self.memo_reuse.defer_patch_undo);
                 (pending, reused, root_id, missed)
             };
             if missed_virtual_memo && keep_windows {

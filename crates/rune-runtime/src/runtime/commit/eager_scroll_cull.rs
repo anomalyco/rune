@@ -72,6 +72,9 @@ impl EagerCullViewport {
         self.cache.list_idx
     }
 
+    #[inline]
+    pub(crate) fn list_end(&self) -> usize { self.cache.list_end }
+
     /// Whether `self.cache.rows` still matches `nodes[..present_len]` rooted at `list_idx`.
     #[inline]
     #[doc(hidden)] pub fn has_fresh_rows(&self, nodes: &[Node], present_len: usize, list_idx: usize) -> bool {

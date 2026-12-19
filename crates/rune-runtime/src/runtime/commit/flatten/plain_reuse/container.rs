@@ -13,7 +13,7 @@ use super::super::iter::FlattenInput;
 use super::super::*;
 use super::{
     MatchedPlainRoot, is_plain_container, match_plain_root, record_reused_span, take_reused_node,
-    try_reuse_plain_same_slot,
+    try_reuse_plain_same_slot, try_reuse_plain_same_slot_owned,
 };
 
 #[inline]
@@ -211,19 +211,19 @@ impl<'e> PlainContainerFrame<'e> {
             let place = self.env.place(j);
             let poll = match &mut self.children {
                 PlainContainerChildren::Owned(children) => {
-                    let child_ref = &children[j];
-                    if !is_plain_container(child_ref)
-                        && child_ref.cold.is_empty()
-                        && !child_ref.cold.has_memo()
+                    let child = &mut children[j];
+                    if !is_plain_container(child)
+                        && child.cold.is_empty()
+                        && !child.cold.has_memo()
                     {
-                        if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {
+                        if let Some(reused) = try_reuse_plain_same_slot_owned(child, place, t) {
                             ChildPoll::Reused(reused)
                         } else {
-                            let owned = std::mem::replace(&mut children[j], crate::el());
+                            let owned = std::mem::replace(child, crate::el());
                             ChildPoll::Yield(FlattenInput::Owned(owned), false)
                         }
                     } else {
-                        let owned = std::mem::replace(&mut children[j], crate::el());
+                        let owned = std::mem::replace(child, crate::el());
                         ChildPoll::Yield(FlattenInput::Owned(owned), true)
                     }
                 }
