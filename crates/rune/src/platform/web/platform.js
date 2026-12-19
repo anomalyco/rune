@@ -917,10 +917,9 @@ export async function fetchBytes(
         } catch {
             return Promise.resolve();
         }
-        const wrapped = Promise.resolve(pending);
-        wrapped.catch(() => {});
+        const safe = Promise.resolve(pending).catch(() => {});
         if (aborted) return Promise.resolve();
-        return Promise.race([wrapped, abortSettled]);
+        return Promise.race([safe, abortSettled]);
     };
 
     const triggerAbort = (reason) => {
@@ -928,13 +927,15 @@ export async function fetchBytes(
         aborted = true;
         const reader = activeReader;
         activeReader = null;
+        // Reject before cancelling/aborting so a native ReadableStream cannot resolve a pending
+        // read() with { done: true } ahead of abortPromise and return truncated bytes.
+        abortReject(reason);
         if (reader) {
             try { Promise.resolve(reader.cancel(reason)).catch(() => {}); } catch {}
         }
         if (controller && !controller.signal.aborted) {
             controller.abort(reason);
         }
-        abortReject(reason);
     };
 
     const raceAbort = (promise) => {
@@ -1006,10 +1007,13 @@ export async function fetchBytes(
             } finally {
                 const wasActive = activeReader === reader;
                 if (wasActive) activeReader = null;
-                if (!completed && wasActive) {
-                    await settleCancel(() => reader.cancel());
+                try {
+                    if (!completed && wasActive) {
+                        await settleCancel(() => reader.cancel());
+                    }
+                } finally {
+                    try { reader.releaseLock(); } catch {}
                 }
-                try { reader.releaseLock(); } catch {}
             }
             if (chunks.length === 0) return new Uint8Array(0);
             if (chunks.length === 1) {

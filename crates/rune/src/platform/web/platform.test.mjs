@@ -2087,6 +2087,105 @@ test('fetchBytes enforces Content-Length preflight, streaming byte cap, timeout,
     }
 });
 
+test('fetchBytes rejects with abort reason on real ReadableStream instead of returning truncated bytes', async () => {
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+        let pulls = 0;
+        let cancelReason = null;
+        let onSecondPull;
+        const secondPull = new Promise((resolve) => { onSecondPull = resolve; });
+        const stream = new ReadableStream({
+            pull(ctrl) {
+                pulls += 1;
+                if (pulls === 1) {
+                    ctrl.enqueue(new Uint8Array([1, 2, 3]));
+                } else {
+                    onSecondPull();
+                }
+            },
+            cancel(reason) {
+                cancelReason = reason;
+            },
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => new Response(stream, { status: 200 }),
+            configurable: true,
+            writable: true,
+        });
+        const ext = new AbortController();
+        const abortReason = new Error('cancelled mid-stream');
+        abortReason.name = 'AbortError';
+        const pending = platform.fetchBytes('fonts/truncated.woff2', 1024, 5000, ext.signal);
+        await secondPull;
+        ext.abort(abortReason);
+        await assert.rejects(() => pending, (err) => err === abortReason);
+        assert.equal(cancelReason, abortReason);
+        assert.equal(stream.locked, false);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});
+
+test('fetchBytes preserves original read error and releases lock when reader.cancel rejects', async () => {
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+        const stream = new ReadableStream({ pull() {} });
+        const realGetReader = stream.getReader.bind(stream);
+        let cancelCalls = 0;
+        let lockReleased = false;
+        const boom = new Error('boom');
+        stream.getReader = () => {
+            const inner = realGetReader();
+            return {
+                async read() { throw boom; },
+                cancel() {
+                    cancelCalls += 1;
+                    return Promise.reject(new Error('cancel failed'));
+                },
+                releaseLock() {
+                    lockReleased = true;
+                    inner.releaseLock();
+                },
+            };
+        };
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => ({
+                ok: true,
+                status: 200,
+                headers: { get: () => null },
+                body: stream,
+                async arrayBuffer() { throw new Error('unexpected arrayBuffer'); },
+            }),
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(() => platform.fetchBytes('fonts/boom.woff2', 1024, 5000), (err) => err === boom);
+        assert.equal(cancelCalls, 1);
+        assert.equal(lockReleased, true);
+        assert.equal(stream.locked, false);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});
+
 test('watchDocumentFonts notifies on external CSS font loads, ignores Rune addFontFace, and disposes cleanly', async () => {
     const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
     const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
