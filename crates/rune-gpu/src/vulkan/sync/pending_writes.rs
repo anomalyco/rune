@@ -556,16 +556,21 @@ fn submit_one_for_image(
     shared: &Arc<VulkanDeviceShared>,
     pw: &PendingWrites,
     cb: VulkanCommandBuffer,
-    swapchain_image: Option<vk::Image>,
+    swapchain_image: Option<(vk::Image, Option<&AtomicBool>)>,
 ) -> Result<u64, VulkanError> {
     const STALE_SWAPCHAIN: &str = "write_texture target swapchain frame is no longer active";
     let mut cbs = [cb];
-    let (res, callbacks) = if let Some(img) = swapchain_image {
+    let (res, callbacks) = if let Some((img, frame_live)) = swapchain_image {
         let Some(slot) = lock_unpoison(&shared.active_surfaces).get(&img).cloned() else {
             drop(cbs);
             return Err(VulkanError::InvalidArgument(STALE_SWAPCHAIN));
         };
         let mut guard = lock_unpoison(&slot);
+        if frame_live.is_some_and(|live| !live.load(Ordering::Acquire)) {
+            drop(guard);
+            drop(cbs);
+            return Err(VulkanError::InvalidArgument(STALE_SWAPCHAIN));
+        }
         let Some(st) = guard.as_mut() else {
             drop(guard);
             drop(cbs);
@@ -655,7 +660,7 @@ fn record_pending_write(
     pw: &PendingWrites,
     data: &[u8],
     align: u64,
-    swapchain_image: Option<vk::Image>,
+    swapchain_image: Option<(vk::Image, Option<&AtomicBool>)>,
     mut check_mapped_locked: impl FnMut() -> Option<VulkanError>,
     mut record: impl FnMut(&mut VulkanCommandEncoder, &UploadRef) -> Result<(), VulkanError>,
 ) -> Result<u64, VulkanError> {
@@ -760,7 +765,11 @@ pub(super) fn write_texture(
     if region.is_none() {
         return Ok(shared.sync.last_submitted_serial());
     }
-    let swapchain_image = matches!(dst.inner.memory, TextureMemoryKind::Swapchain).then(|| dst.raw());
+    let frame_live = dst.inner.swapchain_frame.as_ref().map(|(_, live)| live.as_ref());
+    if frame_live.is_some_and(|live| !live.load(Ordering::Acquire)) {
+        return Err(VulkanError::InvalidArgument("write_texture target swapchain frame is no longer active"));
+    }
+    let swapchain_image = matches!(dst.inner.memory, TextureMemoryKind::Swapchain).then(|| (dst.raw(), frame_live));
     record_pending_write(shared, pw, data, 16, swapchain_image, || None, |enc, uref| {
         enc.copy_upload_to_texture(uref, bytes_per_row, rows_per_image, dst, mip_level, origin, extent)
     })
