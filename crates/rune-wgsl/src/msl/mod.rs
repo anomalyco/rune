@@ -15,6 +15,9 @@ mod batch2_tests;
 #[cfg(test)]
 mod binding_tests;
 mod bindings;
+mod component_store;
+#[cfg(test)]
+mod component_store_tests;
 mod ext_sizes;
 #[cfg(test)]
 mod ext_sizes_tests;
@@ -615,7 +618,7 @@ impl<'a> MslWriter<'a> {
                 writeln!(self.out, "{pad}(void)({r});").ok();
             }
             Stmt::IncrDecr { lhs, incr, .. } => {
-                let l = self.emit_expr(lhs);
+                let l = self.emit_lvalue_expr(lhs);
                 writeln!(self.out, "{pad}{l}{};", if *incr { "++" } else { "--" }).ok();
             }
             Stmt::Return { value, .. } => match (value, wrap_ret) {
@@ -756,7 +759,7 @@ impl<'a> MslWriter<'a> {
             }
             Stmt::Assign { lhs, op, rhs, .. } => self.emit_assign_expr(lhs, *op, rhs),
             Stmt::IncrDecr { lhs, incr, .. } => {
-                format!("{}{}", self.emit_expr(lhs), if *incr { "++" } else { "--" })
+                format!("{}{}", self.emit_lvalue_expr(lhs), if *incr { "++" } else { "--" })
             }
             Stmt::Expr(e) => self.emit_expr(e),
             _ => String::new(),
