@@ -8,16 +8,22 @@ fn empty_font() -> FontRef<'static> {
 }
 
 #[test]
-fn cjk_grayscale_uses_mono_hinting_up_to_max_ppem() {
+fn cjk_grayscale_uses_mono_up_to_cap_and_truetype_above() {
+    assert_eq!(CJK_MONO_HINT_MAX, 16.0);
     let font = empty_font();
     for smoothing in [
         FontSmoothing::WindfoilChromium,
         FontSmoothing::Windfoil,
         FontSmoothing::Slug,
     ] {
-        for ppem in [12.0, 13.0, CJK_HINT_MAX] {
+        for ppem in [12.0, 13.0, 16.0] {
             let hint = outline_hinting(smoothing, FaceKind::Cjk, &font, ppem);
             assert_eq!(hint, outline::Hinting::Mono(ppem));
+            assert!(is_tt_hinted(hint));
+        }
+        for ppem in [16.5, 18.0, 19.5, 20.0, CJK_HINT_MAX] {
+            let hint = outline_hinting(smoothing, FaceKind::Cjk, &font, ppem);
+            assert_eq!(hint, outline::Hinting::TrueType(ppem));
             assert!(is_tt_hinted(hint));
         }
         for ppem in [24.5, 25.0, 32.0, f32::NAN] {
@@ -31,7 +37,7 @@ fn cjk_grayscale_uses_mono_hinting_up_to_max_ppem() {
 #[test]
 fn cjk_lcd_and_auto_hinting_stay_unchanged() {
     let font = empty_font();
-    for ppem in [12.0, 13.0, CJK_HINT_MAX] {
+    for ppem in [12.0, 13.0, CJK_MONO_HINT_MAX, 16.5, 19.5, CJK_HINT_MAX] {
         let hint = outline_hinting(FontSmoothing::WindfoilRgb, FaceKind::Cjk, &font, ppem);
         assert_eq!(hint, outline::Hinting::TrueType(ppem));
         assert!(is_tt_hinted(hint));
