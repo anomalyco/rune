@@ -4,7 +4,7 @@
 //! instead: `uv` gives each band's window relative to the rect, `[x0, y0, -x1, y1]` (a negative
 //! `uv.z` marks it; shader.wgsl `base_vs`), and each band shades exactly what the whole quad did
 //! there without overlapping neighbours.
-use crate::render::{Instance, KIND_SHADOW, corner_extent};
+use crate::render::{Instance, Kind, corner_extent};
 
 /// The middle must be at least this many device pixels both ways for bands to pay.
 const MIN_HOLE: f32 = 96.0;
@@ -33,7 +33,7 @@ const MIN_HOLE: f32 = 96.0;
     let hy0 = (y + e).max(inst.clip[1].ceil() - ry);
     let hx1 = (x + w - e).min(inst.clip[2].floor() - rx);
     let hy1 = (y + h - e).min(inst.clip[3].floor() - ry);
-    let grow = if inst.params[1] == KIND_SHADOW {
+    let grow = if inst.kind() == Some(Kind::Shadow) {
         inst.params[2] * 3.0 + 1.0
     } else {
         1.0 + inst.params[2] * 2.0

@@ -6,7 +6,7 @@ use super::{Instance, Node, NodeId, PaintKeep, RuntimeCore, own_key_with, shift}
 #[cfg(debug_assertions)]
 use super::{PaintRec, inh_key};
 #[cfg(debug_assertions)]
-use crate::render::{KIND_LAYER, KIND_LAYER_END};
+use crate::render::Kind;
 #[cfg(debug_assertions)]
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 
@@ -417,8 +417,8 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let bytes = bytemuck::cast_slice::<Instance, u8>;
         let mut depth = 0u32;
         let ok = painted.iter().zip(kept).all(|(p, q)| {
-            let (mut exp, kind) = (*q, q.params[1]);
-            if kind == KIND_LAYER_END {
+            let (mut exp, kind) = (*q, q.kind());
+            if kind == Some(Kind::LayerEnd) {
                 depth = depth.saturating_sub(1);
             } else {
                 if sp.shift_x != 0.0 || sp.shift_y != 0.0 { exp.translate_geometry(sp.shift_x, sp.shift_y); }
@@ -428,7 +428,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
                 if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, sp.shift_y); }
                 else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, sp.shift_y); }
                 else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, sp.shift_y); }
-                if kind == KIND_LAYER { depth += 1; }
+                if kind == Some(Kind::Layer) { depth += 1; }
             }
             bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))
         });

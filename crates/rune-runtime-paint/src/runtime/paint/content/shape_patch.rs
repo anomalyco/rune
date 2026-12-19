@@ -372,9 +372,9 @@ fn recycle_staged_shape(
         return false;
     }
     slice.iter().any(|q| {
-        let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() else {
-            return false;
-        };
+        // Spatial-tagged instances use content-local coords while `dots` are in window space.
+        if q.spatial_id() != 0 { return true; }
+        let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() else { return false; };
         let b = intersect([x0, y0, x1, y1], q.clip);
         b[2] > b[0]
             && b[3] > b[1]
@@ -748,7 +748,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             } else {
                 (base_start, base_end)
             };
-            if self.paint.keep.or_init().cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
+            if self.paint.spatial.cur_sid_of(i) != 0 || self.paint.keep.or_init().cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
                 ok = false; break;
             }
             let base_insts = if retained_active {
@@ -762,8 +762,8 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             // Multi-primitive (`old_len >= 2`) layers never fold on `delta == 0`.
             let wrapped_single_in_layer = old_len == 1
                 && base_start > 0
-                && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && base_insts.get(base_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
+                && base_insts.get(base_start - 1).is_some_and(|q| q.kind() == Some(crate::render::Kind::Layer))
+                && base_insts.get(base_end).is_some_and(|q| q.kind() == Some(crate::render::Kind::LayerEnd));
             if wrapped_single_in_layer {
                 ok = false; break;
             }
@@ -781,7 +781,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
-                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0);
+                .any(|q| q.kind() == Some(crate::render::Kind::Glyph) && q.radii[3] > 0.0);
             if has_outline_glyph || scratch_end - scratch_start != old_len {
                 recycle_staged_shape(&mut spares, n.id, new_shape);
                 ok = false; break;

@@ -7,7 +7,7 @@
 use crate::runtime::paint::paint_ext::*;
 use std::ops::Range;
 
-use crate::render::KIND_LAYER_END;
+use crate::render::Kind;
 use crate::runtime::paint::inh::{self, InhCold};
 use crate::runtime::rect::intersect;
 
@@ -443,7 +443,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             if !ok || ((agg_flags & INNER_ROUND) != 0 && (agg_flags & HAS_TEXT_FADE) != 0) { continue; }
             let inst_range = first.inst_start as usize..ie as usize;
             for q in &self.instances[inst_range.clone()] {
-                if q.params[1] != KIND_LAYER_END {
+                if q.kind() != Some(Kind::LayerEnd) {
                     vis_bounds = shift::union_bounds(vis_bounds, shift::reach(q));
                     has_vis_bounds = true;
                     if bounds_outside_safe(vis_bounds, safe, axes_x, axes_y) { ok = false; break; }
@@ -496,7 +496,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             base_cold_ids.clear();
             if (agg_flags & (INNER_ROUND | INNER_HOVER)) != 0 { base_cold_ids.extend(self.paint.inh_scratch[v + 1..end].iter().map(|h| h.cold)); }
             let check_inst = self.instances[inst_range.clone()].iter().enumerate()
-                .find(|(_, q)| q.params[1] != KIND_LAYER_END)
+                .find(|(_, q)| q.kind() != Some(Kind::LayerEnd))
                 .map(|(off, q)| (inst_range.start + off, q.params[1], q.rect));
             let parent_phase = vn.parent().map_or(0.0, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).snap_phase);
             recorded.push(ScrollSlot {
@@ -746,7 +746,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             if step.step_x != 0.0 || step.step_y != 0.0 {
                 shift::layers::translate_subtree_instances(&mut self.instances[inst.clone()], vp_pclip, has_inner, step.step_x, step.step_y);
                 for (off, q) in self.instances[inst.clone()].iter().enumerate() {
-                    if q.params[1] != KIND_LAYER_END { patched.push((inst.start + off) as u32); }
+                    if q.kind() != Some(Kind::LayerEnd) { patched.push((inst.start + off) as u32); }
                 }
             }
             if step.ddx != 0.0 || step.ddy != 0.0 {

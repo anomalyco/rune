@@ -53,7 +53,7 @@ impl PaintRasterCheckCoreExt for RuntimeCore {
 type Glyph = ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 2]);
 
 fn glyphs(instances: &[Instance]) -> Vec<Glyph> {
-    instances.iter().filter(|i| i.params[1] == KIND_GLYPH).map(|i| (i.rect, i.radii, i.border, i.params, [i.uv[2], i.uv[3]])).collect()
+    instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).map(|i| (i.rect, i.radii, i.border, i.params, [i.uv[2], i.uv[3]])).collect()
 }
 
 /// An unturned glyph or icon drawn larger or smaller than its mask, by more than a 256th: at rest
@@ -61,5 +61,5 @@ fn glyphs(instances: &[Instance]) -> Vec<Glyph> {
 /// zoom shows here.
 fn magnifies(i: &Instance) -> bool {
     let texels = if i.radii[0] > 0.5 { 3.0 } else { 1.0 };
-    i.params[1] == KIND_GLYPH && i.params[0] == 0.0 && i.uv[2] > 0.0 && (i.rect[2] * texels / i.uv[2] - 1.0).abs() > 1.0 / 256.0
+    i.kind() == Some(crate::render::Kind::Glyph) && i.params[0] == 0.0 && i.uv[2] > 0.0 && (i.rect[2] * texels / i.uv[2] - 1.0).abs() > 1.0 / 256.0
 }

@@ -23,7 +23,7 @@
 #[allow(unused_imports)]
 use std::hash::Hasher;
 
-use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT};
+use crate::render::Kind;
 use crate::runtime::paint::keep as retained_keep;
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
@@ -225,7 +225,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         let Some(inst) = self.instances.get(p.abs_idx as usize) else {
             return;
         };
-        if inst.params[1] != KIND_RECT
+        if inst.kind() != Some(Kind::Rect)
             || inst.params[0] != 0.0
             || inst.params[2] != 0.0
             || inst.params[3].to_bits() != p.o.to_bits()
@@ -423,16 +423,16 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 && self
                     .instances
                     .get(abs_idx - 1)
-                    .is_some_and(|q| q.params[1] == KIND_LAYER)
+                    .is_some_and(|q| q.kind() == Some(Kind::Layer))
                 && self
                     .instances
                     .get(abs_idx + 1)
-                    .is_some_and(|q| q.params[1] == KIND_LAYER_END);
+                    .is_some_and(|q| q.kind() == Some(Kind::LayerEnd));
             if wrapped_in_layer {
                 return false;
             }
             let q = &self.instances[abs_idx];
-            if q.params[1] != KIND_RECT
+            if q.kind() != Some(Kind::Rect)
                 || q.params[0] != 0.0
                 || q.params[2] != 0.0
                 || q.params[3].to_bits() != slot.o.to_bits()

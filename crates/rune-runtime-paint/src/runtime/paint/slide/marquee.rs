@@ -247,12 +247,14 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
 ) -> bool {
     let clip = sl.outer[0];
     here.iter().all(|q| {
-        q.clip == clip
-            && (q.fade == fade_exact || (q.params[1] == KIND_GLYPH && q.fade == fade_text))
+        // Spatial-tagged instances use content-local coords while `sl.vp` is in window space.
+        q.spatial_id() == 0
+            && q.clip == clip
+            && (q.fade == fade_exact || (q.kind() == Some(Kind::Glyph) && q.fade == fade_text))
             && translatable_kind(q)
-            && !(q.params[1] == KIND_GLYPH && q.radii[3] > 0.0)
+            && !(q.kind() == Some(Kind::Glyph) && q.radii[3] > 0.0)
             && q.rect.iter().all(|v| v.is_finite() && v.abs() < MAX_MARQUEE_PX)
-    }) && here.iter().filter(|q| q.params[1] == KIND_GLYPH).count()
+    }) && here.iter().filter(|q| q.kind() == Some(Kind::Glyph)).count()
         == glyphs.iter().filter(|g| g.1).count()
 }
 
@@ -352,6 +354,7 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
     ) -> Result<usize, &'static str> {
         let c = &self.keep.or_init().cycles;
         if !motion.flying.is_empty() { return Err("a slide while something flies"); }
+        if self.spatial.has_open() { return Err("a slide in a spatial scope"); }
         if c.open.is_some() { return Err("a slide inside a slide"); }
         if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }
         if c.opened != (i, instances_len) { return Err("a marquee with prior instances"); }

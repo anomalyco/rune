@@ -305,7 +305,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
         }
         if let Some(at) = prev_punch
             && at + 2 < self.instances.len()
-            && self.instances[at].params[1] == crate::render::KIND_LAYER
+            && self.instances[at].kind() == Some(crate::render::Kind::Layer)
         {
             let noop = Instance {
                 rect: [0.0; 4],

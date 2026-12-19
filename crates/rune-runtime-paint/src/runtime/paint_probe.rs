@@ -82,7 +82,7 @@ impl PaintProbeCoreExt for RuntimeCore {
         let mut g_origins = Vec::new();
         let is_icon = self.tree.nodes[i].vis.icon.is_some();
         for inst in &self.instances[content_start..] {
-            if inst.params[1] == crate::render::KIND_GLYPH {
+            if inst.kind() == Some(crate::render::Kind::Glyph) {
                 // Skip icons with an active 1-texel filtering apron (rotating/scaling icons drop
                 // their transparent apron at rest, which shifts quad bounds without moving ink).
                 if is_icon && !self.paint.icon_aprons().is_empty() && inst.uv[2] > 0.0 {

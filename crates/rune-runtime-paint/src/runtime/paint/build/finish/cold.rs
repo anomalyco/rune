@@ -57,7 +57,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         let mut pinned_pages = 0u32;
         for f in self.motion.flights() {
             for q in &f.glyphs {
-                if q.params[1] == KIND_GLYPH {
+                if q.kind() == Some(crate::render::Kind::Glyph) {
                     pinned_pages |= 1u32 << (q.params[2] as u32).min(31);
                 }
             }

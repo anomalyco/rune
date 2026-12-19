@@ -109,6 +109,13 @@ fn ensure_normal_thread_priority() {
 
 fn scrub_instances(instances: &[crate::render::Instance]) -> WarmInstances {
     use crate::render::{BACKDROP_FILTER_PARAM, KIND_RECT, Kind};
+    let scrub_to_rect = |i: &mut crate::render::Instance| {
+        let sid = i.spatial_id();
+        i.params[1] = KIND_RECT;
+        if sid != 0 {
+            *i = i.with_spatial_id(sid);
+        }
+    };
     let mut has_backdrop_blur = false;
     let mut has_backdrop_filter = false;
     let instances = instances
@@ -116,9 +123,9 @@ fn scrub_instances(instances: &[crate::render::Instance]) -> WarmInstances {
         .map(|i| {
             let mut i = *i;
             match i.kind() {
-                Some(Kind::Image) => i.params[1] = KIND_RECT,
+                Some(Kind::Image) => scrub_to_rect(&mut i),
                 Some(Kind::Effect) => {
-                    i.params[1] = KIND_RECT;
+                    scrub_to_rect(&mut i);
                     i.fill = [0.0, 0.0, 0.0, i.fill[3]];
                     i.border = [0.0; 4];
                 }
@@ -127,7 +134,7 @@ fn scrub_instances(instances: &[crate::render::Instance]) -> WarmInstances {
                     if i.params[2] == BACKDROP_FILTER_PARAM {
                         has_backdrop_filter = true;
                     }
-                    i.params[1] = KIND_RECT;
+                    scrub_to_rect(&mut i);
                     i.fill = [0.0; 4];
                     i.border = [0.0; 4];
                 }
@@ -228,5 +235,27 @@ mod tests {
             renderer.core.backdrop_blur.is_none(),
             "warm_frame must not allocate BackdropBlur pyramid/stand-in textures",
         );
+    }
+
+    #[test]
+    fn warm_instances_preserves_spatial_id_when_scrubbing() {
+        use crate::render::{KIND_IMAGE, Kind};
+        let mk = |kind: f32, sid: u16| {
+            Instance {
+                rect: [0.0, 0.0, 16.0, 16.0],
+                fill: [1.0, 0.5, 0.25, 0.8],
+                border: [0.1, 0.2, 0.3, 0.4],
+                params: [0.0, kind, 0.0, 1.0],
+                clip: NO_CLIP,
+                ..Instance::zeroed()
+            }
+            .with_spatial_id(sid)
+        };
+        let warmed = warm_instances(&[mk(KIND_IMAGE, 3), mk(KIND_EFFECT, 7), mk(KIND_BACKDROP_BLUR, 12)]);
+        for (inst, sid) in warmed.instances.iter().zip([3u16, 7, 12]) {
+            assert_eq!(inst.kind(), Some(Kind::Rect));
+            assert_eq!(inst.spatial_id(), sid);
+        }
+        assert!(warmed.has_backdrop_blur);
     }
 }

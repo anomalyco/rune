@@ -560,11 +560,11 @@ fn splitmix64(mut x: u64) -> u64 {
 #[doc(hidden)] pub fn cached_bounds(mut bounds: [f32; 4], insts: &[Instance]) -> [f32; 4] {
     let mut turn_stack: Vec<Option<Turn>> = Vec::new();
     for inst in insts {
-        if inst.params[1] == crate::render::KIND_LAYER_END {
+        if inst.kind() == Some(crate::render::Kind::LayerEnd) {
             turn_stack.pop();
         } else {
             let active_turn = turn_stack.last().copied().flatten();
-            let (mut c0, mut c1, mut c2, mut c3) = if inst.params[1] == crate::render::KIND_LAYER {
+            let (mut c0, mut c1, mut c2, mut c3) = if inst.kind() == Some(crate::render::Kind::Layer) {
                 let lt = inst.layer_transform();
                 let own_turn = lt.map(|lt| Turn::from_layer(lt, inst.rect, NO_CLIP));
                 let next = match own_turn {

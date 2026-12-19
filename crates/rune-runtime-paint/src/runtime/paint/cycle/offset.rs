@@ -10,7 +10,7 @@
 use std::ops::Range;
 
 use crate::live::{LatchOp, LiveValue, Property};
-use crate::render::{Blend, KIND_LAYER, KIND_LAYER_END, Kind, MAX_CACHE_DIM, layer_blur, unpack_u64_f32};
+use crate::render::{Blend, Kind, MAX_CACHE_DIM, layer_blur, unpack_u64_f32};
 use crate::runtime::node_lists::NodeLists;
 use crate::runtime::paint::build::pose;
 use crate::runtime::paint::cache_layer::{RasterPhase, ScaleSettle};
@@ -379,7 +379,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
                 || rt.text.atlas.resident_caches.get(&m.id.0) != Some(&entry.signature)
                 || rt.text.atlas.resident_cache_tiles.contains_key(&m.id.0) { return None; }
             let (mk, cl) = (&rt.instances[ms as usize], &rt.instances[ms as usize + 1]);
-            if mk.params[1] != KIND_LAYER || cl.params[1] != KIND_LAYER_END || mk.params[3] != 1.0
+            if mk.kind() != Some(Kind::Layer) || cl.kind() != Some(Kind::LayerEnd) || mk.params[3] != 1.0
                 || layer_blur::sigma(mk.params[2]) != 0.0 || mk.fill[3] < 1.0
                 || mk.layer_blend() != Blend::SourceOver || !mk.layer_blend_mode().is_normal() || !mk.layer_filter().is_linear() || mk.layer_mips()
                 || mk.layer_transform().is_some() || mk.layer_fade_stops().is_some() || mk.fade != [0; 4]
@@ -570,7 +570,8 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                 || end != subtree_end(&self.tree.nodes, v) || !self.paint.seen.get(v).copied().unwrap_or(false) { continue; }
             let [is, ie] = vrec.inst(&k.rec_extras);
             let inst = is as usize..ie as usize;
-            if inst.is_empty() || inst.end > self.instances.len() || !stationary_clipped_ancestors(self, parent)
+            // Skip spatial-tagged subtrees: `vis_vp` and `seen` checks below use window space.
+            if inst.is_empty() || inst.end > self.instances.len() || (self.paint.spatial.is_active_entries() && (self.paint.spatial.cur_sid_of(v) != 0 || self.instances[inst.clone()].iter().any(|q| q.spatial_id() != 0))) || !stationary_clipped_ancestors(self, parent)
                 || range_conflicts(self, v, end, &inst, &recorded, &lists, &mut above_deps) { continue; }
             let pinh = self.paint.inh_scratch[parent];
             let (pinh_clip, pinh_paint_clip) = self.paint.inh_clips_of(&pinh);
@@ -620,7 +621,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             let Some(kind) = (if has_cache { classify_cached(self, &ctx, &inst, &mut snap_boxes) }
                 else { classify_rigid(self, &ctx, &inst, &mut snap_boxes) }) else { continue };
             let check_inst = self.instances[inst.clone()].iter().enumerate()
-                .find(|(_, q)| q.params[1] != KIND_LAYER_END).map(|(off, q)| (inst.start + off, q.params[1], q.rect));
+                .find(|(_, q)| q.kind() != Some(Kind::LayerEnd)).map(|(off, q)| (inst.start + off, q.params[1], q.rect));
             let has_rewind_target = self.tree.nodes[v..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
             // `Cached` can toggle `paint.seen` on `desc_ranges`, which slot-delta recording cannot emit.
             let rewind_exact = !has_rewind_target || match &kind {
@@ -727,7 +728,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         if step.step_x != 0.0 || step.step_y != 0.0 {
             shift::layers::translate_subtree_instances(&mut self.instances[inst.clone()], outer_paint_clip, false, step.step_x, step.step_y);
             for (off, q) in self.instances[inst.clone()].iter().enumerate() {
-                if q.params[1] != KIND_LAYER_END { patched.push((inst.start + off) as u32); }
+                if q.kind() != Some(Kind::LayerEnd) { patched.push((inst.start + off) as u32); }
             }
         }
         if let Some((ranges, overlay_nodes)) = &hit_info {

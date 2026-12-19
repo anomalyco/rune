@@ -132,7 +132,7 @@ fn outline_glyph_bins_invariant(
     cur_ox: f32,
     d_int: f32,
 ) {
-    if src.params[1] == crate::render::KIND_GLYPH && src.radii[3] == 1.0 {
+    if src.kind() == Some(crate::render::Kind::Glyph) && src.radii[3] == 1.0 {
         let raw_pen = src.radii[0] - prev_ox;
         let mut pen_i = raw_pen.floor();
         let mut subpx = ((raw_pen - pen_i) * 60.0).round();

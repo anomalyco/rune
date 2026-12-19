@@ -428,7 +428,7 @@ impl RuntimeCore {
             let patch_right = band_right.is_some();
             for (idx, inst) in self.instances[first_instance..].iter_mut().enumerate() {
                 let abs = first_instance + idx;
-                if inst.params[1] == crate::render::KIND_LAYER_END
+                if inst.kind() == Some(crate::render::Kind::LayerEnd)
                     || faded_slot.is_some_and(|at| abs == at || abs == at + 1)
                 {
                     continue;

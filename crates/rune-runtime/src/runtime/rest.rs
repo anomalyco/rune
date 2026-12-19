@@ -677,7 +677,7 @@ fn relocated_image_uv_target(
     inst: &Instance,
     moved: &[crate::pixels::RelocatedSlot],
 ) -> Option<(usize, [f32; 2])> {
-    if inst.params[1] != KIND_IMAGE {
+    if inst.kind() != Some(crate::render::Kind::Image) {
         return None;
     }
     let page_f = inst.params[0];
