@@ -13,6 +13,9 @@ use rune_paint::{Kind, MAX_SPATIAL_NODES};
 use rune_runtime::runtime::RuntimeCore;
 use rune_runtime::runtime::paint::spatial::{DrawChunk, PrevDrawChunk};
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
+
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 const ORD_K: u64 = 0x9e37_79b9_7f4a_7c15;
 
