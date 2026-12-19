@@ -573,12 +573,12 @@ impl Renderer {
     pub fn next_instances_with_prefix(
         &mut self,
         paint: u64,
-        patched: Option<Vec<u32>>,
+        patched: Option<&[u32]>,
         prefix: Option<UploadPrefixProof>,
         instances: &[Instance],
     ) {
         let id = (instances.as_ptr().addr(), instances.len());
-        self.uploads.next = Some((paint, patched, id));
+        self.uploads.set_next(paint, patched, id);
         self.uploads.next_prefix = prefix.map(|p| (p, id));
         self.clear_damage_verified_prefix();
     }

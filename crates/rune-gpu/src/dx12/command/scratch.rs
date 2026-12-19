@@ -7,7 +7,7 @@ use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView, UploadSlabPi
 use crate::win_com::d3d12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES, ID3D12Resource};
 
 use super::init::RecordedLazyInit;
-use super::{Dx12QuerySet, PendingBarrier, validate};
+use super::{Dx12QuerySet, EncoderPendingMap, PendingBarrier, validate};
 
 /// Maximum retained element capacity per pooled scratch `Vec` after `clear()`.
 ///
@@ -200,13 +200,15 @@ pub(crate) struct Dx12EncoderScratch {
     pub(super) pending_barriers: Vec<PendingBarrier>,
     /// Transient D3D12 barrier batch reused across `flush_pending_barriers` calls; always cleared
     /// immediately after `ResourceBarrier` so no borrowed `ManuallyDrop` COM pointer lingers.
-    pub(super) raw_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    pub(crate) raw_barriers: Vec<D3D12_RESOURCE_BARRIER>,
     pub(super) local_tex_states: FxHashMap<usize, RecordedTextureStates>,
     pub(super) local_buf_states: FxHashMap<usize, RecordedBufferState>,
     pub(super) local_lazy_init: FxHashMap<usize, RecordedLazyInit>,
     pub(crate) initial_tex_states: Vec<RecordedTextureStates>,
     pub(crate) initial_buf_states: Vec<RecordedBufferState>,
     pub(crate) lazy_init_ops: Vec<RecordedLazyInit>,
+    pub(crate) pending_maps: Vec<EncoderPendingMap>,
+    pub(crate) pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl Dx12EncoderScratch {
@@ -223,6 +225,8 @@ impl Dx12EncoderScratch {
             initial_tex_states,
             initial_buf_states,
             lazy_init_ops,
+            pending_maps,
+            pending_work_done,
         } = self;
         retained.clear();
         clear_and_cap_vec(pending_barriers);
@@ -233,6 +237,8 @@ impl Dx12EncoderScratch {
         clear_and_cap_vec(initial_tex_states);
         clear_and_cap_vec(initial_buf_states);
         clear_and_cap_vec(lazy_init_ops);
+        clear_and_cap_vec(pending_maps);
+        clear_and_cap_vec(pending_work_done);
     }
 
     /// Returns the number of queued barriers, clearing and reserving `raw_barriers` when non-zero.
@@ -279,6 +285,8 @@ impl Dx12EncoderScratch {
             && self.initial_tex_states.is_empty()
             && self.initial_buf_states.is_empty()
             && self.lazy_init_ops.is_empty()
+            && self.pending_maps.is_empty()
+            && self.pending_work_done.is_empty()
     }
 }
 

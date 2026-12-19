@@ -88,8 +88,10 @@ pub struct Uploads {
     /// `Atlas::global_clock` as last seen by `prepare`, so real atlas evictions/resets
     /// advance `atlas_structural_gen` while pure overflow-page appends stay non-evicting.
     pub atlas_clock: u64,
-    /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
-    pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
+    /// `(paint, has_patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
+    pub next: Option<(u64, bool, (usize, usize))>,
+    /// Reusable slot-index buffer populated when `next`'s `has_patched` flag is `true`.
+    pub next_patched: Vec<u32>,
     /// Certified unchanged same-offset prefix/span proof paired with `(ptr, len)` for the next UI frame.
     pub next_prefix: Option<(prefix::UploadPrefixProof, (usize, usize))>,
     /// Renderer-side epoch stamp recorded when the active UI `Baseline::Shadow` was installed.
@@ -201,6 +203,7 @@ impl Default for Uploads {
             atlas_resets: 0,
             atlas_clock: 0,
             next: None,
+            next_patched: Vec::new(),
             next_prefix: None,
             shadow_stamp: None,
             shadow_small_frames: 0,
@@ -248,6 +251,24 @@ impl Default for Uploads {
 }
 
 impl Uploads {
+    /// Arms `(paint, patched, id)` for the next live UI `prepare`, reusing [`Self::next_patched`]
+    /// backing capacity across `loop_only` frames.
+    pub(crate) fn set_next(&mut self, paint: u64, patched: Option<&[u32]>, id: (usize, usize)) {
+        let has_patched = if let Some(slots) = patched {
+            let prev_cap = self.next_patched.capacity();
+            self.next_patched.clear();
+            self.next_patched.extend_from_slice(slots);
+            if self.next_patched.capacity() != prev_cap {
+                self.sync_gauge();
+            }
+            true
+        } else {
+            self.next_patched.clear();
+            false
+        };
+        self.next = Some((paint, has_patched, id));
+    }
+
     /// Advances the monotonic prepare sequence (wrapping past zero so armed latches stay non-zero).
     #[inline]
     pub fn bump_prepare_seq(&mut self) {
@@ -288,6 +309,7 @@ impl Uploads {
 
     pub fn invalidate_ui_baseline(&mut self) {
         self.next = None;
+        self.next_patched.clear();
         self.next_prefix = None;
         self.shadow_stamp = None;
         self.reset_shadow_hysteresis();
@@ -357,7 +379,8 @@ impl Uploads {
                 + self.orphaned_wide_skipped.capacity()
                     * std::mem::size_of::<std::ops::Range<u32>>()
                 + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>()
-                + self.block_flags.capacity();
+                + self.block_flags.capacity()
+                + self.next_patched.capacity() * std::mem::size_of::<u32>();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
@@ -376,6 +399,9 @@ impl Uploads {
         self.run_bounds_len = 0;
         self.run_bounds_valid = false;
         self.run_bounds_trivial = false;
+        if self.next.is_none() {
+            self.next_patched = Vec::new();
+        }
         self.sync_gauge();
     }
 
@@ -410,6 +436,9 @@ impl Uploads {
             if self.block_flags.capacity() > target.saturating_add(target >> 1) {
                 self.block_flags.shrink_to(target);
             }
+        }
+        if self.next.is_none() {
+            self.next_patched = Vec::new();
         }
         self.sync_gauge();
     }

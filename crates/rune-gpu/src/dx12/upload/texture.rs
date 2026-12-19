@@ -366,6 +366,24 @@ impl Dx12Texture {
             .unwrap_or(D3D12_RESOURCE_STATE_COMMON)
     }
 
+    /// Advances `subresource`'s state to `D3D12_RESOURCE_STATE_COPY_DEST`, snapshotting the prior
+    /// state slice into `shadow` and returning `Some(prev)` when a barrier is needed before
+    /// copying.
+    pub(crate) fn take_subresource_copy_dest_transition(
+        &self,
+        subresource: u32,
+        shadow: &mut crate::dx12::command::LazyInitShadow,
+    ) -> Option<D3D12_RESOURCE_STATES> {
+        let mut states = self.subresource_states.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = states.get(subresource as usize).copied()?;
+        if cur == D3D12_RESOURCE_STATE_COPY_DEST {
+            return None;
+        }
+        shadow.save_tex_state_snapshot(self, &states);
+        states[subresource as usize] = D3D12_RESOURCE_STATE_COPY_DEST;
+        Some(cur)
+    }
+
     pub(crate) fn transition_subresource_on(
         &self,
         list: &ID3D12GraphicsCommandList,

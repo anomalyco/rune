@@ -217,6 +217,8 @@ struct Inner {
     /// Mapped chunks holding pending writes.
     active: Vec<Chunk>,
     free: Vec<Chunk>,
+    /// Reusable drain buffer swapped with [`ReturnedQueue`] to retain `Vec` capacity.
+    returned_scratch: Vec<Chunk>,
     normal: ring::State,
     oversized_free: VecDeque<Chunk>,
     oversized: oversized::State,
@@ -316,6 +318,7 @@ impl Staging {
                 submit_cv: std::sync::Condvar::new(),
                 inner: Mutex::new(Inner {
                     device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
+                    returned_scratch: Vec::new(),
                     normal: ring::State::Burst, oversized_free: VecDeque::new(),
                     oversized: oversized::State::Cold,
                     pending: Vec::new(), pending_bytes: 0, staged_bytes: 0,
@@ -458,7 +461,10 @@ impl Staging {
     pub fn cpu_heap_bytes(&self) -> usize {
         let inner = {
             let s = self.lock();
-            let chunks = (s.active.capacity() + s.free.capacity() + s.oversized_free.capacity())
+            let chunks = (s.active.capacity()
+                + s.free.capacity()
+                + s.oversized_free.capacity()
+                + s.returned_scratch.capacity())
                 .saturating_mul(std::mem::size_of::<Chunk>());
             let pending = s
                 .pending
@@ -645,7 +651,9 @@ impl Inner {
 
     /// Moves chunks the GPU is done with to the free lists, pushing overflow/evicted chunks to `retired`.
     fn receive(&mut self, atomics: &StagingAtomics, returned: &ReturnedQueue, retired: &mut Vec<Chunk>) {
-        for mut chunk in returned.take(atomics) {
+        let mut drained = std::mem::take(&mut self.returned_scratch);
+        returned.take(atomics, &mut drained);
+        for mut chunk in drained.drain(..) {
             let size = chunk.buffer.size();
             chunk.used = 0;
             if size <= KEEP_CHUNK_MAX {
@@ -662,6 +670,10 @@ impl Inner {
                 retired.push(chunk);
             }
         }
+        if drained.capacity() > KEEP_CHUNKS * 4 {
+            drained.shrink_to(KEEP_CHUNKS);
+        }
+        self.returned_scratch = drained;
     }
 
     fn encode(

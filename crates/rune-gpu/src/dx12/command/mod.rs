@@ -88,8 +88,6 @@ pub(in crate::dx12::command) struct PendingBarrier<R = ID3D12Resource> {
 pub struct Dx12CommandBuffer {
     pub(crate) list: Option<SendCom<ID3D12GraphicsCommandList>>,
     pub(crate) scratch: Box<Dx12EncoderScratch>,
-    pub(crate) pending_maps: Vec<EncoderPendingMap>,
-    pub(crate) pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
     pub(crate) drain_marker: Option<(u32, u32)>,
     pub(crate) trim_state: Option<AllocatorTrimState>,
     pub(crate) stats: SubmissionStats,
@@ -168,8 +166,6 @@ pub struct Dx12CommandEncoder {
     local_queries: validate::LocalQueryWrites,
     pub(crate) graphics_state: pass_state::Dx12GraphicsPassState,
     pub(crate) compute_state: pass_state::Dx12ComputePassState,
-    pending_maps: Vec<EncoderPendingMap>,
-    pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
     encoding: EncodingState,
     list_state: ListState,
     heaps_bound: bool,
@@ -179,60 +175,57 @@ pub struct Dx12CommandEncoder {
     pub(super) device: Dx12Device,
 }
 
-impl Dx12CommandEncoder {
-    pub(crate) fn new(device: &Dx12Device, label: types::Label<'_>) -> Result<Self, Dx12Error> {
-        device.sync.try_reap_idle_buffers();
-        let (allocator, trim_state) = device.sync.acquire_allocator(device.vendor_id)?;
-        let scratch = device.sync.cmd_pool.acquire_scratch();
-        set_debug_name(&*allocator, label);
-        let mut encoding = EncodingState::Idle;
-        let _ = encoding.step(EncodingEvent::Begin);
-        Ok(Self {
-            device: device.clone(),
-            allocator: Some(allocator),
-            list: None,
-            scratch: Some(scratch),
-            encoding,
-            list_state: ListState::Closed,
-            heaps_bound: false,
-            trim_state,
-            stats: SubmissionStats::default(),
-            local_queries: validate::LocalQueryWrites::default(),
-            graphics_state: pass_state::Dx12GraphicsPassState::new(),
-            compute_state: pass_state::Dx12ComputePassState::new(),
-            pending_maps: Vec::new(),
-            pending_work_done: Vec::new(),
-        })
+/// Disjoint mutable view of [`Dx12CommandEncoder`] fields outside `graphics_state` and
+/// `compute_state`, enabling zero-copy split borrows when flushing deferred pass state.
+pub(super) struct EncoderRecorder<'a> {
+    pub(super) list: &'a mut Option<SendCom<ID3D12GraphicsCommandList>>,
+    pub(super) scratch: &'a mut Dx12EncoderScratch,
+    pub(super) encoding: &'a mut EncodingState,
+    pub(super) list_state: &'a mut ListState,
+    pub(super) heaps_bound: &'a mut bool,
+    pub(super) stats: &'a mut SubmissionStats,
+    pub(super) allocator: &'a Option<SendCom<ID3D12CommandAllocator>>,
+    pub(super) device: &'a Dx12Device,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn make_recorder<'a>(
+    list: &'a mut Option<SendCom<ID3D12GraphicsCommandList>>,
+    scratch: &'a mut Option<Box<Dx12EncoderScratch>>,
+    encoding: &'a mut EncodingState,
+    list_state: &'a mut ListState,
+    heaps_bound: &'a mut bool,
+    stats: &'a mut SubmissionStats,
+    allocator: &'a Option<SendCom<ID3D12CommandAllocator>>,
+    device: &'a Dx12Device,
+) -> EncoderRecorder<'a> {
+    EncoderRecorder {
+        list,
+        scratch: scratch.as_deref_mut().expect("scratch live before finish"),
+        encoding,
+        list_state,
+        heaps_bound,
+        stats,
+        allocator,
+        device,
     }
+}
 
-    #[inline]
-    pub(crate) fn device_key(&self) -> crate::types::DeviceKey { self.device.key() }
-
+impl EncoderRecorder<'_> {
     #[inline]
     pub(super) fn scratch(&self) -> &Dx12EncoderScratch {
-        self.scratch.as_deref().expect("scratch live before finish")
+        self.scratch
     }
 
     #[inline]
     pub(super) fn scratch_mut(&mut self) -> &mut Dx12EncoderScratch {
-        self.scratch.as_deref_mut().expect("scratch live before finish")
+        self.scratch
     }
 
     #[inline]
     pub(super) fn retained_mut(&mut self) -> &mut RetainedResources {
-        &mut self.scratch_mut().retained
-    }
-
-    pub fn encoding_state(&self) -> EncodingState {
-        self.encoding
-    }
-
-    pub fn list_state(&self) -> ListState {
-        self.list_state
-    }
-
-    pub fn trim_state(&self) -> AllocatorTrimState {
-        self.trim_state
+        &mut self.scratch.retained
     }
 
     fn accept_resource_state(&self, target: D3D12_RESOURCE_STATES) -> bool {
@@ -241,20 +234,21 @@ impl Dx12CommandEncoder {
         false
     }
 
-    /// Records a local per-subresource transition without mutating shared `Dx12Texture` state.
-    pub fn queue_texture_subresource(
+    pub(super) fn queue_texture_subresource(
         &mut self,
         texture: &Dx12Texture,
         subresource: u32,
         target: D3D12_RESOURCE_STATES,
     ) {
-        if !self.accept_resource_state(target) { return; }
+        if !self.accept_resource_state(target) {
+            return;
+        }
         let idx = subresource as usize;
         let sub_count = texture.subresource_count();
         if idx >= sub_count {
             return;
         }
-        let scratch = self.scratch.as_deref_mut().expect("scratch live before finish");
+        let scratch = &mut *self.scratch;
         let entry = scratch
             .local_tex_states
             .entry(texture.identity())
@@ -282,7 +276,11 @@ impl Dx12CommandEncoder {
                 *slot = Some((first, target));
                 if first != target {
                     clear::coalesce_transition_entry(
-                        &mut scratch.pending_barriers, &texture.resource, subresource, first, target,
+                        &mut scratch.pending_barriers,
+                        &texture.resource,
+                        subresource,
+                        first,
+                        target,
                     );
                 }
                 let _ = self.encoding.step(EncodingEvent::QueueBarrier);
@@ -304,7 +302,11 @@ impl Dx12CommandEncoder {
                 }
                 *slot = Some((first, next));
                 if clear::coalesce_transition_entry(
-                    &mut scratch.pending_barriers, &texture.resource, subresource, prev, next,
+                    &mut scratch.pending_barriers,
+                    &texture.resource,
+                    subresource,
+                    prev,
+                    next,
                 ) {
                     let _ = self.encoding.step(EncodingEvent::QueueBarrier);
                 }
@@ -312,44 +314,50 @@ impl Dx12CommandEncoder {
         }
     }
 
-    /// Records transitions for a texture view's `(mip, layer)` subresource range across the D3D12
-    /// plane(s) selected by its aspect and target state.
-    pub fn queue_texture_view(
+    pub(super) fn queue_texture_view(
         &mut self,
         view: &Dx12TextureView,
         target: D3D12_RESOURCE_STATES,
     ) {
-        if !self.accept_resource_state(target) { return; }
+        if !self.accept_resource_state(target) {
+            return;
+        }
         let tex = &view.texture;
         let (planes, len) = clear::view_transition_planes(
-            tex.format, view.format, view.aspect, tex.plane_slice, tex.plane_count(), target,
+            tex.format,
+            view.format,
+            view.aspect,
+            tex.plane_slice,
+            tex.plane_count(),
+            target,
         );
         let mips = clear::view_mip_range(view);
         for layer in clear::view_layer_range(view) {
             for mip in mips.clone() {
                 for &plane in &planes[..len] {
-                    self.queue_texture_subresource(tex, tex.calc_subresource_plane(mip, layer, plane), target);
+                    self.queue_texture_subresource(
+                        tex,
+                        tex.calc_subresource_plane(mip, layer, plane),
+                        target,
+                    );
                 }
             }
         }
     }
 
-    /// Records transitions across all subresources of `texture`.
-    pub fn queue_texture_transition(&mut self, texture: &Dx12Texture, target: D3D12_RESOURCE_STATES) {
-        if !self.accept_resource_state(target) { return; }
-        for sub in 0..(texture.subresource_count() as u32) {
-            self.queue_texture_subresource(texture, sub, target);
+    pub(super) fn queue_buffer_transition(
+        &mut self,
+        buffer: &Dx12Buffer,
+        target: D3D12_RESOURCE_STATES,
+    ) {
+        if !self.accept_resource_state(target) {
+            return;
         }
-    }
-
-    /// Records a local buffer transition without mutating shared `Dx12Buffer` state.
-    pub fn queue_buffer_transition(&mut self, buffer: &Dx12Buffer, target: D3D12_RESOURCE_STATES) {
-        if !self.accept_resource_state(target) { return; }
         if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
             return;
         }
         let id = buffer.identity();
-        let scratch = self.scratch.as_deref_mut().expect("scratch live before finish");
+        let scratch = &mut *self.scratch;
         if let Some(rec) = scratch.local_buf_states.get_mut(&id) {
             let prev = rec.final_state;
             let next = combine_buffer_state(prev, target);
@@ -368,8 +376,11 @@ impl Dx12CommandEncoder {
             }
             rec.final_state = next;
             if clear::coalesce_transition_entry(
-                &mut scratch.pending_barriers, &buffer.resource,
-                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, prev, next,
+                &mut scratch.pending_barriers,
+                &buffer.resource,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                prev,
+                next,
             ) {
                 let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
@@ -387,17 +398,20 @@ impl Dx12CommandEncoder {
             );
             if first != target {
                 clear::coalesce_transition_entry(
-                    &mut scratch.pending_barriers, &buffer.resource,
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, first, target,
+                    &mut scratch.pending_barriers,
+                    &buffer.resource,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    first,
+                    target,
                 );
             }
             let _ = self.encoding.step(EncodingEvent::QueueBarrier);
         }
     }
 
-    pub(super) fn ensure_list(&mut self) -> Result<&ID3D12GraphicsCommandList, Dx12Error> {
+    pub(super) fn ensure_list(&mut self) -> Result<(), Dx12Error> {
         let eff = self.encoding.step(EncodingEvent::RecordCommand);
-        if (eff == EncodingEffect::OpenListAndFlushBarriers || self.list_state == ListState::Closed)
+        if (eff == EncodingEffect::OpenListAndFlushBarriers || *self.list_state == ListState::Closed)
             && self.list.is_none()
         {
             let alloc = self.allocator.as_deref().expect("allocator live before finish");
@@ -405,34 +419,22 @@ impl Dx12CommandEncoder {
                 let _ = self.encoding.step(EncodingEvent::Fail);
                 e
             })?;
-            self.list = Some(list);
-            self.list_state = ListState::Open;
-            self.heaps_bound = false;
+            *self.list = Some(list);
+            *self.list_state = ListState::Open;
+            *self.heaps_bound = false;
             self.stats.lists += 1;
         }
         self.flush_pending_barriers();
-        Ok(self.list.as_deref().expect("list opened above"))
-    }
-
-    fn ensure_descriptor_heaps(&mut self) {
-        if self.heaps_bound {
-            return;
-        }
-        let Some(list) = self.list.as_ref() else { return };
-        let heaps = [
-            Some(self.device.heaps.general.raw.clone()),
-            Some(self.device.heaps.samplers.raw.clone()),
-        ];
-        // SAFETY: binding the device's two shader-visible descriptor heaps on open command list.
-        unsafe { list.SetDescriptorHeaps(&heaps) };
-        self.heaps_bound = true;
+        Ok(())
     }
 
     pub(super) fn flush_pending_barriers(&mut self) {
         let Some(list) = self.list.as_ref() else { return };
-        let scratch = self.scratch.as_deref_mut().expect("scratch live before finish");
+        let scratch = &mut *self.scratch;
         let used = scratch.prepare_raw_barriers();
-        if used == 0 { return; }
+        if used == 0 {
+            return;
+        }
         for b in &scratch.pending_barriers {
             if b.is_uav {
                 scratch.raw_barriers.push(D3D12_RESOURCE_BARRIER {
@@ -465,6 +467,172 @@ impl Dx12CommandEncoder {
         // SAFETY: `raw_barriers` slice and all borrowed resources remain live during `ResourceBarrier`.
         unsafe { list.ResourceBarrier(&scratch.raw_barriers) };
         scratch.finish_barrier_flush(used);
+    }
+}
+
+impl Dx12CommandEncoder {
+    pub(crate) fn new(device: &Dx12Device, label: types::Label<'_>) -> Result<Self, Dx12Error> {
+        device.sync.try_reap_idle_buffers();
+        let (allocator, trim_state) = device.sync.acquire_allocator(device.vendor_id)?;
+        let scratch = device.sync.cmd_pool.acquire_scratch();
+        set_debug_name(&*allocator, label);
+        let mut encoding = EncodingState::Idle;
+        let _ = encoding.step(EncodingEvent::Begin);
+        Ok(Self {
+            device: device.clone(),
+            allocator: Some(allocator),
+            list: None,
+            scratch: Some(scratch),
+            encoding,
+            list_state: ListState::Closed,
+            heaps_bound: false,
+            trim_state,
+            stats: SubmissionStats::default(),
+            local_queries: validate::LocalQueryWrites::default(),
+            graphics_state: pass_state::Dx12GraphicsPassState::new(),
+            compute_state: pass_state::Dx12ComputePassState::new(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn device_key(&self) -> crate::types::DeviceKey { self.device.key() }
+
+    #[inline]
+    pub(super) fn scratch(&self) -> &Dx12EncoderScratch {
+        self.scratch.as_deref().expect("scratch live before finish")
+    }
+
+    #[inline]
+    pub(super) fn scratch_mut(&mut self) -> &mut Dx12EncoderScratch {
+        self.scratch.as_deref_mut().expect("scratch live before finish")
+    }
+
+    #[inline]
+    pub(super) fn retained_mut(&mut self) -> &mut RetainedResources {
+        &mut self.scratch_mut().retained
+    }
+
+    #[inline]
+    pub(super) fn recorder(&mut self) -> EncoderRecorder<'_> {
+        make_recorder(
+            &mut self.list,
+            &mut self.scratch,
+            &mut self.encoding,
+            &mut self.list_state,
+            &mut self.heaps_bound,
+            &mut self.stats,
+            &self.allocator,
+            &self.device,
+        )
+    }
+
+    #[inline]
+    pub(super) fn split_graphics(
+        &mut self,
+    ) -> (&mut pass_state::Dx12GraphicsPassState, EncoderRecorder<'_>) {
+        (
+            &mut self.graphics_state,
+            make_recorder(
+                &mut self.list,
+                &mut self.scratch,
+                &mut self.encoding,
+                &mut self.list_state,
+                &mut self.heaps_bound,
+                &mut self.stats,
+                &self.allocator,
+                &self.device,
+            ),
+        )
+    }
+
+    #[inline]
+    pub(super) fn split_compute(
+        &mut self,
+    ) -> (&mut pass_state::Dx12ComputePassState, EncoderRecorder<'_>) {
+        (
+            &mut self.compute_state,
+            make_recorder(
+                &mut self.list,
+                &mut self.scratch,
+                &mut self.encoding,
+                &mut self.list_state,
+                &mut self.heaps_bound,
+                &mut self.stats,
+                &self.allocator,
+                &self.device,
+            ),
+        )
+    }
+
+    pub fn encoding_state(&self) -> EncodingState {
+        self.encoding
+    }
+
+    pub fn list_state(&self) -> ListState {
+        self.list_state
+    }
+
+    pub fn trim_state(&self) -> AllocatorTrimState {
+        self.trim_state
+    }
+
+    /// Records a local per-subresource transition without mutating shared `Dx12Texture` state.
+    pub fn queue_texture_subresource(
+        &mut self,
+        texture: &Dx12Texture,
+        subresource: u32,
+        target: D3D12_RESOURCE_STATES,
+    ) {
+        self.recorder().queue_texture_subresource(texture, subresource, target);
+    }
+
+    /// Records transitions for a texture view's `(mip, layer)` subresource range across the D3D12
+    /// plane(s) selected by its aspect and target state.
+    pub fn queue_texture_view(&mut self, view: &Dx12TextureView, target: D3D12_RESOURCE_STATES) {
+        self.recorder().queue_texture_view(view, target);
+    }
+
+    /// Records transitions across all subresources of `texture`.
+    pub fn queue_texture_transition(
+        &mut self,
+        texture: &Dx12Texture,
+        target: D3D12_RESOURCE_STATES,
+    ) {
+        let mut rec = self.recorder();
+        if !rec.accept_resource_state(target) {
+            return;
+        }
+        for sub in 0..(texture.subresource_count() as u32) {
+            rec.queue_texture_subresource(texture, sub, target);
+        }
+    }
+
+    /// Records a local buffer transition without mutating shared `Dx12Buffer` state.
+    pub fn queue_buffer_transition(&mut self, buffer: &Dx12Buffer, target: D3D12_RESOURCE_STATES) {
+        self.recorder().queue_buffer_transition(buffer, target);
+    }
+
+    pub(super) fn ensure_list(&mut self) -> Result<&ID3D12GraphicsCommandList, Dx12Error> {
+        self.recorder().ensure_list()?;
+        Ok(self.list.as_deref().expect("list opened above"))
+    }
+
+    fn ensure_descriptor_heaps(&mut self) {
+        if self.heaps_bound {
+            return;
+        }
+        let Some(list) = self.list.as_ref() else { return };
+        let heaps = [
+            Some(self.device.heaps.general.raw.clone()),
+            Some(self.device.heaps.samplers.raw.clone()),
+        ];
+        // SAFETY: binding the device's two shader-visible descriptor heaps on open command list.
+        unsafe { list.SetDescriptorHeaps(&heaps) };
+        self.heaps_bound = true;
+    }
+
+    pub(super) fn flush_pending_barriers(&mut self) {
+        self.recorder().flush_pending_barriers();
     }
 
     pub fn write_timestamp(&mut self, query_set: &Dx12QuerySet, query_index: u32) -> Result<(), Dx12Error> {
@@ -526,7 +694,7 @@ impl Dx12CommandEncoder {
         range: core::ops::Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
-        self.pending_maps.push(EncoderPendingMap {
+        self.scratch_mut().pending_maps.push(EncoderPendingMap {
             buffer: buffer.clone(),
             mode,
             range,
@@ -536,7 +704,7 @@ impl Dx12CommandEncoder {
 
     /// Stages `callback` to run once THIS encoder's submission finishes on the GPU (P1-8).
     pub fn on_submitted_work_done(&mut self, callback: impl FnOnce() + Send + 'static) {
-        self.pending_work_done.push(Box::new(callback));
+        self.scratch_mut().pending_work_done.push(Box::new(callback));
     }
 
     /// Transitions a texture into `PRESENT` state prior to `Dx12SurfaceTexture::present`.
@@ -626,14 +794,14 @@ impl Dx12CommandEncoder {
         let inline_clears = validate::stage_pass_begin(
             self,
             |enc| {
-                let clears = enc.prepare_inline_clears(&pending_lazy)?;
+                let clears = enc.recorder().prepare_inline_clears(&pending_lazy)?;
                 let _ = enc.ensure_list()?;
                 Ok(clears)
             },
             |enc| begin_ts.map_or(Ok(()), |(qs, idx)| enc.write_timestamp(qs, idx)),
         )?;
         self.ensure_descriptor_heaps();
-        self.commit_prepared_lazy_init(inline_clears, &pending_lazy);
+        self.recorder().commit_prepared_lazy_init(inline_clears, &pending_lazy);
 
         let mut raw_rtvs = SmallVec::<_, 8>::with_capacity(validated_colors.len());
         for &(ca, rtv) in &validated_colors {
@@ -759,8 +927,6 @@ impl Dx12CommandEncoder {
                 list: None,
                 drain_marker: None,
                 scratch: self.scratch.take().expect("scratch live before finish"),
-                pending_maps: core::mem::take(&mut self.pending_maps),
-                pending_work_done: core::mem::take(&mut self.pending_work_done),
             });
         }
         let list = self.list.take().expect("list present");
@@ -782,8 +948,6 @@ impl Dx12CommandEncoder {
             list: Some(list),
             drain_marker,
             scratch: self.scratch.take().expect("scratch live before finish"),
-            pending_maps: core::mem::take(&mut self.pending_maps),
-            pending_work_done: core::mem::take(&mut self.pending_work_done),
         })
     }
 }
