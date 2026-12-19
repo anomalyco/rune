@@ -37,13 +37,14 @@ dbus = ["rune-el/dbus"]
 desktop-shell = ["rune-el/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools"]
 frame-profile = ["rune-el/frame-profile", "rune-render-core/frame-profile"]
-headless = ["rune-el/headless"]
+headless = ["static-html-snapshot", "rune-el/headless"]
 hot = ["dep:subsecond", "dep:rune-preview", "devtools", "rune-preview/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell"]
 json = ["dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
 media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media"]
 retained-paint = []
 spellcheck = ["dep:rune-spell", "rune-el/spellcheck"]
+static-html-snapshot = ["rune-el/static-html-snapshot"]
 test-helpers = [
     "a11y-tree",
     "devtools",

@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub static USED_TIFF_TO_PNG: AtomicBool = AtomicBool::new(false);
 /// Set by `Tx::snapshot_static_html` and `Tx::snapshot_static_html_erased`.
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub static USED_STATIC_HTML_SNAPSHOT: AtomicBool = AtomicBool::new(false);
 /// Set by file-dialog, photo-picker, and `FileDialogs` builders.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -151,7 +151,7 @@ static USED_RETAINED_REGION: AtomicBool = AtomicBool::new(false);
 /// Marks the static-HTML snapshot subsystem used.
 #[inline(always)]
 #[doc(hidden)] pub fn mark_static_html_snapshot() {
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
     USED_STATIC_HTML_SNAPSHOT.store(true, Ordering::Relaxed);
 }
 

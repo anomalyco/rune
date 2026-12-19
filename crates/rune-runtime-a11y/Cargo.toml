@@ -28,8 +28,9 @@ accessibility = [
     "rune-runtime/accessibility",
 ]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
-headless = ["rune-el/headless", "rune-runtime/headless"]
+headless = ["static-html-snapshot", "rune-el/headless", "rune-runtime/headless"]
 json = ["dep:rune-json", "rune-core/json", "rune-el/json", "rune-runtime/json"]
+static-html-snapshot = ["rune-el/static-html-snapshot", "rune-runtime/static-html-snapshot"]
 test-helpers = [
     "a11y-tree",
     "devtools",

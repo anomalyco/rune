@@ -132,13 +132,21 @@ webgl = []
 # and test builds compile `playground`, `rewind`, and `motion_gate` (debug builds with `json`
 # alone still compile `rewind` and `tooling::inspect_socket`, using stubs for `playground` and
 # `motion_gate`).
+# Runtime static HTML/CSS first-frame exporter (`Runtime::snapshot_static_html`,
+# `Tx::snapshot_static_html`, `AppHandle::snapshot_static_html`, and `runtime::web::export`)
+# without implying `headless`, the frame-snapshot recorder, `devtools`, `tooling`, `a11y-tree`,
+# or `uber-shaders`. Implied by `headless` (and therefore by `default`, `devtools`, `tooling`,
+# and `hot`). Opt in under `default-features = false` when a lean build needs runtime static
+# HTML snapshots; when omitted, snapshot calls return `Err(StaticHtmlError::FeatureDisabled)`.
+static-html-snapshot = ["full-runtime", "rune-el/static-html-snapshot", "rune-runtime/static-html-snapshot", "rune-runtime-a11y/static-html-snapshot"]
 # Pre-rasterization semantic frame snapshots (`Runtime::frame_snapshot`, `Runtime::step_headless`,
-# `runtime::paint::build::snapshot`) and static HTML/CSS export (`runtime::web::export`,
-# `Runtime::snapshot_static_html`). Enabled by `default` and implied by `devtools` and `tooling`.
-# Disable with `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) so
-# lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
-# backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
-headless = ["full-runtime", "uber-shaders", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless", "rune-runtime-paint/headless", "rune-host/headless", "rune-devtools/headless"]
+# `runtime::paint::build::snapshot`) and (via `static-html-snapshot`) static HTML/CSS export
+# (`runtime::web::export`, `Runtime::snapshot_static_html`). Enabled by `default` and implied by
+# `devtools` and `tooling`. Disable with `default-features = false` (without enabling `devtools`,
+# `tooling`, or `hot`) so lean native and `wasm32` builds skip compiling the snapshot recorder,
+# headless stepper/shutter backends, and (unless `static-html-snapshot` is enabled separately)
+# static HTML exporter while keeping public data types and no-op/stub fallbacks.
+headless = ["full-runtime", "static-html-snapshot", "uber-shaders", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless", "rune-runtime-paint/headless", "rune-host/headless", "rune-devtools/headless"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools", "rune-runtime-a11y/devtools", "rune-runtime-paint/devtools", "rune-host/devtools", "rune-shell/devtools", "rune-devtools/devtools"]
 tooling = ["devtools", "headless", "uber-shaders", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling", "rune-runtime-paint/tooling", "rune-host/tooling", "rune-shell/tooling", "rune-devtools/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).

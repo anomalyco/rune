@@ -1,12 +1,12 @@
 //! Runtime static HTML/CSS first-frame snapshot matching CLI `--html` (`[data-rune-static]`),
 //! with strict escaping, unconditional `El::secure` redaction, and safe output size bounds.
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 use crate::runtime::RuntimeCore;
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 use super::{css, page_with_limit};
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
 
@@ -17,7 +17,7 @@ pub use crate::runtime::web::hooks::dispatch_static_html_snapshot;
 #[doc(hidden)]
 pub use crate::runtime::web::hooks::static_html_snapshot_hook_registered;
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[cold]
 #[inline(never)]
 pub(crate) fn register_static_html_snapshot_hook() {
@@ -26,7 +26,7 @@ pub(crate) fn register_static_html_snapshot_hook() {
     );
 }
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 #[allow(dead_code)]
 #[doc(hidden)]
 pub trait WebExportSnapshotCoreExt {
@@ -36,7 +36,7 @@ pub trait WebExportSnapshotCoreExt {
     ) -> Result<StaticHtmlSnapshot, StaticHtmlError>;
 }
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 impl WebExportSnapshotCoreExt for RuntimeCore {
     /// Captures the current laid-out frame as a static `[data-rune-static]` HTML + CSS snapshot
     /// without mutating layout, viewport, scroll, or animations.
@@ -99,12 +99,12 @@ impl WebExportSnapshotCoreExt for RuntimeCore {
     }
 }
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 trait WebExportSnapshotHelpers {
     fn snapshot_scroll_x(&self) -> Vec<(String, f32)>;
 }
 
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(any(feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 impl WebExportSnapshotHelpers for RuntimeCore {
     fn snapshot_scroll_x(&self) -> Vec<(String, f32)> {
         if self.host.page.is_none() {

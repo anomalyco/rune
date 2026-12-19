@@ -113,6 +113,7 @@ use crate::text::{
 #[cfg(any(
     target_arch = "wasm32",
     feature = "headless",
+    feature = "static-html-snapshot",
     any(test, feature = "test-helpers")
 ))]
 #[doc(hidden)]
@@ -120,6 +121,7 @@ pub mod web;
 #[cfg(not(any(
     target_arch = "wasm32",
     feature = "headless",
+    feature = "static-html-snapshot",
     any(test, feature = "test-helpers")
 )))]
 #[path = "runtime/web_stub.rs"]
@@ -129,6 +131,7 @@ pub mod web;
 #[cfg(any(
     target_arch = "wasm32",
     feature = "headless",
+    feature = "static-html-snapshot",
     any(test, feature = "test-helpers")
 ))]
 #[doc(hidden)]
