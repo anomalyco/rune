@@ -92,6 +92,15 @@ define_enum! {
 }
 
 define_enum! {
+    /// Physical mounting position of a capture device (`AVCaptureDevicePosition`).
+    pub struct AVCaptureDevicePosition(NSInteger) {
+        const Unspecified = 0;
+        const Back = 1;
+        const Front = 2;
+    }
+}
+
+define_enum! {
     /// Audio encoder quality level for `AVEncoderAudioQualityKey` (`AVAudioQuality`).
     pub struct AVAudioQuality(NSInteger) {
         const Min = 0;

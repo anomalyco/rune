@@ -65,3 +65,12 @@ pub(crate) const MFAudioFormat_AAC: Guid =
     Guid::from_u128(0x00001610_0000_0010_8000_00aa00389b71);
 pub(crate) const MFTranscodeContainerType_MPEG4: Guid =
     Guid::from_u128(0xdc6cd05d_b9d0_40ef_bd35_fa622c1ab28a);
+
+pub(crate) const MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE: Guid =
+    Guid::from_u128(0xc60ac5fe_252a_478f_a0ef_bc8fa5f7cad3);
+pub(crate) const MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID: Guid =
+    Guid::from_u128(0x8ac3587a_4ae7_42d8_99e0_0a6013eef90f);
+pub(crate) const MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME: Guid =
+    Guid::from_u128(0x60d0e559_52f8_4fa2_bbce_acdb34a8ec01);
+pub(crate) const MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK: Guid =
+    Guid::from_u128(0x58f0aad8_22bf_4f8a_bb3d_d2c4978c6e2f);
