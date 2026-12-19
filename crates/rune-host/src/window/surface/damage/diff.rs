@@ -47,10 +47,8 @@ use layers::{
 
 #[doc(hidden)] pub type Counts = HashMap<u64, CountEntry, BuildHasherDefault<Hashed>>;
 
-/// The map's keys are hashes already, mixed once more: FNV's multiply carries only upward, so its
-/// low bits, which pick the bucket, come from the words' low bits alone, and most instances share
-/// those (whole-pixel rects and clips). Unmixed, a scrolled list's thousands of instances fell in
-/// a few long probe chains.
+/// The map's keys are 4-way Fx hashes already, mixed once more with MurmurHash3's finaliser so
+/// callers passing pre-hashed `u64` keys stay evenly distributed across map buckets.
 #[derive(Default)]
 #[doc(hidden)] pub struct Hashed(u64);
 

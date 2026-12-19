@@ -256,6 +256,7 @@ impl ScrollPlanContext {
         return FastScrollDelta::FractionalShift;
     }
     let probes = new_mid.len().min(32);
+    let min_fractional = (samples.max(probes) as u32 / 2).max(MIN_SCROLL_VOTES);
     let mut tested = [(0isize, 0i32, 0i32); 24];
     let mut tested_len = 0usize;
     let mut fractional_anchors_checked = 0usize;
@@ -300,7 +301,7 @@ impl ScrollPlanContext {
                 }
                 let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
                     if best.is_none()
-                        && fractional_hits < MIN_SCROLL_VOTES
+                        && fractional_hits < min_fractional
                         && fractional_anchors_checked < 2
                         && is_fractional_axis_shift(o, n, max_dx, max_dy)
                     {
@@ -359,7 +360,7 @@ impl ScrollPlanContext {
     }
     if let Some((_, _, dx, dy)) = best {
         FastScrollDelta::Integer(dx, dy)
-    } else if fractional_hits >= MIN_SCROLL_VOTES {
+    } else if fractional_hits >= min_fractional {
         FastScrollDelta::FractionalShift
     } else {
         FastScrollDelta::None

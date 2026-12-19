@@ -894,7 +894,7 @@ fn fractional_shift_skips_vote_axis_and_backoff_resets_on_scroll_blit() {
     );
     assert!(matches!(ps.plan, InlinePlan::ScrollBlit { blit, .. } if blit.delta() == (0, -24)));
     assert_eq!(step_fail(&mut dmg, false), 1, "backoff must reset and vertical prev_delta must vote 1 axis");
-    assert_eq!(step_fail(&mut dmg, true), 1);
+    assert_eq!(step_fail(&mut dmg, true), 2, "failed pinned-axis vote must clear last_delta so next probe checks both axes");
     assert_eq!(step_fail(&mut dmg, false), 0);
 
     // `note_whole` and `reset` both clear backoff and pinned axis.

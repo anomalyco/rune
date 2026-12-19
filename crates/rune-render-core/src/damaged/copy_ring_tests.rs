@@ -156,7 +156,7 @@ fn resize_generation_change_and_whole_frame_reset_seeding() {
 }
 
 #[test]
-fn large_area_at_or_above_60_percent_collapses_to_single_whole_copy_and_recovers_after_aging() {
+fn large_area_above_60_percent_collapses_to_single_whole_copy_and_recovers_after_aging() {
     let mut ring = CopyRing::default();
     let target = preserving(1, 3);
     let size = (100, 100); // viewport = 10_000 px; 60% = 6_000 px

@@ -951,53 +951,5 @@ fn retained_behind_threshold_releases_all_viewport_sizes_at_16_frames() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn is_damage_behind_for_matches_only_behind_and_preserves_kept_behind_catchup() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    fn view(_: &u8, _: &mut Cx<u8>) -> El {
-        el().w_full().h_full().fill(Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
-    }
-    let size = (64u32, 64u32);
-    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
-    rt.frame(0.0);
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
-        label: Some("behind-catchup-target"),
-        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: rune_gpu::TextureDimension::D2,
-        format: OFFSCREEN_FORMAT,
-        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let tex_view = tex.create_view(&Default::default());
-    let clear = rt.clear_color();
-    let s = spec(size, OFFSCREEN_FORMAT, false);
-    assert!(!renderer.is_damage_behind_for(s));
-    assert!(!renderer.arm_damage_behind_catchup(&gpu.device, &gpu.queue, &rt.instances, clear, size, OFFSCREEN_FORMAT, true));
-    for _ in 0..2 {
-        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
-        renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, 16, 16]], clear, size, OFFSCREEN_FORMAT, true);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        renderer.draw(&mut enc, &tex_view, clear);
-        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
-        renderer.submit(&gpu.queue, enc);
-    }
-    assert!(!renderer.is_damage_behind_for(s), "Current must not report behind");
-    assert_eq!(renderer.damage_drawn(), Err("not armed"));
-    assert!(renderer.is_damage_behind_for(s));
-    assert!(!renderer.is_damage_behind_for(spec((32, 32), OFFSCREEN_FORMAT, false)));
-    assert!(!renderer.is_damage_behind_for(spec(size, OFFSCREEN_FORMAT, true)));
-    assert!(renderer.arm_damage_behind_catchup(&gpu.device, &gpu.queue, &rt.instances, clear, size, OFFSCREEN_FORMAT, true));
-    assert!(lock(&renderer.damage).runs.is_none(), "behind catch-up must skip cull_instances");
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
-    renderer.draw(&mut enc, &tex_view, clear);
-    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
-    renderer.submit(&gpu.queue, enc);
-    assert!(lock(&renderer.damage).retained.is_current() && !renderer.is_damage_behind_for(s));
-}
-
 #[path = "unfocus_tests.rs"]
 mod unfocus_tests;

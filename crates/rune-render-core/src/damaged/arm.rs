@@ -14,54 +14,6 @@ impl Renderer {
         lock(&self.damage).retained.is_suppressed_unfocused()
     }
 
-    /// Whether `"last frame"` is currently allocated in [`RetainedState::Behind`] and matches
-    /// `spec` (never `Cold`, `Priming`, `Primed`, `TbdrGate`, or `Current`).
-    #[inline]
-    pub fn is_damage_behind_for(&self, spec: RetainedSpec) -> bool {
-        lock(&self.damage).retained.is_behind_for(spec)
-    }
-
-    /// Arms a whole-frame catch-up draw against a matching focused [`RetainedState::Behind`]
-    /// texture without running `cull_instances` (since `draw_armed` discards culled runs when
-    /// `!retained.is_current()`), returning `false` without mutating state when a policy cap,
-    /// small-area TBDR gate, or unfocused state applies.
-    #[allow(clippy::too_many_arguments)]
-    pub fn arm_damage_behind_catchup(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        instances: &[Instance],
-        clear: [f32; 4],
-        size: (u32, u32),
-        format: rune_gpu::TextureFormat,
-        copy_dst: bool,
-    ) -> bool {
-        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 {
-            return false;
-        }
-        let spec = RetainedSpec { size, format, view_format: self.format, needs_blit: !copy_dst };
-        let ready = {
-            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-            d.retained.is_behind_for(spec)
-                && d.retained.unfocused_since().is_none()
-                && !d.policy.exceeds_cap_for(size, format)
-                && !d.policy.gates_small_area_for(size, format)
-        };
-        if !ready {
-            return false;
-        }
-        let whole = [[0, 0, size.0, size.1]];
-        let target = DamageTarget { clear, size, format, copy_dst };
-        self.arm_damage_target(device, queue, &whole, target, None, ArmKind::Normal);
-        let mut d = lock(&self.damage);
-        if d.armed.is_empty() {
-            return false;
-        }
-        d.record_armed_prefix(instances);
-        d.sync_gauge();
-        true
-    }
-
     /// Static policy rejection reason when `(size, format)` exceeds the active retained-damage
     /// size cap (`"apple tbdr size"` / `"mobile tbdr size"`), or `None` when within cap.
     #[inline]

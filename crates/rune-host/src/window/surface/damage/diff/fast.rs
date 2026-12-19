@@ -625,7 +625,7 @@ fn diff_inside_spatial_layer(old_prefix: &[Instance], old: &[Instance], diffs: &
         if allow_sym {
             // Reuse `old_layers`/`new_layers` (unused on the fast path and bounded by
             // `FAST_DIFF_MAX`) to recover each `s.diffs` slot's already-computed hash without
-            // allocating `s.old`/`s.new` or re-running FNV-1a.
+            // allocating `s.old`/`s.new` or re-running the 4-way Fx hash.
             s.old_layers.clear();
             s.old_layers.resize(m, 0);
             s.new_layers.clear();

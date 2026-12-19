@@ -132,9 +132,16 @@ impl ScrollContinuity {
         }
     }
 
-    /// Records a post-diff `vote_axis` run that did not produce a winning `ScrollBlit`.
+    /// Records a post-diff `vote_axis` run that did not produce a winning `ScrollBlit`. When
+    /// `clear_pinned_delta` is `true`, clears `last_delta` so the next probe checks both axes
+    /// (allowing a vertical-to-horizontal axis switch while `scrolling_hint == true`).
     #[inline]
-    fn note_vote_failed(&mut self) {
+    fn note_vote_failed(&mut self, clear_pinned_delta: bool) {
+        if clear_pinned_delta
+            && let ContinuityHint::Active { last_delta, .. } = &mut self.hint
+        {
+            *last_delta = (0, 0);
+        }
         let next = match self.backoff {
             VoteBackoff::Ready => 1,
             VoteBackoff::Failed { failures } | VoteBackoff::Cooling { failures, .. } => {
@@ -393,11 +400,14 @@ fn try_postplan_scroll(
     if !continuity.try_begin_vote() {
         return None;
     }
-    if let Some((pdx, pdy)) = prev_delta
+    let pinned_axis = if let Some((pdx, pdy)) = prev_delta
         && detected_delta.is_none_or(|(dx, dy)| (dx != 0) == (pdx != 0) && (dy != 0) == (pdy != 0))
     {
         ctx.set_only_axis_from_delta(pdx, pdy);
-    }
+        (pdx != 0) != (pdy != 0)
+    } else {
+        false
+    };
     let (sp, voted) = scroll::plan_scroll_with_context_and_edges_tracked(
         last,
         instances,
@@ -414,7 +424,7 @@ fn try_postplan_scroll(
         return Some((sp, img_first_idx));
     }
     if voted {
-        continuity.note_vote_failed();
+        continuity.note_vote_failed(pinned_axis);
     }
     None
 }

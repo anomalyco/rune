@@ -706,13 +706,6 @@ impl RetainedState {
     #[inline]
     pub fn is_current(&self) -> bool { matches!(self, Self::Current { .. }) }
 
-    /// Whether the retained texture is currently allocated in [`Self::Behind`] and matches `spec`
-    /// (returns `false` for `Cold`, `Priming`, `Primed`, `TbdrGate`, and `Current`).
-    #[inline]
-    pub fn is_behind_for(&self, spec: RetainedSpec) -> bool {
-        matches!(self, Self::Behind { retained, .. } if retained.matches(spec))
-    }
-
     #[inline]
     pub fn priming_spec(&self) -> Option<RetainedSpec> {
         match self {

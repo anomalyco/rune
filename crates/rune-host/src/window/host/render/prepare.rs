@@ -361,46 +361,9 @@ pub use self::unfocused::{
                             }
                         }
                     });
-                #[cfg(any(feature = "partial-damage", feature = "test-hooks"))]
-                let behind_caught_up = armed.is_none()
-                    && whole.is_none()
-                    && !suppressed_unfocused
-                    && !compositor_active
-                    && dirty_images.is_none()
-                    && surface_rects.is_empty()
-                    && renderer.last_instances().is_some()
-                    && l.damage.current(size, clear, swap)
-                    && renderer.core.is_damage_behind_for(
-                        rune_render_core::damaged::RetainedSpec {
-                            size,
-                            format: l.config.format,
-                            view_format: renderer.format(),
-                            needs_blit: !copy_dst,
-                        },
-                    )
-                    && renderer.core.arm_damage_behind_catchup(
-                        &gpu.device,
-                        &gpu.queue,
-                        &rt.instances,
-                        clear,
-                        size,
-                        l.config.format,
-                        copy_dst,
-                    );
-                #[cfg(not(any(feature = "partial-damage", feature = "test-hooks")))]
-                let behind_caught_up = false;
                 if let Some((present, synthetic_present)) = armed {
                     l.damage.synthetic_present = synthetic_present;
                     (Some(present), None)
-                } else if behind_caught_up {
-                    l.damage.note_whole(size, clear, swap, atlas, fade_stops);
-                    let full = [
-                        0,
-                        0,
-                        size.0.min(i32::MAX as u32) as i32,
-                        size.1.min(i32::MAX as u32) as i32,
-                    ];
-                    (Some(damage::RectList::single(full)), None)
                 } else {
                     let most_pct = l.damage.most_pct_for_gpu(gpu);
                     #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
