@@ -301,3 +301,50 @@ fn transactional_pace_target_drains_async_frames_and_pipelines_transactions() {
     assert_eq!(transactional_pace_target(&mixed_surfaces, 2, 2), (Some(11), Some(11)));
     assert_eq!(transactional_pace_target(&mixed_surfaces, 3, 2), (Some(13), Some(13)));
 }
+
+#[test]
+fn submit_multi_cb_scratch_stays_inline_and_preserves_order() {
+    use rune_alloc::SmallBuf;
+    use rune_core::sync::Mutex;
+
+    use super::BoxSubmittedWorkDoneCallback;
+    use crate::metal::exports::surface::INLINE_SUBMIT_BATCH;
+
+    assert_eq!(INLINE_SUBMIT_BATCH, 4);
+
+    // Mirrors `Queue::submit`'s multi-CB `batch` (`first`, `second`, `extend(iter)`).
+    for total in 2..=7usize {
+        let mut iter = 0..total;
+        let first = iter.next().expect("first");
+        let second = iter.next().expect("second");
+        let mut batch: SmallBuf<usize, INLINE_SUBMIT_BATCH> =
+            SmallBuf::with_capacity(iter.size_hint().0.saturating_add(2));
+        batch.push(first);
+        batch.push(second);
+        batch.extend(iter);
+        assert_eq!(batch.spilled(), total > INLINE_SUBMIT_BATCH);
+        let collected: Vec<usize> = batch.into_iter().collect();
+        assert_eq!(collected, (0..total).collect::<Vec<_>>());
+    }
+
+    // Mirrors deferred callback scratch (`SmallBuf<Box<dyn FnOnce() + Send>, INLINE_SUBMIT_BATCH>`).
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut next_id = 0usize;
+    let mut work_done: SmallBuf<BoxSubmittedWorkDoneCallback, INLINE_SUBMIT_BATCH> =
+        SmallBuf::new();
+    for chunk in [2usize, 2, 2] {
+        let mut per_cb: Vec<BoxSubmittedWorkDoneCallback> = Vec::with_capacity(chunk);
+        for _ in 0..chunk {
+            let id = next_id;
+            next_id += 1;
+            let log_cb = Arc::clone(&log);
+            per_cb.push(Box::new(move || log_cb.lock().push(id)));
+        }
+        work_done.extend(per_cb);
+        assert_eq!(work_done.spilled(), work_done.len() > INLINE_SUBMIT_BATCH);
+    }
+    for done in work_done {
+        done();
+    }
+    assert_eq!(*log.lock(), vec![0, 1, 2, 3, 4, 5]);
+}

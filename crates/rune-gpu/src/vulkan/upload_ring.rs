@@ -18,6 +18,8 @@ pub(crate) const UPLOAD_SLAB_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_IDLE_UPLOAD_SLABS: usize = 3;
 /// Stack-inline capacity for unique upload slabs pinned by a single `vkQueueSubmit`.
 pub(crate) const INLINE_PIN_SLABS: usize = 8;
+/// Stack-inline capacity for retired upload slabs destroyed outside `UploadRing::state`.
+const INLINE_RETIRED_SLABS: usize = 4;
 
 #[derive(Default)]
 struct UploadSlabMeta {
@@ -190,7 +192,7 @@ impl UploadRing {
     ) -> Result<(UploadRef, UploadSliceGuard<'a>), VulkanError> {
         let (slice_len, align) = validate_upload_slice_request(size, align)?;
 
-        let mut dead: Vec<Arc<UploadSlab>> = Vec::new();
+        let mut dead: SmallBuf<Arc<UploadSlab>, INLINE_RETIRED_SLABS> = SmallBuf::new();
         let mut reused: Option<(Arc<UploadSlab>, NonNull<u8>, u64)> = None;
         let mut reuse_err: Option<VulkanError> = None;
         {
@@ -396,13 +398,13 @@ impl UploadRing {
         allocator: &VulkanAllocator,
         slab: &Arc<UploadSlab>,
     ) {
-        let to_destroy: Vec<Arc<UploadSlab>> = {
+        let to_destroy: SmallBuf<Arc<UploadSlab>, INLINE_RETIRED_SLABS> = {
             let mut state = lock_unpoison(&self.state);
             {
                 let mut m = lock_unpoison(&slab.meta);
                 m.pinned_submissions = m.pinned_submissions.saturating_sub(1);
             }
-            let mut drop_list = Vec::new();
+            let mut drop_list = SmallBuf::new();
             let mut idle_standard = 0usize;
             let mut idx = 0;
             while idx < state.slabs.len() {
@@ -517,5 +519,18 @@ mod tests {
         assert_eq!(slice_ids, spill_ids);
         assert_eq!(lock_unpoison(&slabs[2].meta).pinned_submissions, 3);
         assert_eq!(lock_unpoison(&slabs[9].meta).pinned_submissions, 2);
+    }
+
+    #[test]
+    fn retired_slab_scratch_stays_inline_up_to_cap_and_spills() {
+        let mut dead: SmallBuf<Arc<UploadSlab>, INLINE_RETIRED_SLABS> = SmallBuf::new();
+        for id in 1..=INLINE_RETIRED_SLABS as u64 {
+            dead.push(fake_slab(id));
+        }
+        assert!(!dead.spilled());
+        dead.push(fake_slab((INLINE_RETIRED_SLABS + 1) as u64));
+        assert!(dead.spilled());
+        let ids: Vec<u64> = dead.into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
     }
 }

@@ -6,6 +6,7 @@
 use core::fmt;
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
 use rune_objc::AnyObject;
 
 use crate::types::{
@@ -20,6 +21,9 @@ use super::super::surface::{MetalOutput, MetalSurface};
 use super::command::CommandBuffer;
 use super::resources::{Buffer, QueueWriteBufferView, Texture};
 use super::{Adapter, Device};
+
+/// Stack-inline capacity for multi-CB submit batches and deferred callback lists.
+pub(crate) const INLINE_SUBMIT_BATCH: usize = 4;
 
 #[derive(Clone)]
 pub struct Queue(pub(super) Arc<MetalQueue>);
@@ -110,7 +114,8 @@ impl Queue {
             return last;
         };
 
-        let mut batch = Vec::with_capacity(iter.size_hint().0.saturating_add(2));
+        let mut batch: SmallBuf<CommandBuffer, INLINE_SUBMIT_BATCH> =
+            SmallBuf::with_capacity(iter.size_hint().0.saturating_add(2));
         batch.push(first);
         batch.push(second);
         batch.extend(iter);
@@ -133,8 +138,8 @@ impl Queue {
         }
 
         let mut last = SubmissionIndex::new(0);
-        let mut deferred_maps = Vec::new();
-        let mut work_done = Vec::new();
+        let mut deferred_maps: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+        let mut work_done: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
         for mut cb in batch {
             let raw = cb.raw.take().expect("CommandBuffer not dropped");
             last = self.0.submit_direct_no_drain(raw);
