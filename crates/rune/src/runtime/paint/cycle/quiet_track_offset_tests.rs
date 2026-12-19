@@ -105,8 +105,8 @@ fn offset_track_slot_patches_at_125x_with_stationary_direct_retained_layer_and_d
     let mut fast_hits = 0usize;
     for step in 0..10 {
         now += DT;
-        fast.core_mut().frame.test_clock_mut().unwrap().seek(now);
-        ref_rt.core_mut().frame.test_clock_mut().unwrap().seek(now);
+        fast.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
         if fast.core_mut().loop_step(DT).is_ok() {
             fast_hits += 1;
             assert!(
@@ -126,10 +126,10 @@ fn offset_track_slot_patches_at_125x_with_stationary_direct_retained_layer_and_d
     // 3. Moving the pointer inside the swept mover bounds forces fallback to full `build()`.
     fast.pointer_move(80.0, 92.0);
     now += DT;
-    fast.core_mut().frame.test_clock_mut().unwrap().seek(now);
+    fast.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
     fast.frame(DT);
     now += DT;
-    fast.core_mut().frame.test_clock_mut().unwrap().seek(now);
+    fast.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
     assert_eq!(
         fast.core_mut().loop_step(DT),
         Err("motion: a track"),
@@ -159,7 +159,7 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
             *op = 0.8;
             tx.motion_curve(rune_motion::Curve::tween(0.3, Easing::LINEAR));
         });
-        rt.core_mut().frame.test_clock_mut().unwrap().seek(1.0 + DT);
+        rt.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(1.0 + DT);
         rt.frame(DT);
         rt
     };
@@ -171,8 +171,8 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
     let patches0 = op_fast.core().paint.fast.or_init().quiet_loop_patches;
     for step in 1..=6u64 {
         now += DT;
-        op_fast.core_mut().frame.test_clock_mut().unwrap().seek(now);
-        op_ref.core_mut().frame.test_clock_mut().unwrap().seek(now);
+        op_fast.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
+        op_ref.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
         op_ref.core_mut().clear_idle_stamp_for_test();
         assert!(op_fast.frame(DT), "opacity track still animating at step={step}");
         assert!(op_ref.frame(DT));
@@ -183,8 +183,8 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
 
     // One active `loop_step` keeps `idle_stamp` alive so the very next quiet `frame()` skips `build()`.
     now += DT;
-    op_fast.core_mut().frame.test_clock_mut().unwrap().seek(now);
-    op_ref.core_mut().frame.test_clock_mut().unwrap().seek(now);
+    op_fast.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
+    op_ref.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
     assert!(op_fast.core_mut().loop_step(DT).is_ok());
     assert!(op_fast.core().paint.fast.or_init().idle_stamp.is_some());
     op_ref.core_mut().clear_idle_stamp_for_test();
@@ -192,8 +192,8 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
     assert_bit_identical(&op_fast, &op_ref, "after opacity loop_step");
 
     now += DT;
-    op_fast.core_mut().frame.test_clock_mut().unwrap().seek(now);
-    op_ref.core_mut().frame.test_clock_mut().unwrap().seek(now);
+    op_fast.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
+    op_ref.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(now);
     op_ref.core_mut().clear_idle_stamp_for_test();
     assert!(op_fast.frame(DT));
     assert!(op_ref.frame(DT));
@@ -225,7 +225,7 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
     lr.frame(0.0);
     lf.pointer_move(4.0, 4.0);
     lr.pointer_move(4.0, 4.0);
-    lf.core_mut().frame.test_clock_mut().unwrap().step();
+    lf.core_mut().frame.test_clock_mut().expect("manual test clock attached").step();
     lf.frame(DT);
     lr.core_mut().set_loop_check_clock(lf.clock);
     lr.core_mut().clear_idle_stamp_for_test();
@@ -234,7 +234,7 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
     let lb0 = lf.core().tree.build_gen;
     let lp0 = lf.core().paint.fast.or_init().quiet_loop_patches;
     for step in 1..=6u64 {
-        lf.core_mut().frame.test_clock_mut().unwrap().step();
+        lf.core_mut().frame.test_clock_mut().expect("manual test clock attached").step();
         lf.frame(DT);
         lr.core_mut().set_loop_check_clock(lf.clock);
         lr.core_mut().clear_idle_stamp_for_test();
@@ -290,4 +290,70 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
     vis_rt.frame(DT);
     assert_eq!(vis_rt.core().tree.build_gen, vb0 + 1, "on_visible opacity track must rebuild");
     assert_eq!(vis_rt.core().paint.fast.or_init().quiet_loop_patches, vp0);
+
+    // Part E: Moving opacity track alongside a delayed offset track (`waiting_until() == None`
+    // because opacity is moving) must fail closed to `Rebuild` via per-track `is_moving()`.
+    #[derive(Clone, Copy)]
+    struct Mixed { op: f32, x: f32 }
+    fn mixed_view(s: &Mixed, _: &mut Cx<Mixed>) -> El {
+        let delayed = rune_motion::Anim {
+            delay: 0.2,
+            ..rune_motion::Anim::from(rune_motion::Curve::tween(0.4, Easing::LINEAR))
+        };
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                row()
+                    .key("op")
+                    .size(120.0, 32.0)
+                    .opacity(s.op)
+                    .fill(ACCENT)
+                    .opacity_motion(rune_motion::Curve::tween(0.4, Easing::LINEAR))
+                    .child(el().size(16.0, 16.0).fill(CARD))
+                    .child(el().size(16.0, 16.0).fill(Color::WHITE)),
+            )
+            .child(
+                el().absolute(0.0, 48.0)
+                    .size(180.0, 80.0)
+                    .clip_soft(0.0)
+                    .child(
+                        el().key("off")
+                            .absolute(16.0, 16.0)
+                            .size(40.0, 24.0)
+                            .fill(CARD)
+                            .motion_snaps()
+                            .offset(s.x, 0.0)
+                            .offset_motion(delayed),
+                    ),
+            )
+    }
+    let mut mix = Runtime::new(Mixed { op: 0.2, x: 0.0 }, mixed_view, (220.0, 140.0), Env::new(true, 1.0));
+    attach_manual_clock(&mut mix, 1.0);
+    mix.frame(0.0);
+    mix.update(|s, _| { s.op = 0.8; s.x = 40.0; });
+    mix.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(1.0 + DT);
+    mix.frame(DT);
+    {
+        let op_id = mix.tree.nodes.iter().find(|n| n.named("op")).expect("op node").id;
+        let off_id = mix.tree.nodes.iter().find(|n| n.named("off")).expect("off node").id;
+        let store = mix.scene.store();
+        assert!(store.running() && store.waiting_until().is_none(), "moving opacity hides delay from waiting_until");
+        assert!(store.is_moving(op_id, rune_motion::prop::OPACITY), "opacity track must be moving");
+        assert!(
+            store.is_animating(off_id, rune_motion::prop::OFFSET)
+                && !store.is_moving(off_id, rune_motion::prop::OFFSET),
+            "offset track must still be delayed (not moving)"
+        );
+        assert!(!mix.core().paint.keep.or_init().cycles.track_slots.is_empty());
+        assert!(!mix.core().paint.keep.or_init().cycles.offsets.is_empty());
+        assert!(!mix.core().quiet_loop_slots_eligible(), "delayed offset track must disqualify quiet patching");
+        assert!(mix.core().paint.fast.or_init().idle_stamp.is_none());
+    }
+    let mb0 = mix.core().tree.build_gen;
+    let mp0 = mix.core().paint.fast.or_init().quiet_loop_patches;
+    mix.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(1.0 + 2.0 * DT);
+    mix.frame(DT);
+    assert_eq!(mix.core().tree.build_gen, mb0 + 1, "moving opacity + delayed offset must rebuild");
+    assert_eq!(mix.core().paint.fast.or_init().quiet_loop_patches, mp0);
 }

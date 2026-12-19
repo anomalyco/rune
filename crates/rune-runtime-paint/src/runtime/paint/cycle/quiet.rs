@@ -85,7 +85,7 @@ fn quiet_slot_owns_node(rt: &RuntimeCore, keep: &PaintKeep, id: NodeId) -> bool 
             continue;
         }
         let active = match s.source {
-            fast::OpacitySource::Track => store.is_animating(s.node_id, rune_motion::prop::OPACITY),
+            fast::OpacitySource::Track => store.is_moving(s.node_id, rune_motion::prop::OPACITY),
             fast::OpacitySource::LiveTween => {
                 live_ok && live_list.contains(&(s.node, s.node_id, false))
             }
@@ -99,7 +99,7 @@ fn quiet_slot_owns_node(rt: &RuntimeCore, keep: &PaintKeep, id: NodeId) -> bool 
             continue;
         }
         let active = match s.source {
-            offset::OffsetSource::Track => store.is_animating(s.node_id, rune_motion::prop::OFFSET),
+            offset::OffsetSource::Track => store.is_moving(s.node_id, rune_motion::prop::OFFSET),
             offset::OffsetSource::LiveTween => {
                 live_ok && live_list.contains(&(s.node, s.node_id, true))
             }
@@ -135,8 +135,13 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore) -> Option<(fast::OpacityPlan, offset:
         {
             return None;
         }
+        // `store.waiting_until()` returns `None` whenever *another* track is moving, so require
+        // per-track `is_moving` to fail closed on any delayed, frozen, or pending-retirement track.
         for (node_id, prop_id) in store.active() {
             if prop_id == rune_motion::prop::OPACITY.id {
+                if !store.is_moving(node_id, rune_motion::prop::OPACITY) {
+                    return None;
+                }
                 let idx = track_slots
                     .iter()
                     .position(|s| s.node_id == node_id && s.source == fast::OpacitySource::Track)?;
@@ -149,6 +154,9 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore) -> Option<(fast::OpacityPlan, offset:
                 }
                 opacity.track_updates.push((idx, v));
             } else if prop_id == rune_motion::prop::OFFSET.id {
+                if !store.is_moving(node_id, rune_motion::prop::OFFSET) {
+                    return None;
+                }
                 let idx = offset_slots
                     .iter()
                     .position(|s| s.node_id == node_id && s.source == offset::OffsetSource::Track)?;
@@ -279,12 +287,13 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         })
     }
 
-    /// Whether any recorded `track_slots` entry currently conflicts with quiet loop patching.
+    /// Whether any active scene track or dirty live binding conflicts with quiet loop patching.
     ///
-    /// Dormant `OpacitySource::LiveTween` entries (e.g. a settled `Tween::linear` or overlay
-    /// scrollbar opacity binding left recorded in `track_slots` after settling) are permitted when
-    /// no scene track, `AnimSource::TRACKS | AnimSource::LIVE`, dirty live lane, or external live
-    /// wake is pending; any real `Live::set` / active track immediately fails closed.
+    /// Active scene tracks are permitted only when every entry in `store.active()` is actively
+    /// moving (`is_moving`, rejecting delayed/frozen/pending-retirement tracks even when another
+    /// track keeps `waiting_until() == None`) and covered by a recorded `OpacityTrackSlot` or
+    /// `OffsetTrackSlot`. Dirty live bindings are permitted only when `latch_live` touched solely
+    /// active unsmoothed opacity/offset `Tween` bindings matching recorded `LiveTween` slots.
     #[inline]
     fn has_active_quiet_track_conflict(&self) -> bool {
         let c = &self.paint.keep.or_init().cycles;
@@ -306,13 +315,15 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             for (nid, pid) in store.active() {
                 any = true;
                 let covered = if pid == rune_motion::prop::OPACITY.id {
-                    track_slots
-                        .iter()
-                        .any(|s| s.node_id == nid && s.source == fast::OpacitySource::Track)
+                    store.is_moving(nid, rune_motion::prop::OPACITY)
+                        && track_slots
+                            .iter()
+                            .any(|s| s.node_id == nid && s.source == fast::OpacitySource::Track)
                 } else if pid == rune_motion::prop::OFFSET.id {
-                    offsets
-                        .iter()
-                        .any(|s| s.node_id == nid && s.source == offset::OffsetSource::Track)
+                    store.is_moving(nid, rune_motion::prop::OFFSET)
+                        && offsets
+                            .iter()
+                            .any(|s| s.node_id == nid && s.source == offset::OffsetSource::Track)
                 } else {
                     false
                 };
