@@ -446,7 +446,8 @@ pub(super) fn run_worker(
             let can_seek = run.ready && !run.prerolling_unpark && !run.awaiting_cpu_replacement;
             let seek = if can_seek { s.pending_seek.take() } else { None };
             let hold = if kind == Kind::Video {
-                s.first_frame_hold.poll(s.latest_frame.is_some(), now)
+                let has_latest = s.latest_frame.is_some();
+                s.first_frame_hold.poll(has_latest, now)
             } else {
                 FirstFrameHold::Inactive
             };

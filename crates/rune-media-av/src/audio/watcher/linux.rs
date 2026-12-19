@@ -639,6 +639,7 @@ impl Drop for PulseWatcher {
             let raw_ml = mainloop as usize;
             let raw_ctx = context as usize;
             let raw_state = state_ptr as usize;
+            let reap_state = Arc::clone(&state);
             if std::thread::Builder::new()
                 .name("rune-pa-watch-reap".into())
                 .spawn(move || {
@@ -651,7 +652,7 @@ impl Drop for PulseWatcher {
                             raw_ctx as *mut c_void,
                             connected,
                             started,
-                            &state,
+                            &reap_state,
                             raw_state as *const PulseWatchState,
                         );
                     }

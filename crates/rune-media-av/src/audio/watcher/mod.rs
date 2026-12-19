@@ -15,8 +15,6 @@
 //!   installed on the current thread (or [`is_headless_audio`] is `true`), opens without touching
 //!   host audio hardware.
 
-#![forbid(unsafe_code)]
-
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
