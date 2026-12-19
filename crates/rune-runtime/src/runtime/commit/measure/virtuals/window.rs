@@ -374,6 +374,7 @@ impl Measurement<'_> {
                 }
                 let anchor = prefix::prefix_anchor(v, anchor_offset);
                 let renamed = v.extend_prefix_to_with_source(target, rows, state);
+                if !keys_trusted { v.keys_gen = v.keys_gen.wrapping_add(1); }
                 self.key_diagnostics.record_virtual_duplicates(path, v.keys.len(), &renamed);
                 Some(anchor)
             });

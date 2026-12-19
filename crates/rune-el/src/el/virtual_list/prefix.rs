@@ -248,7 +248,6 @@ impl VirtualList {
                 }
             }
         }
-        self.keys_gen = self.keys_gen.wrapping_add(1);
         if new_len >= rows.count {
             self.prefix_bootstrap = None;
         } else {
