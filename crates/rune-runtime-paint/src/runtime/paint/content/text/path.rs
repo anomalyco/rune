@@ -18,9 +18,14 @@ fn grayscale_twin(mode: crate::text::FontSmoothing) -> Option<crate::text::FontS
 impl PaintContentTextPathCoreExt for RuntimeCore {
     fn paint_text_path_glyphs(&mut self, leaf: &TextLeaf, glyph_count: &mut usize) {
         let &TextLeaf {
-            i, s, srgb, o, color, tk, raster, x0, x1, y0, y1, off, glide, clip, fade, ..
+            i, s, srgb, o, color, tk, raster, x0, x1, y0, y1, off, glide, clip, fade, shown, shown_x, ..
         } = leaf;
         if o <= 0.0 {
+            return;
+        }
+        let cycles_open = self.paint.keep.or_init().cycles.open.is_some();
+        let cull_clip = glyph_cull_clip(clip, shown, shown_x, self.paint.spatial.has_open(), cycles_open);
+        if !cycles_open && (cull_clip[2] <= cull_clip[0] || cull_clip[3] <= cull_clip[1]) {
             return;
         }
         let n = &self.tree.nodes[i];
@@ -127,10 +132,10 @@ impl PaintContentTextPathCoreExt for RuntimeCore {
             };
             let half_x = 0.5 * (drawn_w * cos_a.abs() + drawn_h * sin_a.abs());
             let half_y = 0.5 * (drawn_w * sin_a.abs() + drawn_h * cos_a.abs());
-            if world_cx + half_x < clip[0]
-                || world_cx - half_x > clip[2]
-                || world_cy + half_y < clip[1]
-                || world_cy - half_y > clip[3]
+            if world_cx + half_x < cull_clip[0]
+                || world_cx - half_x > cull_clip[2]
+                || world_cy + half_y < cull_clip[1]
+                || world_cy - half_y > cull_clip[3]
             {
                 continue;
             }

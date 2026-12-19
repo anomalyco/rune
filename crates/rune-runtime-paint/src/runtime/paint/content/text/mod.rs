@@ -196,6 +196,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
                     self.text.set_emit(crate::text::outline::Emit::Atlas);
                     return None;
                 }
+                shown_x = [shown_x[0].max(x0), shown_x[1].min(x1)];
             }
         } else if let Some((tc, _, overflows)) = self.text_clip(i, (r, r_exact), sc, clip) {
             if tc[2] <= tc[0] || tc[3] <= tc[1] {
@@ -275,6 +276,34 @@ impl PaintContentTextCoreExt for RuntimeCore {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintContentTextCoreExt {
     fn paint_leaf_text(&mut self, i: usize, b: &LeafBox, group: f32, text_color: Color, link_fx: links::LinkFx, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)], glyph_count: &mut usize) -> Option<usize>;
+}
+
+/// Returns the device-pixel rectangle used to cull emitted glyphs without altering stamped
+/// `Instance::clip`.
+///
+/// Inside an active spatial scope (`clip` is cleared to `NO_CLIP` so `PaintKeep` and `SpatialNode`
+/// stay invariant to scroll offset), intersects `clip` with the leaf's sticky `node_vp`-derived
+/// `shown` / `shown_x` band so offscreen glyphs on wide unwrapped lines are not emitted. Outside
+/// spatial scopes, and while a slide-cycle window (`cycles.open`) is recording glyphs for
+/// `counter_pose` / `marquee::pose` parity, returns `clip` unchanged.
+#[inline]
+fn glyph_cull_clip(
+    clip: [f32; 4],
+    shown: [f32; 2],
+    shown_x: [f32; 2],
+    spatial_open: bool,
+    cycles_open: bool,
+) -> [f32; 4] {
+    if spatial_open && !cycles_open {
+        [
+            clip[0].max(shown_x[0]),
+            clip[1].max(shown[0]),
+            clip[2].min(shown_x[1]),
+            clip[3].min(shown[1]),
+        ]
+    } else {
+        clip
+    }
 }
 
 /// Whether `uncopied` records any 3-byte UAX #9 isolate mark (`U+2066..=U+2069`) inserted into
@@ -418,4 +447,90 @@ fn slice_piece_color_spans<'a>(
         }
     }
     scratch.as_slice()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glyph_cull_clip;
+    use crate::render::{Instance, KIND_GLYPH, NO_CLIP};
+    use crate::runtime::paint::keep::cycle::CyclePaint;
+    use crate::runtime::paint::quads::{
+        CachedQuads,
+        packed::{StyleMap, fill_bufs},
+    };
+
+    fn make_glyph(x: f32, y: f32) -> Instance {
+        Instance {
+            rect: [x, y, 8.0, 14.0],
+            radii: [0.0; 4],
+            fill: [1.0, 1.0, 1.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }
+    }
+
+    #[test]
+    fn glyph_cull_clip_respects_spatial_and_cycle_flags() {
+        let shown = [-804.0, 2404.0];
+        let shown_x = [-2.0, 1522.0];
+        assert_eq!(
+            glyph_cull_clip(NO_CLIP, shown, shown_x, false, false).map(f32::to_bits),
+            NO_CLIP.map(f32::to_bits),
+        );
+        assert_eq!(
+            glyph_cull_clip(NO_CLIP, shown, shown_x, true, true).map(f32::to_bits),
+            NO_CLIP.map(f32::to_bits),
+        );
+        assert_eq!(
+            glyph_cull_clip(NO_CLIP, shown, shown_x, true, false).map(f32::to_bits),
+            [-2.0, -804.0, 1522.0, 2404.0].map(f32::to_bits),
+        );
+        let narrow = [40.0, -100.0, 300.0, 200.0];
+        assert_eq!(
+            glyph_cull_clip(narrow, shown, shown_x, true, false).map(f32::to_bits),
+            narrow.map(f32::to_bits),
+        );
+    }
+
+    #[test]
+    fn emit_into_culled_culls_against_cull_clip_and_stamps_clip() {
+        let src = [make_glyph(10.0, 20.0), make_glyph(100.0, 20.0), make_glyph(2000.0, 20.0)];
+        let (mut insts, mut pages, mut styles, mut uvs, mut map) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), StyleMap::default());
+        let base_style =
+            fill_bufs(&mut insts, &mut pages, &mut styles, &mut uvs, &mut map, &src, &[(0, 100)])
+                .unwrap();
+        let cached = CachedQuads {
+            instances: &insts,
+            base_style,
+            extra_styles: &styles,
+            extra_uvs: &uvs,
+            pages: &pages,
+            delta: [5.0, -2.0],
+            cull: [18.0, 34.0, 2000.0, 20.0],
+        };
+        let mut out = Vec::new();
+        let mut cycles = CyclePaint::default();
+        let cull = [0.0, 0.0, 1520.0, 1600.0];
+        assert_eq!(cached.emit_into_culled(&mut out, &mut cycles, NO_CLIP, cull, [0; 4]), 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].rect[0].to_bits(), 15.0_f32.to_bits());
+        assert_eq!(out[1].rect[0].to_bits(), 105.0_f32.to_bits());
+        assert!(out.iter().all(|g| g.clip.map(f32::to_bits) == NO_CLIP.map(f32::to_bits)));
+
+        // Inverted cull window emits nothing (even if a glyph spans the reversed interval).
+        assert_eq!(
+            cached.emit_into_culled(&mut out, &mut cycles, NO_CLIP, [500.0, 0.0, 400.0, 100.0], [0; 4]),
+            0,
+        );
+        assert_eq!(out.len(), 2);
+
+        // Full cull window takes the `all_within` fast path and still stamps `NO_CLIP`.
+        out.clear();
+        assert_eq!(cached.emit_into(&mut out, &mut cycles, NO_CLIP, [0; 4]), 3);
+        assert!(out.iter().all(|g| g.clip.map(f32::to_bits) == NO_CLIP.map(f32::to_bits)));
+    }
 }
