@@ -354,6 +354,7 @@ fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_b
 
 #[test]
 fn shifted_sibling_coalescing_absorbs_mounted_rows_and_bounds_inh_cold_before_and_after_rebase() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROWS: usize = 5_001;
     const ROW_H: f32 = 40.0;
     const VIEW_H: f32 = 480.0;

@@ -1,5 +1,5 @@
 //! Per-window interval aggregation and freeze pinning for cumulative remount, GPU upload, GPU
-//! damage, paint-keep, pose-only scroll, and pacing fast-path counters.
+//! damage, paint-keep, pose-only scroll, pacing, and spatial-node fast-path counters.
 //!
 //! Retains baseline, latest, and frozen snapshots strictly inside lazily allocated observer state
 //! (`Option<Box<FastPathObserver>>` on [`crate::WindowMonitor`]), emitting a typed fixed-numeric
@@ -11,7 +11,7 @@ use rune::{
 };
 use rune_present::{
     PacingFastPathSnapshot, PaintKeepFastPathSnapshot, PaintKeepMissReason, PoseFastPathSnapshot,
-    PoseTelemetry,
+    PoseTelemetry, SpatialFastPathSnapshot,
 };
 
 /// Observed interval aggregate for `LayoutBoundary` remount admission and seven blocker categories.
@@ -201,6 +201,17 @@ pub struct PacingFastPathsReport {
     pub drain_floor_latches: u64,
 }
 
+/// Observed interval aggregate for GPU spatial-node uploads and persistent chunk-arena hits/misses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SpatialFastPathsReport {
+    pub observed_samples: u64,
+    pub interval_resets: u64,
+    pub spatial_nodes_active: u32,
+    pub spatial_upload_bytes: u64,
+    pub chunk_hits: u64,
+    pub chunk_misses: u64,
+}
+
 /// Optional per-window cumulative fast-path and blocker interval aggregate exported under
 /// `"fastPaths"` in `rune.perf.v1` and displayed in `PerfPanel`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -211,6 +222,7 @@ pub struct FastPathsReport {
     pub paint_keep: Option<PaintKeepFastPathsReport>,
     pub pose_scroll: Option<PoseFastPathsReport>,
     pub pacing: Option<PacingFastPathsReport>,
+    pub spatial: Option<SpatialFastPathsReport>,
 }
 
 /// Baseline and latest cumulative snapshots of one unbroken counter interval.
@@ -227,6 +239,7 @@ type DamageInterval = Interval<DamageFastPathSnapshot>;
 type PaintKeepInterval = Interval<PaintKeepFastPathSnapshot>;
 type PoseInterval = Interval<PoseFastPathSnapshot>;
 type PacingInterval = Interval<PacingFastPathSnapshot>;
+type SpatialInterval = Interval<SpatialFastPathSnapshot>;
 
 impl<T: Copy> Interval<T> {
     #[inline]
@@ -422,6 +435,23 @@ impl PacingInterval {
     }
 }
 
+impl SpatialInterval {
+    fn project(&self, interval_resets: u64) -> SpatialFastPathsReport {
+        let d = self
+            .latest
+            .checked_delta_since(&self.baseline)
+            .unwrap_or_default();
+        SpatialFastPathsReport {
+            observed_samples: self.samples,
+            interval_resets,
+            spatial_nodes_active: d.spatial_nodes_active,
+            spatial_upload_bytes: d.spatial_upload_bytes,
+            chunk_hits: d.chunk_hits,
+            chunk_misses: d.chunk_misses,
+        }
+    }
+}
+
 /// Live intervals plus the restart counts that survive each interval reset.
 #[derive(Clone, Debug, Default)]
 struct LiveState {
@@ -432,12 +462,14 @@ struct LiveState {
     paint_keep: Option<PaintKeepInterval>,
     pose_scroll: Option<PoseInterval>,
     pacing: Option<PacingInterval>,
+    spatial: Option<SpatialInterval>,
     remount_resets: u64,
     upload_resets: u64,
     damage_resets: u64,
     paint_keep_resets: u64,
     pose_scroll_resets: u64,
     pacing_resets: u64,
+    spatial_resets: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -499,6 +531,10 @@ impl FastPathObserver {
                     .as_ref()
                     .map(|p| p.project(live.pose_scroll_resets)),
                 pacing: live.pacing.as_ref().map(|p| p.project(live.pacing_resets)),
+                spatial: live
+                    .spatial
+                    .as_ref()
+                    .map(|s| s.project(live.spatial_resets)),
             }),
             ObserverState::Frozen(_) => None,
         }
@@ -569,6 +605,13 @@ impl FastPathObserver {
                     sample.pacing().copied(),
                     restart,
                     &mut live.pacing_resets,
+                    |s, l| s.is_monotonic_from(l),
+                );
+                Interval::track(
+                    &mut live.spatial,
+                    sample.spatial().copied(),
+                    restart,
+                    &mut live.spatial_resets,
                     |s, l| s.is_monotonic_from(l),
                 );
             }

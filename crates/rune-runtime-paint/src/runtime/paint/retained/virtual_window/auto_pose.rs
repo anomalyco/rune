@@ -162,6 +162,9 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
         &self,
         vp_idx: usize,
     ) -> bool {
+        if crate::runtime::paint::spatial::spatial_nodes_enabled() {
+            return false;
+        }
         let Some(n) = self.tree.nodes.get(vp_idx) else { return false };
         if self.host.renderer_kind.is_cpu()
             || n.hidden()
@@ -250,7 +253,15 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, false); }
             return;
         }
-        if self.commit.virtuals.is_empty() || self.host.renderer_kind.is_cpu() {
+        // When `RUNE_SPATIAL_NODES` is active, implicit virtual scrollports use 48 B GPU
+        // `SpatialNode` offsets instead of auto-`PoseOnly` capture, avoiding
+        // `retained_retry_frames` while keeping explicit `El::retained_layer()` handled above.
+        // `has_explicit` is false here, so `clear(self, true)` clears any stale flag auto-pose set
+        // (matching `is_cpu()`) and lets `begin_spatial_frame` / `build.rs` skip retained retries.
+        if crate::runtime::paint::spatial::spatial_nodes_enabled()
+            || self.commit.virtuals.is_empty()
+            || self.host.renderer_kind.is_cpu()
+        {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
             return;
         }

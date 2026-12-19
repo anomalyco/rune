@@ -42,6 +42,7 @@ fn latch_if_virtual_active(rt: &RuntimeCore) {
     if PresentBridge::ENABLED
         && crate::el::used::USED_VIRTUAL.load(Ordering::Relaxed)
         && !rt.commit.virtuals.is_empty()
+        && !crate::runtime::paint::spatial::spatial_nodes_enabled()
     {
         rune_core::render_used::mark_retained_layer();
     }

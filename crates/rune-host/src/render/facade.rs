@@ -129,6 +129,26 @@ impl Renderer {
         )
     }
 
+    /// Nondestructive active spatial-node count and cumulative chunk-arena upload counter snapshot
+    /// tagged with this renderer's device key producer identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn fast_path_spatial_snapshot(
+        &self,
+        spatial_nodes_len: usize,
+    ) -> crate::frame::stage::SpatialFastPathSnapshot {
+        let s = self.core.chunk_arena_stats();
+        let mut snap = crate::frame::stage::SpatialFastPathSnapshot::new()
+            .with_producer(self.core.device_key().as_u64());
+        snap.spatial_nodes_active =
+            u32::try_from(spatial_nodes_len.saturating_sub(1)).unwrap_or(u32::MAX);
+        snap.spatial_upload_bytes = s.spatial_bytes_uploaded;
+        snap.chunk_hits = s.chunk_hits;
+        snap.chunk_misses = s.chunk_misses;
+        snap
+    }
+
     pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
         Self::try_new(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }

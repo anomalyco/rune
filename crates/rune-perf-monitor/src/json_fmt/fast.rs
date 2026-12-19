@@ -8,6 +8,7 @@ use super::prim::{write_f64, write_json_str, write_u64};
 use super::write_opt;
 use crate::fast_paths::{
     FastPathsReport, PacingFastPathsReport, PaintKeepFastPathsReport, PoseFastPathsReport,
+    SpatialFastPathsReport,
 };
 
 fn write_nonzero_kv_u64(
@@ -147,6 +148,9 @@ pub(super) fn write_fast_paths(out: &mut impl Write, fp: &FastPathsReport) -> io
     }
     if let Some(pc) = &fp.pacing {
         write_pacing(out, pc)?;
+    }
+    if let Some(sp) = &fp.spatial {
+        write_spatial(out, sp)?;
     }
     out.write_all(b"\n  }")
 }
@@ -291,5 +295,18 @@ fn write_pacing(out: &mut impl Write, pc: &PacingFastPathsReport) -> io::Result<
         pc.drain_probes_unchanged,
         pc.drain_probes_inconclusive,
         pc.drain_floor_latches,
+    )
+}
+
+fn write_spatial(out: &mut impl Write, sp: &SpatialFastPathsReport) -> io::Result<()> {
+    write!(
+        out,
+        ",\n    \"spatial\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"spatialNodesActive\": {},\n      \"spatialUploadBytes\": {},\n      \"chunkHits\": {},\n      \"chunkMisses\": {}\n    }}",
+        sp.observed_samples,
+        sp.interval_resets,
+        sp.spatial_nodes_active,
+        sp.spatial_upload_bytes,
+        sp.chunk_hits,
+        sp.chunk_misses,
     )
 }

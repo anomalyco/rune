@@ -908,6 +908,7 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
 
 #[test]
 fn cold_generation_rebuild_introducing_unboxed_shape_blocks_auto_pose_immediately() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Default)]
     struct S {
         show_unboxed: bool,

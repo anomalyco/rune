@@ -1162,9 +1162,10 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
 
     #[inline]
     fn auto_pose_viewport(&self) -> Option<rune_motion::NodeId> {
-        (self.tree.has_retained_layer || self.paint.present.is_some())
-            .then(|| self.retained_hints().auto_pose_viewport)
-            .flatten()
+        (!crate::runtime::paint::spatial::spatial_nodes_enabled()
+            && (self.tree.has_retained_layer || self.paint.present.is_some()))
+        .then(|| self.retained_hints().auto_pose_viewport)
+        .flatten()
     }
 
     /// Returns the explicit or active implicit auto-pose `RetainedLayerId` for node `idx`.
