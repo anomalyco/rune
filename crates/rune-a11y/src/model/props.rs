@@ -542,6 +542,7 @@ node_flag_methods! {
     (DISABLED, is_disabled, set_disabled, clear_disabled),
     (CLIPS_CHILDREN, clips_children, set_clips_children, clear_clips_children),
     (SPELLING_ERROR, is_spelling_error, set_is_spelling_error, clear_is_spelling_error),
+    (MULTILINE, is_multiline, set_multiline, clear_multiline),
 }
 
 more_id_slice_methods! {

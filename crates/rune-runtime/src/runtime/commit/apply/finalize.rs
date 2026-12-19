@@ -498,7 +498,7 @@ impl RuntimeCore {
                 candidates.push((node.id, Some((ann.attempt, i))));
             }
         }
-        let a11y_active = self.host.a11y_slot().is_some();
+        let a11y_active = self.host.a11y_slot().is_some() || cfg!(target_arch = "wasm32");
         for (id, visible) in candidates {
             match visible {
                 None => self.host.announcement.touch_settled_region(id),

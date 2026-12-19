@@ -679,6 +679,7 @@ fn role_with_text(
     }
     if let Some(j) = rels.active_descendant(view, i) { node.set_active_descendant(element_id(nodes[j].id)); }
     if let Some(input) = input {
+        if !input.single_line && !secure { node.set_multiline(); }
         text::input_props(view, i, input, &mut node);
     } else if view.is_caret_browsing_node(n) {
         node.set_read_only();

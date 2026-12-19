@@ -441,7 +441,7 @@ thread_local! {
 
 /// Whether a view that called `Cx::a11y_active` last saw a different active state.
 #[doc(hidden)] pub fn view_changed(view: SemanticView<'_>) -> bool {
-    view.a11y_view_seen().is_some_and(|seen| seen != view.a11y().is_some())
+    view.a11y_view_seen().is_some_and(|seen| seen != (view.a11y().is_some() || cfg!(target_arch = "wasm32")))
 }
 
 /// Whether an assistive client has activated this runtime's accessibility tree.

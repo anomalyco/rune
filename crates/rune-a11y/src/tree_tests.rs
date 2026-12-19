@@ -949,3 +949,38 @@ fn rect_and_bounding_box_guard_inverted_nan_and_overflowing_extents() {
     assert_eq!(ok.bounding_box(), Some(Rect::new(6.0, 12.0, 16.0, 32.0)));
     assert_eq!(ok.bounding_box_in_coordinate_space(&root_ref), Some(Rect::new(6.0, 12.0, 16.0, 32.0)));
 }
+
+#[test]
+fn node_ref_is_multiline_honors_flag_and_multiline_role() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+    let plain_combo = Node::new(Role::ComboBox);
+    let mut multi_combo = Node::new(Role::ComboBox);
+    multi_combo.set_multiline();
+    let mut multi_edit_combo = Node::new(Role::EditableComboBox);
+    multi_edit_combo.set_multiline();
+    let mut cleared = Node::new(Role::EditableComboBox);
+    cleared.set_multiline();
+    cleared.clear_multiline();
+    let multi_role = Node::new(Role::MultilineTextInput);
+    let tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(0),
+            vec![
+                (NodeId(0), root),
+                (NodeId(1), plain_combo),
+                (NodeId(2), multi_combo),
+                (NodeId(3), multi_edit_combo),
+                (NodeId(4), cleared),
+                (NodeId(5), multi_role),
+            ],
+        ),
+        true,
+    );
+    assert!(!tree.node_by_id(NodeId(1)).unwrap().is_multiline());
+    assert!(tree.node_by_id(NodeId(2)).unwrap().is_multiline());
+    assert!(tree.node_by_id(NodeId(3)).unwrap().is_multiline());
+    assert!(!tree.node_by_id(NodeId(4)).unwrap().is_multiline());
+    assert!(tree.node_by_id(NodeId(5)).unwrap().is_multiline());
+}

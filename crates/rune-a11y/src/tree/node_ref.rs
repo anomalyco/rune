@@ -325,7 +325,7 @@ impl<'a> NodeRef<'a> {
         )
     }
 
-    #[inline] pub fn is_multiline(&self) -> bool { self.role() == Role::MultilineTextInput }
+    #[inline] pub fn is_multiline(&self) -> bool { self.role() == Role::MultilineTextInput || self.node.is_multiline() }
 
     #[inline] pub fn is_password_input(&self) -> bool { self.role() == Role::PasswordInput }
 

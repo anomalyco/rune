@@ -9194,7 +9194,7 @@ test('semantic <main> skip-link target receives programmatic focus in document m
     }
 });
 
-test('announceA11y exposes polite status and assertive alert live regions and drops stale overlapping rAF writes', () => {
+test('announceA11y pre-mounts polite/assertive live regions, coalesces same-frame messages per lane, and re-announces repeats', () => {
     const origRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
     const rafQueue = [];
     Object.defineProperty(globalThis, 'requestAnimationFrame', {
@@ -9204,12 +9204,11 @@ test('announceA11y exposes polite status and assertive alert live regions and dr
     });
     const { h } = setup();
     try {
-        bridge.announceA11y(h, 'Saving...', false);
-        bridge.announceA11y(h, 'Saved', false);
-        bridge.announceA11y(h, 'Invalid email address', true);
-
-        const polite = h.live.polite;
-        const assertive = h.live.assertive;
+        // Both live regions exist and are mounted immediately after mount(), before any announcement.
+        const polite = h.live?.polite;
+        const assertive = h.live?.assertive;
+        assert.ok(polite && (polite.parentNode || polite.parentElement), 'polite region pre-mounted');
+        assert.ok(assertive && (assertive.parentNode || assertive.parentElement), 'assertive region pre-mounted');
         assert.equal(polite.getAttribute('role'), 'status');
         assert.equal(polite.getAttribute('aria-live'), 'polite');
         assert.equal(polite.getAttribute('aria-atomic'), 'true');
@@ -9219,15 +9218,48 @@ test('announceA11y exposes polite status and assertive alert live regions and dr
         assert.equal(assertive.getAttribute('aria-atomic'), 'true');
         assert.equal(assertive.getAttribute('aria-relevant'), 'additions text');
 
-        // Running the stale first rAF callback must NOT overwrite with 'Saving...'.
-        rafQueue[0]();
-        assert.equal(polite.textContent, '');
-        rafQueue[1]();
-        assert.equal(polite.textContent, 'Saved');
-        rafQueue[2]();
+        // Same-frame calls in the polite lane coalesce on a single rAF; assertive stays isolated.
+        bridge.announceA11y(h, 'First.', false);
+        bridge.announceA11y(h, 'Second', false);
+        bridge.announceA11y(h, 'Invalid email address', true);
+        assert.equal(rafQueue.length, 2);
+
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'First. Second');
+        assert.equal(assertive.textContent, '');
+        rafQueue.shift()();
         assert.equal(assertive.textContent, 'Invalid email address');
-    } finally {
+
+        // Identical consecutive announcements clear before flushing on the next frame.
+        bridge.announceA11y(h, 'Copied', false);
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Copied');
+        bridge.announceA11y(h, 'Copied', false);
+        assert.equal(polite.textContent, '');
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Copied');
+
+        // Trailing U+200B markers are stripped before blank-checking and joining.
+        bridge.announceA11y(h, '\u200B', false);
+        assert.equal(rafQueue.length, 0);
+        assert.equal(polite.textContent, 'Copied');
+        bridge.announceA11y(h, 'Saved.\u200B', false);
+        bridge.announceA11y(h, 'Copied', false);
+        assert.equal(rafQueue.length, 1);
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Saved. Copied');
+        // Alternating U+200B repeat on a later frame still clears and re-announces cleanly.
+        bridge.announceA11y(h, 'Saved. Copied\u200B', false);
+        assert.equal(polite.textContent, '');
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Saved. Copied');
+
         bridge.destroy(h);
+        assert.equal(h.live, null);
+        assert.equal(polite.parentElement, null);
+        assert.equal(assertive.parentElement, null);
+    } finally {
+        if (!h.disposed) bridge.destroy(h);
         if (origRafDesc) Object.defineProperty(globalThis, 'requestAnimationFrame', origRafDesc);
         else delete globalThis.requestAnimationFrame;
     }
