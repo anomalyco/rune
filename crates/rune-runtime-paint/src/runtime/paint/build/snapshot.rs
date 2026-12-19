@@ -355,11 +355,12 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         while let Some(scope) = rec.scopes.pop() {
             rec.pop_scope(scope);
         }
-        // Remap tree-node indices to presented `Runtime::elements()` indices when any tree node is
-        // unpresented (keeps `element_index` exact even if hidden/unpresented nodes precede it).
+        // Remap tree-node slot indices to presented `Runtime::elements()` indices whenever a slot
+        // is displaced from its traversal position or any tree node is unpresented.
         let n_nodes = guard.core.tree.nodes.len();
         if crate::runtime::paint::helpers::iter_all_slots(&guard.core.tree)
-            .any(|i| guard.core.scene.presented(guard.core.tree.node(i).id).is_none())
+            .enumerate()
+            .any(|(pos, i)| i != pos || guard.core.scene.presented(guard.core.tree.node(i).id).is_none())
         {
             let mut next_elem = 0usize;
             let mut remap: Vec<Option<usize>> = vec![None; n_nodes];
