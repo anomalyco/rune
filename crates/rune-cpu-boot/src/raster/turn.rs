@@ -49,8 +49,13 @@ pub(super) fn prerender_one(
         .iter()
         .map(|i| shifted(i, d))
         .collect();
+    let shifted_spatial = (scene.has_active_spatial_nodes() && (t[0] != 0 || t[1] != 0))
+        .then(|| crate::shift_spatial_nodes_clips(scene.spatial_nodes, d));
     let layer_origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
-    let part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
+    let mut part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
+    if let Some(nodes) = shifted_spatial.as_deref() {
+        part = part.spatial_nodes(nodes);
+    }
     let part_bins = Bins::of(&part);
     let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
     let ctx = RunScratch {

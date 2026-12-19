@@ -534,7 +534,7 @@ impl<'a> Scene<'a> {
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM => NeedsGpu::LayerDropShadow,
                 // A general affine, perspective, or non-quarter turn needs the GPU's resampling.
-                Some(Kind::Layer) if i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) || ((!i.layer_filter().is_linear() || i.layer_mips()) && (i.border[1] != 0.0 || i.params[3] == 1.0)) => NeedsGpu::TurnedLayer,
+                Some(Kind::Layer) if i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) || ((!i.layer_filter().is_linear() || i.layer_mips()) && (i.border[1] != 0.0 || i.params[3] == 1.0)) || (i.layer_blend() == rune_core::Blend::PlusLighter && i.spatial_id() != 0 && { let off = self.spatial_node(i.spatial_id()).offset; off[0] != 0.0 || off[1] != 0.0 }) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
                 Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); return None; }
                 Some(Kind::BackdropBlur) if depth > 0 => NeedsGpu::BackdropBlur,
@@ -759,6 +759,24 @@ pub(crate) fn spatial_node_at(nodes: &[SpatialNode], sid: u16) -> SpatialNode {
     } else {
         nodes.get(idx).copied().unwrap_or(SpatialNode::IDENTITY)
     }
+}
+
+/// Clones `nodes` (up to [`MAX_SPATIAL_NODES`]) with each finite closed `clip` edge
+/// (`|edge| < 1e6`, matching `Instance::translate`) shifted by `d` for target-local prerenders
+/// (`Scene::part_at`). Slot `0` stays unchanged (`NO_CLIP`).
+pub(crate) fn shift_spatial_nodes_clips(nodes: &[SpatialNode], d: [f32; 2]) -> Vec<SpatialNode> {
+    const OPEN_EDGE: f32 = 1e6;
+    let len = nodes.len().min(MAX_SPATIAL_NODES);
+    let mut out = nodes[..len].to_vec();
+    for node in out.iter_mut().skip(1) {
+        for (k, edge) in node.clip.iter_mut().enumerate() {
+            let delta = d[k & 1];
+            if delta != 0.0 && edge.is_finite() && edge.abs() < OPEN_EDGE {
+                *edge += delta;
+            }
+        }
+    }
+    out
 }
 
 #[inline]

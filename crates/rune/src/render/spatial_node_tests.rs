@@ -874,4 +874,48 @@ fn tagged_kind_layer_bypasses_flat_and_applies_offset_opacity_and_cache_invalida
     let sb = cpu_boot::Scene::new(&cached_insts, &text.atlas, &images, size, CLEAR).spatial_nodes(&n_b);
     painter.paint(&sb, &mut cpu_boot::Target::new(&mut buf, size.0, size.1)).expect("cache f2");
     assert_eq!(diff_count(&buf, &render_cpu(&cached_insts, &n_b, &text, &images, size)), 0);
+
+    // Non-zero-offset PlusLighter Kind::Layer escalates to NeedsGpu::TurnedLayer; zero-offset stays CPU.
+    let add_spec = LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() };
+    let add_moved = [
+        Instance::begin_layer([12.0, 12.0, 40.0, 40.0], NO_CLIP, add_spec).with_spatial_id(1),
+        rect(16.0, 16.0, 20.0, 20.0, [1.0; 4]),
+        Instance::end_layer(),
+    ];
+    let add_still = [
+        Instance::begin_layer([12.0, 12.0, 40.0, 40.0], NO_CLIP, add_spec).with_spatial_id(2),
+        rect(16.0, 16.0, 20.0, 20.0, [1.0; 4]),
+        Instance::end_layer(),
+    ];
+    assert_eq!(
+        cpu_boot::Scene::new(&add_moved, &text.atlas, &images, size, CLEAR).spatial_nodes(&nodes).needs_gpu(),
+        Some(cpu_boot::NeedsGpu::TurnedLayer),
+    );
+    assert_eq!(
+        cpu_boot::Scene::new(&add_still, &text.atlas, &images, size, CLEAR).spatial_nodes(&nodes).needs_gpu(),
+        None,
+    );
+
+    // Moved Kind::Layer at non-zero origin (t = [12, 12, 52, 52]) shifts child sn.clip into target space.
+    let nested_nodes = [
+        nodes[0],
+        nodes[1],
+        nodes[2],
+        SpatialNode { clip: [20.0, 20.0, 36.0, 36.0], ..SpatialNode::IDENTITY },
+    ];
+    let nested = [
+        Instance::begin_layer([12.0, 12.0, 40.0, 40.0], NO_CLIP, LayerSpec::default()).with_spatial_id(1),
+        rect(16.0, 16.0, 32.0, 32.0, [1.0, 0.0, 0.0, 1.0]).with_spatial_id(3),
+        Instance::end_layer(),
+    ];
+    let nested_rebased = [
+        Instance::begin_layer([28.0, 24.0, 40.0, 40.0], NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() }),
+        Instance { clip: [36.0, 32.0, 52.0, 48.0], ..rect(32.0, 28.0, 32.0, 32.0, [1.0, 0.0, 0.0, 1.0]) },
+        Instance::end_layer(),
+    ];
+    let cpu_nested = render_cpu(&nested, &nested_nodes, &text, &images, size);
+    let cpu_nested_want = render_cpu(&nested_rebased, &[SpatialNode::IDENTITY], &text, &images, size);
+    assert!(max_diff(&cpu_nested, &cpu_nested_want) <= 1, "nested child sn.clip max_diff={}", max_diff(&cpu_nested, &cpu_nested_want));
+    assert_ne!(px(&cpu_nested, 40, 36), px(&cpu_nested, 2, 2), "shifted child clip interior must draw");
+    assert_eq!(px(&cpu_nested, 56, 52), px(&cpu_nested, 2, 2), "unshifted child clip region must stay clear");
 }
