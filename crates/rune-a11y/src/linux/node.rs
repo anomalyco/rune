@@ -606,6 +606,7 @@ impl PlatformNode {
     pub(crate) fn maximum_value(&self) -> Result<f64> { self.resolve(|n| Ok(n.max_numeric_value().filter(|v| v.is_finite()).unwrap_or(f64::MAX))) }
     pub(crate) fn minimum_increment(&self) -> Result<f64> { self.resolve(|n| Ok(n.numeric_value_step().filter(|v| v.is_finite()).unwrap_or(0.0))) }
     pub(crate) fn current_value(&self) -> Result<f64> { self.resolve(|n| Ok(NodeWrapper(&n).current_value().unwrap_or(0.0))) }
+    pub(crate) fn value_text(&self) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).value_text().unwrap_or_default().to_string())) }
     pub(crate) fn set_current_value(&self, value: f64) -> Result<()> {
         let context = self.upgrade_context()?;
         let tree = context.read_tree();
