@@ -69,13 +69,9 @@ use crate::window::surface::Win;
         if let Some(cmd) = rt.take_native_view_focus_command() {
             l.native.native_views.schedule_focus(cmd);
         }
-        if !rt.help_instances().is_empty() || l.native.tooltip.is_initialized() {
-            let has_child_hwnds = !rt.native_views().is_empty()
-                || crate::platform::win32::tooltip::has_child_hwnds(&l.window);
-            let visible_owner = !l.minimized() && crate::platform::win32::is_visible(&l.window);
-            if l.native.tooltip.sync_window(&l.window, rt, has_child_hwnds, visible_owner) {
-                l.request_redraw();
-            }
+        let minimized = l.minimized();
+        if sync_win32_help_tooltip(&mut l.native.tooltip, &l.window, minimized, rt) {
+            l.request_redraw();
         }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -96,6 +92,25 @@ use crate::window::surface::Win;
     let _ = rt.take_drop_finishes();
     clipboard.flush_core(rt);
     if !ime_waits { host_events::sync_ime(&l.window, rt, ime, focused); }
+}
+
+/// Synchronizes the Win32 layered `El::help` popup strictly when the owner `HWND` hosts actual
+/// child `HWND`s (`GetWindow(_, GW_CHILD) != null`), keeping DirectComposition-only `Under`
+/// native views on the inline swapchain path.
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn sync_win32_help_tooltip(
+    tooltip: &mut crate::platform::win32::tooltip::HelpTooltip,
+    window: &winit::window::Window,
+    minimized: bool,
+    rt: &mut RuntimeCore,
+) -> bool {
+    if rt.help_instances().is_empty() && !tooltip.is_initialized() {
+        return false;
+    }
+    let has_child_hwnds = crate::platform::win32::tooltip::has_child_hwnds(window);
+    let visible_owner = !minimized && crate::platform::win32::is_visible(window);
+    tooltip.sync_window(window, rt, has_child_hwnds, visible_owner)
 }
 
 /// Whether macOS AppKit cursor syncing should be skipped while live resize is active.

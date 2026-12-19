@@ -1,7 +1,48 @@
-use bytemuck::Zeroable as _;
+use bytemuck::{Zeroable as _, bytes_of};
 use rune_paint::{Instance, KIND_RECT, KIND_SHADOW, KIND_TRIANGLE, NO_CLIP};
 
+use crate::Side;
+use crate::runtime::input::help::Drawn;
+use crate::runtime::input::help::machine::{Target, Tip};
+use crate::runtime::types::NodePath;
+use crate::runtime::{Env, HelpLook, RuntimeCore};
+use crate::text::TextSystem;
+
 use super::*;
+
+fn test_rt() -> RuntimeCore {
+    RuntimeCore::new((320.0, 200.0), Env::default(), TextSystem::default())
+}
+
+fn rect_instance(x: f32) -> Instance {
+    let mut inst = Instance::zeroed();
+    inst.rect = [x, 10.0, 20.0, 12.0];
+    inst.params = [0.0, KIND_RECT, 0.0, 1.0];
+    inst.clip = NO_CLIP;
+    inst
+}
+
+fn dummy_drawn() -> Drawn {
+    Drawn {
+        text: "Help".into(),
+        icons: Vec::new(),
+        anchor: [0.0, 0.0, 20.0, 20.0],
+        side: Side::Bottom,
+        alpha: 1.0,
+        scale: 1.0,
+        secure: false,
+    }
+}
+
+fn seed_open_tooltip(rt: &mut RuntimeCore) {
+    let target = Target { path: NodePath::default(), link: None };
+    rt.instances = vec![rect_instance(1.0), rect_instance(2.0), rect_instance(10.0), rect_instance(20.0)];
+    rt.pointer.help.state = Tip::Open { target, since: 0.0 };
+    rt.pointer.help.tip = Some(("Help".into(), [0.0, 0.0, 40.0, 20.0]));
+    rt.pointer.help.drawn = Some(dummy_drawn());
+    rt.pointer.help.instances_start = 2;
+    rt.pointer.help.instances_end = 4;
+}
 
 #[test]
 fn tooltip_ex_style_matches_owned_layered_contract() {
@@ -130,4 +171,123 @@ fn translate_instances_shifts_card_shadow_and_arrow_triangle() {
     let mut moved = src;
     moved[1].rect[0] += 1.0;
     assert_ne!(h1, tooltip_instances_hash(&moved, bounds));
+}
+
+#[test]
+fn capture_exclusion_mirrors_owner_and_fails_closed() {
+    let mut excl = CaptureExclusion::default();
+    assert!(!excl.is_applied());
+
+    // Unexcluded owner + non-secure tooltip skips SetWindowDisplayAffinity.
+    assert!(excl.sync(false, false, |_| panic!("unexpected affinity call")));
+
+    // Failed WDA_EXCLUDEFROMCAPTURE must fail closed and never be cached as applied.
+    let mut calls = Vec::new();
+    assert!(!excl.sync(true, false, |ex| {
+        calls.push(ex);
+        false
+    }));
+    assert_eq!(calls, [true]);
+    assert!(!excl.is_applied());
+
+    // Subsequent sync retries because the failure was not cached.
+    assert!(excl.sync(true, false, |ex| {
+        calls.push(ex);
+        true
+    }));
+    assert_eq!(calls, [true, true]);
+    assert!(excl.is_applied());
+
+    // Steady excluded state or handoff from owner exclusion to secure tooltip avoids syscalls.
+    assert!(excl.sync(true, false, |_| panic!("unexpected redundant call")));
+    assert!(excl.sync(false, true, |_| panic!("secure tooltip keeps exclusion")));
+
+    // Failed clear (WDA_NONE) keeps the popup protected and is not cached as cleared.
+    assert!(excl.sync(false, false, |ex| {
+        calls.push(ex);
+        false
+    }));
+    assert_eq!(calls, [true, true, false]);
+    assert!(excl.is_applied());
+
+    // Successful clear updates cached state; secure tooltip failure also fails closed.
+    assert!(excl.sync(false, false, |ex| {
+        calls.push(ex);
+        true
+    }));
+    assert!(!excl.is_applied());
+    assert!(!excl.sync(false, true, |ex| {
+        calls.push(ex);
+        false
+    }));
+    assert_eq!(calls, [true, true, false, false, true]);
+    assert!(!excl.is_applied());
+}
+
+#[test]
+fn help_instances_detach_and_restore_round_trip() {
+    let mut rt = test_rt();
+    rt.track_marks = true;
+    seed_open_tooltip(&mut rt);
+    rt.marks = vec![11, 12, 13, 14];
+    let t0 = rt.instances[2];
+    let t1 = rt.instances[3];
+
+    assert!(rt.has_visible_help());
+    assert_eq!(rt.help_instance_range(), 2..4);
+    assert_eq!(rt.help_instances().len(), 2);
+
+    assert!(rt.detach_help_instances());
+    assert!(!rt.detach_help_instances());
+    assert_eq!(rt.instances.len(), 2);
+    assert_eq!(rt.marks, [11, 12]);
+    assert_eq!(rt.help_instance_range(), 2..2);
+    assert_eq!(rt.help_instances().len(), 2);
+    assert_eq!(bytes_of(&rt.help_instances()[0]), bytes_of(&t0));
+    assert_eq!(bytes_of(&rt.help_instances()[1]), bytes_of(&t1));
+
+    assert!(rt.restore_detached_help_instances());
+    assert!(!rt.restore_detached_help_instances());
+    assert_eq!(rt.instances.len(), 4);
+    assert_eq!(rt.marks, [11, 12, 0, 0]);
+    assert_eq!(rt.help_instance_range(), 2..4);
+    assert_eq!(bytes_of(&rt.instances[2]), bytes_of(&t0));
+    assert_eq!(bytes_of(&rt.instances[3]), bytes_of(&t1));
+}
+
+#[test]
+fn help_dismissal_clears_detached_instances_without_update_help() {
+    // Scroll dismissal clears detached instances immediately (so PoseOnly never shows a stale popup).
+    let mut rt = test_rt();
+    seed_open_tooltip(&mut rt);
+    assert!(rt.detach_help_instances());
+    rt.dismiss_help_on_scroll();
+    assert!(!rt.has_visible_help());
+    assert!(rt.help_instances().is_empty());
+    assert!(!rt.restore_detached_help_instances());
+    assert_eq!(rt.instances.len(), 2);
+
+    // Dismissing with reduced motion / zero exit fade also clears detached instances immediately.
+    let mut rt = test_rt();
+    rt.commit.defaults.help = Some(HelpLook::system(false).fade(0.0, 0.2, 0.96));
+    rt.reduced_motion = true;
+    seed_open_tooltip(&mut rt);
+    assert!(rt.detach_help_instances());
+    rt.dismiss_help();
+    assert!(!rt.has_visible_help());
+    assert!(rt.help_instances().is_empty());
+    assert!(!rt.restore_detached_help_instances());
+
+    // Dismissing with an active exit fade keeps the leaving slice until scroll cancels it.
+    let mut rt = test_rt();
+    rt.commit.defaults.help = Some(HelpLook::system(false).fade(0.0, 0.2, 0.96));
+    seed_open_tooltip(&mut rt);
+    assert!(rt.detach_help_instances());
+    rt.dismiss_help();
+    assert!(rt.has_visible_help());
+    assert_eq!(rt.help_instances().len(), 2);
+    rt.dismiss_help_on_scroll();
+    assert!(!rt.has_visible_help());
+    assert!(rt.help_instances().is_empty());
+    assert!(!rt.restore_detached_help_instances());
 }

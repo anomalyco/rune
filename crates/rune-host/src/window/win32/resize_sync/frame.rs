@@ -105,6 +105,21 @@ use crate::window::surface::damage::Damage;
     phase: DragFramePhase,
     pre_present: impl FnOnce(),
 ) -> Result<DragFrameOutcome, String> {
+    run_drag_frame_with_post_step(sync, gpu, renderer, consumers, seam, size, phase, pre_present, |_| {})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_drag_frame_with_post_step<S: DragSeam>(
+    sync: &mut DragResizeSync,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    consumers: &mut DragFrameConsumers<'_>,
+    seam: &mut S,
+    size: (u32, u32),
+    phase: DragFramePhase,
+    pre_present: impl FnOnce(),
+    post_step: impl FnOnce(&mut crate::runtime::RuntimeCore),
+) -> Result<DragFrameOutcome, String> {
     if gpu.is_lost() {
         return Err("GPU device lost during drag".into());
     }
@@ -122,6 +137,7 @@ use crate::window::surface::damage::Damage;
         size,
         phase,
         pre_present,
+        post_step,
         frame_scope,
     );
     consumers.frame_reports.end_attempt(saved_attempt);
@@ -138,6 +154,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     size: (u32, u32),
     phase: DragFramePhase,
     pre_present: impl FnOnce(),
+    post_step: impl FnOnce(&mut crate::runtime::RuntimeCore),
     mut frame_scope: crate::frame::stage::FrameStageScope,
 ) -> Result<DragFrameOutcome, String> {
     let mut profile = FrameProfile::default();
@@ -194,6 +211,10 @@ fn run_drag_frame_inner<S: DragSeam>(
     } else {
         (slot_idx, slot_release)
     };
+
+    // Sync/detach the Win32 layered help tooltip slice after `clock_advance` and before upload so
+    // drag-resize frames match the normal draw path and never double-paint the tooltip.
+    post_step(consumers.app.rt_mut());
 
     {
         let _up = StageGuard::enter(FrameStage::Upload);
@@ -443,17 +464,20 @@ impl Host {
         l.backoff_step(BackoffEvent::Lapsed);
         l.backoff_step(BackoffEvent::Presented);
 
+        let minimized = l.minimized();
+        let window = l.window.clone();
         let mut swap_chain = l.native.resize_sync.take_swap_chain();
         let mut dcomp_detached = l.native.resize_sync.dcomp_detached;
         let mut sync = std::mem::take(&mut l.native.resize_sync);
         let mut damage = std::mem::take(&mut l.damage);
+        let mut tooltip_restored = false;
+        let tooltip = &mut l.native.tooltip;
         let mut seam = Win32DragSeam {
             hwnd,
             handover: l.native.mode.handover(),
             swap_chain: &mut swap_chain,
             dcomp_detached: &mut dcomp_detached,
         };
-        let window = l.window.clone();
         let result = {
             let mut consumers = DragFrameConsumers {
                 app: &mut *self.app,
@@ -480,7 +504,7 @@ impl Host {
                 base_format,
                 damage_snapshot: self.gpu_telemetry.as_deref_mut().map(|t| t.damage_mut()),
             };
-            run_drag_frame(
+            run_drag_frame_with_post_step(
                 &mut sync,
                 gpu,
                 renderer,
@@ -489,6 +513,11 @@ impl Host {
                 size,
                 phase,
                 || window.pre_present_notify(),
+                |rt| {
+                    tooltip_restored = crate::window::chrome::platform_sync::sync_win32_help_tooltip(
+                        tooltip, &window, minimized, rt,
+                    );
+                },
             )
         };
         sync.put_swap_chain(swap_chain);
@@ -512,6 +541,9 @@ impl Host {
             &self.clipboard,
             menu_scheme,
         );
+        if tooltip_restored && result.is_err() {
+            l.request_redraw();
+        }
 
         let outcome = result?;
         if outcome.trace_finished {

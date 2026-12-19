@@ -38,8 +38,8 @@ use machine::*;
     #[doc(hidden)] pub native: bool,
     #[doc(hidden)] pub regions: Vec<([f32; 4], String)>,
     /// Instance range `instances_start..instances_end` painted by the last `update_help` pass.
-    instances_start: usize,
-    instances_end: usize,
+    #[doc(hidden)] pub instances_start: usize,
+    #[doc(hidden)] pub instances_end: usize,
     /// Detached tooltip instances omitted from `instances` while shown in a floating host popup.
     detached: Vec<Instance>,
     /// True while the open tooltip last painted with `alpha < 1.0` or `scale != 1.0`, so its
@@ -292,6 +292,7 @@ impl capture::PointerState {
                 self.help.leaving = self.help.drawn.take().filter(|_| fade_out).map(|d| (d, clock));
             }
         }
+        if self.help.leaving.is_none() && !matches!(self.help.state, Tip::Open { .. }) { self.help.detached.clear(); }
     }
 }
 
@@ -317,15 +318,13 @@ impl RuntimeCore {
 
     /// Whether the currently open tooltip belongs to a secure element or secure container.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[inline]
-    #[doc(hidden)] pub fn help_tooltip_is_secure(&self) -> bool {
-        self.pointer
-            .help
-            .state
-            .target()
-            .is_some_and(|t| self.tree.element_is_secure(&t.path))
+    #[inline] #[doc(hidden)] pub fn help_tooltip_is_secure(&self) -> bool {
+        self.pointer.help.state.target().is_some_and(|t| self.tree.element_is_secure(&t.path))
     }
-
+    /// Whether an active or fading-out tooltip currently exists.
+    #[inline] #[doc(hidden)] pub fn has_visible_help(&self) -> bool {
+        self.pointer.help.tip.is_some() || matches!(self.pointer.help.state, Tip::Open { .. }) || self.pointer.help.leaving.is_some()
+    }
     /// Clamped `[start, end)` tooltip instance range still stored inside `self.instances`.
     #[inline] #[doc(hidden)] pub fn help_instance_range(&self) -> std::ops::Range<usize> {
         let (s, e) = self.pointer.help_instance_range();
@@ -333,6 +332,7 @@ impl RuntimeCore {
     }
     /// Active and leaving tooltip instances for this frame (detached popup slice if omitted).
     #[inline] #[doc(hidden)] pub fn help_instances(&self) -> &[Instance] {
+        if !self.has_visible_help() { return &[]; }
         if !self.pointer.help.detached.is_empty() { return &self.pointer.help.detached; }
         let r = self.help_instance_range();
         if r.is_empty() { &[] } else { &self.instances[r] }
@@ -505,10 +505,7 @@ impl RuntimeCore {
     /// A scroll: hide the tooltip at once until the pointer leaves its element. A fading one
     /// would stay where it was while its element scrolls away, so none fades out, and one
     /// still fading from before goes too.
-    #[doc(hidden)] pub fn dismiss_help_on_scroll(&mut self) {
-        self.pointer.help.leaving = None;
-        self.dismiss_help_fading(false);
-    }
+    #[doc(hidden)] pub fn dismiss_help_on_scroll(&mut self) { self.pointer.help.leaving = None; self.dismiss_help_fading(false); }
 
     fn dismiss_help_fading(&mut self, fade: bool) {
         if self.pointer.help.state.target().is_some() {
@@ -517,6 +514,7 @@ impl RuntimeCore {
             let fade_out = fade && look.fade[1] > 0.0 && !self.reduced_motion;
             self.pointer.step_help(Event::Dismiss, delays, self.clock, fade_out);
         }
+        if !fade || !self.has_visible_help() { self.pointer.help.detached.clear(); }
     }
 
     /// The topmost help element under (x, y), and whether the pointer reaches it: not behind a

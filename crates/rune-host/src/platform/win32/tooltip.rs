@@ -40,9 +40,10 @@ use rune_win32::Win32::Graphics::Gdi::{
 use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(target_os = "windows")]
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_CHILD, GetWindow, HTTRANSPARENT,
-    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_CHILD, GetWindow, GetWindowDisplayAffinity,
+    HTTRANSPARENT, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WDA_NONE, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WNDCLASSEXW, WS_POPUP,
 };
 
 /// Extended window styles for the owned floating tooltip popup (`WS_EX_TOPMOST` and
@@ -120,6 +121,34 @@ pub const fn tooltip_slice_gate(
         TooltipSliceAction::RestoreInline
     } else {
         TooltipSliceAction::KeepInline
+    }
+}
+
+/// Tracks confirmed `WDA_EXCLUDEFROMCAPTURE` state on the tooltip popup `HWND`.
+///
+/// Failed `SetWindowDisplayAffinity` calls are never cached as applied. When exclusion is required
+/// (`owner_excluded || tooltip_secure`) and `apply(true)` fails, [`Self::sync`] returns `false` so
+/// the caller fails closed (hiding/suppressing the popup rather than showing an unprotected one).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct CaptureExclusion {
+    applied: bool,
+}
+
+impl CaptureExclusion {
+    /// Whether `WDA_EXCLUDEFROMCAPTURE` is currently confirmed applied to the popup `HWND`.
+    #[inline]
+    #[doc(hidden)]
+    pub const fn is_applied(self) -> bool { self.applied }
+
+    /// Reconciles cached affinity against `owner_excluded || tooltip_secure`.
+    /// Returns `false` (fail closed) when exclusion is required and `apply(true)` fails.
+    #[inline]
+    #[doc(hidden)]
+    pub fn sync(&mut self, owner_excluded: bool, tooltip_secure: bool, apply: impl FnOnce(bool) -> bool) -> bool {
+        let required = owner_excluded || tooltip_secure;
+        if self.applied == required { return true; }
+        if apply(required) { self.applied = required; true } else { !required }
     }
 }
 
@@ -260,13 +289,24 @@ pub fn has_child_hwnds(window: &winit::window::Window) -> bool {
     unsafe { !GetWindow(hwnd, GW_CHILD).is_null() }
 }
 
+/// Returns `true` when `owner` currently reports a non-`WDA_NONE` display affinity.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn owner_capture_excluded(owner: HWND) -> bool {
+    let mut affinity = WDA_NONE;
+    // SAFETY: `owner` is a live window on this thread and `affinity` is a valid local
+    // out-parameter.
+    unsafe { GetWindowDisplayAffinity(owner, &mut affinity) != 0 && affinity != WDA_NONE }
+}
+
 /// Lazy per-window owner of the Win32 layered popup `HWND` used for `El::help` tooltips above
-/// hosted child `HWND`s. Stays `None` (one pointer, zero Win32 resources) until needed.
+/// hosted child `HWND`s. Stays `None` (zero Win32 resources) until needed.
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 #[doc(hidden)]
 pub struct HelpTooltip {
     inner: Option<Box<HelpTooltipInner>>,
+    owner_excluded: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -274,7 +314,7 @@ struct HelpTooltipInner {
     owner: HWND,
     hwnd: HWND,
     visible: Cell<bool>,
-    secure: bool,
+    capture_exclusion: CaptureExclusion,
     client_bounds: Option<PopupBounds>,
     last_dst: Option<(i32, i32)>,
     last_sig: Option<u64>,
@@ -305,11 +345,42 @@ impl Drop for HelpTooltipInner {
 
 #[cfg(target_os = "windows")]
 impl HelpTooltip {
+    /// Creates an uninitialized tooltip slot pre-seeded with the owner's capture-exclusion flag.
+    #[inline]
+    #[doc(hidden)]
+    pub const fn with_owner_excluded(owner_excluded: bool) -> Self { Self { inner: None, owner_excluded } }
+
     /// Whether the lazy tooltip popup slot has ever been initialized for this window.
     #[inline]
     #[doc(hidden)]
     pub fn is_initialized(&self) -> bool {
         self.inner.is_some()
+    }
+
+    /// Mirrors a runtime `exclude_from_capture` toggle onto any live tooltip popup `HWND`.
+    ///
+    /// If enabling exclusion fails, hides the popup immediately (fail closed) and restores any
+    /// detached tooltip instances into `rt.instances`; returns `true` when restored.
+    #[doc(hidden)]
+    pub fn set_owner_excluded(
+        &mut self,
+        owner_window: &winit::window::Window,
+        rt: &mut RuntimeCore,
+        owner_excluded: bool,
+    ) -> bool {
+        self.owner_excluded = owner_excluded;
+        let ok = {
+            let Some(inner) = self.inner.as_deref_mut() else { return false };
+            if !super::is_live_hwnd(inner.hwnd) { return false; }
+            let effective = owner_excluded || super::hwnd(owner_window).is_some_and(owner_capture_excluded);
+            let hwnd = inner.hwnd;
+            inner.capture_exclusion.sync(effective, rt.help_instances_are_secure(), |ex| {
+                super::set_hwnd_exclude_from_capture(hwnd, ex)
+            })
+        };
+        if ok { return false; }
+        self.hide();
+        rt.restore_detached_help_instances()
     }
 
     /// Synchronizes the floating tooltip popup with `rt`'s active/leaving tooltip slice.
@@ -324,7 +395,7 @@ impl HelpTooltip {
         has_child_hwnds: bool,
         visible_owner: bool,
     ) -> bool {
-        if rt.help_instances().is_empty() || !visible_owner {
+        if !rt.has_visible_help() || rt.help_instances().is_empty() || !visible_owner {
             self.hide();
             return false;
         }
@@ -336,9 +407,11 @@ impl HelpTooltip {
         {
             let work = monitor_work_area_for(owner, client_screen, bounds);
             let dst = clamp_popup_to_work_area(client_screen, bounds, work);
-            let secure = rt.help_instances_are_secure();
-            self.ensure_inner(owner)
-                .is_some_and(|inner| inner.sync_inner(rt, bounds, dst, secure))
+            let owner_excluded = self.owner_excluded || owner_capture_excluded(owner);
+            let tooltip_secure = rt.help_instances_are_secure();
+            self.ensure_inner(owner).is_some_and(|inner| {
+                inner.sync_inner(rt, bounds, dst, owner_excluded, tooltip_secure)
+            })
         } else {
             false
         };
@@ -441,7 +514,7 @@ impl HelpTooltip {
                 owner,
                 hwnd,
                 visible: Cell::new(false),
-                secure: false,
+                capture_exclusion: CaptureExclusion::default(),
                 client_bounds: None,
                 last_dst: None,
                 last_sig: None,
@@ -465,11 +538,14 @@ impl HelpTooltipInner {
         rt: &mut RuntimeCore,
         bounds: PopupBounds,
         dst: (i32, i32),
-        secure: bool,
+        owner_excluded: bool,
+        tooltip_secure: bool,
     ) -> bool {
-        if self.secure != secure {
-            let _ = super::set_hwnd_exclude_from_capture(self.hwnd, secure);
-            self.secure = secure;
+        let hwnd = self.hwnd;
+        if !self.capture_exclusion.sync(owner_excluded, tooltip_secure, |ex| {
+            super::set_hwnd_exclude_from_capture(hwnd, ex)
+        }) {
+            return false;
         }
         if self.visible.get()
             && self.presenter.has_presented()
@@ -514,7 +590,6 @@ impl HelpTooltipInner {
             clamp_premultiplied_bgra(pixels, bounds.size, stride);
             painted
         };
-        self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
         if self.last_dst != Some(dst) || !self.visible.get() || self.client_bounds != Some(bounds) {
             self.presenter.invalidate_full();
         }
