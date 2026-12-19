@@ -4362,3 +4362,211 @@ test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and 
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+test('web-build strips CR from python3 and wasm-bindgen stdout and preserves a python3 shell function (#10290)', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const realPy = spawnSync('bash', ['-c', 'command -v python3'], {
+            encoding: 'utf8',
+            env: ws.env,
+        }).stdout.trim();
+        assert.ok(realPy, 'expected python3 on PATH');
+
+        const bin = join(ws.dir, 'bin');
+        const target = join(ws.dir, 'target');
+        const cargoArgsPath = join(ws.dir, 'cargo-args');
+        const bindgenArgsPath = join(ws.dir, 'bindgen-args');
+
+        const writeCrlfCargo = (packages) => {
+            const meta = JSON.stringify({
+                workspace_root: ws.dir,
+                target_directory: target,
+                packages,
+            });
+            const cargoPath = join(bin, 'cargo');
+            writeFileSync(
+                cargoPath,
+                `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+    cat <<'JSON' | awk '{ printf "%s\\r\\n", $0 }'
+${meta}
+JSON
+    exit 0
+fi
+if [[ "\${1:-}" == "build" ]]; then
+    printf '%s\\n' "$@" >> "${toPosix(cargoArgsPath)}"
+    printf -- '---\\n' >> "${toPosix(cargoArgsPath)}"
+    profile=release
+    for ((i = 1; i <= $#; i++)); do
+        if [[ "\${!i}" == "--profile" ]]; then
+            next=$((i + 1))
+            profile="\${!next}"
+        fi
+    done
+    artifact_dir="${toPosix(target)}/wasm32-unknown-unknown/\${profile}"
+    mkdir -p "$artifact_dir"
+    printf '\\0asm\\1\\0\\0\\0' > "$artifact_dir/demo.wasm"
+    : > "$artifact_dir/demo.d"
+    exit 0
+fi
+echo "unexpected cargo args: $*" >&2
+exit 1
+`,
+            );
+            chmodSync(cargoPath, 0o755);
+        };
+
+        const bindgenPath = join(bin, 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then
+    printf 'wasm-bindgen 0.2.129\\r\\n'
+    exit 0
+fi
+printf '%s\\n' "$@" >> "${toPosix(bindgenArgsPath)}"
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const pyPath = join(bin, 'python3');
+        writeFileSync(
+            pyPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+"${toPosix(realPy)}" "$@" | tr -d '\\r' | awk '{ printf "%s\\r\\n", $0 }'
+`,
+        );
+        chmodSync(pyPath, 0o755);
+
+        // 1) --dev with transitive workspace path dependencies and a bin target (verifies kind/name/root/target/members/version).
+        writeCrlfCargo([
+            {
+                name: 'demo',
+                manifest_path: join(ws.dir, 'Cargo.toml'),
+                dependencies: [
+                    { name: 'dep-a', path: join(ws.dir, 'dep-a'), kind: null },
+                    { name: 'dep-dev', path: join(ws.dir, 'dep-dev'), kind: 'dev' },
+                    { name: 'ext-crate', path: null, kind: null },
+                ],
+                targets: [{ name: 'demo', kind: ['bin'], crate_types: ['bin'] }],
+            },
+            {
+                name: 'dep-a',
+                manifest_path: join(ws.dir, 'dep-a', 'Cargo.toml'),
+                dependencies: [{ name: 'dep-b', path: join(ws.dir, 'dep-b'), kind: null }],
+                targets: [{ name: 'dep_a', kind: ['lib'], crate_types: ['rlib'] }],
+            },
+            {
+                name: 'dep-b',
+                manifest_path: join(ws.dir, 'dep-b', 'Cargo.toml'),
+                dependencies: [],
+                targets: [{ name: 'dep_b', kind: ['lib'], crate_types: ['rlib'] }],
+            },
+            {
+                name: 'dep-dev',
+                manifest_path: join(ws.dir, 'dep-dev', 'Cargo.toml'),
+                dependencies: [],
+                targets: [{ name: 'dep_dev', kind: ['lib'], crate_types: ['rlib'] }],
+            },
+        ]);
+
+        const devRes = spawnSync('bash', [SCRIPT, 'demo', '--dev', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(devRes.status, 0, devRes.stderr);
+        assert.equal(devRes.stdout.includes('\r'), false, 'dev stdout must not contain CR bytes');
+
+        const cargoArgsBuf = readFileSync(cargoArgsPath);
+        assert.equal(cargoArgsBuf.includes(0x0d), false, 'cargo args must not contain CR bytes');
+        const cargoArgs = cargoArgsBuf.toString('utf8').split('\n');
+        assert.ok(cargoArgs.includes('--bin'), 'expected --bin target selection');
+        assert.ok(cargoArgs.includes('demo'), 'expected demo binary name');
+        assert.deepEqual(
+            cargoArgs.filter((a) => a.startsWith('profile.web-dev.package.')),
+            [
+                'profile.web-dev.package."*".opt-level=1',
+                'profile.web-dev.package."dep-a".opt-level=1',
+                'profile.web-dev.package."dep-b".opt-level=1',
+            ],
+        );
+
+        const bindgenArgsBuf = readFileSync(bindgenArgsPath);
+        assert.equal(bindgenArgsBuf.includes(0x0d), false, 'wasm-bindgen args must not contain CR bytes');
+        assert.ok(
+            bindgenArgsBuf.toString('utf8').split('\n').some((a) => a.endsWith('/wasm32-unknown-unknown/web-dev/demo.wasm')),
+            'expected wasm-bindgen to receive the web-dev demo.wasm artifact path',
+        );
+        const devHtmlBuf = readFileSync(join(ws.out, 'index.html'));
+        assert.equal(devHtmlBuf.includes(0x0d), false, 'index.html must not contain CR bytes');
+
+        // 2) Release build keeps print_wasm_sizes stdout and cache-busting hashes free of CR bytes.
+        const relOut = join(ws.dir, 'out-rel');
+        const relRes = spawnSync('bash', [SCRIPT, 'demo', '--out', relOut], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(relRes.status, 0, relRes.stderr);
+        assert.equal(relRes.stdout.includes('\r'), false, 'release stdout must not contain CR bytes');
+        const relHtml = readFileSync(join(relOut, 'index.html'), 'utf8');
+        assert.equal(relHtml.includes('\r'), false, 'release index.html must not contain CR bytes');
+        assert.ok(relHtml.includes(`./app.js?v=${sha256_16(join(relOut, 'app.js'))}`));
+        assert.ok(relHtml.includes(`./app_bg.wasm?v=${sha256_16(join(relOut, 'app_bg.wasm'))}`));
+
+        // 3) Sourcing with a caller-defined CRLF python3() function and no workspace deps must use the function and emit no blank/CR package --config.
+        writeCrlfCargo([
+            {
+                name: 'demo',
+                manifest_path: join(ws.dir, 'Cargo.toml'),
+                dependencies: [],
+                targets: [{ name: 'demo', kind: ['cdylib'], crate_types: ['cdylib'] }],
+            },
+        ]);
+        rmSync(cargoArgsPath);
+        writeFileSync(
+            pyPath,
+            '#!/usr/bin/env bash\necho "shadowed python3 binary was invoked" >&2\nexit 99\n',
+        );
+        chmodSync(pyPath, 0o755);
+
+        const fnOut = join(ws.dir, 'out-fn');
+        const fnRes = spawnSync(
+            'bash',
+            [
+                '-c',
+                '__test_real_py=$1; __test_script=$2; __test_out=$3; python3() { "$__test_real_py" "$@" | tr -d \'\\r\' | awk \'{ printf "%s\\r\\n", $0 }\'; }; source "$__test_script" demo --dev --out "$__test_out"',
+                'bash',
+                toPosix(realPy),
+                toPosix(SCRIPT),
+                toPosix(fnOut),
+            ],
+            { cwd: ws.dir, env: ws.env, encoding: 'utf8' },
+        );
+        assert.equal(fnRes.status, 0, fnRes.stderr);
+        const fnCargoBuf = readFileSync(cargoArgsPath);
+        assert.equal(fnCargoBuf.includes(0x0d), false, 'cargo args must not contain CR bytes with python3 shell function');
+        assert.deepEqual(
+            fnCargoBuf.toString('utf8').split('\n').filter((a) => a.startsWith('profile.web-dev.package.')),
+            ['profile.web-dev.package."*".opt-level=1'],
+        );
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
