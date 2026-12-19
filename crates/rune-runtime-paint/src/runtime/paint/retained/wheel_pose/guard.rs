@@ -24,9 +24,9 @@ pub const MAX_AMBIENT_LOOP_DEFER: f64 = 0.15;
 /// at arm time unless exempted by [`pose_blocking_anim_sources`] (such as overlay scrollbar fade).
 const IMMEDIATE_ARM_BLOCK_ANIM_SOURCES: u16 = AnimSource::TRACKS | AnimSource::LIVE;
 
-/// Returns `true` when `raw_loop_wake` is due solely for recorded paced ambient loops, an armed
-/// `PoseOnly` scroll frame is actively advancing, and the overdue tick is strictly younger than
-/// [`MAX_AMBIENT_LOOP_DEFER`].
+/// Returns `true` when `raw_loop_wake` is due solely for recorded paced ambient loops, a
+/// `PoseOnly` scroll layer is armed or requesting lazy arming for an unattempted stream revision
+/// while actively advancing, and the overdue tick is strictly younger than [`MAX_AMBIENT_LOOP_DEFER`].
 ///
 /// Caret blinks, animated raster images (`image_wake`), scroll/chrome hold wakes and rewind
 /// resyncs (`scroll_hold_wake`), active videos, uncapped display-rate loops/icons, reduced motion,
@@ -50,7 +50,9 @@ pub fn can_defer_ambient_loop_wake(rt: &RuntimeCore, now_clock: f64) -> bool {
     let Some(bridge) = rt.paint.present.as_deref() else {
         return false;
     };
-    if bridge.armed_pose_layer().is_none() || rt.bridge_ready_is_deferred_touch_pan(bridge) {
+    let armed_or_arming = bridge.armed_pose_layer().is_some()
+        || (bridge.wants_lazy_pose_arm() && !bridge.already_attempted_arm_for_current_rev());
+    if !armed_or_arming || rt.bridge_ready_is_deferred_touch_pan(bridge) {
         return false;
     }
     let active_pose_scroll = rt.has_active_pose_scroll_gesture()
