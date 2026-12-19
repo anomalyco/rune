@@ -6,10 +6,12 @@
 //! each unit a line can't break inside (a word, an ideograph, an emoji) is measured on an
 //! offscreen 2D canvas using the run's resolved CSS family stack (preserving monospace, serif,
 //! system UI, and host-page `@font-face` families), size, weight and style, its graphemes'
-//! advances from measuring its prefixes. It's drawn there grapheme by grapheme, or whole where
-//! its letters join (Arabic, Indic scripts), its first glyph in visual order carrying the word's
-//! image. An image is an atlas mask like any glyph's (text) or an RGBA image like an emoji's
-//! (colour), so the CPU and GPU renderers draw it as they draw any.
+//! advances from measuring its prefixes (with CJK/fullwidth punctuation isolated into
+//! single-grapheme units so browser contextual spacing never disagrees with isolated rasterization).
+//! It's drawn there grapheme by grapheme, or whole where its letters join (Arabic, Indic scripts),
+//! its first glyph in visual order carrying the word's image. An image is an atlas mask like any
+//! glyph's (text) or an RGBA image like an emoji's (colour), so the CPU and GPU renderers draw it
+//! as they draw any.
 
 use std::cell::RefCell;
 use std::hash::{BuildHasher, RandomState};
@@ -43,7 +45,7 @@ use super::web_fallback::{
 };
 use super::width_cache::{
     CachedWidths, FontKey, MAX_SINGLE_CACHED_PREFIXES, WidthCache, collect_cacheable_prefixes,
-    sanitize_prefix,
+    emit_unit_inked_glyphs, sanitize_prefix, split_cjk_punct_units,
 };
 
 /// The family every stack ends in.
@@ -392,12 +394,15 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let font_key = FontKey { font: font.clone(), rtl: run.rtl, lang: lang.to_owned() };
     let end_of = |i: usize, ends: &[u32]| ends.get(i).map_or(run.text.len(), |&e| e as usize);
 
+    let units = split_cjk_punct_units(run.text, run.units, run.graphemes);
+    let units = units.as_ref();
+
     let mut scratch_guard = ShapeScratchGuard::take();
     // Run-local storage of cached hits so clearing `WIDTH_CACHE` at capacity during insertion
     // can never drop widths needed by this run, plus within-run deduplication of uncached units.
     let ShapeScratch { plans, spans, prefix_ends, cached_widths, run_units, uncached } =
         scratch_guard.0.as_mut().expect("ShapeScratchGuard active");
-    plans.reserve(run.units.len());
+    plans.reserve(units.len());
 
     // Track monotonic UTF-16 offset into `run.text` in O(run.text.len()).
     let mut byte_cursor = 0usize;
@@ -413,8 +418,8 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     WIDTH_CACHE.with_borrow_mut(|cache| {
         cache.sync_generation(current_gen);
         let bucket = cache.get_bucket(&font_key);
-        for (u, &start) in run.units.iter().enumerate() {
-            let (start, end) = (start as usize, end_of(u + 1, run.units));
+        for (u, &start) in units.iter().enumerate() {
+            let (start, end) = (start as usize, end_of(u + 1, units));
             let first = run.graphemes.partition_point(|&g| (g as usize) < start);
             let last = run.graphemes.partition_point(|&g| (g as usize) < end);
             let graphemes = &run.graphemes[first..last];
@@ -538,23 +543,17 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     for plan in plans.iter() {
         let graphemes = &run.graphemes[plan.first..plan.last];
         let word = &run.text[plan.start..plan.word_end];
-        let whole = word.chars().any(joins);
-        let id = (whole && !word.is_empty()).then(|| unit(word));
-        let carrier = if run.rtl { plan.inked.saturating_sub(1) } else { 0 };
-        let mut before = 0.0f32;
-        for i in 0..plan.inked {
-            let width = plan.word_widths.map_or(before, |src| width_at(src, i, before));
-            let id = match id {
-                Some(id) if i == carrier => id,
-                Some(_) => BLANK,
-                None => unit(
-                    &run.text[graphemes[i] as usize
-                        ..end_of(plan.first + i + 1, run.graphemes).min(plan.word_end)],
-                ),
-            };
-            out.push(PlatformGlyph { id, advance: width - before, x_offset: 0.0 });
-            before = width;
-        }
+        emit_unit_inked_glyphs(
+            word,
+            run.text,
+            &graphemes[..plan.inked],
+            plan.word_end,
+            run.rtl,
+            BLANK,
+            |i, prev| plan.word_widths.map_or(prev, |src| width_at(src, i, prev)),
+            unit,
+            |id, advance| out.push(PlatformGlyph { id, advance, x_offset: 0.0 }),
+        );
         for i in plan.inked..graphemes.len() {
             let space = &run.text
                 [graphemes[i] as usize..end_of(plan.first + i + 1, run.graphemes).min(plan.end)];
@@ -562,15 +561,6 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
             out.push(PlatformGlyph { id: BLANK, advance: width, x_offset: 0.0 });
         }
     }
-}
-
-/// Whether `c` is in a script whose letters join, or stack and reorder across graphemes: Arabic,
-/// Syriac, N'Ko, Mandaic, Mongolian, Adlam, Hanifi Rohingya, the Indic scripts and Tibetan,
-/// Myanmar, Khmer and the other Brahmic scripts of Southeast Asia.
-fn joins(c: char) -> bool {
-    matches!(c as u32, 0x0600..=0x08FF | 0x0900..=0x0DFF | 0x0F00..=0x0FFF | 0x1000..=0x109F | 0x1780..=0x18AF
-        | 0x1A00..=0x1AAF | 0x1B00..=0x1C4F | 0xA800..=0xA8FF | 0xA980..=0xAAFF | 0xABC0..=0xABFF | 0xFB50..=0xFDFF
-        | 0xFE70..=0xFEFF | 0x10D00..=0x10D3F | 0x11000..=0x11FFF | 0x1E900..=0x1E95F)
 }
 
 /// A glyph's image at `size` device px, its pen `phase` px right of a whole pixel: `None` for
