@@ -110,6 +110,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 [open_start.images, images_end],
             ], glyphs, inst_end);
             let closed = *rec;
+            debug_assert!(
+                !k.subtree_unfit.get(r).copied().unwrap_or(false) || !closed.keep(),
+                "paint keep: subtree_unfit node {r} stayed keepable",
+            );
             if let Some(p) = self.tree.nodes[r].parent() {
                 if !closed.keep() { k.recs[p].set_keep(false); }
                 if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }

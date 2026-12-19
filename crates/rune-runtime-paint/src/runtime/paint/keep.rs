@@ -194,6 +194,9 @@ impl Default for PaintRec {
     /// Bitpacked per-node scan flags (`SCAN_MOVED`, `SCAN_CLEAN`, `SCAN_FITS`, `SCAN_RANGED`,
     /// `SCAN_KEEP`, `SCAN_LIFTED_EXCL`) replacing 6 separate `Vec<bool>` buffers.
     #[doc(hidden)] pub scan_flags: Vec<u8>,
+    /// Lazy per-node ancestor bitset (`0`-len when every node fits): set on node `i` iff some
+    /// proper descendant has `!SCAN_FITS`, kept in sync with `fits_stamp`.
+    #[doc(hidden)] pub subtree_unfit: super::state::BitVec,
     #[doc(hidden)] pub fits_stamp: Option<(u64, u32, usize)>,
     #[doc(hidden)] pub base_cache: Option<(scan::InhBaseKey, u64)>,
     /// Per-frame `prev -> cur` side-table handle remaps across sibling `keep_copy` / `copy_shifted` calls.
