@@ -11,8 +11,8 @@ use super::super::*;
 }
 
 thread_local! {
-    static WIN32_IME_DISABLED_SYNCED: std::cell::RefCell<Vec<u64>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static WIN32_IME_DISABLED_SYNCED: std::cell::RefCell<std::collections::VecDeque<u64>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 #[inline]
@@ -29,12 +29,12 @@ fn set_win32_ime_disabled_cached(window_id: u64, synced: bool) {
         if synced {
             if !v.contains(&window_id) {
                 if v.len() >= 64 {
-                    v.remove(0);
+                    v.pop_front();
                 }
-                v.push(window_id);
+                v.push_back(window_id);
             }
         } else if let Some(pos) = v.iter().position(|&id| id == window_id) {
-            v.swap_remove(pos);
+            v.swap_remove_back(pos);
         }
     });
 }
@@ -81,7 +81,9 @@ impl WindowFrame<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{set_win32_ime_disabled_cached, win32_ime_disabled_cached};
+    use super::{
+        WIN32_IME_DISABLED_SYNCED, set_win32_ime_disabled_cached, win32_ime_disabled_cached,
+    };
 
     #[test]
     fn win32_ime_disabled_cache_tracks_and_clears_windows() {
@@ -96,5 +98,29 @@ mod tests {
         assert!(win32_ime_disabled_cached(id));
         set_win32_ime_disabled_cached(id, false);
         assert!(!win32_ime_disabled_cached(id));
+    }
+
+    #[test]
+    fn win32_ime_disabled_cache_evicts_oldest_and_deduplicates() {
+        WIN32_IME_DISABLED_SYNCED.with(|v| v.borrow_mut().clear());
+        let base = 9_910_000u64;
+        for i in 0..64u64 {
+            set_win32_ime_disabled_cached(base + i, true);
+        }
+        set_win32_ime_disabled_cached(base + 10, true);
+        assert!(win32_ime_disabled_cached(base));
+        assert_eq!(WIN32_IME_DISABLED_SYNCED.with(|v| v.borrow().len()), 64);
+
+        set_win32_ime_disabled_cached(base + 64, true);
+        assert!(!win32_ime_disabled_cached(base));
+        assert!(win32_ime_disabled_cached(base + 1));
+        assert!(win32_ime_disabled_cached(base + 64));
+
+        set_win32_ime_disabled_cached(base + 32, false);
+        assert!(!win32_ime_disabled_cached(base + 32));
+        assert!(win32_ime_disabled_cached(base + 64));
+        assert_eq!(WIN32_IME_DISABLED_SYNCED.with(|v| v.borrow().len()), 63);
+
+        WIN32_IME_DISABLED_SYNCED.with(|v| v.borrow_mut().clear());
     }
 }

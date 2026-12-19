@@ -53,6 +53,7 @@ fn ref_push_radial(
         MAX_RADIAL_RINGS,
         3.0,
         48.0,
+        false,
         &mut raw_steps,
         &mut cuts,
     );
@@ -580,4 +581,38 @@ fn gradient_scratch_reuses_and_trims_norm_pts() {
     );
     assert_eq!(scratch.norm_pts.len(), small_pts.len());
     assert_instances_bit_eq(&out, &want, "cleared_stale_norm_pts");
+}
+
+#[test]
+fn build_cuts_into_prepend_zero_matches_insert_zero() {
+    let c0 = [1.0, 0.0, 0.0, 1.0];
+    let c1 = [0.0, 0.0, 1.0, 1.0];
+    let just_above = f32::from_bits(1e-6_f32.to_bits() + 1);
+    let cases: &[(&str, &[(f32, [f32; 4])], bool)] = &[
+        ("above_eps", &[(0.25, c0), (1.0, c1)], true),
+        ("just_above_eps", &[(just_above, c0), (0.5, c1)], true),
+        ("exact_eps", &[(1e-6, c0), (1.0, c1)], false),
+        ("zero", &[(0.0, c0), (1.0, c1)], false),
+        ("neg_zero", &[(-0.0, c0), (1.0, c1)], false),
+        ("negative", &[(-0.25, c0), (0.5, c1)], false),
+        ("nan_first", &[(f32::NAN, c0), (1.0, c1)], false),
+        ("single_above_eps", &[(0.4, c0)], true),
+        ("single_at_zero", &[(0.0, c0)], false),
+    ];
+    let mut raw = Vec::new();
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    for &(name, stops, expects_zero) in cases {
+        build_cuts_into(stops, 200.0, MAX_RADIAL_RINGS, 3.0, 48.0, false, &mut raw, &mut expected);
+        if expected[0] > 1e-6 {
+            expected.insert(0, 0.0);
+        }
+        build_cuts_into(stops, 200.0, MAX_RADIAL_RINGS, 3.0, 48.0, true, &mut raw, &mut actual);
+        if expects_zero {
+            assert_eq!(actual[0].to_bits(), 0.0_f32.to_bits(), "case {name}");
+        }
+        let exp_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+        let act_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(act_bits, exp_bits, "case {name}");
+    }
 }

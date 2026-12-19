@@ -37,7 +37,8 @@ fn emit_tri(out: &mut Vec<Instance>, a: [f32; 2], b: [f32; 2], c: [f32; 2], aa: 
     }
 }
 
-fn build_cuts_into(stops: &[(f32, [f32; 4])], span_px: f32, max_cuts: usize, min_band_px: f32, color_res: f32, raw_steps: &mut Vec<usize>, cuts: &mut Vec<f32>) {
+#[allow(clippy::too_many_arguments)]
+fn build_cuts_into(stops: &[(f32, [f32; 4])], span_px: f32, max_cuts: usize, min_band_px: f32, color_res: f32, prepend_zero: bool, raw_steps: &mut Vec<usize>, cuts: &mut Vec<f32>) {
     raw_steps.clear();
     raw_steps.reserve(stops.len().saturating_sub(1));
     let mut total_steps = 0usize;
@@ -62,7 +63,11 @@ fn build_cuts_into(stops: &[(f32, [f32; 4])], span_px: f32, max_cuts: usize, min
     }
     let scale = if total_steps > max_cuts { max_cuts as f32 / total_steps as f32 } else { 1.0 };
     cuts.clear();
-    cuts.reserve(total_steps.min(max_cuts) + stops.len() + 2);
+    let emit_zero = prepend_zero && stops.first().is_some_and(|s| s.0 > 1e-6);
+    cuts.reserve(total_steps.min(max_cuts) + stops.len() + 2 + usize::from(emit_zero));
+    if emit_zero {
+        cuts.push(0.0);
+    }
     cuts.push(stops[0].0);
     for (w, &steps) in stops.windows(2).zip(raw_steps.iter()) {
         let (t0, t1) = (w[0].0, w[1].0);
@@ -126,7 +131,7 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
     scratch.t_vals.extend(
         pts_px.iter().map(|&p| ((p[0] - p0[0]) * axis[0] + (p[1] - p0[1]) * axis[1]) * inv_len_sq),
     );
-    build_cuts_into(stops, len_px, MAX_LINEAR_CUTS, 2.0, 96.0, &mut scratch.raw_steps, &mut scratch.cuts);
+    build_cuts_into(stops, len_px, MAX_LINEAR_CUTS, 2.0, 96.0, false, &mut scratch.raw_steps, &mut scratch.cuts);
     let t_vals = scratch.t_vals.as_slice();
     let cuts = scratch.cuts.as_slice();
     let t_first = cuts[0];
@@ -234,10 +239,7 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
     let sectors = ((radius_px * 0.4).ceil() as usize).clamp(MIN_RADIAL_SECTORS, MAX_RADIAL_SECTORS);
     let inv_cos_half = 1.0 / (PI / sectors as f32).cos();
 
-    build_cuts_into(stops, radius_px, MAX_RADIAL_RINGS, 3.0, 48.0, &mut scratch.raw_steps, &mut scratch.cuts);
-    if scratch.cuts[0] > 1e-6 {
-        scratch.cuts.insert(0, 0.0);
-    }
+    build_cuts_into(stops, radius_px, MAX_RADIAL_RINGS, 3.0, 48.0, true, &mut scratch.raw_steps, &mut scratch.cuts);
     let inner_end = scratch.cuts[scratch.cuts.len() - 1];
     if max_r > inner_end {
         scratch.cuts.push((max_r * inv_cos_half) * 1.02 + 1.0);

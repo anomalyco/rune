@@ -59,11 +59,11 @@ use super::*;
 #[doc(hidden)] pub enum Batch {
     /// Overlay was already shown, clean, and committed when queued; delivers `Committed` on the
     /// next event-loop turn unless state dirties before delivery (promoting to `WaitingCommit`).
-    AlreadyCurrentNextTurn { ready: bool, ids: Vec<u64> },
+    AlreadyCurrentNextTurn { ready: bool, ids: VecDeque<u64> },
     /// Waiting for a buffer commit (or unchanged-frame confirmation) on the overlay's surface.
-    WaitingCommit { ids: Vec<u64> },
+    WaitingCommit { ids: VecDeque<u64> },
     /// A buffer commit completed during the current turn; delivers `Committed` on the next turn.
-    CommittedNextTurn { ready: bool, ids: Vec<u64> },
+    CommittedNextTurn { ready: bool, ids: VecDeque<u64> },
 }
 
 /// Host-owned state machine tracking pending [`OverlayHandle::after_committed`] callback batches.
@@ -106,14 +106,14 @@ impl AfterCommittedState {
 
     /// Appends `batch`, evicting the oldest batch if [`MAX_PENDING`] is reached and returning any
     /// evicted callback IDs so the caller resolves them with [`CommittedOutcome::NotCommitted`].
-    #[doc(hidden)] pub fn push(&mut self, batch: Batch) -> Vec<u64> {
+    #[doc(hidden)] pub fn push(&mut self, batch: Batch) -> VecDeque<u64> {
         let empty = match &batch {
             Batch::AlreadyCurrentNextTurn { ids, .. }
             | Batch::WaitingCommit { ids }
             | Batch::CommittedNextTurn { ids, .. } => ids.is_empty(),
         };
         if empty {
-            return Vec::new();
+            return VecDeque::new();
         }
         let evicted = if self.batches.len() >= MAX_PENDING {
             match self.batches.pop_front() {
@@ -122,10 +122,10 @@ impl AfterCommittedState {
                     | Batch::WaitingCommit { ids }
                     | Batch::CommittedNextTurn { ids, .. },
                 ) => ids,
-                None => Vec::new(),
+                None => VecDeque::new(),
             }
         } else {
-            Vec::new()
+            VecDeque::new()
         };
         self.batches.push_back(batch);
         evicted
@@ -189,7 +189,7 @@ impl AfterCommittedState {
             let (id, empty) = match &mut self.batches[i] {
                 Batch::AlreadyCurrentNextTurn { ids, .. }
                 | Batch::CommittedNextTurn { ids, .. } => {
-                    let id = (!ids.is_empty()).then(|| ids.remove(0));
+                    let id = ids.pop_front();
                     (id, ids.is_empty())
                 }
                 Batch::WaitingCommit { .. } => unreachable!(),
@@ -380,6 +380,7 @@ impl OverlayCore {
             self.deliver_after_committed(app, outcomes);
             return;
         }
+        let ids = VecDeque::from(ids);
         let (batch, wake_next) = if self.is_current_state_committed(app) {
             (
                 Batch::AlreadyCurrentNextTurn { ready: false, ids },
@@ -526,3 +527,7 @@ impl OverlayCore {
         }
     }
 }
+
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
+#[path = "committed_deque_tests.rs"]
+mod deque_tests;
