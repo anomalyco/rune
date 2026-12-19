@@ -118,7 +118,6 @@ impl RuntimeCore {
             self.track_marks,
             self.reduced_motion,
             self.host.system_reduced_transparency,
-            self.host.blur_allowed(),
             self.env.system_dark,
             self.host.window_focused,
             self.host.nonactivating_overlay,
@@ -134,6 +133,7 @@ impl RuntimeCore {
             self.host.page.is_some(),
             self.images.animated_images_paused(),
             self.host.system_invert_colors,
+            self.host.blur_allowed(),
         )
             .hash(&mut h);
         let (page_win_top, page_win_h) = self.page_window();
