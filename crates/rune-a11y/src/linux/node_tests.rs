@@ -3,6 +3,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use rune_dbus::{Interface as DbusInterface, Value};
+
 use crate::geometry::Rect;
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use crate::roles::{
@@ -11,10 +13,11 @@ use crate::roles::{
 };
 use crate::tree::{A11yTree, NodeRef};
 
-use super::adapter::{EventSink, TreeAdapter, next_adapter_id};
+use super::adapter::{EventSink, TestSignal, TreeAdapter, next_adapter_id};
 use super::context::{ActionHandlerMutex, AppContext};
+use super::interfaces::ValueInterface;
 use super::node::PlatformNode;
-use super::wire::{Error, Interface, WindowBounds};
+use super::wire::{Error, Event, Interface, NodeIdOrRoot, ObjectEvent, Property, WindowBounds};
 use super::wrapper::NodeWrapper;
 
 struct CaptureActions {
@@ -898,4 +901,78 @@ fn selection_out_of_range_returns_false_on_live_container() {
     assert_eq!(list_node.deselect_selected_child(5), Err(Error::Defunct));
     assert_eq!(list_node.is_child_selected(5), Err(Error::Defunct));
     assert_eq!(list_node.deselect_child(5), Err(Error::Defunct));
+}
+
+#[test]
+fn value_text_exports_on_value_interface_attributes_and_notifies_text_only_changes() {
+    let mk = |role, num: Option<f64>, text: Option<&str>| {
+        let mut n = Node::new(role);
+        if let Some(v) = num { n.set_numeric_value(v); }
+        if let Some(t) = text { n.set_value(t); }
+        n
+    };
+    let mut root = Node::new(Role::Window);
+    root.set_children((1..=8).map(NodeId).collect::<Vec<_>>());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let app_context = AppContext::new(None);
+    let nodes = vec![
+        (NodeId(0), root),
+        (NodeId(1), mk(Role::Slider, Some(14.917), Some("0:14 of 2:00"))),
+        (NodeId(2), mk(Role::Slider, Some(0.5), None)),
+        (NodeId(3), mk(Role::Slider, Some(0.5), Some(""))),
+        (NodeId(4), mk(Role::Slider, Some(f64::NAN), Some("Mixed"))),
+        (NodeId(5), mk(Role::SpinButton, Some(2.0), Some("March"))),
+        (NodeId(6), mk(Role::TextInput, None, Some("hello"))),
+        (NodeId(7), mk(Role::PasswordInput, Some(1.0), Some("raw-secret"))),
+        (NodeId(8), mk(Role::Label, Some(1.0), Some("Title"))),
+    ];
+    let init = TreeUpdate { nodes, tree: Some(TreeInfo::new(NodeId(0))), tree_id: TreeId::ROOT, focus: NodeId(0), kind: UpdateKind::Full };
+    let handler = Arc::new(ActionHandlerMutex::new(CaptureActions { actions: Arc::new(Mutex::new(Vec::new())) }));
+    let mut adapter = TreeAdapter::new(next_adapter_id(), &app_context, EventSink::Test(Arc::clone(&log)), init, true, WindowBounds::default(), handler);
+    let attr = |a: &TreeAdapter, id| a.platform_node(NodeId(id)).attributes().unwrap().remove("valuetext");
+    let text = |a: &TreeAdapter, id| a.platform_node(NodeId(id)).value_text().unwrap();
+
+    for (id, want_attr, want_text) in [
+        (1, Some("0:14 of 2:00"), "0:14 of 2:00"),
+        (2, None, ""),
+        (3, None, ""),
+        (4, None, ""),
+        (5, Some("March"), "March"),
+        (6, None, ""),
+        (7, None, ""),
+        (8, None, ""),
+    ] {
+        assert_eq!(attr(&adapter, id).as_deref(), want_attr, "valuetext mismatch for node {id}");
+        assert_eq!(text(&adapter, id), want_text, "value_text mismatch for node {id}");
+    }
+    let iface1 = ValueInterface::new(adapter.platform_node(NodeId(1)));
+    assert_eq!(iface1.get_property("Text").unwrap().unwrap(), Value::Str("0:14 of 2:00".into()));
+    assert!(iface1.set_property("Text", Value::Str("x".into())).is_none());
+    let iface2 = ValueInterface::new(adapter.platform_node(NodeId(2)));
+    assert_eq!(iface2.get_property("Text").unwrap().unwrap(), Value::Str("".into()));
+
+    let take_values = || -> Vec<(NodeId, f64)> {
+        log.lock().unwrap().drain(..).filter_map(|sig| match sig {
+            TestSignal::Event(Event::Object { target: NodeIdOrRoot::Node(id), event: ObjectEvent::PropertyChanged(Property::Value(v)) }) => Some((id, v)),
+            _ => None,
+        }).collect()
+    };
+    let patch = |a: &mut TreeAdapter, node| {
+        a.update(TreeUpdate { nodes: vec![(NodeId(1), node)], tree: None, tree_id: TreeId::ROOT, focus: NodeId(0), kind: UpdateKind::Incremental });
+    };
+    log.lock().unwrap().clear();
+    patch(&mut adapter, mk(Role::Slider, Some(14.917), Some("0:15 of 2:00")));
+    assert_eq!(take_values(), vec![(NodeId(1), 14.917)]);
+    assert_eq!(attr(&adapter, 1).as_deref(), Some("0:15 of 2:00"));
+    patch(&mut adapter, mk(Role::Slider, Some(14.917), Some("")));
+    assert_eq!(take_values(), vec![(NodeId(1), 14.917)]);
+    assert_eq!(attr(&adapter, 1), None);
+    patch(&mut adapter, mk(Role::Slider, Some(14.917), None));
+    assert!(take_values().is_empty());
+    patch(&mut adapter, mk(Role::Slider, Some(20.0), Some("0:20 of 2:00")));
+    assert_eq!(take_values(), vec![(NodeId(1), 20.0)]);
+
+    let pn1 = adapter.platform_node(NodeId(1));
+    drop(adapter);
+    assert_eq!(pn1.value_text(), Err(Error::Defunct));
 }
