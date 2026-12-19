@@ -143,6 +143,15 @@ impl WebMediaHost for DomMediaHost<'_> {
         }
     }
 
+    fn set_live_liveness_poll(&mut self, enabled: bool) {
+        #[cfg(feature = "web-video")]
+        if let Some(el) = &mut self.native.element {
+            el.set_live_liveness_poll(enabled);
+        }
+        #[cfg(not(feature = "web-video"))]
+        let _ = enabled;
+    }
+
     fn item(&mut self, kind: Kind) -> Item {
         let Some(el) = &mut self.native.element else {
             return Item::Loading;

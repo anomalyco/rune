@@ -96,8 +96,12 @@ impl Player {
     ///
     /// Typed as [`wasm_bindgen::JsValue`] (matching [`Player::js_element`]) so Rune's public API
     /// does not pin callers to a specific `web-sys` version, while keeping [`MediaSource`]
-    /// unchanged. Passing `null`, `undefined`, a primitive, or a non-`MediaStream` value yields a
-    /// player in [`PlayerState::Failed`].
+    /// unchanged. The stream must contain at least one live video track (`getVideoTracks()`
+    /// returning a track with `readyState == "live"`); passing `null`, `undefined`, a primitive, a
+    /// non-`MediaStream` value, or a `MediaStream` with zero live video tracks (such as an
+    /// audio-only, empty, or already-ended stream) yields a player in [`PlayerState::Failed`]
+    /// immediately (matching every other `Player` constructor) without waiting for the load
+    /// timeout.
     ///
     /// The player starts muted and paused (matching [`Player::new`]); call [`play`](Self::play) to
     /// begin playback and [`set_muted`](Self::set_muted)`(false)` to hear remote audio. Live

@@ -7,11 +7,12 @@
 
 use super::super::Shared;
 use super::state::{
-    StreamProbe, StreamTrackSnapshot, evaluate_stream_ended, validate_media_stream_probe,
+    LIVE_LIVENESS_POLL, StreamProbe, StreamTrackSnapshot, evaluate_stream_ended,
+    validate_initial_stream_tracks, validate_media_stream_probe,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, TryLockError};
+use std::sync::{Arc, TryLockError, Weak};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -60,9 +61,11 @@ impl LiveStreamSlot {
     }
 }
 
-/// Validates that `stream` is a non-null browser `MediaStream` object.
+/// Validates that `stream` is a non-null browser `MediaStream` with at least one live video
+/// track (`readyState == "live"`).
 pub(super) fn validate_stream(stream: &JsValue) -> Result<(), &'static str> {
-    validate_media_stream_probe(probe_stream(stream))
+    validate_media_stream_probe(probe_stream(stream))?;
+    validate_initial_stream_tracks(stream_track_snapshot(stream))
 }
 
 fn probe_stream(stream: &JsValue) -> StreamProbe {
@@ -125,26 +128,27 @@ pub(super) fn clear_src_object(media: &web_sys::HtmlMediaElement) {
 
 /// Returns `true` when an unattached `MediaStream` has already ended.
 pub(super) fn is_stream_ended_value(stream: &JsValue) -> bool {
-    evaluate_stream_ended(stream_track_snapshot(stream), false, false, false)
+    evaluate_stream_ended(stream_track_snapshot(stream), false, false)
 }
 
-/// Owns DOM event listeners attached to a bound `MediaStream` and its video tracks.
+/// Owns DOM event listeners and the optional fallback liveness timer attached to a bound
+/// `MediaStream` and its video tracks.
 ///
-/// Dropping detaches every listener without calling `track.stop()`.
+/// Dropping detaches every listener and clears any active interval without calling `track.stop()`.
 pub(super) struct LiveStreamBinding {
+    shared: Weak<Shared>,
     stream: JsValue,
     on_stream_event: Closure<dyn FnMut(web_sys::Event)>,
     on_track_ended: Rc<Closure<dyn FnMut(web_sys::Event)>>,
     watched_tracks: Rc<RefCell<Vec<JsValue>>>,
-    saw_video_track: Rc<Cell<bool>>,
     inactive: Rc<Cell<bool>>,
     detached: Rc<Cell<bool>>,
+    liveness_poll: Option<(i32, Closure<dyn FnMut()>)>,
 }
 
 impl LiveStreamBinding {
     pub(super) fn attach(shared: &Arc<Shared>, stream: JsValue) -> Self {
         let watched_tracks = Rc::new(RefCell::new(Vec::new()));
-        let saw_video_track = Rc::new(Cell::new(false));
         let inactive = Rc::new(Cell::new(false));
         let detached = Rc::new(Cell::new(false));
 
@@ -156,17 +160,16 @@ impl LiveStreamBinding {
                     return;
                 }
                 if let Some(shared) = weak_track.upgrade() {
-                    drive_if_unlocked(&shared);
+                    drive_if_unlocked(&shared, true);
                 }
             },
         ));
 
-        sync_video_tracks(&stream, &watched_tracks, &saw_video_track, &on_track_ended);
+        sync_video_tracks(&stream, &watched_tracks, &on_track_ended);
 
         let weak_stream = Arc::downgrade(shared);
         let stream_ref = stream.clone();
         let watched_ref = Rc::clone(&watched_tracks);
-        let saw_ref = Rc::clone(&saw_video_track);
         let inactive_ref = Rc::clone(&inactive);
         let detached_ref = Rc::clone(&detached);
         let track_cb_weak = Rc::downgrade(&on_track_ended);
@@ -179,13 +182,13 @@ impl LiveStreamBinding {
                     "inactive" => inactive_ref.set(true),
                     "addtrack" | "removetrack" => {
                         if let Some(track_cb) = track_cb_weak.upgrade() {
-                            sync_video_tracks(&stream_ref, &watched_ref, &saw_ref, &track_cb);
+                            sync_video_tracks(&stream_ref, &watched_ref, &track_cb);
                         }
                     }
                     _ => {}
                 }
                 if let Some(shared) = weak_stream.upgrade() {
-                    drive_if_unlocked(&shared);
+                    drive_if_unlocked(&shared, true);
                 }
             });
 
@@ -197,33 +200,77 @@ impl LiveStreamBinding {
         }
 
         Self {
+            shared: Arc::downgrade(shared),
             stream,
             on_stream_event,
             on_track_ended,
             watched_tracks,
-            saw_video_track,
             inactive,
             detached,
+            liveness_poll: None,
         }
     }
 
     pub(super) fn is_ended(&self) -> bool {
-        let snapshot = stream_track_snapshot(&self.stream);
-        if snapshot.video_total > 0 {
-            self.saw_video_track.set(true);
-        }
         evaluate_stream_ended(
-            snapshot,
-            self.saw_video_track.get(),
+            stream_track_snapshot(&self.stream),
             false,
             self.inactive.get(),
         )
+    }
+
+    pub(super) fn set_liveness_poll(&mut self, enabled: bool) {
+        if !enabled || self.detached.get() {
+            self.cancel_liveness_poll();
+            return;
+        }
+        if self.liveness_poll.is_some() {
+            return;
+        }
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let weak = Weak::clone(&self.shared);
+        let stream_ref = self.stream.clone();
+        let inactive_ref = Rc::clone(&self.inactive);
+        let detached_ref = Rc::clone(&self.detached);
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if detached_ref.get() {
+                return;
+            }
+            if !evaluate_stream_ended(
+                stream_track_snapshot(&stream_ref),
+                false,
+                inactive_ref.get(),
+            ) {
+                return;
+            }
+            if let Some(shared) = weak.upgrade() {
+                drive_if_unlocked(&shared, false);
+            }
+        });
+        let interval_ms = LIVE_LIVENESS_POLL.as_millis() as i32;
+        if let Ok(id) = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            interval_ms,
+        ) {
+            self.liveness_poll = Some((id, cb));
+        }
+    }
+
+    fn cancel_liveness_poll(&mut self) {
+        if let Some((id, _cb)) = self.liveness_poll.take()
+            && let Some(window) = web_sys::window()
+        {
+            window.clear_interval_with_handle(id);
+        }
     }
 }
 
 impl Drop for LiveStreamBinding {
     fn drop(&mut self) {
         self.detached.set(true);
+        self.cancel_liveness_poll();
         if let Some(target) = self.stream.dyn_ref::<web_sys::EventTarget>() {
             let cb_fn = closure_fn(&self.on_stream_event);
             for &name in STREAM_EVENTS {
@@ -247,12 +294,16 @@ fn closure_fn(cb: &Closure<dyn FnMut(web_sys::Event)>) -> &js_sys::Function {
     cb.as_ref().unchecked_ref()
 }
 
-fn drive_if_unlocked(shared: &Arc<Shared>) {
-    if matches!(shared.native.try_lock(), Err(TryLockError::WouldBlock)) {
+fn drive_if_unlocked(shared: &Arc<Shared>, wake_always: bool) {
+    let busy = matches!(shared.native.try_lock(), Err(TryLockError::WouldBlock))
+        || matches!(shared.ctl.try_lock(), Err(TryLockError::WouldBlock));
+    if busy {
         return;
     }
     super::drive(shared);
-    shared.wake_windows();
+    if wake_always {
+        shared.wake_windows();
+    }
 }
 
 fn call_track_array(stream: &JsValue, method: &str) -> Vec<JsValue> {
@@ -287,19 +338,16 @@ fn stream_track_snapshot(stream: &JsValue) -> StreamTrackSnapshot {
                 .is_some_and(|s| s == "live")
         })
         .count() as u32;
-    let total_tracks = call_track_array(stream, "getTracks").len() as u32;
     StreamTrackSnapshot {
         active,
         video_total: video.len() as u32,
         video_live,
-        total_tracks: total_tracks.max(video.len() as u32),
     }
 }
 
 fn sync_video_tracks(
     stream: &JsValue,
     watched_cell: &RefCell<Vec<JsValue>>,
-    saw_video_track: &Cell<bool>,
     track_cb: &Closure<dyn FnMut(web_sys::Event)>,
 ) {
     let Ok(mut watched) = watched_cell.try_borrow_mut() else {
@@ -322,9 +370,6 @@ fn sync_video_tracks(
         {
             target.add_event_listener_with_callback("ended", cb_fn).ok();
         }
-    }
-    if !current.is_empty() {
-        saw_video_track.set(true);
     }
     *watched = current;
 }

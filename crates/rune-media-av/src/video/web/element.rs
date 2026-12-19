@@ -345,6 +345,13 @@ impl WebElement {
                 .is_some_and(media_stream::LiveStreamBinding::is_ended)
     }
 
+    #[cfg(feature = "web-video")]
+    pub(super) fn set_live_liveness_poll(&mut self, enabled: bool) {
+        if let Some(binding) = &mut self.live_stream {
+            binding.set_liveness_poll(enabled && !self.live_ended);
+        }
+    }
+
     /// Stops frame callbacks, timers, stream listeners, and playback once a live stream ends,
     /// keeping the element and `srcObject` intact until `Drop` so the last frame remains visible.
     #[cfg(feature = "web-video")]

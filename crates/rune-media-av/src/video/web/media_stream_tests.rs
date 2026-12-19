@@ -11,6 +11,7 @@ struct LiveFakeHost {
     size: (u32, u32),
     current_time: f64,
     ended: bool,
+    stream_snapshot: Option<StreamTrackSnapshot>,
     seeking: bool,
     rvfc_token: u64,
     rvfc_media_time: Option<f64>,
@@ -19,6 +20,7 @@ struct LiveFakeHost {
     create_calls: Vec<String>,
     drop_calls: usize,
     stop_live_ended_calls: usize,
+    liveness_poll: bool,
     seek_calls: usize,
     restart_calls: usize,
     arm_calls: usize,
@@ -61,11 +63,17 @@ impl WebMediaHost for LiveFakeHost {
 
     fn drop_element(&mut self) {
         self.exists = false;
+        self.liveness_poll = false;
         self.drop_calls += 1;
     }
 
     fn stop_live_ended(&mut self) {
+        self.liveness_poll = false;
         self.stop_live_ended_calls += 1;
+    }
+
+    fn set_live_liveness_poll(&mut self, enabled: bool) {
+        self.liveness_poll = enabled;
     }
 
     fn item(&mut self, kind: Kind) -> Item {
@@ -114,6 +122,9 @@ impl WebMediaHost for LiveFakeHost {
 
     fn ended(&self) -> bool {
         self.ended
+            || self
+                .stream_snapshot
+                .is_some_and(|snapshot| evaluate_stream_ended(snapshot, false, false))
     }
 
     fn arm_video_frame(&mut self) {
@@ -215,74 +226,73 @@ fn validate_media_stream_probe_rejects_non_streams_and_accepts_valid() {
 }
 
 #[test]
-fn evaluate_stream_ended_tracks_video_and_stream_liveness() {
-    let snap = |active, video_total, video_live, total_tracks| StreamTrackSnapshot {
+fn validate_initial_stream_tracks_rejects_audio_only_empty_and_ended_streams() {
+    let snap = |active, video_total, video_live| StreamTrackSnapshot {
         active,
         video_total,
         video_live,
-        total_tracks,
+    };
+    // Active audio-only stream (0 video tracks) must fail immediately instead of timing out.
+    let err = validate_initial_stream_tracks(snap(Some(true), 0, 0)).unwrap_err();
+    assert!(err.contains("no video tracks"));
+    // Empty `new MediaStream()` also fails immediately.
+    assert!(validate_initial_stream_tracks(snap(Some(false), 0, 0)).is_err());
+    // Streams whose video tracks are already ended fail (with or without remaining live audio).
+    let err = validate_initial_stream_tracks(snap(Some(true), 1, 0)).unwrap_err();
+    assert!(err.contains("ended"));
+    assert!(validate_initial_stream_tracks(snap(Some(false), 1, 0)).is_err());
+    // Streams with at least one live video track (including muted tracks, still `"live"`) pass.
+    assert!(validate_initial_stream_tracks(snap(Some(true), 1, 1)).is_ok());
+    assert!(validate_initial_stream_tracks(snap(Some(true), 2, 1)).is_ok());
+}
+
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(feature = "web-video")
+)))]
+#[test]
+fn rejected_audio_only_stream_fails_immediately_without_creating_element() {
+    let t0 = rune_core::time::now();
+    let src = live_source();
+    let mut c = live_control();
+    let err = validate_initial_stream_tracks(StreamTrackSnapshot {
+        active: Some(true),
+        video_total: 0,
+        video_live: 0,
+    })
+    .unwrap_err();
+    c.fail(err.to_owned());
+
+    let mut host = LiveFakeHost::new(true);
+    assert!(!run_web_turn(&mut c, &src, &[], &mut host, t0, true));
+    assert_eq!(c.state(), PlayerState::Failed(err.to_owned()));
+    assert!(host.create_calls.is_empty());
+    assert!(!host.liveness_poll);
+    assert_eq!(next_due(&c, true, t0), None);
+}
+
+#[test]
+fn evaluate_stream_ended_tracks_video_and_stream_liveness() {
+    let snap = |active, video_total, video_live| StreamTrackSnapshot {
+        active,
+        video_total,
+        video_live,
     };
     // Active video track (including transient WebRTC mute, where readyState stays "live").
-    assert!(!evaluate_stream_ended(
-        snap(Some(true), 1, 1, 2),
-        true,
-        false,
-        false
-    ));
+    assert!(!evaluate_stream_ended(snap(Some(true), 1, 1), false, false));
     // One of two video tracks ended: still live.
-    assert!(!evaluate_stream_ended(
-        snap(Some(true), 2, 1, 2),
-        true,
-        false,
-        false
-    ));
+    assert!(!evaluate_stream_ended(snap(Some(true), 2, 1), false, false));
     // All video tracks ended even though an audio track keeps `stream.active == true`.
-    assert!(evaluate_stream_ended(
-        snap(Some(true), 1, 0, 2),
-        true,
-        false,
-        false
-    ));
-    // Last video track removed via `removeTrack` while audio remains.
-    assert!(evaluate_stream_ended(
-        snap(Some(true), 0, 0, 1),
-        true,
-        false,
-        false
-    ));
-    // Empty stream or audio-only stream awaiting `addtrack` does not end prematurely.
-    assert!(!evaluate_stream_ended(
-        snap(Some(false), 0, 0, 0),
-        false,
-        false,
-        false
-    ));
-    assert!(!evaluate_stream_ended(
-        snap(Some(true), 0, 0, 1),
-        false,
-        false,
-        false
-    ));
-    // Non-empty stream whose tracks all already ended (`active == false`).
-    assert!(evaluate_stream_ended(
-        snap(Some(false), 0, 0, 1),
-        false,
-        false,
-        false
-    ));
+    assert!(evaluate_stream_ended(snap(Some(true), 1, 0), false, false));
+    // Last video track removed via `removeTrack` while audio remains (even before element attach).
+    assert!(evaluate_stream_ended(snap(Some(true), 0, 0), false, false));
+    // Empty or inactive stream is treated as ended.
+    assert!(evaluate_stream_ended(snap(Some(false), 0, 0), false, false));
+    assert!(evaluate_stream_ended(snap(Some(false), 1, 1), false, false));
     // Browser `ended` or `inactive` event ends the stream immediately.
-    assert!(evaluate_stream_ended(
-        snap(Some(true), 1, 1, 1),
-        true,
-        true,
-        false
-    ));
-    assert!(evaluate_stream_ended(
-        snap(Some(true), 1, 1, 1),
-        true,
-        false,
-        true
-    ));
+    assert!(evaluate_stream_ended(snap(Some(true), 1, 1), true, false));
+    assert!(evaluate_stream_ended(snap(Some(true), 1, 1), false, true));
 }
 
 #[test]
@@ -450,5 +460,120 @@ fn live_stream_ends_while_paused_loading_and_before_element_creation() {
     assert!(!run_web_turn(&mut c, &src, &[], &mut host, t0, true));
     assert_eq!(c.state(), PlayerState::Ended);
     assert_eq!(host.stop_live_ended_calls, 1);
+    assert!(!host.liveness_poll);
     assert!(host.exists);
+}
+
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(feature = "web-video")
+)))]
+#[test]
+fn paused_live_stream_polls_liveness_and_ends_on_programmatic_track_termination() {
+    assert_eq!(LIVE_LIVENESS_POLL, Duration::from_millis(1000));
+    let t0 = rune_core::time::now();
+    let src = live_source();
+    let live_snap = StreamTrackSnapshot {
+        active: Some(true),
+        video_total: 1,
+        video_live: 1,
+    };
+
+    // 1. Programmatic `track.stop()` while paused with remaining live audio (no DOM events).
+    let mut c = live_control();
+    let mut host = LiveFakeHost::new(true);
+    host.stream_snapshot = Some(live_snap);
+    assert!(!needs_live_liveness_poll(&c));
+
+    // Loading arms the fallback timer without waiting for the full load timeout.
+    assert!(run_web_turn(&mut c, &src, &[], &mut host, t0, true));
+    assert_eq!(c.state(), PlayerState::Loading);
+    assert!(host.liveness_poll);
+
+    // Ready while paused keeps `next_due == None` (no idle repaints) and leaves the timer armed.
+    host.ready_state = HAVE_METADATA;
+    host.duration = f64::INFINITY;
+    host.size = (640, 360);
+    assert!(!run_web_turn(&mut c, &src, &[], &mut host, t0, true));
+    assert_eq!(c.state(), PlayerState::Ready);
+    assert_eq!(next_due(&c, true, t0), None);
+    assert!(host.liveness_poll);
+
+    // `play()` clears the fallback timer; `pause()` re-arms it.
+    step(&mut c, Event::Play);
+    assert!(run_web_turn(&mut c, &src, &[], &mut host, t0, false));
+    assert_eq!(c.state(), PlayerState::Playing);
+    assert!(!host.liveness_poll);
+
+    step(&mut c, Event::Pause);
+    assert!(!run_web_turn(&mut c, &src, &[], &mut host, t0, false));
+    assert_eq!(c.state(), PlayerState::Ready);
+    assert!(host.liveness_poll);
+
+    // Video track stops programmatically while audio keeps `active == true`.
+    host.stream_snapshot = Some(StreamTrackSnapshot {
+        active: Some(true),
+        video_total: 1,
+        video_live: 0,
+    });
+    let t1 = t0 + LIVE_LIVENESS_POLL;
+    assert!(!run_web_turn(&mut c, &src, &[], &mut host, t1, false));
+    assert_eq!(c.state(), PlayerState::Ended);
+    assert_eq!(host.stop_live_ended_calls, 1);
+    assert!(!host.liveness_poll);
+    assert!(host.exists);
+    assert_eq!(next_due(&c, true, t1), None);
+
+    // Ended stream remains non-restartable and does not re-arm the timer on `play()`.
+    step(&mut c, Event::Play);
+    assert!(!run_web_turn(&mut c, &src, &[], &mut host, t1, false));
+    assert_eq!(c.state(), PlayerState::Ended);
+    assert!(!host.liveness_poll);
+
+    // 2. Programmatic `removeTrack()` while paused with remaining live audio.
+    let mut c = live_control();
+    let mut host = LiveFakeHost::new(true);
+    host.stream_snapshot = Some(live_snap);
+    host.ready_state = HAVE_METADATA;
+    host.duration = f64::INFINITY;
+    host.size = (640, 360);
+    assert!(!run_web_turn(&mut c, &src, &[], &mut host, t0, true));
+    assert!(host.liveness_poll);
+    host.stream_snapshot = Some(StreamTrackSnapshot {
+        active: Some(true),
+        video_total: 0,
+        video_live: 0,
+    });
+    assert!(!run_web_turn(&mut c, &src, &[], &mut host, t1, false));
+    assert_eq!(c.state(), PlayerState::Ended);
+    assert!(!host.liveness_poll);
+
+    // 3. Programmatic `track.stop()` while paused in Loading ends immediately on the poll tick.
+    let mut c = live_control();
+    let mut host = LiveFakeHost::new(true);
+    host.stream_snapshot = Some(live_snap);
+    assert!(run_web_turn(&mut c, &src, &[], &mut host, t0, true));
+    assert!(host.liveness_poll);
+    host.stream_snapshot = Some(StreamTrackSnapshot {
+        active: Some(true),
+        video_total: 1,
+        video_live: 0,
+    });
+    assert!(!run_web_turn(&mut c, &src, &[], &mut host, t1, false));
+    assert_eq!(c.state(), PlayerState::Ended);
+    assert!(!host.exists);
+    assert!(!host.liveness_poll);
+
+    // 4. Non-live paused video never arms the live liveness timer.
+    let mut regular = Control::default();
+    let mut host = LiveFakeHost::new(true);
+    host.ready_state = HAVE_METADATA;
+    host.duration = 10.0;
+    host.size = (640, 360);
+    let url = MediaSource::Url("https://cdn.example.com/clip.mp4".into());
+    assert!(!run_web_turn(&mut regular, &url, &[], &mut host, t0, true));
+    assert_eq!(regular.state(), PlayerState::Ready);
+    assert!(!needs_live_liveness_poll(&regular));
+    assert!(!host.liveness_poll);
 }

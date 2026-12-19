@@ -11,6 +11,13 @@ use std::time::Duration;
 /// while this keeps `time()` and timeouts advancing without spinning 120 Hz rAF.
 const HEARTBEAT: Duration = Duration::from_millis(250);
 
+/// Fallback liveness poll interval for a live `MediaStream` while paused or loading.
+///
+/// Per the W3C Media Capture specification, programmatic `MediaStreamTrack.stop()` does not
+/// dispatch `ended` and `MediaStream.removeTrack()` does not dispatch `removetrack`, so a paused
+/// or loading stream with a remaining live audio track would otherwise stay alive indefinitely.
+pub(in crate::video::web) const LIVE_LIVENESS_POLL: Duration = Duration::from_millis(1000);
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
 const WEB_VIDEO_SUPPORTED: bool = false;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video"))))]
@@ -69,7 +76,7 @@ pub(in crate::video::web) fn validate_media_stream_probe(
         return Err("expected a browser MediaStream instance");
     }
     if !probe.has_get_video_tracks || !probe.has_active_bool {
-        return Err("expected a browser MediaStream with video tracks");
+        return Err("expected a browser MediaStream with getVideoTracks() and active");
     }
     Ok(())
 }
@@ -80,29 +87,44 @@ pub(in crate::video::web) struct StreamTrackSnapshot {
     pub(in crate::video::web) active: Option<bool>,
     pub(in crate::video::web) video_total: u32,
     pub(in crate::video::web) video_live: u32,
-    pub(in crate::video::web) total_tracks: u32,
 }
 
-/// Returns `true` when a live `MediaStream` should transition to terminal `PlayerState::Ended`.
+/// Validates that a `MediaStream` passed to `Player::web_media_stream` has at least one live video
+/// track (`readyState == "live"`).
 ///
-/// Transient `MediaStreamTrack` `mute`/`unmute` events leave `readyState == "live"`, so muted
-/// tracks continue counting as live and hold the last frame in `PlayerState::Playing`.
+/// `Player::web_media_stream` drives a `Kind::Video` element and waits for non-zero intrinsic
+/// dimensions before becoming ready, so rejecting streams with zero live video tracks (audio-only,
+/// empty, or already-ended) fails immediately instead of hanging until `LOAD_PATIENCE` expires.
+pub(in crate::video::web) fn validate_initial_stream_tracks(
+    snapshot: StreamTrackSnapshot,
+) -> Result<(), &'static str> {
+    if snapshot.video_total == 0 {
+        return Err(
+            "expected a browser MediaStream with at least one live video track (stream has no video tracks)",
+        );
+    }
+    if snapshot.video_live == 0 {
+        return Err(
+            "expected a browser MediaStream with at least one live video track (all video tracks have ended)",
+        );
+    }
+    Ok(())
+}
+
+/// Returns `true` when an accepted live `MediaStream` should transition to terminal
+/// `PlayerState::Ended`.
+///
+/// `Player::web_media_stream` requires at least one live video track at construction, so once
+/// `video_live == 0` (even if a remaining audio track keeps `stream.active == true`) or
+/// `stream.active == false`, the stream has ended. Transient `MediaStreamTrack` `mute`/`unmute`
+/// events leave `readyState == "live"`, so muted tracks continue counting as live and hold the
+/// last frame in `PlayerState::Playing`.
 pub(in crate::video::web) fn evaluate_stream_ended(
     snapshot: StreamTrackSnapshot,
-    saw_video_track: bool,
     media_ended: bool,
     inactive_fired: bool,
 ) -> bool {
-    if media_ended || inactive_fired {
-        return true;
-    }
-    if snapshot.video_total > 0 && snapshot.video_live == 0 {
-        return true;
-    }
-    if saw_video_track && snapshot.video_live == 0 {
-        return true;
-    }
-    snapshot.total_tracks > 0 && snapshot.active == Some(false)
+    media_ended || inactive_fired || snapshot.video_live == 0 || snapshot.active == Some(false)
 }
 
 /// Rejects `Kind::Video` with a clear error when only `web-audio` is enabled on `wasm32`.
@@ -271,6 +293,9 @@ pub(in crate::video::web) trait WebMediaHost {
     /// Halts frame callbacks, timers, stream listeners, and playback when a ready live stream
     /// reaches terminal end while keeping the element alive to hold its last frame until drop.
     fn stop_live_ended(&mut self) {}
+    /// Enables or disables the low-frequency fallback liveness timer ([`LIVE_LIVENESS_POLL`]) for
+    /// an attached live `MediaStream`.
+    fn set_live_liveness_poll(&mut self, _enabled: bool) {}
     fn item(&mut self, kind: Kind) -> Item;
     fn meta(&self, kind: Kind) -> Option<Meta>;
     fn set_muted(&mut self, muted: bool);
@@ -337,10 +362,38 @@ fn finish_live_ended(c: &mut Control, host: &mut impl WebMediaHost) {
     }
 }
 
+/// Returns `true` when an attached live `MediaStream` needs the periodic [`LIVE_LIVENESS_POLL`]
+/// timer to catch programmatic `track.stop()` or `removeTrack()` without spinning idle repaints.
+///
+/// Playing streams in `Stage::Ready` already poll on the playback heartbeat and frame loop;
+/// detached, failed, and ended streams never keep a timer armed.
+pub(in crate::video::web) fn needs_live_liveness_poll(c: &Control) -> bool {
+    c.live_stream
+        && c.stage.has_player()
+        && !c.failed()
+        && !c.ended()
+        && !(c.stage.ready() && c.playing())
+}
+
 /// Runs one pull (video) or drive tick (audio) through [`step`] against `host`.
 ///
 /// Returns `true` when the clip is still active (playing, seeking, or loading).
 pub(in crate::video::web) fn run_web_turn(
+    c: &mut Control,
+    source: &MediaSource,
+    headers: &[(String, String)],
+    host: &mut impl WebMediaHost,
+    now: Instant,
+    push_video: bool,
+) -> bool {
+    let active = run_web_turn_inner(c, source, headers, host, now, push_video);
+    if c.live_stream {
+        host.set_live_liveness_poll(needs_live_liveness_poll(c));
+    }
+    active
+}
+
+fn run_web_turn_inner(
     c: &mut Control,
     source: &MediaSource,
     headers: &[(String, String)],
@@ -462,6 +515,9 @@ pub(in crate::video::web) fn run_web_turn(
 
 /// Computes the next wake deadline for a web clip so paused clips sleep indefinitely and
 /// rVFC-driven playing clips don't spin at 120 Hz.
+///
+/// Paused live `MediaStream` clips also return `None` so they do not trigger idle frame repaints;
+/// they rely on [`LIVE_LIVENESS_POLL`] while [`needs_live_liveness_poll`] is `true`.
 pub(in crate::video::web) fn next_due(c: &Control, rvfc_supported: bool, now: Instant) -> Option<Instant> {
     if c.failed() || (c.live_stream && c.ended()) {
         return None;
