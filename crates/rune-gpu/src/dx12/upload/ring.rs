@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_alloc::SmallBuf;
@@ -312,6 +312,8 @@ struct UploadRingInner {
 /// Persistently mapped `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64` serial.
 pub struct UploadRing {
     inner: Mutex<UploadRingInner>,
+    /// Mirrors `!inner.staged.is_empty()` (updated strictly under `inner`).
+    has_staged: AtomicBool,
 }
 
 impl UploadRing {
@@ -325,8 +327,12 @@ impl UploadRing {
                 total_map_calls: 0,
                 total_uploads: 0,
             }),
+            has_staged: AtomicBool::new(false),
         })
     }
+
+    #[inline]
+    pub(crate) fn has_staged(&self) -> bool { self.has_staged.load(Ordering::Acquire) }
 
     pub(crate) fn alloc_upload_slice(
         &self,
@@ -393,11 +399,9 @@ impl UploadRing {
         if size == 0 {
             return;
         }
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .staged
-            .push(StagedCopy::Buffer { slice, dst, dst_offset, size });
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.staged.push(StagedCopy::Buffer { slice, dst, dst_offset, size });
+        self.has_staged.store(true, Ordering::Release);
     }
 
     pub(crate) fn stage_buffer_write(
@@ -534,11 +538,8 @@ impl UploadRing {
                 slice[d_off..d_off + copy_len].copy_from_slice(&data[s_off..s_end]);
             }
         }
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .staged
-            .push(StagedCopy::Texture {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.staged.push(StagedCopy::Texture {
             slice,
             dst: dst.clone(),
             mip_level,
@@ -549,6 +550,7 @@ impl UploadRing {
             slice_bytes: plan.slice_bytes,
             format: plan.footprint_format,
         });
+        self.has_staged.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -557,6 +559,7 @@ impl UploadRing {
         if !guard.staged.is_empty() {
             copies.append(&mut guard.staged);
         }
+        self.has_staged.store(!copies.is_empty(), Ordering::Release);
         guard.staged = copies;
     }
 
@@ -572,6 +575,7 @@ impl UploadRing {
             if guard.staged.is_empty() {
                 return Ok(None);
             }
+            self.has_staged.store(false, Ordering::Release);
             std::mem::take(&mut guard.staged)
         };
         let staged_guard = StagedUploadGuard { ring: Arc::clone(self), copies };

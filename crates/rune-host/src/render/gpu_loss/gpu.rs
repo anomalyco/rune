@@ -76,6 +76,28 @@ impl Gpu {
         self.backend
     }
 
+    /// Folds a trailing `PRESENT` transition for a DX12 backbuffer onto `encoder` so
+    /// `SurfaceTexture::present` can call `Present1` without a second submission.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    #[doc(hidden)]
+    pub fn transition_for_dx12_present(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        texture: &rune_gpu::Texture,
+    ) {
+        if self.backend == rune_gpu::Backend::Dx12 {
+            encoder.transition_resources(
+                core::iter::empty(),
+                core::iter::once(rune_gpu::TextureTransition {
+                    texture,
+                    selector: None,
+                    state: rune_gpu::TextureUses::PRESENT,
+                }),
+            );
+        }
+    }
+
     /// Cached adapter PCI vendor ID for this device (avoids `adapter.get_info()` allocations).
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]

@@ -3,6 +3,7 @@
 
 #![allow(unsafe_code)]
 
+use rune_alloc::SmallVec;
 use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, LUID, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use rune_win32::Win32::System::Threading::WaitForSingleObject;
 
@@ -156,7 +157,7 @@ pub(super) fn map_alpha_mode(
 }
 
 /// Clamps `rects` to `[0..width, 0..height)` and drops empty/degenerate rectangles.
-pub(crate) fn clamp_dirty_rects(rects: &[RECT], width: u32, height: u32) -> Vec<RECT> {
+pub(crate) fn clamp_dirty_rects(rects: &[RECT], width: u32, height: u32) -> SmallVec<RECT, 8> {
     let max_x = width.min(i32::MAX as u32) as i32;
     let max_y = height.min(i32::MAX as u32) as i32;
     rects
@@ -580,5 +581,41 @@ mod tests {
 
         assert_eq!(map_surface_color_space(Cs::Auto), Ok(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
         assert!(matches!(map_surface_color_space(Cs::DisplayP3), Err(SurfaceError::Other(_))));
+    }
+
+    #[test]
+    fn clamp_dirty_rects_stays_inline_up_to_eight_and_spills_past_eight() {
+        use rune_win32::Win32::Foundation::RECT;
+
+        use super::clamp_dirty_rects;
+
+        let empty = clamp_dirty_rects(&[], 100, 100);
+        assert!(empty.is_empty() && !empty.spilled());
+
+        let mixed = [
+            RECT { left: -10, top: -5, right: 50, bottom: 200 },
+            RECT { left: 20, top: 20, right: 20, bottom: 40 },
+            RECT { left: 120, top: 0, right: 150, bottom: 50 },
+        ];
+        let clamped = clamp_dirty_rects(&mixed, 100, 100);
+        assert_eq!(clamped.len(), 1);
+        assert!(!clamped.spilled());
+        assert_eq!(
+            (clamped[0].left, clamped[0].top, clamped[0].right, clamped[0].bottom),
+            (0, 0, 50, 100),
+        );
+
+        let make = |n: usize| -> Vec<RECT> {
+            (0..n as i32)
+                .map(|i| RECT { left: i, top: 0, right: i + 1, bottom: 1 })
+                .collect()
+        };
+        let inline = clamp_dirty_rects(&make(8), 100, 100);
+        assert_eq!(inline.len(), 8);
+        assert!(!inline.spilled());
+
+        let spilled = clamp_dirty_rects(&make(9), 100, 100);
+        assert_eq!(spilled.len(), 9);
+        assert!(spilled.spilled());
     }
 }

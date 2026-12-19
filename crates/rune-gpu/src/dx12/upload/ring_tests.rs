@@ -660,3 +660,70 @@ fn pending_map_on_submit_fails_cleanly_when_device_drops_without_submit() {
     assert_eq!(buf.map_state(), BufferMapState::Unmapped);
     drop((buf, instance));
 }
+
+#[test]
+fn upload_ring_has_staged_tracks_buffer_texture_and_flush() {
+    use crate::dx12::Dx12Instance;
+    use crate::types::{
+        BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, RequestAdapterOptions,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_upload_ring_has_staged"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let ring = &device.sync.upload_ring;
+    assert!(!ring.has_staged());
+
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .expect("create default buffer");
+    queue.write_buffer(&dst, 0, &[]).expect("empty buffer write");
+    assert!(!ring.has_staged());
+
+    queue.write_buffer(&dst, 0, &[1, 2, 3, 4]).expect("stage buffer write");
+    assert!(ring.has_staged());
+    queue.submit([]).expect("flush staged buffer write");
+    assert!(!ring.has_staged());
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("create texture");
+    queue
+        .write_texture(
+            &tex,
+            0,
+            Origin3d::ZERO,
+            &[0xAA; 64],
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+            Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        )
+        .expect("stage texture write");
+    assert!(ring.has_staged());
+    queue.submit([]).expect("flush staged texture write");
+    assert!(!ring.has_staged());
+}
