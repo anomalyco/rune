@@ -544,3 +544,298 @@ fn forward_wheel_with_one_shot_curve_chaining_horizontal_and_reduced_motion() {
     assert_eq!(rm.scroll.scrolls[&rm_id].offset, 120.0);
     assert_eq!(active_curve_y(&rm, "inner"), None);
 }
+
+fn scroll_target<S>(rt: &Runtime<S>, id: crate::NodeId, horizontal: bool) -> f64 {
+    let st = &rt.scroll.scrolls[&id];
+    if horizontal {
+        match st.x.motion {
+            crate::runtime::types::XMotion::Wheel(e) => e.target(),
+            _ => st.x.offset,
+        }
+    } else {
+        st.mode.wheel().map_or(st.offset, |e| e.target())
+    }
+}
+
+fn scroll_offset<S>(rt: &Runtime<S>, id: crate::NodeId, horizontal: bool) -> f64 {
+    let st = &rt.scroll.scrolls[&id];
+    if horizontal { st.x.offset } else { st.offset }
+}
+
+#[test]
+fn forward_wheel_with_keep_handler_unmount_clears_scroll_latch() {
+    struct Unmount {
+        horizontal: bool,
+        show_proxy: bool,
+        curve: WheelCurve,
+        calls: usize,
+    }
+    fn view(s: &Unmount, _: &mut crate::Cx<Unmount>) -> El {
+        let pane = |key: &'static str| {
+            let p = col().key(key).size(200.0, 200.0);
+            if s.horizontal {
+                p.scroll_x().child(el().size(2000.0, 200.0))
+            } else {
+                p.scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(el().w_full().h(2000.0))
+            }
+        };
+        let mut root = el().key("root").size(400.0, 200.0).child(
+            row()
+                .key("panes")
+                .w_full()
+                .h_full()
+                .child(pane("b"))
+                .child(pane("a")),
+        );
+        if s.show_proxy {
+            root = root.child(
+                el().key("proxy")
+                    .absolute(0.0, 0.0)
+                    .size(200.0, 200.0)
+                    .raise()
+                    .on_wheel(|st: &mut Unmount, _, tx| {
+                        st.calls += 1;
+                        tx.forward_wheel_with(
+                            "a",
+                            WheelForward::new().curve(st.curve).keep_handler(true),
+                        );
+                        false
+                    }),
+            );
+        }
+        root
+    }
+
+    let fast = WheelCurve::Spring(Spring::new(0.10, 0.0));
+    let make = |horizontal: bool, trackpad: bool| {
+        let mut rt = Runtime::new(
+            Unmount {
+                horizontal,
+                show_proxy: true,
+                curve: fast,
+                calls: 0,
+            },
+            view,
+            (400.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.set_trackpad_momentum(trackpad);
+        rt.frame(0.0);
+        rt
+    };
+
+    // 1. Notched wheel (vertical and horizontal): unmounting a retained forwarding proxy
+    //    clears the latched run/owner and scoped curve so the next notch over `b` scrolls `b`.
+    for horizontal in [false, true] {
+        let mut rt = make(horizontal, false);
+        let (a, b) = (node_id(&rt, "a"), node_id(&rt, "b"));
+        let (dx, dy) = if horizontal {
+            (-120.0, 0.0)
+        } else {
+            (0.0, -120.0)
+        };
+        let ev = WheelEvent::new(dx, dy).at(100.0, 100.0).notch(true);
+        rt.wheel_event(ev);
+        assert!(rt.frame(DT));
+        assert_eq!(rt.state.calls, 1);
+        assert!((scroll_target(&rt, a, horizontal) - 120.0).abs() < 1e-2);
+        assert_eq!(scroll_offset(&rt, b, horizontal), 0.0);
+        let curve_a = if horizontal {
+            active_curve_x(&rt, "a")
+        } else {
+            active_curve_y(&rt, "a")
+        };
+        assert_eq!(curve_a, Some(fast));
+
+        rt.update(|s, _| s.show_proxy = false);
+        rt.frame(DT);
+        rt.wheel_event(ev);
+        assert!(rt.frame(DT));
+        assert_eq!(
+            rt.state.calls, 1,
+            "horizontal={horizontal}: unmounted proxy must not run"
+        );
+        assert!(
+            (scroll_target(&rt, a, horizontal) - 120.0).abs() < 1e-2,
+            "horizontal={horizontal}: gone proxy must not stay latched to sibling a",
+        );
+        assert!(
+            (scroll_target(&rt, b, horizontal) - 120.0).abs() < 1e-2,
+            "horizontal={horizontal}: next notch over b must scroll b",
+        );
+        assert!(scroll_offset(&rt, b, horizontal) > 0.0);
+        let curve_b = if horizontal {
+            active_curve_x(&rt, "b")
+        } else {
+            active_curve_y(&rt, "b")
+        };
+        assert_eq!(curve_b, Some(WheelCurve::Chromium));
+    }
+
+    // 2. Phased trackpad pan (synthesized momentum enabled): unmounting the retained proxy
+    //    also releases the active pan latch on `a` so the next `Moved` delta scrolls `b`.
+    for horizontal in [false, true] {
+        let mut rt = make(horizontal, true);
+        let (a, b) = (node_id(&rt, "a"), node_id(&rt, "b"));
+        let (dx, dy) = if horizontal {
+            (-40.0, 0.0)
+        } else {
+            (0.0, -40.0)
+        };
+        rt.wheel_event(
+            WheelEvent::new(dx, dy)
+                .at(100.0, 100.0)
+                .precise(true)
+                .phase(GesturePhase::Began),
+        );
+        rt.frame(DT);
+        assert_eq!(rt.state.calls, 1);
+        assert!((scroll_offset(&rt, a, horizontal) - 40.0).abs() < 1e-2);
+        assert_eq!(scroll_offset(&rt, b, horizontal), 0.0);
+
+        rt.update(|s, _| s.show_proxy = false);
+        rt.frame(DT);
+        rt.wheel_event(
+            WheelEvent::new(dx, dy)
+                .at(100.0, 100.0)
+                .precise(true)
+                .phase(GesturePhase::Moved),
+        );
+        rt.frame(DT);
+        assert_eq!(rt.state.calls, 1);
+        assert!(
+            (scroll_offset(&rt, a, horizontal) - 40.0).abs() < 1e-2,
+            "horizontal={horizontal}: trackpad pan latch must clear when proxy unmounts",
+        );
+        assert!(
+            (scroll_offset(&rt, b, horizontal) - 40.0).abs() < 1e-2,
+            "horizontal={horizontal}: next trackpad delta must scroll b",
+        );
+    }
+}
+
+#[test]
+fn forward_wheel_with_cancellation_and_three_queued_gestures() {
+    struct Plan {
+        entries: Vec<(&'static str, Option<WheelCurve>, bool)>,
+        idx: usize,
+    }
+    fn view(_: &Plan, _: &mut crate::Cx<Plan>) -> El {
+        let pane = |key: &'static str| {
+            col()
+                .key(key)
+                .size(180.0, 200.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(el().w_full().h(4000.0))
+        };
+        row()
+            .key("root")
+            .size(600.0, 200.0)
+            .child(
+                el().key("proxy")
+                    .size(60.0, 200.0)
+                    .on_wheel(|st: &mut Plan, _, tx| {
+                        if let Some(&(target, curve, keep)) = st.entries.get(st.idx) {
+                            st.idx += 1;
+                            let mut opts = WheelForward::new().keep_handler(keep);
+                            if let Some(c) = curve {
+                                opts = opts.curve(c);
+                            }
+                            tx.forward_wheel_with(target, opts);
+                        }
+                        false
+                    }),
+            )
+            .child(pane("p1"))
+            .child(pane("p2"))
+            .child(pane("p3"))
+    }
+
+    let slow = WheelCurve::Spring(Spring::new(0.60, 0.0));
+    let fast = WheelCurve::Spring(Spring::new(0.10, 0.0));
+    let make = |entries: Vec<(&'static str, Option<WheelCurve>, bool)>| {
+        let mut rt = Runtime::new(
+            Plan { entries, idx: 0 },
+            view,
+            (600.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.set_trackpad_momentum(false);
+        rt.frame(0.0);
+        rt.frame(DT);
+        rt
+    };
+
+    // 1. Cancellation clears forwarding ownership, latch, and scoped curve even when the next
+    //    `Began` arrives within `MOMENTUM_GAP` (50 ms).
+    for keep in [false, true] {
+        let mut rt = make(vec![("p1", Some(fast), keep); 2]);
+        let (p1, p2) = (node_id(&rt, "p1"), node_id(&rt, "p2"));
+        rt.wheel_event(
+            WheelEvent::new(0.0, -120.0)
+                .at(30.0, 100.0)
+                .notch(true)
+                .phase(GesturePhase::Began),
+        );
+        assert!(rt.frame(DT));
+        assert_eq!(active_curve_y(&rt, "p1"), Some(fast));
+        assert!((scroll_target(&rt, p1, false) - 120.0).abs() < 1e-2);
+
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(30.0, 100.0)
+                .phase(GesturePhase::Ended)
+                .cancelled(true),
+        );
+        rt.frame(0.02);
+        rt.wheel_event(
+            WheelEvent::new(0.0, -120.0)
+                .at(330.0, 100.0)
+                .notch(true)
+                .phase(GesturePhase::Began),
+        );
+        assert!(rt.frame(DT));
+        assert!(
+            (scroll_target(&rt, p1, false) - 120.0).abs() < 1e-2,
+            "keep={keep}: cancelled forward must not continue on p1",
+        );
+        assert!(
+            (scroll_target(&rt, p2, false) - 120.0).abs() < 1e-2,
+            "keep={keep}: fresh gesture after cancel must scroll p2",
+        );
+        assert_eq!(active_curve_y(&rt, "p2"), Some(WheelCurve::Chromium));
+        assert_eq!(rt.wheel_curve(), WheelCurve::Chromium);
+    }
+
+    // 2. Three distinct gestures queued before a single frame each keep their own scoped curve
+    //    and target without leaking across gestures or overflowing `forward_curves`.
+    let mut rt = make(vec![
+        ("p1", Some(slow), false),
+        ("p2", Some(fast), false),
+        ("p3", None, false),
+    ]);
+    let (p1, p2, p3) = (node_id(&rt, "p1"), node_id(&rt, "p2"), node_id(&rt, "p3"));
+    let notch = WheelEvent::new(0.0, -120.0).at(30.0, 100.0).notch(true);
+    rt.wheel_event(notch);
+    rt.wheel_event(notch);
+    rt.wheel_began();
+    rt.wheel_event(notch);
+    rt.wheel_began();
+    rt.wheel_event(notch);
+    assert!(rt.frame(DT));
+    assert_eq!(rt.state.idx, 3);
+    assert!((scroll_target(&rt, p1, false) - 240.0).abs() < 1e-2);
+    assert!((scroll_target(&rt, p2, false) - 120.0).abs() < 1e-2);
+    assert!((scroll_target(&rt, p3, false) - 120.0).abs() < 1e-2);
+    assert_eq!(active_curve_y(&rt, "p1"), Some(slow));
+    assert_eq!(active_curve_y(&rt, "p2"), Some(fast));
+    assert_eq!(active_curve_y(&rt, "p3"), Some(WheelCurve::Chromium));
+    assert_eq!(rt.wheel_curve(), WheelCurve::Chromium);
+}

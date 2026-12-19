@@ -512,8 +512,10 @@ impl RuntimeCore {
                         )
                     }
                     WheelCall::Gone => {
-                        self.scroll.set_wheel_owner(gesture, WheelOwner::default());
-                        self.scroll.wheel_lock.set_forward_curve(gesture, None);
+                        self.reset_released_wheel(gesture);
+                        if phased && gesture == self.scroll.wheel_gesture() {
+                            self.trackpad_lost();
+                        }
                         let live = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
                         self.dispatch_wheel_chain(
                             app,
