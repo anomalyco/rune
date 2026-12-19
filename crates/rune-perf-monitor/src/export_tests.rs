@@ -654,6 +654,25 @@ fn memory_export_includes_trailing_anon_rss_column_some_and_null() {
     assert_eq!(rows[0].as_arr()[7].as_f64(), (64u64 << 20) as f64);
     assert_eq!(rows[1].as_arr().len(), cols.len());
     assert_eq!(rows[1].as_arr()[7], Json::Null);
+    assert_eq!(mem_obj.get("primary").as_str(), "footprint");
+}
+
+#[test]
+fn memory_export_primary_matches_platform_semantics() {
+    use crate::export::primary_memory_col as col;
+    assert_eq!((col(true, false, false), col(true, true, false), col(true, false, true), col(true, true, true)), ("footprint", "footprint", "footprint", "footprint"));
+    assert_eq!((col(false, true, true), col(false, true, false), col(false, false, true), col(false, false, false)), ("anonRss", "rss", "rss", "rss"));
+    let (base, mon) = (rune::time::now(), WindowMonitor::new(MonitorConfig::default()).unwrap());
+    let run = |anon| {
+        let (mut mem, mut u) = (ProcessHistory::default(), Usage::default());
+        mem.set_export_recording(true);
+        (u.resident, u.anonymous_resident) = (Some(256 << 20), anon);
+        mem.push(MemorySample { at: base, usage: u, heap_live_bytes: None });
+        JsonParser::parse(&mon.capture_export_at(base, ExportMeta::default(), Some(&mem), "active").to_json_string()).unwrap()
+    };
+    let m = run(Some(80 << 20));
+    assert_eq!((m.get("memory").get("primary").as_str(), run(None).get("memory").get("primary").as_str()), (if cfg!(target_os = "windows") { "anonRss" } else { "rss" }, "rss"));
+    assert_eq!(m.get("memory").get("rows").as_arr()[0].as_arr()[1].as_f64(), (256u64 << 20) as f64);
 }
 
 #[test]

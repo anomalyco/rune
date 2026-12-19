@@ -588,6 +588,22 @@ fn signed_relative_us(at: Instant, origin: Instant) -> i128 {
     us(at, origin) - us(origin, at)
 }
 
+/// Selects `memory.primary` matching `ui::snapshot::primary_memory` without depending on the `ui`
+/// feature: `footprint` first, then `anonRss` on Windows (`PrivateWorkingSetSize`), else `rss`.
+pub(crate) const fn primary_memory_col(
+    has_footprint: bool,
+    has_anon_rss: bool,
+    is_windows: bool,
+) -> &'static str {
+    if has_footprint {
+        "footprint"
+    } else if is_windows && has_anon_rss {
+        "anonRss"
+    } else {
+        "rss"
+    }
+}
+
 fn build_memory(
     process: Option<&ProcessHistory>,
     monitor_epoch: Option<Instant>,
@@ -604,6 +620,7 @@ fn build_memory(
     let mut rows = Vec::with_capacity(hist.export_sample_count());
     let mut first_sample_at: Option<Instant> = None;
     let mut has_footprint = false;
+    let mut has_anon_rss = false;
     let mut frozen_trend =
         frozen_at.map(|_| RssTrend::new(Duration::from_secs(30), Duration::from_secs(2)));
 
@@ -614,6 +631,7 @@ fn build_memory(
         let first = *first_sample_at.get_or_insert(s.at);
         let origin = monitor_epoch.unwrap_or(first);
         has_footprint |= s.usage.footprint.is_some();
+        has_anon_rss |= s.usage.anonymous_resident.is_some();
         if let (Some(trend), Some(rss)) = (frozen_trend.as_mut(), s.usage.resident) {
             trend.push(s.at.saturating_duration_since(first), rss);
         }
@@ -628,7 +646,7 @@ fn build_memory(
             anon_rss: s.usage.anonymous_resident,
         });
     }
-    let primary = if has_footprint { "footprint" } else { "rss" };
+    let primary = primary_memory_col(has_footprint, has_anon_rss, cfg!(target_os = "windows"));
     let reclaim_origin = monitor_epoch.or(first_sample_at);
     let slope = frozen_trend.map_or_else(|| hist.rss_bytes_per_second(), |t| t.bytes_per_second());
     let last_rest = hist
