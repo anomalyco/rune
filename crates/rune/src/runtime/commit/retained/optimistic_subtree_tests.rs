@@ -410,3 +410,122 @@ fn clamped_anchored_fit_refit_replaces_only_overlay_subtree() {
     assert_eq!(i0.target[1], menu.target[1]);
     assert_eq!(i1.target[1], menu.target[1] + 20.0);
 }
+
+#[test]
+fn stretch_height_child_inside_auto_height_retained_host_matches_root_solve() {
+    use rune_layout::prelude::Dimension;
+
+    struct State {
+        step: f32,
+        wrap_auto: bool,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let host = col()
+            .key("stretch-host")
+            .retained(&s.region, |s: &State, _| {
+                let mut child = el().key("st").w(80.0 + s.step).fill(Color::WHITE);
+                child.style.set_height(Dimension::STRETCH);
+                child
+            })
+            .w_full()
+            .min_h(100.0);
+        let top = if s.wrap_auto {
+            col().key("wrap").w_full().child(host)
+        } else {
+            host
+        };
+        let mut root = col().size(320.0, 240.0).child(top);
+        for i in 0..60 {
+            root = root.child(el().key(format!("f-{i}")).size(100.0, 1.0));
+        }
+        root
+    }
+
+    for (label, wrap_auto) in [("definite parent", false), ("auto parent", true)] {
+        let make = || {
+            let views = Arc::new(AtomicUsize::new(0));
+            let mut rt = Runtime::new(
+                State {
+                    step: 0.0,
+                    wrap_auto,
+                    region: RetainedRegion::new(),
+                    root_views: Arc::clone(&views),
+                },
+                view,
+                (320.0, 240.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            (rt, views)
+        };
+        let (mut rt_iso, views_iso) = make();
+        let (mut rt_full, _) = make();
+
+        rt_iso.stats.layout_nodes = 0;
+        rt_iso.update_retained(|s, tx| {
+            s.step = 20.0;
+            tx.instant();
+            s.region.invalidate();
+        });
+        rt_full.update(|s, tx| {
+            s.step = 20.0;
+            tx.instant();
+        });
+        rt_iso.frame(DT);
+        rt_full.frame(DT);
+
+        assert_eq!(
+            views_iso.load(Ordering::Relaxed),
+            1,
+            "{label}: root view must not re-run"
+        );
+        assert_eq!(
+            rt_iso.retained_stats().splices,
+            1,
+            "{label}: splice should commit"
+        );
+        assert_eq!(
+            rt_iso.retained_stats().fallbacks,
+            0,
+            "{label}: unexpected fallback"
+        );
+        if !wrap_auto && rt_iso.core().commit.layout.supports_subtree_layout() {
+            assert!(
+                rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16,
+                "{label}: expected two-pass subtree solve, got {} of {}",
+                rt_iso.stats.layout_nodes,
+                rt_iso.core().tree.nodes.len(),
+            );
+        } else {
+            assert_eq!(
+                rt_iso.stats.layout_nodes,
+                rt_iso.core().tree.nodes.len(),
+                "{label}: auto-height parent must fail closed to full root solve",
+            );
+        }
+        let st_iso = rt_iso
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("st"))
+            .unwrap();
+        let st_full = rt_full
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("st"))
+            .unwrap();
+        assert_eq!(
+            st_iso.local.h.to_bits(),
+            st_full.local.h.to_bits(),
+            "{label}: stretch height mismatch"
+        );
+        assert_layout_parity(&rt_iso, &rt_full, label);
+    }
+}

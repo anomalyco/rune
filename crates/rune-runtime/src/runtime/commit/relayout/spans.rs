@@ -152,8 +152,9 @@ fn cull_viewports_unchanged(
         })
 }
 
-/// Re-places only clamped `anchored_fit` subtrees when no auto line widgets, `span_y_of` nodes,
-/// or eager scroll cull changes occurred during the refit pass; falls back to full `place`.
+/// Re-places only clamped `anchored_fit` subtrees when `!force_full` (no auto line widgets or
+/// width-clamped `content_sizing` root), no `span_y_of` nodes exist, and eager scroll culls did
+/// not change during the refit pass; otherwise falls back to full `place`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replace_after_fit(
     m: &mut Measurement<'_>,
@@ -161,11 +162,11 @@ pub(super) fn replace_after_fit(
     nodes: &mut [Node],
     fitted: &[(usize, CompactStyle)],
     summary: &anchor::layout::PlaceSummary,
-    auto_widgets_ran: bool,
+    force_full: bool,
     prev_culls: &[eager_scroll_cull::EagerCullViewport],
     next_culls: &[eager_scroll_cull::EagerCullViewport],
 ) -> usize {
-    if !auto_widgets_ran
+    if !force_full
         && !summary.has_span_y
         && cull_viewports_unchanged(prev_culls, next_culls)
         && let Some(count) = m.place_fitted_overlays(taffy, nodes, fitted, summary.above_count)

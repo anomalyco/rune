@@ -409,6 +409,7 @@ impl Measurement<'_> {
                 }
                 sizes
             };
+            let mut root_width_clamped = false;
             {
                 let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
                 text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
@@ -436,6 +437,7 @@ impl Measurement<'_> {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
+                    root_width_clamped = true;
                     text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
@@ -503,7 +505,7 @@ impl Measurement<'_> {
                 }
                 let prev_culls = applied_culls;
                 applied_culls = eager_scroll_cull::mark_deferred_rows(self, &mut taffy, &mut nodes, text, scale, &cull_plan);
-                let refit_placed = super::spans::replace_after_fit(self, &taffy, &mut nodes, &above_fit_styles, &place_summary, auto_widgets_ran, &prev_culls, &applied_culls);
+                let refit_placed = super::spans::replace_after_fit(self, &taffy, &mut nodes, &above_fit_styles, &place_summary, auto_widgets_ran || root_width_clamped, &prev_culls, &applied_culls);
                 placed_nodes = placed_nodes.saturating_add(refit_placed);
             }
             debug_assert!(reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start));

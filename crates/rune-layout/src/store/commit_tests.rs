@@ -489,3 +489,74 @@ fn absolute_child_update_preserves_parent_measure_cache_and_updates_layout() {
     let (_, panel, _, _) = sync_tree(&mut st, 45.0, make_abs(Position::Absolute, 20.0, 10.0, 50.0, 20.0));
     assert!(!st.has_cached_layout(panel));
 }
+
+#[test]
+fn clear_final_emptying_ancestor_clears_grandparent_measure_cache() {
+    let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+    root_s.set_size(Size::new(length(400.0), length(400.0)));
+    let mut gp_s = LayoutStyle::rune_base(FlexDirection::Column);
+    gp_s.set_size(Size::new(length(200.0), auto()));
+    let mut anc_s = LayoutStyle::rune_base(FlexDirection::Column);
+    anc_s.set_size(Size::new(length(150.0), length(60.0)));
+    anc_s.set_min_height(LengthPercentageAuto::length(0.0));
+
+    let make_abs = |x: f32, y: f32| {
+        let mut s = fixed_style(30.0, 20.0);
+        s.set_position(Position::Absolute);
+        s.set_inset(Rect {
+            left: LengthPercentageAuto::length(x),
+            top: LengthPercentageAuto::length(y),
+            right: LengthPercentageAuto::AUTO,
+            bottom: LengthPercentageAuto::AUTO,
+        });
+        s
+    };
+
+    let sync_tree = |store: &mut LayoutStore, x: f32, y: f32| {
+        store.begin_commit();
+        let fm = store.begin_children();
+        let (flow, fd) = store.sync_node(5, 4, fixed_style(50.0, 20.0), None, false, fm, false);
+        let am = store.begin_children();
+        let (abs, ad) = store.sync_node(4, 3, make_abs(x, y), None, false, am, false);
+        let ancm = store.begin_children();
+        store.push_child(flow);
+        store.push_child(abs);
+        let (anc, ancd) = store.sync_node(3, 2, anc_s.clone(), None, false, ancm, fd || ad);
+        let gpm = store.begin_children();
+        store.push_child(anc);
+        let (gp, gpd) = store.sync_node(2, 1, gp_s.clone(), None, false, gpm, ancd);
+        let rm = store.begin_children();
+        store.push_child(gp);
+        let (root, _) = store.sync_node(1, 0, root_s.clone(), None, false, rm, gpd);
+        store.finish_flatten();
+        (root, gp, anc, flow, abs)
+    };
+
+    let mut st = LayoutStore::new();
+    let (root, gp, anc, _, _) = sync_tree(&mut st, 5.0, 5.0);
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+
+    // Confirm precondition: `gp` retains a ComputeSize entry past `clear_final` while `anc` only
+    // holds `FINAL_VALID_BIT` (empties under `clear_final`).
+    let mut probe = st.clone();
+    probe.caches[gp.0 as usize]
+        .clear_final(&mut probe.cache_overflow[gp.0 as usize], &mut probe.cache_overflows);
+    assert!(probe.has_cached_layout(gp));
+    probe.caches[anc.0 as usize]
+        .clear_final(&mut probe.cache_overflow[anc.0 as usize], &mut probe.cache_overflows);
+    assert!(!probe.has_cached_layout(anc));
+
+    // Updating `abs` empties `anc` via `clear_final`, so `anc` must not propagate `OOF_ONLY_DIRTY`
+    // and `gp` must clear fully (leaving no stale ComputeSize behind an `AlreadyEmpty` barrier).
+    let (root, gp, anc, _, abs) = sync_tree(&mut st, 20.0, 25.0);
+    assert!(!st.has_cached_layout(anc));
+    assert!(!st.has_cached_layout(gp));
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+
+    let mut fresh = LayoutStore::new();
+    let (fr, fg, fa, _, fabs) = sync_tree(&mut fresh, 20.0, 25.0);
+    fresh.compute_layout(fr, Size::MAX_CONTENT, zero_leaf);
+    assert!(st.layout(abs).bit_eq(&fresh.layout(fabs)));
+    assert!(st.layout(anc).bit_eq(&fresh.layout(fa)));
+    assert!(st.layout(gp).bit_eq(&fresh.layout(fg)));
+}

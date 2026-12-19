@@ -370,7 +370,11 @@ impl LayoutStore {
                     }
                 }
                 let stayed_oof = first_visit && old_pos == new_pos && new_pos.is_out_of_flow();
-                let oof_only = dirty && (oof_only_children || stayed_oof);
+                // Do not propagate `OOF_ONLY_DIRTY` past a node that `clear_final` left empty
+                // (no retained `ComputeSize` entries): ancestors must clear fully so a later
+                // `mark_dirty_and_ancestors` cannot stop early on `ClearState::AlreadyEmpty`.
+                let kept_measure_cache = oof_only_children && !self.caches[idx].is_empty();
+                let oof_only = dirty && (kept_measure_cache || stayed_oof);
                 (dirty, was_commit_dirty || (dirty && track_grids), false, oof_only)
             }
             ReconcileMode::Parked(warm) => {

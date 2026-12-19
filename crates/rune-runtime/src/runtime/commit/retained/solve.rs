@@ -76,13 +76,18 @@ fn interior_subtree_flags(
         }
         if !has_height_dep {
             let (sz, mn, mx, ins, gap) = (st.size(), st.min_size(), st.max_size(), st.inset(), st.gap());
-            has_height_dep = sz.height.into_raw().is_percent()
-                || mn.height.into_raw().is_percent()
-                || mx.height.into_raw().is_percent()
-                || st.flex_basis().into_raw().is_percent()
-                || gap.height.into_raw().is_percent()
-                || ins.top.into_raw().is_percent()
-                || ins.bottom.into_raw().is_percent()
+            let size_dep = |raw: CompactLength| {
+                raw.uses_percentage()
+                    || raw.is_stretch()
+                    || raw.tag() == CompactLength::FIT_CONTENT_KEYWORD_TAG
+            };
+            has_height_dep = size_dep(sz.height.into_raw())
+                || size_dep(mn.height.into_raw())
+                || size_dep(mx.height.into_raw())
+                || size_dep(st.flex_basis().into_raw())
+                || gap.height.into_raw().uses_percentage()
+                || ins.top.into_raw().uses_percentage()
+                || ins.bottom.into_raw().uses_percentage()
                 || st.aspect_ratio().is_some();
         }
     }
