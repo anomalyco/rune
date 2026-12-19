@@ -283,6 +283,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     }
     let release_value = {
         let _present = StageGuard::enter(FrameStage::Present);
+        let _present_wd = crate::watchdog::enter_present();
         pre_present();
         seam.present_shared(drag, target, size, ready_value, is_begin)?
     };

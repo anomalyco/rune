@@ -234,6 +234,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
     #[doc(hidden)] pub on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
     #[doc(hidden)] pub observability: crate::frame::stage::WindowObservability,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub stall_watchdog: Option<std::time::Duration>,
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub ambient_period: Option<std::time::Duration>,
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
@@ -410,6 +412,7 @@ impl<S: 'static> App<S> {
             on_frame_presented: None,
             on_frame_drawn: None,
             observability: crate::frame::stage::WindowObservability::default(),
+            stall_watchdog: None,
             ambient_period: None,
             unfocused_period: None,
             layout_seed: None,

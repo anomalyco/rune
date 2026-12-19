@@ -404,6 +404,7 @@ mod live {
             let upload = plan.upload_plan(size, cpu.frames.stride());
             let put = Put::from_plan(upload, state.owed);
             let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
+            let _present_wd = crate::watchdog::enter_present();
             let sent = native.native_views.present_cpu(win_ref, nv_draws, nv_scale, || {
                 native.materials.present(mat_draws, mat_scale, || cpu.frames.present(put))
             });

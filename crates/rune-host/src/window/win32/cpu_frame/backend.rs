@@ -430,6 +430,7 @@ impl CpuFrameBackend for Win32CpuFrame {
         };
         let _present =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
+        let _present_wd = crate::watchdog::enter_present();
         if cpu.presenter.collect_completed() {
             cpu.backing_lost = true;
         }

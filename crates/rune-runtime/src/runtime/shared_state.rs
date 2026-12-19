@@ -151,6 +151,7 @@ pub(crate) fn update_app_unscoped_dyn<S: 'static>(
     f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
     ordered: bool,
 ) -> (bool, Option<NonZeroU64>) {
+    let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Update);
     let (mut one, stall) = core.begin_update(app);
     if core.panic_recovery_enabled() {
         let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
