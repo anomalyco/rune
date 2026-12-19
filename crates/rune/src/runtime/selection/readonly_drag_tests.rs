@@ -862,3 +862,68 @@ fn pointer_release_lost_cancels_pending_and_active_text_drag_without_dropping() 
     assert_eq!(rt.state.dst.text, "target box");
     assert_eq!(rt.state.dst_changes, 0);
 }
+
+#[test]
+fn bounded_copy_extraction_caps_single_piece_and_stops_when_full() {
+    use crate::el::TextSpec;
+    use crate::runtime::selectable::copy_slice_aligned_capped;
+
+    let cap = 4096usize;
+    let body = format!("{}{}", "a".repeat(cap - 1), "🦀");
+    let big = format!("{body}{}", "z".repeat(65_536));
+    let spec = TextSpec::new(big.into());
+    let (out, truncated) = spec.copy_slice_capped(0, spec.content.len() as u32, cap).unwrap();
+    assert!(truncated);
+    assert_eq!(out.len(), cap - 1);
+    assert!(out.capacity() <= cap);
+    assert!(out.bytes().all(|b| b == b'a'));
+
+    let mut cut_spec = TextSpec::new(format!("skip{body}{}", "z".repeat(65_536)).into());
+    cut_spec.cold.uncopied = vec![(0, 4)];
+    let (cut_out, cut_trunc) = cut_spec.copy_slice_capped(0, cut_spec.content.len() as u32, cap).unwrap();
+    assert!(cut_trunc);
+    assert_eq!(cut_out.len(), cap - 1);
+    assert!(cut_out.capacity() <= cap);
+    assert!(cut_out.bytes().all(|b| b == b'a'));
+
+    let mut unaligned = TextSpec::new(format!("é{}🦀{}", "b".repeat(127), "z".repeat(1024)).into());
+    unaligned.cold.uncopied = vec![(0, 1)];
+    let (ua_out, ua_trunc) = copy_slice_aligned_capped(&unaligned, 0, unaligned.content.len(), 128).unwrap();
+    assert!(ua_trunc);
+    assert_eq!(ua_out.len(), 127);
+    assert!(ua_out.capacity() <= 128);
+    assert!(ua_out.bytes().all(|b| b == b'b'));
+
+    let rt = runtime();
+    let idx = |key: &str| rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let (g1, g2) = (idx("g1"), idx("g2"));
+    assert_eq!(rt.core().join_mounted_ranges(&[(g1, 0, 10)], 10, |_, _, _| {}), ("Alpha beta".into(), false));
+
+    let mut seen = 0usize;
+    let exact_full = rt.core().join_mounted_ranges(&[(g1, 0, 10), (g2, 0, 11)], 10, |_, _, _| seen += 1);
+    assert_eq!((exact_full.0.as_str(), exact_full.1, seen), ("Alpha beta", true, 1));
+
+    seen = 0;
+    let zero_cap = rt.core().join_mounted_ranges(&[(g1, 0, 10), (g2, 0, 11)], 0, |_, _, _| seen += 1);
+    assert_eq!((zero_cap.0.as_str(), zero_cap.1, seen), ("", true, 0));
+
+    let mut u_rt = Runtime::new(
+        (),
+        |_: &(), _| {
+            col()
+                .size(200.0, 60.0)
+                .selection_group(true)
+                .child(text("ab🦀").key("u1").font(style()).selectable(true).size(160.0, 22.0))
+                .child(text("z").key("u2").font(style()).selectable(true).size(160.0, 22.0))
+        },
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    u_rt.frame(0.0);
+    let uidx = |key: &str| u_rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let (u1, u2) = (uidx("u1"), uidx("u2"));
+    seen = 0;
+    let utf8_stop = u_rt.core().join_mounted_ranges(&[(u1, 0, 6), (u2, 0, 1)], 3, |_, _, _| seen += 1);
+    assert_eq!((utf8_stop.0.as_str(), utf8_stop.1, seen), ("ab", true, 1));
+    assert_eq!(u_rt.core().join_mounted_ranges(&[(u1, 2, 6)], 1, |_, _, _| {}), (String::new(), true));
+}

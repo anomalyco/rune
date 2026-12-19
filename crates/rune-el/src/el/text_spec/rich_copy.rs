@@ -68,20 +68,25 @@ fn strip_inserted_offset(d: usize, inserted: &[(u32, u32)]) -> usize {
     d.saturating_sub(removed)
 }
 
-/// Serializes model byte range `range` of `rich` to plain text, substituting each wholly
-/// contained pre-evaluated pill payload and preserving display labels for partial or unmapped pills.
-fn serialize_rich_copy_plain(rich: &RichCopySpec, range: Range<usize>) -> String {
+/// Appends model byte range `range` of `rich` as plain text into `out` up to `max_bytes` total
+/// bytes on a UTF-8 character boundary, substituting each wholly contained pre-evaluated pill
+/// payload. Returns `true` when output was truncated.
+fn push_rich_copy_plain_capped(
+    out: &mut String,
+    rich: &RichCopySpec,
+    range: Range<usize>,
+    max_bytes: usize,
+) -> bool {
     let text = rich.edit.text.as_str();
     let len = text.len();
     let a = text.floor_char_boundary(range.start.min(len));
     let b = text.floor_char_boundary(range.end.min(len));
     if b <= a {
-        return String::new();
+        return false;
     }
     if rich.pill_replacements.is_empty() {
-        return text[a..b].to_owned();
+        return super::ranges::push_str_capped(out, &text[a..b], max_bytes);
     }
-    let mut out = String::with_capacity(b - a);
     let mut at = a;
     for (pa, pb, rep) in &rich.pill_replacements {
         let (pa, pb) = (*pa, *pb);
@@ -94,14 +99,14 @@ fn serialize_rich_copy_plain(rich: &RichCopySpec, range: Range<usize>) -> String
         if pa < at || pb > b {
             continue;
         }
-        out.push_str(&text[at..pa]);
-        out.push_str(rep);
+        if super::ranges::push_str_capped(out, &text[at..pa], max_bytes)
+            || super::ranges::push_str_capped(out, rep, max_bytes)
+        {
+            return true;
+        }
         at = pb;
     }
-    if at < b {
-        out.push_str(&text[at..b]);
-    }
-    out
+    at < b && super::ranges::push_str_capped(out, &text[at..b], max_bytes)
 }
 
 /// Resolves pre-case byte bounds `(pa, pb)` and the matching `uncopied` table for `start..end`.
@@ -173,6 +178,15 @@ impl TextSpec {
     /// `El::uncopied` bytes while preserving isolate-mark alignment, `DisplayMap` transforms, and
     /// pre-evaluated pill copy payloads.
     #[doc(hidden)] pub fn copy_edit_plain(&self, start: usize, end: usize) -> Option<String> {
+        self.copy_edit_plain_capped(start, end, usize::MAX).map(|(s, _)| s)
+    }
+
+    pub(super) fn copy_edit_plain_capped(
+        &self,
+        start: usize,
+        end: usize,
+        max_bytes: usize,
+    ) -> Option<(String, bool)> {
         if self.redacted {
             return None;
         }
@@ -182,23 +196,20 @@ impl TextSpec {
         let db = strip_inserted_offset(pb, &rich.isolate_marks);
         let segs = display_segments_excluding_authored(da, db, uncopied, &rich.isolate_marks);
         if segs.is_empty() {
-            return Some(String::new());
+            return Some((String::new(), false));
         }
         let dm = rich.edit.display_map_cow();
-        if segs.len() == 1 {
-            let ma = dm.display_to_model_start(segs[0].start);
-            let mb = dm.display_to_model(segs[0].end).max(ma);
-            return Some(serialize_rich_copy_plain(rich, ma..mb));
-        }
-        let mut out = String::with_capacity(db.saturating_sub(da));
+        let mut out = String::with_capacity(db.saturating_sub(da).min(max_bytes));
         let mut prev_mb = 0usize;
         for seg in segs {
             let ma = dm.display_to_model_start(seg.start).max(prev_mb);
             let mb = dm.display_to_model(seg.end).max(ma);
             prev_mb = mb;
-            out.push_str(&serialize_rich_copy_plain(rich, ma..mb));
+            if push_rich_copy_plain_capped(&mut out, rich, ma..mb, max_bytes) {
+                return Some((out, true));
+            }
         }
-        Some(out)
+        Some((out, false))
     }
 
     /// Maps display byte range `start..end` onto a single contiguous model byte range of

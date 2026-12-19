@@ -111,14 +111,20 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
 /// Like [`TextSpec::copy_slice`], widening any unaligned [`El::uncopied`] span with
 /// [`uncopied_char_span`] so copied text stays consistent with [`trim_uncopied_in`].
 #[doc(hidden)] pub fn copy_slice_aligned(spec: &TextSpec, start: usize, end: usize) -> Option<String> {
+    copy_slice_aligned_capped(spec, start, end, usize::MAX).map(|(s, _)| s)
+}
+
+/// Like [`copy_slice_aligned`], stopping at `max_bytes` UTF-8 bytes on a character boundary
+/// without materializing the full slice first. Returns `(text, truncated)`.
+#[doc(hidden)] pub fn copy_slice_aligned_capped(spec: &TextSpec, start: usize, end: usize, max_bytes: usize) -> Option<(String, bool)> {
     if spec.redacted { return None; }
-    if end <= start { return Some(String::new()); }
+    if end <= start { return Some((String::new(), false)); }
     let raw = spec.content_str();
     let uncopied = &spec.cold.uncopied;
     if !uncopied.iter().any(|&(s, e)| {
         s < e && (!raw.is_char_boundary(s as usize) || !raw.is_char_boundary(e as usize))
     }) {
-        return spec.copy_slice(start as u32, end as u32);
+        return spec.copy_slice_capped(start as u32, end as u32, max_bytes);
     }
     let mut cuts: Vec<(usize, usize)> = uncopied
         .iter()
@@ -126,15 +132,20 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
         .filter(|&(s, e)| e > start && s < end)
         .collect();
     rune_core::sort::small_sort_unstable_by(&mut cuts, |a, b| a.0 < b.0);
-    let mut out = String::with_capacity((end - start).min(raw.len()));
+    let push = |out: &mut String, a: usize, b: usize| -> Option<bool> {
+        let (seg, cut) = spec.copy_slice_capped(a as u32, b as u32, max_bytes.saturating_sub(out.len()))?;
+        if out.is_empty() { *out = seg; } else { out.push_str(&seg); }
+        Some(cut)
+    };
+    let mut out = String::new();
     let mut at = start;
     for (s, e) in cuts {
         if e <= at { continue; }
-        if s > at { out.push_str(&spec.copy_slice(at as u32, s as u32)?); }
+        if s > at && push(&mut out, at, s)? { return Some((out, true)); }
         at = e.min(end);
     }
-    if at < end { out.push_str(&spec.copy_slice(at as u32, end as u32)?); }
-    Some(out)
+    let cut = at < end && push(&mut out, at, end)?;
+    Some((out, cut))
 }
 
 /// Node `i`'s selected bytes among `ranges` (from `selection_ranges`).
@@ -406,18 +417,20 @@ impl RuntimeCore {
         let mut rk = 0usize;
         let mut capped = false;
         for j in first_i..=last_i {
+            let remaining = max_bytes.saturating_sub(out.text().len());
             if ranges.get(rk).is_some_and(|r| r.0 == j) {
                 let (_, a, b) = ranges[rk];
                 rk += 1;
                 let Some(spec) = self.tree.nodes[j].text() else { continue };
-                let Some(piece) = copy_slice_aligned(spec, a, b) else { continue };
-                capped = out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, j)), max_bytes);
+                let Some((piece, piece_capped)) = copy_slice_aligned_capped(spec, a, b, remaining) else { continue };
+                if piece.is_empty() && piece_capped { capped = true; break; }
+                capped = out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, j)), max_bytes) || piece_capped;
                 on_piece(j, a..b, &piece);
                 prev = Some(j);
                 if capped {
                     break;
                 }
-            } else if g.is_some_and(|g| self.member(j, g)) && self.content_of(j).is_empty() {
+            } else if remaining > 0 && g.is_some_and(|g| self.member(j, g)) && self.content_of(j).is_empty() {
                 let Some(spec) = self.tree.nodes[j].text() else { continue };
                 out.push_empty(spec, prev.is_some_and(|p| self.beside(p, j)));
                 prev = Some(j);
