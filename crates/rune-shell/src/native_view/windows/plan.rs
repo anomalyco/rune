@@ -202,7 +202,7 @@ fn edge_rounded_rect(r: [f32; 4]) -> PhysicalRect {
         if e <= 0 {
             return false;
         }
-        let rad = e.div_ceil(2);
+        let rad = (e as u32).div_ceil(2) as i32;
         let (x0, x1) = if is_left { (cx, cx.saturating_add(rad)) } else { (cx.saturating_sub(rad), cx) };
         let (y0, y1) = if is_top { (cy, cy.saturating_add(rad)) } else { (cy.saturating_sub(rad), cy) };
         x0 < cw && x1 > 0 && y0 < ch && y1 > 0

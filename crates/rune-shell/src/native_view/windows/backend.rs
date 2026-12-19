@@ -56,7 +56,7 @@ unsafe fn apply_rounded_clip_to_rgn(
         if ellipse <= 0 {
             continue;
         }
-        let rad = ellipse.div_ceil(2);
+        let rad = (ellipse as u32).div_ceil(2) as i32;
         let (bx0, bx1, ox0, ox1) = if is_left {
             (cx, cx.saturating_add(rad), cx, cx.saturating_add(ellipse))
         } else {

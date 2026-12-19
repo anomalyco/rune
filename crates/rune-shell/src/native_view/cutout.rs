@@ -328,7 +328,7 @@ impl ClipMask {
     let top_end = ry.saturating_add(top_rows).clamp(y_start, y_end);
     let bot_start = ry1.saturating_sub(bot_rows).clamp(top_end, y_end);
     let corner_rows = (top_end - y_start).saturating_add(y_end - bot_start);
-    let step = if corner_rows > 256 { corner_rows.div_ceil(256) } else { 1 };
+    let step = if corner_rows > 256 { (corner_rows as u32).div_ceil(256) as i32 } else { 1 };
     let mut out: Vec<[i32; 4]> = Vec::with_capacity(((corner_rows / step) as usize) + 3);
     let push_band = |out: &mut Vec<[i32; 4]>, x0: i32, y0: i32, x1: i32, y1: i32| {
         if x1 <= x0 || y1 <= y0 {
