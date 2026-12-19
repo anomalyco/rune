@@ -29,10 +29,15 @@ const BITMAP_INFO_RGBAF32_PREMUL: u32 =
     1 | (1 << 8) | if cfg!(target_endian = "big") { 4 << 12 } else { 2 << 12 };
 /// `kCGBlendModeCopy` from `CoreGraphics/CGContext.h`.
 const K_CG_BLEND_MODE_COPY: i32 = 17;
-/// `CGImageAlphaInfo` opaque variants from `CoreGraphics/CGImage.h`.
+/// `CGImageAlphaInfo` and `CGBitmapInfo` constants from `CoreGraphics/CGImage.h`.
 const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
+const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+const K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST: u32 = 2;
+const K_CG_IMAGE_ALPHA_LAST: u32 = 3;
+const K_CG_IMAGE_ALPHA_FIRST: u32 = 4;
 const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
 const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
+const K_CG_BITMAP_ALPHA_INFO_MASK: u32 = 0x1f;
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
@@ -71,8 +76,29 @@ unsafe extern "C" {
 
     fn CGImageGetWidth(image: *const c_void) -> usize;
     fn CGImageGetHeight(image: *const c_void) -> usize;
+    fn CGImageGetBitsPerComponent(image: *const c_void) -> usize;
+    fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
+    fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
     fn CGImageGetColorSpace(image: *const c_void) -> *const c_void;
     fn CGImageGetAlphaInfo(image: *const c_void) -> u32;
+    fn CGImageGetBitmapInfo(image: *const c_void) -> u32;
+    fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+    fn CGImageGetDecode(image: *const c_void) -> *const CGFloat;
+    fn CGImageGetShouldInterpolate(image: *const c_void) -> bool;
+    fn CGImageGetRenderingIntent(image: *const c_void) -> i32;
+    fn CGImageCreate(
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bits_per_pixel: usize,
+        bytes_per_row: usize,
+        space: *const c_void,
+        bitmap_info: u32,
+        provider: *const c_void,
+        decode: *const CGFloat,
+        should_interpolate: bool,
+        intent: i32,
+    ) -> *const c_void;
     fn CGImageCreateCopyWithColorSpace(image: *const c_void, space: *const c_void)
     -> *const c_void;
     fn CGImageRelease(image: *const c_void);
@@ -254,18 +280,36 @@ fn cf_u32(dict: &CFDictionary, key: *const CFString) -> Option<u32> {
     u32::try_from(num.to_i64()?).ok()
 }
 
+fn open_image_source(bytes: &[u8]) -> Result<(CfOwned, usize), ImageError> {
+    let data = CFData::from_bytes(bytes);
+    // SAFETY: `data` is a live `CFData`; `CGImageSourceCreateWithData` retains it internally and
+    // returns NULL or a `+1` retained `CGImageSourceRef`.
+    let source =
+        CfOwned::from_raw(unsafe { CGImageSourceCreateWithData(data.as_ptr(), ptr::null()) })
+            .ok_or_else(|| invalid("ImageIO failed to open AVIF image"))?;
+    // SAFETY: `source` is a live `CGImageSourceRef`.
+    let count = unsafe { CGImageSourceGetCount(source.as_ptr()) };
+    Ok((source, count))
+}
+
 /// Decodes an AVIF still via `ImageIO` into straight-alpha RGBA8 under `limits`.
 ///
 /// `CGImageSourceCreateImageAtIndex` returns raw un-oriented coded pixels, so
 /// `orientation_applied` is always `false` and the caller applies `irot`/`imir` in `ipma` order.
-/// When `retag_raw_rgb` is `true` (embedded ICC, preserved sRGB-transfer Display P3/BT.2020, or
-/// an explicit `transform` for PQ/HLG/linear/BT.709), 3-component RGB images are re-tagged as
-/// sRGB so ColorSync leaves raw code values intact. When `transform` is `Some`, samples are drawn
-/// into a 32-bit float RGBA context (when within `limits.max_alloc()`), unpremultiplied in float,
-/// and passed through the shared `ColorTransform` before 8-bit quantization.
+/// When `premultiplied_alpha` is `true` and `ImageIO` reports zero images because `CoreMedia`'s
+/// `IFF_Parsing` rejects the standard MIAF §7.3.5.2 `auxl` + `prem` pair as a cyclic reference,
+/// this strips `prem` into an adjacent `free` box (preserving all `iloc`/`mdat` offsets) and
+/// re-tags the decoded straight-alpha `CGImage` as premultiplied before drawing so
+/// `CoreGraphics` does not double-premultiply RGB. When `retag_raw_rgb` is `true` (embedded ICC,
+/// preserved sRGB-transfer Display P3/BT.2020, or an explicit `transform` for
+/// PQ/HLG/linear/BT.709), 3-component RGB images are re-tagged as sRGB so ColorSync leaves raw
+/// code values intact. When `transform` is `Some`, samples are drawn into a 32-bit float RGBA
+/// context (when within `limits.max_alloc()`), unpremultiplied in float, and passed through the
+/// shared `ColorTransform` before 8-bit quantization.
 pub(super) fn decode_avif(
     bytes: &[u8],
     limits: ImageLimits,
+    premultiplied_alpha: bool,
     retag_raw_rgb: bool,
     transform: Option<ColorTransform>,
 ) -> Result<DecodedAvif, ImageError> {
@@ -281,14 +325,18 @@ pub(super) fn decode_avif(
         ));
     }
 
-    let data = CFData::from_bytes(bytes);
-    // SAFETY: `data` is a live `CFData`; `CGImageSourceCreateWithData` retains it internally and
-    // returns NULL or a `+1` retained `CGImageSourceRef`.
-    let source =
-        CfOwned::from_raw(unsafe { CGImageSourceCreateWithData(data.as_ptr(), ptr::null()) })
-            .ok_or_else(|| invalid("ImageIO failed to open AVIF image"))?;
-    // SAFETY: `source` is a live `CGImageSourceRef`.
-    let count = unsafe { CGImageSourceGetCount(source.as_ptr()) };
+    let (mut source, mut count) = open_image_source(bytes)?;
+    let mut stripped_prem = false;
+    if count == 0
+        && premultiplied_alpha
+        && let Some(stripped) = strip_prem_iref(bytes)
+        && let Ok((retry_source, retry_count)) = open_image_source(&stripped)
+        && retry_count > 0
+    {
+        source = retry_source;
+        count = retry_count;
+        stripped_prem = true;
+    }
     if count == 0 {
         return Err(invalid("AVIF contains no images"));
     }
@@ -355,6 +403,11 @@ pub(super) fn decode_avif(
     };
     let (width, height, byte_len) = checked_rgba_bytes_with(w, h, limits)?;
     let bytes_per_row = (width as usize).checked_mul(4).ok_or_else(too_large)?;
+    let cg_image = if stripped_prem {
+        retag_premultiplied_alpha(cg_image, w, h)?
+    } else {
+        cg_image
+    };
 
     let color_space =
         CgColorSpace::srgb().ok_or_else(|| invalid("CoreGraphics sRGB color space unavailable"))?;
@@ -511,4 +564,153 @@ fn try_draw_transformed_f32(
         };
     }
     Some(pixels)
+}
+
+/// Re-wraps a straight-alpha `CGImage` decoded from a `prem`-stripped AVIF as premultiplied alpha
+/// (sharing its `CGDataProvider` without copying pixels) so drawing into a premultiplied bitmap
+/// context preserves the already-premultiplied RGB samples.
+fn retag_premultiplied_alpha(image: CgImage, w: usize, h: usize) -> Result<CgImage, ImageError> {
+    let raw = image.as_ptr();
+    // SAFETY: `image` is a live `CGImageRef`.
+    let new_alpha = match unsafe { CGImageGetAlphaInfo(raw) } {
+        K_CG_IMAGE_ALPHA_LAST => K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+        K_CG_IMAGE_ALPHA_FIRST => K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST,
+        _ => return Ok(image),
+    };
+    // SAFETY: `image` is a live `CGImageRef`; getters return scalars or borrowed (`+0`) pointers
+    // owned by `image`, which stays alive across `CGImageCreate`. `CGImageCreate` retains `space`
+    // and `provider`, copies `decode` when non-null, and returns NULL or a `+1` retained
+    // `CGImageRef` over the same validated pixel layout.
+    let rewrapped = unsafe {
+        let space = CGImageGetColorSpace(raw);
+        let provider = CGImageGetDataProvider(raw);
+        if space.is_null() || provider.is_null() {
+            ptr::null()
+        } else {
+            let bitmap_info =
+                (CGImageGetBitmapInfo(raw) & !K_CG_BITMAP_ALPHA_INFO_MASK) | new_alpha;
+            CGImageCreate(
+                w,
+                h,
+                CGImageGetBitsPerComponent(raw),
+                CGImageGetBitsPerPixel(raw),
+                CGImageGetBytesPerRow(raw),
+                space,
+                bitmap_info,
+                provider,
+                CGImageGetDecode(raw),
+                CGImageGetShouldInterpolate(raw),
+                CGImageGetRenderingIntent(raw),
+            )
+        }
+    };
+    CgImage::from_raw(rewrapped)
+        .ok_or_else(|| invalid("CoreGraphics failed to re-tag premultiplied AVIF alpha"))
+}
+
+fn read_box_header(bytes: &[u8], pos: usize, limit: usize) -> Option<(usize, usize, [u8; 4])> {
+    let head_end = pos.checked_add(8)?;
+    if head_end > limit {
+        return None;
+    }
+    let size32 = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?);
+    let kind: [u8; 4] = bytes[pos + 4..head_end].try_into().ok()?;
+    let (hdr, end) = match size32 {
+        0 => (8, limit),
+        1 => {
+            let large_end = pos.checked_add(16)?;
+            if large_end > limit {
+                return None;
+            }
+            let size = usize::try_from(u64::from_be_bytes(
+                bytes[head_end..large_end].try_into().ok()?,
+            ))
+            .ok()?;
+            if size < 16 {
+                return None;
+            }
+            (16, pos.checked_add(size)?)
+        }
+        n => {
+            let size = usize::try_from(n).ok()?;
+            if size < 8 {
+                return None;
+            }
+            (8, pos.checked_add(size)?)
+        }
+    };
+    (end <= limit).then_some((hdr, end, kind))
+}
+
+/// Removes `prem` entries from the first `meta` box's `iref` and fills the reclaimed bytes right
+/// after `iref` with a `free` box of the exact same length so `meta`'s size and every `iloc` and
+/// `mdat` byte offset stay unchanged.
+fn strip_prem_iref(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let (meta_hdr, meta_end, kind) = read_box_header(bytes, pos, bytes.len())?;
+        if kind != *b"meta" {
+            pos = meta_end;
+            continue;
+        }
+        let mut cpos = pos.checked_add(meta_hdr)?.checked_add(4)?;
+        if cpos > meta_end {
+            return None;
+        }
+        while cpos < meta_end {
+            let (iref_hdr, iref_end, ckind) = read_box_header(bytes, cpos, meta_end)?;
+            if ckind != *b"iref" {
+                cpos = iref_end;
+                continue;
+            }
+            let body_start = cpos.checked_add(iref_hdr)?.checked_add(4)?;
+            if body_start > iref_end {
+                return None;
+            }
+            let mut kept = Vec::new();
+            let mut removed = 0usize;
+            let mut rpos = body_start;
+            while rpos < iref_end {
+                let (_, rend, rkind) = read_box_header(bytes, rpos, iref_end)?;
+                if rkind == *b"prem" {
+                    removed = removed.checked_add(rend - rpos)?;
+                } else {
+                    kept.push(rpos..rend);
+                }
+                rpos = rend;
+            }
+            if removed < 8 {
+                return None;
+            }
+            let new_iref_size = (iref_end - cpos).checked_sub(removed)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(bytes.len()).ok()?;
+            out.extend_from_slice(bytes);
+            if iref_hdr == 8 {
+                let sz32 = u32::try_from(new_iref_size).ok()?;
+                out[cpos..cpos + 4].copy_from_slice(&sz32.to_be_bytes());
+            } else {
+                out[cpos + 8..cpos + 16].copy_from_slice(&(new_iref_size as u64).to_be_bytes());
+            }
+            let mut wpos = body_start;
+            for range in kept {
+                let len = range.len();
+                out[wpos..wpos + len].copy_from_slice(&bytes[range]);
+                wpos += len;
+            }
+            if let Ok(rem32) = u32::try_from(removed) {
+                out[wpos..wpos + 4].copy_from_slice(&rem32.to_be_bytes());
+                out[wpos + 4..wpos + 8].copy_from_slice(b"free");
+                out[wpos + 8..iref_end].fill(0);
+            } else {
+                out[wpos..wpos + 4].copy_from_slice(&1u32.to_be_bytes());
+                out[wpos + 4..wpos + 8].copy_from_slice(b"free");
+                out[wpos + 8..wpos + 16].copy_from_slice(&(removed as u64).to_be_bytes());
+                out[wpos + 16..iref_end].fill(0);
+            }
+            return Some(out);
+        }
+        return None;
+    }
+    None
 }

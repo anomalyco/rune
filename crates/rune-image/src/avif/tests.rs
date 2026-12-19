@@ -138,7 +138,48 @@ fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
 /// An alpha item: its optional `ispe` and its bytes.
 type AlphaItem<'a> = Option<(Option<(u32, u32)>, &'a [u8])>;
 
-/// Builds a minimal ISO-BMFF AVIF container with optional `ispe` and optional alpha item.
+/// Derives a 4-byte `av1C` record from the first reduced still-picture sequence header OBU.
+fn av1c_for_obus(mut obus: &[u8]) -> [u8; 4] {
+    while let Some(&hdr) = obus.first() {
+        obus = &obus[1..];
+        if (hdr & 0x04) != 0 {
+            let Some(rest) = obus.get(1..) else { break };
+            obus = rest;
+        }
+        let size = if (hdr & 0x02) != 0 {
+            let (mut n, mut shift) = (0usize, 0u32);
+            loop {
+                let Some(&b) = obus.first() else { return [0x81, 0x00, 0x0c, 0x00] };
+                if shift >= 28 { return [0x81, 0x00, 0x0c, 0x00]; }
+                obus = &obus[1..];
+                n |= usize::from(b & 0x7f) << shift;
+                if (b & 0x80) == 0 { break n; }
+                shift += 7;
+            }
+        } else {
+            obus.len()
+        };
+        let Some(p) = obus.get(..size) else { break };
+        obus = &obus[size..];
+        if ((hdr >> 3) & 0x0f) == 1 && p.len() >= 2 && (p[0] & 0x08) != 0 {
+            let profile = p[0] >> 5;
+            let level = ((p[0] & 0x07) << 2) | (p[1] >> 6);
+            let read = |bit: usize| ((p.get(bit / 8).copied().unwrap_or(0) >> (7 - (bit % 8))) & 1) != 0;
+            let bits_n = |off: usize| (0..4).fold(0usize, |a, i| (a << 1) | usize::from(read(off + i))) + 1;
+            let off = 18 + bits_n(10) + bits_n(14) + 6;
+            let high_bd = read(off);
+            let twelve = profile == 2 && high_bd && read(off + 1);
+            let mono = profile != 1 && read(off + 1 + usize::from(profile == 2 && high_bd));
+            let (sx, sy) = if profile == 1 { (false, false) } else { (true, true) };
+            let b2 = (u8::from(high_bd) << 6) | (u8::from(twelve) << 5) | (u8::from(mono) << 4)
+                | (u8::from(sx) << 3) | (u8::from(sy) << 2);
+            return [0x81, (profile << 5) | level, b2, 0x00];
+        }
+    }
+    [0x81, 0x00, 0x0c, 0x00]
+}
+
+/// Builds a standards-compliant ISO-BMFF AVIF container with optional `ispe` and optional alpha item.
 fn build_avif(
     ispe: Option<(u32, u32)>,
     primary_av1: &[u8],
@@ -153,80 +194,51 @@ fn build_avif_with_prem(
     alpha: AlphaItem<'_>,
     premultiplied: bool,
 ) -> Vec<u8> {
-    let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avif");
+    let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avifmiaf");
+    let hdlr = full_box(b"hdlr", 0, 0, &[&0u32.to_be_bytes()[..], b"pict", &[0u8; 13]].concat());
     let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
-
-    let mut infe1 = Vec::new();
-    infe1.extend_from_slice(&1u16.to_be_bytes());
-    infe1.extend_from_slice(&0u16.to_be_bytes());
-    infe1.extend_from_slice(b"av01");
-    infe1.push(0);
-    let infe1 = full_box(b"infe", 2, 0, &infe1);
-
-    let mut iinf_body = Vec::new();
+    let infe = |id: u16| full_box(b"infe", 2, 0, &[&id.to_be_bytes()[..], &[0, 0], b"av01", &[0]].concat());
     let count: u16 = if alpha.is_some() { 2 } else { 1 };
-    iinf_body.extend_from_slice(&count.to_be_bytes());
-    iinf_body.extend_from_slice(&infe1);
-    if alpha.is_some() {
-        let mut infe2 = Vec::new();
-        infe2.extend_from_slice(&2u16.to_be_bytes());
-        infe2.extend_from_slice(&0u16.to_be_bytes());
-        infe2.extend_from_slice(b"av01");
-        infe2.push(0);
-        iinf_body.extend_from_slice(&full_box(b"infe", 2, 0, &infe2));
-    }
+    let mut iinf_body = [count.to_be_bytes().as_slice(), &infe(1)].concat();
+    if alpha.is_some() { iinf_body.extend_from_slice(&infe(2)); }
     let iinf = full_box(b"iinf", 0, 0, &iinf_body);
 
-    let mut ipco_body = Vec::new();
-    let mut assocs: Vec<(u16, u8)> = Vec::new();
-    let mut prop_idx = 0u8;
-    if let Some((w, h)) = ispe {
-        let mut d = Vec::new();
-        d.extend_from_slice(&w.to_be_bytes());
-        d.extend_from_slice(&h.to_be_bytes());
-        ipco_body.extend_from_slice(&full_box(b"ispe", 0, 0, &d));
+    let (mut ipco_body, mut p_assocs, mut a_assocs, mut prop_idx) = (Vec::new(), Vec::new(), Vec::new(), 0u8);
+    let mut add_prop = |prop: &[u8], assocs: &mut Vec<u8>, essential: bool| {
+        ipco_body.extend_from_slice(prop);
         prop_idx += 1;
-        assocs.push((1, prop_idx));
+        assocs.push(if essential { 0x80 | prop_idx } else { prop_idx });
+    };
+    let ispe_box = |(w, h): (u32, u32)| full_box(b"ispe", 0, 0, &[w.to_be_bytes(), h.to_be_bytes()].concat());
+    let pixi_box = |av1c: [u8; 4]| {
+        let bpc = if (av1c[2] & 0x20) != 0 { 12 } else if (av1c[2] & 0x40) != 0 { 10 } else { 8 };
+        if (av1c[2] & 0x10) != 0 { full_box(b"pixi", 0, 0, &[1, bpc]) } else { full_box(b"pixi", 0, 0, &[3, bpc, bpc, bpc]) }
+    };
+    let p_av1c = av1c_for_obus(primary_av1);
+    add_prop(&bmff_box(b"av1C", &p_av1c), &mut p_assocs, true);
+    if let Some(dim) = ispe { add_prop(&ispe_box(dim), &mut p_assocs, false); }
+    add_prop(&pixi_box(p_av1c), &mut p_assocs, false);
+    if let Some((alpha_ispe, alpha_av1)) = alpha {
+        let a_av1c = av1c_for_obus(alpha_av1);
+        add_prop(&bmff_box(b"av1C", &a_av1c), &mut a_assocs, true);
+        if let Some(dim) = alpha_ispe { add_prop(&ispe_box(dim), &mut a_assocs, false); }
+        add_prop(&pixi_box(a_av1c), &mut a_assocs, false);
+        add_prop(&full_box(b"auxC", 0, 0, &[ALPHA_AUX_URN, &[0]].concat()), &mut a_assocs, true);
     }
-    if let Some((alpha_ispe, _)) = alpha {
-        let mut auxc = ALPHA_AUX_URN.to_vec();
-        auxc.push(0);
-        ipco_body.extend_from_slice(&full_box(b"auxC", 0, 0, &auxc));
-        prop_idx += 1;
-        assocs.push((2, prop_idx));
-        if let Some((w, h)) = alpha_ispe {
-            let mut d = Vec::new();
-            d.extend_from_slice(&w.to_be_bytes());
-            d.extend_from_slice(&h.to_be_bytes());
-            ipco_body.extend_from_slice(&full_box(b"ispe", 0, 0, &d));
-            prop_idx += 1;
-            assocs.push((2, prop_idx));
-        }
+    let mut ipma_body = u32::from(count).to_be_bytes().to_vec();
+    for (id, assocs) in [(1u16, &p_assocs), (2u16, &a_assocs)].into_iter().take(usize::from(count)) {
+        ipma_body.extend_from_slice(&id.to_be_bytes());
+        ipma_body.push(assocs.len() as u8);
+        ipma_body.extend_from_slice(assocs);
     }
-    let mut ipma_body = Vec::new();
-    ipma_body.extend_from_slice(&(assocs.len() as u32).to_be_bytes());
-    for (item_id, idx) in assocs {
-        ipma_body.extend_from_slice(&item_id.to_be_bytes());
-        ipma_body.push(1);
-        ipma_body.push(idx);
-    }
-    let mut iprp_body = bmff_box(b"ipco", &ipco_body);
-    iprp_body.extend_from_slice(&full_box(b"ipma", 0, 0, &ipma_body));
-    let iprp = bmff_box(b"iprp", &iprp_body);
+    let iprp = bmff_box(b"iprp", &[bmff_box(b"ipco", &ipco_body), full_box(b"ipma", 0, 0, &ipma_body)].concat());
 
+    let iref_ref = |kind: &[u8; 4], from: u16, to: u16| {
+        bmff_box(kind, &[from.to_be_bytes(), 1u16.to_be_bytes(), to.to_be_bytes()].concat())
+    };
     let iref = if alpha.is_some() {
-        let mut auxl = Vec::new();
-        auxl.extend_from_slice(&2u16.to_be_bytes()); // from alpha item 2
-        auxl.extend_from_slice(&1u16.to_be_bytes()); // reference_count = 1
-        auxl.extend_from_slice(&1u16.to_be_bytes()); // to primary item 1
-        let mut iref_body = bmff_box(b"auxl", &auxl);
-        if premultiplied {
-            let mut prem = Vec::new();
-            prem.extend_from_slice(&1u16.to_be_bytes()); // from primary item 1
-            prem.extend_from_slice(&1u16.to_be_bytes()); // reference_count = 1
-            prem.extend_from_slice(&2u16.to_be_bytes()); // to alpha item 2
-            iref_body.extend_from_slice(&bmff_box(b"prem", &prem));
-        }
+        let mut iref_body = iref_ref(b"auxl", 2, 1);
+        if premultiplied { iref_body.extend_from_slice(&iref_ref(b"prem", 1, 2)); }
         full_box(b"iref", 0, 0, &iref_body)
     } else {
         Vec::new()
@@ -235,17 +247,8 @@ fn build_avif_with_prem(
     let build_iloc = |primary_offset: u32, alpha_offset: u32| {
         let mut d = vec![0x44, 0x00]; // offset_size=4, length_size=4, base_offset_size=0
         d.extend_from_slice(&count.to_be_bytes());
-        d.extend_from_slice(&1u16.to_be_bytes()); // item_id = 1
-        d.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index = 0
-        d.extend_from_slice(&1u16.to_be_bytes()); // extent_count = 1
-        d.extend_from_slice(&primary_offset.to_be_bytes());
-        d.extend_from_slice(&(primary_av1.len() as u32).to_be_bytes());
-        if let Some((_, alpha_av1)) = alpha {
-            d.extend_from_slice(&2u16.to_be_bytes());
-            d.extend_from_slice(&0u16.to_be_bytes());
-            d.extend_from_slice(&1u16.to_be_bytes());
-            d.extend_from_slice(&alpha_offset.to_be_bytes());
-            d.extend_from_slice(&(alpha_av1.len() as u32).to_be_bytes());
+        for (id, off, len) in [(1u16, primary_offset, primary_av1.len()), (2u16, alpha_offset, alpha.map_or(0, |(_, b)| b.len()))].into_iter().take(usize::from(count)) {
+            d.extend_from_slice(&[&id.to_be_bytes()[..], &[0, 0], &1u16.to_be_bytes(), &off.to_be_bytes(), &(len as u32).to_be_bytes()].concat());
         }
         full_box(b"iloc", 0, 0, &d)
     };
@@ -256,23 +259,11 @@ fn build_avif_with_prem(
 
     // Compute exact mdat payload offset using a placeholder iloc of the same length.
     let placeholder_iloc = build_iloc(0, 0);
-    let mut meta_body = Vec::new();
-    meta_body.extend_from_slice(&pitm);
-    meta_body.extend_from_slice(&iinf);
-    meta_body.extend_from_slice(&iprp);
-    meta_body.extend_from_slice(&iref);
-    meta_body.extend_from_slice(&placeholder_iloc);
+    let mut meta_body = [hdlr, pitm, iinf, iprp, iref, placeholder_iloc.clone()].concat();
     let mdat_payload_offset = (ftyp.len() + 12 + meta_body.len() + 8) as u32;
-
-    let iloc = build_iloc(mdat_payload_offset, mdat_payload_offset + primary_av1.len() as u32);
     meta_body.truncate(meta_body.len() - placeholder_iloc.len());
-    meta_body.extend_from_slice(&iloc);
-    let meta = full_box(b"meta", 0, 0, &meta_body);
-
-    let mut out = ftyp;
-    out.extend_from_slice(&meta);
-    out.extend_from_slice(&mdat);
-    out
+    meta_body.extend_from_slice(&build_iloc(mdat_payload_offset, mdat_payload_offset + primary_av1.len() as u32));
+    [ftyp, full_box(b"meta", 0, 0, &meta_body), mdat].concat()
 }
 
 #[test]
