@@ -8,6 +8,7 @@ mod color_filter;
 #[doc(hidden)] pub mod dot_cycle;
 mod image;
 mod interaction;
+mod layer_filter;
 mod lottie;
 mod motion;
 mod paint;
@@ -16,6 +17,7 @@ mod screen_scale;
 pub mod slot;
 
 pub use dot_cycle::{DotCycle, DotCycleDot};
+pub use rune_paint::LayerFilter;
 pub use lottie::{lottie, lottie_fit, lottie_static};
 pub use screen_scale::{ScaleMode, ScreenScale};
 #[doc(hidden)] pub use screen_scale::ScreenUnitOverride;

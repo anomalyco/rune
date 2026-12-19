@@ -9,6 +9,7 @@ pub mod cutout;
 pub mod descriptor;
 pub mod drop_shadow;
 pub mod encode;
+pub mod filter;
 pub mod hooks;
 pub mod mask;
 pub mod motion_blur;
@@ -51,6 +52,9 @@ pub struct Layers {
     pub pipelines: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     pub blend_pipelines: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     pub affine: Option<affine::AffinePipelines>,
+    pub filtered_affine: Option<filter::FilteredAffinePipelines>,
+    pub mip_sampler: Option<rune_gpu::Sampler>,
+    pub mipmap_gen: Option<std::sync::Mutex<rune_gpu::MipmapGenerator>>,
     pub mask: Option<mask::MaskPipelines>,
     pub cutout: Option<cutout::InlineCutoutPipelines>,
     pub inline_cutouts: Vec<cutout::InlineCutoutDraw>,
@@ -192,6 +196,7 @@ impl Layers {
 
     pub(crate) fn drop_effect_shader_modules_impl(&mut self) {
         if let Some(a) = &mut self.affine { a.drop_shader_module(); }
+        if let Some(f) = &mut self.filtered_affine { f.drop_shader_module(); }
         if let Some(m) = &mut self.mask { m.drop_shader_module(); }
         if let Some(c) = &mut self.cutout { c.drop_shader_module(); }
         if let Some(mb) = &mut self.motion_blur { mb.drop_shader_module(); }
@@ -299,16 +304,11 @@ impl Layers {
                         {
                             return false;
                         }
-                    } else if matches!(
+                    } else if l.uses_filtered_composite() || matches!(
                         l.turn,
                         Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
                     ) {
-                        if self
-                            .affine
-                            .as_ref()
-                            .and_then(|a| a.get(format, blend_mode))
-                            .is_none()
-                        {
+                        if filter::lookup_pipeline(self, format, blend_mode, l.uses_filtered_composite()).is_none() {
                             return false;
                         }
                     } else if !l.blend_mode.is_normal() {
@@ -387,8 +387,6 @@ impl Layers {
             })
         })
     }
-
-
 
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
     /// `El::cache` targets in `retained` and parked targets in `spare` still age out during
@@ -534,12 +532,11 @@ impl Layers {
         (t.glyphs.get(page).and_then(Option::as_ref), &t.base)
     }
 
-
-
     #[inline]
     pub(crate) fn clear_blend_and_affine(&mut self) {
         self.blend_pipelines.clear();
         self.affine = None;
+        self.filtered_affine = None;
     }
 
     #[cfg(feature = "media")]
@@ -683,6 +680,9 @@ impl Default for Layers {
             pipelines: Vec::new(),
             blend_pipelines: Vec::new(),
             affine: None,
+            filtered_affine: None,
+            mip_sampler: None,
+            mipmap_gen: None,
             mask: None,
             cutout: None,
             inline_cutouts: Vec::new(),
@@ -768,6 +768,9 @@ pub struct Target {
     pub encoded_error_gen: u64,
     pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,
     pub skip_render: bool,
+    pub mips_valid: std::sync::atomic::AtomicBool,
+    pub child_mip_degraded: std::sync::atomic::AtomicBool,
+    pub composite_mip0: Option<rune_gpu::BindGroup>,
     /// Test-only: the outline texture's height the base bind group was made against.
     #[cfg(any(test, feature = "test-hooks"))]
     pub outline_rows: u32,
@@ -779,9 +782,10 @@ impl Describe for Target {
         Held {
             size: [self.texture.width(), self.texture.height()],
             bytes: <Renderer as LayersFxExt>::target_bytes(self),
-            cache: self.cache,
+            cache: self.cache.filter(|_| filter::target_cache_ready(self)),
             last_used: self.last_used,
             content: self.content_size,
+            mipped: self.texture.mip_level_count() > 1,
         }
     }
 }
@@ -796,8 +800,8 @@ pub fn union(a: &mut [f32; 4], b: [f32; 4]) {
 
 impl LayersFxExt for crate::Renderer {
     fn target_bytes(t: &Target) -> u64 {
-        let mut bytes = u64::from(t.texture.width()) * u64::from(t.texture.height())
-            * u64::from(t.texture.format().block_copy_size(None).unwrap());
+        let bpp = u64::from(t.texture.format().block_copy_size(None).unwrap());
+        let mut bytes = crate::mip_chain_bytes(t.texture.width(), t.texture.height(), t.texture.mip_level_count(), 1, bpp);
         if let Some(shader) = &t.shader {
             bytes += shader.bytes();
         }
@@ -923,20 +927,30 @@ impl LayersPrivFxExt for crate::Renderer {
 
     /// A target of `size`, backed by a slot in the shared projection and quad buffer slabs.
     fn make_target(&mut self, device: &rune_gpu::Device, size: [u32; 2]) -> Target {
+        self.make_target_with_mips(device, size, false)
+    }
+
+    fn make_target_with_mips(&mut self, device: &rune_gpu::Device, size: [u32; 2], mips: bool) -> Target {
         let (width, height) = (size[0], size[1]);
+        let mip_level_count = if mips { crate::layer_mip_level_count(width, height) } else { 1 };
         let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("isolated group"), size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
+            mip_level_count, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
             format: self.layer_format(), usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         }));
-        let view = texture.create_view(&Default::default());
+        let view = if mip_level_count > 1 {
+            texture.create_view(&rune_gpu::TextureViewDescriptor { base_mip_level: 0, mip_level_count: Some(1), ..Default::default() })
+        } else {
+            texture.create_view(&Default::default())
+        };
         let fx = self.layers.fx.layers_or_init();
+        if mip_level_count > 1 && fx.mip_sampler.is_none() { fx.mip_sampler = Some(filter::create_mip_sampler(device)); }
         let slab_slot = fx.slabs.alloc_slot(device);
         let slab_gen = fx.slabs.generation();
         let proj_binding = fx.slabs.projection_binding(slab_slot.index());
         let base = bindings::base_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.stand_in, &self.image_sampler, proj_binding);
-        let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
+        let (composite, composite_mip0) = filter::composite_bind_groups(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, fx.mip_sampler.as_ref(), None);
         fx.allocations += 1;
         let identity = fx.allocations;
         crate::build_obs::emit_layer_target_allocated(size, texture.format(), false);
@@ -948,7 +962,7 @@ impl LayersPrivFxExt for crate::Renderer {
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
-            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false,
+            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false, mips_valid: std::sync::atomic::AtomicBool::new(false), child_mip_degraded: std::sync::atomic::AtomicBool::new(false), composite_mip0,
             #[cfg(any(test, feature = "test-hooks"))]
             outline_rows: self.uber.outlines().map_or(0, rune_gpu::Texture::height) }
     }
@@ -966,5 +980,6 @@ impl LayersPrivFxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersPrivFxExt {
     fn make_target(&mut self, p0: &rune_gpu::Device, p1: [u32; 2]) -> Target;
+    fn make_target_with_mips(&mut self, p0: &rune_gpu::Device, p1: [u32; 2], p2: bool) -> Target;
     fn layer_target(&self, p0: Option<usize>) -> Option<usize>;
 }

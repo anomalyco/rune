@@ -387,6 +387,7 @@ pub fn rebind_target(
     atlas: &rune_gpu::Texture,
     stand_in: &rune_gpu::Texture,
     image_sampler: &rune_gpu::Sampler,
+    mip_sampler: Option<&rune_gpu::Sampler>,
     slabs: &slab::LayerSlabs,
     t: &mut Target,
     generation: u64,
@@ -398,9 +399,11 @@ pub fn rebind_target(
     );
     // Rebuild `composite` against the current `atlas`/`outlines` so old texture views are
     // dropped immediately, and mark `composite_parent = Some((0, 0))` so parented composites rebind.
-    t.composite = Renderer::bind_group(
-        device, layout, globals, outlines, atlas, &t.texture, image_sampler, None,
+    let (composite, composite_mip0) = super::filter::composite_bind_groups(
+        device, layout, globals, outlines, atlas, &t.texture, image_sampler, mip_sampler, None,
     );
+    t.composite = composite;
+    t.composite_mip0 = composite_mip0;
     t.composite_parent = Some((0, 0));
     t.composite_globals_state = CompositeGlobalsState::Main;
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only

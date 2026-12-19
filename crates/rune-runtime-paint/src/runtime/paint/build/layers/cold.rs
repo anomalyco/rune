@@ -67,6 +67,8 @@ fn round_layer(
     #[doc(hidden)] pub shader_isolate: bool,
     #[doc(hidden)] pub blend_mode_isolate: bool,
     #[doc(hidden)] pub own_blend_mode: crate::render::BlendMode,
+    #[doc(hidden)] pub own_layer_filter: crate::render::LayerFilter,
+    #[doc(hidden)] pub own_layer_mips: bool,
     #[doc(hidden)] pub ds_absorbs_opacity: bool,
     #[doc(hidden)] pub open_cache: bool,
 }
@@ -572,6 +574,9 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         if a.blend_mode_isolate {
             marker = marker.with_blend_mode(a.own_blend_mode);
         }
+        if !a.own_layer_filter.is_linear() || a.own_layer_mips {
+            marker = marker.with_layer_filter(a.own_layer_filter).with_layer_mips(a.own_layer_mips);
+        }
         let keep_border_round_inside = !a.had_outer_round
             && a.p.blur == 0.0
             && !a.dissolve
@@ -648,6 +653,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 || a.additive_parent
                 || a.shader_isolate
                 || a.blend_mode_isolate
+                || !a.own_layer_filter.is_linear()
+                || a.own_layer_mips
                 || a.is_flight
                 || a.ds_absorbs_opacity,
         });
@@ -678,7 +685,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 h.write_u8(
                     u8::from(a.screen_units.non_scaling_strokes)
                         | (u8::from(a.screen_units.screen_text) << 1)
-                        | (u8::from(a.is_screen_box) << 2),
+                        | (u8::from(a.is_screen_box) << 2)
+                        | (u8::from(a.own_layer_mips) << 3),
                 );
                 if let Some(c) = pcold.press_to {
                     h.write_u8(1);
@@ -701,7 +709,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                     .get(idx)
                     .is_some_and(|inst| inst.params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
             });
-            let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur;
+            let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur && a.own_layer_filter.is_linear() && !a.own_layer_mips;
             let (scale, pass, frame) = if let Some(entry) = self.paint.node_caches.get().and_then(|m| m.get(&node_id)) {
                 let est_edges = [
                     (a.r[0] + entry.rel_bounds[0]).floor(),

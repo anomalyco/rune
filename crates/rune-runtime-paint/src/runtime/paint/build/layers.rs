@@ -315,6 +315,11 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         };
         let n = &self.tree.nodes[i];
         let own_blend_mode = n.vis.blend_mode();
+        let (iso_layer_filter, iso_layer_mips) = if turned_layer_idx.is_none() {
+            (n.vis.layer_filter(), n.vis.layer_mips())
+        } else {
+            (crate::render::LayerFilter::Linear, false)
+        };
         let outer_node_layer = (!skip_paint && paint_visible_alpha && !own_blend_mode.is_normal())
             .then(|| layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx))
             .flatten();
@@ -370,11 +375,16 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                     vp, paint_state_hash, glyph_count, screen_units, is_screen_box, has_screen_units,
                     had_outer_round, own_round, hit_clip, rounded_isolate, soft_fade_isolate,
                     text_fade_isolate, shader_isolate, blend_mode_isolate, own_blend_mode,
+                    own_layer_filter: iso_layer_filter, own_layer_mips: iso_layer_mips,
                     ds_absorbs_opacity, open_cache,
                 },
                 clip, fade, fade_origin, rounded, &mut layer_round, &mut in_cache, &mut skip_paint,
                 layers, active_cache,
             );
+        } else if !folded_turn && !skip_paint && (!iso_layer_filter.is_linear() || iso_layer_mips)
+            && let Some(outer_idx) = layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx)
+        {
+            self.instances[outer_idx] = self.instances[outer_idx].with_layer_filter(iso_layer_filter).with_layer_mips(iso_layer_mips);
         }
         let primitive_start = self.instances.len();
         let surface_start = self.surfaces.len();

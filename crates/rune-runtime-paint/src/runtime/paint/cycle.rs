@@ -255,7 +255,7 @@ fn node_takes_input(m: &Node) -> bool {
 fn node_blocks_cycle(m: &Node) -> bool {
     m.vis_flags.cache() || m.vis.effect.is_some() || m.vis.backdrop_blur > 0.0
         || m.material.is_some() || m.native_view.is_some() || m.vis.has_surface() || m.vis.web_image.is_some()
-        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal())
+        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal() || !c.layer_filter.is_linear() || c.layer_mips)
 }
 
 impl SavedInst {

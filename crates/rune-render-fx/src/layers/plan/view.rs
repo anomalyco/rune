@@ -10,6 +10,7 @@ pub enum Source {
     Retained(usize),
     Spare(usize),
     New([u32; 2]),
+    NewMipped([u32; 2]),
 }
 
 /// A target that can say what it is to the plan, without a device.
@@ -36,6 +37,7 @@ impl<T: Describe> Pools<'_, T> {
             Source::Retained(at) => self.retained[at].held(),
             Source::Spare(at) => self.spare[at].held(),
             Source::New(size) => Held::new(size, self.bpp),
+            Source::NewMipped(size) => Held::new_mipped(size, self.bpp),
         }
     }
 }

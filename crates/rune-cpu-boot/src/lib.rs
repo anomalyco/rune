@@ -511,7 +511,7 @@ impl<'a> Scene<'a> {
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM => NeedsGpu::LayerDropShadow,
                 // A general affine, perspective, or non-quarter turn needs the GPU's resampling.
-                Some(Kind::Layer) if i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) => NeedsGpu::TurnedLayer,
+                Some(Kind::Layer) if i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) || ((!i.layer_filter().is_linear() || i.layer_mips()) && (i.border[1] != 0.0 || i.params[3] == 1.0)) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
                 Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); return None; }
                 Some(Kind::BackdropBlur) if depth > 0 => NeedsGpu::BackdropBlur,

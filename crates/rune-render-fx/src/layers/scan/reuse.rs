@@ -21,6 +21,8 @@ impl Target {
     #[inline]
     pub fn invalidate_render_reuse(&mut self) {
         self.clear_uncached_render_reuse();
+        *self.mips_valid.get_mut() = false;
+        *self.child_mip_degraded.get_mut() = false;
         self.encode_sync.invalidate();
     }
 }
@@ -103,6 +105,8 @@ impl LayersScanReuseFxExt for crate::Renderer {
                     t.rendered_image_mask = image_mask;
                     t.encoded_lost_gen = ctx.lost_gen;
                     t.encoded_error_gen = ctx.error_gen;
+                    *t.mips_valid.get_mut() = false;
+                    *t.child_mip_degraded.get_mut() = false;
                     t.encode_sync.invalidate();
                 }
             }
@@ -162,6 +166,8 @@ impl LayersScanReuseFxExt for crate::Renderer {
                             t.skip_render = false;
                             t.encoded_lost_gen = ctx.lost_gen;
                             t.encoded_error_gen = ctx.error_gen;
+                            *t.mips_valid.get_mut() = false;
+                            *t.child_mip_degraded.get_mut() = false;
                             t.encode_sync.invalidate();
                         } else {
                             t.invalidate_render_reuse();
@@ -349,7 +355,8 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
         );
         let flags = NonZeroU8::new(
             0x80 | u8::from(l.blend == Blend::PlusLighter)
-                | LayerRenderSig::format_and_srgb_bits(self.layer_format(), self.srgb_blend),
+                | LayerRenderSig::format_and_srgb_bits(self.layer_format(), self.srgb_blend)
+                | (u8::from(l.mips) << 5),
         )
         .expect("0x80 sentinel is non-zero");
         Some((
@@ -403,6 +410,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
         unsubmitted_flush: bool,
     ) -> bool {
         t.encode_sync.is_confirmed()
+            && crate::layers::filter::target_cache_ready(t)
             && !unsubmitted_flush
             && !ctx.device_lost
             && t.encoded_lost_gen == ctx.lost_gen

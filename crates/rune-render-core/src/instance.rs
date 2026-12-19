@@ -26,6 +26,7 @@ pub use rune_paint::LAYER_AFFINE_PARAM;
 pub use rune_paint::LAYER_FADE_STOPS_PARAM;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use rune_paint::LAYER_PERSPECTIVE_PARAM;
+pub use rune_paint::LayerFilter;
 pub use rune_paint::LayerSpec;
 pub use rune_paint::LayerTransform;
 pub use rune_paint::NO_CLIP;
@@ -33,6 +34,7 @@ pub use rune_paint::NO_CLIP;
 pub use rune_paint::OpacityFields;
 pub use rune_paint::Points;
 pub use rune_paint::STOP_FADE_BIAS;
+pub use rune_paint::layer_mip_level_count;
 pub use rune_paint::affine_bounds;
 pub use rune_paint::effect_mark;
 pub use rune_paint::f16_bits_to_f32;

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use super::super::descriptor::{DescriptorCtx, DescriptorSlot, QUAD_BYTES, SCROLL_FADE_BLUR_UNIFORM_BYTES};
 use super::super::plan::{Disposition, Planned};
-use super::super::{LayersFxSlotExt as _, Target, slab};
+use super::super::{LayersFxSlotExt as _, Target, filter, slab};
 use super::{
     ChildCompositeSpec, ScrollFadeBlurPipelines, ScrollFadeBlurUniforms, ScrollFadeExemptRange,
     StripGeometry, StripLayout, strip_bucket, strip_sync_confirmed, trim_child_composites,
@@ -517,20 +517,20 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                     if let Some(tc) = fx.targets[child_idx].as_ref() {
                         let spec = ChildCompositeSpec::for_target(
                             tc, c.fade_stops, &self.globals, bindings, slab_gen, src_slot, src_proj,
-                            &self.image_sampler, &self.bind_layout,
+                            &self.image_sampler, fx.mip_sampler.as_ref(), &self.bind_layout,
                         );
                         if let Some(entry) = st.child_composites.iter_mut().find(|e| !e.used && e.key.matches(&spec)) {
                             entry.child_idx = child_idx;
                             entry.used = true;
                         } else {
-                            let bind_group = slab::bind_group(
+                            let (bind_group, bind_group_mip0) = filter::composite_bind_groups(
                                 device, &self.bind_layout, spec.globals, self.uber.outlines(),
-                                &self.atlas, &tc.texture, &self.image_sampler, src_proj,
+                                &self.atlas, &tc.texture, &self.image_sampler, fx.mip_sampler.as_ref(), src_proj,
                             );
                             #[cfg(any(test, feature = "test-hooks"))]
                             { child_bind_creates += 1; }
                             st.child_composites.push(ChildComposite {
-                                child_idx, key: ChildCompositeKey::from_spec(&spec), bind_group, used: true,
+                                child_idx, key: ChildCompositeKey::from_spec(&spec), bind_group, bind_group_mip0, used: true,
                             });
                         }
                     }
@@ -586,7 +586,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
             let outlines = self.uber.outlines();
             let (layout, main_globals, atlas, sampler) = (&self.bind_layout, &*self.globals, &self.atlas, &self.image_sampler);
             let layers = self.layers.fx.layers_mut().unwrap();
-            let (plan, slabs, targets) = (&layers.plan, &layers.slabs, &layers.targets);
+            let (plan, slabs, targets, mip_sampler) = (&layers.plan, &layers.slabs, &layers.targets, layers.mip_sampler.as_ref());
             let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
             for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
                 if st.composite_parent != parent_info
@@ -604,10 +604,10 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                     let Some(tc) = targets.get(entry.child_idx).and_then(Option::as_ref) else { return false };
                     let fade_stops = plan.get(entry.child_idx).and_then(|l| l.fade_stops);
                     let spec = ChildCompositeSpec::for_target(
-                        tc, fade_stops, main_globals, bindings, slab_gen, src_slot, src_proj, sampler, layout,
+                        tc, fade_stops, main_globals, bindings, slab_gen, src_slot, src_proj, sampler, mip_sampler, layout,
                     );
                     if !entry.key.matches(&spec) {
-                        entry.bind_group = slab::bind_group(device, layout, spec.globals, outlines, atlas, &tc.texture, sampler, src_proj);
+                        (entry.bind_group, entry.bind_group_mip0) = filter::composite_bind_groups(device, layout, spec.globals, outlines, atlas, &tc.texture, sampler, mip_sampler, src_proj);
                         entry.key = ChildCompositeKey::from_spec(&spec);
                         #[cfg(any(test, feature = "test-hooks"))]
                         { child_bind_creates += 1; }

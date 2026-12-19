@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 use super::bindings::PageBindings;
 use super::fx_ext::{
     LayersAffineFxExt as _, LayersBindingsRebindFxExt as _, LayersCutoutFxExt as _,
-    LayersDropShadowGpuFxExt as _, LayersEncodeFxExt as _, LayersFxExt as _, LayersMaskFxExt as _,
+    LayersDropShadowGpuFxExt as _, LayersEncodeFxExt as _, LayersFilterFxExt as _, LayersFxExt as _, LayersMaskFxExt as _,
     LayersMotionBlurGpuFxExt as _, LayersPrepareFxExt as _, LayersRestFxExt as _,
     LayersRestSpare2FxExt as _, LayersRestSpareFxExt as _, LayersScrollFadeBlurGpuFxExt as _,
 };
@@ -477,6 +477,9 @@ fn ensure_shader_layer_pipelines_impl(
     device: &rune_gpu::Device,
     plus_lighter: bool,
 ) {
+    if !renderer.ensure_filtered_layer_pipelines(device, plus_lighter) {
+        renderer.ensure_blend_mode_pipelines(device);
+    }
     renderer.ensure_affine_layer_pipelines(device, plus_lighter);
     renderer.ensure_mask_layer_pipelines(device, plus_lighter);
     renderer.ensure_motion_blur_layer_pipelines(device, plus_lighter);
@@ -492,6 +495,9 @@ fn ensure_shader_layer_formats_impl(
     if let Some(fx) = renderer.layers.fx.layers_mut() {
         if let Some(a) = &mut fx.affine {
             a.ensure_for_format(device, format);
+        }
+        if let Some(f) = &mut fx.filtered_affine {
+            f.ensure_for_format(device, format);
         }
         if let Some(m) = &mut fx.mask {
             m.ensure_for_format(device, format);
@@ -619,7 +625,9 @@ pub(crate) fn ensure_shader_layer_pipelines(
                     ) || l.mask.is_some()
                         || l.motion_blur.is_some()
                         || l.scroll_fade_blur.is_some()
-                        || l.drop_shadow.is_some())
+                        || l.drop_shadow.is_some()
+                        || !l.filter.is_linear()
+                        || l.mips)
             }),
             "shader-backed layer prepared without LAYER_SHADER_EFFECTS_HOOK registered"
         );
@@ -630,6 +638,8 @@ pub(crate) fn ensure_shader_layer_pipelines(
             l.scroll_fade_blur = None;
             l.drop_shadow = None;
             l.drop_shadow_reach = [0.0; 4];
+            l.filter = crate::LayerFilter::Linear;
+            l.mips = false;
         }
     }
 }

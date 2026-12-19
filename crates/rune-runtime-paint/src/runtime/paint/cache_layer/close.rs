@@ -59,6 +59,9 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         // Blur is baked into the target, unlike opacity and clipping on the composite.
         h.write_u32(instances[start].params[2].to_bits());
         h.write_u8(self.srgb_blend as u8 | (text.smoothing as u8) << 1);
+        if instances[start].layer_mips() {
+            h.write_u8(0xA5);
+        }
         h.write_u32(ac.cur_scale.to_bits());
         h.write_u32(ac.size[0].to_bits());
         h.write_u32(ac.size[1].to_bits());
@@ -83,6 +86,8 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         let is_additive = instances[start].layer_blend() == crate::render::Blend::PlusLighter;
         let tileable = ac.allow_tiled && layer_grow == 0.0 && !is_additive
             && instances[start].layer_blend_mode().is_normal()
+            && instances[start].layer_filter().is_linear()
+            && !instances[start].layer_mips()
             && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
         let fits_tiled = !fits_mono && tileable;
         if (!fits_mono && !fits_tiled) || text.atlas.missed() != ac.atlas_missed {
