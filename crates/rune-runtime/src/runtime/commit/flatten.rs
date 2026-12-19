@@ -110,7 +110,7 @@ fn enter_node<E: FlattenEl>(
         Err(done) => return NodeOutcome::Done(done),
     };
     let mut frozen_live_state: Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)> = None;
-    let (mut s, mut input) = el.new_scratch();
+    let (mut s, mut input) = el.new_scratch(header.in_secure);
     if let Some(sx) = parent_sx {
         apply_scroll_x_child(el.style_mut(&mut s), sx);
     }

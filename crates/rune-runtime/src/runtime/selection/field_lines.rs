@@ -188,7 +188,7 @@ impl RuntimeCore {
         spec: &crate::el::TextSpec,
         live: Option<&crate::edit::TextEdit>,
     ) -> (usize, crate::text::Affinity) {
-        let e = live.unwrap_or(&inp.edit);
+        let e = live.unwrap_or(&*inp.edit);
         let content = spec.display_str(Some(inp));
         let raw = if let Some(live) = live {
             if live.text == inp.edit.text && live.preedit() == inp.edit.preedit() {

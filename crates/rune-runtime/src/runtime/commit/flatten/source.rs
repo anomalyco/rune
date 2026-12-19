@@ -316,7 +316,7 @@ impl Place {
     type Children;
 
     fn as_el(&self) -> &El;
-    fn new_scratch(&mut self) -> (Self::Scratch, Option<Box<InputSpec>>);
+    fn new_scratch(&mut self, in_secure: bool) -> (Self::Scratch, Option<Box<InputSpec>>);
     fn style<'a>(&'a self, s: &'a Self::Scratch) -> &'a CompactStyle;
     fn style_mut<'a>(&'a mut self, s: &'a mut Self::Scratch) -> &'a mut CompactStyle;
     fn replace_style(&mut self, s: &mut Self::Scratch, style: CompactStyle) -> CompactStyle;
@@ -420,9 +420,13 @@ impl FlattenEl for El {
     type Children = (Option<crate::memo::BuiltRc>, Vec<El>);
 
     #[inline(always)] fn as_el(&self) -> &El { self }
-    #[inline(always)] fn new_scratch(&mut self) -> ((), Option<Box<InputSpec>>) {
+    #[inline(always)] fn new_scratch(&mut self, in_secure: bool) -> ((), Option<Box<InputSpec>>) {
         // Only a text field's element has to own its cold fields here; a memo placeholder shares them.
-        let input = if self.cold.input.is_some() { take_cold_input(&mut self.cold) } else { None };
+        let mut input = if self.cold.input.is_some() { take_cold_input(&mut self.cold) } else { None };
+        if in_secure && let Some(inp) = input.as_deref_mut() {
+            inp.secure = true;
+            inp.detach_edit();
+        }
         ((), input)
     }
     #[inline(always)] fn style<'a>(&'a self, _: &'a ()) -> &'a CompactStyle { &self.style }
@@ -476,8 +480,10 @@ impl<'e> FlattenEl for &'e El {
     type Children = &'e El;
 
     #[inline(always)] fn as_el(&self) -> &El { self }
-    #[inline(always)] fn new_scratch(&mut self) -> (RefScratch<'e>, Option<Box<InputSpec>>) {
-        let input = self.cold.input.clone();
+    #[inline(always)] fn new_scratch(&mut self, in_secure: bool) -> (RefScratch<'e>, Option<Box<InputSpec>>) {
+        // Share the detached `TextEdit` snapshot for non-secure inputs so `edit.text`'s address,
+        // certified hash, and paragraph edit hint survive borrowed `memo`/`region` flattening.
+        let input = self.cold.input.as_deref().map(|inp| Box::new(inp.clone_for_flatten(in_secure)));
         (RefScratch { style: Cow::Borrowed(&self.style), vis: self.vis.clone(), text: self.text.clone() }, input)
     }
     #[inline(always)] fn style<'a>(&'a self, s: &'a RefScratch<'e>) -> &'a CompactStyle { &s.style }

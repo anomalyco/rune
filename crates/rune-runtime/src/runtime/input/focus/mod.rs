@@ -207,7 +207,9 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 /// Returns `None` when a fallible edit lens declines (target `TextEdit` is gone).
 fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<bool> {
     let Some(access) = &input.access else {
-        input.edit.focused = focused;
+        if input.edit.focused != focused {
+            input.edit.focused = focused;
+        }
         if select_all && !input.edit.is_composing() {
             let len = input.edit.text.len();
             if input.edit.anchor != 0 || input.edit.focus != len || input.edit.secondary_carets().next().is_some() {
@@ -267,13 +269,13 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         }
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
         // old bytes unwiped on growth or leaving them in spare capacity on shrink/clear.
-        input.edit = edit.clone();
-    } else {
+        input.edit = crate::cold::SharedBox::new(edit.clone());
+    } else if input.is_edit_unique() {
         // Into the copy's own buffer: a long draft's field is copied without a new allocation, and
         // without wiping the old one.
         let mut text = std::mem::take(&mut input.edit.text);
         let kept = std::mem::take(&mut edit.text);
-        input.edit = edit.clone();
+        *input.edit = edit.clone();
         edit.text = kept;
         if text != edit.text {
             if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
@@ -296,6 +298,16 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             spec.set_input_plain_content(false);
         }
         input.edit.text = text;
+    } else {
+        if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content())
+            && (input.edit.text != edit.text || !edit.is_direct_display())
+        {
+            spec.content = crate::el::TextStr::from(input.edit.text.as_str());
+            spec.set_input_plain_content(false);
+        }
+        // Detach directly from the live model instead of calling `Rc::make_mut` on the shared
+        // snapshot and immediately overwriting it.
+        input.edit = crate::cold::SharedBox::new(edit.clone());
     }
     Some(changed)
 }
