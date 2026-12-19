@@ -21,7 +21,7 @@ use rune_motion::{NodeId, Scene};
 
 use crate::app_drag::AppDragSourceSpec;
 use crate::color::Color;
-use crate::el::Shadow;
+use crate::el::{Shadow, SubtreeCaptureOptions};
 use crate::flight::TextFlight;
 use crate::render::{Instance, SubtreeCapture, UploadPrefixProof};
 use crate::runtime::HashMap;
@@ -203,6 +203,7 @@ pub struct PaintHooks {
     #[doc(hidden)] pub paint_rect_at_scale_into: fn(&mut RuntimeCore, [f32; 4], f32, &mut ScaledPaint) -> Result<(), String>,
     #[doc(hidden)] pub paint_subtree_at_scale: fn(&mut RuntimeCore, &str, f32) -> Result<ScaledPaint, String>,
     #[doc(hidden)] pub prepare_subtree_capture: fn(&mut RuntimeCore, &str) -> Result<SubtreeCapture, String>,
+    #[doc(hidden)] pub prepare_subtree_capture_with: fn(&mut RuntimeCore, &str, SubtreeCaptureOptions) -> Result<SubtreeCapture, String>,
     #[doc(hidden)] pub check_resting_raster: fn(&mut RuntimeCore),
     #[doc(hidden)] pub evict_offscreen_text: fn(&mut RuntimeCore, f32, Duration) -> bool,
     #[doc(hidden)] pub fill_text: fn(&mut RuntimeCore) -> bool,
@@ -308,6 +309,7 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     paint_rect_at_scale_into: |_, _, _, _| Err(String::from("paint hooks not registered")),
     paint_subtree_at_scale: |_, _, _| Err(String::from("paint hooks not registered")),
     prepare_subtree_capture: |_, _| Err(String::from("paint hooks not registered")),
+    prepare_subtree_capture_with: |_, _, _| Err(String::from("paint hooks not registered")),
     check_resting_raster: |_| {},
     evict_offscreen_text: |_, _, _| false,
     fill_text: |_| false,
@@ -444,6 +446,7 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn paint_rect_at_scale_into(rt: &mut RuntimeCore, rect: [f32; 4], scale: f32, out: &mut ScaledPaint) -> Result<(), String> { (table().paint_rect_at_scale_into)(rt, rect, scale, out) }
 #[inline] #[doc(hidden)] pub fn paint_subtree_at_scale(rt: &mut RuntimeCore, key: &str, scale: f32) -> Result<ScaledPaint, String> { (table().paint_subtree_at_scale)(rt, key, scale) }
 #[inline] #[doc(hidden)] pub fn prepare_subtree_capture(rt: &mut RuntimeCore, key: &str) -> Result<SubtreeCapture, String> { (table().prepare_subtree_capture)(rt, key) }
+#[inline] #[doc(hidden)] pub fn prepare_subtree_capture_with(rt: &mut RuntimeCore, key: &str, options: SubtreeCaptureOptions) -> Result<SubtreeCapture, String> { (table().prepare_subtree_capture_with)(rt, key, options) }
 #[inline] #[doc(hidden)] pub fn check_resting_raster(rt: &mut RuntimeCore) { (table().check_resting_raster)(rt) }
 #[inline] #[doc(hidden)] pub fn evict_offscreen_text(rt: &mut RuntimeCore, viewports: f32, budget: Duration) -> bool { (table().evict_offscreen_text)(rt, viewports, budget) }
 #[inline] #[doc(hidden)] pub fn fill_text(rt: &mut RuntimeCore) -> bool { (table().fill_text)(rt) }

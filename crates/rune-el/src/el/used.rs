@@ -55,7 +55,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[doc(hidden)] pub static USED_APP_DRAG: AtomicBool = AtomicBool::new(false);
 /// Set by `El::text_gradient` and `El::set_text_gradient` for non-empty text gradients.
 #[doc(hidden)] pub static USED_TEXT_GRADIENT: AtomicBool = AtomicBool::new(false);
-/// Set by `Tx::capture_subtree`, `Tx::capture_subtree_erased`, `CpuPainter::capture_subtree`,
+/// Set by `Tx::capture_subtree`, `Tx::capture_subtree_with`, `Tx::capture_subtree_erased`,
+/// `Tx::capture_subtree_with_erased`, `CpuPainter::capture_subtree`,
 /// `Renderer::capture_subtree_pixels`, and `Runtime::capture_subtree_pixels`.
 #[doc(hidden)] pub static USED_SUBTREE_CAPTURE: AtomicBool = AtomicBool::new(false);
 /// Set by `RetainedRegion::new` and `RetainedRegion::make_spec` (and synchronized on `hot`

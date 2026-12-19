@@ -2691,6 +2691,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::build::subtree::*;
             #[path = "paint/build/subtree_color_filter_tests.rs"]
             mod color_filter_tests;
+            #[path = "paint/build/subtree_options_tests.rs"]
+            mod options_tests;
             #[path = "paint/build/subtree_tests.rs"]
             mod tests;
         }

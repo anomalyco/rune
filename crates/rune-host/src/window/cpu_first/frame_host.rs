@@ -358,10 +358,12 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
                 let rt = self.host.app.rt_mut();
                 let requests = rt.take_subtree_captures();
                 let mut painter = B::painter_of(l);
-                for (id, key) in requests {
-                    let res = match painter.as_deref_mut() {
-                        Some(p) => p.capture_subtree_core(rt, &key),
-                        None => rt.capture_subtree_pixels_core(&key),
+                for (id, key, options) in requests {
+                    let res = match (painter.as_deref_mut(), options) {
+                        (Some(p), Some(o)) => p.capture_subtree_with_core(rt, &key, o),
+                        (Some(p), None) => p.capture_subtree_core(rt, &key),
+                        (None, Some(o)) => rt.capture_subtree_pixels_with_core(&key, o),
+                        (None, None) => rt.capture_subtree_pixels_core(&key),
                     };
                     rt.resolve_subtree_capture(id, res);
                 }

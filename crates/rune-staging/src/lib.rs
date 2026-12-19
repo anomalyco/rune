@@ -37,6 +37,7 @@ pub use batch::StagingWriteGuard;
 pub use buffer::GrowBuffer;
 pub use buffer::Readback;
 pub use buffer::padded_row_bytes;
+pub use buffer::try_unpad_rows;
 pub use buffer::unpad_rows;
 pub use direct::{
     Direct, DirectCopyTextureRows, DirectTexture, DirectTextureRect, RowTransform,

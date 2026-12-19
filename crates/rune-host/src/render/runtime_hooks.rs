@@ -360,9 +360,9 @@ fn register_video_layer_cold() {
     if gpu.is_lost() {
         return rt.cancel_pending_subtree_captures("GPU device lost");
     }
-    let (prepared, mut resolved) = rt.prepare_pending_subtree_captures(renderer.max_texture_dim());
+    let (prepared, mut resolved) = rt.prepare_pending_subtree_captures_with(renderer.max_texture_dim());
     if !prepared.is_empty() {
-        let immediate = queue.submit(
+        let immediate = queue.submit_prepared(
             gpu,
             renderer,
             &mut rt.images,
@@ -418,6 +418,18 @@ impl CpuPainter {
         // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
         debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
         let capture = rt.prepare_subtree_capture(key)?;
+        self.capture_prepared_subtree(&capture, key, &mut rt.text.atlas, &rt.images)
+    }
+
+    #[doc(hidden)] pub fn capture_subtree_with_core(
+        &mut self,
+        rt: &mut RuntimeCore,
+        key: &str,
+        options: crate::el::SubtreeCaptureOptions,
+    ) -> Result<crate::Pixels, String> {
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
+        let capture = rt.prepare_subtree_capture_with(key, options)?;
         self.capture_prepared_subtree(&capture, key, &mut rt.text.atlas, &rt.images)
     }
 }
