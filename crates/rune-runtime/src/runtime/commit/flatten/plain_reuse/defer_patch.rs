@@ -124,7 +124,7 @@ impl Drop for DeferTextPatchGuard {
             return;
         }
         let prev = self.prev;
-        let _ = ALLOW_DEFER_TEXT_PATCH.try_with(|c| c.set(prev));
+        ALLOW_DEFER_TEXT_PATCH.try_with(|c| c.set(prev)).ok();
         if self.swapped_undo {
             let restore = std::mem::take(&mut self.prev_undo);
             let mut abandoned = PENDING_UNDO
