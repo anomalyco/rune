@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use super::StateSlot;
 use crate::runtime::api::config::configure_parts;
 use crate::runtime::api::{RuntimeConfig, TurnScope};
 use crate::runtime::shared_state::{
@@ -14,15 +15,18 @@ use crate::runtime::{
     AppRefMut, Cx, El, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker,
 };
 
-/// Standalone owned runtime whose [`RuntimeCore`] lives in a [`CoreSlot`].
+/// Standalone owned runtime whose [`RuntimeCore`] lives in a [`CoreSlot`] and whose state `S` lives
+/// in a reusable heap-backed slot.
 ///
-/// Dropping a `SplitRuntime<S>` runs `CoreSlot::drop`, forwarding teardown to a single
+/// Dropping a `SplitRuntime<S>` drops fields in declaration order (`core`, `state`, `hooks`),
+/// matching [`Runtime<S>`]. `CoreSlot::drop` forwards teardown to a single
 /// `#[cold] #[inline(never)]` non-generic helper so generic adapters (such as web host/overlay/
 /// window wrappers) do not duplicate `RuntimeCore`'s drop glue per state type `S` or per codegen
-/// unit, while [`Runtime<S>`]'s flat public field layout remains unchanged.
+/// unit, while keeping `size_of::<SplitRuntime<S>>()` independent of `S` and leaving
+/// [`Runtime<S>`]'s flat public field layout unchanged.
 #[doc(hidden)] pub struct SplitRuntime<S: 'static> {
     core: CoreSlot,
-    state: Option<S>,
+    state: StateSlot<S>,
     #[doc(hidden)] pub poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     hooks: Option<RuntimeHooks<S>>,
@@ -38,7 +42,7 @@ impl<S: 'static> SplitRuntime<S> {
     ) -> Self {
         Self {
             core: CoreSlot::new(core),
-            state: Some(state),
+            state: StateSlot::new(state),
             poll: None,
             on_key: None,
             hooks: Some(RuntimeHooks::new(view)),
@@ -50,7 +54,20 @@ impl<S: 'static> SplitRuntime<S> {
         let (core, state, poll, on_key, hooks) = rt.into_parts();
         Self {
             core: CoreSlot::new(core),
-            state: Some(state),
+            state: StateSlot::new(state),
+            poll,
+            on_key,
+            hooks: Some(hooks),
+        }
+    }
+
+    /// Splits a heap-allocated [`Runtime<S>`] into its [`CoreSlot`] and heap-backed tail without
+    /// placing `S`, `RuntimeCore`, or `Runtime<S>` on `S`-generic stack frames.
+    #[doc(hidden)] pub fn from_boxed_runtime(rt: Box<Runtime<S>>) -> Self {
+        let (core, state, poll, on_key, hooks) = rt.into_boxed_parts();
+        Self {
+            core: CoreSlot::from_boxed(core),
+            state: StateSlot::from_boxed(state),
             poll,
             on_key,
             hooks: Some(hooks),
@@ -143,7 +160,7 @@ impl<S: 'static> SplitRuntime<S> {
                 if let Some(rt) = self.rt.take() {
                     let (core, state, poll, on_key, hooks) = rt.into_parts();
                     self.slot.core.put(core);
-                    self.slot.state = Some(state);
+                    self.slot.state.put(state);
                     self.slot.poll = poll;
                     self.slot.on_key = on_key;
                     self.slot.hooks = Some(hooks);
@@ -155,7 +172,7 @@ impl<S: 'static> SplitRuntime<S> {
             "split runtime is already lent",
         );
         let core = self.core.take();
-        let state = self.state.take().expect("split runtime state is already lent");
+        let state = self.state.take();
         let hooks = self.hooks.take().expect("split runtime hooks are already lent");
         let rt = Runtime::from_parts(core, state, self.poll, self.on_key, hooks);
         let mut guard = Guard { slot: self, rt: Some(rt) };

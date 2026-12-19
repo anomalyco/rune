@@ -315,64 +315,94 @@ impl Drop for PeerSubscription {
     }
 }
 
-/// Drops a boxed [`RuntimeCore`] inside one non-generic, non-inlined function so generic owners
-/// ([`CoreSlot`], [`SharedRuntime<S>`], [`SplitRuntime<S>`], `SharedIslandRuntime<S>`) share a
-/// single copy of `RuntimeCore`'s field drop glue across all state types `S` and codegen units.
+/// Drops a boxed [`RuntimeCore`] slot inside one non-generic, non-inlined function so generic
+/// owners ([`CoreSlot`], [`SharedRuntime<S>`], [`SplitRuntime<S>`], `SharedIslandRuntime<S>`)
+/// share a single copy of `RuntimeCore`'s field drop glue across all state types `S` and codegen
+/// units.
 #[cold]
 #[inline(never)]
-fn drop_boxed_core(core: Option<Box<RuntimeCore>>) {
-    drop(core);
+fn drop_boxed_core(slot: Option<Box<Option<RuntimeCore>>>) {
+    drop(slot);
 }
 
-/// One window's retained tree, held in `Option<Box<RuntimeCore>>` so dropping a generic owner
-/// clears the single null-pointer niche and forwards teardown to [`drop_boxed_core`] instead of
-/// duplicating `RuntimeCore`'s drop glue per `S`. It derefs to the tree, so a host that holds a
-/// window keeps reading `window.core.…`, and unwraps to nothing only while lent: a lend moves
-/// the tree out and back, so no placeholder `RuntimeCore` (and no `TextSystem`) is built.
-#[doc(hidden)] pub struct CoreSlot(Option<Box<RuntimeCore>>);
+/// Drops a live [`RuntimeCore`] in place inside one non-generic, non-inlined function when
+/// [`CoreSlot::put`] overwrites an occupied slot, retaining its backing heap box.
+#[cold]
+#[inline(never)]
+fn clear_core(slot: &mut Option<RuntimeCore>) {
+    *slot = None;
+}
+
+/// One window's retained tree, held in `Option<Box<Option<RuntimeCore>>>` so dropping a generic
+/// owner clears the outer null-pointer niche and forwards teardown to [`drop_boxed_core`] instead
+/// of duplicating `RuntimeCore`'s drop glue per `S`. Temporary lends empty only the inner
+/// `Option<RuntimeCore>`, retaining the heap allocation across [`Self::take`] / [`Self::put`]
+/// without reallocating. It derefs to the tree, so a host that holds a window keeps reading
+/// `window.core.…`, and builds no placeholder `RuntimeCore` (and no `TextSystem`) while lent.
+#[doc(hidden)] pub struct CoreSlot(Option<Box<Option<RuntimeCore>>>);
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl CoreSlot {
     #[inline(never)]
     #[doc(hidden)] pub fn new(core: RuntimeCore) -> Self {
-        Self(Some(Box::new(core)))
+        Self(Some(Box::new(Some(core))))
+    }
+
+    /// Moves a heap-allocated [`RuntimeCore`] into a new slot inside one non-generic frame so
+    /// generic callers (such as [`SplitRuntime::from_boxed_runtime`]) do not place `RuntimeCore`
+    /// on `S`-generic stack frames.
+    #[inline(never)]
+    #[doc(hidden)] pub fn from_boxed(core: Box<RuntimeCore>) -> Self {
+        Self(Some(Box::new(Some(*core))))
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn is_some(&self) -> bool {
-        self.0.is_some()
+        self.as_ref().is_some()
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn is_none(&self) -> bool {
-        self.0.is_none()
+        self.as_ref().is_none()
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn as_ref(&self) -> Option<&RuntimeCore> {
-        self.0.as_deref()
+        self.0.as_deref().and_then(Option::as_ref)
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn as_mut(&mut self) -> Option<&mut RuntimeCore> {
-        self.0.as_deref_mut()
+        self.0.as_deref_mut().and_then(Option::as_mut)
     }
 
-    /// Moves the tree into a temporary `Runtime<S>`; [`Self::put`] hands it back.
+    /// Moves the tree into a temporary `Runtime<S>` while retaining its heap allocation;
+    /// [`Self::put`] hands it back into the same box.
     #[inline(always)]
     #[doc(hidden)] pub fn take(&mut self) -> RuntimeCore {
-        *self.0.take().expect("shared runtime core is already lent")
+        self.try_take().expect("shared runtime core is already lent")
     }
 
-    /// Takes the tree if present, returning `None` while already lent.
+    /// Takes the tree if present, returning `None` while already lent and retaining its heap
+    /// allocation for the subsequent [`Self::put`].
     #[inline(always)]
     #[doc(hidden)] pub fn try_take(&mut self) -> Option<RuntimeCore> {
-        self.0.take().map(|core| *core)
+        self.0.as_deref_mut().and_then(Option::take)
     }
 
+    /// Restores `core` into the retained heap box without reallocating; if the slot is already
+    /// occupied, drops the previous [`RuntimeCore`] in place via [`clear_core`] and reuses the
+    /// same allocation.
     #[inline(never)]
     #[doc(hidden)] pub fn put(&mut self, core: RuntimeCore) {
-        drop_boxed_core(self.0.replace(Box::new(core)));
+        if let Some(slot) = self.0.as_deref_mut() {
+            if slot.is_some() {
+                clear_core(slot);
+            }
+            *slot = Some(core);
+        } else {
+            self.0 = Some(Box::new(Some(core)));
+        }
     }
 }
 
@@ -388,7 +418,7 @@ impl std::ops::Deref for CoreSlot {
     #[inline(always)]
     #[track_caller]
     fn deref(&self) -> &RuntimeCore {
-        self.0.as_deref().expect("shared runtime core is lent to a temporary Runtime<S>")
+        self.as_ref().expect("shared runtime core is lent to a temporary Runtime<S>")
     }
 }
 
@@ -396,7 +426,7 @@ impl std::ops::DerefMut for CoreSlot {
     #[inline(always)]
     #[track_caller]
     fn deref_mut(&mut self) -> &mut RuntimeCore {
-        self.0.as_deref_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
+        self.as_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
     }
 }
 
@@ -643,7 +673,7 @@ impl<S: 'static> SharedRuntime<S> {
         // no `RuntimeCore::new`, whose headless clock resets would wipe an active recording.
         // The shared state is another window's too, so it is taken first: a peer's lend makes
         // `take_state` panic, and an unwind there must leave this window's tree and hooks whole.
-        assert!(self.core.0.is_some() && self.hooks.is_some(), "shared runtime is already lent");
+        assert!(self.core.is_some() && self.hooks.is_some(), "shared runtime is already lent");
         let state = self.shared.take_state();
         let core = self.core.take();
         let hooks = self.hooks.take().expect("shared runtime hooks are already lent");

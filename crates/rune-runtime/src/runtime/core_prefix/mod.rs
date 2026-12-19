@@ -139,6 +139,60 @@ macro_rules! runtime_core_fields {
                 }
             }
 
+            /// [`Self::into_parts`] out of a heap allocation, copying the [`RuntimeCore`] prefix
+            /// and `state` directly into fresh boxes without placing `S`, `RuntimeCore`, or
+            /// `Runtime<S>` on `S`-generic stack frames (the inverse of
+            /// [`Self::boxed_from_parts`]).
+            #[allow(unsafe_code, clippy::type_complexity)]
+            #[doc(hidden)] pub fn into_boxed_parts(
+                self: Box<Self>,
+            ) -> (
+                Box<RuntimeCore>,
+                Box<S>,
+                Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                RuntimeHooks<S>,
+            ) {
+                assert_prefix_layout::<S>();
+                // Every field below is moved out: a field added to `Runtime<S>` fails this pattern.
+                #[allow(dead_code)]
+                fn every_field_is_read<S: 'static>(rt: Runtime<S>) {
+                    let Runtime {
+                        $(
+                            $(#[cfg($($cfg)*)])*
+                            $name: _,
+                        )*
+                        _core_end: _,
+                        state: _,
+                        poll: _,
+                        on_key: _,
+                        hooks: _,
+                    } = rt;
+                }
+                // Allocate both destination boxes BEFORE `Box::into_raw(self)` so allocation
+                // failure leaves `self` owned and cleanly dropped without leaking or double-dropping.
+                let mut core = Box::<RuntimeCore>::new_uninit();
+                let mut state = Box::<S>::new_uninit();
+                let rt = Box::into_raw(self);
+                // SAFETY: `assert_prefix_layout` proves `Runtime<S>`'s `#[repr(C)]` prefix is
+                // identical to `RuntimeCore` in `[0, size_of::<RuntimeCore>())` with
+                // `align_of::<Runtime<S>>() >= align_of::<RuntimeCore>()`, every tail field
+                // (`state`, `poll`, `on_key`, `hooks`) starts at or past `size_of::<RuntimeCore>()`,
+                // and neither `Runtime<S>` nor `RuntimeCore` implements custom `Drop`. `core` and
+                // `state` are fresh, properly aligned, non-overlapping allocations; each field of
+                // `*rt` is moved out once, and the original box is freed as `MaybeUninit<Self>`
+                // without running field destructors. Nothing in this block can panic part-way.
+                unsafe {
+                    core.as_mut_ptr().copy_from_nonoverlapping(rt.cast::<RuntimeCore>(), 1);
+                    state.as_mut_ptr().copy_from_nonoverlapping(std::ptr::addr_of!((*rt).state), 1);
+                    let poll = std::ptr::addr_of!((*rt).poll).read();
+                    let on_key = std::ptr::addr_of!((*rt).on_key).read();
+                    let hooks = std::ptr::addr_of!((*rt).hooks).read();
+                    drop(Box::from_raw(rt.cast::<std::mem::MaybeUninit<Self>>()));
+                    (core.assume_init(), state.assume_init(), poll, on_key, hooks)
+                }
+            }
+
             #[allow(clippy::type_complexity)]
             #[doc(hidden)] pub fn into_parts(
                 self,
@@ -197,6 +251,83 @@ macro_rules! runtime_core_fields {
             }
         }
     };
+}
+
+/// Heap-backed `S` storage for `SplitRuntime<S>` that stays allocated while lent to a temporary
+/// `Runtime<S>` and adopts an existing `Box<S>` without moving `S` through the stack.
+struct StateSlot<S> {
+    slot: Box<std::mem::MaybeUninit<S>>,
+    present: bool,
+}
+
+impl<S> StateSlot<S> {
+    #[inline]
+    fn new(state: S) -> Self {
+        Self::from_boxed(Box::new(state))
+    }
+
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn from_boxed(state: Box<S>) -> Self {
+        let raw = Box::into_raw(state).cast::<std::mem::MaybeUninit<S>>();
+        // SAFETY: `MaybeUninit<S>` is `#[repr(transparent)]` over `S` (identical size and
+        // alignment), and `raw` came directly from `Box::into_raw` pointing to an initialized `S`.
+        let slot = unsafe { Box::from_raw(raw) };
+        Self { slot, present: true }
+    }
+
+    #[inline(always)]
+    fn is_some(&self) -> bool {
+        self.present
+    }
+
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn as_mut(&mut self) -> Option<&mut S> {
+        if !self.present {
+            return None;
+        }
+        // SAFETY: `self.slot` holds an initialized `S` whenever `self.present` is true.
+        let state = unsafe { self.slot.assume_init_mut() };
+        Some(state)
+    }
+
+    #[allow(unsafe_code)]
+    #[inline]
+    fn take(&mut self) -> S {
+        assert!(self.present, "split runtime state is already lent");
+        self.present = false;
+        // SAFETY: `self.present` was just verified true, so `self.slot` holds an initialized `S`.
+        // Clearing `self.present` first transfers ownership without freeing the backing allocation.
+        unsafe { self.slot.assume_init_read() }
+    }
+
+    #[allow(unsafe_code)]
+    #[inline]
+    fn put(&mut self, state: S) {
+        if self.present {
+            self.present = false;
+            // SAFETY: `self.present` was true, so `self.slot` holds an initialized `S`. Clearing
+            // `self.present` before dropping avoids double-drop if `S::drop` unwinds.
+            unsafe { self.slot.assume_init_drop() };
+        }
+        self.slot.write(state);
+        self.present = true;
+    }
+}
+
+impl<S> Drop for StateSlot<S> {
+    #[allow(unsafe_code)]
+    #[inline]
+    fn drop(&mut self) {
+        if self.present {
+            self.present = false;
+            // SAFETY: `self.present` was true, so `self.slot` holds an initialized `S`. Clearing
+            // `self.present` before dropping avoids double-drop if `S::drop` unwinds; `self.slot`
+            // still frees the backing allocation afterward.
+            unsafe { self.slot.assume_init_drop() };
+        }
+    }
 }
 
 #[doc(hidden)] pub mod split;

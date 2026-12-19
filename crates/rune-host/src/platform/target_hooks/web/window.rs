@@ -352,7 +352,7 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
             core.set_renderer_kind(crate::RendererKind::Cpu);
         }
-        self.rt = Some(SplitRuntime::from_runtime(*rt));
+        self.rt = Some(SplitRuntime::from_boxed_runtime(rt));
         self.sync_handle_placement(canvas, env.scale);
         if let Some(on_created) = self.on_created.take() {
             on_created(self.handle.clone());
