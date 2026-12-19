@@ -6,7 +6,7 @@
 
 use super::fake::{self, Input};
 use super::meter::{Level, Meter};
-use super::{RecorderState, Recording, backend};
+use super::{RecorderError, RecorderState, Recording, backend};
 use rune_core::machine::{Attempt, Effects, Seq};
 use std::path::PathBuf;
 
@@ -16,7 +16,9 @@ pub(super) struct FakeSession(Box<FakeSessionInner>);
 
 struct FakeSessionInner {
     input: Input,
-    path: PathBuf,
+    path: Option<PathBuf>,
+    private_file: bool,
+    max_frames: Option<u64>,
     meter: Meter,
     /// Samples folded into the meter.
     metered: u64,
@@ -43,10 +45,10 @@ pub(super) enum Phase {
     Paused { attempt: Attempt, source: Source },
     /// `stop` is waiting for the device to finish its file. Reads as the phase it left.
     Stopping { attempt: Attempt, paused: bool },
-    /// The input went away; `saved` is what it captured.
-    Interrupted { attempt: Attempt, reason: String, saved: Recording },
+    /// The input went away (or a write failed); `saved` is what it captured.
+    Interrupted { attempt: Attempt, error: RecorderError, saved: Recording },
     Stopped,
-    Failed(String),
+    Failed(RecorderError),
 }
 
 pub(super) struct Control {
@@ -58,10 +60,13 @@ pub(super) struct Control {
     pub elapsed: f64,
     /// Elapsed follows the headless clock of the starting thread, not the wall clock.
     pub virtual_clock: bool,
-    /// The file the current attempt writes.
-    pub path: PathBuf,
+    /// The file the current attempt writes, or `None` for in-memory recordings.
+    pub path: Option<PathBuf>,
     /// The most recently finalized recording, cleared on the next start.
     pub last_recording: Option<Recording>,
+    /// The attempt that last transitioned into `Stopped` or `Failed`, so a concurrent `stop()`
+    /// racing with an automatic `max_duration` completion receives its finalized outcome.
+    pub last_completed_attempt: Option<Attempt>,
 }
 
 /// Output reported by a device backend when it finishes recording.
@@ -70,6 +75,17 @@ pub(super) struct StoppedDevice {
     pub duration: f64,
     /// Optional override path (for example a browser `blob:` object URL).
     pub path: Option<PathBuf>,
+    /// Encoded audio bytes when recording in memory.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Output reported by a device backend when recording is interrupted.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct InterruptedDevice {
+    pub error: RecorderError,
+    pub duration: f64,
+    pub path: Option<PathBuf>,
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// Result of asking a device backend to stop.
@@ -84,7 +100,7 @@ pub(super) enum StopOutcome {
         )),
         allow(dead_code)
     )]
-    Ready(Result<StoppedDevice, String>),
+    Ready(Result<StoppedDevice, RecorderError>),
     /// Finalizing asynchronously (web `MediaRecorder` awaiting its final `dataavailable` and
     /// `onstop` events); holding the session in `Shared` avoids any `Rc` cycle and tears it
     /// down cleanly if the recorder drops first.
@@ -106,30 +122,30 @@ impl StoppedDevice {
         allow(dead_code)
     )]
     pub(super) fn from_duration(duration: f64) -> Self {
-        Self { duration, path: None }
+        Self { duration, path: None, bytes: None }
     }
 }
 
 pub(super) enum Event {
-    Start { path: PathBuf, virtual_clock: bool },
+    Start { path: Option<PathBuf>, virtual_clock: bool },
     /// Microphone access for `attempt`: granted, or why not.
-    Permission { attempt: Attempt, granted: Result<(), String> },
-    FakeOpened { attempt: Attempt, opened: Result<FakeSession, String> },
-    DeviceOpened { attempt: Attempt, opened: Result<backend::Session, String> },
+    Permission { attempt: Attempt, granted: Result<(), Box<RecorderError>> },
+    FakeOpened { attempt: Attempt, opened: Result<FakeSession, Box<RecorderError>> },
+    DeviceOpened { attempt: Attempt, opened: Result<backend::Session, Box<RecorderError>> },
     /// The device started capturing.
     Began { attempt: Attempt },
     /// The device couldn't open.
-    Failed { attempt: Attempt, error: String },
-    /// The device went away after `duration` seconds of audio.
-    Interrupted { attempt: Attempt, reason: String, duration: f64 },
+    Failed { attempt: Attempt, error: Box<RecorderError> },
+    /// The device went away (or hit a write error) after saving partial audio.
+    Interrupted { attempt: Attempt, info: Box<InterruptedDevice> },
     Metered { attempt: Attempt, level: Level },
-    /// Catch up to the clock: elapsed time, and a fake input's levels and unplugging.
+    /// Catch up to the clock: elapsed time, and a fake input's levels, cap, and unplugging.
     Tick,
     Pause,
     Resume,
     Stop,
-    /// The device finished its file after `Effect::StopDevice`.
-    Stopped { attempt: Attempt, result: Result<Box<StoppedDevice>, String> },
+    /// The device finished after `Effect::StopDevice` or reaching `max_duration`.
+    Stopped { attempt: Attempt, result: Result<Box<StoppedDevice>, Box<RecorderError>> },
     Cancel,
 }
 
@@ -174,8 +190,26 @@ pub(super) fn frames_at(seconds: f64, rate: u32) -> u64 {
 }
 
 impl FakeSession {
-    pub(super) fn new(input: Input, path: PathBuf, unplug: Option<f64>) -> Self {
-        Self(Box::new(FakeSessionInner { input, path, meter: Meter::default(), metered: 0, unplug }))
+    pub(super) fn new(
+        input: Input,
+        path: Option<PathBuf>,
+        private_file: bool,
+        max_frames: Option<u64>,
+        unplug: Option<f64>,
+    ) -> Self {
+        Self(Box::new(FakeSessionInner {
+            input,
+            path,
+            private_file,
+            max_frames,
+            meter: Meter::default(),
+            metered: 0,
+            unplug,
+        }))
+    }
+
+    pub(super) fn is_file(&self) -> bool {
+        self.0.path.is_some()
     }
 
     /// When the input goes away, if `elapsed` has reached it.
@@ -183,13 +217,30 @@ impl FakeSession {
         self.0.unplug.filter(|t| elapsed + CLOCK_SLACK >= *t)
     }
 
-    /// Writes the first `seconds` of the input, stopping where it was unplugged.
-    pub(super) fn write(self, seconds: f64) -> Result<Recording, String> {
+    /// Writes or encodes the first `frames` samples of the input.
+    pub(super) fn write_frames(self, frames: u64) -> Result<Recording, RecorderError> {
         let inner = *self.0;
-        let seconds = inner.unplug.map_or(seconds, |t| seconds.min(t));
-        let frames = frames_at(seconds, inner.input.rate);
-        fake::write_wav(&inner.path, &inner.input, frames)?;
-        Ok(Recording { path: inner.path, duration: frames as f64 / inner.input.rate as f64 })
+        let duration = frames as f64 / f64::from(inner.input.rate.max(1));
+        match inner.path {
+            Some(path) => {
+                fake::write_wav(&path, &inner.input, frames, inner.private_file)?;
+                Ok(Recording { path, duration, bytes: None })
+            }
+            None => {
+                let bytes = fake::write_wav_bytes(&inner.input, frames)?;
+                Ok(Recording { path: PathBuf::new(), duration, bytes: Some(bytes) })
+            }
+        }
+    }
+
+    /// Writes or encodes the first `seconds` of the input, stopping at `unplug` or `max_frames`.
+    pub(super) fn write(self, seconds: f64) -> Result<Recording, RecorderError> {
+        let seconds = self.0.unplug.map_or(seconds, |t| seconds.min(t));
+        let mut frames = frames_at(seconds, self.0.input.rate);
+        if let Some(limit) = self.0.max_frames {
+            frames = frames.min(limit);
+        }
+        self.write_frames(frames)
     }
 
     /// Folds the samples up to `elapsed` into the meter, in 10 ms blocks.
@@ -230,7 +281,7 @@ pub(super) const FINALIZING_ASYNC: &str =
     "recording is finalizing asynchronously; wait for RecorderState::Stopped and read recording() or use stop_async";
 
 impl Control {
-    pub(super) fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: Option<PathBuf>) -> Self {
         Self {
             phase: Phase::Idle,
             seq: Seq::default(),
@@ -239,26 +290,7 @@ impl Control {
             virtual_clock: false,
             path,
             last_recording: None,
-        }
-    }
-
-    /// The attempt currently active in this state machine, if any.
-    #[cfg_attr(
-        not(any(
-            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
-            test,
-        )),
-        allow(dead_code)
-    )]
-    pub(super) fn current_attempt(&self) -> Option<Attempt> {
-        match &self.phase {
-            Phase::Asking { attempt }
-            | Phase::Opening { attempt, .. }
-            | Phase::Recording { attempt, .. }
-            | Phase::Paused { attempt, .. }
-            | Phase::Stopping { attempt, .. }
-            | Phase::Interrupted { attempt, .. } => Some(*attempt),
-            Phase::Idle | Phase::Stopped | Phase::Failed(_) => None,
+            last_completed_attempt: None,
         }
     }
 
@@ -272,9 +304,17 @@ impl Control {
             Phase::Asking { .. } | Phase::Opening { .. } => RecorderState::Starting,
             Phase::Recording { .. } | Phase::Stopping { paused: false, .. } => RecorderState::Recording,
             Phase::Paused { .. } | Phase::Stopping { paused: true, .. } => RecorderState::Paused,
-            Phase::Interrupted { reason, .. } => RecorderState::Interrupted(reason.clone()),
+            Phase::Interrupted { error, .. } => RecorderState::Interrupted(error.to_string()),
             Phase::Stopped => RecorderState::Stopped,
-            Phase::Failed(e) => RecorderState::Failed(e.clone()),
+            Phase::Failed(e) => RecorderState::Failed(e.to_string()),
+        }
+    }
+
+    /// Typed error while failed or interrupted.
+    pub(super) fn error(&self) -> Option<RecorderError> {
+        match &self.phase {
+            Phase::Failed(e) | Phase::Interrupted { error: e, .. } => Some(e.clone()),
+            _ => None,
         }
     }
 
@@ -320,26 +360,43 @@ impl Control {
             ) => (phase, Effects::none()),
             (_, Event::Start { path, virtual_clock }) => {
                 let attempt = self.seq.next();
-                (self.elapsed, self.path, self.virtual_clock, self.last_recording) =
-                    (0.0, path, virtual_clock, None);
+                self.elapsed = 0.0;
+                self.path = path;
+                self.virtual_clock = virtual_clock;
+                self.last_recording = None;
+                self.last_completed_attempt = None;
                 (Phase::Asking { attempt }, Effects::two(Silence, Ask { attempt }))
             }
 
             (Phase::Asking { attempt }, Event::Permission { attempt: a, granted }) if a == attempt => match granted {
                 Ok(()) => (Phase::Asking { attempt }, Effects::one(Open { attempt })),
-                Err(e) => (Phase::Failed(e), Effects::none()),
+                Err(e) => (Phase::Failed(*e), Effects::none()),
             },
             (Phase::Asking { attempt }, Event::FakeOpened { attempt: a, opened }) if a == attempt => match opened {
+                Ok(fake) if fake.0.max_frames == Some(0) => {
+                    let phase = match fake.write_frames(0) {
+                        Ok(rec) => {
+                            self.last_recording = Some(rec);
+                            self.last_completed_attempt = Some(attempt);
+                            Phase::Stopped
+                        }
+                        Err(e) => {
+                            self.last_completed_attempt = Some(attempt);
+                            Phase::Failed(e)
+                        }
+                    };
+                    (phase, Effects::one(Silence))
+                }
                 Ok(fake) => {
                     let anchor = now.map(|now| (now, 0.0));
                     let effects = if self.virtual_clock { Effects::one(FollowHeadless) } else { Effects::none() };
                     (Phase::Recording { attempt, source: Source::Fake(fake), anchor }, effects)
                 }
-                Err(e) => (Phase::Failed(e), Effects::none()),
+                Err(e) => (Phase::Failed(*e), Effects::none()),
             },
             (Phase::Asking { attempt }, Event::DeviceOpened { attempt: a, opened }) if a == attempt => match opened {
                 Ok(session) => (Phase::Opening { attempt, session }, Effects::none()),
-                Err(e) => (Phase::Failed(e), Effects::none()),
+                Err(e) => (Phase::Failed(*e), Effects::none()),
             },
             // An input opened for an attempt that's gone records for nobody.
             (phase, Event::DeviceOpened { opened: Ok(session), .. }) => (phase, Effects::one(CancelDevice(session))),
@@ -347,18 +404,22 @@ impl Control {
                 (Phase::Recording { attempt, source: Source::Device(session), anchor: now.map(|now| (now, 0.0)) }, Effects::none())
             }
             (Phase::Asking { attempt } | Phase::Opening { attempt, .. }, Event::Failed { attempt: a, error }) if a == attempt => {
-                (Phase::Failed(error), Effects::none())
+                (Phase::Failed(*error), Effects::none())
             }
 
-            (Phase::Recording { attempt, source, mut anchor }, Event::Interrupted { attempt: a, reason, duration }) if a == attempt => {
+            (Phase::Recording { attempt, source, mut anchor }, Event::Interrupted { attempt: a, info }) if a == attempt => {
                 advance(&mut self.elapsed, &mut anchor, now);
                 drop(source);
-                let saved = Recording { path: self.path.clone(), duration };
-                (Phase::Interrupted { attempt, reason, saved }, Effects::one(Silence))
+                let info = *info;
+                let path = info.path.unwrap_or_else(|| self.path.clone().unwrap_or_default());
+                let saved = Recording { path, duration: info.duration, bytes: info.bytes };
+                (Phase::Interrupted { attempt, error: info.error, saved }, Effects::one(Silence))
             }
-            (Phase::Paused { attempt, .. } | Phase::Stopping { attempt, .. }, Event::Interrupted { attempt: a, reason, duration }) if a == attempt => {
-                let saved = Recording { path: self.path.clone(), duration };
-                (Phase::Interrupted { attempt, reason, saved }, Effects::one(Silence))
+            (Phase::Paused { attempt, .. } | Phase::Stopping { attempt, .. }, Event::Interrupted { attempt: a, info }) if a == attempt => {
+                let info = *info;
+                let path = info.path.unwrap_or_else(|| self.path.clone().unwrap_or_default());
+                let saved = Recording { path, duration: info.duration, bytes: info.bytes };
+                (Phase::Interrupted { attempt, error: info.error, saved }, Effects::one(Silence))
             }
             (phase @ Phase::Recording { attempt, source: Source::Device(_), .. }, Event::Metered { attempt: a, level }) if a == attempt => {
                 (phase, Effects::one(Publish(level)))
@@ -390,30 +451,43 @@ impl Control {
             (Phase::Recording { attempt, source, mut anchor }, Event::Stop) => {
                 advance(&mut self.elapsed, &mut anchor, now);
                 let (phase, mut effects) = self.catch_up(attempt, source, anchor);
-                let (phase, more) = self.stop(phase);
-                effects.extend(more);
-                (phase, effects)
+                if matches!(phase, Phase::Stopped)
+                    && let Some(rec) = self.last_recording.clone()
+                {
+                    effects.push(Reply(Ok(rec)));
+                    (phase, effects)
+                } else {
+                    let (phase, more) = self.stop(phase);
+                    effects.extend(more);
+                    (phase, effects)
+                }
             }
             (phase, Event::Stop) => self.stop(phase),
 
             (Phase::Stopping { attempt, .. }, Event::Stopped { attempt: a, result }) if a == attempt => {
-                let result = result.map(|stopped| Recording {
-                    path: stopped.path.unwrap_or_else(|| self.path.clone()),
-                    duration: stopped.duration,
-                });
-                let phase = match &result {
-                    Ok(rec) => {
-                        self.last_recording = Some(rec.clone());
-                        Phase::Stopped
-                    }
-                    Err(e) => Phase::Failed(e.clone()),
-                };
-                (phase, Effects::two(Silence, Reply(result)))
+                self.finish_stopped(attempt, result, false)
+            }
+            (Phase::Recording { attempt, source, .. } | Phase::Paused { attempt, source }, Event::Stopped { attempt: a, result }) if a == attempt => {
+                drop(source);
+                self.finish_stopped(attempt, result, true)
             }
             // The device went away while it finished: what it saved is the recording.
             (Phase::Interrupted { attempt, saved, .. }, Event::Stopped { attempt: a, .. }) if a == attempt => {
+                self.last_completed_attempt = Some(attempt);
                 self.last_recording = Some(saved.clone());
                 (Phase::Stopped, Effects::two(Silence, Reply(Ok(saved))))
+            }
+            // A concurrent `stop()` finished sending after the worker already completed via `max_duration`.
+            (Phase::Stopped, Event::Stopped { attempt: a, .. }) if self.last_completed_attempt == Some(a) => {
+                let effects = match self.last_recording.clone() {
+                    Some(rec) => Effects::one(Reply(Ok(rec))),
+                    None => Effects::none(),
+                };
+                (Phase::Stopped, effects)
+            }
+            (Phase::Failed(e), Event::Stopped { attempt: a, .. }) if self.last_completed_attempt == Some(a) => {
+                let msg = e.to_string();
+                (Phase::Failed(e), Effects::one(Reply(Err(msg))))
             }
 
             (Phase::Asking { .. }, Event::Cancel) => (Phase::Idle, Effects::one(Silence)),
@@ -422,9 +496,20 @@ impl Control {
                 (Phase::Idle, Effects::two(Silence, CancelDevice(session)))
             }
             (Phase::Recording { source: Source::Fake(fake), .. } | Phase::Paused { source: Source::Fake(fake), .. }, Event::Cancel) => {
-                (Phase::Idle, Effects::two(Silence, RemoveFile(fake.0.path)))
+                let effects = match fake.0.path {
+                    Some(path) => Effects::two(Silence, RemoveFile(path)),
+                    None => Effects::one(Silence),
+                };
+                (Phase::Idle, effects)
             }
-            (Phase::Interrupted { saved, .. }, Event::Cancel) => (Phase::Idle, Effects::two(Silence, RemoveFile(saved.path))),
+            (Phase::Interrupted { saved, .. }, Event::Cancel) => {
+                let effects = if saved.bytes.is_none() && !saved.path.as_os_str().is_empty() {
+                    Effects::two(Silence, RemoveFile(saved.path))
+                } else {
+                    Effects::one(Silence)
+                };
+                (Phase::Idle, effects)
+            }
 
             (phase, _) => (phase, Effects::none()),
         };
@@ -444,37 +529,97 @@ impl Control {
             }
             Phase::Asking { .. } => return (Phase::Idle, Effects::one(Reply(Err(STOPPED_EARLY.into())))),
             Phase::Opening { session, .. } => return (Phase::Idle, Effects::two(CancelDevice(session), Reply(Err(STOPPED_EARLY.into())))),
-            Phase::Failed(e) => return (Phase::Failed(e.clone()), Effects::one(Reply(Err(e)))),
+            Phase::Failed(e) => {
+                let msg = e.to_string();
+                return (Phase::Failed(e), Effects::one(Reply(Err(msg))));
+            }
             phase @ (Phase::Idle | Phase::Stopped | Phase::Stopping { .. }) => return (phase, Effects::one(Reply(Err(NOT_RECORDING.into())))),
         };
         match source {
-            Source::Fake(fake) => {
-                let result = fake.write(self.elapsed);
-                let phase = match &result {
-                    Ok(rec) => {
-                        self.last_recording = Some(rec.clone());
-                        Phase::Stopped
-                    }
-                    Err(e) => Phase::Failed(e.clone()),
-                };
-                (phase, Effects::two(Silence, Reply(result)))
-            }
+            Source::Fake(fake) => match fake.write(self.elapsed) {
+                Ok(rec) => {
+                    self.last_recording = Some(rec.clone());
+                    self.last_completed_attempt = Some(attempt);
+                    (Phase::Stopped, Effects::two(Silence, Reply(Ok(rec))))
+                }
+                Err(e) => {
+                    self.last_completed_attempt = Some(attempt);
+                    let msg = e.to_string();
+                    (Phase::Failed(e), Effects::two(Silence, Reply(Err(msg))))
+                }
+            },
             Source::Device(session) => (Phase::Stopping { attempt, paused }, Effects::one(StopDevice { attempt, session })),
         }
     }
 
-    /// A recording caught up to `self.elapsed`: a fake input meters its samples, or goes away
-    /// once it reaches its unplug time.
+    fn finish_stopped(
+        &mut self,
+        attempt: Attempt,
+        result: Result<Box<StoppedDevice>, Box<RecorderError>>,
+        update_elapsed: bool,
+    ) -> (Phase, Effects<Effect>) {
+        self.last_completed_attempt = Some(attempt);
+        match result {
+            Ok(stopped) => {
+                let stopped = *stopped;
+                if update_elapsed {
+                    self.elapsed = stopped.duration;
+                }
+                let rec = Recording {
+                    path: stopped.path.unwrap_or_else(|| self.path.clone().unwrap_or_default()),
+                    duration: stopped.duration,
+                    bytes: stopped.bytes,
+                };
+                self.last_recording = Some(rec.clone());
+                (Phase::Stopped, Effects::two(Effect::Silence, Effect::Reply(Ok(rec))))
+            }
+            Err(err) => {
+                let err = *err;
+                let msg = err.to_string();
+                (Phase::Failed(err), Effects::two(Effect::Silence, Effect::Reply(Err(msg))))
+            }
+        }
+    }
+
+    /// A recording caught up to `self.elapsed`: a fake input meters its samples, stops cleanly
+    /// at its exact `max_frames` limit, or goes away once it reaches its unplug time.
     fn catch_up(&mut self, attempt: Attempt, source: Source, anchor: Option<(f64, f64)>) -> (Phase, Effects<Effect>) {
         let mut fake = match source {
             Source::Fake(fake) => fake,
             Source::Device(session) => return (Phase::Recording { attempt, source: Source::Device(session), anchor }, Effects::none()),
         };
-        if let Some(unplug) = fake.unplugged(self.elapsed) {
+        let rate = fake.0.input.rate;
+        let unplug = fake.unplugged(self.elapsed);
+        let limit = fake.0.max_frames.filter(|&cap| frames_at(self.elapsed, rate) >= cap);
+        let unplug_first = match (unplug, limit) {
+            (Some(t), Some(cap)) => frames_at(t, rate) < cap,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if unplug_first && let Some(unplug) = unplug {
             self.elapsed = unplug;
             let phase = match fake.write(unplug) {
-                Ok(saved) => Phase::Interrupted { attempt, reason: "the microphone went away".into(), saved },
+                Ok(saved) => Phase::Interrupted {
+                    attempt,
+                    error: RecorderError::DeviceLost("the microphone went away".into()),
+                    saved,
+                },
                 Err(e) => Phase::Failed(e),
+            };
+            return (phase, Effects::one(Effect::Silence));
+        }
+        if let Some(cap) = limit {
+            self.elapsed = cap as f64 / f64::from(rate.max(1));
+            let phase = match fake.write_frames(cap) {
+                Ok(rec) => {
+                    self.last_recording = Some(rec);
+                    self.last_completed_attempt = Some(attempt);
+                    Phase::Stopped
+                }
+                Err(e) => {
+                    self.last_completed_attempt = Some(attempt);
+                    Phase::Failed(e)
+                }
             };
             return (phase, Effects::one(Effect::Silence));
         }

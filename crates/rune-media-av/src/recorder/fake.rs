@@ -1,5 +1,5 @@
 //! The fake microphone headless runs record from, and the WAV files it reads and writes.
-use super::MicPermission;
+use super::{MicPermission, RecorderError};
 use crate::audio::clip::MAX_CLIP_SAMPLES;
 use crate::audio::scrub::sanitize_sample;
 use std::io::{BufWriter, Write};
@@ -128,14 +128,14 @@ impl FakeMicrophone {
     }
 
     /// The samples to record from, read once per recording.
-    pub(super) fn open(&self) -> Result<Input, String> {
+    pub(super) fn open(&self) -> Result<Input, RecorderError> {
         Ok(match &self.signal {
             Signal::Swell => Input { rate: RATE, kind: Kind::Swell },
             Signal::Silence => Input { rate: RATE, kind: Kind::Silence },
             Signal::Sine { hz, amplitude } => Input { rate: RATE, kind: Kind::Sine { hz: *hz as f64, amplitude: *amplitude as f64 } },
             Signal::Samples { rate, samples } => Input { rate: *rate, kind: Kind::Samples(samples.clone()) },
             Signal::Wav(path) => {
-                let (rate, samples) = read_wav(path)?;
+                let (rate, samples) = read_wav(path).map_err(RecorderError::Io)?;
                 Input { rate, kind: Kind::Samples(samples.into()) }
             }
         })
@@ -175,18 +175,41 @@ impl Input {
     }
 }
 
-/// Writes the first `frames` samples of `input` to a 16-bit mono WAV.
-pub(super) fn write_wav(path: &Path, input: &Input, frames: u64) -> Result<(), String> {
-    let fail = |e: std::io::Error| format!("couldn't write {}: {e}", path.display());
-    let bytes = frames.checked_mul(2).filter(|b| *b <= u32::MAX as u64 - 36).ok_or_else(|| "the recording is too long for a WAV file".to_string())?;
-    let mut out = BufWriter::new(std::fs::File::create(path).map_err(fail)?);
-    out.write_all(&wav_header(input.rate, bytes as u32)).map_err(fail)?;
+fn wav_data_bytes(frames: u64) -> Result<u32, RecorderError> {
+    let bytes = frames
+        .checked_mul(2)
+        .filter(|b| *b <= u32::MAX as u64 - 36)
+        .ok_or_else(|| RecorderError::Io("the recording is too long for a WAV file".to_string()))?;
+    Ok(bytes as u32)
+}
+
+fn encode_wav_into<W: Write>(mut out: W, input: &Input, frames: u64, data_bytes: u32) -> std::io::Result<()> {
+    out.write_all(&wav_header(input.rate, data_bytes))?;
     for i in 0..frames {
         let clamped = sanitize_sample(input.sample(i)).clamp(-1.0, 1.0);
         let s = (clamped * 32767.0).round() as i16;
-        out.write_all(&s.to_le_bytes()).map_err(fail)?;
+        out.write_all(&s.to_le_bytes())?;
     }
-    out.flush().map_err(fail)
+    out.flush()
+}
+
+/// Writes the first `frames` samples of `input` to a 16-bit mono WAV file.
+pub(super) fn write_wav(path: &Path, input: &Input, frames: u64, private_file: bool) -> Result<(), RecorderError> {
+    let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
+    let data_bytes = wav_data_bytes(frames)?;
+    let file = super::container::create_output_file(path, private_file).map_err(fail)?;
+    encode_wav_into(BufWriter::new(file), input, frames, data_bytes).map_err(fail)
+}
+
+/// Encodes the first `frames` samples of `input` into an in-memory 16-bit mono WAV container.
+pub(super) fn write_wav_bytes(input: &Input, frames: u64) -> Result<Vec<u8>, RecorderError> {
+    let data_bytes = wav_data_bytes(frames)?;
+    let total = usize::try_from(44 + u64::from(data_bytes))
+        .map_err(|_| RecorderError::Io("the recording is too long for an in-memory WAV buffer".to_string()))?;
+    let mut buf = Vec::with_capacity(total);
+    encode_wav_into(&mut buf, input, frames, data_bytes)
+        .map_err(|e| RecorderError::Io(format!("couldn't encode WAV buffer: {e}")))?;
+    Ok(buf)
 }
 
 fn wav_header(rate: u32, data: u32) -> [u8; 44] {

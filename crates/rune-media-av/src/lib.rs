@@ -138,6 +138,7 @@ pub use recorder::MicPermission;
 pub use recorder::RecordFormat;
 pub use recorder::Recorder;
 pub use recorder::RecorderConfig;
+pub use recorder::RecorderError;
 pub use recorder::RecorderState;
 pub use recorder::Recording;
 pub use remote::ByteRange;

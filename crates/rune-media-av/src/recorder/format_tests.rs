@@ -318,7 +318,7 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
         AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
     let stream_obs = stream.clone();
     let sink = WavFileWriter::create(&wav_path, 16_000, 1).unwrap();
-    let session = pcm::start_with(&rec.shared, attempt, wav_path.clone(), move || {
+    let session = pcm::start_with(&rec.shared, attempt, Some(wav_path.clone()), None, move || {
         let sink: Box<dyn AudioSink> = Box::new(sink);
         Ok((stream, sink))
     })
@@ -350,7 +350,7 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
     let (stream2, _feeder2) =
         AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
     let sink2 = WavFileWriter::create(&cancel_path, 16_000, 1).unwrap();
-    let session2 = pcm::start_with(&rec2.shared, attempt2, cancel_path.clone(), move || {
+    let session2 = pcm::start_with(&rec2.shared, attempt2, Some(cancel_path.clone()), None, move || {
         let sink2: Box<dyn AudioSink> = Box::new(sink2);
         Ok((stream2, sink2))
     })
@@ -367,7 +367,7 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
         AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
     let stream3_obs = stream3.clone();
     let sink3 = WavFileWriter::create(&drop_path, 16_000, 1).unwrap();
-    let session3 = pcm::start_with(&rec3.shared, attempt3, drop_path.clone(), move || {
+    let session3 = pcm::start_with(&rec3.shared, attempt3, Some(drop_path.clone()), None, move || {
         let sink3: Box<dyn AudioSink> = Box::new(sink3);
         Ok((stream3, sink3))
     })
@@ -384,14 +384,14 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
     let attempt4 = {
         let mut c = rec4.shared.ctl.lock().unwrap();
         let a = c.seq.next();
-        c.path = lost_path.clone();
+        c.path = Some(lost_path.clone());
         a
     };
     let (stream4, feeder4) =
         AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
     let stream4_obs = stream4.clone();
     let sink4 = WavFileWriter::create(&lost_path, 16_000, 1).unwrap();
-    let session4 = pcm::start_with(&rec4.shared, attempt4, lost_path.clone(), move || {
+    let session4 = pcm::start_with(&rec4.shared, attempt4, Some(lost_path.clone()), None, move || {
         let sink4: Box<dyn AudioSink> = Box::new(sink4);
         Ok((stream4, sink4))
     })
@@ -402,7 +402,9 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
             attempt: attempt4,
             source: super::control::Source::Fake(super::control::FakeSession::new(
                 super::FakeMicrophone::silence().open().unwrap(),
-                lost_path.clone(),
+                Some(lost_path.clone()),
+                false,
+                None,
                 None,
             )),
             anchor: None,
@@ -429,14 +431,14 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
 
 #[test]
 fn control_state_machine_rejects_stop_when_idle_and_double_start() {
-    let mut c = Control::new(PathBuf::from("voice.webm"));
+    let mut c = Control::new(Some(PathBuf::from("voice.webm")));
     assert_eq!(c.status(), RecorderState::Idle);
     let err_effects: Vec<_> = c.step(Event::Stop, Some(0.0)).into_iter().collect();
     assert!(matches!(err_effects.as_slice(), [super::control::Effect::Reply(Err(_))]));
     assert_eq!(c.status(), RecorderState::Idle);
 
     let start_effects: Vec<_> = c
-        .step(Event::Start { path: PathBuf::from("voice.webm"), virtual_clock: false }, Some(0.0))
+        .step(Event::Start { path: Some(PathBuf::from("voice.webm")), virtual_clock: false }, Some(0.0))
         .into_iter()
         .collect();
     assert_eq!(start_effects.len(), 2);
@@ -444,12 +446,12 @@ fn control_state_machine_rejects_stop_when_idle_and_double_start() {
 
     // Double start while active is a no-op.
     assert!(
-        c.step(Event::Start { path: PathBuf::from("other.wav"), virtual_clock: false }, Some(0.5))
+        c.step(Event::Start { path: Some(PathBuf::from("other.wav")), virtual_clock: false }, Some(0.5))
             .into_iter()
             .next()
             .is_none()
     );
-    assert_eq!(c.path, PathBuf::from("voice.webm"));
+    assert_eq!(c.path, Some(PathBuf::from("voice.webm")));
 
     // Cleanly stopping during Asking abandons start back to Idle.
     let early: Vec<_> = c.step(Event::Stop, Some(0.6)).into_iter().collect();
@@ -466,5 +468,5 @@ fn control_state_machine_rejects_stop_when_idle_and_double_start() {
     assert_eq!(Recorder::supported(), expected_supported);
 
     // Ensure StoppedDevice helper stays clean.
-    assert_eq!(StoppedDevice::from_duration(2.5), StoppedDevice { duration: 2.5, path: None });
+    assert_eq!(StoppedDevice::from_duration(2.5), StoppedDevice { duration: 2.5, path: None, bytes: None });
 }

@@ -11,7 +11,7 @@ use super::container::{
 };
 use super::control::StopOutcome;
 use super::pcm;
-use super::{MicPermission, Options, RecordFormat, Shared};
+use super::{MicPermission, Options, RecordFormat, RecorderError, Shared};
 use crate::audio::wasapi::ComGuard;
 use crate::audio::{AudioInputConfig, AudioInputStream};
 use rune_core::machine::Attempt;
@@ -54,20 +54,22 @@ pub(super) fn request_permission(callback: Box<dyn FnOnce(MicPermission) + Send>
     callback(MicPermission::Granted);
 }
 
-pub(super) fn preflight() -> Result<(), String> {
+pub(super) fn preflight() -> Result<(), RecorderError> {
     Ok(())
 }
 
 pub(super) fn start(
     shared: &Arc<Shared>,
     attempt: Attempt,
-    path: &Path,
+    path: Option<&Path>,
     opts: &Options,
-) -> Result<Session, String> {
-    let path_owned = path.to_path_buf();
+) -> Result<Session, RecorderError> {
+    let path_owned = path.map(Path::to_path_buf);
+    let path_for_pcm = path_owned.clone();
     let opts_owned = opts.clone();
-    pcm::start_with(shared, attempt, path.to_path_buf(), move || {
-        open_windows_session(&path_owned, &opts_owned)
+    let max_duration = opts.max_duration;
+    pcm::start_with(shared, attempt, path_for_pcm, max_duration, move || {
+        open_windows_session(path_owned.as_deref(), &opts_owned)
     })
 }
 
@@ -92,9 +94,14 @@ pub(super) fn cancel(session: Session) {
 }
 
 fn open_windows_session(
-    path: &Path,
+    path: Option<&Path>,
     opts: &Options,
-) -> Result<(AudioInputStream, Box<dyn AudioSink>), String> {
+) -> Result<(AudioInputStream, Box<dyn AudioSink>), RecorderError> {
+    if path.is_none() && opts.format == RecordFormat::Aac {
+        return Err(RecorderError::Unsupported(
+            "in-memory AAC recording isn't supported on Windows; use RecordFormat::Wav or RecordFormat::OpusWebM".into(),
+        ));
+    }
     let capture_rate = match opts.format {
         // Media Foundation's built-in AAC encoder accepts 44.1 kHz or 48 kHz.
         RecordFormat::Aac => {
@@ -112,10 +119,10 @@ fn open_windows_session(
 
     match opts.format {
         RecordFormat::Aac => {
-            SinkWriterApi::get()?;
+            SinkWriterApi::get().map_err(RecorderError::Backend)?;
         }
         RecordFormat::OpusWebM => {
-            win_opus_fns()?;
+            win_opus_fns().map_err(RecorderError::Unsupported)?;
         }
         RecordFormat::Wav => {}
     }
@@ -123,12 +130,22 @@ fn open_windows_session(
     // Verify the capture stream opens before creating the output file so a missing microphone or
     // denied permission never leaves an empty file behind.
     let stream = AudioInputStream::open(cfg)
-        .map_err(|err| pcm::map_input_error(err, opts.device_id.as_deref()))?;
+        .map_err(|err| RecorderError::from_input(err, opts.device_id.as_deref()))?;
 
     let sink: Box<dyn AudioSink> = match opts.format {
-        RecordFormat::Wav => Box::new(WavFileWriter::create(path, capture_rate, channels)?),
-        RecordFormat::Aac => Box::new(MfAacSink::create(path, capture_rate, channels)?),
-        RecordFormat::OpusWebM => Box::new(WinOpusWebmSink::create(path, channels)?),
+        RecordFormat::Wav => match path {
+            Some(p) => Box::new(WavFileWriter::create_with_privacy(p, capture_rate, channels, opts.private_file)?),
+            None => Box::new(WavFileWriter::create_memory(capture_rate, channels)),
+        },
+        RecordFormat::Aac => {
+            let p = path.ok_or_else(|| {
+                RecorderError::Unsupported(
+                    "in-memory AAC recording isn't supported on Windows; use RecordFormat::Wav or RecordFormat::OpusWebM".into(),
+                )
+            })?;
+            Box::new(MfAacSink::create(p, capture_rate, channels).map_err(RecorderError::Backend)?)
+        }
+        RecordFormat::OpusWebM => Box::new(WinOpusWebmSink::create(path, channels, opts.private_file)?),
     };
     Ok((stream, sink))
 }
@@ -348,8 +365,8 @@ impl MfAacSink {
     }
 }
 
-impl AudioSink for MfAacSink {
-    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), String> {
+impl MfAacSink {
+    fn write_pcm_inner(&mut self, samples: &[f32]) -> Result<(), String> {
         let ch = usize::from(self.channels);
         let frames = samples.len() / ch;
         if frames == 0 {
@@ -403,11 +420,19 @@ impl AudioSink for MfAacSink {
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> Result<(), String> {
+}
+
+impl AudioSink for MfAacSink {
+    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), RecorderError> {
+        self.write_pcm_inner(samples).map_err(RecorderError::Backend)
+    }
+
+    fn finish(self: Box<Self>) -> Result<Option<Vec<u8>>, RecorderError> {
         // SAFETY: `self.writer` is live and `BeginWriting` succeeded; `Finalize` flushes the AAC
         // encoder and writes the MP4 `moov` atom.
         unsafe { self.writer.Finalize() }
-            .map_err(|e| format!("couldn't finalize AAC recording: {}", hr_message(e)))
+            .map(|()| None)
+            .map_err(|e| RecorderError::Backend(format!("couldn't finalize AAC recording: {}", hr_message(e))))
     }
 }
 
@@ -482,8 +507,8 @@ impl Drop for WinOpusWebmSink {
 }
 
 impl WinOpusWebmSink {
-    fn create(path: &Path, channels: u16) -> Result<Self, String> {
-        let api = win_opus_fns()?;
+    fn create(path: Option<&Path>, channels: u16, private_file: bool) -> Result<Self, RecorderError> {
+        let api = win_opus_fns().map_err(RecorderError::Unsupported)?;
         let channels = channels.clamp(1, 2);
         let mut err: c_int = 0;
         // SAFETY: `api.create` is `opus_encoder_create`; `err` is valid writable storage.
@@ -491,9 +516,13 @@ impl WinOpusWebmSink {
             (api.create)(OPUS_SAMPLE_RATE as i32, c_int::from(channels), OPUS_APPLICATION_AUDIO, &mut err)
         };
         if encoder.is_null() || err != 0 {
-            return Err(format!("couldn't initialize Opus encoder (error {err})"));
+            return Err(RecorderError::Backend(format!("couldn't initialize Opus encoder (error {err})")));
         }
-        let webm = match WebmFileWriter::create(path, OPUS_SAMPLE_RATE, channels, OPUS_DEFAULT_PRE_SKIP) {
+        let webm_res = match path {
+            Some(p) => WebmFileWriter::create_with_privacy(p, OPUS_SAMPLE_RATE, channels, OPUS_DEFAULT_PRE_SKIP, private_file),
+            None => WebmFileWriter::create_memory(OPUS_SAMPLE_RATE, channels, OPUS_DEFAULT_PRE_SKIP),
+        };
+        let webm = match webm_res {
             Ok(w) => w,
             Err(e) => {
                 // SAFETY: `encoder` was created above and must be freed on file-creation failure.
@@ -512,7 +541,7 @@ impl WinOpusWebmSink {
         })
     }
 
-    fn encode_frame(&mut self, frame: &[f32]) -> Result<(), String> {
+    fn encode_frame(&mut self, frame: &[f32]) -> Result<(), RecorderError> {
         // SAFETY: `self.encoder` is live, `frame` holds `OPUS_FRAME_SAMPLES * channels` floats,
         // and `self.packet_buf` holds `MAX_OPUS_PACKET_BYTES` writable bytes.
         let written = unsafe {
@@ -525,7 +554,7 @@ impl WinOpusWebmSink {
             )
         };
         if written < 0 {
-            return Err(format!("Opus encoding failed (error {written})"));
+            return Err(RecorderError::Backend(format!("Opus encoding failed (error {written})")));
         }
         let ts_ms = self.frames_encoded * 1_000 / u64::from(OPUS_SAMPLE_RATE);
         if let Some(webm) = self.webm.as_mut() {
@@ -537,7 +566,7 @@ impl WinOpusWebmSink {
 }
 
 impl AudioSink for WinOpusWebmSink {
-    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), String> {
+    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), RecorderError> {
         self.pending.extend_from_slice(samples);
         let frame_samples = OPUS_FRAME_SAMPLES * usize::from(self.channels);
         let mut consumed = 0usize;
@@ -552,7 +581,7 @@ impl AudioSink for WinOpusWebmSink {
         Ok(())
     }
 
-    fn finish(mut self: Box<Self>) -> Result<(), String> {
+    fn finish(mut self: Box<Self>) -> Result<Option<Vec<u8>>, RecorderError> {
         let ch = usize::from(self.channels);
         let frame_samples = OPUS_FRAME_SAMPLES * ch;
         let tail_frames = self.pending.len() / ch;
@@ -566,7 +595,7 @@ impl AudioSink for WinOpusWebmSink {
         let duration_ms = total_frames as f64 * 1_000.0 / f64::from(OPUS_SAMPLE_RATE);
         match self.webm.take() {
             Some(webm) => webm.finalize(duration_ms),
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 }
