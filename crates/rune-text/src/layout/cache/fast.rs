@@ -445,7 +445,7 @@ impl<T> super::Cache<T> {
     }
 
     #[inline]
-    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T, u32) -> bool) {
+    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T, u32, bool) -> bool) {
         if self.map.is_empty() {
             return;
         }
@@ -460,7 +460,7 @@ impl<T> super::Cache<T> {
         let mut prob_bytes = 0u64;
         for e in self.map.values_mut() {
             let advance = g.wrapping_sub(e.used);
-            if advance != 0 && advance < (1u32 << 31) && pred(&e.value, e.used) {
+            if advance != 0 && advance < (1u32 << 31) && pred(&e.value, e.used, e.is_promoted()) {
                 e.touch(g);
             }
             if e.used == target_gen {

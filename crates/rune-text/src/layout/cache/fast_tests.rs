@@ -324,7 +324,7 @@ fn touch_where_skips_entries_already_at_or_newer_than_target_gen() {
     cache.insert(3, Entry::new(30, 6, 16, 3));
 
     let mut inspected = Vec::new();
-    cache.touch_where(5, |&v, _| {
+    cache.touch_where(5, |&v, _, _| {
         inspected.push(v);
         true
     });

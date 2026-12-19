@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::PROB_RING_BUCKET_CAP;
 use super::super::evict::{
-    PROB_MAX_AGE_COMMITS, evict_shared_slru, evict_to, take_stale_scans,
+    PROB_MAX_AGE_COMMITS, PROB_STALE_BYTES, evict_shared_slru, evict_to, take_stale_scans,
 };
 use super::super::maintenance::take_kept_touch_scans;
 use super::super::{Cache, Entry, ShapeIndex};
@@ -376,4 +376,79 @@ fn prob_ring_keeps_touch_kept_layouts_deferred_and_handles_paragraphs_and_demoti
     assert!(!cache.contains_key(&2), "demoted over-age entry must evict on fallback scan");
     assert!(!cache.has_probationary());
     assert!(!cache.prob_ring_overflow());
+}
+
+#[test]
+fn deferred_flush_does_not_promote_unpinned_probationary_entry_in_window() {
+    let style = TextStyle::new(14.0, 400.0);
+    let setup = || -> (TextSystem, Rc<BrokenParagraph>, u64, u64) {
+        let mut ts = TextSystem::default();
+        // Commit 0 -> 1: establish `Fresh { last_gen: 1 }` with one promoted layout.
+        let kept = ts.layout_rich("Promoted window layout", &[], style, 1.0, Some(260.0));
+        let kept_key = kept.cache_key.get();
+        ts.end_commit();
+        take_kept_touch_scans();
+        ts.touch_kept_layouts();
+        assert_eq!(take_kept_touch_scans(), 1);
+        ts.end_commit();
+
+        // Commit 2: insert an unpinned probationary entry inside the deferred window.
+        let transient = ts.layout_rich("Unpinned window transient", &[], style, 1.0, Some(260.0));
+        let transient_key = transient.cache_key.get();
+        drop(transient);
+        ts.touch_kept_layouts();
+        ts.end_commit();
+
+        // Commit 3: defer again so `pending_gen = 3` and `transient.used = 2` is in `[1, 3)`.
+        ts.touch_kept_layouts();
+        ts.end_commit();
+        assert_eq!(take_kept_touch_scans(), 0);
+        let entry = ts.layouts.get(&transient_key).expect("transient still age 1");
+        assert!(!entry.is_promoted());
+        assert_eq!(entry.used, 2);
+        (ts, kept, kept_key, transient_key)
+    };
+
+    // 1. `rest()` flush preserves promoted `kept` (released after end_commit) and evicts `transient`.
+    let (mut ts, kept, kept_key, transient_key) = setup();
+    drop(kept);
+    ts.rest();
+    assert_eq!(take_kept_touch_scans(), 1);
+    assert!(ts.layouts.contains_key(&kept_key), "promoted entry in window must survive rest()");
+    assert!(
+        !ts.layouts.contains_key(&transient_key),
+        "unpinned probationary entry in [last_gen, pending_gen) must not be promoted across rest()",
+    );
+
+    // 2. `end_commit()` overflow flush leaves `transient` unpromoted so SLRU ages it out at gen 4.
+    let (mut ts, kept, kept_key, transient_key) = setup();
+    let cur_g = ts.generation;
+    ts.layouts.insert(0xc011_0001, make_entry(cur_g, 0xc011_0001));
+    ts.layouts.insert(0xc011_0002, make_entry(cur_g.wrapping_add(4), 0xc011_0002));
+    assert!(ts.layouts.prob_ring_overflow());
+    ts.end_commit();
+    assert_eq!(take_kept_touch_scans(), 1);
+    assert!(ts.layouts.contains_key(&kept_key));
+    assert!(
+        !ts.layouts.contains_key(&transient_key),
+        "unpinned probationary entry in window must evict after overflow flush",
+    );
+    drop(kept);
+
+    // 3. `end_commit()` budget flush (`prob_bytes > PROB_STALE_BYTES`) also leaves it unpromoted.
+    let (mut ts, kept, kept_key, transient_key) = setup();
+    let cur_g = ts.generation;
+    ts.layouts.insert(
+        0xb0d6_0001,
+        make_entry(cur_g, 0xb0d6_0001).with_min_cost(PROB_STALE_BYTES + 1),
+    );
+    assert!(!ts.layouts.prob_ring_overflow());
+    ts.end_commit();
+    assert_eq!(take_kept_touch_scans(), 1);
+    assert!(ts.layouts.contains_key(&kept_key));
+    assert!(
+        !ts.layouts.contains_key(&transient_key),
+        "unpinned probationary entry in window must evict after budget flush",
+    );
+    drop(kept);
 }

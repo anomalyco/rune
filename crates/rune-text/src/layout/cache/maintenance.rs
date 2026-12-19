@@ -657,15 +657,18 @@ impl TextSystem {
             deferred_since
                 .is_some_and(|last_gen| used.wrapping_sub(last_gen) < g.wrapping_sub(last_gen))
         };
-        self.layouts
-            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
-        self.paragraphs
-            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
-        self.elisions.touch_where(g, |v, used| {
-            in_window(used) || Rc::strong_count(&v.layout) > 1
+        self.layouts.touch_where(g, |v, used, promoted| {
+            (promoted && in_window(used)) || Rc::strong_count(v) > 1
         });
-        self.runs
-            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
+        self.paragraphs.touch_where(g, |v, used, promoted| {
+            (promoted && in_window(used)) || Rc::strong_count(v) > 1
+        });
+        self.elisions.touch_where(g, |v, used, promoted| {
+            (promoted && in_window(used)) || Rc::strong_count(&v.layout) > 1
+        });
+        self.runs.touch_where(g, |v, used, promoted| {
+            (promoted && in_window(used)) || Rc::strong_count(v) > 1
+        });
         self.shape_index.mark_kept_touch_fresh(g);
     }
 
