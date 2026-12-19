@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rune_motion::{NodeId, Vec2};
 
 use super::geom::{PopulatedRange, PresentRect};
-use super::pose::{ArmedPoseLayer, PoseFrameInput, PoseRejectReason};
+use super::pose::{ArmedPoseLayer, POSE_MAX_STATIONARY_SPANS, PoseFrameInput, PoseRejectReason};
 use super::types::sanitize_scale;
 
 /// Logical scroll-offset / spacer threshold (points, `2^17`) at and above which vertical virtual
@@ -182,9 +182,19 @@ pub struct VirtualWindowCertificate {
     /// pre-pose `on_visible_rows` range lookup and `O(1)` in-place bound sliding without `f32`
     /// drift or full rebuilds.
     pub mounted_row_bounds: Arc<[(f64, f64)]>,
+    /// Number of active out-of-window pinned sticky headers (`0..=POSE_MAX_STATIONARY_SPANS`).
+    pub pinned_headers_len: u8,
+    /// Exact ascending row indices of `VirtualList::pinned_headers` at arm time (unused slots `0`).
+    pub pinned_headers: [usize; POSE_MAX_STATIONARY_SPANS],
 }
 
 impl VirtualWindowCertificate {
+    /// Active pinned sticky header row indices captured at arm time (`&[]` when none).
+    #[inline]
+    pub fn pinned_headers(&self) -> &[usize] {
+        &self.pinned_headers[..(self.pinned_headers_len as usize).min(POSE_MAX_STATIONARY_SPANS)]
+    }
+
     /// Converts a candidate absolute viewport vertical scroll offset `scroll_y` into list-local
     /// coordinates using `VirtualList::at(scroll_y, false)` semantics for a settled vertical list.
     #[inline]
@@ -308,6 +318,8 @@ impl VirtualWindowCertificate {
             && (!self.has_visible_rows_observer
                 || (self.observed_visible_start <= self.observed_visible_end
                     && self.observed_visible_end <= self.total_rows))
+            && self.pinned_headers_len as usize <= POSE_MAX_STATIONARY_SPANS
+            && self.pinned_headers().iter().all(|&h| h < self.total_rows)
     }
 
     /// `O(log M)` lookup over [`Self::mounted_row_bounds`] returning the visible row range

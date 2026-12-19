@@ -503,6 +503,10 @@ fn bridge_wake_deadline_and_advance_to_handle_large_timestamps() {
             painted_coverage: PaintedCoverage::default(),
             virtual_window: None,
             scroll_chrome: None,
+            stationary_span_count: 0,
+            stationary_spans: Default::default(),
+            stationary_targets: Default::default(),
+            has_stationary_targets: false,
             content_hash: 1,
         };
         let spec = RetainedLayerSpec::new(RetainedLayerId(7))

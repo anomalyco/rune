@@ -265,9 +265,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             || v.passed()
             || v.layout_origin != 0.0
             || f64::from(v.pad_start()) + v.before_f64 >= 16_777_216.0
-            // Unpinned `virtual_sticky_headers` stay Phase-A bounded via `ScrollThresholdBounds`;
-            // actively out-of-window `pinned_headers` always fail closed.
-            || !v.pinned_headers.is_empty()
+            // Out-of-window `pinned_headers` are admitted when bounded and mounted as Clamped|Pushed.
+            || !self.virtual_pinned_headers_pose_ok(viewport_idx, list_idx, lp, st, v, eval_y, explicit_y.is_some() || (eval_y - st.offset).abs() > 1e-6)
             || v.focused_row.is_some()
             || !v.selection.pins.rows().is_empty()
             || !v.selection.pins.texts().is_empty()
@@ -469,9 +468,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         }
         let tb = painted_coverage.threshold_bounds;
 
-        let mounted_row_bounds: std::sync::Arc<[(f64, f64)]> = (cur.start..cur.end)
-            .map(|r| (pad + v.prefix(r), pad + v.row_end(r + 1)))
-            .collect();
+        let Some((pinned_headers, pinned_headers_len)) = super::stationary::pack_pinned_headers(v.pinned_headers.as_slice()) else { block_cert!() };
+        let mounted_row_bounds: std::sync::Arc<[(f64, f64)]> = (cur.start..cur.end).map(|r| (pad + v.prefix(r), pad + v.row_end(r + 1))).collect();
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let subtree_digest = self.scrollport_scoped_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
@@ -509,6 +507,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             offset_min_inclusive: tb.min_inclusive,
             offset_max_inclusive: tb.max_inclusive,
             mounted_row_bounds,
+            pinned_headers_len,
+            pinned_headers,
         };
 
         let vp_size = cap.base_bounds.size();
@@ -593,6 +593,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             || v.extents_gen() != cert.extents_gen
             || v.row_count() != cert.total_rows
             || v.mounted_row_range() != (cert.mounted_start..cert.mounted_end)
+            || v.pinned_headers.as_slice() != cert.pinned_headers()
             || v.top.to_bits() != cert.list_top_pt.to_bits()
             || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
             || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()

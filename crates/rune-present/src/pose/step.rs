@@ -142,6 +142,8 @@ pub fn step_pose_fast_path(
                 scissor_px,
                 chrome_count,
                 chrome,
+                stationary_span_count: armed.stationary_span_count,
+                stationary_spans: armed.stationary_spans,
             };
             *state = PoseFastPathState::PosePending {
                 armed,

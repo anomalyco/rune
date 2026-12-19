@@ -100,6 +100,10 @@ fn make_content(id: u64, z_slot: usize, base_thumb_slot: Option<u32>) -> Retaine
         painted_coverage: PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: Some(chrome_with_thumb(base_thumb_slot)),
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: id,
     }
 }
@@ -130,6 +134,8 @@ fn arm_bridge(bridge: &mut PresentBridge) {
         ),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
         atlas_epoch: 1,
         binding_epoch: 1,
         last_frame_id: FrameId(1),

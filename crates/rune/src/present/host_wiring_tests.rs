@@ -234,6 +234,10 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         painted_coverage: super::PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: 1,
     };
     let mut shifts = CompositeShifts::default();

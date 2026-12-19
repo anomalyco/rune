@@ -165,6 +165,12 @@ impl PresentBridge {
             mix_u64(&mut ha, &mut hb, c.surface_slot as u64);
             mix_u64(&mut ha, &mut hb, c.overlay_slot as u64);
             mix_u64(&mut ha, &mut hb, c.content_hash);
+            mix_u64(&mut ha, &mut hb, u64::from(c.stationary_targets.count));
+            for &[s, e] in &c.stationary_targets.overlay
+                [..(c.stationary_targets.count as usize).min(crate::pose::POSE_MAX_STATIONARY_SPANS)]
+            {
+                mix_u64(&mut ha, &mut hb, u64::from(s) | (u64::from(e) << 32));
+            }
             mix_u64(&mut ha, &mut hb, c.overlay_local_rects.len() as u64);
             for r in &c.overlay_local_rects {
                 let lo = u64::from(r.x.to_bits()) | (u64::from(r.y.to_bits()) << 32);

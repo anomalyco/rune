@@ -114,6 +114,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 if closed.has_marker() { k.recs[p].set_has_marker(true); }
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
+            if self.retained_stationary_span_active() { self.close_retained_stationary_span_if_node(r); }
             if self.retained_capture_is_node(r) { self.close_open_retained_capture(); }
             #[cfg(debug_assertions)]
             if self.paint.keep.or_init().verify.get(r).is_some_and(|&o| o != NONE) { self.keep_check(r); }

@@ -318,17 +318,23 @@ pub(crate) fn build_hit_order(
         let Some(clip) = sample.visible_bounds.and_then(|c| c.intersect(viewport)) else {
             continue;
         };
+        let stationary_origin = sample.screen_bounds.origin();
         let content_origin = Vec2::new(
-            sample.screen_bounds.x - sample.snapped_scroll_offset.x,
-            sample.screen_bounds.y - sample.snapped_scroll_offset.y,
+            stationary_origin.x - sample.snapped_scroll_offset.x,
+            stationary_origin.y - sample.snapped_scroll_offset.y,
         );
         for (local_idx, region) in layer.hit_regions.iter().enumerate().rev() {
             if !region.pointer_events || (sample.opacity <= 0.0 && !region.hit_test_invisible) {
                 continue;
             }
+            let origin = if region.stationary {
+                stationary_origin
+            } else {
+                content_origin
+            };
             let screen_rect = PresentRect::new(
-                content_origin.x + region.local_rect.x,
-                content_origin.y + region.local_rect.y,
+                origin.x + region.local_rect.x,
+                origin.y + region.local_rect.y,
                 region.local_rect.w,
                 region.local_rect.h,
             );

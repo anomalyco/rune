@@ -1,10 +1,10 @@
-//! Phase-A `.sticky_top` `PoseOnly` `ScrollThresholdBounds` tests:
-//! - Admits `PoseOnly` while strictly unstuck (`y < y_stick`) and while strictly pushed
-//!   (`y > y_push`).
-//! - Exits cleanly via `OutsidePaintedCoverage` + same-gesture re-arm on crossing `y_stick` or
-//!   `y_push` into clamped state, and refuses to arm while clamped.
-//! - Admits `stuck_shadow` while strictly unstuck (clamped before `y_stick`) or pushed, and fails
-//!   closed once stuck (`Clamped`); `stuck_fade` still always fails closed.
+//! `.sticky_top` `PoseOnly` `ScrollThresholdBounds` and stationary-span tests:
+//! - Admits `PoseOnly` while strictly unstuck (`y < y_stick`), strictly clamped (`(y_min, y_max)`
+//!   with 1 device-pixel padding or `[0, y_max)` when flush-top), and strictly pushed (`y > y_push`).
+//! - Exits cleanly via `OutsidePaintedCoverage` + same-gesture re-arm across `y_stick` / `y_push`,
+//!   and fails closed on `ClampedBoundary` (including inside `SHADOW_RAMP`) while keeping re-arm.
+//! - Rejects intermediate clipping ancestors, `> POSE_MAX_STATIONARY_SPANS` clamped headers, and
+//!   `stuck_fade`; keeps clamped hit targets stationary during `PoseOnly` scrolling.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -172,16 +172,44 @@ fn sticky_top_admits_pose_only_while_unstuck_or_pushed_and_exits_at_clamped_edge
         "crossing y_stick must request same-gesture re-arm"
     );
 
-    // While clamped (y = 110 in [90, 260]), PoseOnly must stay declined while preserving
-    // same-gesture re-arm across the clamped fallback commit.
+    // While strictly clamped (y = 110 inside (91, 259) at 1x), PoseOnly captures with 1 stationary
+    // span and steps across the interior with zero view rebuilds.
+    let _ = rt.frame(1.0 / 120.0);
+    let clamped = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("strictly clamped sticky_top header must capture eligible retained content");
+    assert_eq!(clamped.stationary_span_count, 1);
+    let tb_clamp = clamped.painted_coverage.threshold_bounds;
+    assert_eq!(tb_clamp.min_pt, 91.0);
+    assert!(!tb_clamp.min_inclusive);
+    assert_eq!(tb_clamp.max_pt, 259.0);
+    assert!(!tb_clamp.max_inclusive);
+    let clamp_plan = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("strictly clamped sticky_top header must arm PoseOnly");
+    assert_eq!(clamp_plan.stationary_span_count, 1);
+    assert!(clamp_plan.has_valid_stationary_spans());
+    let views_clamped = rt.state.views.get();
+    for dy in [-50.0f32, -40.0] {
+        wheel_y(&mut rt, dy, GesturePhase::Moved);
+        let step_plan = rt
+            .present_step_pose_headless([240, 190])
+            .expect("strictly clamped range (91, 259) must stay on PoseOnly");
+        assert_eq!(step_plan.stationary_span_count, 1);
+    }
+    assert_eq!(rt.state.views.get(), views_clamped);
+
+    // Landing on the boundary pixel y = 260 (ClampedBoundary) exits via OutsidePaintedCoverage,
+    // refuses to arm, and preserves same-gesture re-arm across the fallback commit.
+    wheel_y(&mut rt, -60.0, GesturePhase::Moved);
     let _ = rt.frame(1.0 / 120.0);
     assert!(
         rt.present_layer_content(RetainedLayerId(1)).is_none(),
-        "clamped sticky_top header must route to fallback"
+        "ClampedBoundary sticky_top header must route to fallback"
     );
     assert!(
         rt.present_arm_pose_headless([240, 190]).is_err(),
-        "actively clamped sticky_top header must fail closed"
+        "ClampedBoundary sticky_top header must fail closed"
     );
     assert!(
         rt.core()
@@ -190,13 +218,12 @@ fn sticky_top_admits_pose_only_while_unstuck_or_pushed_and_exits_at_clamped_edge
             .as_deref()
             .unwrap()
             .wants_lazy_pose_arm(),
-        "same-gesture re-arm must survive clamped fallback frames"
+        "same-gesture re-arm must survive ClampedBoundary fallback frames"
     );
 
-    // 3. Continuing the SAME continuous scroll gesture directly past y_push = 260 (110 -> 300)
-    //    captures on the VERY FIRST pushed frame (using previewed current drawn_y, not stale
-    //    clamped st.drawn) and keeps same-gesture re-arm ready without a new gesture!
-    wheel_y(&mut rt, -190.0, GesturePhase::Moved);
+    // 3. Continuing the SAME continuous scroll gesture directly past y_push = 260 (260 -> 300)
+    //    captures on the VERY FIRST pushed frame and keeps same-gesture re-arm ready!
+    wheel_y(&mut rt, -40.0, GesturePhase::Moved);
     let _ = rt.frame(1.0 / 120.0);
     let pushed = rt
         .present_layer_content(RetainedLayerId(1))
@@ -301,12 +328,12 @@ fn sticky_top_with_stuck_shadow_admits_unstuck_clamps_before_stick_and_rejects_o
     }
     assert_eq!(rt.state.views.get(), views0);
 
-    // 2. Crossing y_stick = 90 (80 -> 110) exits cleanly via OutsidePaintedCoverage + re-arm
-    //    right before the shadow appears.
+    // 2. Crossing y_stick = 90 into the 8 pt SHADOW_RAMP (80 -> 94) exits cleanly via
+    //    OutsidePaintedCoverage + re-arm while the shadow fades in.
     let rej_before = rt
         .present_pose_telemetry()
         .rejection_count(PoseRejectReason::OutsidePaintedCoverage);
-    wheel_y(&mut rt, -30.0, GesturePhase::Moved);
+    wheel_y(&mut rt, -14.0, GesturePhase::Moved);
     assert_eq!(
         rt.present_pose_telemetry()
             .rejection_count(PoseRejectReason::OutsidePaintedCoverage),
@@ -323,26 +350,28 @@ fn sticky_top_with_stuck_shadow_admits_unstuck_clamps_before_stick_and_rejects_o
         "crossing y_stick with stuck_shadow must request same-gesture re-arm"
     );
 
-    // 3. Once stuck (y = 110 in [90, 260]), PoseOnly is rejected and normal paint draws the shadow.
+    // 3a. Inside SHADOW_RAMP (y = 94 in [90, 99]), PoseOnly stays on fallback (`ClampedBoundary`)
+    //     while preserving same-gesture re-arm.
     let _ = rt.frame(1.0 / 120.0);
     assert!(
         rt.present_layer_content(RetainedLayerId(1)).is_none(),
-        "stuck sticky_top with stuck_shadow must fail closed to fallback"
+        "mid-ramp stuck_shadow must fail closed to fallback"
     );
     assert!(
         rt.present_arm_pose_headless([240, 190]).is_err(),
-        "stuck sticky_top with stuck_shadow must refuse PoseOnly arming"
+        "mid-ramp stuck_shadow must refuse PoseOnly arming"
     );
-    let hdr_idx_stuck = rt
+    let hdr_idx_ramp = rt
         .core()
         .tree
         .nodes
         .iter()
         .position(|n| n.key.as_deref() == Some("hdr"))
         .expect("hdr node");
+    let ramp_alpha = rt.core().stuck_shadow_alpha(hdr_idx_ramp);
     assert!(
-        rt.core().stuck_shadow_alpha(hdr_idx_stuck) > 0.0,
-        "stuck header must render its stuck_shadow on normal paint"
+        ramp_alpha > 0.0 && ramp_alpha < 1.0,
+        "mid-ramp header must render partial stuck_shadow (got {ramp_alpha})"
     );
     assert!(
         rt.core()
@@ -351,12 +380,35 @@ fn sticky_top_with_stuck_shadow_admits_unstuck_clamps_before_stick_and_rejects_o
             .as_deref()
             .unwrap()
             .wants_lazy_pose_arm(),
-        "same-gesture re-arm must survive clamped stuck_shadow fallback frames"
+        "same-gesture re-arm must survive mid-ramp stuck_shadow fallback frames"
     );
 
-    // 4. Past y_push = 260 (110 -> 300), sticky shift and shadow alpha are constant again and
+    // 3b. Past SHADOW_RAMP + 1 px (y = 110 in (99, 259)), stuck_shadow alpha is saturated at 1.0
+    //     and PoseOnly admits the clamped span directly.
+    wheel_y(&mut rt, -16.0, GesturePhase::Moved);
+    let _ = rt.frame(1.0 / 120.0);
+    let clamped = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("saturated stuck_shadow clamped header must capture eligible retained content");
+    assert_eq!(clamped.stationary_span_count, 1);
+    let tb_clamp = clamped.painted_coverage.threshold_bounds;
+    assert_eq!(tb_clamp.min_pt, 99.0);
+    assert!(!tb_clamp.min_inclusive);
+    assert_eq!(tb_clamp.max_pt, 259.0);
+    assert!(!tb_clamp.max_inclusive);
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("saturated stuck_shadow clamped header must arm PoseOnly");
+    let views_sat = rt.state.views.get();
+    wheel_y(&mut rt, -40.0, GesturePhase::Moved);
+    let _ = rt
+        .present_step_pose_headless([240, 190])
+        .expect("saturated stuck_shadow clamped step must stay on PoseOnly");
+    assert_eq!(rt.state.views.get(), views_sat);
+
+    // 4. Past y_push = 260 (150 -> 300), sticky shift and shadow alpha are constant again and
     //    PoseOnly captures on the first pushed frame with travel clamped to (260, +inf).
-    wheel_y(&mut rt, -190.0, GesturePhase::Moved);
+    wheel_y(&mut rt, -150.0, GesturePhase::Moved);
     let _ = rt.frame(1.0 / 120.0);
     let pushed = rt
         .present_layer_content(RetainedLayerId(1))
@@ -390,4 +442,268 @@ fn sticky_top_with_stuck_fade_always_fails_closed() {
         rt.present_arm_pose_headless([240, 190]).is_err(),
         "stuck_fade: dynamic sticky visual effect must fail closed even while unstuck"
     );
+}
+
+#[test]
+fn sticky_top_flush_top_admits_from_zero_and_gates_clipping_ancestor_and_cap() {
+    // 1. Flush-top header (t0 = 0, inset = 0, h = 30, b0 = 400, no shadow) -> [0, 369).
+    fn flush_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 400.0), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 150.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .size(180.0, 400.0)
+                        .child(el().key("hdr").size(180.0, 30.0).fill(CARD_B).sticky_top(0.0))
+                        .child(el().size(180.0, 370.0).fill(CARD_A)),
+                )
+                .retained_layer(spec),
+        )
+    }
+    let mut rt = Runtime::new((), flush_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let content = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("flush-top clamped header must capture from y = 0");
+    assert_eq!(content.stationary_span_count, 1);
+    let tb = content.painted_coverage.threshold_bounds;
+    assert_eq!(tb.min_pt, 0.0);
+    assert!(tb.min_inclusive);
+    assert_eq!(tb.max_pt, 369.0);
+    assert!(!tb.max_inclusive);
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("flush-top clamped header must arm PoseOnly at y = 0");
+
+    // 2. Intermediate clipping ancestor forces ClampedBoundary (fail closed).
+    fn clipped_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 400.0), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 150.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .size(180.0, 400.0)
+                        .clip_y()
+                        .child(el().key("hdr").size(180.0, 30.0).fill(CARD_B).sticky_top(0.0))
+                        .child(el().size(180.0, 370.0).fill(CARD_A)),
+                )
+                .retained_layer(spec),
+        )
+    }
+    let mut rt_clip = Runtime::new((), clipped_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt_clip);
+    assert!(
+        rt_clip.present_layer_content(RetainedLayerId(1)).is_none(),
+        "clamped sticky header under clipping ancestor must fail closed"
+    );
+
+    // 3. Up to 4 simultaneous clamped headers are admitted; 5 fail closed.
+    fn multi_view(count: &usize, _: &mut Cx<usize>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 800.0), 0.0));
+        let mut box_el = col().size(180.0, 800.0).fill(CARD_A);
+        for k in 0..*count {
+            let key = format!("h-{k}");
+            box_el = box_el.child(
+                el().key(key)
+                    .absolute((k as f32) * 30.0, 40.0 + (k as f32) * 10.0)
+                    .size(24.0, 20.0)
+                    .fill(CARD_B)
+                    .sticky_top((k as f32) * 20.0),
+            );
+        }
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(box_el)
+                .retained_layer(spec),
+        )
+    }
+    let mut rt4 = Runtime::new(4usize, multi_view, (240.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt4);
+    wheel_y(&mut rt4, -120.0, GesturePhase::Moved);
+    let _ = rt4.frame(1.0 / 120.0);
+    let c4 = rt4
+        .present_layer_content(RetainedLayerId(1))
+        .expect("4 simultaneous clamped headers must capture");
+    assert_eq!(c4.stationary_span_count, 4);
+    let p4 = rt4
+        .present_arm_pose_headless([240, 240])
+        .expect("4 simultaneous clamped headers must arm PoseOnly");
+    assert_eq!(p4.stationary_span_count, 4);
+
+    let mut rt5 = Runtime::new(5usize, multi_view, (240.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt5);
+    wheel_y(&mut rt5, -120.0, GesturePhase::Moved);
+    let _ = rt5.frame(1.0 / 120.0);
+    assert!(
+        rt5.present_layer_content(RetainedLayerId(1)).is_none(),
+        "5 simultaneous clamped headers must exceed cap and fail closed"
+    );
+}
+
+#[test]
+fn sticky_top_clamped_hit_testing_stays_stationary_during_pose_only() {
+    #[derive(Default)]
+    struct HitState {
+        views: Rc<Cell<u64>>,
+        hits: Vec<usize>,
+    }
+    fn view(s: &HitState, _: &mut Cx<HitState>) -> El {
+        s.views.set(s.views.get() + 1);
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 2_430.0), 0.0));
+        let mut inner = col().size(180.0, 2_430.0).child(
+            el().key("hdr")
+                .size(180.0, 30.0)
+                .fill(CARD_B)
+                .sticky_top(0.0)
+                .on_press(|s: &mut HitState| s.hits.push(usize::MAX)),
+        );
+        for i in 0..80usize {
+            let key = format!("row-{i}");
+            inner = inner.child(
+                el().key(key)
+                    .size(180.0, 30.0)
+                    .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+                    .on_press(move |s: &mut HitState| s.hits.push(i)),
+            );
+        }
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(inner)
+                .retained_layer(spec),
+        )
+    }
+    let mut rt = Runtime::new(HitState::default(), view, (240.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let content = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("flush-top interactive sticky header must capture");
+    assert!(content.has_stationary_targets);
+    let _ = rt
+        .present_arm_pose_headless([240, 240])
+        .expect("flush-top interactive sticky header must arm PoseOnly");
+    let views0 = rt.state.views.get();
+    assert_eq!(rt.element_at(50.0, 25.0).and_then(|p| p.key().map(str::to_owned)).as_deref(), Some("hdr"));
+    assert_eq!(rt.element_at(50.0, 55.0).and_then(|p| p.key().map(str::to_owned)).as_deref(), Some("row-0"));
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, -90.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Moved)
+            .precise(true)
+            .notch(false),
+    );
+    let _ = rt
+        .present_step_pose_headless([240, 240])
+        .expect("PoseOnly scroll with stationary sticky header must succeed");
+    assert_eq!(rt.state.views.get(), views0);
+    assert_eq!(rt.element_at(50.0, 25.0).and_then(|p| p.key().map(str::to_owned)).as_deref(), Some("hdr"));
+    assert_eq!(rt.element_at(50.0, 55.0).and_then(|p| p.key().map(str::to_owned)).as_deref(), Some("row-3"));
+}
+
+#[test]
+fn virtual_rows_pinned_sticky_header_certifies_and_steps_pose_only() {
+    struct VState {
+        views: Rc<Cell<u64>>,
+    }
+    fn view(s: &VState, _: &mut Cx<VState>) -> El {
+        s.views.set(s.views.get() + 1);
+        let list = col()
+            .key("rows")
+            .w_full()
+            .virtual_rows(
+                200,
+                40.0,
+                |_: &VState, i| format!("r-{i}").into(),
+                |_: &VState, i| {
+                    let mut item = el()
+                        .size(180.0, 40.0)
+                        .fill(if i % 100 == 0 { CARD_B } else { CARD_A });
+                    if i % 100 == 0 {
+                        item = item.sticky_top(0.0);
+                    }
+                    item
+                },
+            )
+            .virtual_sticky_headers([0, 100])
+            .virtual_overscan(2.0, 1.0);
+        let spec = RetainedLayerSpec::new(RetainedLayerId(1))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 160.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list)
+                .retained_layer(spec),
+        )
+    }
+    let mut rt = Runtime::new(
+        VState { views: Rc::new(Cell::new(0)) },
+        view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    for _ in 0..64 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 1_000.0));
+    for _ in 0..64 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    let list_path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("rows"))
+        .expect("rows node")
+        .path
+        .clone();
+    assert_eq!(rt.core().commit.virtuals[list_path.as_str()].pinned_headers.as_slice(), &[0]);
+    let content = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("virtual_rows with clamped pinned header must capture eligible content");
+    assert_eq!(content.stationary_span_count, 1);
+    let cert = content
+        .virtual_window
+        .as_ref()
+        .expect("virtual_rows with clamped pinned header must certify VirtualWindowCertificate");
+    assert_eq!(cert.pinned_headers(), &[0]);
+
+    let plan = rt
+        .present_arm_pose_headless([240, 200])
+        .expect("virtual_rows with clamped pinned header must arm PoseOnly");
+    assert_eq!(plan.stationary_span_count, 1);
+    let views0 = rt.state.views.get();
+    wheel_y(&mut rt, -20.0, GesturePhase::Moved);
+    let _ = rt
+        .present_step_pose_headless([240, 200])
+        .expect("PoseOnly step inside virtual window with pinned header must succeed");
+    assert_eq!(rt.state.views.get(), views0);
 }

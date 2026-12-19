@@ -1026,7 +1026,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                     }
                     if matches!(
                         self.sticky_top_phase_for_node(idx, j, st.offset, drawn_y),
-                        Ok(crate::runtime::scroll::sticky::StickyTopPhase::Clamped)
+                        Ok(crate::runtime::scroll::sticky::StickyTopPhase::ClampedBoundary)
                     ) {
                         return true;
                     }

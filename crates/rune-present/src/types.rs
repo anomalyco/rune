@@ -326,6 +326,7 @@ pub struct HitRegion {
     pub local_rect: PresentRect,
     pub pointer_events: bool,
     pub hit_test_invisible: bool,
+    pub stationary: bool,
 }
 
 impl HitRegion {
@@ -338,11 +339,13 @@ impl HitRegion {
             local_rect,
             pointer_events: true,
             hit_test_invisible: false,
+            stationary: false,
         }
     }
 
     const_setters! { with_pointer_events(pointer_events: bool) }
     const_setters! { with_hit_test_invisible(hit_test_invisible: bool) }
+    const_setters! { with_stationary(stationary: bool) }
 }
 
 /// Initial scroll configuration attached to an opt-in scrollable retained layer.

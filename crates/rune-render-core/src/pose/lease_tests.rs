@@ -74,6 +74,8 @@ fn base_plan(
         scissor_px,
         chrome_count: 0,
         chrome: [PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS],
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
     }
 }
 
@@ -246,4 +248,35 @@ fn pose_lease_encoder_matches_renderer_draw_pose_only_pixels_across_translations
         let actual = readback_rgba(&device, &queue, &lease_tex, w, h);
         assert_eq!(actual, expected, "pixel mismatch for pose case {idx} ({proj:?}, {scissor:?})");
     }
+}
+
+#[test]
+fn retained_subspan_partition_alternates_pose_and_normal_and_rejects_invalid() {
+    let mut plan = base_plan(2, 10, 3, [0.0, -4.5, 0.0, 0.0], [0, 0, 100, 100]);
+    assert!(plan.has_valid_stationary_spans());
+    plan.stationary_span_count = 2;
+    plan.stationary_spans[0] = [4, 6];
+    plan.stationary_spans[1] = [10, 12];
+    assert!(plan.has_valid_stationary_spans());
+    let mut got = Vec::new();
+    super::encode::for_each_retained_subspan(&plan, false, true, |r, mode, opaque| {
+        got.push((r, matches!(mode, super::types::PoseBindMode::Normal), opaque));
+    });
+    assert_eq!(
+        got,
+        vec![
+            (2..4, false, false),
+            (4..6, true, true),
+            (6..10, false, false),
+            (10..12, true, true),
+        ]
+    );
+    // Out-of-bounds or overlapping spans fail closed.
+    let mut bad = plan;
+    bad.stationary_spans[1] = [5, 8];
+    assert!(!bad.has_valid_stationary_spans());
+    bad.stationary_spans[1] = [10, 13];
+    assert!(!bad.has_valid_stationary_spans());
+    bad.stationary_span_count = 5;
+    assert!(!bad.has_valid_stationary_spans());
 }

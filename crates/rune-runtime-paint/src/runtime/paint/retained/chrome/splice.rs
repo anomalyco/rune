@@ -435,13 +435,16 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
                 .shift_selection_rect_indices_from(z_slot, spliced_len);
         }
 
-        let ox = content.base_bounds.x - content.base_scroll_offset.x;
-        let oy = content.base_bounds.y - content.base_scroll_offset.y;
-        let clip_hit = |r: PresentRect| -> Option<[f32; 4]> {
-            let x0 = (r.x + ox).max(eff_clip_pt[0]);
-            let y0 = (r.y + oy).max(eff_clip_pt[1]);
-            let x1 = (r.right() + ox).min(eff_clip_pt[2]);
-            let y1 = (r.bottom() + oy).min(eff_clip_pt[3]);
+        let (stat_x, stat_y) = (content.base_bounds.x, content.base_bounds.y);
+        let ox = stat_x - content.base_scroll_offset.x;
+        let oy = stat_y - content.base_scroll_offset.y;
+        let stat_targets = content.stationary_targets;
+        let clip_hit = |r: PresentRect, stationary: bool| -> Option<[f32; 4]> {
+            let (bx, by) = if stationary { (stat_x, stat_y) } else { (ox, oy) };
+            let x0 = (r.x + bx).max(eff_clip_pt[0]);
+            let y0 = (r.y + by).max(eff_clip_pt[1]);
+            let x1 = (r.right() + bx).min(eff_clip_pt[2]);
+            let y1 = (r.bottom() + by).min(eff_clip_pt[3]);
             (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
         };
 
@@ -455,7 +458,7 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
         };
         let mut new_hits = Vec::with_capacity(content.targets.len());
         for t in content.targets {
-            if let Some(r) = clip_hit(t.local_rect) {
+            if let Some(r) = clip_hit(t.local_rect, t.stationary) {
                 new_hits.push((t.node_id, r));
             }
             if track_prefix {
@@ -469,12 +472,19 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
         let new_wheel = content
             .wheel_targets
             .into_iter()
-            .filter_map(|(id, r)| clip_hit(r).map(|cr| (id, cr)));
+            .enumerate()
+            .filter_map(|(i, (id, r))| {
+                clip_hit(r, stat_targets.contains_wheel(i as u32)).map(|cr| (id, cr))
+            });
         rt.hit
             .wheel_hits
             .splice(content.wheel_slot..content.wheel_slot, new_wheel);
 
-        let new_overlay = content.overlay_local_rects.into_iter().filter_map(clip_hit);
+        let new_overlay = content
+            .overlay_local_rects
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, r)| clip_hit(r, stat_targets.contains_overlay(i as u32)));
         rt.hit
             .overlay_hits
             .splice(content.overlay_slot..content.overlay_slot, new_overlay);
@@ -488,13 +498,14 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
             }
         }
         if track_prefix {
-            let new_help =
-                content
-                    .help_targets
-                    .into_iter()
-                    .filter_map(|(id, r, local_seq, link)| {
-                        clip_hit(r).map(|cr| (id, cr, hit_slot + kept_prefix[local_seq], link))
-                    });
+            let new_help = content
+                .help_targets
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (id, r, local_seq, link))| {
+                    clip_hit(r, stat_targets.contains_help(i as u32))
+                        .map(|cr| (id, cr, hit_slot + kept_prefix[local_seq], link))
+                });
             rt.hit
                 .help_hits
                 .splice(content.help_slot..content.help_slot, new_help);

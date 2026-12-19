@@ -176,6 +176,8 @@ fn test_pose_plan(projection: [f32; 4]) -> PosePlan {
         scissor_px: [0, 12, SIZE.0, 40],
         chrome_count: 0,
         chrome: [PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS],
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
     }
 }
 

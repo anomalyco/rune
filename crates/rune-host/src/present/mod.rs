@@ -56,6 +56,7 @@ pub use rune_present::POSE_MAX_ARMED_LAYERS;
 pub use rune_present::POSE_MAX_CHROME_QUADS;
 pub use rune_present::POSE_MAX_REARM_COMMITS;
 pub use rune_present::POSE_MAX_RETAINED_INSTANCES;
+pub use rune_present::POSE_MAX_STATIONARY_SPANS;
 pub use rune_present::POSE_PROJECTION_UNIFORM_BYTES;
 pub use rune_present::POSE_VIRTUAL_REBASE_LIMIT_PT;
 pub use rune_present::PaintedCoverage;

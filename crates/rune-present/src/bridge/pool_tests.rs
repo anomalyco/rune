@@ -59,6 +59,7 @@ fn push_pooled_capture(
             generation,
             node_id,
             local_rect: PresentRect::new(0.0, (frame_idx + t) as f32, 80.0, 20.0),
+            stationary: false,
         });
     }
     let mut wheel_targets = bridge.take_pooled_wheel_targets(2);
@@ -102,6 +103,10 @@ fn push_pooled_capture(
         painted_coverage: PaintedCoverage::default(),
         virtual_window: None,
         scroll_chrome: None,
+        stationary_span_count: 0,
+        stationary_spans: Default::default(),
+        stationary_targets: Default::default(),
+        has_stationary_targets: false,
         content_hash: (frame_idx as u64).wrapping_add(1),
     };
     bridge.frame_captures.push(CapturedLayer::Eligible {

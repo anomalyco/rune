@@ -196,6 +196,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         if layers.is_empty()
             && !self.paint.is_snapshot()
             && self.paint.open_sfb_exempt.is_empty()
+            && !self.retained_stationary_span_active()
             && !self.retained_capture_exits(to_parent)
         {
             return;

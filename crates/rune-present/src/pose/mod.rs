@@ -33,6 +33,140 @@ pub const POSE_MAX_ARMED_LAYERS: usize = 1;
 /// (`65,536 * 128 B = 8 MiB`). Larger subtrees fall back cleanly to the full path.
 pub const POSE_MAX_RETAINED_INSTANCES: usize = 65_536;
 
+/// Maximum inline strictly-clamped stationary `.sticky_top` subtrees certified inside one armed
+/// retained pose layer (zero heap allocation). Layers exceeding this cap fail closed to full paint.
+pub const POSE_MAX_STATIONARY_SPANS: usize = 4;
+
+/// Returns `true` when `count <= POSE_MAX_STATIONARY_SPANS` and every span `[s, e)` in
+/// `spans[..count]` is non-empty, sorted ascending, non-overlapping, and wholly inside
+/// `bound_start..=bound_end`.
+#[inline]
+pub fn stationary_spans_valid(
+    spans: &[[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    count: u8,
+    bound_start: u32,
+    bound_end: u32,
+) -> bool {
+    let n = count as usize;
+    if n > POSE_MAX_STATIONARY_SPANS || bound_start > bound_end {
+        return false;
+    }
+    let mut prev = bound_start;
+    for &[s, e] in &spans[..n] {
+        if s < prev || e <= s || e > bound_end {
+            return false;
+        }
+        prev = e;
+    }
+    true
+}
+
+/// Returns `true` when `idx` falls inside any active span `[s, e)` of `spans[..count]`.
+#[inline]
+pub fn index_in_stationary_spans(
+    spans: &[[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    count: u8,
+    idx: u32,
+) -> bool {
+    let n = (count as usize).min(POSE_MAX_STATIONARY_SPANS);
+    let mut i = 0;
+    while i < n {
+        let [s, e] = spans[i];
+        if (s..e).contains(&idx) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Inline stationary-subtree target index spans (wheel/help/overlay) and sticky root node IDs
+/// carried on [`RetainedLayerContent`] (zero heap allocation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StationaryTargetSpans {
+    pub count: u8,
+    pub nodes: [NodeId; POSE_MAX_STATIONARY_SPANS],
+    pub wheel: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    pub help: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    pub overlay: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+}
+
+impl StationaryTargetSpans {
+    pub const EMPTY: Self = Self {
+        count: 0,
+        nodes: [NodeId(0); POSE_MAX_STATIONARY_SPANS],
+        wheel: [[0; 2]; POSE_MAX_STATIONARY_SPANS],
+        help: [[0; 2]; POSE_MAX_STATIONARY_SPANS],
+        overlay: [[0; 2]; POSE_MAX_STATIONARY_SPANS],
+    };
+
+    #[inline]
+    pub fn contains_node(&self, id: NodeId) -> bool {
+        let n = (self.count as usize).min(POSE_MAX_STATIONARY_SPANS);
+        self.nodes[..n].contains(&id)
+    }
+
+    #[inline]
+    pub fn contains_wheel(&self, idx: u32) -> bool {
+        index_in_stationary_spans(&self.wheel, self.count, idx)
+    }
+
+    #[inline]
+    pub fn contains_help(&self, idx: u32) -> bool {
+        index_in_stationary_spans(&self.help, self.count, idx)
+    }
+
+    #[inline]
+    pub fn contains_overlay(&self, idx: u32) -> bool {
+        index_in_stationary_spans(&self.overlay, self.count, idx)
+    }
+}
+
+impl Default for StationaryTargetSpans {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// In-flight stationary (`StickyTopPhase::Clamped`) subtree brackets recorded during an active
+/// retained-layer capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StationaryCapture {
+    /// Currently open stationary sticky root:
+    /// `[node_index, inst_abs, hit_abs, wheel_abs, help_abs, overlay_abs]`.
+    pub active: Option<[usize; 6]>,
+    pub count: u8,
+    pub nodes: [usize; POSE_MAX_STATIONARY_SPANS],
+    pub inst_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    pub hit_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    pub wheel_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    pub help_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+    pub overlay_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
+}
+
+impl StationaryCapture {
+    #[inline]
+    pub fn contains_hit(&self, idx: u32) -> bool {
+        index_in_stationary_spans(&self.hit_spans, self.count, idx)
+    }
+
+    #[inline]
+    pub fn contains_wheel(&self, idx: u32) -> bool {
+        index_in_stationary_spans(&self.wheel_spans, self.count, idx)
+    }
+
+    #[inline]
+    pub fn contains_help(&self, idx: u32) -> bool {
+        index_in_stationary_spans(&self.help_spans, self.count, idx)
+    }
+
+    #[inline]
+    pub fn contains_overlay(&self, idx: u32) -> bool {
+        index_in_stationary_spans(&self.overlay_spans, self.count, idx)
+    }
+}
+
 /// Exact GPU payload size of one pose projection uniform (`vec4<f32>` = 16 bytes).
 pub const POSE_PROJECTION_UNIFORM_BYTES: u64 = 16;
 
@@ -260,6 +394,10 @@ pub struct ArmedPoseLayer {
     pub painted_coverage: PaintedCoverage,
     pub virtual_window: Option<VirtualWindowCertificate>,
     pub scroll_chrome: Option<ArmedScrollChrome>,
+    /// Number of active stationary sub-spans in [`Self::stationary_spans`].
+    pub stationary_span_count: u8,
+    /// Absolute instance-buffer sub-spans `[start, end)` inside `prefix_end..prefix_end + retained_len`.
+    pub stationary_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
     pub atlas_epoch: u64,
     pub binding_epoch: u64,
     pub last_frame_id: FrameId,
@@ -286,6 +424,11 @@ pub struct PosePlan {
     pub chrome_count: u8,
     /// Inline bounded scroll-chrome patches outside `retained_start..retained_end` (zero alloc).
     pub chrome: [PoseChromeQuad; POSE_MAX_CHROME_QUADS],
+    /// Number of active stationary sub-spans in [`Self::stationary_spans`] (`0..=POSE_MAX_STATIONARY_SPANS`).
+    pub stationary_span_count: u8,
+    /// Ordered, non-overlapping absolute instance-buffer sub-spans `[start, end)` inside
+    /// `retained_start..retained_end` drawn with identity projection (`PoseBindMode::Normal`).
+    pub stationary_spans: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
 }
 
 impl PosePlan {
@@ -293,6 +436,24 @@ impl PosePlan {
     #[inline]
     pub fn chrome_quads(&self) -> &[PoseChromeQuad] {
         &self.chrome[..(self.chrome_count as usize).min(POSE_MAX_CHROME_QUADS)]
+    }
+
+    /// Active stationary sub-spans inside `retained_start..retained_end` (`&[]` when none).
+    #[inline]
+    pub fn stationary_spans(&self) -> &[[u32; 2]] {
+        &self.stationary_spans[..(self.stationary_span_count as usize).min(POSE_MAX_STATIONARY_SPANS)]
+    }
+
+    /// Returns `true` when [`Self::stationary_spans`] is bounded, non-empty per entry, sorted,
+    /// non-overlapping, and wholly contained inside `retained_start..retained_end`.
+    #[inline]
+    pub fn has_valid_stationary_spans(&self) -> bool {
+        stationary_spans_valid(
+            &self.stationary_spans,
+            self.stationary_span_count,
+            self.retained_start,
+            self.retained_end,
+        )
     }
 }
 
