@@ -216,6 +216,7 @@ mod live {
                 nv
             };
             let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
+            let carets = crate::platform::macos::caret::CaretLayers::new(materials.present_flag());
             let slot_wake = {
                 let handle = self.native_handle.clone();
                 crate::window::surface::MetalSlotWake::new(Arc::new(move |ticket| {
@@ -238,6 +239,7 @@ mod live {
                 materials,
                 native_views,
                 dot_cycles,
+                carets,
                 help: Default::default(),
                 cursor_sync: Default::default(),
                 full_screen,

@@ -116,7 +116,7 @@ use node_index::NodeIndex;
 #[doc(hidden)] pub mod paint;
 #[doc(hidden)] pub use paint::state::PreparedDragPreview;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(unused_imports))]
-#[doc(hidden)] pub use paint::HostDotCycleDraw;
+#[doc(hidden)] pub use paint::{HostCaretDraw, HostDotCycleDraw};
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 #[doc(hidden)] pub mod panic_recovery;

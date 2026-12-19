@@ -428,6 +428,62 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             .checked_sub(1)
             .and_then(|k| self.paint.turn_scratch.get(k as usize))
             .is_some_and(|t| !t.axis_aligned_scale);
+        let ca_caret_eligible = self.paint.native_dot_cycles
+            && cfg!(any(feature = "retained-paint", test, feature = "test-helpers"))
+            && self.tree.nodes[i].input.is_some()
+            && !self.paint.is_snapshot()
+            && self.frame.live.visible()
+            && (self.time_scale - 1.0).abs() <= 1e-5
+            && self.paint.srgb_blend
+            && !self.paint.is_capturing_retained()
+            && !self.paint.has_manual_retained_layers()
+            && self.motion.flying.is_empty()
+            && self.motion.flights().is_empty()
+            && !self.subtree_exiting(i)
+            && self.modal_member(i)
+            && !in_open_layer
+            && !isolate
+            && !in_cache
+            && !(self.tree.has_cache && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(false))
+            && !skip_paint
+            && loop_vis
+            && turn_index == 0
+            && direct_shape_turn.is_none()
+            && cover.is_none()
+            && (sc - 1.0).abs() <= 1e-5
+            && o.is_finite()
+            && o >= 1.0 / 255.0
+            && fade == [0.0; 4]
+            && {
+                let nc = &self.tree.nodes[i];
+                let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+                (self.scene.store().node_time_scale(nc.id) - 1.0).abs() <= 1e-5
+                    && !nc.vis_flags.cache()
+                    && pc.brightness == 1.0
+                    && nc.vis.brightness == 1.0
+                    && nc.vis.hover_brightness.is_none()
+                    && nc.vis.press_brightness.is_none()
+                    && !self.scene.store().is_animating(nc.id, P_BRIGHTNESS)
+                    && pc.blur == 0.0
+                    && nc.vis.blur == 0.0
+                    && nc.vis.backdrop_blur == 0.0
+                    && pc.rounded.is_none()
+                    && nc.vis.clip_radius.is_none()
+                    && nc.vis.clip_corners.is_none()
+                    && nc.vis.slant == 0.0
+                    && !nc.vis.has_layer_affine()
+                    && nc.vis.rotate == 0.0
+                    && !nc.vis.has_3d_static()
+                    && nc.vis.blend_mode.is_normal()
+                    && nc.vis.cutouts.is_empty()
+                    && nc.vis.mask.is_none()
+                    && nc.vis.motion_blur.is_none()
+                    && nc.vis.shader.is_none()
+                    && nc.vis.effect.is_none()
+                    && nc.vis.resolve_color_matrix(pc.color_matrix).is_none()
+                    && self.paint.row_mask_at(i) < 0.0
+                    && self.scene.presented(nc.id).is_none_or(|pr| pr.mask.is_none())
+            };
         let text_start = self.paint_content(
             i,
             paint_content::LeafBox {
@@ -472,6 +528,8 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                 caret,
                 shown: if !turned && !in_cache { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
                 shown_x: if !turned && !in_cache { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },
+                ca_caret_eligible,
+                caret_mark: mark,
             },
             sel_ranges,
             mark_ranges,

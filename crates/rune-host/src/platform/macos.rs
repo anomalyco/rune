@@ -30,6 +30,7 @@ pub mod appearance;
 #[doc(hidden)] pub mod cursor;
 #[doc(hidden)] pub mod display_link_recovery;
 #[doc(hidden)] pub mod document;
+#[doc(hidden)] pub mod caret;
 #[doc(hidden)] pub mod dot_cycle;
 #[doc(hidden)] pub mod drop;
 #[doc(hidden)] pub mod edr;

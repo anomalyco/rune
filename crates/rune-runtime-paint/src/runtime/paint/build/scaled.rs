@@ -272,6 +272,9 @@ pub(super) struct ScaledGuard<'a> {
     pending_shape_slot: Option<super::super::content::shape_patch::PendingShapeSlot>,
     node_image: paint_keep::NodeImage,
     caret_blink_seen: bool,
+    in_paint_build: bool,
+    gpu_caret_blink: bool,
+    caret_blink_wake_due: Option<f64>,
     input_scroll: Option<HashMap<String, f32>>,
     stuck: Option<Vec<[f32; 2]>>,
     #[doc(hidden)] pub nodes: Option<SavedNodeScratch>,
@@ -379,6 +382,9 @@ impl<'a> ScaledGuard<'a> {
         let pending_shape_slot = core.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
         let caret_blink_seen = core.paint.caret_blink_seen;
+        let in_paint_build = std::mem::replace(&mut core.paint.in_paint_build, false);
+        let gpu_caret_blink = core.paint.gpu_caret_blink;
+        let caret_blink_wake_due = core.paint.caret_blink_wake_due;
         let isolated_scale_ratio = core.paint.fast.or_insert().isolated_scale_ratio.replace(ratio);
         let mut guard = Self {
             core,
@@ -394,6 +400,9 @@ impl<'a> ScaledGuard<'a> {
             pending_shape_slot,
             node_image,
             caret_blink_seen,
+            in_paint_build,
+            gpu_caret_blink,
+            caret_blink_wake_due,
             input_scroll,
             stuck,
             nodes: None,
@@ -461,6 +470,9 @@ impl Drop for ScaledGuard<'_> {
         }
         self.core.paint.node_image = self.node_image;
         self.core.paint.caret_blink_seen = self.caret_blink_seen;
+        self.core.paint.in_paint_build = self.in_paint_build;
+        self.core.paint.gpu_caret_blink = self.gpu_caret_blink;
+        self.core.paint.caret_blink_wake_due = self.caret_blink_wake_due;
         if let Some(scroll) = self.input_scroll.take() {
             self.core.edit.input_scroll = scroll;
         }

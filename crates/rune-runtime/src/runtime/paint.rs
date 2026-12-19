@@ -32,4 +32,4 @@ pub use build::snapshot::types::{
     CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame,
     UnsupportedPaint,
 };
-#[doc(hidden)] pub use state::HostDotCycleDraw;
+#[doc(hidden)] pub use state::{HostCaretDraw, HostDotCycleDraw};

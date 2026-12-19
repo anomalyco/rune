@@ -477,7 +477,8 @@ impl WindowFrame<'_> {
     fn ensure_dot_cycles_for_capture(&mut self, info: &mut StepInfo) {
         let tracing = self.host.is_tracing();
         if !Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
-            && !self.host.app.rt().paint.host_dot_cycles().is_empty()
+            && (!self.host.app.rt().paint.host_dot_cycles().is_empty()
+                || !self.host.app.rt().paint.host_carets().is_empty())
         {
             self.host.app.rt_mut().paint.set_native_dot_cycles(false);
             self.state.ran_loop_step = false;

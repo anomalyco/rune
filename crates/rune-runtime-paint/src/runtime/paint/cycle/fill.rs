@@ -65,11 +65,13 @@ impl FillTrackSlot {
     #[inline]
     pub(super) fn overlaps_host_dots(&self, rt: &RuntimeCore) -> bool {
         let host_dots = rt.paint.host_dot_cycles();
-        if host_dots.is_empty() {
+        let host_carets = rt.paint.host_carets();
+        if host_dots.is_empty() && host_carets.is_empty() {
             return false;
         }
         rt.instances.get(self.at).is_none_or(|q| {
             shape_patch::slice_overlaps_host_dot_cycles(std::slice::from_ref(q), host_dots)
+                || shape_patch::slice_overlaps_host_carets(std::slice::from_ref(q), host_carets)
         })
     }
 }

@@ -320,7 +320,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
             caret: None,
             selected_ink: None,
             rows: 0.0..180.0,
-            inline_image_wake: None,
+            inline_image_wake: None, ca_caret_eligible: false, caret_mark: 0,
         };
         core.record_captured_text_coverage(&synth_leaf);
         let cap = core

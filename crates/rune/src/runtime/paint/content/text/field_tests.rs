@@ -65,7 +65,7 @@ fn leaf_for(i: usize, origin: [f32; 2], shown: [f32; 2]) -> TextLeaf {
         caret: None,
         selected_ink: None,
         rows: 0.0..0.0,
-        inline_image_wake: None,
+        inline_image_wake: None, ca_caret_eligible: false, caret_mark: 0,
     }
 }
 

@@ -31,6 +31,7 @@ macro_rules! stub_voids {
 #[doc(hidden)] pub mod runtime;
 
 #[doc(hidden)] pub mod blink {
+    #[doc(hidden)] pub const IDLE_TIMEOUT_SECS: f64 = 60.0;
     use rune_core::machine::{Attempt, Effects};
 
     use crate::NodeId;

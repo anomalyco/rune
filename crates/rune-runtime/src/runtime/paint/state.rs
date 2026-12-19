@@ -12,7 +12,7 @@ use super::*;
 
 #[doc(hidden)] pub use bitvec::BitVec;
 #[doc(hidden)] pub use pods::{
-    AnotherFrame, AppDragPreviewState, CaDotCandidate, Caster, HostDotCycleDraw, LeafBox,
+    AnotherFrame, AppDragPreviewState, CaCaretCandidate, CaDotCandidate, Caster, HostCaretDraw, HostDotCycleDraw, LeafBox,
     NodeImage, PreparedDragPreview, REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope,
     TextLeaf, own_paints,
 };
@@ -237,6 +237,18 @@ use super::*;
     #[doc(hidden)] pub ca_dot_candidates: Vec<CaDotCandidate>,
     /// Unobstructed `El::dot_cycle` elements offloaded to Core Animation this frame.
     #[doc(hidden)] pub host_dot_cycles: Vec<HostDotCycleDraw>,
+    /// Pending macOS Core Animation hard-blinking caret offload candidates before overlap check.
+    #[doc(hidden)] pub ca_caret_candidates: Vec<CaCaretCandidate>,
+    /// Unobstructed hard-blinking carets offloaded to Core Animation this frame.
+    #[doc(hidden)] pub host_carets: Vec<HostCaretDraw>,
+    /// Deferred hard-blink caret wake captured during a paint build while `native_dot_cycles` is on.
+    #[doc(hidden)] pub caret_blink_wake_due: Option<f64>,
+    /// True when any blinking/pulsing caret in the current frame remains GPU-painted.
+    #[doc(hidden)] pub gpu_caret_blink: bool,
+    /// True while inside a primary live paint build (between `clear_dot_cycles` and `resolve_ca_carets`).
+    #[doc(hidden)] pub in_paint_build: bool,
+    /// Monotonic paint-order sequence assigned to CA dot-cycle and caret offload candidates.
+    #[doc(hidden)] pub ca_seq: u32,
     /// Earliest ambient wake interval armed by GPU-painted `El::dot_cycle` elements this frame.
     #[doc(hidden)] pub dot_cycle_ambient: Option<f64>,
     /// Whether the built tree contains any `El::system_material` element this frame, including
@@ -423,6 +435,12 @@ impl PaintState {
             native_views: Vec::new(),
             ca_dot_candidates: Vec::new(),
             host_dot_cycles: Vec::new(),
+            ca_caret_candidates: Vec::new(),
+            host_carets: Vec::new(),
+            caret_blink_wake_due: None,
+            gpu_caret_blink: false,
+            in_paint_build: false,
+            ca_seq: 0,
             dot_cycle_ambient: None,
             has_materials: false,
             has_compositor_markers: false,
@@ -493,6 +511,12 @@ impl PaintState {
     #[doc(hidden)] pub fn set_native_dot_cycles(&mut self, native: bool) { self.native_dot_cycles = native; }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))] #[inline]
     #[doc(hidden)] pub fn host_dot_cycles(&self) -> &[HostDotCycleDraw] { &self.host_dot_cycles }
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))] #[inline]
+    #[doc(hidden)] pub fn host_carets(&self) -> &[HostCaretDraw] { &self.host_carets }
+    #[inline]
+    #[doc(hidden)] pub fn caret_offloaded(&self) -> bool { !self.host_carets.is_empty() && !self.gpu_caret_blink }
+    #[inline]
+    #[doc(hidden)] pub fn next_ca_seq(&mut self) -> u32 { let s = self.ca_seq; self.ca_seq = self.ca_seq.wrapping_add(1); s }
 
     #[inline]
     #[doc(hidden)] pub fn truncate_selection_rects(&mut self, inst_len: usize) {
@@ -533,6 +557,11 @@ impl PaintState {
     #[doc(hidden)] pub fn clear_dot_cycles(&mut self) {
         self.ca_dot_candidates.clear();
         self.host_dot_cycles.clear();
+        self.ca_caret_candidates.clear();
+        self.host_carets.clear();
+        self.caret_blink_wake_due = None;
+        self.gpu_caret_blink = false;
+        self.ca_seq = 0;
         self.dot_cycle_ambient = None;
     }
 

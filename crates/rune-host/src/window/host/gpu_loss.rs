@@ -186,7 +186,7 @@ impl Host {
         #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
         { self.app.rt_mut().paint.set_native_materials(false); self.app.rt_mut().paint.set_native_dot_cycles(false); }
         #[cfg(target_os = "macos")]
-        if let Some(w) = &mut self.win { w.native.dot_cycles.detach_all(); }
+        if let Some(w) = &mut self.win { w.native.dot_cycles.detach_all(); w.native.carets.detach_all(); }
         #[cfg(any(test, feature = "test-hooks", all(target_os = "windows", feature = "windows-system-material")))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
 

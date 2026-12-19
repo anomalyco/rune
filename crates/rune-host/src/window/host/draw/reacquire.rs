@@ -40,6 +40,7 @@ impl WindowFrame<'_> {
             let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
             let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
             let dc_draws = rt.paint.host_dot_cycles();
+            let caret_draws = rt.paint.host_carets();
             let transparent = rt.transparent;
             let color_space = self.host.macos_window.color_space;
             if let Some(l) = self.host.win.as_mut()
@@ -57,6 +58,9 @@ impl WindowFrame<'_> {
                         | l.native
                             .dot_cycles
                             .update_draws(dc_draws, scale, dc_color, &l.window, surface)
+                        | l.native
+                            .carets
+                            .update_draws(caret_draws, scale, dc_color, &l.window, surface)
                 })
             {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);

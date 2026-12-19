@@ -557,7 +557,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
 
     fn paint_text_carets(&mut self, leaf: &TextLeaf) {
         self.paint_highlight_carets(leaf);
-        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, .. } = leaf;
+        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, ca_caret_eligible, caret_mark, .. } = leaf;
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
         };
@@ -565,6 +565,64 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             self.paint.extra_carets_scratch.clear();
             return;
         }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        if ca_caret_eligible
+            && loop_vis
+            && self.edit.text_drag.drop_caret().is_none()
+            && c.a.is_finite()
+            && c.a * o > 0.0
+            && let Some((target, started)) = self.edit.caret_blink.hard_state()
+            && let Some(timing) = self.host.system_caret_blink
+        {
+            let (on_secs, off_secs) = timing.as_secs_pair();
+            let node_ok = {
+                let n = &self.tree.nodes[i];
+                n.id == target.node
+                    && n.input.as_ref().is_some_and(|inp| !inp.edit.is_composing() && inp.edit.anchor == inp.edit.focus)
+                    && self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) >= 1.0 - 1e-4
+            };
+            if node_ok
+                && on_secs.is_finite()
+                && off_secs.is_finite()
+                && on_secs > 0.0
+                && off_secs > 0.0
+                && (on_secs + off_secs).is_finite()
+                && started.is_finite()
+                && self.clock.is_finite()
+                && self.clock < started + crate::runtime::selection::blink::IDLE_TIMEOUT_SECS
+            {
+                let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
+                let clip_vp = intersect(clip, vp);
+                let after_instance = self.instances.len();
+                let retained_slot = self.paint.eligible_retained_capture_count();
+                let mut ordinal = 0u16;
+                let mut pushed = false;
+                let ca_seq = self.paint.next_ca_seq();
+                let mut push_ca = |cands: &mut Vec<crate::runtime::paint::state::CaCaretCandidate>, rect: [f32; 4]| {
+                    if !Self::caret_rect_in_clip(rect, clip) { return; }
+                    let vis = intersect([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]], clip_vp);
+                    if vis[2] <= vis[0] || vis[3] <= vis[1] { return; }
+                    let radius = helpers::caret_radius_px(rect, tk, s, style);
+                    cands.push(crate::runtime::paint::state::CaCaretCandidate {
+                        node: i, id: target.node, ca_seq, ordinal, after_instance, retained_slot,
+                        rect, visible_edges: vis, clip, fade, color: c, opacity: o, radius,
+                        srgb, mark: caret_mark, blink_alpha, started, on_secs, off_secs,
+                        target, timing, loop_vis,
+                    });
+                    ordinal = ordinal.saturating_add(1);
+                    pushed = true;
+                };
+                if let Some(rect) = caret { push_ca(&mut self.paint.ca_caret_candidates, rect); }
+                for idx in 0..self.paint.extra_carets_scratch.len() {
+                    let rect = self.paint.extra_carets_scratch[idx];
+                    push_ca(&mut self.paint.ca_caret_candidates, rect);
+                }
+                self.paint.extra_carets_scratch.clear();
+                if pushed { return; }
+            }
+        }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        let _ = (ca_caret_eligible, caret_mark);
         let cc = if blink_alpha <= 0.0 {
             [0.0; 4]
         } else {
@@ -585,6 +643,11 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         }
         self.paint.extra_carets_scratch.clear();
         let emitted_end = self.instances.len();
+        if emitted_end > emitted_start
+            && (self.edit.caret_blink.hard_state().is_some() || self.edit.caret_blink.is_pulsing())
+        {
+            self.paint.gpu_caret_blink = true;
+        }
         if loop_vis && emitted_end > emitted_start {
             let slot = if let Some((target, started, period)) = self.edit.caret_blink.pulsing_state() {
                 Some((

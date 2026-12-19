@@ -556,3 +556,23 @@ crate::testing::register_main_thread_tests! {
     set_layer_srgb_color_uses_typed_cgcolor_encoding => set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main,
     dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_nan => dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_nan_on_main,
 }
+
+#[test]
+fn caret_blink_animation_timing_bounds_and_timeout() {
+    use super::super::caret::{IDLE_TIMEOUT_SECS, blink_animation_timing};
+
+    let (begin, dur, on_frac, rep) = blink_animation_timing(10.0, 0.56, 0.56, 100.0, 110.0).unwrap();
+    assert!((begin - 110.0).abs() < 1e-9);
+    assert!((dur - 1.12).abs() < 1e-9);
+    assert!((on_frac - 0.5).abs() < 1e-9);
+    assert!((rep - IDLE_TIMEOUT_SECS).abs() < 1e-9);
+
+    let (_, dur_a, on_a, _) = blink_animation_timing(0.0, 0.6, 0.4, 50.0, 50.0).unwrap();
+    assert!((dur_a - 1.0).abs() < 1e-9);
+    assert!((on_a - 0.6).abs() < 1e-9);
+
+    // At or past IDLE_TIMEOUT_SECS returns None so the layer rests solid.
+    assert!(blink_animation_timing(10.0, 0.56, 0.56, 100.0, 110.0 + IDLE_TIMEOUT_SECS).is_none());
+    assert!(blink_animation_timing(10.0, 0.0, 0.56, 100.0, 110.0).is_none());
+    assert!(blink_animation_timing(10.0, 0.56, f64::NAN, 100.0, 110.0).is_none());
+}

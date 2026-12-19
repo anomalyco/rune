@@ -999,3 +999,125 @@ fn single_dot_cycle_under_folded_translucent_parent_preserves_opacity_across_tic
         "quantized kept-copy tick under folded layer_opacity must match fresh paint bit-for-bit"
     );
 }
+
+#[cfg(feature = "text-edit")]
+#[test]
+fn caret_blink_offloads_to_ca_and_suppresses_idle_wakes() {
+    use crate::platform::caret_blink::CaretBlinkTiming;
+    use crate::{TextEdit, TextStyle, text_input};
+
+    const INK: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    struct S { edit: TextEdit, cover: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .key("field")
+            .label("field")
+            .size(160.0, 32.0)
+            .caret(INK, Color { r: 0.2, g: 0.4, b: 0.9, a: 0.3 })
+            .caret_blink(true)
+            .on_edit(|s: &mut S| &mut s.edit);
+        let mut root = el().key("root").size(200.0, 60.0).child(field);
+        if s.cover {
+            root = root.child(el().key("cover").absolute(0.0, 0.0).size(160.0, 32.0).fill(Color::BLACK));
+        }
+        root
+    }
+    let has_red_caret = |rt: &Runtime<S>| {
+        rt.instances().iter().any(|q| {
+            q.params[1] == KIND_RECT
+                && (q.fill[0] - 1.0).abs() < 0.02
+                && q.fill[1] < 0.02
+                && q.fill[2] < 0.02
+                && q.fill[3] > 0.5
+        })
+    };
+
+    let make = |native: bool, cover: bool| {
+        let mut edit = TextEdit::new("hello");
+        edit.focused = true;
+        let mut rt = Runtime::new(S { edit, cover }, view, (200.0, 60.0), Env::new(true, 1.0));
+        rt.core_mut().host.window_focused = Some(true);
+        rt.core_mut().set_system_caret_blink(Some(CaretBlinkTiming { on: 0.56, off: 0.56 }));
+        rt.core_mut().paint.set_native_dot_cycles(native);
+        rt.frame(0.0);
+        rt
+    };
+
+    // GPU path: emits caret rect and wakes every 560 ms (10 toggles in 6.0 s).
+    let mut gpu = make(false, false);
+    assert!(gpu.core().paint.host_carets().is_empty());
+    assert!(has_red_caret(&gpu), "GPU path must emit caret rect");
+    let mut gpu_wakes = 0usize;
+    while let Some(due) = gpu.wake_deadline() {
+        if due > 6.0 { break; }
+        let dt = (due - gpu.core().clock).max(1e-4);
+        gpu.frame(dt);
+        gpu_wakes += 1;
+    }
+    assert!(gpu_wakes >= 10, "expected >= 10 GPU blink wakes in 6 s, got {gpu_wakes}");
+
+    // CA offload path: promotes to host_carets, omits GPU rect, arms ZERO wakes.
+    let mut ca = make(true, false);
+    assert_eq!(ca.core().paint.host_carets().len(), 1);
+    assert!(!has_red_caret(&ca), "CA-offloaded caret must omit GPU rect");
+    assert_eq!(ca.wake_deadline(), None, "CA-offloaded caret must arm zero idle wakes");
+
+    // Flipping native_dot_cycles off (capture/trace) immediately demotes back to GPU and arms wake.
+    ca.core_mut().paint.set_native_dot_cycles(false);
+    ca.frame(0.1);
+    assert!(ca.core().paint.host_carets().is_empty());
+    assert!(has_red_caret(&ca));
+    assert!(ca.wake_deadline().is_some());
+
+    // Re-enabling native_dot_cycles re-promotes with zero wakes.
+    ca.core_mut().paint.set_native_dot_cycles(true);
+    ca.frame(0.1);
+    assert_eq!(ca.core().paint.host_carets().len(), 1);
+    assert!(!has_red_caret(&ca));
+    assert_eq!(ca.wake_deadline(), None);
+
+    // Unfocusing clears host_carets.
+    ca.core_mut().host.window_focused = Some(false);
+    ca.frame(0.1);
+    assert!(ca.core().paint.host_carets().is_empty());
+
+    // Overlapped caret demotes to GPU and arms wake.
+    let ov = make(true, true);
+    assert!(ov.core().paint.host_carets().is_empty(), "overlapped caret must fall back to GPU");
+    assert!(has_red_caret(&ov), "overlapped caret must splice GPU rect");
+    assert!(ov.wake_deadline().is_some(), "overlapped caret must arm GPU wake");
+}
+
+#[cfg(feature = "text-edit")]
+#[test]
+fn caret_and_dot_cycle_overlap_preserves_paint_order() {
+    use crate::platform::caret_blink::CaretBlinkTiming;
+    use crate::{TextEdit, TextStyle, text_input};
+
+    const INK: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    struct S { edit: TextEdit, dot_first: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .key("field").label("field").absolute(0.0, 0.0).size(160.0, 32.0)
+            .caret(INK, Color { r: 0.2, g: 0.4, b: 0.9, a: 0.3 })
+            .caret_blink(true)
+            .on_edit(|s: &mut S| &mut s.edit);
+        let spin = spinner_el(Color::WHITE, 30.0).key("spin").absolute(0.0, 0.0);
+        let root = el().key("root").size(200.0, 60.0);
+        if s.dot_first { root.child(spin).child(field) } else { root.child(field).child(spin) }
+    }
+    let run = |dot_first: bool| {
+        let mut edit = TextEdit::new("");
+        edit.focused = true;
+        let mut rt = Runtime::new(S { edit, dot_first }, view, (200.0, 60.0), Env::new(true, 1.0));
+        rt.core_mut().host.window_focused = Some(true);
+        rt.core_mut().set_system_caret_blink(Some(CaretBlinkTiming { on: 0.56, off: 0.56 }));
+        rt.core_mut().paint.set_native_dot_cycles(true);
+        rt.frame(0.0);
+        (rt.core().paint.host_dot_cycles().len(), rt.core().paint.host_carets().len())
+    };
+    // Spinner painted before caret: spinner demotes to GPU so caret stays on CA above it.
+    assert_eq!(run(true), (0, 1));
+    // Spinner painted after caret: spinner stays on CA, caret demotes to GPU below it.
+    assert_eq!(run(false), (1, 0));
+}

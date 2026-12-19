@@ -175,7 +175,8 @@ impl Host {
             w.native.prime.presumes(),
             w.native.materials.requires_sync()
                 || w.native.native_views.requires_sync()
-                || w.native.dot_cycles.requires_sync(),
+                || w.native.dot_cycles.requires_sync()
+                || w.native.carets.requires_sync(),
         );
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_ok = !w.native.materials.native();
@@ -250,6 +251,7 @@ impl WindowFrame<'_> {
         let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
         let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
         let dc_draws = rt.paint.host_dot_cycles();
+        let caret_draws = rt.paint.host_carets();
         let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
             color_space: self.host.macos_window.color_space,
             wide_color: crate::window::is_wide_color_config(&win.config),
@@ -265,6 +267,12 @@ impl WindowFrame<'_> {
                     .requires_quiet_sync(nv_draws, scale, ignore_live_resize)
                 || win.native.dot_cycles.requires_quiet_sync(
                     dc_draws,
+                    scale,
+                    dc_color,
+                    ignore_live_resize,
+                )
+                || win.native.carets.requires_quiet_sync(
+                    caret_draws,
                     scale,
                     dc_color,
                     ignore_live_resize,

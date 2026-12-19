@@ -241,7 +241,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         let has_live = !external_live_wake && self.frame.live.dirty() && live_src;
         let has_scroll = (self.motion.anim_sources & AnimSource::SCROLL) != 0;
         let has_caret_pulse = (self.motion.anim_sources & AnimSource::CARET_PULSE) != 0;
-        let caret_hard_due = self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall)));
+        let caret_hard_due = !self.paint.caret_offloaded() && self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall)));
         let has_hard_caret_step = caret_hard_due && has_caret_hard_slot;
         let has_dirty_shapes = self.has_dirty_shape_for_mode();
         if has_scroll && self.paint.has_active_retained_layers() {

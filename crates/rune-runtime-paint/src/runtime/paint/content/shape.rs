@@ -444,8 +444,11 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             }
             shape_patch::apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
             let host_dots = self.paint.host_dot_cycles();
+            let host_carets = self.paint.host_carets();
             if shape_patch::slice_overlaps_host_dot_cycles(&self.instances[abs_start..abs_end], host_dots)
                 || shape_patch::slice_overlaps_host_dot_cycles(&scratch[scratch_start..scratch_end], host_dots)
+                || shape_patch::slice_overlaps_host_carets(&self.instances[abs_start..abs_end], host_carets)
+                || shape_patch::slice_overlaps_host_carets(&scratch[scratch_start..scratch_end], host_carets)
             {
                 ok = false; break;
             }

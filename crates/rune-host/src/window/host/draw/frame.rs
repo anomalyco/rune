@@ -384,7 +384,8 @@ impl FrameHost for WindowFrame<'_> {
             self.state.shown.is_some(),
             l.native.materials.requires_sync()
                 || l.native.native_views.requires_sync()
-                || l.native.dot_cycles.requires_sync(),
+                || l.native.dot_cycles.requires_sync()
+                || l.native.carets.requires_sync(),
         );
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();

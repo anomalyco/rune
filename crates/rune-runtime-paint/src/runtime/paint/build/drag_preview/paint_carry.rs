@@ -52,6 +52,12 @@ struct SavedFast {
     native_views_len: usize,
     ca_dot_candidates_len: usize,
     host_dot_cycles_len: usize,
+    ca_caret_candidates_len: usize,
+    host_carets_len: usize,
+    gpu_caret_blink: bool,
+    caret_blink_wake_due: Option<f64>,
+    in_paint_build: bool,
+    ca_seq: u32,
     dot_cycle_ambient: Option<f64>,
     element_shaders_len: usize,
     layer_masks_len: usize,
@@ -122,6 +128,12 @@ impl Drop for PaintCarry<'_> {
         paint.native_views.truncate(self.native_views_len);
         paint.ca_dot_candidates.truncate(self.ca_dot_candidates_len);
         paint.host_dot_cycles.truncate(self.host_dot_cycles_len);
+        paint.ca_caret_candidates.truncate(self.ca_caret_candidates_len);
+        paint.host_carets.truncate(self.host_carets_len);
+        paint.gpu_caret_blink = self.gpu_caret_blink;
+        paint.caret_blink_wake_due = self.caret_blink_wake_due;
+        paint.in_paint_build = self.in_paint_build;
+        paint.ca_seq = self.ca_seq;
         paint.dot_cycle_ambient = self.dot_cycle_ambient;
         // A drag preview's layers stay in `instances`, so its element shaders, shader-clock wake,
         // icon aprons and compositor markers stay paired with them, and a preview still settling a
@@ -253,6 +265,12 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             native_views_len: self.paint.native_views.len(),
             ca_dot_candidates_len: self.paint.ca_dot_candidates.len(),
             host_dot_cycles_len: self.paint.host_dot_cycles.len(),
+            ca_caret_candidates_len: self.paint.ca_caret_candidates.len(),
+            host_carets_len: self.paint.host_carets.len(),
+            gpu_caret_blink: self.paint.gpu_caret_blink,
+            caret_blink_wake_due: self.paint.caret_blink_wake_due,
+            in_paint_build: self.paint.in_paint_build,
+            ca_seq: self.paint.ca_seq,
             dot_cycle_ambient: self.paint.dot_cycle_ambient,
             element_shaders_len: self.paint.element_shaders.len(),
             layer_masks_len: self.paint.layer_masks.len(),

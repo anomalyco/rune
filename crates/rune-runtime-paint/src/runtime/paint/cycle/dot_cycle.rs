@@ -5,7 +5,7 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
-#[doc(hidden)] pub use crate::runtime::paint::state::{CaDotCandidate, HostDotCycleDraw};
+#[doc(hidden)] pub use crate::runtime::paint::state::{CaCaretCandidate, CaDotCandidate, HostCaretDraw, HostDotCycleDraw};
 
 /// Recorded `DotCycle` slot inside `CyclePaint` for zero-repaint `loop_step` ticks when painted
 /// on the GPU.
@@ -332,8 +332,7 @@ fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
     b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
 }
 
-fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances: &[Instance], surfaces: &[crate::render::PaintSurfaceDraw]) -> bool {
-    let vis = cand.visible_edges;
+fn edges_overlapped(vis: [f32; 4], after_instance: usize, instances: &[Instance], surfaces: &[crate::render::PaintSurfaceDraw]) -> bool {
     if instances[after_instance..].iter().any(|q| instance_overlaps_rect(q, vis)) { return true; }
     #[cfg(feature = "media")]
     {
@@ -349,6 +348,10 @@ fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances:
         let _ = surfaces;
         false
     }
+}
+
+fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances: &[Instance], surfaces: &[crate::render::PaintSurfaceDraw]) -> bool {
+    edges_overlapped(cand.visible_edges, after_instance, instances, surfaces)
 }
 
 fn shift_slot_kind(kind: &mut SlotKind, at: usize, delta: usize) {
@@ -373,6 +376,7 @@ impl CyclePaint {
         for ic in &mut self.icons { bump(&mut ic.at); }
         for ts in &mut self.track_slots { shift_slot_kind(&mut ts.kind, at, delta); }
         for fs in &mut self.fill_slots { bump(&mut fs.at); }
+        if let Some(cp) = self.caret_pulse.as_mut() { for (idx, _) in &mut cp.rects { bump(idx); } }
         for sl in &mut self.slides {
             if sl.instances.start >= at {
                 sl.instances.start += delta;
@@ -453,7 +457,9 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
             .flatten();
 
         if let Some(packed_fade) = ca_packed_fade {
+            let ca_seq = self.paint.next_ca_seq();
             let cand = CaDotCandidate {
+                ca_seq,
                 node: p.i, id: node_id, after_instance: self.instances.len(),
                 retained_slot: self.paint.eligible_retained_capture_count(),
                 rect: [p.r[0], p.r[1], p.w, p.h], visible_edges, content_clip: p.content_clip,
@@ -539,7 +545,9 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
                     cand.visible_edges[1] += shift_px[1];
                     cand.visible_edges[2] += shift_px[0];
                     cand.visible_edges[3] += shift_px[1];
-                    self.paint.ca_dot_candidates.push(cand.clone());
+                    let mut replayed = cand.clone();
+                    replayed.ca_seq = self.paint.next_ca_seq();
+                    self.paint.ca_dot_candidates.push(replayed);
                     self.paint.keep.or_insert().dot_cycles.push(KeptDotCycle { node: new_node, kind: KeptDotKind::Ca(cand) });
                 }
             }
@@ -644,7 +652,14 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
             } else {
                 base_at
             };
-            if retained_busy || candidate_overlapped(&cand, comp_at, &self.instances, &self.surfaces) {
+            let covered_by_later_caret = self.paint.ca_caret_candidates.iter().any(|cc| {
+                cc.ca_seq > cand.ca_seq
+                    && cc.visible_edges[2] > cand.visible_edges[0]
+                    && cc.visible_edges[0] < cand.visible_edges[2]
+                    && cc.visible_edges[3] > cand.visible_edges[1]
+                    && cc.visible_edges[1] < cand.visible_edges[3]
+            });
+            if retained_busy || covered_by_later_caret || candidate_overlapped(&cand, comp_at, &self.instances, &self.surfaces) {
                 fallbacks.push((cand, base_at, comp_at));
             } else {
                 self.paint.host_dot_cycles.push(cand.to_host_draw());
@@ -660,34 +675,14 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
             );
             if count > 0 {
                 let first_rect = scratch[0].rect;
-                self.instances.splice(at..at, scratch.iter().copied());
-                if self.track_marks {
-                    if self.marks.len() < at { self.marks.resize(at, 0); }
-                    self.marks.splice(at..at, std::iter::repeat_n(cand.mark, count));
-                    if cand.mark != 0 { self.paint.has_compositor_markers = true; }
+                self.splice_ca_fallback(base_at, at, cand.retained_slot, cand.mark, &scratch, retained_active);
+                for cc in &mut self.paint.ca_caret_candidates {
+                    if cc.retained_slot == cand.retained_slot
+                        && (cc.after_instance > base_at || (cc.after_instance == base_at && cc.ca_seq > cand.ca_seq))
+                    {
+                        cc.after_instance += count;
+                    }
                 }
-                if retained_active && let Some(bridge) = self.paint.present.as_deref_mut() {
-                    bridge.insert_base_instances_at_capture(
-                        base_at,
-                        cand.retained_slot,
-                        &scratch,
-                        self.track_marks.then_some(cand.mark),
-                    );
-                }
-                #[cfg(feature = "media")]
-                for s in &mut self.surfaces { if s.before_instance as usize >= at { s.before_instance += count as u32; } }
-                for es in &mut self.paint.element_shaders { if es.layer_instance as usize >= at { es.layer_instance += count as u32; } }
-                for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
-                for mb in &mut self.paint.layer_motion_blurs { if mb.layer_instance as usize >= at { mb.layer_instance += count as u32; } }
-                for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
-                for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }
-                for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
-                for eb in &mut self.paint.effect_backdrops { if eb.at as usize >= at { eb.at += count as u32; } }
-                self.paint.keep.or_insert().cycles.shift_after(at, count);
-                self.paint.shift_selection_rect_indices_from(at, count);
-                self.paint.keep.or_insert().off_once = true;
-                self.paint.keep.or_insert().recording = false;
-                self.paint.keep.or_insert().dot_cycles.clear();
                 let stable = count == cand.spec.dots.len() && all_dots_emitted_stably(&cand.spec, cand.color, cand.opacity);
                 if cand.wakes {
                     self.paint.keep.or_insert().cycles.dot_cycle_count += 1;
@@ -702,6 +697,146 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
                 }
             }
             self.arm_dot_cycle_wake(&cand.spec, cand.wakes, cand.node_time_scale, Some(ambient));
+        }
+    }
+
+    fn splice_ca_fallback(
+        &mut self,
+        base_at: usize,
+        at: usize,
+        retained_slot: usize,
+        mark: u32,
+        scratch: &[Instance],
+        retained_active: bool,
+    ) {
+        let count = scratch.len();
+        self.instances.splice(at..at, scratch.iter().copied());
+        if self.track_marks {
+            if self.marks.len() < at { self.marks.resize(at, 0); }
+            self.marks.splice(at..at, std::iter::repeat_n(mark, count));
+            if mark != 0 { self.paint.has_compositor_markers = true; }
+        }
+        if retained_active && let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.insert_base_instances_at_capture(
+                base_at,
+                retained_slot,
+                scratch,
+                self.track_marks.then_some(mark),
+            );
+        }
+        #[cfg(feature = "media")]
+        for s in &mut self.surfaces { if s.before_instance as usize >= at { s.before_instance += count as u32; } }
+        for es in &mut self.paint.element_shaders { if es.layer_instance as usize >= at { es.layer_instance += count as u32; } }
+        for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
+        for mb in &mut self.paint.layer_motion_blurs { if mb.layer_instance as usize >= at { mb.layer_instance += count as u32; } }
+        for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
+        for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }
+        for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
+        for eb in &mut self.paint.effect_backdrops { if eb.at as usize >= at { eb.at += count as u32; } }
+        self.paint.keep.or_insert().cycles.shift_after(at, count);
+        self.paint.shift_selection_rect_indices_from(at, count);
+        self.paint.keep.or_insert().off_once = true;
+        self.paint.keep.or_insert().recording = false;
+        self.paint.keep.or_insert().dot_cycles.clear();
+    }
+
+    #[inline]
+    fn resolve_ca_carets(&mut self) {
+        if !self.paint.ca_caret_candidates.is_empty() {
+            self.resolve_ca_carets_cold();
+        }
+        self.paint.in_paint_build = false;
+        if let Some(due) = self.paint.caret_blink_wake_due.take()
+            && (self.paint.gpu_caret_blink || self.paint.host_carets.is_empty())
+        {
+            self.wake_for_caret_blink(due);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_ca_carets_cold(&mut self) {
+        let candidates = std::mem::take(&mut self.paint.ca_caret_candidates);
+        let retained_active = self.paint.has_active_retained_layers();
+        let retained_busy = self.paint.has_busy_retained_layers();
+        let mut overlapped_nodes: Vec<NodeId> = Vec::new();
+        let mut comp_ats: Vec<usize> = Vec::with_capacity(candidates.len());
+        for cand in &candidates {
+            let base_at = cand.after_instance;
+            let comp_at = if retained_active {
+                self.paint
+                    .present
+                    .as_deref()
+                    .map_or(base_at, |b| b.composited_offset_for_capture(base_at, cand.retained_slot))
+                    .min(self.instances.len())
+            } else {
+                base_at.min(self.instances.len())
+            };
+            comp_ats.push(comp_at);
+            let hits_dot = self.paint.host_dot_cycles.iter().any(|dc| {
+                let v = cand.visible_edges;
+                dc.clip[0] + dc.clip[2] > v[0] && dc.clip[0] < v[2]
+                    && dc.clip[1] + dc.clip[3] > v[1] && dc.clip[1] < v[3]
+            });
+            if retained_busy
+                || hits_dot
+                || edges_overlapped(cand.visible_edges, comp_at, &self.instances, &self.surfaces)
+            {
+                if !overlapped_nodes.contains(&cand.id) {
+                    overlapped_nodes.push(cand.id);
+                }
+            }
+        }
+        let mut fallbacks: Vec<(CaCaretCandidate, usize)> = Vec::new();
+        for (cand, comp_at) in candidates.into_iter().zip(comp_ats) {
+            if overlapped_nodes.contains(&cand.id) {
+                fallbacks.push((cand, comp_at));
+            } else {
+                self.paint.host_carets.push(cand.to_host_draw());
+            }
+        }
+        if fallbacks.is_empty() { return; }
+        self.paint.gpu_caret_blink = true;
+        // Group consecutive fallback carets sharing `(node, after_instance, retained_slot)` and
+        // splice in reverse paint order so earlier offsets stay valid.
+        let mut end = fallbacks.len();
+        let mut scratch = Vec::with_capacity(4);
+        while end > 0 {
+            let (ref last, comp_at) = fallbacks[end - 1];
+            let (node, base_at, retained_slot, mark, target, started, timing, color, opacity, srgb, loop_vis) = (
+                last.node, last.after_instance, last.retained_slot, last.mark,
+                last.target, last.started, last.timing, last.color, last.opacity, last.srgb, last.loop_vis,
+            );
+            let mut start = end - 1;
+            while start > 0
+                && fallbacks[start - 1].0.node == node
+                && fallbacks[start - 1].0.after_instance == base_at
+                && fallbacks[start - 1].0.retained_slot == retained_slot
+            {
+                start -= 1;
+            }
+            scratch.clear();
+            for (cand, _) in &fallbacks[start..end] {
+                let cc = if cand.blink_alpha <= 0.0 {
+                    [0.0; 4]
+                } else {
+                    premul(cand.color, cand.opacity * cand.blink_alpha, cand.srgb)
+                };
+                scratch.push(rect_inst(cand.rect, cc, cand.radius, cand.clip, cand.fade));
+            }
+            self.splice_ca_fallback(base_at, comp_at, retained_slot, mark, &scratch, retained_active);
+            if loop_vis && !scratch.is_empty() {
+                self.maybe_record_caret_pulse_slot(
+                    node,
+                    comp_at..comp_at + scratch.len(),
+                    target,
+                    CaretSlotMode::Hard { started, timing },
+                    color,
+                    opacity,
+                    srgb,
+                );
+            }
+            end = start;
         }
     }
 }
@@ -719,4 +854,7 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
     fn resampled_was_instances_for_shift(&self, o: usize, len: usize, was_inst0: u32, was_insts: &[Instance]) -> Option<Vec<Instance>>;
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>);
     fn resolve_ca_dot_cycles_cold(&mut self, ambient: &mut Option<f64>);
+    fn splice_ca_fallback(&mut self, base_at: usize, at: usize, retained_slot: usize, mark: u32, scratch: &[Instance], retained_active: bool);
+    fn resolve_ca_carets(&mut self);
+    fn resolve_ca_carets_cold(&mut self);
 }

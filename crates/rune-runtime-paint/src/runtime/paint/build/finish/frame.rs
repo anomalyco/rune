@@ -51,6 +51,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             self.paint.clear_web_images();
             self.paint.clear_native_views();
             self.paint.clear_dot_cycles();
+            self.paint.in_paint_build = true;
             self.hit.clear_frame_hits(retry);
             self.hit.clear_help_hits();
             self.clear_drop_hits();
@@ -251,6 +252,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.resolve_native_view_occluders();
         self.resolve_ca_dot_cycles(&mut ambient);
+        self.resolve_ca_carets();
         self.tree.built = true;
         if self.scroll.scoped_anchors_skipped {
             self.scroll.clear_scoped_anchor_skips();
