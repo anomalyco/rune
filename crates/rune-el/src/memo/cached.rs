@@ -629,6 +629,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::WindowWidth(_) => "window_width".into(),
             Read::WindowHeight(_) => "window_height".into(),
             Read::VisibleViewport(_) => "visible_viewport".into(),
+            Read::KeyboardInset => "keyboard_inset".into(),
             Read::UnoccludedViewportSize(_) => "unoccluded_viewport_size".into(),
             Read::KeyboardResizesViewport(_) => "keyboard_resizes_viewport".into(),
             Read::WindowFocused(_) => "window_focused".into(),

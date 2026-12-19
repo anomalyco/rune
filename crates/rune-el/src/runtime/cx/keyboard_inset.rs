@@ -31,6 +31,28 @@ pub enum KeyboardCurve {
     IosKeyboard,
 }
 
+/// Per-commit policy for Rune's automatic whole-canvas shift on mobile web when a software
+/// keyboard overlays the visual viewport (such as iOS Safari and Android Chrome `resizes-visual`).
+///
+/// Pass to [`Cx::keyboard_shift`](crate::Cx::keyboard_shift). Ignored on native platforms,
+/// embedded/page canvases, and browsers that shrink the layout viewport (`resizes-content`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardShift {
+    /// Default: keep automatic canvas shift enabled unless this commit reads
+    /// [`Cx::keyboard_inset`](crate::Cx::keyboard_inset),
+    /// [`Cx::keyboard_inset_target`](crate::Cx::keyboard_inset_target), or
+    /// [`Cx::visible_viewport`](crate::Cx::visible_viewport) (including inside a reused `memo` or
+    /// mounted `RetainedRegion`).
+    #[default]
+    Auto,
+    /// Keep automatic canvas shift enabled for this commit even if the view reads keyboard-inset
+    /// or visible-viewport metrics.
+    Enabled,
+    /// Suppress automatic canvas shift for this commit (and keep iOS Safari scroll-drift
+    /// realignment active), signalling that the view handles keyboard overlap itself.
+    Disabled,
+}
+
 impl KeyboardCurve {
     /// Converts a UIKit `UIKeyboardAnimationCurveUserInfoKey` integer value into a
     /// [`KeyboardCurve`]. Standard curves `0..=3` map directly; `7` and any private/unknown

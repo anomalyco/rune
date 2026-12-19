@@ -24,6 +24,11 @@ use crate::runtime::layout_read::{encode_user_key, scoped_key, size, window_key}
     record(|| Read::VisibleViewport(rect));
 }
 
+/// Records a `Cx::keyboard_inset` or `Cx::keyboard_inset_target` read for the memo building, if any.
+#[doc(hidden)] pub fn read_keyboard_inset() {
+    record(|| Read::KeyboardInset);
+}
+
 /// Records a `Cx::unoccluded_viewport_size` read for the memo building, if any.
 #[doc(hidden)] pub fn read_unoccluded_viewport_size(size: (f32, f32)) {
     record(|| Read::UnoccludedViewportSize(size));

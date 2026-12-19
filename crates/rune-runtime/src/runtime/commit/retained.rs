@@ -161,6 +161,7 @@ impl Measurement<'_> {
                 for (plan_idx, plan) in plans.iter_mut().enumerate() {
                     active_plan_idx.set(Some(plan_idx));
                     let mut sub_cx = template_cx.clone();
+                    sub_cx.keyboard_inset_read = std::rc::Rc::new(std::cell::Cell::new(false));
                     sub_cx.a11y_active = base_a11y_active;
                     sub_cx.zoom = base_zoom;
                     sub_cx.reduced_motion = base_reduced_motion;
@@ -207,6 +208,7 @@ impl Measurement<'_> {
                         window_size: child_cx.window_size_read.get(),
                         window_focused: child_cx.window_focused_read.get(),
                         clock_generation: child_cx.clock_generation_read.get(),
+                        keyboard_inset: child_cx.keyboard_inset_read.get(),
                         wall_wake: child_cx.wall_wake.get(),
                     }
                     .merge(region_replayed);
@@ -736,7 +738,7 @@ impl Measurement<'_> {
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
             shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
-            clock_generation_read: None,
+            clock_generation_read: None, keyboard_inset_read: None,
             view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,

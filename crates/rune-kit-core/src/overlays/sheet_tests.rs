@@ -886,3 +886,48 @@ fn sheet_snap_back_preserves_release_velocity_across_immediate_rebuild() {
     assert_near(rt_fast.presented(&sheet_key("details")).unwrap().0[1], y_rest, "fast settles to rest");
     assert_near(rt_slow.presented(&sheet_key("details")).unwrap().0[1], y_rest, "slow settles to rest");
 }
+
+#[test]
+fn sheet_latches_keyboard_inset_only_while_open_as_sheet() {
+    let mut app = App::new(SheetDetent::Medium);
+    app.sheet = SheetState::new();
+    app.with_trigger = true;
+    let mut rt = Runtime::new(app, view, (390.0, 844.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(!rt.state.sheet.is_open());
+    assert!(!rt.core().keyboard_inset_read(), "closed sheet must not latch keyboard_inset_read");
+    assert!(!rt.core().app_handles_keyboard());
+
+    // Opening on a narrow viewport renders SheetPresentation::Sheet and latches.
+    rt.update(|s, _| drop(s.sheet.open_at(SheetDetent::Medium)));
+    settle(&mut rt);
+    assert!(rt.core().keyboard_inset_read(), "open mobile sheet must latch keyboard_inset_read");
+    assert!(rt.core().app_handles_keyboard());
+
+    // Closing releases the latch on the next commit.
+    rt.update(|s, _| drop(s.sheet.close()));
+    settle(&mut rt);
+    assert!(!rt.core().keyboard_inset_read(), "closing sheet must release keyboard_inset_read");
+    assert!(!rt.core().app_handles_keyboard());
+
+    // Open desktop Dialog presentation does not read keyboard_inset.
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    rt.update(|s, _| {
+        s.desktop = SheetDesktopPresentation::Dialog;
+        drop(s.sheet.open_at(SheetDetent::Medium));
+    });
+    settle(&mut rt);
+    assert!(!rt.core().keyboard_inset_read(), "open desktop dialog must not latch keyboard_inset_read");
+    assert!(!rt.core().app_handles_keyboard());
+
+    // Open desktop Popover presentation does not read keyboard_inset either.
+    rt.update(|s, _| s.desktop = SheetDesktopPresentation::Popover);
+    settle(&mut rt);
+    assert!(!rt.core().keyboard_inset_read(), "open desktop popover must not latch keyboard_inset_read");
+
+    // Narrowing back to Sheet presentation while open latches again.
+    rt.set_viewport((390.0, 844.0), 1.0);
+    settle(&mut rt);
+    assert!(rt.core().keyboard_inset_read());
+    assert!(rt.core().app_handles_keyboard());
+}

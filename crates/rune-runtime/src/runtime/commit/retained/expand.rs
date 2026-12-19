@@ -158,12 +158,14 @@ impl Measurement<'_> {
                 window_size: child_cx.window_size_read.get(),
                 window_focused: child_cx.window_focused_read.get(),
                 clock_generation: child_cx.clock_generation_read.get(),
+                keyboard_inset: child_cx.keyboard_inset_read.get(),
                 wall_wake: child_cx.wall_wake.get(),
             }
             .merge(region_replayed);
             child_cx.window_size_read.set(cx::WindowSizeRead::NONE);
             child_cx.window_focused_read.set(false);
             child_cx.clock_generation_read.set(false);
+            child_cx.keyboard_inset_read.set(false);
             child_cx.wall_wake.set(None);
             let child_path = node_path(&path, child.key.as_deref(), el.children.len());
             repair_child_keys(&mut child, &child_path, self.key_diagnostics);

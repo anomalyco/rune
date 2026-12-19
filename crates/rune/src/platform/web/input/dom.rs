@@ -133,7 +133,7 @@ impl Running {
             return !pinch_resized;
         }
         let bridge_visual = parsed.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
-        let app_handles_keyboard = self.app.rt().keyboard_inset_read();
+        let app_handles_keyboard = self.app.rt().app_handles_keyboard();
         if bridge_visual != self.input.visual_viewport_sent
             || self.input.app_handles_keyboard_sent != app_handles_keyboard
         {

@@ -117,7 +117,7 @@ impl RuntimeCore {
         let mut departing_glides = crate::runtime::motion::tracks::DepartingGlides::default();
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
-        let mut m = measurement!(self, {
+        let m = measurement!(self, {
             app,
             a11y_active: false,
             selection_active: false,
@@ -187,7 +187,6 @@ impl RuntimeCore {
             reflow_widths: None,
             motion: None,
         });
-        m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)
     }

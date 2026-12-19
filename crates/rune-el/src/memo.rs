@@ -80,7 +80,7 @@ mod selector_fast_path_tests;
 #[doc(hidden)] pub use built::{Built, BuiltRc, Shared, el_flatten_reusable, el_has_pixels, has_focused_input};
 pub use reads::{
     Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
-    read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
+    read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome,
     read_touch_selection, read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
