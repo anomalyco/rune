@@ -14,7 +14,7 @@ use super::super::color::{ColorTransform, NclxColor};
 use super::super::limits::too_large;
 use super::super::{checked_rgba_bytes_with, unpremultiply_row};
 use super::{DecodedAvif, codec_unavailable, invalid};
-use crate::{ColorGamut, ImageError, ImageLimits};
+use crate::{ColorGamut, ImageError, ImageLimits, MAX_ALLOC};
 use rune_objc::cf::{CFEqual, CFGetTypeID, CFNumberGetTypeID, CFRelease};
 use rune_objc::{
     CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFString, CGFloat, CGPoint, CGRect, CGSize,
@@ -38,6 +38,12 @@ const K_CG_IMAGE_ALPHA_FIRST: u32 = 4;
 const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
 const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
 const K_CG_BITMAP_ALPHA_INFO_MASK: u32 = 0x1f;
+/// Maximum encoded AVIF container length copied into `ImageIO` (`64 MiB`, `MAX_ALLOC / 4`).
+///
+/// Matches `rune-image`'s `MAX_ALLOC / 4` input caps and keeps the `prem`-strip retry (the
+/// stripped copy plus its retry `CFData`, alongside the caller's slice) within [`MAX_ALLOC`].
+const MAX_ENCODED_BYTES: usize = (MAX_ALLOC / 4) as usize;
+const _: () = assert!(MAX_ENCODED_BYTES <= isize::MAX as usize);
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
@@ -316,7 +322,8 @@ pub(super) fn decode_avif(
     if bytes.is_empty() {
         return Err(invalid("empty AVIF input"));
     }
-    if isize::try_from(bytes.len()).is_err() {
+    let max_encoded = limits.max_encoded_bytes().min(MAX_ENCODED_BYTES as u64) as usize;
+    if bytes.len() > max_encoded {
         return Err(too_large());
     }
     if !is_available() {
@@ -325,21 +332,26 @@ pub(super) fn decode_avif(
         ));
     }
 
-    let (mut source, mut count) = open_image_source(bytes)?;
-    let mut stripped_prem = false;
-    if count == 0
-        && premultiplied_alpha
-        && let Some(stripped) = strip_prem_iref(bytes)
-        && let Ok((retry_source, retry_count)) = open_image_source(&stripped)
-        && retry_count > 0
-    {
-        source = retry_source;
-        count = retry_count;
-        stripped_prem = true;
-    }
-    if count == 0 {
-        return Err(invalid("AVIF contains no images"));
-    }
+    let (source, count) = open_image_source(bytes)?;
+    let (source, count, stripped_prem) = if count == 0 {
+        // Release the empty `CGImageSource` (and its retained `CFData` copy) before allocating a
+        // `prem`-stripped copy and retry `CFData`. `open_image_source` copies `stripped` via
+        // `CFData::from_bytes`, so `stripped` drops as soon as the retry source opens.
+        drop(source);
+        let retry = if premultiplied_alpha {
+            strip_prem_iref(bytes, max_encoded)
+                .and_then(|stripped| open_image_source(&stripped).ok())
+                .filter(|(_, retry_count)| *retry_count > 0)
+        } else {
+            None
+        };
+        let Some((retry_source, retry_count)) = retry else {
+            return Err(invalid("AVIF contains no images"));
+        };
+        (retry_source, retry_count, true)
+    } else {
+        (source, count, false)
+    };
     // SAFETY: `source` is live with `count > 0`.
     let primary = unsafe { CGImageSourceGetPrimaryImageIndex(source.as_ptr()) };
     let index = if primary < count { primary } else { 0 };
@@ -644,8 +656,12 @@ fn read_box_header(bytes: &[u8], pos: usize, limit: usize) -> Option<(usize, usi
 
 /// Removes `prem` entries from the first `meta` box's `iref` and fills the reclaimed bytes right
 /// after `iref` with a `free` box of the exact same length so `meta`'s size and every `iloc` and
-/// `mdat` byte offset stay unchanged.
-fn strip_prem_iref(bytes: &[u8]) -> Option<Vec<u8>> {
+/// `mdat` byte offset stay unchanged. Returns `None` when `bytes` exceeds
+/// `max_bytes.min(MAX_ENCODED_BYTES)`.
+fn strip_prem_iref(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if bytes.len() > max_bytes.min(MAX_ENCODED_BYTES) {
+        return None;
+    }
     let mut pos = 0;
     while pos < bytes.len() {
         let (meta_hdr, meta_end, kind) = read_box_header(bytes, pos, bytes.len())?;
@@ -713,4 +729,31 @@ fn strip_prem_iref(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     None
+}
+
+#[cfg(test)]
+#[deny(unsafe_code)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_limit_rejects_oversized_decode_and_prem_strip() {
+        assert_eq!(MAX_ENCODED_BYTES, 64 * 1024 * 1024);
+        #[rustfmt::skip]
+        let meta: [u8; 40] = [
+            0, 0, 0, 40, b'm', b'e', b't', b'a', 0, 0, 0, 0,
+            0, 0, 0, 28, b'i', b'r', b'e', b'f', 0, 0, 0, 0,
+            0, 0, 0, 8, b'a', b'u', b'x', b'l',
+            0, 0, 0, 8, b'p', b'r', b'e', b'm',
+        ];
+        assert_eq!(strip_prem_iref(&meta, meta.len() - 1), None);
+        let tight = ImageLimits::new().with_max_encoded_bytes((meta.len() - 1) as u64);
+        assert_eq!(decode_avif(&meta, tight, true, false, None), Err(too_large()));
+
+        let stripped = strip_prem_iref(&meta, meta.len()).expect("exact limit should strip");
+        assert_eq!(stripped.len(), meta.len());
+        assert_eq!(&stripped[12..16], &20u32.to_be_bytes());
+        assert_eq!(&stripped[24..32], &meta[24..32]);
+        assert_eq!(&stripped[32..40], &[0, 0, 0, 8, b'f', b'r', b'e', b'e']);
+    }
 }
