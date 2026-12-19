@@ -107,7 +107,11 @@ impl Drop for BusyGuard {
         }
         // SAFETY: `self.key` is the live bank key; restoring `self.restore` returns this thread's
         // TLS slot to its prior pointer (null or the thread's `*const BankInner`).
-        let _ = unsafe { libc::pthread_setspecific(self.key, self.restore) };
+        if unsafe { libc::pthread_setspecific(self.key, self.restore) } != 0 {
+            // `enter` already bound `self.key` on this thread; failing to restore would leave the
+            // busy sentinel stuck and leak the bank (and aborting avoids double-panic on unwind).
+            std::process::abort();
+        }
     }
 }
 
