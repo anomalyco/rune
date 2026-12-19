@@ -1,5 +1,7 @@
 //! FIPS 180-4 SHA-512 incremental and one-shot hashing.
 
+#![forbid(unsafe_code)]
+
 use core::fmt;
 
 use crate::ct::{wipe_bytes, wipe_u64};

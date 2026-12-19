@@ -69,7 +69,7 @@ rune-deflate = { workspace = true, default-features = false, optional = true }
 rune-http = { workspace = true, optional = true }
 rune-patch = { workspace = true, optional = true }
 rune-rand = { workspace = true, default-features = false, optional = true }
-rune-sha = { workspace = true, default-features = false, optional = true }
+rune-sha = { workspace = true, default-features = false, features = ["std"], optional = true }
 rune-zstd = { workspace = true, optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 

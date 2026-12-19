@@ -1,5 +1,7 @@
 //! Constant-time byte-slice comparison, safe memory wiping, and lowercase hex encoding.
 
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "alloc")]
 use alloc::string::String;
 use core::hint::black_box;
