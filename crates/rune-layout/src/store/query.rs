@@ -8,14 +8,52 @@ use crate::types::{ClearState, DetailedGridInfo, DetailedLayoutInfo, Display, La
 
 use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotChildIter, SlotId};
 use super::{
-    CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent,
-    invalidate_uniform_grid_ancestor,
+    CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
+    UniformDirtyEvent, invalidate_uniform_grid_ancestor, is_mounted,
 };
 
 impl LayoutStore {
+    /// Number of currently mounted slots (excludes detached `PARKED` / `PARKED_STAGED` slots).
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn live_count(&self) -> usize {
+        let resident = self.resident_count();
+        let detached = self.parked_count + self.staged_parked_count;
+        debug_assert!(resident >= detached);
+        resident.saturating_sub(detached)
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn parked_count(&self) -> usize {
+        self.parked_count
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn staged_parked_count(&self) -> usize {
+        self.staged_parked_count
+    }
+
+    /// Total resident slots (mounted plus `PARKED` and `PARKED_STAGED`).
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn resident_count(&self) -> usize {
         self.dense_live + self.sparse_by_key.len()
+    }
+
+    #[inline]
+    pub fn is_slot_parked(&self, key: u64, slot: SlotId) -> bool {
+        self.slot_owns_key(key, slot) && self.node_idx.get(slot.0 as usize).copied() == Some(PARKED)
+    }
+
+    #[inline]
+    pub fn is_slot_staged_parked(&self, key: u64, slot: SlotId) -> bool {
+        self.slot_owns_key(key, slot)
+            && self.node_idx.get(slot.0 as usize).copied() == Some(PARKED_STAGED)
+    }
+
+    /// Returns and clears whether any `PARKED` slot was adopted or displaced by a normal
+    /// `sync_node` or `rekey_and_reuse_batch` since the last call.
+    #[inline]
+    pub fn take_adopted_parked(&mut self) -> bool {
+        core::mem::replace(&mut self.adopted_parked, false)
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -45,7 +83,7 @@ impl LayoutStore {
     pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&LayoutStyle> {
         let idx = id.0 as usize;
         if self.slot_owns_key(key, id)
-            && self.node_idx.get(idx).copied().is_some_and(|n| n != UNMOUNTED)
+            && self.node_idx.get(idx).copied().is_some_and(is_mounted)
         {
             debug_assert_eq!(self.key_get(key), Some(id.0));
             self.styles.get(idx)
@@ -206,7 +244,7 @@ impl LayoutStore {
     pub fn mounted_node_index(&self, key: u64) -> Option<usize> {
         let s = self.key_get(key)?;
         let idx = *self.node_idx.get(s as usize)?;
-        (idx != UNMOUNTED).then_some(idx as usize)
+        is_mounted(idx).then_some(idx as usize)
     }
 
     #[inline]
@@ -341,18 +379,14 @@ impl LayoutStore {
         }
         let Self {
             meta,
-            node_idx,
-            prev_children,
             curr_children,
             uniform_grids,
             scratch,
-            phase,
             ..
         } = self;
         if meta[idx].child_len() == 0 {
             return;
         }
-        let is_flattening = *phase == CommitPhase::Flattening;
         let stack = &mut scratch.hidden_stack;
         let base = stack.len();
         let mut cur = sub;
@@ -364,13 +398,8 @@ impl LayoutStore {
             };
             let start = m.child_start as usize;
             let len = m.child_len() as usize;
-            let arena = if is_flattening && node_idx.get(cur as usize).copied() == Some(UNMOUNTED) {
-                prev_children.as_slice()
-            } else {
-                curr_children.as_slice()
-            };
             if let Some(end) = start.checked_add(len)
-                && let Some(kids) = arena.get(start..end)
+                && let Some(kids) = curr_children.get(start..end)
             {
                 for &child in kids {
                     if child != sub

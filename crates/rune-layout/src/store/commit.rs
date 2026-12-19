@@ -10,8 +10,9 @@ use super::slot::{
     OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, reserve_quarter_octave,
 };
 use super::{
-    CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent, attach_children,
-    attach_children_logged, detach_children, detach_children_logged,
+    CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
+    UniformDirtyEvent, attach_children, attach_children_logged, child_span_cap, detach_children,
+    detach_children_logged, is_mounted,
 };
 
 pub(super) enum ReconcileMode<'a> {
@@ -47,20 +48,29 @@ impl LayoutStore {
     #[inline]
     pub fn begin_commit(&mut self) {
         self.clear_commit_dirty_slots();
+        if self.dead_children > self.curr_children.len() / 2 {
+            self.compact_children_arena();
+        }
         self.phase = CommitPhase::Flattening;
         self.commit_gen = self.commit_gen.wrapping_add(1);
         if self.commit_gen == 0 {
             self.commit_gen = 1;
             self.born_commit.fill(0);
         }
-        core::mem::swap(&mut self.prev_children, &mut self.curr_children);
-        self.curr_children.clear();
-        self.dead_children = 0;
         self.partial.clear();
         core::mem::swap(&mut self.prev_live_slots, &mut self.curr_live_slots);
         self.curr_live_slots.clear();
         self.child_scratch.clear();
-        self.node_idx.fill(UNMOUNTED);
+        // Reset only previously mounted slots so `PARKED` and `PARKED_STAGED` slots stay
+        // untouched across commits in `O(mounted)`.
+        for &s in &self.prev_live_slots {
+            if let Some(entry) = self.node_idx.get_mut(s as usize)
+                && is_mounted(*entry)
+            {
+                *entry = UNMOUNTED;
+            }
+        }
+        debug_assert!(self.node_idx.len() > 4096 || self.node_idx.iter().all(|&n| !is_mounted(n)));
         self.prev_live = self.live_count();
         self.visited_existing = 0;
     }
@@ -93,15 +103,18 @@ impl LayoutStore {
     #[inline]
     pub fn is_used_this_commit(&self, key: u64) -> bool {
         self.key_get(key)
-            .is_some_and(|s| self.node_idx.get(s as usize).copied() != Some(UNMOUNTED))
+            .is_some_and(|s| self.node_idx.get(s as usize).copied().is_some_and(is_mounted))
     }
 
     #[inline]
     pub fn reuse_slot(&mut self, slot: SlotId, node_idx: u32) {
         let idx = slot.0 as usize;
         debug_assert!(idx < self.meta.len());
+        debug_assert!(is_mounted(node_idx));
+        let prev = self.node_idx[idx];
+        debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
         if self.phase == CommitPhase::PartialFlattening {
-            if self.node_idx[idx] == UNMOUNTED {
+            if prev == UNMOUNTED {
                 self.visited_existing += 1;
             } else if idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
                 self.record_partial_slot_undo(slot.0);
@@ -109,20 +122,12 @@ impl LayoutStore {
             self.node_idx[idx] = node_idx;
             return;
         }
-        if self.node_idx[idx] == UNMOUNTED {
+        if prev == UNMOUNTED {
             self.visited_existing += 1;
             reserve_quarter_octave(&mut self.curr_live_slots, 1);
             self.curr_live_slots.push(slot.0);
         }
         self.node_idx[idx] = node_idx;
-        let old_start = self.meta[idx].child_start as usize;
-        let len = self.meta[idx].child_len() as usize;
-        let new_start = self.curr_children.len() as u32;
-        if len > 0 {
-            reserve_quarter_octave(&mut self.curr_children, len);
-            self.curr_children.extend_from_slice(&self.prev_children[old_start..old_start + len]);
-        }
-        self.meta[idx].child_start = new_start;
     }
 
     #[inline]
@@ -145,7 +150,9 @@ impl LayoutStore {
             for (k, slot) in slots.enumerate() {
                 let idx = slot.0 as usize;
                 debug_assert!(idx < self.meta.len());
-                if self.node_idx[idx] == UNMOUNTED {
+                let prev = self.node_idx[idx];
+                debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
+                if prev == UNMOUNTED {
                     self.visited_existing += 1;
                 } else if idx < saved_meta && self.born_commit[idx] != self.commit_gen {
                     self.record_partial_slot_undo(slot.0);
@@ -155,42 +162,16 @@ impl LayoutStore {
             return;
         }
         reserve_quarter_octave(&mut self.curr_live_slots, count);
-        let mut run: Option<(usize, usize)> = None;
         for (k, slot) in slots.enumerate() {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
-            if self.node_idx[idx] == UNMOUNTED {
+            let prev = self.node_idx[idx];
+            debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
+            if prev == UNMOUNTED {
                 self.visited_existing += 1;
                 self.curr_live_slots.push(slot.0);
             }
             self.node_idx[idx] = first_node_idx + k as u32;
-            let old_start = self.meta[idx].child_start as usize;
-            let len = self.meta[idx].child_len() as usize;
-            if len == 0 {
-                self.meta[idx].child_start =
-                    (self.curr_children.len() + run.map_or(0, |(a, b)| b - a)) as u32;
-                continue;
-            }
-            match run {
-                Some((a, b)) if b == old_start => {
-                    self.meta[idx].child_start = (self.curr_children.len() + (b - a)) as u32;
-                    run = Some((a, old_start + len));
-                }
-                Some((a, b)) => {
-                    reserve_quarter_octave(&mut self.curr_children, b - a);
-                    self.curr_children.extend_from_slice(&self.prev_children[a..b]);
-                    self.meta[idx].child_start = self.curr_children.len() as u32;
-                    run = Some((old_start, old_start + len));
-                }
-                None => {
-                    self.meta[idx].child_start = self.curr_children.len() as u32;
-                    run = Some((old_start, old_start + len));
-                }
-            }
-        }
-        if let Some((a, b)) = run {
-            reserve_quarter_octave(&mut self.curr_children, b - a);
-            self.curr_children.extend_from_slice(&self.prev_children[a..b]);
         }
     }
 
@@ -279,19 +260,38 @@ impl LayoutStore {
         let is_preexisting_partial = is_partial
             && idx < self.partial.saved_meta_len
             && self.born_commit[idx] != self.commit_gen;
-        let first_visit = self.node_idx[idx] == UNMOUNTED;
-        if first_visit {
+        let prev_node_idx = self.node_idx[idx];
+        let was_parked = prev_node_idx == PARKED;
+        let was_staged = prev_node_idx == PARKED_STAGED;
+        let first_visit = !is_mounted(prev_node_idx);
+        if prev_node_idx == UNMOUNTED {
             self.visited_existing += 1;
             if !is_partial {
                 reserve_quarter_octave(&mut self.curr_live_slots, 1);
                 self.curr_live_slots.push(s);
             }
+        } else if was_parked || was_staged {
+            if is_preexisting_partial {
+                self.record_partial_slot_undo(s);
+            }
+            if was_parked {
+                self.parked_count -= 1;
+                self.adopted_parked = true;
+            } else {
+                self.staged_parked_count -= 1;
+            }
+            if !is_partial {
+                self.born_commit[idx] = self.commit_gen;
+            }
+            reserve_quarter_octave(&mut self.curr_live_slots, 1);
+            self.curr_live_slots.push(s);
+            self.mark_box_written(idx);
         } else if is_preexisting_partial {
             self.record_partial_slot_undo(s);
         }
+        debug_assert!(is_mounted(node_idx));
         self.node_idx[idx] = node_idx;
 
-        let use_prev_arena = first_visit && !is_partial;
         let old_start = self.meta[idx].child_start as usize;
         let old_len = self.meta[idx].child_len();
         let kids_changed = if old_len != child_len {
@@ -299,19 +299,11 @@ impl LayoutStore {
         } else if child_len == 0 {
             false
         } else {
-            let new_kids = &self.child_scratch[child_mark..];
-            if use_prev_arena {
-                &self.prev_children[old_start..old_start + old_len as usize] != new_kids
-            } else {
-                &self.curr_children[old_start..old_start + old_len as usize] != new_kids
-            }
+            &self.curr_children[old_start..old_start + old_len as usize]
+                != &self.child_scratch[child_mark..]
         };
         if kids_changed {
-            let old_arena = if use_prev_arena {
-                self.prev_children.as_slice()
-            } else {
-                self.curr_children.as_slice()
-            };
+            let old_arena = self.curr_children.as_slice();
             if is_partial {
                 detach_children_logged(
                     &mut self.parents,
@@ -346,32 +338,42 @@ impl LayoutStore {
             }
         }
         let child_start = if child_len == 0 {
-            if is_partial && old_len > 0 {
-                self.dead_children = self.dead_children.saturating_add(old_len as usize);
-            }
-            self.curr_children.len() as u32
-        } else if !use_prev_arena && !kids_changed {
+            self.free_children(old_start as u32, old_len);
+            0
+        } else if !kids_changed {
             old_start as u32
-        } else if is_partial && old_len == child_len {
-            let new_kids = &self.child_scratch[child_mark..];
-            let saved_len = self.partial.saved_curr_children_len;
-            for (k, &kid) in new_kids.iter().enumerate() {
-                let pos = old_start + k;
-                if pos < saved_len {
-                    self.partial.child_undo.push((pos as u32, self.curr_children[pos]));
+        } else if child_span_cap(old_len) == child_span_cap(child_len) {
+            let cap = child_span_cap(child_len);
+            let len_usize = child_len as usize;
+            if is_partial {
+                let saved_len = self.partial.saved_curr_children_len;
+                for k in 0..len_usize {
+                    let pos = old_start + k;
+                    if pos < saved_len {
+                        self.partial.child_undo.push((pos as u32, self.curr_children[pos]));
+                    }
+                    self.curr_children[pos] = self.child_scratch[child_mark + k];
                 }
-                self.curr_children[pos] = kid;
+                for k in len_usize..cap {
+                    let pos = old_start + k;
+                    if self.curr_children[pos] != UNMOUNTED {
+                        if pos < saved_len {
+                            self.partial.child_undo.push((pos as u32, self.curr_children[pos]));
+                        }
+                        self.curr_children[pos] = UNMOUNTED;
+                    }
+                }
+            } else {
+                self.curr_children[old_start..old_start + len_usize]
+                    .copy_from_slice(&self.child_scratch[child_mark..]);
+                if cap > len_usize {
+                    self.curr_children[old_start + len_usize..old_start + cap].fill(UNMOUNTED);
+                }
             }
             old_start as u32
         } else {
-            if is_partial && old_len > 0 {
-                self.dead_children = self.dead_children.saturating_add(old_len as usize);
-            }
-            let start = self.curr_children.len() as u32;
-            let new_kids = &self.child_scratch[child_mark..];
-            reserve_quarter_octave(&mut self.curr_children, new_kids.len());
-            self.curr_children.extend_from_slice(new_kids);
-            start
+            self.free_children(old_start as u32, old_len);
+            self.alloc_children_from_scratch(child_mark)
         };
 
         let old_pos = self.styles[idx].position();
@@ -589,12 +591,7 @@ impl LayoutStore {
         warm: Option<&ParkedSlotLayout>,
     ) -> (SlotId, bool) {
         let child_len = (self.child_scratch.len() - child_mark) as u32;
-        let child_start = self.curr_children.len() as u32;
-        if child_len > 0 {
-            let new_kids = &self.child_scratch[child_mark..];
-            reserve_quarter_octave(&mut self.curr_children, new_kids.len());
-            self.curr_children.extend_from_slice(new_kids);
-        }
+        let child_start = self.alloc_children_from_scratch(child_mark);
         self.dirty_child_positions.truncate(dirty_start);
         self.child_scratch.truncate(child_mark);
 

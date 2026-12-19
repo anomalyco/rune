@@ -125,7 +125,8 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
     assert_same_tree(&rt_m, &rt_f, "unmount-rows");
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 2, "4-node and 8-node row memos must both park");
     assert_eq!(rt_m.commit.memo_reuse.parked.total_nodes(), 4 + 8);
-    assert!(rt_m.commit.memo_reuse.parked.all_taffy_sentinels());
+    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
+    assert_eq!(rt_m.commit.layout.parked_count(), 4 + 8);
 
     // Switch back to tab 0 -> both compact row memos splice directly from ParkedSubtrees.
     let splices_before = rt_m.commit.memo_reuse.parked.splice_count();

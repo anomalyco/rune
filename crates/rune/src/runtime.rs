@@ -751,7 +751,7 @@ pub mod commit {
         #[path = "."]
         pub mod parked {
             #[allow(unused_imports)]
-            use self::data::{NestedFlat, ParkedAt, ParkedFlatCore, ParkedLayoutSnap};
+            use self::data::{NestedFlat, ParkedAt, ParkedFlatCore};
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]
@@ -760,6 +760,8 @@ pub mod commit {
             use std::collections::VecDeque;
             #[path = "commit/memo_reuse/parked_row_tests.rs"]
             mod row_tests;
+            #[path = "commit/memo_reuse/parked_slots_tests.rs"]
+            mod slots_tests;
             #[path = "commit/memo_reuse/parked_tests.rs"]
             mod tests;
             #[path = "commit/memo_reuse/parked_warm_tests.rs"]

@@ -12,6 +12,8 @@
 mod commit;
 #[cfg(test)]
 mod commit_tests;
+#[cfg(test)]
+mod park_tests;
 mod partial;
 mod query;
 mod slot;
@@ -68,6 +70,35 @@ pub struct StorageStats {
 }
 
 pub(crate) const UNMOUNTED: u32 = u32::MAX;
+pub(crate) const PARKED: u32 = u32::MAX - 1;
+pub(crate) const PARKED_STAGED: u32 = u32::MAX - 2;
+
+pub(super) const CHILD_FREE_CLASSES: usize = 5;
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) const fn is_mounted(n: u32) -> bool {
+    n < PARKED_STAGED
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) const fn child_size_class(len: u32) -> Option<usize> {
+    if len == 0 || len > 16 {
+        None
+    } else {
+        Some(len.next_power_of_two().trailing_zeros() as usize)
+    }
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) const fn child_span_cap(len: u32) -> usize {
+    if len == 0 {
+        0
+    } else if len <= 16 {
+        len.next_power_of_two() as usize
+    } else {
+        len as usize
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum CommitPhase {
@@ -92,7 +123,7 @@ pub struct LayoutStore {
     pub(crate) slot_keys: Vec<u64>,
     pub(super) parents: Vec<u32>,
 
-    // --- Key indexing & double-buffered flat child arenas ---
+    // --- Key indexing & persistent free-listed flat child arena ---
     pub(crate) zero_key_slot: Option<u32>,
     pub(super) dense_by_key: Vec<u32>,
     pub(super) dense_live: usize,
@@ -104,9 +135,12 @@ pub struct LayoutStore {
     /// Lowest slot index freed since the last `drain_mutated_slots` and subsequently dropped from
     /// `free` by truncation or compaction before draining, so re-pushing it stays flagged mutated.
     pub(super) reclaim_floor: Option<u32>,
-    pub(super) prev_children: Vec<u32>,
     pub(crate) curr_children: Vec<u32>,
+    pub(super) child_free: [Vec<u32>; CHILD_FREE_CLASSES],
     pub(super) dead_children: usize,
+    pub(super) parked_count: usize,
+    pub(super) staged_parked_count: usize,
+    pub(super) adopted_parked: bool,
     pub(super) partial: PartialCommitLog,
     pub(super) child_scratch: Vec<u32>,
     pub(super) commit_dirty_slots: Vec<u32>,
@@ -162,9 +196,12 @@ impl LayoutStore {
             free: Vec::new(),
             committed_free_len: 0,
             reclaim_floor: None,
-            prev_children: Vec::with_capacity(capacity),
             curr_children: Vec::with_capacity(capacity),
+            child_free: Default::default(),
             dead_children: 0,
+            parked_count: 0,
+            staged_parked_count: 0,
+            adopted_parked: false,
             partial: PartialCommitLog::default(),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
             commit_dirty_slots: Vec::new(),
@@ -211,9 +248,14 @@ impl LayoutStore {
         self.free.clear();
         self.committed_free_len = 0;
         self.reclaim_floor = None;
-        self.prev_children.clear();
         self.curr_children.clear();
+        for free in &mut self.child_free {
+            free.clear();
+        }
         self.dead_children = 0;
+        self.parked_count = 0;
+        self.staged_parked_count = 0;
+        self.adopted_parked = false;
         self.partial.clear();
         self.child_scratch.clear();
         self.commit_dirty_slots.clear();
@@ -251,7 +293,6 @@ impl LayoutStore {
         self.node_idx.reserve(capacity);
         self.slot_keys.reserve(capacity);
         self.parents.reserve(capacity);
-        self.prev_children.reserve(capacity);
         self.curr_children.reserve(capacity);
         if capacity > 0 && self.child_scratch.capacity() < 64 {
             self.child_scratch.reserve(64usize.saturating_sub(self.child_scratch.len()));
@@ -338,6 +379,53 @@ impl LayoutStore {
     }
 
     #[inline]
+    pub(super) fn alloc_children_from_scratch(&mut self, child_mark: usize) -> u32 {
+        let len = self.child_scratch.len() - child_mark;
+        if len == 0 {
+            return 0;
+        }
+        let len_u32 = len as u32;
+        let cap = child_span_cap(len_u32);
+        // Keep `child_free` untouched during `PartialFlattening` so `abort_partial_commit`
+        // restores `curr_children` and `child_free` bit-identically via truncation alone.
+        if self.phase != CommitPhase::PartialFlattening
+            && let Some(cls) = child_size_class(len_u32)
+            && let Some(start) = self.child_free[cls].pop()
+        {
+            let si = start as usize;
+            self.curr_children[si..si + len].copy_from_slice(&self.child_scratch[child_mark..]);
+            if cap > len {
+                self.curr_children[si + len..si + cap].fill(UNMOUNTED);
+            }
+            self.dead_children = self.dead_children.saturating_sub(cap);
+            return start;
+        }
+        let start = self.curr_children.len() as u32;
+        reserve_quarter_octave(&mut self.curr_children, cap);
+        self.curr_children.extend_from_slice(&self.child_scratch[child_mark..]);
+        if cap > len {
+            self.curr_children.resize(self.curr_children.len() + (cap - len), UNMOUNTED);
+        }
+        start
+    }
+
+    #[inline]
+    pub(super) fn free_children(&mut self, start: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let cap = child_span_cap(len);
+        self.dead_children = self.dead_children.saturating_add(cap);
+        if self.phase == CommitPhase::PartialFlattening {
+            self.partial.deferred_child_frees.push((start, len));
+            return;
+        }
+        if let Some(cls) = child_size_class(len) {
+            self.child_free[cls].push(start);
+        }
+    }
+
+    #[inline]
     pub(super) fn clear_slot(&mut self, slot_id: u32) {
         let idx = slot_id as usize;
         if self.cache_overflow[idx] != NO_OVERFLOW {
@@ -350,20 +438,15 @@ impl LayoutStore {
             self.uniform_grids.remove(&(slot_id as u64));
         }
         let m = self.meta[idx];
-        let arena = if self.phase != CommitPhase::PartialFlattening
-            && self.node_idx[idx] == UNMOUNTED
-        {
-            self.prev_children.as_slice()
-        } else {
-            self.curr_children.as_slice()
-        };
+        let child_len = m.child_len();
         detach_children(
             &mut self.parents,
-            arena,
+            self.curr_children.as_slice(),
             slot_id,
             m.child_start as usize,
-            m.child_len() as usize,
+            child_len as usize,
         );
+        self.free_children(m.child_start, child_len);
         self.meta[idx] = SlotMeta::EMPTY;
         self.styles[idx] = LayoutStyle::default();
         self.caches[idx] = CompactCache::new();
@@ -389,9 +472,8 @@ impl LayoutStore {
     /// descendants and strict ancestors), keeping `subroot` itself and unrelated sibling grids
     /// on their incremental fast paths.
     ///
-    /// Runs in `O(|subtree| + depth)` without inspecting unrelated sibling grids, and uses
-    /// bounds-checked child and parent lookups so partial flattening (where `curr_children` has
-    /// been cleared and unvisited slots retain stale offsets) cannot panic out of bounds.
+    /// Runs in `O(|subtree| + depth)` without inspecting unrelated sibling grids, using
+    /// bounds-checked child and parent lookups into the persistent `curr_children` arena.
     fn overflow_uniform_grids_for_subtree(&mut self, subroot: SlotId) {
         if self.uniform_grids.is_empty() {
             return;
@@ -399,16 +481,12 @@ impl LayoutStore {
         let sub = subroot.0;
         let Self {
             meta,
-            node_idx,
             parents,
-            prev_children,
             curr_children,
             uniform_grids,
             scratch,
-            phase,
             ..
         } = self;
-        let is_flattening = *phase == CommitPhase::Flattening;
         let stack = &mut scratch.hidden_stack;
         stack.clear();
         if meta.get(sub as usize).is_some_and(|m| m.child_len() != 0) {
@@ -421,15 +499,8 @@ impl LayoutStore {
                 };
                 let start = m.child_start as usize;
                 let len = m.child_len() as usize;
-                let arena = if is_flattening
-                    && node_idx.get(cur as usize).copied() == Some(UNMOUNTED)
-                {
-                    prev_children.as_slice()
-                } else {
-                    curr_children.as_slice()
-                };
                 if let Some(end) = start.checked_add(len)
-                    && let Some(kids) = arena.get(start..end)
+                    && let Some(kids) = curr_children.get(start..end)
                 {
                     for &child in kids {
                         if child != sub

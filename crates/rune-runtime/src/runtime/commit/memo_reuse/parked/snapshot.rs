@@ -4,38 +4,24 @@
 #![forbid(unsafe_code)]
 
 use super::check::{
-    attach_taffy_children, estimate_nodes_backing_bytes, rect_bits_eq, scope_eq,
-    under_mounted_virtual_list, validate_flat_slice, virtual_has_offscreen_focus_or_pin,
+    attach_taffy_children, estimate_nodes_backing_bytes, scope_eq, under_mounted_virtual_list,
+    validate_flat_slice, virtual_has_offscreen_focus_or_pin,
 };
 use super::*;
 
 #[inline]
-fn snapshot_slot_layout(
-    taffy: &mut LayoutEngine,
-    slot: SlotId,
-    allow_cache: bool,
-) -> rune_layout::ParkedSlotLayout {
-    let mut snap = taffy.snapshot_parked_slot(slot);
-    if !allow_cache {
-        snap.cache = rune_layout::CompactCache::new();
-    }
-    snap
+pub(super) fn should_clear_parked_cache(node: &Node) -> bool {
+    !attach_taffy_children(node)
+        || node
+            .text_spec()
+            .is_some_and(super::super::super::inline::has_auto_line_widgets)
 }
 
 #[inline]
-fn slot_matches_warm(
-    taffy: &LayoutEngine,
-    slot: SlotId,
-    expected: &rune_layout::ParkedSlotLayout,
-) -> bool {
-    let bl = taffy.box_layout(slot);
-    let rect_ok = bl.x.to_bits() == expected.box_rect[0].to_bits()
-        && bl.y.to_bits() == expected.box_rect[1].to_bits()
-        && bl.w.to_bits() == expected.box_rect[2].to_bits()
-        && bl.h.to_bits() == expected.box_rect[3].to_bits();
-    let inset_ok = bl.inset.map(f32::to_bits) == expected.inset.map(f32::to_bits);
-    let cache_ok = expected.cache.is_empty() || taffy.has_cached_layout(slot);
-    rect_ok && inset_ok && cache_ok
+fn release_park_staging(staging: &mut Vec<ParkedFlatSubtree>, taffy: &mut LayoutEngine) {
+    for entry in staging.drain(..) {
+        taffy.release_staged_park_slots(entry.id_slot_pairs());
+    }
 }
 
 fn live_core_matches(
@@ -72,9 +58,6 @@ fn live_core_matches(
         return false;
     }
     let is_sibling = matches!(key, ParkedKey::Sibling(_));
-    let Some(snap) = core.layout_snap.as_ref() else {
-        return false;
-    };
 
     for (k, old) in slice.iter().enumerate() {
         let pnode = &core.nodes[k];
@@ -103,11 +86,6 @@ fn live_core_matches(
                     .as_ref()
                     .is_some_and(|p| super::super::super::flatten::pixel_ratio(p) == r)
             })
-        {
-            return false;
-        }
-        if !rect_bits_eq(old.local, snap.locals[k])
-            || !slot_matches_warm(taffy, old.taffy, &snap.slots[k])
         {
             return false;
         }
@@ -359,42 +337,20 @@ fn build_parked_subtree(
     let slice = &old_nodes[flat.start..flat.start + flat.len];
     let len = flat.len;
     let mut nodes = Vec::with_capacity(len);
-    let mut styles = Vec::with_capacity(len);
-    let mut measures = Vec::new();
+    let mut slots = Vec::with_capacity(len);
     let mut motions = Vec::new();
     let mut hover_withins = Vec::new();
     let mut langs = Vec::new();
-    let mut child_counts = vec![0u32; len];
     let mut parked_virtuals: Vec<ParkedVirtualMeta> = Vec::new();
     let mut has_pixel_aspect = false;
     let mut has_pixels = false;
-
-    let mut snap_slots = Vec::with_capacity(len);
-    let mut snap_locals = Vec::with_capacity(len);
 
     for (k, old) in slice.iter().enumerate() {
         let rel_parent = match old.parent() {
             Some(p) if p >= flat.start => Some(p - flat.start),
             _ => None,
         };
-        if let Some(rp) = rel_parent
-            && attach_taffy_children(&slice[rp])
-        {
-            child_counts[rp] += 1;
-        }
-        styles.push(taffy.style(old.taffy).clone());
-        if let Some(m) = taffy.measure_hash(old.id.0).flatten() {
-            measures.push((k as u32, m));
-        }
-
-        {
-            let allow_cache = attach_taffy_children(old)
-                && !old
-                    .text_spec()
-                    .is_some_and(super::super::super::inline::has_auto_line_widgets);
-            snap_slots.push(snapshot_slot_layout(taffy, old.taffy, allow_cache));
-        }
-        snap_locals.push(old.local);
+        slots.push(old.taffy);
 
         if old.cold.get().and_then(|c| c.pixel_aspect).is_some() {
             has_pixel_aspect = true;
@@ -476,60 +432,27 @@ fn build_parked_subtree(
         nodes.push(n);
     }
 
-    // Preserve Taffy's warm-ancestor invariant: no warm ancestor may sit above an emptied child
-    // (otherwise `mark_dirty_and_ancestors` would early-stop before reaching the warm ancestor).
-    for k in (0..len).rev() {
-        if snap_slots[k].cache.is_empty()
-            && let Some(rp) = nodes[k].parent()
-        {
-            snap_slots[rp].cache = rune_layout::CompactCache::new();
-        }
-    }
-
-    let layout_snap = Some(ParkedLayoutSnap {
-        slots: snap_slots.into_boxed_slice(),
-        locals: snap_locals.into_boxed_slice(),
-    });
-
-    let mut child_ends = Vec::with_capacity(len);
-    let mut offsets = Vec::with_capacity(len);
-    let mut total_edges = 0u32;
-    for count in child_counts {
-        offsets.push(total_edges);
-        total_edges += count;
-        child_ends.push(total_edges);
-    }
-    let mut children = vec![0u32; total_edges as usize];
-    for (k, n) in nodes.iter().enumerate() {
-        if let Some(rp) = n.parent()
-            && attach_taffy_children(&slice[rp])
-        {
-            children[offsets[rp] as usize] = k as u32;
-            offsets[rp] += 1;
-        }
-    }
-
     let virtuals_bytes: usize =
         parked_virtuals.iter().map(ParkedVirtualMeta::estimated_bytes).sum();
-    let snap_bytes = layout_snap.as_ref().map_or(0, ParkedLayoutSnap::estimated_bytes);
+    let slots_bytes = len.saturating_mul(size_of::<SlotId>());
     let estimated_bytes = size_of::<ParkedFlatCore>()
         .saturating_add(estimate_nodes_backing_bytes(&nodes, memo_owned, local_seen, probe_seen))
-        .saturating_add(
-            nodes
-                .len()
-                .saturating_mul(size_of::<Node>() + size_of::<CompactStyle>() + size_of::<u32>()),
-        )
-        .saturating_add(snap_bytes)
-        .saturating_add(measures.len().saturating_mul(size_of::<(u32, u64)>()))
-        .saturating_add(children.len().saturating_mul(size_of::<u32>()))
+        .saturating_add(nodes.len().saturating_mul(size_of::<Node>()))
         .saturating_add(motions.len().saturating_mul(size_of::<(u32, Spring)>()))
         .saturating_add(hover_withins.len().saturating_mul(size_of::<(u32, (Anim, Anim))>()))
         .saturating_add(langs.len().saturating_mul(size_of::<(u32, crate::text::Language)>()))
         .saturating_add(nested_flats.len().saturating_mul(size_of::<NestedFlat>()))
         .saturating_add(virtuals_bytes);
-    if estimated_bytes > max_bytes {
+    if estimated_bytes.saturating_add(slots_bytes) > max_bytes {
         return None;
     }
+
+    let slots = slots.into_boxed_slice();
+    taffy.stage_park_slots(
+        &slots,
+        |k| nodes[k].parent().is_none(),
+        |k| should_clear_parked_cache(&slice[k]),
+    );
 
     #[allow(clippy::arc_with_non_send_sync)]
     let core = Arc::new(ParkedFlatCore {
@@ -542,11 +465,6 @@ fn build_parked_subtree(
         has_pixel_aspect,
         has_pixels,
         nodes: nodes.into_boxed_slice(),
-        styles: styles.into_boxed_slice(),
-        layout_snap,
-        measures: measures.into_boxed_slice(),
-        child_ends: child_ends.into_boxed_slice(),
-        children: children.into_boxed_slice(),
         motions: motions.into_boxed_slice(),
         hover_withins: hover_withins.into_boxed_slice(),
         langs: langs.into_boxed_slice(),
@@ -554,7 +472,7 @@ fn build_parked_subtree(
         virtuals: Arc::from(parked_virtuals),
         estimated_bytes,
     });
-    Some(ParkedFlatSubtree::new_pending(core))
+    Some(ParkedFlatSubtree::new_pending(core, slots))
 }
 
 /// Snapshots eligible unmounted flattened memo/list/sibling spans into `memo_reuse.park_staging`
@@ -583,12 +501,12 @@ fn build_parked_subtree(
     let same_commit_retry = memo_reuse.park_staging_commit == Some(commit_seq);
     let outgoing_epoch = memo_reuse.committed_text_epoch;
     if outgoing_epoch != incoming_text_epoch {
-        memo_reuse.park_staging.clear();
+        release_park_staging(&mut memo_reuse.park_staging, taffy);
         memo_reuse.park_staging_commit = Some(commit_seq);
         return;
     }
     if !same_commit_retry {
-        memo_reuse.park_staging.clear();
+        release_park_staging(&mut memo_reuse.park_staging, taffy);
         memo_reuse.park_staging_commit = Some(commit_seq);
     }
 
@@ -612,7 +530,13 @@ fn build_parked_subtree(
         fill_pending(&mut scratch.pending_keys);
         let pending_keys = &scratch.pending_keys;
         park_staging.retain(|entry| {
-            !pending_keys.contains(&entry.core.key) && !taffy.is_used_this_commit(entry.core.root_id.0)
+            let keep = !pending_keys.contains(&entry.core.key)
+                && !taffy.is_used_this_commit(entry.core.root_id.0)
+                && entry.all_slots_staged_in(taffy);
+            if !keep {
+                taffy.release_staged_park_slots(entry.id_slot_pairs());
+            }
+            keep
         });
     }
 
@@ -678,13 +602,19 @@ fn build_parked_subtree(
     for (&id, nf) in flattened_lists { push_span(FlatTarget::List(id), nf); }
     for (&k, nf) in flattened_siblings { push_span(FlatTarget::Sibling(k), nf); }
     rune_core::sort::small_sort_unstable_by(&mut scratch.all_spans, |a, b| (a.start, b.len) < (b.start, a.len));
-    rune_core::sort::small_sort_unstable_by(&mut scratch.candidates, |a, b| (a.1, b.2) < (b.1, a.2));
+    rune_core::sort::small_sort_unstable_by(&mut scratch.candidates, |a, b| {
+        a.1 < b.1 || (a.1 == b.1 && a.2 > b.2)
+    });
 
     let max_bytes = parked.byte_budget();
     let mut staged_nodes: usize = park_staging.iter().map(|e| e.core.nodes.len()).sum();
     let mut staged_bytes: usize = park_staging
         .iter()
-        .map(|e| e.core.estimated_bytes)
+        .map(|e| {
+            e.core
+                .estimated_bytes
+                .saturating_add(e.slots.len().saturating_mul(size_of::<SlotId>()))
+        })
         .sum();
     // `candidates` is sorted by ascending `start`, so `end <= max_covered_end` is an O(1) exact
     // containment check against all previously parked spans without an O(M^2) vector scan.
@@ -713,18 +643,29 @@ fn build_parked_subtree(
         let mut had_live_core = false;
         if let Some(core) = parked.live_core(key) {
             had_live_core = true;
-            if core.estimated_bytes <= max_bytes.saturating_sub(staged_bytes)
+            let slots_bytes = core.nodes.len().saturating_mul(size_of::<SlotId>());
+            if core.estimated_bytes.saturating_add(slots_bytes)
+                <= max_bytes.saturating_sub(staged_bytes)
                 && live_core_matches(core, key, flat, old_live, taffy, virtuals, outgoing_epoch)
             {
                 #[cfg(any(test, feature = "test-helpers"))]
                 parked.core_reuses.set(parked.core_reuses.get() + 1);
+                let slice = &old_live[start..end];
+                let slots: Box<[SlotId]> = slice.iter().map(|n| n.taffy).collect();
+                taffy.stage_park_slots(
+                    &slots,
+                    |k| core.nodes[k].parent().is_none(),
+                    |k| should_clear_parked_cache(&slice[k]),
+                );
                 #[cfg(feature = "text-full")]
-                promote_slice_layouts(text, &old_live[start..end]);
+                promote_slice_layouts(text, slice);
                 let reused_core = Arc::clone(core);
                 staged_nodes += reused_core.nodes.len();
-                staged_bytes = staged_bytes.saturating_add(reused_core.estimated_bytes);
+                staged_bytes = staged_bytes
+                    .saturating_add(reused_core.estimated_bytes)
+                    .saturating_add(slots_bytes);
                 max_covered_end = max_covered_end.max(end);
-                park_staging.push(ParkedFlatSubtree::new_pending(reused_core));
+                park_staging.push(ParkedFlatSubtree::new_pending(reused_core, slots));
                 continue;
             }
         }
@@ -784,7 +725,9 @@ fn build_parked_subtree(
             #[cfg(feature = "text-full")]
             promote_slice_layouts(text, &old_live[start..end]);
             staged_nodes += parked_entry.core.nodes.len();
-            staged_bytes = staged_bytes.saturating_add(parked_entry.core.estimated_bytes);
+            staged_bytes = staged_bytes
+                .saturating_add(parked_entry.core.estimated_bytes)
+                .saturating_add(parked_entry.slots.len().saturating_mul(size_of::<SlotId>()));
             max_covered_end = max_covered_end.max(end);
             park_staging.push(parked_entry);
         }

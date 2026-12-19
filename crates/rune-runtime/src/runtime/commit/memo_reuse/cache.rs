@@ -109,15 +109,13 @@ impl Default for MemoReuseCache {
 }
 
 impl MemoReuseCache {
-    /// Drops all cached flattened spans, parked subtrees, and reusable scratch allocations.
-    #[doc(hidden)] pub fn clear(&mut self) {
+    /// Drops all cached flattened spans, parked subtrees, and reusable scratch allocations,
+    /// releasing any resident detached `LayoutStore` slots owned by `parked` or `park_staging`.
+    #[doc(hidden)] pub fn clear(&mut self, layout: Option<&mut LayoutEngine>) {
         self.flattened = HashMap::default();
         self.flattened_lists = HashMap::default();
         self.flattened_siblings = HashMap::default();
-        self.parked.clear();
-        self.park_staging = Vec::new();
-        self.park_staging_commit = None;
-        self.park_scratch = parked::snapshot::ParkStageScratch::default();
+        self.clear_parked(layout);
         self.pending_scratch = Vec::new();
         self.reused_scratch = Vec::new();
         self.retained_scratch = Vec::new();
@@ -133,13 +131,34 @@ impl MemoReuseCache {
         self.sync_tables_gauge();
     }
 
-    /// Flushes all parked flattened subtrees and staged snapshots (called on rest/hide).
+    /// Flushes all parked flattened subtrees and staged snapshots, releasing their detached
+    /// `LayoutStore` slots (called on rest/hide/clear).
     #[inline]
-    #[doc(hidden)] pub fn clear_parked(&mut self) {
-        self.parked.clear();
+    #[doc(hidden)] pub fn clear_parked(&mut self, mut layout: Option<&mut LayoutEngine>) {
+        self.parked.clear(layout.as_deref_mut());
+        if !self.park_staging.is_empty() {
+            debug_assert!(
+                layout.is_some(),
+                "MemoReuseCache::clear_parked dropped staged parked slots without LayoutEngine"
+            );
+            if let Some(taffy) = layout.as_deref_mut() {
+                for entry in self.park_staging.drain(..) {
+                    taffy.release_staged_park_slots(entry.id_slot_pairs());
+                }
+            }
+        }
         self.park_staging = Vec::new();
         self.park_staging_commit = None;
         self.park_scratch = parked::snapshot::ParkStageScratch::default();
+    }
+
+    /// Remaps `SlotId`s inside committed and staged parked subtrees after `LayoutStore` compaction.
+    #[inline]
+    #[doc(hidden)] pub fn remap_parked_slots(&mut self, remap_table: &[u32]) {
+        self.parked.remap_slots(remap_table);
+        for entry in &mut self.park_staging {
+            entry.remap_slots(remap_table);
+        }
     }
 
     /// Whether any parked subtree currently retains a [`crate::Pixels`] handle.
@@ -182,7 +201,11 @@ impl MemoReuseCache {
 
     /// Drops `flattened`, `flattened_siblings`, `parked`, and `park_staging` entries whose
     /// `Built::id` is in `dead`.
-    #[doc(hidden)] pub fn evict_built_ids(&mut self, dead: &HashSet<u64>) {
+    #[doc(hidden)] pub fn evict_built_ids(
+        &mut self,
+        dead: &HashSet<u64>,
+        mut layout: Option<&mut LayoutEngine>,
+    ) {
         if dead.is_empty()
             || (self.flattened.is_empty()
                 && self.flattened_siblings.is_empty()
@@ -197,17 +220,32 @@ impl MemoReuseCache {
         if !self.flattened_siblings.is_empty() {
             self.flattened_siblings.retain(|k, _| !dead.contains(&k.built_id));
         }
-        self.parked.retain_built_ids(|id| !dead.contains(&id));
+        self.parked.retain_built_ids(|id| !dead.contains(&id), layout.as_deref_mut());
         if !self.park_staging.is_empty() {
-            self.park_staging
-                .retain(|entry| entry.built_id().is_none_or(|id| !dead.contains(&id)));
+            self.park_staging.retain(|entry| {
+                let keep = entry.built_id().is_none_or(|id| !dead.contains(&id));
+                if !keep {
+                    debug_assert!(
+                        layout.is_some(),
+                        "evict_built_ids dropped staged parked slots without LayoutEngine"
+                    );
+                    if let Some(taffy) = layout.as_deref_mut() {
+                        taffy.release_staged_park_slots(entry.id_slot_pairs());
+                    }
+                }
+                keep
+            });
         }
         self.sync_tables_gauge();
     }
 
     /// Drops `flattened`, `flattened_siblings`, and `parked` entries whose `Built::id` is no longer
     /// present in `memo`, reusing `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
-    #[doc(hidden)] pub fn prune_against(&mut self, memo: &crate::memo::MemoCache) {
+    #[doc(hidden)] pub fn prune_against(
+        &mut self,
+        memo: &crate::memo::MemoCache,
+        layout: Option<&mut LayoutEngine>,
+    ) {
         if self.flattened.is_empty() && self.flattened_siblings.is_empty() && self.parked.is_empty()
         {
             return;
@@ -220,15 +258,19 @@ impl MemoReuseCache {
         self.flattened_siblings
             .retain(|key, _| self.live_ids_scratch.contains(&key.built_id));
         let live = &self.live_ids_scratch;
-        self.parked.retain_built_ids(|id| live.contains(&id));
+        self.parked.retain_built_ids(|id| live.contains(&id), layout);
         self.live_ids_scratch.clear();
         self.sync_tables_gauge();
     }
 
     /// Prunes spans referencing memos dropped by [`crate::memo::MemoCache::evict_prefix`] and
     /// drops `flattened_lists` (whose `RowSource::id` keys are not keyed by `Built::id`).
-    #[doc(hidden)] pub fn prune_after_prefix_evict(&mut self, memo: &crate::memo::MemoCache) {
-        self.prune_against(memo);
+    #[doc(hidden)] pub fn prune_after_prefix_evict(
+        &mut self,
+        memo: &crate::memo::MemoCache,
+        layout: Option<&mut LayoutEngine>,
+    ) {
+        self.prune_against(memo, layout);
         self.flattened_lists.clear();
     }
 
@@ -239,21 +281,27 @@ impl MemoReuseCache {
         now_s: f64,
         memo: &crate::memo::MemoCache,
         pruned: bool,
+        mut layout: Option<&mut LayoutEngine>,
     ) {
         self.parked
-            .trim_unused(now_s, crate::memo::MemoCache::COLD_MAX_AGE_SECS);
+            .trim_unused(now_s, crate::memo::MemoCache::COLD_MAX_AGE_SECS, layout.as_deref_mut());
         if pruned {
-            self.prune_against(memo);
+            self.prune_against(memo, layout);
         }
         self.shrink_sparse();
     }
 
     /// Flushes parked subtrees, prunes orphaned spans when `pruned` is true, and shrinks sparse
     /// reuse tables and scratch buffers (called on rest and post-view-close cold trim).
-    #[doc(hidden)] pub fn rest(&mut self, memo: &crate::memo::MemoCache, pruned: bool) {
-        self.clear_parked();
+    #[doc(hidden)] pub fn rest(
+        &mut self,
+        memo: &crate::memo::MemoCache,
+        pruned: bool,
+        mut layout: Option<&mut LayoutEngine>,
+    ) {
+        self.clear_parked(layout.as_deref_mut());
         if pruned {
-            self.prune_against(memo);
+            self.prune_against(memo, layout);
         }
         self.shrink_sparse();
     }

@@ -246,22 +246,35 @@ impl MemoReuseCache {
 
     /// Commits staged unmounted subtrees into `self.parked` after a rebuild `apply`, evicting
     /// any parked entries that just remounted live and stamping newly parked entries with `now_s`.
-    #[doc(hidden)] pub fn commit_parked(&mut self, is_rebuild: bool, now_s: f64) {
+    #[doc(hidden)] pub fn commit_parked(
+        &mut self,
+        is_rebuild: bool,
+        now_s: f64,
+        taffy: &mut LayoutEngine,
+    ) {
         self.park_staging_commit = None;
         self.parked.remove_live(
             is_rebuild,
             &self.flattened,
             &self.flattened_lists,
             &self.flattened_siblings,
+            taffy,
         );
+        if taffy.take_adopted_parked() {
+            self.parked.evict_invalid_slots(taffy);
+        }
         if is_rebuild && !self.park_staging.is_empty() {
             for entry in self.park_staging.drain(..) {
-                self.parked.park(entry);
+                self.parked.park(entry, taffy);
             }
             self.parked.stamp_pending(now_s);
         } else {
-            self.park_staging.clear();
+            for entry in self.park_staging.drain(..) {
+                taffy.release_staged_park_slots(entry.id_slot_pairs());
+            }
         }
+        debug_assert_eq!(taffy.staged_parked_count(), 0);
+        debug_assert_eq!(taffy.parked_count(), self.parked.total_nodes);
     }
 
     /// Rebases flattened subtree indices after `prune_exited` compacts `self.nodes`.

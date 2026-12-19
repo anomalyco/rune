@@ -672,13 +672,20 @@ fn partial_commit_different_size_and_removed_slot_tracks_dead_children_and_frees
     assert_eq!(st.mounted_node_index(4), None);
     assert_eq!(st.mounted_node_index(5), Some(2));
 
-    // A full `begin_commit` resets `dead_children` back to 0.
+    // With a persistent child arena, a full `begin_commit` keeps `curr_children` intact when
+    // `dead_children <= len / 2` so `reuse_slot` copies zero child slices; `trim_in_place(true)`
+    // compacts the dead span back out.
+    let root_child_start = st.meta[root.0 as usize].child_start;
     st.begin_commit();
-    assert_eq!(st.dead_children(), 0);
+    assert_eq!(st.dead_children(), 1);
     st.reuse_slot(root, 0);
     st.reuse_slot(b, 1);
     st.reuse_slot(d, 2);
     st.finish_flatten();
+    assert_eq!(st.meta[root.0 as usize].child_start, root_child_start);
+    assert_eq!(st.curr_children.len(), 3);
+    st.trim_in_place(true);
+    assert_eq!(st.dead_children(), 0);
     assert_eq!(st.curr_children.len(), 2);
 }
 
@@ -733,6 +740,7 @@ fn partial_commit_abort_restores_bit_exact_state() {
     assert_eq!(st.node_idx, snap.node_idx);
     assert_eq!(st.meta, snap.meta);
     assert_eq!(st.curr_children, snap.curr_children);
+    assert_eq!(st.child_free, snap.child_free);
     assert_eq!(st.curr_live_slots, snap.curr_live_slots);
     assert_eq!(st.live_count(), snap.live_count());
     assert_eq!(st.free, snap.free);

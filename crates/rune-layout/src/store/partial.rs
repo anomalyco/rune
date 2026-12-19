@@ -16,7 +16,7 @@ use super::slot::{BoxLayout, SlotId, SlotMeta};
 use super::tables::detailed_grid_info_bytes;
 use super::trim::shrink_vec;
 use super::uniform::UniformGridCache;
-use super::{CommitPhase, LayoutStore, UNMOUNTED};
+use super::{CommitPhase, LayoutStore, UNMOUNTED, child_size_class, is_mounted};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PartialSlotUndo {
@@ -49,6 +49,9 @@ pub(super) struct PartialCommitLog {
     pub(super) saved_curr_live_slots_len: usize,
     pub(super) saved_mutated_slots_len: usize,
     pub(super) saved_dead_children: usize,
+    pub(super) saved_parked_count: usize,
+    pub(super) saved_staged_parked_count: usize,
+    pub(super) saved_adopted_parked: bool,
     pub(super) saved_meta_len: usize,
     pub(super) saved_dense_len: usize,
     pub(super) saved_committed_free_len: usize,
@@ -66,6 +69,7 @@ pub(super) struct PartialCommitLog {
     pub(super) grid_info_undo: Vec<(u64, DetailedLayoutInfo)>,
     pub(super) uniform_grid_undo: Vec<(u64, UniformGridCache)>,
     pub(super) deferred_overflow_releases: Vec<u32>,
+    pub(super) deferred_child_frees: Vec<(u32, u32)>,
     pub(super) born_slots: Vec<u32>,
     pub(super) reused_free_slots: Vec<u32>,
 }
@@ -81,6 +85,9 @@ impl PartialCommitLog {
         self.saved_curr_live_slots_len = 0;
         self.saved_mutated_slots_len = 0;
         self.saved_dead_children = 0;
+        self.saved_parked_count = 0;
+        self.saved_staged_parked_count = 0;
+        self.saved_adopted_parked = false;
         self.saved_meta_len = 0;
         self.saved_dense_len = 0;
         self.saved_committed_free_len = 0;
@@ -98,6 +105,7 @@ impl PartialCommitLog {
         self.grid_info_undo.clear();
         self.uniform_grid_undo.clear();
         self.deferred_overflow_releases.clear();
+        self.deferred_child_frees.clear();
         self.born_slots.clear();
         self.reused_free_slots.clear();
     }
@@ -113,6 +121,7 @@ impl PartialCommitLog {
         shrink_vec(&mut self.grid_info_undo, idle_rest, 8);
         shrink_vec(&mut self.uniform_grid_undo, idle_rest, 8);
         shrink_vec(&mut self.deferred_overflow_releases, idle_rest, 16);
+        shrink_vec(&mut self.deferred_child_frees, idle_rest, 32);
         shrink_vec(&mut self.born_slots, idle_rest, 32);
         shrink_vec(&mut self.reused_free_slots, idle_rest, 16);
     }
@@ -126,7 +135,10 @@ impl PartialCommitLog {
                 + self.reused_free_slots.capacity())
                 * size_of::<u32>()
             + self.slot_undo.capacity() * size_of::<PartialSlotUndo>()
-            + (self.parent_undo.capacity() + self.child_undo.capacity()) * size_of::<(u32, u32)>()
+            + (self.parent_undo.capacity()
+                + self.child_undo.capacity()
+                + self.deferred_child_frees.capacity())
+                * size_of::<(u32, u32)>()
             + self.style_undo.capacity() * size_of::<(u32, LayoutStyle)>()
             + self.cache_undo.capacity() * size_of::<PartialCacheUndo>()
             + self
@@ -244,6 +256,7 @@ impl LayoutStore {
     pub fn set_node_idx(&mut self, slot: SlotId, node_idx: u32) {
         let idx = slot.0 as usize;
         debug_assert!(idx < self.node_idx.len());
+        debug_assert!(is_mounted(node_idx));
         if self.phase == CommitPhase::PartialFlattening
             && self.node_idx[idx] != node_idx
             && idx < self.partial.saved_meta_len
@@ -278,6 +291,9 @@ impl LayoutStore {
         self.partial.saved_curr_live_slots_len = self.curr_live_slots.len();
         self.partial.saved_mutated_slots_len = self.mutated_slots.len();
         self.partial.saved_dead_children = self.dead_children;
+        self.partial.saved_parked_count = self.parked_count;
+        self.partial.saved_staged_parked_count = self.staged_parked_count;
+        self.partial.saved_adopted_parked = self.adopted_parked;
         self.partial.saved_meta_len = self.meta.len();
         self.partial.saved_dense_len = self.dense_by_key.len();
         self.partial.saved_committed_free_len = self.committed_free_len;
@@ -290,7 +306,7 @@ impl LayoutStore {
         for slot in dirty_slots {
             let s = slot.0;
             let idx = s as usize;
-            if idx >= self.meta.len() || self.node_idx[idx] == UNMOUNTED {
+            if idx >= self.meta.len() || !is_mounted(self.node_idx[idx]) {
                 continue;
             }
             self.partial.slot_undo.push(PartialSlotUndo {
@@ -313,8 +329,14 @@ impl LayoutStore {
         for mut ov in self.partial.deferred_overflow_releases.drain(..) {
             self.cache_overflows.release(&mut ov);
         }
-        // Keep `phase == PartialFlattening` during teardown so `clear_slot` detaches from
-        // `curr_children` rather than `prev_children`.
+        for (start, len) in self.partial.deferred_child_frees.drain(..) {
+            if let Some(cls) = child_size_class(len) {
+                self.child_free[cls].push(start);
+            }
+        }
+        // Leave `PartialFlattening` before freeing unvisited scoped slots so `clear_slot`
+        // pushes released child spans directly onto `child_free`.
+        self.phase = CommitPhase::BetweenCommits;
         for i in 0..self.partial.scope.len() {
             let s = self.partial.scope[i];
             let idx = s as usize;
@@ -325,9 +347,6 @@ impl LayoutStore {
             if key == 0 && self.zero_key_slot != Some(s) {
                 continue;
             }
-            self.dead_children = self
-                .dead_children
-                .saturating_add(self.meta[idx].child_len() as usize);
             self.key_remove(key);
             self.clear_slot(s);
             self.slot_keys[idx] = 0;
@@ -338,7 +357,6 @@ impl LayoutStore {
         }
         self.partial.clear();
         self.child_scratch.clear();
-        self.phase = CommitPhase::BetweenCommits;
     }
 
     /// Rolls back a partial commit started by [`Self::begin_partial_commit`], reclaiming any
@@ -432,6 +450,9 @@ impl LayoutStore {
         self.mutated_slots
             .truncate(self.partial.saved_mutated_slots_len);
         self.dead_children = self.partial.saved_dead_children;
+        self.parked_count = self.partial.saved_parked_count;
+        self.staged_parked_count = self.partial.saved_staged_parked_count;
+        self.adopted_parked = self.partial.saved_adopted_parked;
         self.prev_live = self.partial.saved_prev_live;
         self.visited_existing = self.partial.saved_visited_existing;
         if !self.partial.commit_gen_wrapped {
