@@ -310,7 +310,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             (inh, inh_base)
         };
         if !on || !clean {
-            if on && layout_cand
+            if on && layout_cand && self.paint.spatial.can_reuse_keep_node(i, self.paint.keep.or_init().old[i] as usize)
                 && let Some(res) = self.try_keep_layout_shifted_cold(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
             {
                 return res;
@@ -330,7 +330,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let o = k.old[i] as usize;
         let r = k.prev[o];
         let end = k.end[i] as usize;
-        if !r.keep() || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot()) {
+        if !r.keep() || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot()) || !self.paint.spatial.can_reuse_keep_node(i, o) || (k.swapped_from_bank && (self.paint.spatial.has_open() || self.paint.spatial.prev_had_spatial)) {
             if self.paint.keep.or_init().track_reasons {
                 let reason = if !self.retained_keep_slot_matches(r.capture_slot()) {
                     PaintKeepMissReason::EffectOrLayer
@@ -629,7 +629,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             let (next, node_next, k) = (end, &self.tree.nodes[end], self.paint.keep.or_init());
             if node_next.parent() != Some(parent) || node_next.hidden() || node_next.vis_flags.raise()
                 || node_next.above.is_some() || node_next.material.is_some() || node_next.vis.has_surface()
-                || node_next.virtual_list() || node_next.scroll.is_some() || node_next.sticky.is_some()
+                || node_next.virtual_list() || node_next.scroll.is_some() || node_next.sticky.is_some() || !self.paint.spatial.can_reuse_keep_node(next, next)
                 || node_next.cold.get().is_some_and(|c| c.retained_layer.is_some())
                 || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
                 || (tree_order && self.paint.layer_paint_order.get(order_pos + (end - i)).copied() != Some(next as u32))

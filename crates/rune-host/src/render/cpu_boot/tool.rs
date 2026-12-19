@@ -42,12 +42,14 @@ impl Tool {
     #[doc(hidden)] pub fn frame(&mut self, rt: &mut RuntimeCore, size: (u32, u32), k: usize, update_ns: u64, snap: bool) {
         let started = crate::time::now();
         let fills = self.painter.fill_masks(&mut rt.text.atlas);
-        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color_for([size.0 as f32, size.1 as f32]))
+        let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color_for([size.0 as f32, size.1 as f32]))
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())
             .native_surfaces(!rt.surfaces.is_empty())
             .font_smoothing(rt.font_smoothing());
+        let spatial_nodes = rt.spatial_nodes();
+        if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
         // Outgrown, the bitmap is made again at the new size: every pixel paints.
         if size.0 as usize * 4 > self.stride || self.buf.len() < self.stride * size.1 as usize {
             let rows = self.buf.len().checked_div(self.stride).unwrap_or(0);

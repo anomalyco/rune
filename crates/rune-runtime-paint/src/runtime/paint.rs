@@ -11,7 +11,7 @@ pub use rune_runtime::runtime::paint::{
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use rune_runtime::runtime::paint::{
-    HostDotCycleDraw, blend, exit_mask, inh, soft_edges, state, tracks,
+    HostDotCycleDraw, blend, exit_mask, inh, soft_edges, spatial, state, tracks,
 };
 
 #[doc(hidden)] pub mod bands;
@@ -88,6 +88,7 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::build::scroll_pose::rigid::PaintBuildScrollPoseRigid2CoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::scroll_pose::rigid::PaintBuildScrollPoseRigidCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::slow_paths::PaintBuildSlowPathsCoreExt;
+    #[doc(hidden)] pub use crate::runtime::paint::build::spatial_scope::PaintBuildSpatialScopeCoreExt;
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::PaintBuildSnapshotCoreExt;
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]

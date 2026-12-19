@@ -205,6 +205,7 @@ impl PaintFrame<'_> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
         self.ui.set_effect_backdrops(self.core.effect_backdrops());
+        self.ui.set_spatial_nodes(self.core.spatial_nodes());
         let before = AtlasPrepareBefore::capture(self.core);
         let paint = self.core.paint_buffers_mut();
         self.ui
@@ -220,6 +221,7 @@ impl PaintFrame<'_> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
         self.ui.set_effect_backdrops(&[]);
+        self.ui.set_spatial_nodes(self.core.spatial_nodes());
         let before = AtlasPrepareBefore::capture(self.core);
         let paint = self.core.paint_buffers_mut();
         let out = self

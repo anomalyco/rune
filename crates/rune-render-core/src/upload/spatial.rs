@@ -317,6 +317,13 @@ impl Uploads {
 }
 
 impl Renderer {
+    /// Returns `true` when at least one non-identity spatial node slot (`1..`) is installed.
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_active_spatial_nodes(&self) -> bool {
+        self.uploads.has_active_spatial_nodes()
+    }
+
     /// Updates the per-frame `@group(0) @binding(7)` [`SpatialNode`] table (`256 × 48 B`).
     ///
     /// Slot `0` is always forced to [`SpatialNode::IDENTITY`], trailing entries beyond

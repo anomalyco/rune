@@ -273,6 +273,8 @@ use super::*;
     #[doc(hidden)] pub fast: PaintFastSlot,
     #[doc(hidden)] pub paint_gauge: procwatch::Lease,
     #[doc(hidden)] pub interaction_gauge: procwatch::Lease,
+    /// Per-frame CPU spatial tree and flattened `SpatialNode` table (`0 B` heap when disabled).
+    #[doc(hidden)] pub spatial: super::spatial::SpatialTree,
     /// Strictly lazy per-window independent presentation bridge (`None` when unused: 0 allocs/threads).
     #[doc(hidden)] pub present: Option<Box<crate::present::PresentBridge>>,
     /// Armed viewport and latest presenter frame recorded when a deferred web touch-scroll lift
@@ -437,6 +439,7 @@ impl PaintState {
             fast: PaintFastSlot::new(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
             interaction_gauge: procwatch::Lease::empty(&INTERACTION_GAUGE),
+            spatial: super::spatial::SpatialTree::default(),
             present: None,
             deferred_touch_coast_pan: None,
             #[cfg(any(test, feature = "test-helpers"))]

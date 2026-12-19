@@ -520,6 +520,7 @@ impl RuntimeCore {
         self.tree.built = was_built;
         self.nodes_replaced();
         let after_swap_gen = self.tree.nodes_gen();
+        self.tree.on_identity_nodes_gen(before_swap_gen, after_swap_gen);
         self.commit.a11y_reused.on_identity_gen(before_swap_gen, after_swap_gen);
         crate::runtime::hooks::paint::on_identity_nodes_gen(&mut self.paint, before_swap_gen, after_swap_gen);
         if summary_ready {

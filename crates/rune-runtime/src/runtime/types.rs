@@ -7,6 +7,7 @@ use super::*;
 #[doc(hidden)] pub mod node_cold;
 #[doc(hidden)] pub mod node_pack;
 #[doc(hidden)] pub mod tables;
+#[doc(hidden)] pub mod topo;
 #[doc(hidden)] pub mod tree_state;
 
 #[doc(hidden)] pub use flags::{NodeFlags, NodeGeomFlags, NodeLayoutFlags};
@@ -18,8 +19,16 @@ use super::*;
 #[doc(hidden)] pub use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
 #[doc(hidden)] pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
 #[doc(hidden)] pub use tables::NodeTables;
+#[doc(hidden)] pub use topo::{
+    ChildrenIter, ChildrenRevIter, PreorderCursor, PreorderIter, SlotTopo, TOPO_NONE, rebuild_topo,
+};
+#[cfg(debug_assertions)]
+#[doc(hidden)] pub use topo::debug_verify_topo;
 #[doc(hidden)] pub use tree_state::TreeState;
 #[doc(hidden)] pub use tree_state::{HitGeomMeta, InputIndices, reserve_quarter_octave, sync_tracked_slab_gauge};
+
+/// Dense slot index into [`TreeState::nodes`] and [`TreeState::topo`].
+#[doc(hidden)] pub type NodeSlot = usize;
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

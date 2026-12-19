@@ -154,6 +154,7 @@ impl AtlasPrepareBefore {
         |baseline_paint| renderer.core.matches_prepared_ui_baseline(baseline_paint, len),
     ) {
         PreparedUiConsume::Ready => {
+            renderer.set_spatial_nodes(rt.spatial_nodes());
             renderer.draw(encoder, target, clear);
             return;
         }
@@ -299,6 +300,7 @@ impl<S: 'static> Frame<'_, S> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         self.ui.set_effect_backdrops(self.rt.effect_backdrops());
+        self.ui.set_spatial_nodes(self.rt.spatial_nodes());
         let before = AtlasPrepareBefore::capture(self.rt.core());
         let paint = self.rt.paint_buffers_mut();
         self.ui.prepare(
@@ -321,6 +323,7 @@ impl<S: 'static> Frame<'_, S> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         self.ui.set_effect_backdrops(&[]);
+        self.ui.set_spatial_nodes(self.rt.spatial_nodes());
         let before = AtlasPrepareBefore::capture(self.rt.core());
         let paint = self.rt.paint_buffers_mut();
         let out = self

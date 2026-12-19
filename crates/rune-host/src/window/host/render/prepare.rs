@@ -116,6 +116,7 @@ pub use self::unfocused::{
     }
     // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
     let dirty_images = host.app.rt().images.dirty_images();
+    let had_spatial_nodes = renderer.has_active_spatial_nodes();
     let upload_paint = {
         let rt = host.app.rt_mut();
         #[cfg(all(target_os = "windows", feature = "media"))]
@@ -161,7 +162,8 @@ pub use self::unfocused::{
     // Re-check post-upload image state so freshly uploaded or disjoint offscreen shelf tiles do
     // not block arming while bound-page or visible-slot retries still fail closed.
     let blocking_dirty_images = !host.app.rt().dirty_images_safe_for_pose_only();
-    let pose_arming = host.maybe_stage_arm_retained_pose(
+    let pose_arming = host.app.rt().spatial_nodes().is_empty()
+        && host.maybe_stage_arm_retained_pose(
         size,
         has_alpha,
         blocking_dirty_images,
@@ -233,6 +235,8 @@ pub use self::unfocused::{
                 Some("alpha")
             } else if l.has_offscreen_pass() {
                 Some("hdr10")
+            } else if had_spatial_nodes || !rt.spatial_nodes().is_empty() || renderer.has_active_spatial_nodes() {
+                Some("spatial")
             } else if dirty_images.is_whole() {
                 Some("image")
             } else if surface_whole {
@@ -617,6 +621,7 @@ fn prepare_default_ui_for_upload_inner(
     sync_effects: bool,
 ) -> bool {
     renderer.set_fade_stops(rt.fade_stops());
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     if sync_effects {
         crate::frame::host_step::sync_effect_slices(renderer, rt);
     }

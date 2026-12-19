@@ -33,6 +33,7 @@ use super::ALPHA_EPS;
         renderer.set_layer_drop_shadows(&[]);
         renderer.set_backdrop_filters(&[]);
         renderer.set_effect_backdrops(&[]);
+        renderer.set_spatial_nodes(&[]);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &[], size);
         renderer.draw(encoder, target, clear);
         return;
@@ -89,6 +90,7 @@ use super::ALPHA_EPS;
         let shifted: Vec<_> = rt.effect_backdrops().iter().copied().map(|mut e| { e.at = e.at.saturating_add(1); e }).collect();
         renderer.set_effect_backdrops(&shifted);
     }
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &wrapped, size);
     renderer.draw(encoder, target, clear);
 }

@@ -415,6 +415,8 @@ fn build_cpu_scene(
         .compositor(has_compositor)
         .effects_unchanged(effects_unchanged)
         .font_smoothing(core.font_smoothing());
+    let spatial_nodes = core.spatial_nodes();
+    if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
     if degraded {
         scene = scene.degraded(true);
     }

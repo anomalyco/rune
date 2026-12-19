@@ -1,0 +1,259 @@
+//! Zero-allocation intrusive topology synchronization and traversal helpers on [`TreeState`].
+
+use std::ops::Range;
+
+#[cfg(debug_assertions)]
+use super::super::topo::debug_verify_topo;
+use super::super::topo::{decode, is_ancestor_or_eq, next_skip_unbounded};
+use super::{
+    ChildrenIter, ChildrenRevIter, Node, NodeSlot, PreorderCursor, PreorderIter, SlotTopo,
+    TreeState, rebuild_topo,
+};
+
+impl TreeState {
+    #[inline(always)]
+    fn debug_assert_topo_synced(&self) {
+        debug_assert_eq!(
+            self.topo_gen, self.nodes_gen,
+            "TreeState::topo is stale (call sync_topo first)",
+        );
+        debug_assert_eq!(
+            self.topo.len(),
+            self.nodes.len(),
+            "TreeState::topo len mismatch",
+        );
+    }
+
+    #[inline(never)]
+    fn sync_topo_slow(&mut self, nodes_gen: u64) {
+        rebuild_topo(&self.nodes, &mut self.topo);
+        self.topo_gen = nodes_gen;
+        #[cfg(debug_assertions)]
+        debug_verify_topo(
+            &self.nodes,
+            self.present_len.min(self.nodes.len()),
+            &self.topo,
+        );
+    }
+
+    /// Rebuilds [`Self::topo`] when `nodes_gen` changed or `topo.len() != nodes.len()`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn sync_topo(&mut self) {
+        let nodes_gen = self.nodes_gen;
+        if self.topo_gen != nodes_gen || self.topo.len() != self.nodes.len() {
+            self.sync_topo_slow(nodes_gen);
+        }
+    }
+
+    /// Updates `present_len` and synchronizes [`Self::topo`] at commit install, staying `O(1)`
+    /// when `same_id_topo` proves every slot kept its parent and `topo` matched `prev_nodes_gen`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn sync_topo_after_commit(
+        &mut self,
+        present_len: usize,
+        prev_nodes_gen: u64,
+        same_id_topo: bool,
+    ) {
+        self.present_len = present_len.min(self.nodes.len());
+        if same_id_topo && self.topo_gen == prev_nodes_gen && self.topo.len() == self.nodes.len() {
+            self.topo_gen = self.nodes_gen;
+            #[cfg(debug_assertions)]
+            debug_verify_topo(&self.nodes, self.present_len, &self.topo);
+            return;
+        }
+        self.sync_topo();
+    }
+
+    /// Updates `present_len` and rebuilds [`Self::topo`] if stale (used by `prune_exited`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn sync_topo_with_present(&mut self, present_len: usize) {
+        self.present_len = present_len.min(self.nodes.len());
+        self.sync_topo();
+    }
+
+    /// Advances `topo_gen` across a `nodes_gen` bump that leaves `nodes`'s topology untouched.
+    #[inline]
+    #[doc(hidden)]
+    pub fn on_identity_nodes_gen(&mut self, before_gen: u64, after_gen: u64) {
+        if self.topo_gen == before_gen && self.topo.len() == self.nodes.len() {
+            self.topo_gen = after_gen;
+        }
+    }
+
+    /// Synchronized intrusive topology slice parallel to [`Self::nodes`].
+    #[inline]
+    #[doc(hidden)]
+    pub fn topo(&self) -> &[SlotTopo] {
+        self.debug_assert_topo_synced();
+        &self.topo
+    }
+
+    /// Primary root slot (`0`), or `None` when the tree is empty.
+    #[inline]
+    #[doc(hidden)]
+    pub fn root_slot(&self) -> Option<NodeSlot> {
+        (!self.nodes.is_empty()).then_some(0)
+    }
+
+    /// Contiguous slot range holding exiting nodes (`present_len..nodes.len()`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn exiting_slots(&self) -> Range<NodeSlot> {
+        self.present_len.min(self.nodes.len())..self.nodes.len()
+    }
+
+    #[inline]
+    #[track_caller]
+    #[doc(hidden)]
+    pub fn node(&self, s: NodeSlot) -> &Node {
+        &self.nodes[s]
+    }
+
+    #[inline]
+    #[track_caller]
+    #[doc(hidden)]
+    pub fn node_mut(&mut self, s: NodeSlot) -> &mut Node {
+        &mut self.nodes[s]
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn get_node(&self, s: NodeSlot) -> Option<&Node> {
+        self.nodes.get(s)
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_present(&self, s: NodeSlot) -> bool {
+        s < self.present_len.min(self.nodes.len())
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_exiting(&self, s: NodeSlot) -> bool {
+        s >= self.present_len && s < self.nodes.len()
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn parent_of(&self, s: NodeSlot) -> Option<NodeSlot> {
+        self.nodes.get(s).and_then(Node::parent)
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn first_child(&self, s: NodeSlot) -> Option<NodeSlot> {
+        self.debug_assert_topo_synced();
+        self.topo.get(s).and_then(|t| decode(t.first_child))
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn last_child(&self, s: NodeSlot) -> Option<NodeSlot> {
+        self.debug_assert_topo_synced();
+        self.topo.get(s).and_then(|t| decode(t.last_child))
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn next_sibling(&self, s: NodeSlot) -> Option<NodeSlot> {
+        self.debug_assert_topo_synced();
+        self.topo.get(s).and_then(|t| decode(t.next_sibling))
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn prev_sibling(&self, s: NodeSlot) -> Option<NodeSlot> {
+        self.debug_assert_topo_synced();
+        self.topo.get(s).and_then(|t| decode(t.prev_sibling))
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn children(&self, s: NodeSlot) -> ChildrenIter<'_> {
+        self.debug_assert_topo_synced();
+        let next = self.topo.get(s).and_then(|t| decode(t.first_child));
+        ChildrenIter {
+            topo: &self.topo,
+            next,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn children_rev(&self, s: NodeSlot) -> ChildrenRevIter<'_> {
+        self.debug_assert_topo_synced();
+        let next = self.topo.get(s).and_then(|t| decode(t.last_child));
+        ChildrenRevIter {
+            topo: &self.topo,
+            next,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn walk_preorder(&self, root: NodeSlot) -> PreorderIter<'_> {
+        self.debug_assert_topo_synced();
+        let next = (root < self.nodes.len()).then_some(root);
+        PreorderIter {
+            nodes: &self.nodes,
+            topo: &self.topo,
+            root,
+            next,
+            limit: usize::MAX,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn walk_preorder_skip(&self, root: NodeSlot) -> PreorderCursor<'_> {
+        self.debug_assert_topo_synced();
+        let next = (root < self.nodes.len()).then_some(root);
+        PreorderCursor {
+            nodes: &self.nodes,
+            topo: &self.topo,
+            root,
+            next,
+            last: None,
+        }
+    }
+
+    /// Stackless pre-order walk of the primary root's (`0`) present subtree (`slot < present_len`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn walk_present(&self) -> PreorderIter<'_> {
+        self.debug_assert_topo_synced();
+        let limit = self.present_len.min(self.nodes.len());
+        let next = (limit > 0).then_some(0);
+        PreorderIter {
+            nodes: &self.nodes,
+            topo: &self.topo,
+            root: 0,
+            next,
+            limit,
+        }
+    }
+
+    /// Whether `candidate` equals `ancestor` or descends from it (false if either slot is OOB).
+    #[inline]
+    #[doc(hidden)]
+    pub fn contains_descendant(&self, ancestor: NodeSlot, candidate: NodeSlot) -> bool {
+        ancestor < self.nodes.len()
+            && candidate < self.nodes.len()
+            && is_ancestor_or_eq(&self.nodes, ancestor, candidate)
+    }
+
+    /// Next slot in the enclosing root's pre-order walk after skipping `root`'s entire subtree.
+    #[inline]
+    #[doc(hidden)]
+    pub fn subtree_skip_next(&self, root: NodeSlot) -> Option<NodeSlot> {
+        self.debug_assert_topo_synced();
+        if root >= self.nodes.len() {
+            return None;
+        }
+        next_skip_unbounded(&self.nodes, &self.topo, root)
+    }
+}
