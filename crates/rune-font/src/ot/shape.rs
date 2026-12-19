@@ -430,6 +430,46 @@ impl ShapePlan {
     }
 
     #[inline]
+    /// True when `script`, `direction`, and compiled global `features` match this plan (matching
+    /// the guard in [`crate::Shaper::try_shape`]).
+    #[doc(hidden)]
+    #[inline]
+    pub fn matches_single_glyph_plan(
+        &self,
+        script: Tag,
+        direction: Direction,
+        features: &[Feature],
+    ) -> bool {
+        self.script == script && self.direction == direction && self.matches_features(features)
+    }
+
+    /// True when this plan detected an active `rphf` lookup.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn has_rphf(&self) -> bool {
+        self.has_rphf
+    }
+
+    /// Resolved `GSUB` lookup schedule `(index, value, mask, feat_mask, flags)` in execution order,
+    /// after `LangSys`, `required_feature_index`, and user feature override resolution. `flags`
+    /// packs `only_rtlm` in bit 0 and `stage` in bits 1..=8.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gsub_plan_entries(&self) -> impl Iterator<Item = (u16, u32, u32, u64, u16)> + '_ {
+        self.gsub_lookups.iter().map(|e| {
+            (e.index, e.value, e.mask, e.feat_mask, u16::from(e.only_rtlm) | (u16::from(e.stage) << 1))
+        })
+    }
+
+    /// Resolved `GPOS` lookup schedule `(index, value, mask, feat_mask, flags)` in execution order.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gpos_plan_entries(&self) -> impl Iterator<Item = (u16, u32, u32, u64, u16)> + '_ {
+        self.gpos_lookups.iter().map(|e| {
+            (e.index, e.value, e.mask, e.feat_mask, u16::from(e.only_rtlm) | (u16::from(e.stage) << 1))
+        })
+    }
+
     pub(crate) fn matches_features(&self, features: &[Feature]) -> bool {
         self.ranged.covers_ranged(features) && globals_match(&self.global_features, features)
     }

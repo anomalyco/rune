@@ -340,64 +340,31 @@ impl GposSnapshot {
     }
 }
 
-/// Bounded per-`Shaper` MRU cache of variation-invariant `GSUB` and `GPOS` audit results.
 struct ProbeKey {
     hash: u64,
     blob_id: u64,
     face_index: u32,
-    language: Option<rune_font::Language>,
-    lookups: Box<[u16]>,
-    alts: Box<[(u32, u32)]>,
+    words: Box<[u64]>,
 }
 
 impl ProbeKey {
-    fn hash_of(
-        blob_id: u64,
-        face_index: u32,
-        language: Option<rune_font::Language>,
-        lookups: &[u16],
-        alts: &[(u32, u32)],
-    ) -> u64 {
+    fn hash_of(blob_id: u64, face_index: u32, words: &[u64]) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
         h = fnv_mix(h, blob_id);
         h = fnv_mix(h, u64::from(face_index));
-        if let Some(lang) = language {
-            let s = lang.as_str().as_bytes();
-            h = fnv_mix(h, (s.len() as u64) | 0x8000);
-            for &b in s {
-                h = fnv_mix(h, u64::from(b));
-            }
-        }
-        h = fnv_mix(h, lookups.len() as u64);
-        for &l in lookups {
-            h = fnv_mix(h, u64::from(l));
-        }
-        h = fnv_mix(h, alts.len() as u64);
-        for &(tag, val) in alts {
-            h = fnv_mix(h, (u64::from(tag) << 32) | u64::from(val));
+        h = fnv_mix(h, words.len() as u64);
+        for &w in words {
+            h = fnv_mix(h, w);
         }
         h
     }
 
-    fn matches(
-        &self,
-        hash: u64,
-        blob_id: u64,
-        face_index: u32,
-        language: Option<rune_font::Language>,
-        lookups: &[u16],
-        alts: &[(u32, u32)],
-    ) -> bool {
-        self.hash == hash
-            && self.blob_id == blob_id
-            && self.face_index == face_index
-            && self.language == language
-            && &*self.lookups == lookups
-            && &*self.alts == alts
+    fn matches(&self, hash: u64, blob_id: u64, face_index: u32, words: &[u64]) -> bool {
+        self.hash == hash && self.blob_id == blob_id && self.face_index == face_index && &*self.words == words
     }
 
     fn heap_bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.lookups) + std::mem::size_of_val(&*self.alts)
+        std::mem::size_of_val(&*self.words)
     }
 }
 
@@ -410,11 +377,13 @@ pub(super) struct ProbeSnapshot {
     pub glyph_id: [u16; ASCII_COUNT],
 }
 
+/// Bounded per-`Shaper` MRU cache of variation-invariant `GSUB`/`GPOS` audit results and
+/// single-glyph ASCII probe snapshots.
 pub(crate) struct FaceAuditCache {
     gsub: Vec<(GsubKey, Option<GsubSnapshot>)>,
     gpos: Vec<(GposKey, Option<GposSnapshot>)>,
     probes: Vec<(ProbeKey, ProbeSnapshot)>,
-    pub(super) probe_scratch: Vec<u16>,
+    pub(super) probe_scratch: Vec<u64>,
     dirty: bool,
     #[cfg(test)]
     pub(crate) gsub_hits: usize,
@@ -470,11 +439,6 @@ impl FaceAuditCache {
     }
 
     #[inline]
-    pub(super) fn mark_dirty(&mut self) {
-        self.dirty = true;
-    }
-
-    #[inline]
     pub(crate) fn take_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.dirty, false)
     }
@@ -497,23 +461,13 @@ impl FaceAuditCache {
         let probes_b: usize = self.probes.capacity()
             * std::mem::size_of::<(ProbeKey, ProbeSnapshot)>()
             + self.probes.iter().map(|(k, _)| k.heap_bytes()).sum::<usize>()
-            + self.probe_scratch.capacity() * std::mem::size_of::<u16>();
+            + self.probe_scratch.capacity() * std::mem::size_of::<u64>();
         gsub_b + gpos_b + probes_b
     }
 
-    pub(super) fn get_probe(
-        &mut self,
-        blob_id: u64,
-        face_index: u32,
-        language: Option<rune_font::Language>,
-        lookups: &[u16],
-        alts: &[(u32, u32)],
-    ) -> Option<ProbeSnapshot> {
-        let hash = ProbeKey::hash_of(blob_id, face_index, language, lookups, alts);
-        let pos = self
-            .probes
-            .iter()
-            .position(|(k, _)| k.matches(hash, blob_id, face_index, language, lookups, alts))?;
+    pub(super) fn get_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64]) -> Option<ProbeSnapshot> {
+        let hash = ProbeKey::hash_of(blob_id, face_index, words);
+        let pos = self.probes.iter().position(|(k, _)| k.matches(hash, blob_id, face_index, words))?;
         if pos > 0 {
             self.probes[..=pos].rotate_right(1);
         }
@@ -524,40 +478,23 @@ impl FaceAuditCache {
         Some(self.probes[0].1)
     }
 
-    pub(super) fn insert_probe(
-        &mut self,
-        blob_id: u64,
-        face_index: u32,
-        language: Option<rune_font::Language>,
-        lookups: &[u16],
-        alts: &[(u32, u32)],
-        snap: ProbeSnapshot,
-    ) {
-        let hash = ProbeKey::hash_of(blob_id, face_index, language, lookups, alts);
-        if let Some(pos) = self
-            .probes
-            .iter()
-            .position(|(k, _)| k.matches(hash, blob_id, face_index, language, lookups, alts))
-        {
+    pub(super) fn insert_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64], snap: ProbeSnapshot) {
+        let hash = ProbeKey::hash_of(blob_id, face_index, words);
+        if let Some(pos) = self.probes.iter().position(|(k, _)| k.matches(hash, blob_id, face_index, words)) {
             self.probes.remove(pos);
         } else if self.probes.len() >= MAX_ENTRIES {
             self.probes.pop();
         }
-        self.probes.insert(
-            0,
-            (
-                ProbeKey {
-                    hash,
-                    blob_id,
-                    face_index,
-                    language,
-                    lookups: lookups.to_vec().into_boxed_slice(),
-                    alts: alts.to_vec().into_boxed_slice(),
-                },
-                snap,
-            ),
-        );
+        self.probes.insert(0, (ProbeKey { hash, blob_id, face_index, words: words.to_vec().into_boxed_slice() }, snap));
         self.dirty = true;
+    }
+
+    #[inline]
+    pub(super) fn restore_probe_scratch(&mut self, scratch: Vec<u64>, prev_cap: usize) {
+        if scratch.capacity() != prev_cap {
+            self.dirty = true;
+        }
+        self.probe_scratch = scratch;
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -636,7 +636,6 @@ fn build_inner(
     let hmtx = font.hmtx().ok();
     let hvar = if has_nonzero_coords { font.hvar().ok().flatten() } else { None };
     let metrics_direct = hmtx.is_some() && (!has_nonzero_coords || hvar.is_some());
-    let lang_opt = language.copied();
     let active_tags = audit::active_feature_tags(features);
     let gsub = Gsub::from_font(&font).ok()?;
     let gsub_active = match gsub.as_ref() {
@@ -649,23 +648,24 @@ fn build_inner(
         None => None,
     };
     let gpos_active_slice: &[u16] = gpos_resolved.as_ref().map_or(&[], |r| r.active.as_slice());
-    let can_cache_probe = metrics_direct && (gdef.is_some() || gpos.is_some());
-    let mut probe_lookups = audit_cache
-        .as_mut()
-        .map_or_else(Vec::new, |(_, c)| std::mem::take(&mut c.probe_scratch));
-    // Preserve full ordered `(tag, value)` pairs whenever any alternate (`value > 1`) is passed so
-    // duplicate-tag override precedence matches `ShapePlan::for_shaper`.
-    let alt_key: Vec<(u32, u32)> = if can_cache_probe && audit_cache.is_some() && features.iter().any(|f| f.value > 1) {
-        features.iter().map(|f| (u32::from_be_bytes(f.tag.to_bytes()), f.value)).collect()
-    } else {
-        Vec::new()
-    };
+    let gpos_has_alt_rvrn = gpos_resolved.as_ref().is_some_and(|r| r.has_alt_rvrn);
+    let can_cache_probe = metrics_direct
+        && !gpos_has_alt_rvrn
+        && (gdef.is_some() || gpos.is_some())
+        && shaper_plan.matches_single_glyph_plan(tags::LATN, Direction::LeftToRight, features);
+    let mut probe_key: Option<(Vec<u64>, usize)> = None;
     let cached_probe = if can_cache_probe && let Some((blob_id, cache)) = audit_cache.as_mut() {
-        audit::collect_single_glyph_lookups(gsub.as_ref(), &gsub_active, gpos.as_ref(), gpos_active_slice, &mut probe_lookups)?;
-        let hit = cache.get_probe(*blob_id, font_index, lang_opt, &probe_lookups, &alt_key);
+        let mut scratch = std::mem::take(&mut cache.probe_scratch);
+        let prev_cap = scratch.capacity();
+        if audit::collect_plan_probe_key(shaper_plan, gsub.as_ref(), gpos.as_ref(), &mut scratch).is_none() {
+            cache.restore_probe_scratch(scratch, prev_cap);
+            return None;
+        }
+        let hit = cache.get_probe(*blob_id, font_index, &scratch);
         if hit.is_some() {
-            cache.probe_scratch = std::mem::take(&mut probe_lookups);
-            cache.mark_dirty();
+            cache.restore_probe_scratch(scratch, prev_cap);
+        } else {
+            probe_key = Some((scratch, prev_cap));
         }
         hit
     } else {
@@ -678,7 +678,6 @@ fn build_inner(
     let mut slot_gid = [GlyphId::NOTDEF; TOTAL_SLOTS];
     let mut reachable: Vec<Vec<GlyphId>> = vec![Vec::new(); TOTAL_SLOTS];
     let mut st = audit::AuditState::new();
-    let probe_hit = cached_probe.is_some();
     let mut probe_mismatch_mask = 0_u128;
 
     let probe_one = |byte: u8, cmap_gid: GlyphId, buffer: &mut UnicodeBuffer| -> Option<(GlyphId, i32)> {
@@ -789,36 +788,33 @@ fn build_inner(
             }
         }
     }
-    if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
-        if let Some((_, c)) = audit_cache.as_mut() {
-            c.probe_scratch = probe_lookups;
-        }
-        return None;
-    }
-
     let probe_init_eligible = st.eligible;
-    if !probe_hit && can_cache_probe && let Some((blob_id, cache)) = audit_cache.as_mut() {
-        let gpos_mask = match gpos.as_ref() {
-            Some(gr) => audit::probe_gpos_reprobe_mask(gr, gpos_active_slice, &slot_gid).unwrap_or(ALL_AUDITED_MASK),
-            None => 0,
-        };
-        cache.insert_probe(
-            *blob_id,
-            font_index,
-            lang_opt,
-            &probe_lookups,
-            &alt_key,
-            face_cache::ProbeSnapshot {
-                init_eligible: probe_init_eligible,
-                reprobe_mask: probe_mismatch_mask | gpos_mask,
-                cmap_gids,
-                slot_gid,
-                glyph_id,
-            },
-        );
-        cache.probe_scratch = probe_lookups;
-    } else if !probe_hit && let Some((_, c)) = audit_cache.as_mut() {
-        c.probe_scratch = probe_lookups;
+    if let (Some((scratch, prev_cap)), Some((blob_id, cache))) = (probe_key.take(), audit_cache.as_mut()) {
+        if (probe_init_eligible & PRINTABLE_MASK).count_ones() >= MIN_ELIGIBLE_PRINTABLE {
+            let gpos_mask = match gpos.as_ref() {
+                Some(gr) => audit::probe_gpos_reprobe_mask(gr, gpos_active_slice, &slot_gid).unwrap_or(ALL_AUDITED_MASK),
+                None => 0,
+            };
+            // Also re-probe initially ineligible slots so a GSUB-substituted glyph rejected for a
+            // variable nonzero GPOS offset at one weight is not permanently hidden at another weight.
+            let ineligible_mask = ALL_AUDITED_MASK & !probe_init_eligible;
+            cache.insert_probe(
+                *blob_id,
+                font_index,
+                &scratch,
+                face_cache::ProbeSnapshot {
+                    init_eligible: probe_init_eligible,
+                    reprobe_mask: probe_mismatch_mask | gpos_mask | ineligible_mask,
+                    cmap_gids,
+                    slot_gid,
+                    glyph_id,
+                },
+            );
+        }
+        cache.restore_probe_scratch(scratch, prev_cap);
+    }
+    if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
+        return None;
     }
 
     if let Some(gsub_ref) = gsub.as_ref() {
