@@ -11,6 +11,8 @@ use rune_core::FxHashMap;
 use super::submit::INLINE_SUBMIT_SCRATCH;
 use crate::types::{Extent3d, Origin3d, TextureAspect, TextureDimension, TextureFormat};
 use crate::vulkan::copy_check::CopyTextureMeta;
+use crate::vulkan::device::ImageAccessState;
+use crate::vulkan::vk_ffi as vk;
 
 const LOAD_OP_CLEAR: u8 = 1;
 const STATE_UNSEEN: u8 = 0;
@@ -59,6 +61,53 @@ pub(crate) fn is_full_texture_overwrite(
         return false;
     }
     origin == Origin3d::ZERO && extent == tex.size
+}
+
+/// Returns `true` only when a `copy_texture_to_texture` call has valid, matching source and
+/// destination aspects for compatible formats and overwrites the entire destination texture.
+#[must_use]
+pub(crate) fn is_full_texture_copy_overwrite(
+    src_format: TextureFormat,
+    src_aspect: TextureAspect,
+    dst: CopyTextureMeta,
+    dst_mip: u32,
+    dst_origin: Origin3d,
+    extent: Extent3d,
+    dst_aspect: TextureAspect,
+) -> bool {
+    let (Some(src_af), Some(dst_af)) = (
+        src_format.aspect_specific_format(src_aspect),
+        dst.format.aspect_specific_format(dst_aspect),
+    ) else {
+        return false;
+    };
+    src_aspect == dst_aspect
+        && src_af.remove_srgb_suffix() == dst_af.remove_srgb_suffix()
+        && is_full_texture_overwrite(dst, dst_mip, dst_origin, extent, dst_aspect)
+}
+
+/// Returns the `srcStageMask` for a recorded image layout barrier.
+///
+/// A command buffer's first `UNDEFINED -> dst` discard transition starting from an empty
+/// `UNDEFINED` snapshot (`TOP_OF_PIPE` or empty stage, empty access) uses `ALL_COMMANDS` instead of
+/// `TOP_OF_PIPE` so a submit-time `VkMemoryBarrier` (`dstStageMask = ALL_COMMANDS`) forms a valid
+/// Vulkan execution dependency chain into the layout transition when an earlier submission or
+/// command buffer touched the image (`TOP_OF_PIPE` would not intersect `ALL_COMMANDS`).
+#[inline]
+#[must_use]
+pub(crate) fn discard_transition_src_stage(
+    is_first: bool,
+    prev: ImageAccessState,
+) -> vk::PipelineStageFlags {
+    if is_first
+        && prev.layout == vk::ImageLayout::UNDEFINED
+        && prev.access.is_empty()
+        && (prev.stage.is_empty() || prev.stage == vk::PipelineStageFlags::TOP_OF_PIPE)
+    {
+        vk::PipelineStageFlags::ALL_COMMANDS
+    } else {
+        prev.stage
+    }
 }
 
 /// Returns `true` only when a validated `clear_texture` subresource range covers the entire

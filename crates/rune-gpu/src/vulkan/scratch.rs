@@ -1,5 +1,6 @@
 //! Reusable per-encoder scratch storage and bounded LIFO pool for direct Vulkan.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_core::FxHashMap;
@@ -60,9 +61,18 @@ pub(crate) type DeferredMapEntry = (
     Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + Sync + 'static>,
 );
 
-/// Local per-`(tex_ptr, mip, layer)` transition tracker map.
-pub(crate) type LocalImagesMap =
-    FxHashMap<(usize, u32, u32), (VulkanTexture, ImageAccessState, ImageAccessState, bool)>;
+/// Local per-`(tex_ptr, mip, layer)` transition tracker map:
+/// `(texture, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite)`.
+pub(crate) type LocalImagesMap = FxHashMap<
+    (usize, u32, u32),
+    (
+        VulkanTexture,
+        ImageAccessState,
+        ImageAccessState,
+        bool,
+        bool,
+    ),
+>;
 
 /// Local per-`(tex_ptr, mip, layer)` `(required_on_entry, current_valid)` transient aspects map.
 pub(crate) type LocalTransientMap =
@@ -91,10 +101,23 @@ pub(crate) struct EncoderUses {
     pub(crate) touched_images: Vec<vk::Image>,
     pub(crate) deferred_maps: Vec<DeferredMapEntry>,
     pub(crate) work_done: Vec<Box<dyn FnOnce() + Send + Sync + 'static>>,
-    pub(crate) has_raw_vk_cmd: bool,
+    has_raw_vk_cmd: AtomicBool,
 }
 
 impl EncoderUses {
+    /// Marks that this encoder exposed its raw `VkCommandBuffer` or emitted a raw barrier.
+    #[inline]
+    pub(crate) fn mark_raw_vk_cmd(&self) {
+        self.has_raw_vk_cmd.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if raw Vulkan commands or barriers were recorded into this encoder.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_raw_vk_cmd(&self) -> bool {
+        self.has_raw_vk_cmd.load(Ordering::Acquire)
+    }
+
     pub(crate) fn mark_all_used(&self, serial: u64) {
         for b in &self.buffers {
             b.inner.mark_used(serial);
@@ -151,7 +174,7 @@ impl EncoderUses {
         clear_and_cap_vec(touched_images);
         clear_and_cap_vec(deferred_maps);
         clear_and_cap_vec(work_done);
-        *has_raw_vk_cmd = false;
+        *has_raw_vk_cmd.get_mut() = false;
     }
 
     #[cfg(test)]
@@ -169,7 +192,7 @@ impl EncoderUses {
             && self.touched_images.is_empty()
             && self.deferred_maps.is_empty()
             && self.work_done.is_empty()
-            && !self.has_raw_vk_cmd
+            && !self.has_raw_vk_cmd()
     }
 }
 
@@ -339,7 +362,7 @@ mod tests {
         scratch.uses.buffers.reserve(16);
         scratch.uses.textures.reserve(SCRATCH_VEC_RETAIN_CAP * 4);
         scratch.uses.touched_images.push(vk::Image::from_raw(1));
-        scratch.uses.has_raw_vk_cmd = true;
+        scratch.uses.mark_raw_vk_cmd();
         scratch.pending_post_pass_transitions.reserve(8);
         scratch.flush_scratch.reserve(SCRATCH_VEC_RETAIN_CAP * 4);
         scratch.local_images.reserve(8);

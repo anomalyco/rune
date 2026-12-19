@@ -228,8 +228,9 @@ where
                     ));
                 }
                 // Never emit a VkImageMemoryBarrier with `newLayout = UNDEFINED` (VUID-01198).
-                // Synchronize any prior layout/access via a global VkMemoryBarrier instead so
-                // `cb_i`'s own `UNDEFINED -> dst` transition is ordered after prior GPU work.
+                // Synchronize any prior layout/access via a global VkMemoryBarrier targeting
+                // `ALL_COMMANDS`; `cb_i`'s first `UNDEFINED -> dst` discard transition uses
+                // `srcStageMask = ALL_COMMANDS` (with empty `srcAccessMask`) so both barriers chain.
                 if cur.layout != vk::ImageLayout::UNDEFINED
                     || cur.has_write_access()
                     || !cur.access.is_empty()

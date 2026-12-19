@@ -1,10 +1,15 @@
-//! Pure, GPU-free unit tests for skipping redundant Vulkan texture zero-initialization.
+//! Unit tests (and optional live-device escape-hatch checks) for skipping redundant Vulkan
+//! texture zero-initialization.
 
-#![forbid(unsafe_code)]
-
-use crate::types::{Extent3d, LoadOp, Origin3d, TextureAspect, TextureDimension, TextureFormat};
+use crate::types::{
+    DeviceDescriptor, Extent3d, ImageSubresourceRange, InstanceDescriptor, LoadOp, Origin3d,
+    RequestAdapterOptions, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages,
+};
+use crate::vulkan::command::scratch::EncoderUses;
 use crate::vulkan::copy_check::CopyTextureMeta;
 use crate::vulkan::device::ImageAccessState;
+use crate::vulkan::exports;
 use crate::vulkan::pipeline::{load_op_code, vk_load_op};
 use crate::vulkan::state_for_layout;
 use crate::vulkan::vk_ffi as vk;
@@ -12,7 +17,8 @@ use crate::vulkan::vk_ffi as vk;
 use super::fixup::{FixupTransition, plan_batch_layout_fixups};
 use super::pending_init::{
     InitTouch, collect_skipped_pending_inits, depth_stencil_clears_all_aspects,
-    is_full_attachment_clear, is_full_texture_clear_range, is_full_texture_overwrite,
+    discard_transition_src_stage, is_full_attachment_clear, is_full_texture_clear_range,
+    is_full_texture_copy_overwrite, is_full_texture_overwrite,
 };
 use super::submit::INLINE_SUBMIT_SCRATCH;
 
@@ -631,4 +637,320 @@ fn fixup_with_skipped_undefined_override_emits_no_preamble_for_overwrite_and_rec
     assert_eq!(ib.new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     // cb1 starts from cb0's committed sampled state, so no extra preamble is emitted.
     assert!(plans[1].is_empty());
+}
+
+#[test]
+fn full_texture_copy_overwrite_validates_source_aspect_and_format_compatibility() {
+    let rgba = meta_2d(32, 32, TextureFormat::Rgba8Unorm);
+    let rgba_srgb = meta_2d(32, 32, TextureFormat::Rgba8UnormSrgb);
+    let r8 = meta_2d(32, 32, TextureFormat::R8Unorm);
+    let full = ext(32, 32, 1);
+
+    // Matching color formats (including sRGB/linear alias) with All/All pass.
+    assert!(is_full_texture_copy_overwrite(
+        TextureFormat::Rgba8Unorm,
+        TextureAspect::All,
+        rgba,
+        0,
+        Origin3d::ZERO,
+        full,
+        TextureAspect::All,
+    ));
+    assert!(is_full_texture_copy_overwrite(
+        TextureFormat::Rgba8Unorm,
+        TextureAspect::All,
+        rgba_srgb,
+        0,
+        Origin3d::ZERO,
+        full,
+        TextureAspect::All,
+    ));
+    assert!(is_full_texture_copy_overwrite(
+        TextureFormat::Rgba8UnormSrgb,
+        TextureAspect::All,
+        rgba,
+        0,
+        Origin3d::ZERO,
+        full,
+        TextureAspect::All,
+    ));
+
+    // Invalid source aspects on a color source must not mark the destination as fully overwritten.
+    for bad_src in [
+        TextureAspect::DepthOnly,
+        TextureAspect::StencilOnly,
+        TextureAspect::Plane0,
+        TextureAspect::Plane1,
+        TextureAspect::Plane2,
+    ] {
+        assert!(!is_full_texture_copy_overwrite(
+            TextureFormat::Rgba8Unorm,
+            bad_src,
+            rgba,
+            0,
+            Origin3d::ZERO,
+            full,
+            TextureAspect::All,
+        ));
+        assert!(!is_full_texture_copy_overwrite(
+            TextureFormat::Rgba8Unorm,
+            bad_src,
+            rgba,
+            0,
+            Origin3d::ZERO,
+            full,
+            bad_src,
+        ));
+    }
+
+    // Mismatched aspects, incompatible formats, depth/stencil, planar, and partial copies stay false.
+    assert!(!is_full_texture_copy_overwrite(
+        TextureFormat::R8Unorm,
+        TextureAspect::All,
+        rgba,
+        0,
+        Origin3d::ZERO,
+        full,
+        TextureAspect::All,
+    ));
+    assert!(!is_full_texture_copy_overwrite(
+        TextureFormat::Depth32Float,
+        TextureAspect::DepthOnly,
+        meta_2d(32, 32, TextureFormat::Depth32Float),
+        0,
+        Origin3d::ZERO,
+        full,
+        TextureAspect::All,
+    ));
+    assert!(!is_full_texture_copy_overwrite(
+        TextureFormat::Depth32Float,
+        TextureAspect::All,
+        meta_2d(32, 32, TextureFormat::Depth32Float),
+        0,
+        Origin3d::ZERO,
+        full,
+        TextureAspect::All,
+    ));
+    assert!(!is_full_texture_copy_overwrite(
+        TextureFormat::NV12,
+        TextureAspect::Plane0,
+        r8,
+        0,
+        Origin3d::ZERO,
+        full,
+        TextureAspect::All,
+    ));
+    assert!(!is_full_texture_copy_overwrite(
+        TextureFormat::NV12,
+        TextureAspect::All,
+        meta_2d(32, 32, TextureFormat::NV12),
+        0,
+        Origin3d::ZERO,
+        full,
+        TextureAspect::All,
+    ));
+    assert!(!is_full_texture_copy_overwrite(
+        TextureFormat::Rgba8Unorm,
+        TextureAspect::All,
+        rgba,
+        0,
+        Origin3d::ZERO,
+        ext(16, 32, 1),
+        TextureAspect::All,
+    ));
+}
+
+#[test]
+fn discard_transition_src_stage_chains_with_fixup_memory_barrier() {
+    // First transition from empty UNDEFINED snapshot promotes TOP_OF_PIPE/empty to ALL_COMMANDS
+    // so it chains with `fixup`'s `dstStageMask = ALL_COMMANDS` global `VkMemoryBarrier`.
+    let discard_stage = discard_transition_src_stage(true, ImageAccessState::UNDEFINED);
+    assert_eq!(discard_stage, vk::PipelineStageFlags::ALL_COMMANDS);
+    assert_eq!(
+        discard_transition_src_stage(
+            true,
+            ImageAccessState {
+                layout: vk::ImageLayout::UNDEFINED,
+                stage: vk::PipelineStageFlags::empty(),
+                access: vk::AccessFlags::empty(),
+            },
+        ),
+        vk::PipelineStageFlags::ALL_COMMANDS,
+    );
+
+    // Non-first transitions, non-empty prior access (e.g. discarded transient), and non-UNDEFINED
+    // layouts preserve `prev.stage`.
+    assert_eq!(
+        discard_transition_src_stage(false, ImageAccessState::UNDEFINED),
+        vk::PipelineStageFlags::TOP_OF_PIPE,
+    );
+    let discarded_transient = ImageAccessState {
+        layout: vk::ImageLayout::UNDEFINED,
+        stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+    };
+    assert_eq!(
+        discard_transition_src_stage(true, discarded_transient),
+        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+    );
+    let transfer_dst = state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    assert_eq!(
+        discard_transition_src_stage(true, transfer_dst),
+        vk::PipelineStageFlags::TRANSFER,
+    );
+
+    // Same-batch WAW: cb0 writes the image, cb1 was recorded assuming UNDEFINED (e.g. via
+    // `is_pending_init_hint()`). The preamble memory barrier and cb1's discard transition both use
+    // `ALL_COMMANDS`, forming a valid Vulkan dependency chain.
+    let sampled = state_for_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let batches = vec![
+        vec![FixupTransition {
+            tex_key: 7,
+            image: vk::Image::from_raw(0x70),
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip: 0,
+            layer: 0,
+            assumed_initial: sampled,
+            final_state: transfer_dst,
+            first_use_barrier: true,
+            required_aspects: vk::ImageAspectFlags::empty(),
+            final_valid_aspects: None,
+        }],
+        vec![FixupTransition {
+            tex_key: 7,
+            image: vk::Image::from_raw(0x70),
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip: 0,
+            layer: 0,
+            assumed_initial: ImageAccessState::UNDEFINED,
+            final_state: sampled,
+            first_use_barrier: true,
+            required_aspects: vk::ImageAspectFlags::empty(),
+            final_valid_aspects: None,
+        }],
+    ];
+    let plans = plan_batch_layout_fixups(&batches, |_, _, _| sampled);
+    assert!(plans[0].is_empty());
+    assert!(plans[1].image_barriers.is_empty());
+    assert_eq!(plans[1].memory_barriers.len(), 1);
+    let mb = plans[1].memory_barriers[0];
+    assert_eq!(mb.src_stage, vk::PipelineStageFlags::TRANSFER);
+    assert_eq!(mb.barrier.src_access_mask, vk::AccessFlags::TRANSFER_WRITE);
+    assert_eq!(mb.dst_stage, discard_stage);
+    assert_eq!(
+        mb.barrier.dst_access_mask,
+        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+    );
+}
+
+#[test]
+fn encoder_uses_raw_vk_cmd_flag_round_trips_and_blocks_skip() {
+    let mut uses = EncoderUses::default();
+    assert!(!uses.has_raw_vk_cmd());
+    assert!(uses.is_empty());
+    uses.mark_raw_vk_cmd();
+    assert!(uses.has_raw_vk_cmd());
+    assert!(!uses.is_empty());
+
+    let skipped = collect_skipped_pending_inits(
+        [1, 2],
+        [(uses.has_raw_vk_cmd(), vec![touch(1, true), touch(2, true)])],
+    );
+    assert!(skipped.is_empty());
+
+    uses.clear();
+    assert!(!uses.has_raw_vk_cmd());
+    assert!(uses.is_empty());
+}
+
+fn open_test_device() -> Option<(exports::Device, exports::Queue)> {
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+            .ok()?;
+    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default())).ok()
+}
+
+#[test]
+fn live_raw_escape_hatches_disable_skip_and_overwrite_flag() {
+    let Some((device, _queue)) = open_test_device() else {
+        return;
+    };
+    let tex = device
+        .0
+        .create_texture(&TextureDescriptor {
+            label: Some("raw-escape-check"),
+            size: ext(8, 8, 1),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .expect("tex");
+    let full_range = ImageSubresourceRange {
+        aspect: TextureAspect::All,
+        base_mip_level: 0,
+        mip_level_count: None,
+        base_array_layer: 0,
+        array_layer_count: None,
+    };
+
+    // Control: full clear with no raw escape hatch marks overwrite and starts from UNDEFINED.
+    let mut enc = device.0.create_command_encoder().expect("enc");
+    enc.clear_texture(&tex, &full_range).expect("clear");
+    let cb = enc.finish().expect("finish");
+    assert!(!cb.uses.has_raw_vk_cmd());
+    assert_eq!(cb.uses.image_transitions.len(), 1);
+    assert!(cb.uses.image_transitions[0].first_use_full_overwrite);
+    assert_eq!(
+        cb.uses.image_transitions[0].assumed_initial,
+        ImageAccessState::UNDEFINED,
+    );
+
+    // `raw_handle` before clear prevents UNDEFINED assumption and disables overwrite flag.
+    let mut enc = device.0.create_command_encoder().expect("enc");
+    assert_ne!(enc.raw_handle(), vk::CommandBuffer::null());
+    enc.clear_texture(&tex, &full_range).expect("clear");
+    let cb = enc.finish().expect("finish");
+    assert!(cb.uses.has_raw_vk_cmd());
+    assert!(!cb.uses.image_transitions[0].first_use_full_overwrite);
+    assert_ne!(
+        cb.uses.image_transitions[0].assumed_initial.layout,
+        vk::ImageLayout::UNDEFINED,
+    );
+
+    // `raw_handle`, `pipeline_barrier_raw`, and `with_raw_vk_cmd` after clear disable skip too.
+    for mode in 0..3u8 {
+        let mut enc = device.0.create_command_encoder().expect("enc");
+        enc.clear_texture(&tex, &full_range).expect("clear");
+        match mode {
+            0 => assert_ne!(enc.raw_handle(), vk::CommandBuffer::null()),
+            1 => {
+                // SAFETY: empty barrier slices reference no handles while `enc` is recording.
+                unsafe {
+                    enc.pipeline_barrier_raw(
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                }
+            }
+            _ => {
+                // SAFETY: callback only inspects the live recording command buffer handle.
+                unsafe {
+                    enc.with_raw_vk_cmd(|_, cmd| assert_ne!(cmd, vk::CommandBuffer::null()));
+                }
+            }
+        }
+        let cb = enc.finish().expect("finish");
+        assert!(cb.uses.has_raw_vk_cmd(), "mode {mode}");
+        assert!(
+            !cb.uses.image_transitions[0].first_use_full_overwrite,
+            "mode {mode}"
+        );
+    }
 }

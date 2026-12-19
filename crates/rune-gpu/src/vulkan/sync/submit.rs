@@ -218,7 +218,7 @@ impl VulkanQueue {
                 pending_inits.iter().map(|t| Arc::as_ptr(t).addr()),
                 command_buffers.iter().map(|cb| {
                     (
-                        cb.uses.has_raw_vk_cmd,
+                        cb.uses.has_raw_vk_cmd(),
                         cb.uses.image_transitions.iter().map(|tr| InitTouch {
                             tex_key: Arc::as_ptr(&tr.texture.inner).addr(),
                             first_use_full_overwrite: tr.first_use_full_overwrite,

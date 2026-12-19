@@ -16,7 +16,7 @@ use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
 use super::pipeline::{ColorAttachmentKey, DepthStencilAttachmentKey, PoolTrimEffect, PoolTrimEvent, PoolTrimState,
     RenderPassKey, get_or_create_render_pass, load_op_code, store_op_code};
 use super::swapchain::VulkanSurfaceTexture;
-use super::sync::pending_init::{depth_stencil_clears_all_aspects, is_full_texture_overwrite};
+use super::sync::pending_init::{depth_stencil_clears_all_aspects, discard_transition_src_stage, is_full_texture_overwrite};
 use crate::types::{BufferUsages, Color, Extent3d, LoadOp, Operations, Origin3d, TextureAspect, TextureUsages};
 
 #[path = "pass.rs"]
@@ -205,8 +205,6 @@ pub struct VulkanCommandEncoder {
     pub(crate) local_images: LocalImagesMap,
     /// Local per-`(tex_ptr, mip, layer)` `(required_on_entry, current_valid)` aspects for transient attachments.
     pub(crate) local_transient: LocalTransientMap,
-    /// Fresh single-subresource texture keys whose very first touch in this encoder is a full overwrite.
-    local_full_overwrites: SmallBuf<usize, 4>,
     /// Local per-`query_set` written tracker committed ONLY on successful `Queue::submit` (P1-2).
     local_queries: LocalQueriesMap,
     /// Subresources written by the active pass that must transition to shader-read layout on pass end.
@@ -252,7 +250,6 @@ impl VulkanCommandEncoder {
             uses,
             local_images,
             local_transient,
-            local_full_overwrites: SmallBuf::new(),
             local_queries,
             pending_post_pass_transitions,
             scratch: Some(scratch),
@@ -284,7 +281,7 @@ impl VulkanCommandEncoder {
     }
 
     /// Returns the active command buffer without flushing deferred transfer barriers; prefer `with_raw_vk_cmd`.
-    #[must_use] pub const fn raw_handle(&self) -> vk::CommandBuffer { self.active }
+    #[must_use] pub fn raw_handle(&self) -> vk::CommandBuffer { self.uses.mark_raw_vk_cmd(); self.active }
 
     pub(crate) fn record_query_reset(&mut self, qs: &super::query::VulkanQuerySet, range: core::ops::Range<u32>) {
         let slots = self.local_queries.entry(Arc::as_ptr(&qs.inner).addr()).or_insert_with(|| qs.snapshot_written());
@@ -478,19 +475,18 @@ impl VulkanCommandEncoder {
                 let (is_first, entry) = match self.local_images.entry((tex_key, mip, layer)) {
                     Entry::Occupied(e) => (false, e.into_mut()),
                     Entry::Vacant(e) => {
-                        if full_overwrite && !preserve_contents && !self.uses.has_raw_vk_cmd && target.layout != vk::ImageLayout::UNDEFINED && tex.inner.is_pending_init_hint() {
-                            self.local_full_overwrites.push(tex_key);
-                            (true, e.insert((tex.clone(), ImageAccessState::UNDEFINED, ImageAccessState::UNDEFINED, false)))
+                        if full_overwrite && !preserve_contents && !self.uses.has_raw_vk_cmd() && target.layout != vk::ImageLayout::UNDEFINED && tex.inner.is_pending_init_hint() {
+                            (true, e.insert((tex.clone(), ImageAccessState::UNDEFINED, ImageAccessState::UNDEFINED, false, true)))
                         } else {
                             let snap = tex.inner.snapshot_subresource(mip, layer);
                             // Defer `UNDEFINED -> target` transitions for content-preserving loads
                             // (`LoadOp::Load`) to submit-time fixup so a separately recorded command
                             // buffer cannot bake in `oldLayout = UNDEFINED` and discard a prior `Store`.
                             if preserve_contents && snap.layout == vk::ImageLayout::UNDEFINED {
-                                e.insert((tex.clone(), target, target, false));
+                                e.insert((tex.clone(), target, target, false, false));
                                 continue;
                             }
-                            (true, e.insert((tex.clone(), snap, snap, false)))
+                            (true, e.insert((tex.clone(), snap, snap, false, false)))
                         }
                     }
                 };
@@ -501,8 +497,9 @@ impl VulkanCommandEncoder {
                     continue;
                 }
                 let barrier = vk::ImageMemoryBarrier { src_access_mask: prev.access, dst_access_mask: target.access, old_layout: prev.layout, new_layout: target.layout, src_queue_family_index: vk::QUEUE_FAMILY_IGNORED, dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED, image: tex.raw(), subresource_range: vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1 }, ..Default::default() };
+                let src_stage = discard_transition_src_stage(is_first, prev);
                 // SAFETY: `self.active` is recording and `tex` is retained in `self.uses`.
-                unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, prev.stage, target.stage, vk::DependencyFlags::empty(), &[], &[], &[barrier]) };
+                unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, src_stage, target.stage, vk::DependencyFlags::empty(), &[], &[], &[barrier]) };
                 if is_first { entry.3 = true; }
                 entry.2 = target;
                 self.record_cmd(1);
@@ -543,6 +540,7 @@ impl VulkanCommandEncoder {
         image_barriers: &[vk::ImageMemoryBarrier],
     ) {
         self.flush_pending_transfer_barrier();
+        self.uses.mark_raw_vk_cmd();
         // SAFETY: caller guarantees handle validity and lifetime through submission completion.
         unsafe {
             self.shared.raw.cmd_pipeline_barrier(
@@ -739,18 +737,18 @@ impl VulkanCommandEncoder {
         let mut pool = self.pool.take();
         if let Some(p) = pool.as_mut() { p.submitted.push(self.active); }
         let mut uses = core::mem::take(&mut self.uses);
-        for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier)) in self.local_images.drain() {
+        let has_raw = uses.has_raw_vk_cmd();
+        for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier, local_full)) in self.local_images.drain() {
             let (required_aspects, final_valid_aspects) = match self.local_transient.remove(&(tex_key, mip, layer)) {
                 Some((req, valid)) => (req, Some(valid)),
                 None => (vk::ImageAspectFlags::empty(), None),
             };
-            let first_use_full_overwrite = !uses.has_raw_vk_cmd && self.local_full_overwrites.iter().any(|&k| k == tex_key);
+            let first_use_full_overwrite = !has_raw && local_full;
             uses.image_transitions.push(SubresourceTransition {
                 texture, mip, layer, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, required_aspects, final_valid_aspects,
             });
         }
         self.local_transient.clear();
-        self.local_full_overwrites.clear();
         let mut scratch = self.scratch.take();
         if let Some(s) = scratch.as_mut() {
             s.return_locals(core::mem::take(&mut self.local_images), core::mem::take(&mut self.local_transient), core::mem::take(&mut self.local_queries), core::mem::take(&mut self.pending_post_pass_transitions));
@@ -771,7 +769,6 @@ impl VulkanCommandEncoder {
         self.pass_binds.reset();
         self.pending_transfer.clear();
         self.local_transient.clear();
-        self.local_full_overwrites.clear();
         if let Some(mut pool) = self.pool.take() {
             if core::mem::replace(&mut self.recording, false) { end(&self.shared.raw, self.active).ok(); }
             pool.discarded.push(self.active);

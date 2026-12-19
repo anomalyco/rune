@@ -25,7 +25,7 @@ use super::device::{TextureMemoryKind, VulkanDeviceShared, VulkanTexture};
 use super::readback::VulkanBuffer;
 use super::copy_check::CopyTextureMeta;
 use super::sync::RetainedObject;
-use super::sync::pending_init::{is_full_texture_clear_range, is_full_texture_overwrite};
+use super::sync::pending_init::{is_full_texture_clear_range, is_full_texture_copy_overwrite};
 use super::{VulkanError, check_same_device, state_for_layout, validate_buffer_span};
 
 /// Live atomic resource counters reported via `Device::get_internal_counters`.
@@ -317,7 +317,7 @@ impl VulkanCommandEncoder {
                 state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
             );
             let full_dst = !Arc::ptr_eq(&src.inner, &dst.inner)
-                && is_full_texture_overwrite(CopyTextureMeta::from_texture(dst), dst_mip, dst_origin, extent, dst_aspect);
+                && is_full_texture_copy_overwrite(src.format(), src_aspect, CopyTextureMeta::from_texture(dst), dst_mip, dst_origin, extent, dst_aspect);
             self.transition_subresources_overwrite(
                 dst, dst_mip, 1, dst_base_layer, dst_layer_count,
                 state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL), full_dst,
@@ -608,7 +608,7 @@ impl VulkanCommandEncoder {
         f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
     ) -> R {
         self.flush_pending_transfer_barrier();
-        self.uses.has_raw_vk_cmd = true;
+        self.uses.mark_raw_vk_cmd();
         self.record_cmd(1);
         f(&self.shared.raw, self.active)
     }
