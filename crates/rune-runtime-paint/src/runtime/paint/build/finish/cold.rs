@@ -458,13 +458,39 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         if n.scroll.is_some()
             && let Some(st) = self.scroll.scrolls.get(&n.id)
         {
-            let (offset, lag) = self.stuck_offset_with_lag(i, p.rect.edges()[3]).unwrap_or((st.offset, 0.0));
-            let held = self.bottom_offset(i, p.rect.edges()[3]).is_some_and(|b| (offset - b).abs() < 0.5);
+            let vp_bot = p.rect.edges()[3];
+            let stuck = self.stuck_offset_with_lag(i, vp_bot);
+            let offset = stuck.map_or(st.offset, |(o, _)| o);
+            let held = self.bottom_offset(i, vp_bot).is_some_and(|b| (offset - b).abs() < 0.5);
             let exact_f64 = offset + f64::from(st.slack.height());
             let pinned = st.pinned();
             let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
+            // Measure remaining active `Scene` motion (`stuck_lag - rest_lag`) rather than raw
+            // `stuck_lag` so static 1/64-px snapping under fractional zoom cannot latch
+            // `rigid_gliding` at rest (`Scene::rest` returns `None` when settled).
+            let active_lag = if stuck.is_some() {
+                let d_top = self
+                    .scroll_content(i)
+                    .map(|c| self.tree.nodes[c].id)
+                    .and_then(|cid| {
+                        let cr = self.scene.rest(cid)?;
+                        let cp = self.scene.presented(cid)?;
+                        Some(f64::from(cp.rect.edges()[1] - cr.edges()[1]))
+                    })
+                    .unwrap_or(0.0);
+                let d_bot = self
+                    .scene
+                    .rest(n.id)
+                    .and_then(|vr| {
+                        Some(f64::from(self.scene.presented(n.id)?.rect.edges()[3] - vr.edges()[3]))
+                    })
+                    .unwrap_or(0.0);
+                d_top - d_bot
+            } else {
+                0.0
+            };
             // A held, slightly short stack can have a negative offset even at rest.
-            scroll_y = (Some(drawn), lag.abs() * f64::from(s) >= f64::from(pixel_snap::RIGID_EPS));
+            scroll_y = (Some(drawn), active_lag.abs() * f64::from(s) >= f64::from(pixel_snap::RIGID_EPS));
             let drawn32 = drawn as f32;
             let wide = drawn != f64::from(drawn32)
                 || drawn.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;

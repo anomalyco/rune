@@ -232,3 +232,195 @@ fn atlas_smoothing_wheel_ease_keeps_snapped_loop_step_checked_parity() {
         "expected FontSmoothing::On loop_step_checked hits across WheelEase (got {checked_hits})"
     );
 }
+#[test]
+fn fractional_zoom_stick_bottom_virtual_rows_hydration_and_wheel_notch_keep_parity() {
+    use crate::render::Instance;
+    use crate::runtime::gesture_dispatch::WheelStart;
+    use crate::{App, AppSpec, GrowthSpec, Mods};
+
+    const SIZE: (f32, f32) = (360.0, 420.0);
+    const DT: f64 = 1.0 / 60.0;
+    const CASES: [(f32, usize, bool); 5] = [
+        (14.0 / 13.0, 12, false),
+        (15.0 / 13.0, 12, true),
+        (17.0 / 13.0, 12, false),
+        (1.25, 12, false),
+        (15.0 / 13.0, 160, true),
+    ];
+
+    struct State {
+        zoom: f32,
+        count: usize,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        let chrome = Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 };
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(el().key("top-chrome").w_full().h(76.0).fill(chrome))
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(
+                        col()
+                            .key("vlist")
+                            .w_full()
+                            .gap(4.0)
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                s.count,
+                                32.0,
+                                |_: &State, i| format!("row-{i}").into(),
+                                |_: &State, i| {
+                                    col()
+                                        .w_full()
+                                        .min_h(32.0)
+                                        .padding(4.0)
+                                        .fill(Color { r: 0.18, g: 0.22, b: 0.28, a: 0.9 })
+                                        .child(
+                                            text(format!("Virtual row {i:03} fractional zoom"))
+                                                .wrap()
+                                                .w_full()
+                                                .font(TextStyle::new(13.0, 400.0))
+                                                .color(Color::WHITE),
+                                        )
+                                },
+                            ),
+                    ),
+            )
+            .child(el().key("bottom-chrome").w_full().h(48.0).fill(chrome))
+    }
+
+    let make_rt = |zoom: f32| {
+        let mut rt = App::new(AppSpec::without_init("paint-keep-fractional-zoom", SIZE, view))
+            .with_state(State { zoom, count: 0 })
+            .font_smoothing(FontSmoothing::WindfoilChromium)
+            .headless_runtime(SIZE, Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_wheel_glide(true);
+        rt.text.atlas.outlines.set_support(Support::Drawn);
+        rt
+    };
+
+    let assert_parity = |copied: &Runtime<State>, fresh: &Runtime<State>, label: &str| {
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copied.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "{label}: copied instances differ from fresh paint",
+        );
+        assert_eq!(copied.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
+        assert_eq!(copied.core().paint.drawn, fresh.core().paint.drawn, "{label}: drawn differ");
+    };
+
+    let scroll_y = |rt: &Runtime<State>| {
+        let id = rt.tree.nodes.iter().find(|n| n.named("vp")).unwrap().id;
+        rt.scroll.scrolls[&id].offset
+    };
+
+    let _default_env = ScopedScrollPixelSnap::set(None);
+    for (zoom, count, check_twin) in CASES {
+        let mut strict = make_rt(zoom);
+        strict.set_paint_keep_strict(true);
+        let mut twin = check_twin.then(|| {
+            let mut copied = make_rt(zoom);
+            copied.set_paint_keep_copies(true);
+            (copied, make_rt(zoom))
+        });
+        let (mut strict_max_kept, mut copied_max_kept) = (0usize, 0usize);
+        let mut step_all = |strict: &mut Runtime<State>,
+                            twin: &mut Option<(Runtime<State>, Runtime<State>)>,
+                            dt: f64| {
+            strict.frame(dt);
+            strict_max_kept = strict_max_kept.max(strict.paint_keep_last_kept());
+            if let Some((copied, fresh)) = twin.as_mut() {
+                copied.frame(dt);
+                copied_max_kept = copied_max_kept.max(copied.paint_keep_last_kept());
+                fresh.core_mut().paint.keep.or_insert().off_once = true;
+                fresh.frame(dt);
+            }
+        };
+
+        step_all(&mut strict, &mut twin, 0.0);
+        strict.pointer_move(120.0, 180.0);
+        if let Some((copied, fresh)) = twin.as_mut() {
+            copied.pointer_move(120.0, 180.0);
+            fresh.pointer_move(120.0, 180.0);
+        }
+        step_all(&mut strict, &mut twin, DT);
+
+        strict.update(|s, _| s.count = count);
+        if let Some((copied, fresh)) = twin.as_mut() {
+            copied.update(|s, _| s.count = count);
+            fresh.update(|s, _| s.count = count);
+        }
+        for step in 0..60 {
+            step_all(&mut strict, &mut twin, DT);
+            assert_eq!(strict.paint_keep_mismatches(), 0, "zoom={zoom} count={count} hydrate={step}");
+        }
+        for step in 0..60 {
+            let twin_anim = twin.as_ref().is_some_and(|(c, f)| c.animating || f.animating);
+            if !strict.animating && !twin_anim {
+                break;
+            }
+            step_all(&mut strict, &mut twin, DT);
+            assert_eq!(strict.paint_keep_mismatches(), 0, "zoom={zoom} count={count} settle={step}");
+        }
+        step_all(&mut strict, &mut twin, DT);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "zoom={zoom} count={count} rest");
+        if let Some((copied, fresh)) = twin.as_ref() {
+            assert_parity(copied, fresh, &format!("zoom={zoom} count={count} rest"));
+        }
+
+        let vp_idx = strict.tree.nodes.iter().position(|n| n.named("vp")).unwrap();
+        assert_eq!(
+            strict.paint.inh_cold_of(&strict.paint.inh_scratch[vp_idx]).rigid_gliding,
+            [false, false],
+            "zoom={zoom} count={count}: resting stick_bottom viewport must clear rigid_gliding",
+        );
+        let glyphs: Vec<_> =
+            strict.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+        assert!(!glyphs.is_empty(), "zoom={zoom} count={count}: expected glyphs at rest");
+        assert!(
+            glyphs.iter().all(|g| g.radii[3] == 0.0),
+            "zoom={zoom} count={count}: resting glyphs must return to Emit::Atlas",
+        );
+
+        for dy in [60.0_f32, -60.0] {
+            let before_y = scroll_y(&strict);
+            strict.core_mut().wheel_notch(120.0, 180.0, dy, Mods::default(), false, WheelStart::Unknown);
+            if let Some((copied, fresh)) = twin.as_mut() {
+                copied.core_mut().wheel_notch(120.0, 180.0, dy, Mods::default(), false, WheelStart::Unknown);
+                fresh.core_mut().wheel_notch(120.0, 180.0, dy, Mods::default(), false, WheelStart::Unknown);
+            }
+            step_all(&mut strict, &mut twin, 0.0);
+            assert_eq!(strict.paint_keep_mismatches(), 0, "zoom={zoom} count={count} dy={dy} dt=0");
+            if let Some((copied, fresh)) = twin.as_ref() {
+                assert_parity(copied, fresh, &format!("zoom={zoom} count={count} dy={dy} dt=0"));
+            }
+            for step in 1..=30 {
+                step_all(&mut strict, &mut twin, DT);
+                assert_eq!(strict.paint_keep_mismatches(), 0, "zoom={zoom} count={count} dy={dy} step={step}");
+                if let Some((copied, fresh)) = twin.as_ref() {
+                    assert_parity(copied, fresh, &format!("zoom={zoom} count={count} dy={dy} step={step}"));
+                }
+            }
+            let after_y = scroll_y(&strict);
+            let moved_expected = if dy > 0.0 { after_y < before_y - 1.0 } else { after_y > before_y + 1.0 };
+            assert!(
+                moved_expected,
+                "zoom={zoom} count={count} dy={dy}: wheel_notch must move scroll offset (before={before_y}, after={after_y})",
+            );
+        }
+        assert!(strict_max_kept > 0, "zoom={zoom} count={count}: expected PaintKeep hits");
+        if check_twin {
+            assert!(copied_max_kept > 0, "zoom={zoom} count={count}: expected PaintKeep copies");
+        }
+    }
+}

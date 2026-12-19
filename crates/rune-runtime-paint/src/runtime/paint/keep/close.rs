@@ -42,7 +42,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         if noted.has_marker {
             k.recs[i].set_has_marker(true);
         }
-        let mut ok = painted_ok && missed == k.node_missed && noted.inst_keep_ok;
+        let mut ok = painted_ok
+            && missed == k.node_missed
+            && noted.inst_keep_ok
+            && !(noted.has_outlines && self.text.is_landing_text(self.tree.nodes[i].id.0));
         match node_image {
             NodeImage::Held(held) if noted.img_insts == 1 => k.images.push(held),
             NodeImage::None if noted.img_insts == 0 => {}

@@ -262,6 +262,12 @@ impl RasterState {
         self.outline_gliding
     }
 
+    /// Whether `node` is on its one-frame `RasterPath::Landing` transition this frame.
+    #[inline]
+    pub fn is_landing_text(&self, node: u64) -> bool {
+        self.paths.is_landing(node)
+    }
+
     #[inline]
     pub fn set_outline_gliding(&mut self, enabled: bool) -> bool {
         if self.outline_gliding == enabled {
