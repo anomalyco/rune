@@ -48,6 +48,27 @@ pub(super) fn query_notifications_enabled() -> Option<bool> {
     }
 }
 
+pub(super) fn interruptions_allowed() -> Option<bool> {
+    let vm = resolve_vm()?;
+    // SAFETY: `vm` is live for the process lifetime.
+    unsafe {
+        with_env(vm, |env| {
+            if !crate::interruptions::supports_android_interruption_filter(api_level(env)) {
+                return None;
+            }
+            let ctx = promote_app_context(env)?;
+            let nm = notification_manager(env, &ctx)?;
+            let cls = env.get_object_class(&nm)?;
+            let method = env.get_method_id(&cls, c"getCurrentInterruptionFilter", c"()I")?;
+            // SAFETY: gated on API 23+; `method` is the zero-arg `I`-returning
+            // `NotificationManager.getCurrentInterruptionFilter()` resolved on `nm`'s class.
+            let filter = unsafe { env.call_int_method(&nm, method, &[]) }?;
+            crate::interruptions::from_android_interruption_filter(filter)
+        })
+        .flatten()
+    }
+}
+
 /// Opens the app's [`PREFS_NAME`] `SharedPreferences`.
 fn shared_prefs<'a>(env: Env<'a>, ctx: &LocalRef<'a>) -> Option<LocalRef<'a>> {
     let ctx_cls = env.get_object_class(ctx)?;

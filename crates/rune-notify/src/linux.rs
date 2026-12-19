@@ -25,6 +25,7 @@ use crate::{
 use rune_dbus::{Signature, Value, VarDict, WakeSender, wake_channel};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -41,6 +42,14 @@ struct RegisteredIdentity {
 /// Who posts, from `register`: the FDO server shows the name, passes any validated themed icon
 /// name or local icon path/URI as `app_icon`, and reads the desktop entry (`<id>.desktop`) hint.
 static IDENTITY: Mutex<Option<RegisteredIdentity>> = Mutex::new(None);
+
+/// Cached `org.freedesktop.Notifications.Inhibited` state (`0` = unknown, `1` = blocked,
+/// `2` = allowed), updated by the background D-Bus worker.
+static INTERRUPTIONS: AtomicU8 = AtomicU8::new(0);
+
+pub(super) fn publish_interruptions(state: Option<bool>) {
+    INTERRUPTIONS.store(crate::interruptions::encode_cached_state(state), Ordering::Release);
+}
 
 pub(crate) fn register(identity: &Identity) {
     let app_icon = resolve_fdo_app_icon(
@@ -115,6 +124,7 @@ struct WorkerGuard;
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
+        publish_interruptions(None);
         let (changed, waiters, next) = {
             let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
             s.commands = None;
@@ -156,6 +166,16 @@ fn ensure_started() -> Option<WakeSender<Command>> {
     };
     finish_status_update(BackendStatus::Unavailable, spawn_failed.0, spawn_failed.1);
     None
+}
+
+/// Returns the cached `!Inhibited` state of `org.freedesktop.Notifications` without blocking.
+/// Starts the background worker on first call and returns `None` until the initial probe succeeds,
+/// inside portal-only sandboxes, or when the daemon does not expose `Inhibited`.
+pub(crate) fn interruptions_allowed() -> Option<bool> {
+    if ensure_started().is_none() {
+        return None;
+    }
+    crate::interruptions::decode_cached_state(INTERRUPTIONS.load(Ordering::Acquire))
 }
 
 /// Starts the background D-Bus probe and `NameOwnerChanged` observer without blocking.

@@ -49,7 +49,10 @@ use rune_win32::Win32::System::Com::{
 use rune_win32::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
-use rune_win32::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
+use rune_win32::Win32::UI::Shell::{
+    QUERY_USER_NOTIFICATION_STATE, QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState,
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
+};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
     GetWindowLongW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
@@ -58,6 +61,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 };
 use rune_win32::core::{BOOL, PCWSTR, w};
 
+use super::interruptions;
 use super::windows_format::{self, ApartmentGuard, MtaDispatcher, MtaTask};
 use super::{Click, Identity, Permission};
 use com::{ActivatorFactory, NotificationSetting as Setting, NotificationUserInputData, parse_guid, pcwstr_to_string, wide_nul};
@@ -67,6 +71,7 @@ const _: () = assert!(HResult::from_win32(ERROR_NOT_FOUND).0 == windows_format::
 const _: () = assert!(RPC_E_CHANGED_MODE == windows_format::HRESULT_RPC_E_CHANGED_MODE);
 const _: () = assert!(S_OK == windows_format::HRESULT_S_OK);
 const _: () = assert!(S_FALSE == windows_format::HRESULT_S_FALSE);
+const _: () = assert!(QUNS_ACCEPTS_NOTIFICATIONS == interruptions::QUNS_ACCEPTS_NOTIFICATIONS);
 
 static APP_ID: Mutex<Option<String>> = Mutex::new(None);
 /// `Identity::activation`'s scheme, lowercased.
@@ -409,6 +414,14 @@ pub(super) fn open_settings() -> Result<(), super::OpenSettingsError> {
         )
     };
     super::settings::windows_shell_execute_result(result as usize)
+}
+
+pub(super) fn interruptions_allowed() -> Option<bool> {
+    let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+    // SAFETY: `state` is a valid, writable `QUERY_USER_NOTIFICATION_STATE` for the duration of
+    // the synchronous `SHQueryUserNotificationState` call.
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    interruptions::from_windows_notification_state(hr, state)
 }
 
 pub(super) fn app_focused() -> bool {
