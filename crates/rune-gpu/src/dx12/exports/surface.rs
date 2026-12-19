@@ -5,6 +5,7 @@ use core::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
 use rune_win32::Win32::Foundation::{HANDLE, RECT};
 use crate::win_com::{DXGI_FRAME_STATISTICS, ID3D12Fence, IDXGISwapChain3};
 
@@ -14,7 +15,7 @@ use crate::types::{
     TexelCopyTextureInfo,
 };
 
-use super::super::Dx12Error;
+use super::super::{Dx12CommandBuffer, Dx12Error};
 use super::super::device::Dx12Device;
 use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError, TryPresentError};
 use super::super::sync::{Dx12Queue, Dx12SyncState};
@@ -87,7 +88,8 @@ impl Queue {
     }
 
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
+        let cbs: SmallBuf<Dx12CommandBuffer, 4> =
+            command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
         match self.0.submit(cbs) {
             Ok(index) => index,
             Err(err) => {

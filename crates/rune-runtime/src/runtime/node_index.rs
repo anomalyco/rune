@@ -9,6 +9,7 @@ use super::{HashMap, Node, NodeId};
 #[doc(hidden)] pub const SCAN_ASPECT_FIT: u8 = 1 << 1;
 #[doc(hidden)] pub const SCAN_TRAILING: u8 = 1 << 2;
 #[doc(hidden)] pub const SCAN_AUTO_LINE_WIDGETS: u8 = 1 << 3;
+#[doc(hidden)] pub const SCAN_SECURE: u8 = 1 << 4;
 
 #[derive(Default)]
 #[doc(hidden)] pub struct NodeIndex {
@@ -136,6 +137,13 @@ impl NodeIndex {
     #[inline(always)]
     #[doc(hidden)] pub fn set_pending_scan_flags(&mut self, flags: u8) {
         self.pending_scan_flags = flags | SCAN_VALID;
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn mark_committed_secure(&mut self) {
+        if (self.committed_scan_flags & SCAN_VALID) != 0 {
+            self.committed_scan_flags |= SCAN_SECURE;
+        }
     }
 
     #[inline(always)]

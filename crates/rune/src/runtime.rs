@@ -3335,6 +3335,8 @@ pub mod panic_recovery {
     use std::fmt::{self, Write as _};
     #[allow(unused_imports)]
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    #[path = "panic_recovery/boundary_tests.rs"]
+    mod boundary_tests;
     #[path = "panic_recovery/teardown_tests.rs"]
     mod teardown_tests;
 }

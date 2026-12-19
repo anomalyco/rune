@@ -26,7 +26,9 @@ use crate::tok::TextStyle;
 
 use super::{Action, AppDriver, CommitWhy, Env, RuntimeCore, selectable};
 
+mod boundary;
 #[doc(hidden)] pub mod location;
+pub use boundary::panic_boundary;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use location::in_recovery_scope;
 #[doc(hidden)] pub use location::{
@@ -297,7 +299,7 @@ const _: () = assert!(std::mem::size_of::<RecoveryState>() <= 24);
 #[derive(Default)]
 #[doc(hidden)] pub struct PanicRecovery {
     #[doc(hidden)] pub state: RecoveryState,
-    pending_notify: Option<Box<PanicReport>>,
+    cold: Option<Box<boundary::PanicRecoveryCold>>,
     flags: u8,
 }
 
@@ -406,7 +408,7 @@ impl PanicRecovery {
         );
         let report = self.report().expect("Panicked state holds a report").clone();
         if effects.into_iter().any(|e| e == RecoveryEffect::NotifyApp) {
-            self.pending_notify = Some(Box::new(report.clone()));
+            self.push_pending_notify(report.clone());
         }
         report
     }
@@ -415,10 +417,6 @@ impl PanicRecovery {
     /// has elapsed.
     #[doc(hidden)] pub fn note_healthy_build(&mut self, now: f64) {
         let _ = step(&mut self.state, RecoveryEvent::HealthyBuild { now });
-    }
-
-    #[doc(hidden)] pub fn take_pending_notify(&mut self) -> Option<PanicReport> {
-        self.pending_notify.take().map(|r| *r)
     }
 }
 
@@ -559,6 +557,7 @@ impl RuntimeCore {
         let effects = step(&mut self.commit.panic.state, RecoveryEvent::Recover { now });
         for effect in effects {
             if effect == RecoveryEffect::Rebuild {
+                self.commit.panic.clear_boundaries();
                 self.commit.clear_memo();
                 self.commit.request_reveal_settle();
                 self.commit.dirty = true;
@@ -673,7 +672,7 @@ impl RuntimeCore {
         if self.commit.panic.take_pending_teardown() {
             self.teardown_on_caught_panic(app);
         }
-        if let Some(report) = self.commit.panic.take_pending_notify() {
+        for report in self.commit.panic.take_pending_notifies() {
             self.invoke_on_panic(app, &report);
         }
     }

@@ -982,7 +982,9 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
             .expect("flush").expect("batch");
         queue.write_buffer(&dst, 8, &[0xBBu8; 8]).expect("b");
     }
-    assert_eq!(queue.sync.upload_ring.staged_buffer_destinations().len(), 3);
+    let mut staged_count = 0usize;
+    queue.sync.upload_ring.try_for_each_staged_buffer_destination(|_| { staged_count += 1; Ok::<(), ()>(()) }).unwrap();
+    assert_eq!(staged_count, 3);
     assert!(tex.lazy_init.as_ref().expect("tex lazy").has_uninit());
     assert_eq!(tex.committed_subresource_state(0), D3D12_RESOURCE_STATE_COMMON);
     queue.sync.upload_ring.retire_up_to(u64::MAX);
@@ -995,5 +997,5 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
     assert_eq!((&out[0..8], &out[8..12], &out[12..16]), (&[0xAAu8; 8][..], &[0xBBu8; 4][..], &[0xCCu8; 4][..]));
     assert!(readback_buffer(&device, &tex_rb, LEN).iter().all(|&b| b == 0x5A));
     assert!(!tex.lazy_init.as_ref().expect("tex lazy").has_uninit());
-    assert!(queue.sync.upload_ring.staged_buffer_destinations().is_empty());
+    assert!(queue.sync.upload_ring.try_for_each_staged_buffer_destination(|_| Err(())).is_ok());
 }

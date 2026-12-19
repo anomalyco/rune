@@ -13,8 +13,8 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::plain_reuse::{
-    MAX_PLAIN_REUSE_CHILDREN, PlainContainerFrame, begin_plain_container_owned,
-    begin_plain_container_ref, is_plain_virtual_container, try_reuse_plain_same_slot,
+    PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref,
+    is_plain_container, is_plain_virtual_container, try_reuse_plain_same_slot,
 };
 
 const MAX_RETAINED_STACK_CAP: usize = 32;
@@ -474,8 +474,7 @@ fn enter_step<'e>(
                 && !el.cold.has_memo()
             {
                 let is_plain = el.cold.is_empty();
-                let is_container =
-                    el.text.is_none() && el.children.len() > MAX_PLAIN_REUSE_CHILDREN;
+                let is_container = is_plain_container(&el);
                 let is_virtual = !is_plain && is_container && is_plain_virtual_container(&el);
                 if (is_plain || is_virtual) && is_container {
                     match begin_plain_container_owned(el, at, is_virtual, side.plain_kids.len(), t)
@@ -516,7 +515,7 @@ fn enter_step<'e>(
                 && el.cold.is_empty()
                 && !el.cold.has_memo()
             {
-                if el.text.is_none() && el.children.len() > MAX_PLAIN_REUSE_CHILDREN {
+                if is_plain_container(el) {
                     if let Some(frame) = begin_plain_container_ref(el, at, side.plain_kids.len(), t)
                     {
                         return EnterStep::Push(FlattenFrame::PlainContainer(frame));

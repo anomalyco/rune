@@ -2,6 +2,8 @@
 
 use super::super::phases::LOAD_PATIENCE;
 use super::super::{Kind, Shared};
+#[cfg(feature = "web-video")]
+use super::custom::CustomCleanup;
 use super::drive;
 #[cfg(feature = "web-video")]
 use super::media_stream;
@@ -61,6 +63,8 @@ pub(super) enum WebSource<'a> {
     },
     #[cfg(feature = "web-video")]
     MediaStream(JsValue),
+    #[cfg(feature = "web-video")]
+    Custom,
 }
 
 pub(super) struct WebElement {
@@ -96,6 +100,14 @@ pub(super) struct WebElement {
     live_stream: Option<media_stream::LiveStreamBinding>,
     #[cfg(feature = "web-video")]
     live_ended: bool,
+    /// Whether this element is attached via `Player::web_custom` (so `Drop` clears both
+    /// `srcObject` and `src` after running any teardown callback).
+    #[cfg(feature = "web-video")]
+    is_custom: bool,
+    /// Optional teardown callback returned by `Player::web_custom`; extracted before dropping
+    /// inside `DomMediaHost` so it executes without holding player locks.
+    #[cfg(feature = "web-video")]
+    pub(super) custom_cleanup: Option<CustomCleanup>,
 }
 
 fn detach_media_listeners(
@@ -129,7 +141,10 @@ impl WebElement {
     ) -> Result<Self, String> {
         check_kind_supported(kind, cfg!(feature = "web-video"))?;
         #[cfg(feature = "web-video")]
-        let is_live_stream = matches!(source, WebSource::MediaStream(_));
+        let (is_live_stream, is_custom) = (
+            matches!(source, WebSource::MediaStream(_)),
+            matches!(source, WebSource::Custom),
+        );
         #[cfg(not(feature = "web-video"))]
         let is_live_stream = false;
         let document = web_sys::window()
@@ -273,6 +288,8 @@ impl WebElement {
                 live_stream = Some(media_stream::LiveStreamBinding::attach(shared, stream));
                 None
             }
+            #[cfg(feature = "web-video")]
+            WebSource::Custom => None,
         };
 
         // A stalled load may emit no more events, and audio has no surface to pull it.
@@ -322,6 +339,10 @@ impl WebElement {
             live_stream,
             #[cfg(feature = "web-video")]
             live_ended: false,
+            #[cfg(feature = "web-video")]
+            is_custom,
+            #[cfg(feature = "web-video")]
+            custom_cleanup: None,
         })
     }
 
@@ -475,14 +496,24 @@ impl Drop for WebElement {
         }
         let was_live = self.is_live_stream();
         #[cfg(feature = "web-video")]
+        let was_custom = self.is_custom;
+        #[cfg(feature = "web-video")]
         {
             self.live_stream = None;
         }
         self.media.pause().ok();
+        #[cfg(feature = "web-video")]
+        if let Some(cleanup) = self.custom_cleanup.take() {
+            cleanup();
+        }
         if was_live {
             #[cfg(feature = "web-video")]
             media_stream::clear_src_object(&self.media);
         } else {
+            #[cfg(feature = "web-video")]
+            if was_custom {
+                media_stream::clear_src_object(&self.media);
+            }
             self.media.remove_attribute("src").ok();
         }
         self.media.load();

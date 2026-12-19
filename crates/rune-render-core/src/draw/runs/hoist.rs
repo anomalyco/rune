@@ -16,6 +16,7 @@
 use std::ops::Range;
 
 use super::{RunKind, RunPipeline};
+use crate::upload::occlude::all_instance_floats_finite;
 use crate::{Instance, Kind, NO_CLIP, shader_consts};
 
 /// Maximum lookahead window (in emitted draw runs) inspected for disjoint same-pipeline hoisting.
@@ -204,16 +205,7 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
 #[inline]
 pub fn hoist_instance_bounds(inst: &Instance) -> Option<[f32; 4]> {
     let kind = inst.kind()?;
-    if !inst.rect.iter().all(|v| v.is_finite())
-        || inst.rect[2] < 0.0
-        || inst.rect[3] < 0.0
-        || !inst.radii.iter().all(|v| v.is_finite())
-        || !inst.fill.iter().all(|v| v.is_finite())
-        || !inst.border.iter().all(|v| v.is_finite())
-        || !inst.params.iter().all(|v| v.is_finite())
-        || !inst.uv.iter().all(|v| v.is_finite())
-        || !inst.clip.iter().all(|v| v.is_finite())
-    {
+    if !all_instance_floats_finite(inst) || inst.rect[2] < 0.0 || inst.rect[3] < 0.0 {
         return None;
     }
     match kind {

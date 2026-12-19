@@ -123,6 +123,26 @@ impl Player {
     pub fn web_media_stream(stream: wasm_bindgen::JsValue) -> Self {
         backend::create_media_stream(stream)
     }
+    /// On web (`wasm32`, with `web-video`), a video player backed by a detached `<video>` element
+    /// handed to `attach` before `src` is assigned (so callers can check `canPlayType` and attach
+    /// `hls.js` or a custom `MediaSource` while keeping Rune's GPU frame upload, transport
+    /// controls, Picture-in-Picture, and WebVTT captions).
+    ///
+    /// Typed as [`wasm_bindgen::JsValue`] (matching [`Player::js_element`]) so the API does not
+    /// pin a `web-sys` version. The element is created lazily once playback is enabled (when
+    /// drawn, preloaded, played, or read via [`Player::js_element`]) with
+    /// `crossOrigin = "anonymous"`, `preload = "metadata"`, and `playsinline` set, and `attach`
+    /// runs at most once with no player locks held (not called if dropped before creation).
+    ///
+    /// Return `Some(cleanup)` to run a teardown callback (such as `hls.destroy()`) when the last
+    /// handle and displaying element drop, or when the element fails or is replaced; return `None`
+    /// otherwise. Starts muted and paused; teardown clears both `srcObject` and `src`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn web_custom(
+        attach: impl FnOnce(wasm_bindgen::JsValue) -> Option<Box<dyn FnOnce()>> + 'static,
+    ) -> Self {
+        backend::create_custom(attach)
+    }
     /// A video-only player (no audio track opened or routed), permanently muted.
     ///
     /// Useful for silent previews, looping backgrounds, or video-only feeds where the backend

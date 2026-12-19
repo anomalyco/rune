@@ -304,3 +304,78 @@ fn paint_keep_miss_reasons_collect_only_when_frame_gate_is_active() {
     );
     assert_eq!(rt.core().last_frame_paint_passes(), 1);
 }
+
+#[test]
+fn paint_keep_miss_reason_discriminants_and_new_buckets() {
+    use crate::frame::stage::PaintKeepMissReason as R;
+    use crate::{Color, Live, col};
+
+    assert_eq!(R::COUNT, 19);
+    assert_eq!(R::ALL.len(), R::COUNT);
+    assert_eq!(R::FirstPaint as usize, 0);
+    assert_eq!(R::Other as usize, 14);
+    assert_eq!(R::LiveBinding as usize, 15);
+    assert_eq!(R::LiftedAncestor as usize, 16);
+    assert_eq!(R::NoPrevKey as usize, 17);
+    assert_eq!(R::KeepDisabled as usize, 18);
+    assert_eq!(R::LiveBinding.as_str(), "live_binding");
+    assert_eq!(R::LiftedAncestor.as_str(), "lifted_ancestor");
+    assert_eq!(R::NoPrevKey.as_str(), "no_prev_key");
+    assert_eq!(R::KeepDisabled.as_str(), "keep_disabled");
+    let mut names = std::collections::BTreeSet::new();
+    for (idx, reason) in R::ALL.iter().enumerate() {
+        assert_eq!(*reason as usize, idx, "ALL order mismatch for {reason:?}");
+        assert!(names.insert(reason.as_str()), "duplicate {}", reason.as_str());
+    }
+
+    struct State {
+        tick: u32,
+        fill: Live<Color>,
+    }
+
+    let gate = FrameGate::new(false);
+    let mut app = App::new(spec()).on_frame_observation_when(gate.clone(), |_| {});
+    let obs = new_host_observability(app.observability.take(), Some("pk-cls"));
+    let mut rt = Runtime::new(
+        State { tick: 0, fill: Live::new(Color::WHITE) },
+        |s, _| {
+            col()
+                .key("root")
+                .size(200.0, 200.0)
+                .child(el().key("live-box").size(20.0, 20.0).fill(Color::WHITE).live_fill(&s.fill))
+                .child(text("hi").key("live-text").live_text_color(&s.fill))
+                .child(
+                    col()
+                        .key("lifted-parent")
+                        .size(40.0, 20.0)
+                        .child(el().key("raised").size(10.0, 10.0).fill(Color::WHITE).raise()),
+                )
+                .child(
+                    col()
+                        .key("cache-box")
+                        .size(40.0, 20.0)
+                        .cache()
+                        .child(el().key("cached-leaf").size(20.0, 20.0).fill(Color::WHITE)),
+                )
+                .child(el().key("steady").size(20.0, 20.0).fill(Color::WHITE))
+                .child(text(format!("t{}", s.tick)).key("ticker"))
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+
+    gate.set_enabled(true);
+    rt.state.tick = 1;
+    rt.invalidate();
+    {
+        let _scope = obs.scope_stages(Some(1));
+        rt.frame(1.0 / 60.0);
+    }
+    let mr = rt.core().fast_path_paint_keep_snapshot().miss_reasons;
+    assert!(mr[R::LiveBinding as usize] >= 2, "expected live_binding >= 2, got {mr:?}");
+    assert!(mr[R::LiftedAncestor as usize] >= 2, "expected lifted_ancestor >= 2, got {mr:?}");
+    assert!(mr[R::KeepDisabled as usize] >= 1, "expected keep_disabled >= 1, got {mr:?}");
+    assert_eq!(mr[R::Other as usize], 0, "expected other == 0, got {mr:?}");
+}

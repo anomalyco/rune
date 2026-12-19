@@ -144,7 +144,9 @@ impl TxHandler {
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        Self(super::zst_cache::cached_press::<super::zst_cache::PressTx, S, _>(f, |f| -> PressFn {
+            Rc::new(move |s, tx| f(downcast::<S>(s), tx))
+        }))
     }
 
     /// Creates a `TxHandler` using a checked cast to `&mut S` ([`StateAccess::cast`]), silently
@@ -153,11 +155,16 @@ impl TxHandler {
     #[inline]
     pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, tx| {
-            if let Some(s) = s.cast::<S>() {
-                f(s, tx);
-            }
-        }))
+        Self(super::zst_cache::cached_press::<super::zst_cache::PressTryTx, S, _>(
+            f,
+            |f| -> PressFn {
+                Rc::new(move |s, tx| {
+                    if let Some(s) = s.cast::<S>() {
+                        f(s, tx);
+                    }
+                })
+            },
+        ))
     }
 
     impl_erased_handler_tail!("a" TxHandler: fn(tx: &mut Tx));

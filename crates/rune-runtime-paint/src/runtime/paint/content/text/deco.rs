@@ -146,9 +146,13 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
                 let icons_from = self.paint.pill_icons_scratch.len();
                 let images_from = self.paint.pill_images_scratch.len();
                 // Elided text draws its decorations and pills over the drawn string's offsets.
-                let pills_here = has_pills.then(|| piece.pills(&spec.cold.pills));
-                let drawn_pills = pills_here.as_deref().and_then(|ph| n.elided.map(|e| e.pills(ph)));
-                let pills = drawn_pills.as_deref().or(pills_here.as_deref()).unwrap_or(&[]);
+                let pills_here = if has_pills {
+                    piece.pills_into(&spec.cold.pills, &mut self.paint.piece_pills_scratch)
+                } else {
+                    &[]
+                };
+                let drawn_pills = (!pills_here.is_empty()).then_some(pills_here).and_then(|ph| n.elided.map(|e| e.pills(ph)));
+                let pills = drawn_pills.as_deref().unwrap_or(pills_here);
                 if !pills.is_empty() {
                     crate::text::pill_chips_with_images_in_lines(
                         layout, lines.clone(), pills, spec.style.size, s, d_origin, pill_bg,
@@ -157,10 +161,10 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
                     if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("span_background", None)); }
                 }
                 if has_span_boxes {
-                    let span_boxes_here = piece.span_boxes(&spec.cold.span_boxes);
-                    let drawn_boxes = n.elided.map(|e| e.span_boxes(&span_boxes_here));
+                    let span_boxes_here = piece.span_boxes_into(&spec.cold.span_boxes, &mut self.paint.piece_span_boxes_scratch);
+                    let drawn_boxes = (!span_boxes_here.is_empty()).then_some(span_boxes_here).and_then(|sb| n.elided.map(|e| e.span_boxes(sb)));
                     crate::text::span_box_decorations_in_lines(
-                        layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(&span_boxes_here),
+                        layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(span_boxes_here),
                         spec.style.size, s, d_origin, &mut self.paint.deco_scratch,
                     );
                     if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("span_background", None)); }
@@ -216,6 +220,8 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
                     }
                 }
             }
+            self.paint.piece_pills_scratch.clear();
+            self.paint.piece_span_boxes_scratch.clear();
         }
         if !spec.cold.highlights.is_empty() {
             let drawn = n.elided.map(|e| e.highlights(&spec.cold.highlights));

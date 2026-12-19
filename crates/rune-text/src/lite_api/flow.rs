@@ -141,12 +141,14 @@ impl<'a> Piece<'a> {
         }
     }
     pub fn pills<'s>(&self, pills: &'s [PillChip]) -> Cow<'s, [PillChip]> { Cow::Borrowed(pills) }
+    pub fn pills_into<'s>(&self, pills: &'s [PillChip], _scratch: &'s mut Vec<PillChip>) -> &'s [PillChip] { pills }
     pub fn strikes<'s>(&self, strikes: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> { Cow::Borrowed(strikes) }
     pub fn double_underlines<'s>(&self, underlines: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> { Cow::Borrowed(underlines) }
     pub fn double_strikes<'s>(&self, strikes: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> { Cow::Borrowed(strikes) }
     pub fn overlines<'s>(&self, overlines: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> { Cow::Borrowed(overlines) }
     pub fn text_decorations<'s>(&self, decorations: &'s [TextDecoration]) -> Cow<'s, [TextDecoration]> { Cow::Borrowed(decorations) }
     pub fn span_boxes<'s>(&self, span_boxes: &'s [SpanBoxRun]) -> Cow<'s, [SpanBoxRun]> { Cow::Borrowed(span_boxes) }
+    pub fn span_boxes_into<'s>(&self, span_boxes: &'s [SpanBoxRun], _scratch: &'s mut Vec<SpanBoxRun>) -> &'s [SpanBoxRun] { span_boxes }
     pub fn clip(&self, a: usize, b: usize) -> Option<(usize, usize)> {
         let lo = a.max(self.start);
         let hi = b.min(self.end);

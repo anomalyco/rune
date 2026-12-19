@@ -659,7 +659,7 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
     use rune_win32::Win32::Foundation::HWND;
 
     use super::super::device::Dx12Instance;
-    use super::super::sync::{PendingMapCallback, PendingWorkCallback};
+    use super::super::sync::{PendingMapCallback, PendingMapKind, PendingWorkCallback};
     use crate::types::{CompositeAlphaMode, InstanceFlags};
 
     const WS_POPUP: u32 = 0x8000_0000;
@@ -747,10 +747,10 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
     let map_cb = Arc::clone(&map_fired);
     device.sync.push_map_callback(PendingMapCallback {
         submission: serial,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             map_cb.store(true, Ordering::Release);
-        }),
+        })),
     });
 
     assert!(!work_fired.load(Ordering::Acquire));
@@ -764,7 +764,7 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
 
 #[test]
 fn dx12_exports_queue_submit_reports_errors_and_device_loss_to_error_hub() {
-    use super::super::sync::PendingMapCallback;
+    use super::super::sync::{PendingMapCallback, PendingMapKind};
     use crate::types::{BufferDescriptor, Error, SubmissionIndex};
 
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
@@ -852,11 +852,11 @@ fn dx12_exports_queue_submit_reports_errors_and_device_loss_to_error_hub() {
     let mf2 = Arc::clone(&map_failed);
     lost_dev.0.sync.push_map_callback(PendingMapCallback {
         submission: 1,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             if res.is_err() {
                 mf2.store(true, Ordering::Release);
             }
-        }),
+        })),
     });
 
     lost_dev.0.sync.removed.store(true, Ordering::Release);

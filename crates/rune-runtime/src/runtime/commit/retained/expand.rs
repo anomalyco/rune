@@ -168,6 +168,8 @@ impl Measurement<'_> {
             if let Some(policy) = region_reads.keyboard_shift {
                 child_cx.defaults.keyboard_shift = policy;
                 crate::memo::record_keyboard_shift(policy);
+            } else {
+                child_cx.defaults.keyboard_shift = cx_out.defaults.keyboard_shift;
             }
             child_cx.window_size_read.set(cx::WindowSizeRead::NONE);
             child_cx.window_focused_read.set(false);

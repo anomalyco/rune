@@ -178,6 +178,15 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().recover_panic();
     }
 
+    /// Clears a tripped [`panic_boundary`](crate::panic_boundary) keyed `key` on this window so
+    /// the next frame retries building its subtree (same as [`Tx::recover_panic_at`]).
+    ///
+    /// Has no effect when no boundary keyed `key` is currently latched.
+    #[inline(always)]
+    pub fn recover_panic_at(&mut self, key: &str) {
+        self.core_mut().recover_panic_boundary(key);
+    }
+
     /// Custom element shaders emitted for the current frame's `instances`.
     #[inline(always)]
     #[doc(hidden)] pub fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
