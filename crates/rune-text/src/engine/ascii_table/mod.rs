@@ -647,7 +647,6 @@ fn build_inner(
         Some(gr) => Some(audit::resolve_gpos_active(gr, &active_tags, language.is_some())?),
         None => None,
     };
-    let gpos_active_slice: &[u16] = gpos_resolved.as_ref().map_or(&[], |r| r.active.as_slice());
     let gpos_has_alt_rvrn = gpos_resolved.as_ref().is_some_and(|r| r.has_alt_rvrn);
     let can_cache_probe = metrics_direct
         && !gpos_has_alt_rvrn
