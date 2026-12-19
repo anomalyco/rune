@@ -155,6 +155,9 @@ impl RuntimeCore {
         merge(&mut self.frame.pending, one);
         let dirty_changed = changed && !live_only && !retained_only;
         self.commit.dirty |= dirty_changed;
+        if changed && !live_only {
+            self.commit.note_state_mutated();
+        }
         if (dirty_changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }

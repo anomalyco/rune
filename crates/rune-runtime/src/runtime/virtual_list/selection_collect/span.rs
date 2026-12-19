@@ -15,8 +15,13 @@ enum FoundEnd {
 impl RuntimeCore {
     /// Hydrates any unhydrated virtual list (including nested lists) whose logical row range
     /// intersects the active selection span, then reseals the between-hash.
+    ///
+    /// Deferred while app state has an uncommitted change so the retained `RowSource` does not
+    /// populate `v.keys` or reseal `between` from newer state before `Measurement::window`
+    /// reconciles `virtual_rows_version` and `keys_gen`; the post-commit `selection_changes` pass
+    /// hydrates once the commit finishes.
     #[doc(hidden)] pub fn hydrate_selection_crossed_prefixes(&mut self, app: &dyn ViewDriver) {
-        if !self.has_unhydrated_virtual_prefix() {
+        if !self.has_unhydrated_virtual_prefix() || self.prefix_hydration_state_untrusted() {
             return;
         }
         let Some(h) = self.selection_holder_end() else { return };

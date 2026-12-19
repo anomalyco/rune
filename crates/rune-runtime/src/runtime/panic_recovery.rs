@@ -767,6 +767,7 @@ impl RuntimeCore {
             Some(changed) => {
                 if changed {
                     *ran = true;
+                    self.commit.note_state_mutated();
                     if !one.stays_local() { *ran_shared = true; }
                     *why |= CommitWhy::POLL;
                     self.commit.watch.meter.poll();
@@ -776,6 +777,7 @@ impl RuntimeCore {
             None => {
                 // Poll panicked: drop `one` and commit the fallback UI this frame.
                 *ran = true;
+                self.commit.note_state_mutated();
                 *ran_shared = true;
                 *why |= CommitWhy::DIRTY;
             }

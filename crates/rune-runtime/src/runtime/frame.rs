@@ -110,6 +110,13 @@ impl RuntimeCore {
             || self.commit.retained.has_pending_live()
     }
 
+    /// Whether app state may differ from the last committed virtual-list snapshot.
+    #[inline]
+    #[doc(hidden)] pub fn prefix_hydration_state_untrusted(&self) -> bool {
+        self.commit.dirty || self.commit.state_dirty || self.scroll_tell_pending()
+            || self.commit.is_settling() || self.commit.retained.has_pending_live()
+    }
+
     /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` so
     /// an armed `PoseOnly` scrollport can pre-verify and route in-certificate `Tx::scroll_to_y`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -565,6 +572,7 @@ impl RuntimeCore {
         let clock = self.clock;
         if self.poll_playground(app, clock, &mut one) {
             *ran = true;
+            self.commit.note_state_mutated();
             if !one.stays_local() {
                 *ran_shared = true;
             }

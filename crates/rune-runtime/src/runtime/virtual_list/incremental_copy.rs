@@ -228,6 +228,7 @@ pub struct SelectionCopyJob {
     max_unbuilt_rows: usize,
     max_bytes: usize,
     mode: JobMode,
+    last_validated_update_gen: u32,
     flags: u8,
 }
 
@@ -294,12 +295,14 @@ impl RuntimeCore {
                 max_unbuilt_rows: MAX_VIRTUAL_COPY_ROWS,
                 max_bytes: MAX_VIRTUAL_COPY_BYTES,
                 mode: JobMode::HostVirtual(Box::new(st)),
+                last_validated_update_gen: self.commit.update_gen,
                 flags: 0,
             });
         }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;
+        let update_gen = self.commit.update_gen;
         let make = |first_id, last_id, doc_copy_revision: Option<u64>, mode| {
             let (doc_copy_revision, flags) = match doc_copy_revision {
                 Some(rev) => (rev, SelectionCopyJob::FLAG_HAS_DOC_COPY_REV),
@@ -312,6 +315,7 @@ impl RuntimeCore {
                 max_unbuilt_rows: MAX_VIRTUAL_COPY_ROWS,
                 max_bytes: MAX_VIRTUAL_COPY_BYTES,
                 mode,
+                last_validated_update_gen: update_gen,
                 flags,
             }
         };
@@ -457,21 +461,23 @@ impl RuntimeCore {
         // Check virtual keys and document-copy revision first so a mutation followed by
         // `prune_text_selection()` still reports `VirtualKeysChanged` instead of `SelectionCleared`.
         let expected_doc_rev = job.doc_copy_revision();
+        let expected_update_gen = job.last_validated_update_gen;
         match &mut job.mode {
             JobMode::VirtualSpan(st) => {
-                if let Err(why) = self.validate_virtual_span_keys(st, expected_doc_rev) {
+                if let Err(why) = self.validate_virtual_span_keys(st, expected_doc_rev, expected_update_gen) {
                     job.mode = JobMode::Done;
                     return SelectionCopyStep::Invalidated(why);
                 }
             }
             JobMode::MultiVirtualSpan(st) => {
-                if let Err(why) = self.validate_multi_span_keys(st, expected_doc_rev) {
+                if let Err(why) = self.validate_multi_span_keys(st, expected_doc_rev, expected_update_gen) {
                     job.mode = JobMode::Done;
                     return SelectionCopyStep::Invalidated(why);
                 }
             }
             JobMode::Immediate | JobMode::HostVirtual(_) | JobMode::Done => {}
         }
+        job.last_validated_update_gen = self.commit.update_gen;
         let (h, f, first_end, first_byte, last_end, last_byte) = match self.validate_job_endpoints(job) {
             Ok(ends) => ends,
             Err(why) => {

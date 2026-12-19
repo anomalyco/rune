@@ -549,6 +549,7 @@ impl RuntimeCore {
                 let res = match burst_res {
                     Ok((res, last_kind)) => {
                         text_kind = last_kind;
+                        if res.ran { self.commit.note_state_mutated(); }
                         res
                     }
                     Err(action) => self.run_action(app, action, press_activation, mods_snapshot, tx),
