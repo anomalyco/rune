@@ -33,7 +33,7 @@ use emit::{MirrorState, build_delta_batch, build_full_batch};
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
-pub use fast::{last_announce_only, last_prebuild_deferred};
+pub use fast::{last_announce_only, last_prebuild_deferred, last_range_value_only};
 
 #[doc(hidden)]
 pub use crate::runtime::semantic::hooks::BoundsMode;
@@ -228,7 +228,8 @@ pub fn prepare_batch(
     #[cfg(any(test, feature = "test-helpers"))]
     fast::reset_fast_stats();
 
-    let full_walk = matches!(outcome, fast::FastOutcome::FullOrIncremental);
+    let mut full_walk = matches!(outcome, fast::FastOutcome::FullOrIncremental);
+    let is_range_only = matches!(outcome, fast::FastOutcome::RangeValueOnly);
     let prepared = match outcome {
         fast::FastOutcome::ScrolledOnly => {
             #[cfg(any(test, feature = "test-helpers"))]
@@ -244,6 +245,25 @@ pub fn prepare_batch(
         fast::FastOutcome::AnnounceOnly { deferred_geom } => {
             fast::prepare_announce_only(host, stamp, deferred_geom, on_revision)?
         }
+        fast::FastOutcome::RangeValueOnly => {
+            match fast::try_prepare_range_value_only(host, &stamp, on_revision) {
+                fast::RangeOutcome::Emitted(batch) => batch,
+                fast::RangeOutcome::NoChange => {
+                    host.clear_dirty_range_nodes();
+                    host.clear_a11y_commit_why();
+                    let view = host.view();
+                    if let Some(tree) = view.a11y() {
+                        tree.last_observed_geom
+                            .set(Some(tree.observed_geom_stored(view)));
+                    }
+                    return None;
+                }
+                fast::RangeOutcome::Fallback => {
+                    full_walk = true;
+                    prepare_full_or_incremental(host, stamp, bounds_mode, on_revision)?
+                }
+            }
+        }
         fast::FastOutcome::FullOrIncremental => {
             prepare_full_or_incremental(host, stamp, bounds_mode, on_revision)?
         }
@@ -252,11 +272,14 @@ pub fn prepare_batch(
         | fast::FastOutcome::UpdateStampOnly => unreachable!(),
     };
 
+    if full_walk || is_range_only {
+        host.clear_dirty_range_nodes();
+    }
     host.clear_a11y_commit_why();
     {
         let view = host.view();
         if let Some(tree) = view.a11y() {
-            let obs = if full_walk {
+            let obs = if full_walk || is_range_only {
                 tree.observed_geom_stored(view)
             } else {
                 paced_geom

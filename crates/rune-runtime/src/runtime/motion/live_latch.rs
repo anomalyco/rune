@@ -93,15 +93,88 @@ impl LiveWake {
     }
 }
 
+/// Maximum distinct `Property::RangeValue` nodes tracked inline for the `O(dirty)` accessibility
+/// fast path before falling back to a full or incremental walk.
+#[doc(hidden)] pub const MAX_DIRTY_RANGE_NODES: usize = 16;
+
+/// Order-independent modular tag for one node's `Range::value`, shared between `latch_live` and
+/// accessibility stamp hashing so `RangeValue`-only updates stay `O(1)`.
+#[inline]
+#[doc(hidden)] pub const fn range_value_tag(id: u64, value: f64) -> u64 {
+    let h = ((id ^ 0xA076_1D64_78BD_642F).rotate_left(5) ^ value.to_bits())
+        .wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^ (h >> 32)
+}
+
 /// A window's live wake: the state above and the shared [`crate::live::Wake`] publishers notify.
 #[doc(hidden)] pub struct LiveLane {
     #[doc(hidden)] pub wake: Arc<crate::live::Wake>,
     #[doc(hidden)] pub state: LiveWake,
+    dirty_ranges: [NodeId; MAX_DIRTY_RANGE_NODES],
+    dirty_range_len: u8,
+    dirty_range_overflow: bool,
+    range_hash_delta: u64,
 }
 
 impl LiveLane {
     #[doc(hidden)] pub fn new(waker: Waker) -> Self {
-        Self { wake: crate::live::Wake::new(waker), state: LiveWake::Idle }
+        Self {
+            wake: crate::live::Wake::new(waker),
+            state: LiveWake::Idle,
+            dirty_ranges: [NodeId(0); MAX_DIRTY_RANGE_NODES],
+            dirty_range_len: 0,
+            dirty_range_overflow: false,
+            range_hash_delta: 0,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn record_range_change(
+        &mut self,
+        id: NodeId,
+        old_value: f64,
+        new_value: f64,
+        in_scene: bool,
+        a11y_active: bool,
+    ) {
+        self.range_hash_delta = self
+            .range_hash_delta
+            .wrapping_sub(range_value_tag(id.0, old_value))
+            .wrapping_add(range_value_tag(id.0, new_value));
+        if !in_scene || !a11y_active || self.dirty_range_overflow {
+            return;
+        }
+        let len = self.dirty_range_len as usize;
+        if self.dirty_ranges[..len].contains(&id) {
+            return;
+        }
+        if len < MAX_DIRTY_RANGE_NODES {
+            self.dirty_ranges[len] = id;
+            self.dirty_range_len = (len + 1) as u8;
+        } else {
+            self.dirty_range_overflow = true;
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn dirty_ranges(&self) -> &[NodeId] {
+        &self.dirty_ranges[..self.dirty_range_len as usize]
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn dirty_range_overflow(&self) -> bool {
+        self.dirty_range_overflow
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn range_hash_delta(&self) -> u64 {
+        self.range_hash_delta
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn clear_dirty_ranges(&mut self) {
+        self.dirty_range_len = 0;
+        self.dirty_range_overflow = false;
     }
 
     /// The shared wake, for a source to subscribe to and a video to notify.
@@ -380,6 +453,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn latch_live_with_lead(&mut self, pending: bool, delay_lead: f64) -> bool {
         let lists = self.node_lists();
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending, delay_lead.max(0.0))
+        let a11y_active = self.host.a11y_slot().is_some();
+        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending, delay_lead.max(0.0), a11y_active)
     }
 }

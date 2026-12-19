@@ -98,6 +98,7 @@ pub use crate::runtime::semantic::hooks::A11yWalkStats;
     prev_modal_active: bool,
     prev_has_exiting: bool,
     prev_has_non_contiguous: bool,
+    scrolled_since_walk: bool,
     prev_focused: Option<NodeIx>,
     input_watch: Vec<(usize, u64)>,
     help_cut_watch: Vec<(u32, Option<NodeIx>)>,
@@ -137,6 +138,12 @@ impl WalkCache {
         {
             return false;
         }
+        self.inputs_and_help_clean(view) && (allow_dirty_live_geom || self.live_geom_clean(view))
+    }
+
+    #[inline]
+    fn inputs_and_help_clean(&self, view: SemanticView<'_>) -> bool {
+        let nodes = view.nodes();
         self.input_watch.iter().all(|&(i, prev)| {
             nodes
                 .get(i)
@@ -145,7 +152,86 @@ impl WalkCache {
             view.node_help_text(i as usize)
                 .and_then(|s| NodeIx::from_usize(s.len()))
                 == prev_len
-        }) && (allow_dirty_live_geom || self.live_geom_clean(view))
+        })
+    }
+
+    /// Whether the cached walk's non-range inputs match `view` so an `O(dirty)` `RangeValueOnly`
+    /// update can inspect individual cached leaf slots without walking the tree.
+    pub(super) fn allows_range_value_only(
+        &self,
+        view: SemanticView<'_>,
+        stamp: &super::Stamp,
+    ) -> bool {
+        !self.prev.nodes.is_empty()
+            && self.prev.nodes.len() == view.nodes().len()
+            && self.prev_commits == stamp.commits
+            && self.prev_nodes_gen == stamp.nodes_gen
+            && self.prev_live_layout_gen == stamp.live_layout
+            && self.prev_text_fill_gen == view.text_fill_gen()
+            && self.prev_drawn_gen == view.drawn_gen()
+            && self.scale_bits == view.scale().to_bits()
+            && self.web_focus == view.web_focus()
+            && self.prev.expand_static_text_runs == stamp.expand_static_text_runs
+            && !self.prev_has_exiting
+            && !self.prev_has_non_contiguous
+            && self.prev_caret_sel_hash == stamp.caret_sel
+            && self.inputs_and_help_clean(view)
+    }
+
+    /// Returns the cached `(slot_idx, slot, parent_role, content_print)` for an emitted childless
+    /// element `i` matching `id` with no relations, virtual list metadata, or stale scroll shift.
+    #[inline]
+    pub(super) fn range_leaf_slot(
+        &self,
+        i: usize,
+        id: NodeId,
+    ) -> Option<(usize, super::Slot, rune_a11y::Role, u64)> {
+        let rec = *self.prev.nodes.get(i)?;
+        const BLOCK: u16 = F_HAS_RELATION
+            | F_HAD_TAIL_CHILD
+            | F_VIRTUAL_LIST
+            | F_VIRTUAL_ROW
+            | F_SUBTREE_GONE
+            | F_CARET_BROWSE;
+        if rec.id != id
+            || (rec.flags & F_EMITTED) == 0
+            || (rec.flags & BLOCK) != 0
+            || rec.end as usize != i + 1
+            || rec.slots.1 != rec.slots.0.checked_add(1)?
+        {
+            return None;
+        }
+        let slot_idx = rec.slots.0 as usize;
+        let slot = *self.prev.slots.get(slot_idx)?;
+        if slot.element != Some(i) || slot.id != super::element_id(id) {
+            return None;
+        }
+        if self.scrolled_since_walk
+            && (slot.walk.flags.has(super::WalkFlags::SCROLLED)
+                || slot.walk.flags.has(super::WalkFlags::IN_STICKY)
+                || slot.walk.clip.is_some())
+        {
+            return None;
+        }
+        let parent_role = self.prev.slots.get(slot.walk.slot)?.role;
+        Some((slot_idx, slot, parent_role, rec.sub_content))
+    }
+
+    #[inline]
+    pub(super) fn note_range_slot_print(&mut self, slot_idx: usize, print: u64) {
+        if let Some(slot) = self.prev.slots.get_mut(slot_idx) {
+            slot.print = print;
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_range_value_only(&mut self, live_text_gen: u64) {
+        self.prev_live_text_gen = live_text_gen;
+    }
+
+    #[inline]
+    pub(super) fn note_scrolled(&mut self) {
+        self.scrolled_since_walk = true;
     }
 
     #[inline]
