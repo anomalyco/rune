@@ -373,7 +373,7 @@ fn dx12_warp_present_skips_second_submit_when_pretransitioned_and_falls_back_oth
     assert_eq!(queue.submit([]), SubmissionIndex::new(9));
 
     drop((dst, surface, window));
-    assert_eq!(rune_core::task::block_on(val_scope.pop()).map(|e| e.to_string()), None);
     assert_eq!(rune_core::task::block_on(int_scope.pop()).map(|e| e.to_string()), None);
+    assert_eq!(rune_core::task::block_on(val_scope.pop()).map(|e| e.to_string()), None);
     assert_eq!(device.error_gen(), err_before);
 }
