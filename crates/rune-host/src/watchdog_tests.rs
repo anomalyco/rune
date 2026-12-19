@@ -162,8 +162,12 @@ fn armed_stall_fires_once_before_unblock_then_resumed_on_unblock() {
     drop(phase);
     drop(win);
 
+    assert!(
+        wait_for_len(&events, 2, Duration::from_secs(2)),
+        "expected UiResumed after unblock"
+    );
     let list = events.0.lock();
-    assert_eq!(list.len(), 2, "expected UiResumed immediately on unblock: {list:?}");
+    assert_eq!(list.len(), 2, "expected exactly UiStalled then UiResumed: {list:?}");
     let resumed = &list[1];
     assert_eq!(resumed.subsystem(), DiagnosticSubsystem::Runtime);
     assert_eq!(resumed.severity(), DiagnosticSeverity::Degraded);
@@ -191,7 +195,10 @@ fn consecutive_stall_episodes_all_report_after_resume() {
         );
         drop(phase);
         drop(win);
-        assert_eq!(events.0.lock().len(), episode * 2 + 2);
+        assert!(
+            wait_for_len(&events, episode * 2 + 2, Duration::from_secs(2)),
+            "episode {episode} did not emit UiResumed"
+        );
     }
 
     let list = events.0.lock();
@@ -279,4 +286,213 @@ fn drop_shuts_down_promptly_while_waiting_on_long_threshold() {
     assert_eq!(rt_watchdog::active_gen(), 0);
     drop(turn);
     assert!(events.0.lock().is_empty());
+}
+
+#[derive(Default)]
+struct CallbackGate {
+    entered: bool,
+    release: bool,
+    finished: bool,
+}
+
+fn wait_for_gate(
+    gate: &(Mutex<CallbackGate>, Condvar),
+    pred: impl Fn(&CallbackGate) -> bool,
+    limit: Duration,
+) -> bool {
+    let (lock, cv) = gate;
+    let start = rune_core::time::now();
+    let mut state = lock.lock();
+    while !pred(&state) {
+        let Some(remaining) = limit.checked_sub(start.elapsed()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (guard, _) = cv.wait_timeout(state, remaining);
+        state = guard;
+    }
+    true
+}
+
+fn parse_resumed_ms(message: &str) -> u128 {
+    let after = message
+        .split_once("resumed after ")
+        .expect("resumed message contains duration")
+        .1;
+    let digits = after
+        .split_once(" ms")
+        .expect("resumed message contains ms unit")
+        .0;
+    digits.parse::<u128>().expect("valid resumed duration ms")
+}
+
+#[test]
+fn disarm_does_not_block_on_slow_callback_and_preserves_order_and_duration() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    let gate = Arc::new((Mutex::new(CallbackGate::default()), Condvar::new()));
+    let events = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+    let gate_cb = Arc::clone(&gate);
+    let events_cb = Arc::clone(&events);
+    let _tap = tap_diagnostics(move |diag| {
+        if diag.subsystem() != DiagnosticSubsystem::Runtime {
+            return;
+        }
+        if diag.code() == DiagnosticCode::UiStalled {
+            {
+                let mut state = gate_cb.0.lock();
+                state.entered = true;
+                gate_cb.1.notify_all();
+            }
+            let _released = wait_for_gate(&gate_cb, |s| s.release, Duration::from_secs(10));
+            events_cb.0.lock().push(diag.clone());
+            events_cb.1.notify_all();
+            let mut state = gate_cb.0.lock();
+            state.finished = true;
+            gate_cb.1.notify_all();
+        } else if diag.code() == DiagnosticCode::UiResumed {
+            events_cb.0.lock().push(diag.clone());
+            events_cb.1.notify_all();
+        }
+    });
+
+    let wd = StallWatchdog::start(Duration::from_millis(20)).expect("watchdog starts");
+    let turn_start = rune_core::time::now();
+    let win = enter_window("main");
+    let phase = rt_watchdog::enter_phase(UiPhase::Handler);
+    assert!(
+        wait_for_gate(&gate, |s| s.entered, Duration::from_secs(2)),
+        "watchdog did not enter UiStalled callback"
+    );
+
+    // Dropping the turn while `UiStalled` is blocked must enqueue `UiResumed` and return without
+    // waiting for the callback (preventing UI <-> callback deadlock).
+    drop(phase);
+    drop(win);
+    let turn_elapsed = turn_start.elapsed();
+    assert!(!gate.0.lock().finished, "disarm must return before blocked UiStalled callback exits");
+
+    // Hold the callback open past resume so an un-captured timestamp would inflate `UiResumed`.
+    std::thread::sleep(Duration::from_millis(250));
+    {
+        let mut state = gate.0.lock();
+        state.release = true;
+        gate.1.notify_all();
+    }
+
+    assert!(
+        wait_for_len(&events, 2, Duration::from_secs(2)),
+        "expected UiStalled followed by UiResumed once callback released"
+    );
+    let list = events.0.lock();
+    assert_eq!(list.len(), 2, "unexpected diagnostics: {list:?}");
+    assert_eq!(list[0].code(), DiagnosticCode::UiStalled);
+    assert_eq!(list[1].code(), DiagnosticCode::UiResumed);
+    let resumed_ms = parse_resumed_ms(list[1].message());
+    assert!(
+        resumed_ms <= turn_elapsed.as_millis() + 50,
+        "UiResumed duration ({resumed_ms} ms) was inflated past turn duration ({} ms): {}",
+        turn_elapsed.as_millis(),
+        list[1].message(),
+    );
+    drop(list);
+    drop(wd);
+}
+
+#[test]
+fn drop_detaches_without_deadlocking_when_callback_blocks() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    let gate = Arc::new((Mutex::new(CallbackGate::default()), Condvar::new()));
+    let gate_cb = Arc::clone(&gate);
+    let _tap = tap_diagnostics(move |diag| {
+        if diag.subsystem() == DiagnosticSubsystem::Runtime
+            && diag.code() == DiagnosticCode::UiStalled
+        {
+            {
+                let mut state = gate_cb.0.lock();
+                state.entered = true;
+                gate_cb.1.notify_all();
+            }
+            let _released = wait_for_gate(&gate_cb, |s| s.release, Duration::from_secs(10));
+            let mut state = gate_cb.0.lock();
+            state.finished = true;
+            gate_cb.1.notify_all();
+        }
+    });
+
+    let wd = StallWatchdog::start(Duration::from_millis(15)).expect("watchdog starts");
+    let turn = enter_turn();
+    assert!(
+        wait_for_gate(&gate, |s| s.entered, Duration::from_secs(2)),
+        "watchdog did not enter UiStalled callback"
+    );
+
+    let started_drop = rune_core::time::now();
+    drop(wd);
+    let drop_elapsed = started_drop.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_secs(3),
+        "Drop must detach after bounded timeout instead of deadlocking ({drop_elapsed:?})"
+    );
+    assert!(!gate.0.lock().finished, "Drop returned only after callback exited");
+    assert_eq!(rt_watchdog::active_gen(), 0);
+
+    {
+        let mut state = gate.0.lock();
+        state.release = true;
+        gate.1.notify_all();
+    }
+    assert!(
+        wait_for_gate(&gate, |s| s.finished, Duration::from_secs(2)),
+        "detached callback did not finish after release"
+    );
+    drop(turn);
+}
+
+#[test]
+fn stale_guards_and_detach_do_not_erase_new_generation_turn() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    let wd1 = StallWatchdog::start(Duration::from_secs(60)).expect("first watchdog starts");
+    let gen1 = rt_watchdog::active_gen();
+    assert_ne!(gen1, 0);
+    let stale_win = enter_window("old-win");
+    let stale_nested = enter_turn();
+    let stale_phase = rt_watchdog::enter_phase(UiPhase::Paint);
+    let (stale_seq, _) = rt_watchdog::unpack(rt_watchdog::read_packed_acquire());
+    drop(wd1);
+    assert_eq!(rt_watchdog::active_gen(), 0);
+    assert_eq!(rt_watchdog::unpack(rt_watchdog::read_packed_acquire()).1, UiPhase::Idle);
+
+    let wd2 = StallWatchdog::start(Duration::from_secs(60)).expect("second watchdog starts");
+    let gen2 = rt_watchdog::active_gen();
+    assert_ne!(gen2, 0);
+    assert_ne!(gen1, gen2);
+    let active_win = enter_window("new-win");
+    let active_phase = rt_watchdog::enter_phase(UiPhase::Layout);
+    let active_packed = rt_watchdog::read_packed_acquire();
+    let active_start = rt_watchdog::read_start_ns();
+    let (active_seq, _) = rt_watchdog::unpack(active_packed);
+
+    drop(stale_phase);
+    drop(stale_nested);
+    drop(stale_win);
+    rt_watchdog::detach_generation(gen1);
+    rt_watchdog::disarm_turn(gen1, stale_seq);
+    rt_watchdog::disarm_turn(gen2, active_seq.wrapping_add(1));
+
+    assert_eq!(rt_watchdog::active_gen(), gen2);
+    assert_eq!(rt_watchdog::read_packed_acquire(), active_packed);
+    assert_eq!(rt_watchdog::read_start_ns(), active_start);
+    assert_eq!(rt_watchdog::snapshot_window().as_deref(), Some("new-win"));
+
+    // Confirm nested turn depth for `gen2` was untouched by `stale_nested` and mismatched `seq`.
+    let inner = enter_turn();
+    drop(inner);
+    assert_eq!(rt_watchdog::read_packed_acquire(), active_packed);
+
+    drop(active_phase);
+    drop(active_win);
+    assert_eq!(rt_watchdog::unpack(rt_watchdog::read_packed_acquire()).1, UiPhase::Idle);
+    drop(wd2);
 }

@@ -145,10 +145,20 @@ pub fn commit_budget_ms() -> Option<f64> {
     }
 }
 
+/// Bit 0 of `WATCH_GEN` marks an exclusive in-flight update to the shared turn/window slots.
+/// Active generation IDs are always even and non-zero (`2, 4, 6, ...`); `TRANSITION_GEN` (`1`)
+/// marks an attach or detach resetting shared state before publishing a generation or `0`.
+#[cfg(not(target_arch = "wasm32"))]
+const BUSY_BIT: u64 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const TRANSITION_GEN: u64 = BUSY_BIT;
+
 #[cfg(not(target_arch = "wasm32"))]
 static WATCH_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_arch = "wasm32"))]
-static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_GEN: AtomicU64 = AtomicU64::new(2);
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(target_arch = "wasm32"))]
 static PACKED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,8 +172,92 @@ static WINDOW: Mutex<Option<String>> = Mutex::new(None);
 thread_local! {
     static THREAD_GEN: Cell<u64> = const { Cell::new(0) };
     static TURN_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static LAST_SEQ: Cell<u64> = const { Cell::new(0) };
     static LAST_WINDOW: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Atomically transitions `WATCH_GEN` from `gen_id` to `target`, spinning briefly only if an
+/// in-flight update on the same `gen_id` currently holds `BUSY_BIT`. Returns `false` if `gen_id`
+/// is invalid, transitioning, or has already been replaced by another generation.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn claim_generation(gen_id: u64, target: u64) -> bool {
+    if gen_id == 0 || (gen_id & BUSY_BIT) != 0 {
+        return false;
+    }
+    let busy = gen_id | BUSY_BIT;
+    let mut spins = 0u32;
+    loop {
+        match WATCH_GEN.compare_exchange_weak(gen_id, target, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(cur) if cur == gen_id || cur == busy => {
+                spins = spins.wrapping_add(1);
+                if spins <= 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Pins `gen_id` with `BUSY_BIT` so `detach_generation` cannot release the slot or admit a new
+/// watchdog generation while a guard is updating `PACKED`, `START_NS`, `HAS_WINDOW`, or `WINDOW`.
+#[cfg(not(target_arch = "wasm32"))]
+struct SlotGuard(u64);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SlotGuard {
+    #[inline]
+    fn try_lock(gen_id: u64) -> Option<Self> {
+        claim_generation(gen_id, gen_id | BUSY_BIT).then_some(Self(gen_id))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SlotGuard {
+    #[inline]
+    fn drop(&mut self) {
+        WATCH_GEN.store(self.0, Ordering::Release);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_shared_state() {
+    PACKED.store(0, Ordering::SeqCst);
+    START_NS.store(0, Ordering::Relaxed);
+    HAS_WINDOW.store(false, Ordering::Release);
+    *WINDOW.lock() = None;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn next_turn_seq() -> u64 {
+    loop {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed) & SEQ_MASK;
+        if seq != 0 {
+            return seq;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decrement_turn_depth_for(gen_id: u64) {
+    let _updated = THREAD_GEN
+        .try_with(|tgen| {
+            if tgen.get() == gen_id {
+                let _d = TURN_DEPTH
+                    .try_with(|cell| {
+                        let depth = cell.get();
+                        if depth > 0 {
+                            cell.set(depth - 1);
+                        }
+                    })
+                    .is_ok();
+            }
+        })
+        .is_ok();
 }
 
 /// Packs `(seq, phase)` into the atomic watchdog word.
@@ -195,12 +289,23 @@ pub fn now_ns() -> u64 {
     epoch().elapsed().as_nanos().min((u64::MAX - 1) as u128) as u64 + 1
 }
 
-/// Returns the active watchdog generation ID, or `0` when no watchdog is running.
+/// Returns the active watchdog generation ID, or `0` when no watchdog is running (or while an
+/// attach/detach is in progress).
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 #[doc(hidden)]
 pub fn active_gen() -> u64 {
-    WATCH_GEN.load(Ordering::Relaxed)
+    WATCH_GEN.load(Ordering::Relaxed) & !BUSY_BIT
+}
+
+/// Returns `true` while `gen_id` is still the active watchdog generation (ignoring `BUSY_BIT`).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+#[doc(hidden)]
+pub fn is_generation_active(gen_id: u64) -> bool {
+    gen_id != 0
+        && (gen_id & BUSY_BIT) == 0
+        && (WATCH_GEN.load(Ordering::Acquire) & !BUSY_BIT) == gen_id
 }
 
 /// Returns `true` when the calling thread owns generation `gen_id`.
@@ -208,45 +313,39 @@ pub fn active_gen() -> u64 {
 #[inline(always)]
 #[doc(hidden)]
 pub fn is_watched_thread(gen_id: u64) -> bool {
-    gen_id != 0 && THREAD_GEN.get() == gen_id
+    gen_id != 0 && (gen_id & BUSY_BIT) == 0 && THREAD_GEN.get() == gen_id
 }
 
 /// Claims the global atomic slot for the calling (UI) thread. Returns `None` if a watchdog is
-/// already active.
+/// already active or transitioning.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn attach_current_thread() -> Option<u64> {
-    let mut gen_id = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    let mut gen_id = NEXT_GEN.fetch_add(2, Ordering::Relaxed);
     if gen_id == 0 {
-        gen_id = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+        gen_id = NEXT_GEN.fetch_add(2, Ordering::Relaxed);
     }
-    WATCH_GEN
-        .compare_exchange(0, gen_id, Ordering::AcqRel, Ordering::Acquire)
-        .ok()?;
     let _ = epoch();
-    PACKED.store(0, Ordering::SeqCst);
-    START_NS.store(0, Ordering::Relaxed);
-    HAS_WINDOW.store(false, Ordering::Release);
-    *WINDOW.lock() = None;
+    WATCH_GEN
+        .compare_exchange(0, TRANSITION_GEN, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    clear_shared_state();
     THREAD_GEN.set(gen_id);
     TURN_DEPTH.set(0);
-    LAST_SEQ.set(0);
     LAST_WINDOW.with_borrow_mut(|slot| *slot = None);
+    WATCH_GEN.store(gen_id, Ordering::SeqCst);
     Some(gen_id)
 }
 
-/// Releases the global atomic slot if `gen_id` is still active.
+/// Clears shared state and releases the global atomic slot if `gen_id` is still active.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn detach_generation(gen_id: u64) {
-    if WATCH_GEN
-        .compare_exchange(gen_id, 0, Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok()
-    {
-        PACKED.store(0, Ordering::SeqCst);
-        START_NS.store(0, Ordering::Relaxed);
-        HAS_WINDOW.store(false, Ordering::Release);
-        *WINDOW.lock() = None;
+    // Transition `gen_id -> TRANSITION_GEN` first so in-flight writers for `gen_id` drain and no
+    // new watchdog can attach until all shared state is cleared and `0` is published.
+    if claim_generation(gen_id, TRANSITION_GEN) {
+        clear_shared_state();
+        WATCH_GEN.store(0, Ordering::SeqCst);
     }
     let _cleared = THREAD_GEN
         .try_with(|cell| {
@@ -280,48 +379,68 @@ pub fn arm_turn(gen_id: u64) -> ArmOutcome {
         return ArmOutcome::Unwatched;
     }
     let depth = TURN_DEPTH.get();
-    TURN_DEPTH.set(depth + 1);
     if depth > 0 {
+        if !is_generation_active(gen_id) {
+            return ArmOutcome::Unwatched;
+        }
+        TURN_DEPTH.set(depth + 1);
         return ArmOutcome::Nested;
     }
-    let next = (LAST_SEQ.get().wrapping_add(1)) & SEQ_MASK;
-    let seq = if next == 0 { 1 } else { next };
-    LAST_SEQ.set(seq);
-    START_NS.store(now_ns(), Ordering::Relaxed);
+    let start_ns = now_ns();
+    let Some(_slot) = SlotGuard::try_lock(gen_id) else {
+        return ArmOutcome::Unwatched;
+    };
+    let seq = next_turn_seq();
+    TURN_DEPTH.set(1);
+    START_NS.store(start_ns, Ordering::Relaxed);
     HAS_WINDOW.store(false, Ordering::Release);
     PACKED.store(pack(seq, UiPhase::Turn), Ordering::SeqCst);
     ArmOutcome::Armed(seq)
 }
 
-/// Leaves a nested turn without disarming the outermost turn.
+/// Leaves a nested turn belonging to `gen_id` without disarming the outermost turn.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-pub fn leave_nested_turn() {
-    let _updated = TURN_DEPTH
-        .try_with(|cell| {
-            let depth = cell.get();
-            if depth > 0 {
-                cell.set(depth - 1);
-            }
-        })
-        .is_ok();
+pub fn leave_nested_turn(gen_id: u64) {
+    if gen_id == 0 {
+        return;
+    }
+    decrement_turn_depth_for(gen_id);
 }
 
-/// Disarms the outermost turn on the watched UI thread.
+/// Disarms the outermost turn `(gen_id, seq)` if `gen_id` is still active and `PACKED` still holds
+/// `seq`, so stale turn guards cannot erase a newly attached watchdog's active turn.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-pub fn disarm_turn() {
-    let _updated = TURN_DEPTH
-        .try_with(|cell| {
-            let depth = cell.get();
-            if depth > 0 {
-                cell.set(depth - 1);
+pub fn disarm_turn(gen_id: u64, seq: u64) {
+    if gen_id == 0 {
+        return;
+    }
+    let Some(slot) = SlotGuard::try_lock(gen_id) else {
+        decrement_turn_depth_for(gen_id);
+        return;
+    };
+    let mut cleared = false;
+    let mut cur = PACKED.load(Ordering::Acquire);
+    loop {
+        let (cur_seq, phase) = unpack(cur);
+        if phase == UiPhase::Idle || cur_seq != seq {
+            break;
+        }
+        match PACKED.compare_exchange_weak(cur, 0, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(_) => {
+                START_NS.store(0, Ordering::Relaxed);
+                HAS_WINDOW.store(false, Ordering::Release);
+                cleared = true;
+                break;
             }
-        })
-        .is_ok();
-    PACKED.store(0, Ordering::SeqCst);
-    START_NS.store(0, Ordering::Relaxed);
-    HAS_WINDOW.store(false, Ordering::Release);
+            Err(next) => cur = next,
+        }
+    }
+    drop(slot);
+    if cleared {
+        decrement_turn_depth_for(gen_id);
+    }
 }
 
 /// Reads the packed `(seq, phase)` word with `SeqCst` ordering.
@@ -389,10 +508,22 @@ fn sync_window_str(key: &str) {
 #[must_use]
 #[doc(hidden)]
 pub struct WindowGuard {
-    active: bool,
+    gen_id: u64,
     prev_had: bool,
     prev_key: Option<String>,
     _not_send: PhantomData<*const ()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WindowGuard {
+    const fn inactive() -> Self {
+        Self {
+            gen_id: 0,
+            prev_had: false,
+            prev_key: None,
+            _not_send: PhantomData,
+        }
+    }
 }
 
 /// Publishes `key` as the active window key for the current turn without locking in steady state.
@@ -400,13 +531,11 @@ pub struct WindowGuard {
 #[doc(hidden)]
 pub fn push_window(gen_id: u64, key: &str) -> WindowGuard {
     if !is_watched_thread(gen_id) || key.is_empty() {
-        return WindowGuard {
-            active: false,
-            prev_had: false,
-            prev_key: None,
-            _not_send: PhantomData,
-        };
+        return WindowGuard::inactive();
     }
+    let Some(_slot) = SlotGuard::try_lock(gen_id) else {
+        return WindowGuard::inactive();
+    };
     let prev_had = HAS_WINDOW.load(Ordering::Relaxed);
     let prev_key = if prev_had {
         LAST_WINDOW.with_borrow(|cached| {
@@ -421,7 +550,7 @@ pub fn push_window(gen_id: u64, key: &str) -> WindowGuard {
     sync_window_str(key);
     HAS_WINDOW.store(true, Ordering::Release);
     WindowGuard {
-        active: true,
+        gen_id,
         prev_had,
         prev_key,
         _not_send: PhantomData,
@@ -432,9 +561,12 @@ pub fn push_window(gen_id: u64, key: &str) -> WindowGuard {
 impl Drop for WindowGuard {
     #[inline]
     fn drop(&mut self) {
-        if !self.active {
+        if self.gen_id == 0 {
             return;
         }
+        let Some(_slot) = SlotGuard::try_lock(self.gen_id) else {
+            return;
+        };
         if let Some(prev) = self.prev_key.as_deref() {
             sync_window_str(prev);
         }
@@ -447,9 +579,9 @@ impl Drop for WindowGuard {
 #[doc(hidden)]
 pub struct PhaseGuard {
     #[cfg(not(target_arch = "wasm32"))]
-    prev: u8,
+    gen_id: u64,
     #[cfg(not(target_arch = "wasm32"))]
-    active: bool,
+    prev: u8,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -458,9 +590,9 @@ impl PhaseGuard {
     const fn inactive() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            prev: 0,
+            gen_id: 0,
             #[cfg(not(target_arch = "wasm32"))]
-            active: false,
+            prev: 0,
             _not_send: PhantomData,
         }
     }
@@ -472,7 +604,7 @@ impl PhaseGuard {
 pub fn enter_phase(phase: UiPhase) -> PhaseGuard {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let gen_id = WATCH_GEN.load(Ordering::Relaxed);
+        let gen_id = active_gen();
         if gen_id == 0 {
             return PhaseGuard::inactive();
         }
@@ -502,6 +634,9 @@ fn enter_phase_slow(gen_id: u64, phase: UiPhase) -> PhaseGuard {
     if !is_watched_thread(gen_id) {
         return PhaseGuard::inactive();
     }
+    let Some(_slot) = SlotGuard::try_lock(gen_id) else {
+        return PhaseGuard::inactive();
+    };
     let cur = PACKED.load(Ordering::Relaxed);
     let prev = (cur & PHASE_MASK) as u8;
     if prev == UiPhase::Idle as u8 || prev == phase as u8 {
@@ -510,8 +645,8 @@ fn enter_phase_slow(gen_id: u64, phase: UiPhase) -> PhaseGuard {
     let seq = cur >> PHASE_SHIFT;
     PACKED.store(pack(seq, phase), Ordering::Release);
     PhaseGuard {
+        gen_id,
         prev,
-        active: true,
         _not_send: PhantomData,
     }
 }
@@ -519,7 +654,10 @@ fn enter_phase_slow(gen_id: u64, phase: UiPhase) -> PhaseGuard {
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
-fn exit_phase_slow(prev: u8) {
+fn exit_phase_slow(gen_id: u64, prev: u8) {
+    let Some(_slot) = SlotGuard::try_lock(gen_id) else {
+        return;
+    };
     let cur = PACKED.load(Ordering::Relaxed);
     if (cur & PHASE_MASK) as u8 == UiPhase::Idle as u8 {
         return;
@@ -532,8 +670,8 @@ fn exit_phase_slow(prev: u8) {
 impl Drop for PhaseGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.active {
-            exit_phase_slow(self.prev);
+        if self.gen_id != 0 {
+            exit_phase_slow(self.gen_id, self.prev);
         }
     }
 }
