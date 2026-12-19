@@ -322,9 +322,23 @@ impl RuntimeCore {
             &mut self.scene,
             self.reduced_motion,
         );
+        let nodes_gen = self.tree.nodes_gen();
+        let nodes_len = self.tree.nodes.len();
+        let present_len = self.commit.memo.present_len.min(nodes_len);
+        let gen_before = self.scene.presence_gen();
+        let scratch = &self.commit.apply_scratch;
+        // Relocated portals keep their old Scene parent until remove_now cascades.
+        let prefix_present = !self.tree.has_portal
+            && (scratch.prefix_present_scene_gen == Some((nodes_gen, gen_before))
+                || (scratch.last_apply_scene_gen == Some(gen_before)
+                    && scratch.prev_summary.matches(nodes_gen, present_len, nodes_len, self.tree.nodes.as_ptr() as usize)));
         self.end_unseen_exits();
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());
+        if prefix_present {
+            self.commit.apply_scratch.prefix_present_scene_gen =
+                Some((nodes_gen, self.scene.presence_gen()));
+        }
         let mut animating = out_animating;
         // Tracks that only wait for a delayed start (`El::enter_delay`, `El::exit_delay`, a delayed `Anim`)
         // draw nothing new until it: sleep, and wake for it after the build.

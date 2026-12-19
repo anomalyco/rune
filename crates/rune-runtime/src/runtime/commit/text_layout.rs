@@ -228,12 +228,9 @@ impl Node {
     taffy: &LayoutEngine,
     text: &mut TextSystem,
     reused: &[memo_reuse::ReusedSpan],
-    released_layouts: &mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
+    released_layouts: &mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
 ) {
-    if released_layouts.len() != old.len() {
-        released_layouts.clear();
-        released_layouts.resize(old.len(), None);
-    }
+    released_layouts.clear();
     let mut sorted_buf: Vec<(usize, usize, bool)> = Vec::new();
     let ordered = reused.windows(2).all(|w| w[0].old_start <= w[1].old_start);
     if !ordered {
@@ -282,10 +279,10 @@ impl Node {
             Some(TextLayout::Single(ref l)) => {
                 let id = text.layout_id(l).and_then(std::num::NonZeroU64::new);
                 let addr = std::ptr::from_ref(&**l).addr();
-                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single { id, addr }));
+                released_layouts.push((idx, o.id, apply_scratch::ReleasedLayoutId::Single { id, addr }));
             }
             Some(TextLayout::Paragraphs(ref p)) if !p.waiting() => {
-                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));
+                released_layouts.push((idx, o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));
             }
             _ => {}
         }

@@ -280,9 +280,14 @@ fn is_line_widget_parent(n: &Node) -> bool {
     reused: &[memo_reuse::ReusedSpan],
     spans_scratch: &mut Vec<(usize, usize)>,
     node_index: &NodeIndex,
-    released_layouts: &[Option<(NodeId, apply_scratch::ReleasedLayoutId)>],
+    released_layouts: &[(usize, NodeId, apply_scratch::ReleasedLayoutId)],
     text: &TextSystem,
 ) {
+    debug_assert!(
+        released_layouts.windows(2).all(|w| w[0].0 < w[1].0),
+        "released_layouts must be strictly sorted by old node index",
+    );
+    let mut rel_cursor = 0usize;
     memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, false, spans_scratch, |oi| {
         let old = &old_nodes[oi];
         if old.is_moved_stub() {
@@ -312,12 +317,13 @@ fn is_line_widget_parent(n: &Node) -> bool {
         if old_lw != new_lw {
             return;
         }
+        while rel_cursor < released_layouts.len() && released_layouts[rel_cursor].0 < oi {
+            rel_cursor += 1;
+        }
         let released = released_layouts
-            .get(oi)
-            .copied()
-            .flatten()
-            .filter(|&(id, _)| id == old.id)
-            .map(|(_, lid)| lid);
+            .get(rel_cursor)
+            .filter(|&&(idx, id, _)| idx == oi && id == old.id)
+            .map(|&(_, _, lid)| lid);
         if same_node(old, &nodes[ni], released, text) {
             nodes[ni].epoch = old.epoch;
             nodes[ni].clear_repainted();
