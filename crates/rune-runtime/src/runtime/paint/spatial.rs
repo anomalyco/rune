@@ -413,7 +413,9 @@ impl SpatialTree {
         let len = self.entries.len().min(MAX_SPATIAL_NODES);
         if len <= 1 { return false; }
         self.prepare_flatten(len, vp);
+        let mut saved = [([0.0f32; 2], [0.0f32; 4]); MAX_SPATIAL_NODES];
         for sid in 1..len {
+            saved[sid] = (self.nodes[sid].offset, self.nodes[sid].clip);
             self.flatten_one(sid, scale);
             let vw = self.scratch[sid].vis_win;
             if vw[2] > vw[0] && vw[3] > vw[1] {
@@ -421,6 +423,9 @@ impl SpatialTree {
                 if vw[0] - off[0] < pop[0] || vw[1] - off[1] < pop[1]
                     || vw[2] - off[0] > pop[2] || vw[3] - off[1] > pop[3]
                 {
+                    for k in 1..=sid {
+                        (self.nodes[k].offset, self.nodes[k].clip) = saved[k];
+                    }
                     self.pure_scroll_stamp = None;
                     return false;
                 }

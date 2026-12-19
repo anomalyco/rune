@@ -430,8 +430,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         } else {
             try_commit_spatial_rigid_scroll(self, len, s, vp, &next_offsets, (&next_fade_sids, &next_fades, next_fade_len))
         };
-        // On failure, `build.rs:48` immediately calls `begin_pass(false, ...)` and discards the
-        // mutated `offset_pt`/`rigid_corr_px`/`fade`/`nodes` while `prev_scopes` keys stay untouched.
+        // On failure, `flatten_within_populated` restores prior `nodes[1..].(offset, clip)` so
+        // `build.rs:48`'s `begin_pass(false, ...)` snapshots accurate `prev_scopes` geometry.
         if !committed { return false; }
         if let Some((ime_sid, prev_off)) = ime_prev
             && s.is_finite() && s > 0.0
