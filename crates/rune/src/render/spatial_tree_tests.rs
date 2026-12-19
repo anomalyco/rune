@@ -12,7 +12,7 @@ use rune_runtime::runtime::scroll::nudge::HAND_HOLD;
 use rune_paint::MAX_SPATIAL_NODES;
 
 use super::cpu_boot::{self, Scene, Target};
-use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Shadow, col, el, row};
+use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Shadow, col, el, row};
 
 const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
 
@@ -667,7 +667,7 @@ fn hover_held_pure_scroll_hits_and_restores_on_expiry() {
 fn sticky_in_virtual_row_with_stuck_shadow_uses_spatial_node() {
     const SHADOW: Shadow = Shadow { x: 0.0, y: 4.0, blur: 6.0, spread: 0.0, color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.6 }, inset: false };
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        let list = col().key("list").w_full().virtual_overscan(2.0, 0.25).virtual_rows(
+        let list = col().key("list").w_full().growth(GrowthSpec::default()).virtual_overscan(2.0, 0.25).virtual_rows(
             12, 40.0, |_: &(), i| format!("row-{i}").into(),
             |_: &(), i| {
                 if i == 1 {
@@ -685,7 +685,7 @@ fn sticky_in_virtual_row_with_stuck_shadow_uses_spatial_node() {
         with_spatial_nodes_enabled(enabled, || {
             let mut rt = Runtime::new((), v, (160.0, 120.0), Env::new(true, 1.0));
             rt.frame(0.0);
-            for _ in 0..8 { rt.frame(1.0 / 60.0); }
+            for _ in 0..24 { rt.frame(1.0 / 60.0); if rt.wake_deadline().is_none() { break; } }
             rt
         })
     }
@@ -714,7 +714,7 @@ fn sticky_in_virtual_row_with_stuck_shadow_uses_spatial_node() {
 
     // Direct virtual-section sticky headers (`virtual_sticky_headers`) still fail closed.
     fn section_view(_: &(), _: &mut Cx<()>) -> El {
-        let list = col().key("list").w_full().virtual_sticky_headers([0, 6]).virtual_rows(
+        let list = col().key("list").w_full().growth(GrowthSpec::default()).virtual_sticky_headers([0, 6]).virtual_rows(
             12, 24.0, |_: &(), i| format!("r{i}").into(),
             |_: &(), i| {
                 let r = el().size(160.0, 24.0).shrink_by(0.0).fill(palette(i));
