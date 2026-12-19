@@ -527,9 +527,16 @@ fn build_inner(
 
     let gpos = Gpos::from_font(&font).ok()?;
     let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos_ref) = gpos.as_ref() {
+        // Without a valid `HVAR`, `rune-font` writes unrounded `gvar` phantom-point `f32`
+        // advances (matching `TableView::has_gvar_outlines`), which the singleton probe rounds.
+        let unrounded_gvar_adv = has_nonzero_coords
+            && font.table_record(tags::GVAR).is_some()
+            && font.table_record(tags::GLYF).is_some()
+            && font.table_record(tags::LOCA).is_some()
+            && !font.hvar().is_ok_and(|t| t.is_some());
         let var = audit::GposVar {
             has_nonzero_coords,
-            ivs: item_var_store.filter(|_| has_nonzero_coords),
+            ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
             coords,
         };
         audit::audit_gpos(

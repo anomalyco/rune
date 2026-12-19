@@ -672,12 +672,14 @@ pub(super) fn audit_gpos(
         if skips { st.any_skip_non_marks = true; }
         match lookup.subtables().ok()? {
             PositionSubtables::Single(subs) if var.has_nonzero_coords => {
+                let check_adv = var.ivs.is_some() && st.pair_advances.is_some();
+                let need = if check_adv { ValueFormat::X_ADVANCE.bits() | ValueFormat::X_ADVANCE_DEVICE.bits() } else { ValueFormat::X_ADVANCE_DEVICE.bits() };
                 for sub in subs.iter() {
                     let sub = sub.ok()?;
-                    if !sub.value_format().intersects(ValueFormat::X_ADVANCE_DEVICE) { continue; }
+                    if (sub.value_format().bits() & need) == 0 { continue; }
                     for (s, &g) in slot_gid.iter().enumerate() {
                         let b = slot_to_byte(s);
-                        if has_byte(st.eligible, b) && sub.get(g).ok()?.is_some_and(|v| v.x_advance_device != 0) { var_single_mask |= 1_u128 << b; }
+                        if has_byte(st.eligible, b) && sub.get(g).ok()?.is_some_and(|v| v.x_advance_device != 0 || (check_adv && v.x_advance != 0)) { var_single_mask |= 1_u128 << b; }
                     }
                 }
             }
@@ -706,7 +708,7 @@ pub(super) fn audit_gpos(
             PositionSubtables::ChainContextual(subs) => { for sub in subs.iter() { audit_chained(&sub.ok()?, &sets, skips, &mut audit_nested, st)?; } }
         }
     }
-    // Fractional SinglePos variation deltas are rounded in the singleton probe; evict if also paired.
+    // Evict paired bytes whose probe-rounded or post-pair SinglePos advance could skew f32 rounding.
     st.eligible &= !(var_single_mask & pair_first_mask);
     st.gpos_active = active;
     Some((dflt.has_optional_kern, has_any_kern))

@@ -112,8 +112,8 @@ fn base_ascii_tables(include_fvar: bool) -> Vec<(Tag, Vec<u8>)> {
     tables
 }
 
-/// 1-axis `GDEF` v1.3 table with a single region `[0, 1, 1]` and `i16` deltas in `ItemVariationData[0]`.
-fn build_gdef_ivs(deltas: &[i16]) -> Vec<u8> {
+/// 1-axis `GDEF` v1.3 table with a single region `[0, peak, peak]` and `i16` deltas in `ItemVariationData[0]`.
+fn build_gdef_ivs_peak(peak: i16, deltas: &[i16]) -> Vec<u8> {
     let mut ivs = Vec::new();
     pu16(&mut ivs, 1);
     pu32(&mut ivs, 12);
@@ -122,7 +122,7 @@ fn build_gdef_ivs(deltas: &[i16]) -> Vec<u8> {
     for v in [1_u16, 1] {
         pu16(&mut ivs, v);
     }
-    for v in [0_i16, 16384, 16384] {
+    for v in [0_i16, peak, peak] {
         pi16(&mut ivs, v);
     }
     for v in [deltas.len() as u16, 1, 1, 0] {
@@ -138,6 +138,28 @@ fn build_gdef_ivs(deltas: &[i16]) -> Vec<u8> {
     pu32(&mut gdef, 18);
     gdef.extend_from_slice(&ivs);
     gdef
+}
+
+fn build_gdef_ivs(deltas: &[i16]) -> Vec<u8> {
+    build_gdef_ivs_peak(16384, deltas)
+}
+
+fn build_empty_gvar_tables(num_glyphs: u16) -> [(Tag, Vec<u8>); 3] {
+    let offsets_len = usize::from(num_glyphs + 1) * 2;
+    let mut gvar = Vec::with_capacity(20 + offsets_len);
+    for v in [1_u16, 0, 1, 0] {
+        pu16(&mut gvar, v);
+    }
+    pu32(&mut gvar, 0);
+    pu16(&mut gvar, num_glyphs);
+    pu16(&mut gvar, 0);
+    pu32(&mut gvar, (20 + offsets_len) as u32);
+    gvar.resize(20 + offsets_len, 0);
+    [
+        (tags::GVAR, gvar),
+        (tags::GLYF, vec![0_u8; 4]),
+        (tags::LOCA, vec![0_u8; offsets_len]),
+    ]
 }
 
 fn cov1(gids: &[u16]) -> Vec<u8> {
@@ -231,6 +253,25 @@ fn pair_set_varidx(second: u16, x_adv: i16, inner: u16) -> Vec<u8> {
         pu16(&mut ps, v);
     }
     ps
+}
+
+fn pair_set_static(second: u16, x_adv: i16) -> Vec<u8> {
+    let mut ps = Vec::new();
+    pu16(&mut ps, 1);
+    pu16(&mut ps, second);
+    pi16(&mut ps, x_adv);
+    ps
+}
+
+fn build_single_fmt1_static(gids: &[u16], x_adv: i16) -> Vec<u8> {
+    let cov = cov1(gids);
+    let mut out = Vec::new();
+    for v in [1_u16, 8, 0x0004] {
+        pu16(&mut out, v);
+    }
+    pi16(&mut out, x_adv);
+    out.extend_from_slice(&cov);
+    out
 }
 
 fn pair_set_bitmap_device(second: u16, x_adv: i16) -> Vec<u8> {
@@ -487,6 +528,123 @@ fn synthetic_bitmap_device_missing_ivs_and_var_single_pos_fail_closed() {
     let table_single = build_at_coords(&sfnt_single, &half).expect("table");
     assert!(!has_byte(table_single.eligible_mask, b'A'));
     assert!(has_byte(table_single.eligible_mask, b'B'));
+
+    // `gvar` + `glyf` + `loca` without `HVAR`: fail closed on `VariationIndex` pairs (`'A'`) at
+    // non-zero coords while preserving static `PairPos` pairs (`'B'`) and default coords.
+    let ps_bc = pair_set_static(ascii_gid(b'C'), -15);
+    let sub_bc = build_pair_fmt1(&[ascii_gid(b'B')], 0x0004, 0, &[&ps_bc]);
+    let mut gvar_tables = base_ascii_tables(true);
+    gvar_tables.extend(build_empty_gvar_tables(96));
+    gvar_tables.push((tags::GDEF, build_gdef_ivs(&[-5])));
+    gvar_tables.push((
+        tags::GPOS,
+        build_gpos_latn(&[0], &[build_lookup(2, &[&sub_av, &sub_bc])]),
+    ));
+    let sfnt_gvar = build_sfnt(gvar_tables);
+    let table_gvar_nz = build_at_coords(&sfnt_gvar, &half).expect("gvar table at non-zero");
+    assert!(!has_byte(table_gvar_nz.eligible_mask, b'A'));
+    assert!(has_byte(table_gvar_nz.eligible_mask, b'B'));
+    assert_eq!(table_gvar_nz.pair_delta(b'B', b'C'), -15);
+    let table_gvar_z = build_at_coords(&sfnt_gvar, &[F2Dot14::ZERO]).expect("gvar table at zero");
+    assert!(has_byte(table_gvar_z.eligible_mask, b'A'));
+    assert_eq!(table_gvar_z.pair_delta(b'A', b'V'), -20);
+}
+
+#[test]
+fn post_pair_static_single_pos_f32_non_associativity_fails_closed() {
+    // At `coord = 2650/16384`, `peak = 10000/16384`, `delta = 100`, `compute_delta` yields
+    // `26.499998_f32`: `round((500.0 + vd) - 500.0) == 27`, whereas `round(0.0 + vd) == 26`.
+    let coords = [F2Dot14::from_raw(2650)];
+    let ps_av = pair_set_varidx(ascii_gid(b'V'), 0, 0);
+    let sub_pair = build_pair_fmt1(&[ascii_gid(b'A')], 0x0044, 0, &[&ps_av]);
+    let sub_single = build_single_fmt1_static(&[ascii_gid(b'A')], -500);
+    let l_pair = build_lookup(2, &[&sub_pair]);
+    let l_single = build_lookup(1, &[&sub_single]);
+
+    // `PairPos` -> `SinglePos` (-500): `rune-font` rounds to 27; auditor must evict `'A'`.
+    let mut after_tables = base_ascii_tables(true);
+    after_tables.push((tags::GDEF, build_gdef_ivs_peak(10000, &[100])));
+    after_tables.push((
+        tags::GPOS,
+        build_gpos_latn(&[0, 1], &[l_pair.clone(), l_single.clone()]),
+    ));
+    let sfnt_after = build_sfnt(after_tables);
+    let font_after = FontRef::from_data(&sfnt_after).expect("font");
+    let data_after = ShaperData::new(&font_after);
+    let inst_after = ShaperInstance::from_coords(&font_after, &coords);
+    let shaper_after = data_after
+        .shaper(&font_after)
+        .instance(Some(&inst_after))
+        .build();
+    let plan_after = ShapePlan::for_shaper(
+        &shaper_after,
+        Direction::LeftToRight,
+        Some(tags::LATN),
+        None,
+        &[],
+    )
+    .expect("plan");
+    let (shaped_after, _) =
+        shape_pair(&shaper_after, &plan_after, b'A', b'V', UnicodeBuffer::new());
+    assert_eq!(shaped_after[0].1, 27);
+    let table_after = AsciiShapeTable::build(
+        &sfnt_after,
+        0,
+        &shaper_after,
+        &plan_after,
+        None,
+        &[],
+        UnicodeBuffer::new(),
+    )
+    .0
+    .expect("table");
+    assert!(!has_byte(table_after.eligible_mask, b'A'));
+    assert!(has_byte(table_after.eligible_mask, b'B'));
+
+    // Reverse order (`SinglePos` -> `PairPos`): both evaluate `0.0 + vd -> 26`, so `'A'` stays.
+    let mut before_tables = base_ascii_tables(true);
+    before_tables.push((tags::GDEF, build_gdef_ivs_peak(10000, &[100])));
+    before_tables.push((tags::GPOS, build_gpos_latn(&[0, 1], &[l_single, l_pair])));
+    let sfnt_before = build_sfnt(before_tables);
+    let font_before = FontRef::from_data(&sfnt_before).expect("font");
+    let data_before = ShaperData::new(&font_before);
+    let inst_before = ShaperInstance::from_coords(&font_before, &coords);
+    let shaper_before = data_before
+        .shaper(&font_before)
+        .instance(Some(&inst_before))
+        .build();
+    let plan_before = ShapePlan::for_shaper(
+        &shaper_before,
+        Direction::LeftToRight,
+        Some(tags::LATN),
+        None,
+        &[],
+    )
+    .expect("plan");
+    let (shaped_before, _) = shape_pair(
+        &shaper_before,
+        &plan_before,
+        b'A',
+        b'V',
+        UnicodeBuffer::new(),
+    );
+    assert_eq!(shaped_before[0].1, 26);
+    let table_before = AsciiShapeTable::build(
+        &sfnt_before,
+        0,
+        &shaper_before,
+        &plan_before,
+        None,
+        &[],
+        UnicodeBuffer::new(),
+    )
+    .0
+    .expect("table");
+    assert!(has_byte(table_before.eligible_mask, b'A'));
+    assert_eq!(
+        table_before.base_x_advance(b'A') + table_before.pair_delta(b'A', b'V'),
+        26
+    );
 }
 
 #[test]
