@@ -125,6 +125,7 @@ impl Measurement<'_> {
             scan.has_aspect_fit,
             Some(scan.has_trailing),
             Some(scan.has_auto_line_widgets),
+            Some(has_secure_nodes),
             Some(text_epoch),
         );
         if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move(&nodes) {
@@ -307,7 +308,7 @@ impl Measurement<'_> {
 
     /// Lays `nodes` out from `root_id` at the viewport, places them, and lays out their text.
     #[doc(hidden)] pub fn solve(&mut self, text: &mut TextSystem, taffy: LayoutEngine, root_id: SlotId, nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>, bool) {
-        self.solve_inner(text, taffy, root_id, nodes, reused, true, None, None, None)
+        self.solve_inner(text, taffy, root_id, nodes, reused, true, None, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -321,18 +322,19 @@ impl Measurement<'_> {
         mut has_aspect_fit: bool,
         mut has_trailing: Option<bool>,
         mut has_auto_line_widgets: Option<bool>,
+        mut has_secure_nodes: Option<bool>,
         verified_text_epoch: Option<u64>,
     ) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>, bool) {
         reset_taffy_visits(&mut taffy);
         let mut placed_nodes = 0usize;
         let mut text_visited_nodes = 0usize;
         let scale = self.env.scale;
-        if has_trailing.is_none() || has_auto_line_widgets.is_none() {
+        if has_trailing.is_none() || has_auto_line_widgets.is_none() || has_secure_nodes.is_none() {
             let discovered = discover_solve_scan_flags(self.node_index, self.nodes, &nodes, reused);
             has_aspect_fit = (discovered & crate::runtime::node_index::SCAN_ASPECT_FIT) != 0;
             has_trailing = Some((discovered & crate::runtime::node_index::SCAN_TRAILING) != 0);
-            has_auto_line_widgets =
-                Some((discovered & crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS) != 0);
+            has_auto_line_widgets = Some((discovered & crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS) != 0);
+            has_secure_nodes = Some((discovered & crate::runtime::node_index::SCAN_SECURE) != 0);
             self.node_index.set_pending_scan_flags(discovered);
             #[cfg(debug_assertions)]
             {
@@ -347,17 +349,13 @@ impl Measurement<'_> {
             }
         } else {
             let mut flags = 0u8;
-            if has_aspect_fit {
-                flags |= crate::runtime::node_index::SCAN_ASPECT_FIT;
-            }
-            if has_trailing == Some(true) {
-                flags |= crate::runtime::node_index::SCAN_TRAILING;
-            }
-            if has_auto_line_widgets == Some(true) {
-                flags |= crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS;
-            }
+            if has_aspect_fit { flags |= crate::runtime::node_index::SCAN_ASPECT_FIT; }
+            if has_trailing == Some(true) { flags |= crate::runtime::node_index::SCAN_TRAILING; }
+            if has_auto_line_widgets == Some(true) { flags |= crate::runtime::node_index::SCAN_AUTO_LINE_WIDGETS; }
+            if has_secure_nodes == Some(true) { flags |= crate::runtime::node_index::SCAN_SECURE; }
             self.node_index.set_pending_scan_flags(flags);
         }
+        let has_secure = has_secure_nodes.unwrap_or(true);
         let room = Size {
             width: if self.content_sizing.fits_width() { AvailableSpace::MaxContent } else { AvailableSpace::Definite(self.viewport.0) },
             height: if self.content_sizing.fits_height() { AvailableSpace::MaxContent } else { AvailableSpace::Definite(self.viewport.1) },
@@ -413,7 +411,7 @@ impl Measurement<'_> {
             };
             {
                 let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
-                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
                 // If synchronous fallback registration (e.g. a prewarmed CJK/script cache hit)
                 // advanced `text_epoch` mid-pass, earlier text leaves and reused memos were
                 // measured in the old fonts; re-dirty text leaves and re-measure in the new fonts.
@@ -425,7 +423,7 @@ impl Measurement<'_> {
                     if has_trailing != Some(false) {
                         trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale, Some(self.departing_glides));
                     }
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
                 }
                 let mut solve_room = room;
                 if self.content_sizing.fits_width()
@@ -438,7 +436,7 @@ impl Measurement<'_> {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
                 // at its ratio inside it and lay out again, so siblings and alignment follow.
@@ -454,7 +452,7 @@ impl Measurement<'_> {
                     has_aspect_fit = refit;
                 }
                 if refit {
-                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
                 }
                 // Auto-height `El::line_widget` children measure at their enclosing text field's
                 // resolved content width and feed the measured height back into paragraph gaps on
@@ -464,7 +462,7 @@ impl Measurement<'_> {
                         if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes, Some(self.departing_glides)) {
                             break;
                         }
-                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
                     }
                 }
             }
@@ -494,13 +492,13 @@ impl Measurement<'_> {
             let fit_ran = place_summary.has_above_fit
                 && self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles);
             if fit_ran {
-                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
                 if has_auto_line_widgets != Some(false) {
                     for _ in 0..3 {
                         if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes, Some(self.departing_glides)) {
                             break;
                         }
-                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed, has_secure);
                     }
                 }
                 applied_culls = eager_scroll_cull::mark_deferred_rows(
@@ -644,6 +642,7 @@ impl Measurement<'_> {
 #[inline(always)]
 fn scan_node_solve_flags(n: &Node) -> u8 {
     let mut bits = 0u8;
+    if n.is_secure() || n.in_secure() { bits |= crate::runtime::node_index::SCAN_SECURE; }
     if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.aspect_fit.is_some()) {
         bits |= crate::runtime::node_index::SCAN_ASPECT_FIT;
     }
