@@ -229,13 +229,14 @@ fn macos_host_wheel_path_eases_fractional_lines_and_keeps_trackpad_pixel_deltas_
     // Real winit -> host_events::wheel path with fractional macOS LineDelta (-0.3 * 40 = -12 pt).
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -0.3), GesturePhase::Moved, 2.0, ModifiersState::empty());
     assert!(rt.frame(DT), "real macOS wheel() must ease fractional LineDelta");
-    assert_eq!(scroll_offset(&rt, "board").0, 0.0);
+    let first = scroll_offset(&rt, "board").0;
+    assert!(first > 0.0 && first < 12.0, "ease must advance on its first frame, got {first}");
 
     // Second accelerated LineDelta (-3.5 * 40 = -140 pt -> total 152 pt).
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -3.5), GesturePhase::Moved, 2.0, ModifiersState::empty());
     assert!(rt.frame(DT));
     let mid = scroll_offset(&rt, "board").0;
-    assert!(mid > 0.0 && mid < 152.0, "expected intermediate eased offset in (0, 152), got {mid}");
+    assert!(mid > first && mid < 152.0, "expected intermediate eased offset in ({first}, 152), got {mid}");
 
     let mut settled = false;
     for _ in 0..30 {
