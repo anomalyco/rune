@@ -5,10 +5,10 @@
 
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 import { measureBrotliSize, parseWasm } from './wasm-size-report.mjs';
 
@@ -642,6 +642,24 @@ function runCli() {
     }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+function resolveRealPath(filePath) {
+    const resolved = resolve(filePath);
+    try {
+        return realpathSync(resolved);
+    } catch {
+        return resolved;
+    }
+}
+
+function isMain(metaUrl) {
+    if (!process.argv[1]) return false;
+    const invoked = resolveRealPath(process.argv[1]);
+    const current = resolveRealPath(fileURLToPath(metaUrl));
+    return process.platform === 'win32'
+        ? invoked.toLowerCase() === current.toLowerCase()
+        : invoked === current;
+}
+
+if (isMain(import.meta.url)) {
     runCli();
 }
