@@ -135,21 +135,79 @@ impl ShadowEntry {
 type SavedTexStates = (Dx12Texture, SmallVec<D3D12_RESOURCE_STATES, 1>);
 type SavedBufState = (Dx12Buffer, D3D12_RESOURCE_STATES);
 
-/// Per-submission overlay of `LazyInit` transitions and saved resource states.
+#[inline]
+fn clear_and_cap_shadow_map<K: Eq + core::hash::Hash, V>(map: &mut FxHashMap<K, V>) {
+    map.clear();
+    if map.capacity() > super::scratch::SCRATCH_MAP_RETAIN_CAP {
+        map.shrink_to(0);
+    }
+}
+
+/// Reusable per-submission overlay of `LazyInit` transitions and saved resource states.
 ///
-/// No shared `LazyInit` is mutated until [`Self::commit`] runs after `ExecuteCommandLists`
-/// succeeds. If dropped uncommitted on a pre-execute error, all saved texture subresource states
-/// and buffer states are restored so future barrier preambles match actual GPU state.
+/// Borrow via [`Self::begin`] for each submission so hash-table allocations are retained across
+/// frames (bounded by `SCRATCH_MAP_RETAIN_CAP`). No shared `LazyInit` is mutated until
+/// [`LazyInitShadowGuard::commit`] runs after `ExecuteCommandLists` succeeds; dropping the guard
+/// (or an owned `LazyInitShadow`) uncommitted restores all saved texture and buffer states so
+/// future barrier preambles match actual GPU state.
 #[derive(Default)]
 pub(crate) struct LazyInitShadow {
     entries: FxHashMap<usize, ShadowEntry>,
     buf_zeroed: FxHashMap<usize, Dx12Buffer>,
     saved_tex_states: FxHashMap<usize, SavedTexStates>,
     saved_buf_states: FxHashMap<usize, SavedBufState>,
+}
+
+/// RAII borrow of a reusable [`LazyInitShadow`] scoped to a single submission.
+pub(crate) struct LazyInitShadowGuard<'a> {
+    shadow: &'a mut LazyInitShadow,
     committed: bool,
 }
 
+impl LazyInitShadowGuard<'_> {
+    /// Commits every overlaid init/discard outcome to the shared [`LazyInit`] trackers after
+    /// `ExecuteCommandLists` has succeeded, clearing and capping map capacities while disarming
+    /// rollback.
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        self.shadow.commit_in_place();
+    }
+}
+
+impl core::ops::Deref for LazyInitShadowGuard<'_> {
+    type Target = LazyInitShadow;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target { self.shadow }
+}
+
+impl core::ops::DerefMut for LazyInitShadowGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target { self.shadow }
+}
+
+impl Drop for LazyInitShadowGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.shadow.rollback();
+        }
+    }
+}
+
 impl LazyInitShadow {
+    /// Starts a scoped submission overlay that rolls back saved states and clears maps on drop
+    /// unless [`LazyInitShadowGuard::commit`] is called.
+    #[inline]
+    pub(crate) fn begin(&mut self) -> LazyInitShadowGuard<'_> {
+        debug_assert!(
+            self.entries.is_empty()
+                && self.buf_zeroed.is_empty()
+                && self.saved_tex_states.is_empty()
+                && self.saved_buf_states.is_empty()
+        );
+        LazyInitShadowGuard { shadow: self, committed: false }
+    }
+
     #[inline]
     fn has_entry(&self, lazy_id: usize) -> bool { self.entries.contains_key(&lazy_id) }
 
@@ -204,6 +262,19 @@ impl LazyInitShadow {
         });
     }
 
+    /// Snapshots a pre-locked `texture.subresource_states` slice on its first mutation within this
+    /// submission without re-locking `texture.subresource_states`.
+    #[inline]
+    pub(crate) fn save_tex_state_snapshot(
+        &mut self,
+        texture: &Dx12Texture,
+        cur: &SmallVec<D3D12_RESOURCE_STATES, 1>,
+    ) {
+        self.saved_tex_states
+            .entry(texture.identity())
+            .or_insert_with(|| (texture.clone(), cur.clone()));
+    }
+
     /// Snapshots `buffer.state` on its first mutation within this submission.
     pub(crate) fn save_buf_state(&mut self, buffer: &Dx12Buffer) {
         if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
@@ -215,23 +286,25 @@ impl LazyInitShadow {
         });
     }
 
-    /// Snapshots every texture and buffer state that `build_state_preamble(cb)` will advance.
-    pub(crate) fn save_cb_states(&mut self, cb: &Dx12CommandBuffer) {
-        for rec in &cb.scratch.initial_tex_states {
-            self.save_tex_state(&rec.texture);
+    /// Snapshots a pre-locked `buffer.state` value on its first mutation within this submission
+    /// without re-locking `buffer.state`.
+    #[inline]
+    pub(crate) fn save_buf_state_snapshot(
+        &mut self,
+        buffer: &Dx12Buffer,
+        cur: D3D12_RESOURCE_STATES,
+    ) {
+        if buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
+            return;
         }
-        for rec in &cb.scratch.initial_buf_states {
-            self.save_buf_state(&rec.buffer);
-        }
+        self.saved_buf_states.entry(buffer.identity()).or_insert_with(|| (buffer.clone(), cur));
     }
 
-    /// Commits every overlaid init/discard outcome to the shared [`LazyInit`] trackers after
-    /// `ExecuteCommandLists` has succeeded, disarming state rollback.
-    pub(crate) fn commit(mut self) {
-        self.committed = true;
-        self.saved_tex_states.clear();
-        self.saved_buf_states.clear();
+    fn commit_in_place(&mut self) {
+        clear_and_cap_shadow_map(&mut self.saved_tex_states);
+        clear_and_cap_shadow_map(&mut self.saved_buf_states);
         for (_, buf) in self.buf_zeroed.drain() { buf.needs_zero_init.store(false, Ordering::Release); }
+        clear_and_cap_shadow_map(&mut self.buf_zeroed);
         for (_, entry) in self.entries.drain() {
             let mips = entry.mips as usize;
             for (idx, state) in entry.ops.into_iter().enumerate() {
@@ -247,20 +320,30 @@ impl LazyInitShadow {
                 }
             }
         }
+        clear_and_cap_shadow_map(&mut self.entries);
+    }
+
+    fn rollback(&mut self) {
+        if !self.saved_tex_states.is_empty() {
+            for (_, (tex, orig)) in self.saved_tex_states.drain() {
+                *tex.subresource_states.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+            }
+        }
+        clear_and_cap_shadow_map(&mut self.saved_tex_states);
+        if !self.saved_buf_states.is_empty() {
+            for (_, (buf, orig)) in self.saved_buf_states.drain() {
+                *buf.state.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+            }
+        }
+        clear_and_cap_shadow_map(&mut self.saved_buf_states);
+        clear_and_cap_shadow_map(&mut self.buf_zeroed);
+        clear_and_cap_shadow_map(&mut self.entries);
     }
 }
 
 impl Drop for LazyInitShadow {
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        for (_, (tex, orig)) in self.saved_tex_states.drain() {
-            *tex.subresource_states.lock().unwrap_or_else(|e| e.into_inner()) = orig;
-        }
-        for (_, (buf, orig)) in self.saved_buf_states.drain() {
-            *buf.state.lock().unwrap_or_else(|e| e.into_inner()) = orig;
-        }
+        self.rollback();
     }
 }
 

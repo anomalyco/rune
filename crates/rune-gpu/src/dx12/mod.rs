@@ -149,6 +149,33 @@ pub(crate) unsafe fn borrow_interface_temporarily<I: DxWrapper>(
     unsafe { mem::transmute_copy(src) }
 }
 
+/// Borrows a live [`ID3D12GraphicsCommandList`] as its base [`ID3D12CommandList`] without calling
+/// `QueryInterface`, `AddRef`, or `Release`, for synchronous `ExecuteCommandLists` submission. The
+/// returned `ManuallyDrop` must never be dropped.
+///
+/// # Safety
+/// `src` must outlive any use of the returned `ManuallyDrop<Option<ID3D12CommandList>>`.
+#[inline]
+pub(crate) unsafe fn borrow_command_list_temporarily(
+    src: &ID3D12GraphicsCommandList,
+) -> ManuallyDrop<Option<ID3D12CommandList>> {
+    const {
+        assert!(
+            mem::size_of::<ID3D12GraphicsCommandList>()
+                == mem::size_of::<ManuallyDrop<Option<ID3D12CommandList>>>()
+        );
+        assert!(
+            mem::align_of::<ID3D12GraphicsCommandList>()
+                == mem::align_of::<ManuallyDrop<Option<ID3D12CommandList>>>()
+        );
+    }
+    // SAFETY: Both `ID3D12GraphicsCommandList` and `ID3D12CommandList` are `#[repr(transparent)]`
+    // over `ComPtr` (`NonNull<*const Vtbl>`). `ID3D12GraphicsCommandListVtbl` is `#[repr(C)]` with
+    // `base: ID3D12CommandListVtbl` at offset 0 (single-inheritance COM prefix), `Option` uses the
+    // null-pointer niche, and `ManuallyDrop` suppresses `Release`.
+    unsafe { mem::transmute_copy(src) }
+}
+
 /// Assigns an optional UTF-16 debug name to any `ID3D12Object`.
 pub(crate) fn set_debug_name<T: DxWrapper>(obj: &T, label: types::Label<'_>) {
     let Some(name) = label else {

@@ -11,7 +11,7 @@
 
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 
 use crate::win_com::d3d12::*;
@@ -139,6 +139,12 @@ impl<T> BoundedPool<T> {
     }
 }
 
+const POOL_ALLOCATORS_NON_EMPTY: u8 = 1 << 0;
+const POOL_LISTS_NON_EMPTY: u8 = 1 << 1;
+const POOL_SCRATCHES_NON_EMPTY: u8 = 1 << 2;
+const POOL_ALL_NON_EMPTY: u8 =
+    POOL_ALLOCATORS_NON_EMPTY | POOL_LISTS_NON_EMPTY | POOL_SCRATCHES_NON_EMPTY;
+
 /// Shared pool of idle direct-queue command allocators, closed command lists, and cleared
 /// encoder scratch allocations.
 pub(crate) struct CommandPool {
@@ -147,6 +153,10 @@ pub(crate) struct CommandPool {
     allocators: Mutex<BoundedPool<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState)>>,
     lists: Mutex<BoundedPool<SendCom<ID3D12GraphicsCommandList>>>,
     scratches: Mutex<BoundedPool<Box<Dx12EncoderScratch>>>,
+    /// Bitmask mirroring non-emptiness of `allocators`, `lists`, and `scratches`; each bit is
+    /// updated strictly while holding that pool's mutex (`Release`) and read via `Acquire` in
+    /// [`Self::needs_reap`].
+    non_empty_mask: AtomicU8,
     #[cfg(test)]
     allocators_created: AtomicU64,
     #[cfg(test)]
@@ -163,6 +173,7 @@ impl CommandPool {
             allocators: Mutex::new(BoundedPool::new(ALLOCATOR_POOL_CAP)),
             lists: Mutex::new(BoundedPool::new(LIST_POOL_CAP)),
             scratches: Mutex::new(BoundedPool::new(ALLOCATOR_POOL_CAP)),
+            non_empty_mask: AtomicU8::new(0),
             #[cfg(test)]
             allocators_created: AtomicU64::new(0),
             #[cfg(test)]
@@ -170,6 +181,37 @@ impl CommandPool {
             #[cfg(test)]
             lists_reset: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn pop_pool<T>(&self, mutex: &Mutex<BoundedPool<T>>, bit: u8) -> Option<T> {
+        let mut pool = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let item = pool.pop()?;
+        if pool.is_empty() {
+            self.non_empty_mask.fetch_and(!bit, Ordering::Release);
+        }
+        Some(item)
+    }
+
+    #[inline]
+    fn push_pool<T>(&self, mutex: &Mutex<BoundedPool<T>>, bit: u8, item: T) -> Option<T> {
+        let mut pool = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = pool.is_empty();
+        let overflow = pool.push(item);
+        if was_empty && overflow.is_none() {
+            self.non_empty_mask.fetch_or(bit, Ordering::Release);
+        }
+        overflow
+    }
+
+    #[inline]
+    fn trim_pool<T>(&self, mutex: &Mutex<BoundedPool<T>>, bit: u8) -> Vec<T> {
+        let mut pool = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let drained = pool.trim();
+        if !drained.is_empty() {
+            self.non_empty_mask.fetch_and(!bit, Ordering::Release);
+        }
+        drained
     }
 
     #[inline]
@@ -197,17 +239,9 @@ impl CommandPool {
     /// buffers) strictly outside the pool mutexes. Never touches in-flight entries (which remain
     /// pinned in `Dx12SyncState::in_flight` until their GPU fence completes).
     pub(crate) fn trim(&self) {
-        let lists = self.lists.lock().unwrap_or_else(|e| e.into_inner()).trim();
-        let allocs = self
-            .allocators
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .trim();
-        let scratches = self
-            .scratches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .trim();
+        let lists = self.trim_pool(&self.lists, POOL_LISTS_NON_EMPTY);
+        let allocs = self.trim_pool(&self.allocators, POOL_ALLOCATORS_NON_EMPTY);
+        let scratches = self.trim_pool(&self.scratches, POOL_SCRATCHES_NON_EMPTY);
         drop(lists);
         drop(allocs);
         drop(scratches);
@@ -219,11 +253,7 @@ impl CommandPool {
             self.trim();
             return Box::default();
         }
-        self.scratches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_default()
+        self.pop_pool(&self.scratches, POOL_SCRATCHES_NON_EMPTY).unwrap_or_default()
     }
 
     /// Clears every retained GPU/COM and tracking reference from `scratch` strictly outside the
@@ -235,11 +265,7 @@ impl CommandPool {
             self.trim();
             return;
         }
-        let overflow = self
-            .scratches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(scratch);
+        let overflow = self.push_pool(&self.scratches, POOL_SCRATCHES_NON_EMPTY, scratch);
         drop(overflow);
         if self.is_removed() {
             self.trim();
@@ -247,28 +273,10 @@ impl CommandPool {
     }
 
     /// Returns `true` when any idle pool is empty, so callers can opportunistically reap
-    /// completed submissions without querying the fence on already-warm hits.
+    /// completed submissions without locking pool mutexes or querying the fence on warm hits.
     #[inline]
     pub(crate) fn needs_reap(&self) -> bool {
-        let allocs_empty = self
-            .allocators
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        if allocs_empty {
-            return true;
-        }
-        let lists_empty = self
-            .lists
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        lists_empty
-            || self
-                .scratches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
+        self.non_empty_mask.load(Ordering::Acquire) != POOL_ALL_NON_EMPTY
     }
 
     pub(crate) fn acquire_allocator(
@@ -283,12 +291,7 @@ impl CommandPool {
                 "command allocator requested after device loss".into(),
             ));
         }
-        if let Some(entry) = self
-            .allocators
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-        {
+        if let Some(entry) = self.pop_pool(&self.allocators, POOL_ALLOCATORS_NON_EMPTY) {
             return Ok(entry);
         }
         // SAFETY: create a fresh direct command allocator on the live `ID3D12Device`.
@@ -317,7 +320,7 @@ impl CommandPool {
             ));
         }
         loop {
-            let candidate = self.lists.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let candidate = self.pop_pool(&self.lists, POOL_LISTS_NON_EMPTY);
             let Some(list) = candidate else {
                 break;
             };
@@ -379,11 +382,7 @@ impl CommandPool {
             self.trim();
             return;
         }
-        let overflow = self
-            .lists
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(list);
+        let overflow = self.push_pool(&self.lists, POOL_LISTS_NON_EMPTY, list);
         drop(overflow);
         if self.is_removed() {
             self.trim();
@@ -435,14 +434,9 @@ impl CommandPool {
                 }
             }
         };
-        let overflow = if let Some(alloc) = ready {
-            self.allocators
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((alloc, trim_state))
-        } else {
-            None
-        };
+        let overflow = ready.and_then(|alloc| {
+            self.push_pool(&self.allocators, POOL_ALLOCATORS_NON_EMPTY, (alloc, trim_state))
+        });
         drop(overflow);
         if self.is_removed() {
             self.trim();
