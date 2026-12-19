@@ -213,6 +213,11 @@ impl RetainedRegistry {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn keyboard_inset_read(&self) -> bool {
+        retained_region_used() && self.region_reads.keyboard_inset
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn wall_wake(&self) -> Option<i128> {
         if !retained_region_used() { return None; }
         self.region_reads.wall_wake

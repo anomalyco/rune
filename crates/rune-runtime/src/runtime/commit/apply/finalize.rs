@@ -722,6 +722,7 @@ fn recycle_replaced_inputs(
             .cold
             .extra()
             .is_some_and(|e| e.cold.strong_count() == 1 && e.cold.rare.strong_count() == 1)
+            || !old_inp.is_edit_unique()
         {
             return;
         }

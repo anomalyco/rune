@@ -39,8 +39,8 @@
 //
 // Usage: node scripts/check-win32-lparam-casts.mjs [--self-test] [repo-root]
 
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, dirname, join, relative, sep } from 'node:path';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOTS = [
@@ -288,8 +288,26 @@ function scan(repo) {
     return 0;
 }
 
+function resolveRealPath(filePath) {
+    const resolved = resolve(filePath);
+    try {
+        return realpathSync(resolved);
+    } catch {
+        return resolved;
+    }
+}
+
+function isMain(metaUrl) {
+    if (!process.argv[1]) return false;
+    const invoked = resolveRealPath(process.argv[1]);
+    const current = resolveRealPath(fileURLToPath(metaUrl));
+    return process.platform === 'win32'
+        ? invoked.toLowerCase() === current.toLowerCase()
+        : invoked === current;
+}
+
 const self = fileURLToPath(import.meta.url);
-if (process.argv[1] && basename(process.argv[1]) === basename(self)) {
+if (isMain(import.meta.url)) {
     const args = process.argv.slice(2);
     const repo = args.find((a) => !a.startsWith('--')) ?? join(dirname(self), '..');
     if (!selfTest()) process.exit(1);

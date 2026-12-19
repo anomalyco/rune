@@ -684,6 +684,7 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             .as_deref_mut()
             .and_then(|b| b.sync_input_chrome_at(event_time_s, allow_occluder));
         if let Some((root_node, chrome, eval)) = sampled {
+            if let Some(fast) = self.paint.fast.get_mut() { fast.invalidate_upload_prefix(); }
             self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, false, true);
         }
     }

@@ -234,10 +234,29 @@ impl<S> Cx<S> {
     /// Settled target of [`Self::keyboard_inset`] in logical points while a software-keyboard
     /// show or hide animation is in flight (equal to [`Self::keyboard_inset`] at rest). Views can
     /// read this to lay out against the keyboard's end state while padding with the animated
-    /// [`Self::keyboard_inset`]. Latches keyboard-inset observation just like
-    /// [`Self::keyboard_inset`].
+    /// [`Self::keyboard_inset`]. Marks keyboard-inset observation for this commit just like
+    /// [`Self::keyboard_inset`] (override automatic web canvas shifting with
+    /// [`Self::keyboard_shift`]).
     #[inline(always)]
     pub fn keyboard_inset_target(&self) -> f32 { self.core.keyboard_inset_target() }
+    /// Sets how the mobile web shell handles automatic whole-canvas shifting when a software
+    /// keyboard overlays the visual viewport (`resizes-visual`) for this commit.
+    ///
+    /// Defaults to [`crate::KeyboardShift::Auto`]: automatic shifting stays enabled unless this
+    /// commit reads [`Self::keyboard_inset`], [`Self::keyboard_inset_target`], or
+    /// [`Self::visible_viewport`] (including inside a reused `memo` or mounted
+    /// `RetainedRegion`). Pass [`crate::KeyboardShift::Enabled`] to keep automatic shifting active
+    /// while inspecting those metrics, or [`crate::KeyboardShift::Disabled`] to suppress it (and
+    /// keep iOS Safari scroll-drift realignment active) without reading them. Set it on every
+    /// commit that wants a non-default policy; omitting it returns to `Auto`. When called more
+    /// than once in a commit, the last call wins (including an explicit `Auto` overriding an
+    /// earlier `Enabled` or `Disabled`), and calls inside a `memo` or `region` replay in call
+    /// order on cache hits. Ignored on native platforms, embedded/page canvases, and
+    /// `resizes-content` browsers.
+    #[inline(always)]
+    pub fn keyboard_shift(&mut self, policy: crate::KeyboardShift) {
+        self.core.keyboard_shift(policy);
+    }
     /// The stable pre-keyboard layout viewport size `(width, height)` in view points (matching
     /// [`Self::window_size`], divided by [`Self::zoom`]).
     ///

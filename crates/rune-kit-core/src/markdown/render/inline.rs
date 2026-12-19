@@ -375,7 +375,7 @@ impl Renderer<'_> {
     /// `e`, the document's last paragraph, showing only its first `lines` lines
     /// ([`Markdown::reveal_lines`]).
     pub(in crate::markdown) fn revealing(&self, e: El, lines: f32) -> El {
-        let line = self.s.body.line_px();
+        let line = if self.flow.get().lists > 0 { self.s.list_body().line_px() } else { self.s.body.line_px() };
         let fade = if lines.fract() > 0.0 { line * 0.75 } else { 0.0 };
         col().w_full().max_h(lines * line).clip_fade(0.0, 0.0, 0.0, fade).child(e)
     }
@@ -588,6 +588,31 @@ impl Renderer<'_> {
         out
     }
 
+    /// Emits paint-only chip highlights behind [`Markdown::code_link`] spans when
+    /// [`MarkdownStyle::linked_code_chip`] is configured (skipping links drawn as pills).
+    pub(in crate::markdown) fn linked_code_chip_highlights(
+        &self,
+        code_ranges: &[(usize, usize)],
+        link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+    ) -> Vec<(TextHighlight, u8)> {
+        let Some(chip) = self.s.linked_code_chip else { return Vec::new() };
+        if code_ranges.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(code_ranges.len());
+        for &(a, b) in code_ranges {
+            if links::is_link_pill(link_pills, a, b) {
+                continue;
+            }
+            let th = TextHighlight::new(a..b, chip.fill)
+                .pad(self.s.inline_code_pad)
+                .vpad(chip.vpad)
+                .radius(chip.radius);
+            out.push((th, 0u8));
+        }
+        out
+    }
+
     pub(in crate::markdown) fn text_highlights_for(&self, text: &str, map: Option<&SpanMap>) -> Vec<TextHighlight> {
         self.text_highlights_ranked(text, map).into_iter().map(|(th, _)| th).collect()
     }
@@ -736,7 +761,8 @@ impl Renderer<'_> {
         let (resolved, code_ranges) = self.resolve_links_with_code(inl);
         let shortcuts = self.shortcut_hits(&resolved);
         let link_pills = self.resolve_link_pills(&resolved);
-        let mut highlights = self.text_highlights_ranked(&inl.text, map);
+        let mut highlights = self.linked_code_chip_highlights(&code_ranges, &link_pills);
+        highlights.extend(self.text_highlights_ranked(&inl.text, map));
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item. Unjustified prose stays greedy; opted-in justification also keeps
         // greedy breaks on an actively growing streaming tail so earlier closed lines stay put

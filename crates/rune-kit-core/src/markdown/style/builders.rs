@@ -125,6 +125,33 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::from_kit(&k).heading_color(k.c.text_accent);
         /// ```
         [some] heading_color(c: Color) => heading_color;
+        /// Whether a heading that opens the document keeps its top margin (`false` by default,
+        /// giving the first block 0 top margin).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).lead_heading_margin(true);
+        /// ```
+        [set] lead_heading_margin(on: bool) => lead_heading_margin;
+        /// Line height in points for paragraphs inside lists (and their list markers / task
+        /// checkboxes), leaving top-level and quote paragraphs at [`Self::body_font`]'s line height.
+        /// Non-finite or non-positive values restore the body line height.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).list_item_line_height(20.0);
+        /// ```
+        [pos] list_item_line_height(lh: f32) => list_item_line_height;
+        /// Background chip behind inline code turned into a link by [`Markdown::code_link`] (none
+        /// by default). Uses [`Self::inline_code_pad`] horizontally, `vpad` vertically, and corner
+        /// radius `radius` in points (negative or non-finite values clamp to `0.0`).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::{Kit, MarkdownStyle};
+        /// # let k = Kit::neutral(false);
+        /// let _s = MarkdownStyle::from_kit(&k).linked_code_chip(k.c.text_accent.alpha(0.12), 1.0, 4.0);
+        /// ```
+        [val] linked_code_chip(fill: Color, vpad: f32, radius: f32) => linked_code_chip = Some(LinkedCodeChip { fill, vpad: crate::markdown::table::pts(vpad), radius: crate::markdown::table::pts(radius) });
         /// Code blocks and diffs. Inline code is set in the app's mono slot, so keep this on
         /// `Family::Mono` for the two to match; for the platform's monospaced font (SF Mono) in
         /// both, name `ui-monospace` in the mono slot of `AppSpec::families`.
@@ -324,6 +351,34 @@ impl MarkdownStyle {
             pad: crate::markdown::table::pts(pad),
             text: Some(text),
         };
+        self
+    }
+    /// Heading text colour for a single heading `level` (1 to 6; out-of-range values clamp to
+    /// `1..=6`), overriding [`Self::heading_color`] and the default `text`/`muted` colours for
+    /// that level alone.
+    ///
+    /// ```no_run
+    /// # use rune_kit_core::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).heading_level_color(1, k.c.text_accent);
+    /// ```
+    pub fn heading_level_color(mut self, level: u8, c: Color) -> Self {
+        let i = (level.clamp(1, 6) - 1) as usize;
+        self.heading_level_colors[i] = Some(c);
+        self
+    }
+    /// A 1 pt bottom rule in `color` drawn `pad` points below headings of `level` (1 to 6;
+    /// out-of-range values clamp to `1..=6`), matching CSS `border-bottom` + `padding-bottom`.
+    /// Negative or non-finite `pad` clamps to `0.0`.
+    ///
+    /// ```no_run
+    /// # use rune_kit_core::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).heading_rule(1, k.c.border_base, 6.0);
+    /// ```
+    pub fn heading_rule(mut self, level: u8, color: Color, pad: f32) -> Self {
+        let i = (level.clamp(1, 6) - 1) as usize;
+        self.heading_rule[i] = Some((color, crate::markdown::table::pts(pad)));
         self
     }
     /// The font of heading `level` (1 to 6; out-of-range values clamp to `1..=6`). Level 3 sets

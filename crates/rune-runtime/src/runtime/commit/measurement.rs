@@ -32,7 +32,7 @@ use super::*;
     #[doc(hidden)] pub safe_area: [f32; 4],
     #[doc(hidden)] pub keyboard_inset: f32,
     #[doc(hidden)] pub keyboard_inset_target: f32,
-    #[doc(hidden)] pub keyboard_inset_read: Rc<std::cell::Cell<bool>>,
+    #[doc(hidden)] pub keyboard_inset_read: bool,
     #[doc(hidden)] pub popup_fallback_open: Rc<std::cell::Cell<bool>>,
     #[doc(hidden)] pub keymap: Rc<input::keymap::KeymapCxCell>,
     #[doc(hidden)] pub edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,

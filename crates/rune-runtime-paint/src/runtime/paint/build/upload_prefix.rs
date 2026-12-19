@@ -179,17 +179,16 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         let (fallback_paint, keep_len) = (self.paint_count(), self.instances.len());
         let t = &mut self.paint.fast.or_insert().upload_prefix;
         let gpu_len = t.retained_prev.map_or(keep_len, |r| r.comp_len);
-        // When a second `build()` runs in the same frame before GPU upload (`uploaded_stream_gen`
-        // is non-zero and still lags `active_stream_gen`), do NOT anchor `prev_stream_gen` to the
-        // unsubmitted Pass #1 generation; emit `NoCandidate` cleanly instead of `StreamOrPaintMismatch`.
-        let active_submitted = t.uploaded_stream_gen == 0
-            || (t.active_stream_gen == t.uploaded_stream_gen && t.active_len == t.uploaded_len);
+        // Once submissions are tracked, an invalidated or lagging `uploaded_stream_gen` must NOT
+        // anchor `prev_stream_gen` to an unsubmitted build; emit `NoCandidate` cleanly instead.
+        let active_submitted = t.active_submitted();
         let active_valid =
             t.active_stream_gen != 0 && t.active_len == gpu_len && active_submitted;
         t.prev_paint = if active_valid && t.active_paint != 0 { t.active_paint } else { fallback_paint };
         t.prev_stream_gen = if active_valid { t.active_stream_gen } else { 0 };
-        (t.prev_len, t.prev_keep_len) = (gpu_len, keep_len);
-        t.active_retained_single = None;
+        (t.prev_len, t.prev_keep_len, t.prev_pass0_inst_end) =
+            (gpu_len, keep_len, active_valid.then_some(t.active_pass0_inst_end).flatten());
+        (t.active_retained_single, t.active_pass0_inst_end) = (None, None);
         (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end) = (t.loop_dirty_min_inst, t.loop_dirty_max_end);
         (t.loop_dirty_min_inst, t.loop_dirty_max_end) = (usize::MAX, 0);
         (t.active_paint, t.active_stream_gen, t.active_len) = (0, 0, 0);
@@ -226,11 +225,10 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             text_emit_key: self.text.emit_key(),
             eligible: self.upload_prefix_build_eligible(),
         };
-        let paint_count = pending.paint_count;
+        let (paint_count, active_pass0) = (pending.paint_count, certify::active_pass0_inst_end(self));
         let t = &mut self.paint.fast.or_insert().upload_prefix;
-        t.active_paint = paint_count;
-        t.active_stream_gen = next_gen;
-        t.active_len = self.instances.len();
+        (t.active_paint, t.active_stream_gen, t.active_len, t.active_pass0_inst_end) =
+            (paint_count, next_gen, self.instances.len(), active_pass0);
         t.hold_build_frame = hold_frame;
         t.pending_build = Some(pending);
         t.last_proof.set(None);
@@ -469,9 +467,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         } else if let Some(t) = self.paint.fast.get().map(|fast| &fast.upload_prefix)
             && t.active_stream_gen != 0
             && t.active_len == pre_len
-            && (t.uploaded_stream_gen == 0
-                || (t.active_stream_gen == t.uploaded_stream_gen
-                    && t.active_len == t.uploaded_len))
+            && t.active_submitted()
         {
             let base_paint = if t.active_paint != 0 { t.active_paint } else { pre_paint };
             let s_cap = if any_delta || cur_len != pre_len { 0 } else { cur_len };
@@ -525,6 +521,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         let t = &mut self.paint.fast.or_insert().upload_prefix;
         t.active_paint = cur_paint;
         (t.active_stream_gen, t.active_len, t.hold_build_frame) = (next_gen, cur_len, None);
+        if any_delta { t.active_pass0_inst_end = None; }
         t.loop_dirty_min_inst = t.loop_dirty_min_inst.min(dirty_min);
         t.loop_dirty_max_end = t.loop_dirty_max_end.max(dirty_max_end);
         t.pending_build = None;
@@ -677,20 +674,19 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         proof: Option<crate::render::UploadPrefixProof>,
         len: usize,
     ) {
-        if let Some(p) = proof
+        let full_match = if let Some(p) = proof
             && p.next_stream_gen != 0
         {
             let t = &mut self.paint.fast.or_insert().upload_prefix;
-            t.uploaded_paint = paint;
-            t.uploaded_stream_gen = p.next_stream_gen;
-            t.uploaded_len = len;
-            if t.active_stream_gen == p.next_stream_gen && t.active_len == len {
-                t.active_paint = paint;
-            }
-        } else if let Some(fast) = self.paint.fast.get_mut() {
-            let t = &mut fast.upload_prefix;
-            (t.uploaded_paint, t.uploaded_stream_gen, t.uploaded_len) = (0, 0, 0);
-            (t.active_paint, t.active_stream_gen, t.active_len) = (0, 0, 0);
+            t.note_submitted(paint, p.next_stream_gen, len)
+                && (p.next_stream_gen & (1u64 << 63)) == 0
+                && self.instances.len() == len
+        } else {
+            self.paint.fast.or_insert().upload_prefix.note_untracked_submit();
+            false
+        };
+        if full_match && let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.clear_pose_diverged_baseline(len);
         }
     }
 
@@ -702,7 +698,9 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     /// against bit-identical `PaintKeep::instances` bytes.
     #[inline]
     fn restore_unchanged_upload_prefix(&mut self) {
-        if self.paint.is_snapshot() {
+        if self.paint.is_snapshot()
+            || self.paint.present.as_deref().is_some_and(crate::present::PresentBridge::has_pose_diverged_baseline)
+        {
             return;
         }
         let cur_len = self.instances.len();
@@ -745,10 +743,14 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         if t.last_proof.get().is_none() {
             self.ensure_pending_upload_prefix_proof();
         }
-        t.last_proof.get().filter(|p| {
+        let proof = t.last_proof.get().filter(|p| {
             p.next_stream_gen == t.active_stream_gen
                 && (!looped || (p.next_stream_gen & (1u64 << 63)) != 0)
-        })
+        })?;
+        if self.paint.present.as_deref().is_some_and(crate::present::PresentBridge::has_pose_diverged_baseline) {
+            return Some(tracker::clear_cached_proof(&t.last_proof, proof));
+        }
+        Some(proof)
     }
 
     fn custom_layer_draw_bounds(&self, max_inst: usize) -> (usize, usize) {

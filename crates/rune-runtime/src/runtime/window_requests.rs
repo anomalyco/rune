@@ -354,9 +354,9 @@ use presentation::FitHold;
     /// (`Runtime::set_keyboard_inset`), kept separate from `safe_area` so edge-drag bands stay
     /// bound to hardware bars and cutouts.
     #[doc(hidden)] pub keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker,
-    /// Latched `true` once the view reads `Cx::keyboard_inset` or `Cx::visible_viewport`, so the
-    /// web shell suppresses whole-canvas `keyboardShift` when the app handles keyboard layout itself.
-    #[doc(hidden)] pub keyboard_inset_read: Rc<std::cell::Cell<bool>>,
+    /// Whether the last committed view (or a reused memo/region) read `Cx::keyboard_inset`,
+    /// `Cx::keyboard_inset_target`, or `Cx::visible_viewport`, signalling `KeyboardShift::Auto`.
+    #[doc(hidden)] pub keyboard_inset_read: bool,
     /// Host-supplied foldable display features (`Runtime::set_display_features`); `None` falls
     /// back to `RUNE_DISPLAY_FEATURES` on desktop native targets or `&[]` elsewhere.
     #[doc(hidden)] pub display_features: Option<Rc<[crate::DisplayFeature]>>,
@@ -550,7 +550,7 @@ impl HostState {
             tablet_setting_gen: 0,
             safe_area: None,
             keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker::default(),
-            keyboard_inset_read: Rc::new(std::cell::Cell::new(false)),
+            keyboard_inset_read: false,
             display_features: None,
             visual_viewport_y: None,
             viewport_state: cx::viewport::HostViewportState::default(),

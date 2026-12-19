@@ -354,7 +354,13 @@ impl Renderer<'_> {
                         let abs_i = *base_idx + i;
                         let (mt, mb) = collapsed(b, self.s, abs_i, *in_item);
                         let top = match b {
-                            _ if abs_i == 0 => 0.0,
+                            _ if abs_i == 0 => {
+                                if *top_level && self.s.lead_heading_margin && matches!(b, Block::Heading(..)) {
+                                    mt
+                                } else {
+                                    0.0
+                                }
+                            }
                             Block::Heading(..) | Block::Rule | Block::Image { .. } => mt.max(*prev_mb),
                             _ if *after_heading => *prev_mb,
                             _ => mt.max(*prev_mb),

@@ -1,0 +1,1 @@
+- **Markdown (`rune-kit-core`, `rune-kit`):** Added five additive `MarkdownStyle` builders with unchanged defaults — `heading_level_color(level, Color)`, `heading_rule(level, Color, pad)`, `list_item_line_height(f32)`, `lead_heading_margin(bool)`, and `linked_code_chip(fill, vpad, radius)` — with full cache-hash, table, and windowed height-estimator parity (#9764).

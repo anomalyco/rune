@@ -335,9 +335,15 @@ fn finish_exit_slots(
                     input.on_pill_secondary = None;
                     input.on_input_press = None;
                     input.field_menu = None;
-                    input.edit.focused = false;
-                    input.edit.cancel_composition();
-                    input.edit.conceal();
+                    if input.edit.focused {
+                        input.edit.focused = false;
+                    }
+                    if input.edit.is_composing() {
+                        input.edit.cancel_composition();
+                    }
+                    if input.edit.is_secure() {
+                        input.edit.conceal();
+                    }
                     if was_revealed && let Some(tn) = ex.text.as_mut() {
                         let spec = &mut tn.spec;
                         spec.replace_content(input.edit.display().0.into());

@@ -227,3 +227,60 @@ fn transparent_disjoint_borrow_and_tier2_take_request_latches() {
     assert!(rt.shell_request.is_none());
     assert_eq!(rt.scene.store().reduced_motion(), rt.reduced_motion());
 }
+
+#[test]
+fn safe_area_forwards_runtime_core_and_matches_cx_across_updates() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn view(seen: &Rc<Cell<[f32; 4]>>, cx: &mut Cx<Rc<Cell<[f32; 4]>>>) -> El {
+        seen.set(cx.safe_area());
+        el().size(390.0, 844.0)
+    }
+
+    let seen = Rc::new(Cell::new([-1.0; 4]));
+    let mut rt = Runtime::new(seen.clone(), view, (390.0, 844.0), Env::default());
+    assert_eq!(rt.safe_area(), [0.0; 4]);
+    assert_eq!(rt.core().safe_area(), [0.0; 4]);
+    rt.frame(0.0);
+    assert_eq!(seen.get(), [0.0; 4]);
+    assert!(!rt.core().commit.dirty);
+
+    // Setting insets through Runtime updates immediately and agrees with RuntimeCore and Cx.
+    let portrait = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(portrait);
+    assert_eq!(rt.safe_area(), portrait);
+    assert_eq!(rt.core().safe_area(), portrait);
+    assert!(rt.core().commit.dirty);
+    rt.frame(0.0);
+    assert_eq!(rt.safe_area(), portrait);
+    assert_eq!(seen.get(), portrait);
+    assert!(!rt.core().commit.dirty);
+
+    // Redundant set_safe_area is a no-op and does not dirty the next commit.
+    rt.set_safe_area(portrait);
+    assert!(!rt.core().commit.dirty);
+
+    // Rotating to distinct [top, right, bottom, left] insets on RuntimeCore stays in sync.
+    let landscape = [4.0, 59.0, 21.0, 12.0];
+    rt.core_mut().set_safe_area(landscape);
+    assert_eq!(rt.safe_area(), landscape);
+    assert_eq!(rt.core().safe_area(), landscape);
+    assert!(rt.core().commit.dirty);
+    rt.frame(0.0);
+    assert_eq!(rt.safe_area(), landscape);
+    assert_eq!(seen.get(), landscape);
+
+    // Negative and non-finite inputs clamp to 0.0; the Copy array allows borrowing rt.state next.
+    rt.set_safe_area([12.0, -4.0, f32::NAN, f32::INFINITY]);
+    assert_eq!(rt.safe_area(), [12.0, 0.0, 0.0, 0.0]);
+    assert_eq!(rt.core().safe_area(), [12.0, 0.0, 0.0, 0.0]);
+    rt.set_safe_area([0.0, 0.0, 0.0, f32::NEG_INFINITY]);
+    let insets = rt.safe_area();
+    assert_eq!(insets, [0.0; 4]);
+    rt.frame(0.0);
+    assert_eq!(rt.safe_area(), [0.0; 4]);
+    assert_eq!(seen.get(), insets);
+    let state: &mut Rc<Cell<[f32; 4]>> = &mut rt.state;
+    assert_eq!(state.get(), insets);
+}

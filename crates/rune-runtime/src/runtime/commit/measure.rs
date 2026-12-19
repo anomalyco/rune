@@ -183,7 +183,6 @@ impl RuntimeCore {
             (m.window_key, m.window_title, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None, None);
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
-            m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         }
         (m, &mut self.text)
     }
@@ -256,7 +255,7 @@ impl Measurement<'_> {
             safe_area: self.safe_area,
             keyboard_inset: self.keyboard_inset,
             keyboard_inset_target: self.keyboard_inset_target,
-            keyboard_inset_read: self.keyboard_inset_read.clone(),
+            keyboard_inset_read: Rc::new(std::cell::Cell::new(false)),
             popup_fallback_open: self.popup_fallback_open.clone(),
             keymap: self.keymap.clone(),
             edr_headroom: self.edr_headroom.clone(),
@@ -527,7 +526,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), system_screen_reader_read: Some(self.system_screen_reader_read),
-            clock_generation_read: Some(self.clock_generation_read),
+            clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
@@ -627,6 +626,7 @@ impl Measurement<'_> {
             self.time_scale = cx.time_scale;
             self.zoom = cx.zoom;
             self.defaults = cx.defaults;
+            if let Some(policy) = replayed.keyboard_shift { self.defaults.keyboard_shift = policy; }
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;
@@ -639,7 +639,7 @@ impl Measurement<'_> {
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
             self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status; self.system_screen_reader_read = cx.system_screen_reader_read.get() || replayed.system_screen_reader;
-            self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation;
+            self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation; self.keyboard_inset_read = cx.keyboard_inset_read.get() || replayed.keyboard_inset;
             self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -775,7 +775,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub primary_pointer_read: Option<bool>, #[doc(hidden)] pub edr_headroom_read: Option<bool>,
     #[doc(hidden)] pub shader_status_reads: Option<Vec<u64>>,
     #[doc(hidden)] pub network_status_read: Option<bool>, #[doc(hidden)] pub shortcuts_inhibit_status_read: Option<bool>, #[doc(hidden)] pub system_screen_reader_read: Option<bool>,
-    #[doc(hidden)] pub clock_generation_read: Option<bool>, #[doc(hidden)] pub view_wall_wake: Option<Option<i128>>,
+    #[doc(hidden)] pub clock_generation_read: Option<bool>, #[doc(hidden)] pub keyboard_inset_read: Option<bool>, #[doc(hidden)] pub view_wall_wake: Option<Option<i128>>,
     #[doc(hidden)] pub app_drag_read: Option<AppDragCommitRead>,
     #[doc(hidden)] pub layout_reads: layout_read::LayoutReads,
     #[doc(hidden)] pub memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
