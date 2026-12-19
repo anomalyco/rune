@@ -639,3 +639,84 @@ fn panic_inside_verification_closure_restores_verify_and_probe_state() {
     );
     clear_stale_memo_reuses();
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn secure_diffs_redact_memo_id_and_role() {
+    struct State {
+        step: u8,
+        changed: bool,
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let _ = s.tick;
+        let (step, changed) = (s.step, s.changed);
+        let role = if changed { "secret-role-new" } else { "secret-role-old" };
+        let val = if changed { "tok-new-secret" } else { "tok-old-secret" };
+        match step {
+            0 => memo("secret-memo-id", 0, || el().secure().label(val)),
+            1 => memo("secret-memo-id", 0, || if changed { el() } else { el().secure() }),
+            2 => memo("secret-memo-id", 0, || if changed { el().secure() } else { el() }),
+            3 => memo("secret-memo-id", 0, || el().secure().role(role)),
+            4 => memo("public-memo-id", 0, || col().child(el().secure().role(role))),
+            5 => memo("secret-memo-id", 0, || col().secure().child(el().role(role))),
+            6 => memo("secret-memo-id", 0, || {
+                (if changed { el() } else { el().secure() }).role(role)
+            }),
+            7 => memo("secret-memo-id", 0, || {
+                (if changed { el().secure() } else { el() }).role(role)
+            }),
+            _ => memo("public-memo-id", 0, || {
+                el().role(if changed { "link" } else { "button" })
+            }),
+        }
+    }
+
+    let check = |step: u8| -> String {
+        let mut rt = Runtime::new(
+            State { step, changed: false, tick: 0 },
+            view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.verify_memos(MemoVerifyMode::WARN);
+        rt.frame(0.0);
+        rt.update(|s, _| s.changed = true);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(2.0 / 60.0);
+        let warnings = rt.stale_memo_reuses();
+        assert_eq!(warnings.len(), 1, "step {step}: {warnings:?}");
+        warnings[0].clone()
+    };
+
+    let redacted_cases = [
+        (0, "stale memo [redacted] reused at /[redacted] (label: [redacted] -> [redacted])"),
+        (1, "stale memo [redacted] reused at /[redacted] (a11y: secure true -> false)"),
+        (2, "stale memo [redacted] reused at /[redacted] (a11y: secure false -> true)"),
+        (3, "stale memo [redacted] reused at /[redacted] (role: [redacted] -> [redacted])"),
+        (4, "stale memo \"public-memo-id\" reused at /public-memo-id/#0 (role: [redacted] -> [redacted])"),
+        (5, "stale memo [redacted] reused at /[redacted]/#0 (role: [redacted] -> [redacted])"),
+        (6, "stale memo [redacted] reused at /[redacted] (role: [redacted] -> [redacted])"),
+        (7, "stale memo [redacted] reused at /[redacted] (role: [redacted] -> [redacted])"),
+    ];
+    for (step, expected) in redacted_cases {
+        let w = check(step);
+        assert!(w.contains(expected), "step {step}: expected {expected} in {w}");
+        assert!(
+            !w.contains("secret-memo-id")
+                && !w.contains("secret-role-old")
+                && !w.contains("secret-role-new")
+                && !w.contains("tok-old")
+                && !w.contains("tok-new"),
+            "step {step}: secret leaked in {w}",
+        );
+    }
+
+    let w_pub = check(8);
+    assert!(
+        w_pub.contains("stale memo \"public-memo-id\" reused at /public-memo-id (role: \"button\" -> \"link\")"),
+        "unexpected non-secure role diff: {w_pub}",
+    );
+    clear_stale_memo_reuses();
+}

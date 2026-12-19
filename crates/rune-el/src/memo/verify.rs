@@ -472,7 +472,7 @@ fn active_region_mode(scope_mode: Option<MemoVerifyMode>) -> MemoVerifyMode {
         .as_ref()
         .map_or(key, |(id, _)| id.as_ref());
     if let Some(d) = diff::diff_el(reused, &fresh) {
-        record_stale_reuse(memo_id, &d, strict, site);
+        record_stale_reuse(memo_id, diff::is_secure_el(reused, &fresh), &d, strict, site);
     }
 }
 
@@ -481,17 +481,19 @@ fn active_region_mode(scope_mode: Option<MemoVerifyMode>) -> MemoVerifyMode {
 #[inline(never)]
 fn record_stale_reuse(
     memo_id: &str,
+    secure: bool,
     diff: &diff::MemoDiff,
     strict: bool,
     site: &std::panic::Location<'_>,
 ) {
-    let head = format!("rune: stale memo {memo_id:?} reused at {} ({}", diff.path, diff.kind);
+    let display_id = if secure { "[redacted]".to_owned() } else { format!("{memo_id:?}") };
+    let head = format!("rune: stale memo {display_id} reused at {} ({}", diff.path, diff.kind);
     let detail = match &diff.detail {
         Some(d) => format!("{}: {d}", diff.kind),
         None => diff.kind.to_owned(),
     };
     let message = format!(
-        "rune: stale memo {memo_id:?} reused at {} ({detail}) [{}:{}]: version matched while \
+        "rune: stale memo {display_id} reused at {} ({detail}) [{}:{}]: version matched while \
          rebuilt subtree differed. Include every input the closure reads in version \
          (set RUNE_VERIFY_MEMO=panic to panic).",
         diff.path,

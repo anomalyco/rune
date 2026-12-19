@@ -152,11 +152,12 @@ fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<Memo
         return Some(diff(path, "key", detail));
     }
     if a.role_name() != b.role_name() || a.explicit_group() != b.explicit_group() {
-        return Some(diff(
-            path,
-            "role",
-            Some(format!("{:?} -> {:?}", a.role_name(), b.role_name())),
-        ));
+        let detail = if secure {
+            Some("[redacted] -> [redacted]".to_owned())
+        } else {
+            Some(format!("{:?} -> {:?}", a.role_name(), b.role_name()))
+        };
+        return Some(diff(path, "role", detail));
     }
     let ignored_flags = ElFlags::HAS_VIRTUAL | ElFlags::HAS_PORTAL | ElFlags::HAS_RETAINED | ElFlags::MEMO_EXTENDED | ElFlags::VIRTUAL_MOUNT;
     let (mut fa, mut fb) = (a.flags, b.flags);
@@ -272,7 +273,7 @@ fn is_secure_node(el: &El) -> bool {
         || el.cold.input.as_ref().is_some_and(|i| i.secure || i.edit.is_secure())
 }
 
-fn is_secure_el(a: &El, b: &El) -> bool {
+pub(super) fn is_secure_el(a: &El, b: &El) -> bool {
     is_secure_node(a) || is_secure_node(b)
 }
 
