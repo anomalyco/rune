@@ -77,9 +77,8 @@ impl RuntimeCore {
         for list_path in lists {
             let Some(v) = self.commit.virtuals.get(&list_path) else { continue };
             let count = v.keys.len();
-            let range = v.range.clone();
             let mut candidate_rows: Vec<usize> = (0..count)
-                .filter(|r| !range.contains(r))
+                .filter(|&r| !v.is_mounted(r))
                 .filter(|&r| {
                     let rk = &v.keys[r];
                     selector == rk
@@ -88,7 +87,7 @@ impl RuntimeCore {
                 })
                 .collect();
             if candidate_rows.is_empty() {
-                candidate_rows.extend((0..count).filter(|r| !range.contains(r)).take(MAX_VIRTUAL_COPY_ROWS));
+                candidate_rows.extend((0..count).filter(|&r| !v.is_mounted(r)).take(MAX_VIRTUAL_COPY_ROWS));
             }
             for r in candidate_rows {
                 let (mut texts, mut providers) = (Vec::new(), Vec::new());

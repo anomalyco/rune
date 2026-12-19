@@ -209,6 +209,30 @@ impl types::TreeState {
             v.at(raw, held)
         }
     }
+
+    /// Resolves `(local_scroll_x, viewport_w)` for a 2D column-windowed `virtual_grid`, or `None`
+    /// when column windowing is inactive or its horizontal scroll/clip viewport is missing/hidden.
+    #[inline]
+    #[doc(hidden)] pub fn virtual_grid_scroll_x(
+        &self,
+        scrolls: &HashMap<NodeId, ScrollState>,
+        v: &crate::el::virtual_list::VirtualList,
+    ) -> Option<(f64, f32)> {
+        if !v.grid_col_window_ok || v.grid_cols <= 1 || v.keys.is_empty() {
+            return None;
+        }
+        let sxi = self.index_of_path(v.grid_scroll_x_path())?;
+        let sn = &self.nodes[sxi];
+        if sn.hidden() {
+            return None;
+        }
+        let raw_x = if sn.scroll_axes.x() {
+            scrolls.get(&sn.id).map_or(0.0, |s| s.x.offset)
+        } else {
+            0.0
+        };
+        Some((raw_x - v.grid_left, sn.local.w))
+    }
 }
 
 impl RuntimeCore {
@@ -239,6 +263,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.viewport_uncovered(offset, pinned)
+            || self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.col_window_uncovered(sx, vw))
     }
 
     /// Scans live, non-exiting virtual lists with `on_visible_rows` whose visible range changed
@@ -445,11 +470,15 @@ impl RuntimeCore {
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.needs_window(offset, pinned)
+            || self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw))
     }
 
     #[doc(hidden)] pub fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
+        if self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw)) {
+            return true;
+        }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         if !v.needs_window(offset, pinned) {
             return false;
@@ -535,11 +564,14 @@ impl RuntimeCore {
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             wanted = true;
-            let is_moving = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
+            let is_moving = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving())
+                || v.grid_scroll_x_path.as_deref().and_then(|p| self.tree.id_of_path(p)).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
             moved |= is_moving;
             if tail_only {
                 let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+                let col_need = self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
                 tail_only = !is_moving
+                    && !col_need
                     && v.fill_mode() == crate::el::VirtualFill::Budgeted
                     && !v.needs_mounted_window(offset, pinned)
                     && v.idle_overscan_covered(offset, pinned);
@@ -555,7 +587,8 @@ impl RuntimeCore {
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
-            unfilled += v.unfilled(offset, pinned).max(usize::from(v.has_unhydrated_prefix()));
+            let col_need = self.tree.virtual_grid_scroll_x(&self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
+            unfilled += v.unfilled(offset, pinned).max(usize::from(v.has_unhydrated_prefix() || col_need));
         }
         unfilled
     }

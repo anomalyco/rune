@@ -10,6 +10,9 @@ use super::*;
     #[doc(hidden)] pub old_list_idx: usize,
     #[doc(hidden)] pub list_subtree_end: usize,
     #[doc(hidden)] pub range: Range<usize>,
+    #[doc(hidden)] pub grid_cols: usize,
+    #[doc(hidden)] pub col_range: Range<usize>,
+    #[doc(hidden)] pub grid_col_style: Option<(usize, f32, f32, f32, bool)>,
     #[doc(hidden)] pub pinned_headers: crate::el::virtual_list::PinnedHeaders,
     #[doc(hidden)] pub pinned_tops: crate::el::virtual_list::PinnedSlot<f32>,
     #[doc(hidden)] pub pad_start: f32,
@@ -51,7 +54,12 @@ use super::*;
 
 impl ListPlan {
     #[doc(hidden)] pub fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_headers.with_window(self.range.clone())
+        crate::el::virtual_list::VirtualList::mounted_indices_of(
+            &self.pinned_headers,
+            self.range.clone(),
+            self.grid_cols,
+            self.col_range.clone(),
+        )
     }
 
     #[doc(hidden)] pub fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
@@ -400,13 +408,24 @@ impl EmitCtx<'_> {
                         } else {
                             list_style.set_pad_top(plan.pad_start);
                             list_style.set_pad_bottom(plan.pad_end);
+                            if let Some((cols, cell_w, pad_l, pad_r, update_tracks)) = plan.grid_col_style {
+                                if update_tracks
+                                    && (cfg!(feature = "hot") || crate::el::used::virtual_grid_used())
+                                    && cell_w > 0.0
+                                {
+                                    let tracks = vec![(cell_w, 0.0); cols.max(1)];
+                                    list_style.set_grid_columns(&tracks);
+                                }
+                                list_style.set_pad_left(pad_l);
+                                list_style.set_pad_right(pad_r);
+                            }
                         }
                         let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
 
-                        let mut row_slots = Vec::with_capacity(plan.range.len() + plan.pinned_headers.len());
+                        let mounted_iter = plan.mounted_indices();
+                        let mut row_slots = Vec::with_capacity(mounted_iter.size_hint().0);
                         let mut any_row_dirty = false;
                         let no_built_rows = plan.built_rows.is_empty();
-                        let mounted_iter = plan.mounted_indices();
                         let mut built_iter = plan.built_rows.into_iter().peekable();
                         let keys = &self.virtuals[&plan.path].keys;
                         for (pos, row_i) in mounted_iter.enumerate() {

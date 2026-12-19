@@ -498,7 +498,7 @@ impl RuntimeCore {
             return false;
         };
         let (r0, r1) = (ra.min(rb), ra.max(rb));
-        !v.is_mounted(r0) || !v.is_mounted(r1) || r0 < v.range.start || r1 >= v.range.end
+        !v.is_mounted(r0) || !v.is_mounted(r1) || r0 < v.range.start || r1 >= v.range.end || (v.is_col_windowed() && r0 / v.grid_cols != r1 / v.grid_cols)
     }
 
     /// Full `list_path` of the active `host_owned` selection, if any.

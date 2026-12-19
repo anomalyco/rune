@@ -294,6 +294,7 @@ impl RuntimeCore {
                 let start = r0.saturating_add(1).max(range.start);
                 let end = r1.min(range.end);
                 let keys: Vec<String> = (start..end)
+                    .filter(|&r| v.is_mounted(r))
                     .filter_map(|r| v.keys.get(r).map(|k| k.as_str().to_owned()))
                     .collect();
                 for key in keys {
@@ -326,6 +327,7 @@ impl RuntimeCore {
                 let start = r0.saturating_add(1).max(range.start);
                 let end = r1.min(range.end);
                 let keys: Vec<String> = (start..end)
+                    .filter(|&r| v.is_mounted(r))
                     .filter_map(|r| v.keys.get(r).map(|k| k.as_str().to_owned()))
                     .collect();
                 for key in keys {
@@ -374,7 +376,7 @@ impl RuntimeCore {
         let (o0, o1) = (self.tree_order(EndRef::Mounted(i0)), self.tree_order(EndRef::Mounted(i1)));
         let (first_ord, last_ord) = if o0 <= o1 { (o0, o1) } else { (o1, o0) };
         self.commit.virtuals.iter().any(|(list_path, v)| {
-            if v.keys.is_empty() || (v.range.start == 0 && v.range.end >= v.keys.len()) {
+            if v.keys.is_empty() || (v.range.start == 0 && v.range.end >= v.keys.len() && !v.is_col_windowed()) {
                 return false;
             }
             let Some(ln) = self.selection_live(list_path) else { return false };
@@ -444,9 +446,14 @@ impl RuntimeCore {
             if start_r >= end_r {
                 continue;
             }
-            let head = start_r..end_r.min(v.range.start);
-            let tail = start_r.max(v.range.end)..end_r;
-            if head.chain(tail).any(|r| !v.is_mounted(r) && !v.selection.pins.has_text_row(&v.keys[r])) {
+            let has_unmounted = if v.is_col_windowed() {
+                (start_r..end_r).any(|r| !v.is_mounted(r) && !v.selection.pins.has_text_row(&v.keys[r]))
+            } else {
+                let head = start_r..end_r.min(v.range.start);
+                let tail = start_r.max(v.range.end)..end_r;
+                head.chain(tail).any(|r| !v.is_mounted(r) && !v.selection.pins.has_text_row(&v.keys[r]))
+            };
+            if has_unmounted {
                 return true;
             }
         }
@@ -472,7 +479,7 @@ impl RuntimeCore {
         self.commit.virtuals.iter().any(|(list_path, v)| {
             if !v.selection.skip_eager_selection
                 || v.keys.is_empty()
-                || (v.range.start == 0 && v.range.end >= v.keys.len())
+                || (v.range.start == 0 && v.range.end >= v.keys.len() && !v.is_col_windowed())
             {
                 return false;
             }
@@ -572,6 +579,9 @@ impl RuntimeCore {
 fn span_has_unmounted(v: &crate::el::virtual_list::VirtualList, r0: usize, r1: usize) -> bool {
     if r0 == r1 {
         return !v.is_mounted(r0);
+    }
+    if v.is_col_windowed() {
+        return r0 / v.grid_cols != r1 / v.grid_cols || !v.is_mounted(r0) || !v.is_mounted(r1);
     }
     if r1 >= v.range.end {
         return true;
