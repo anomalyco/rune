@@ -659,8 +659,15 @@ fn retained_update_preserves_retained_commit_and_invalidates_uncommitted_copy() 
         (rt, views)
     };
 
-    // 1. `update_retained` must keep `CommitKind::Retained` reachable (no root rebuild).
+    // 1. `update_retained` must keep `CommitKind::Retained` reachable (no root rebuild) once the
+    //    sibling `virtual_rows` list has finished its Frame-0 overscan fill.
     let (mut rt_ret, views) = make();
+    for _ in 0..16 {
+        if !rt_ret.frame(0.02) && rt_ret.wake_deadline().is_none() {
+            break;
+        }
+    }
+    let views_before = views.get();
     rt_ret.update_retained(|s, tx| {
         s.count = 1;
         tx.instant();
@@ -671,7 +678,7 @@ fn retained_update_preserves_retained_commit_and_invalidates_uncommitted_copy() 
     rt_ret.frame(FRAME_DT);
     assert_eq!(
         views.get(),
-        1,
+        views_before,
         "root view must not re-run for update_retained"
     );
     assert_eq!(rt_ret.retained_stats().splices, 1);
