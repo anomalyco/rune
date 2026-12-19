@@ -5,7 +5,7 @@ use std::sync::{
 
 use rune::{
     Color, Cx, El, Env, Key, KeyEvent, Mods, RetainedFallbackReason, RetainedRegion, Runtime, col,
-    el,
+    el, row,
 };
 
 use super::*;
@@ -229,14 +229,19 @@ fn track_on_color_overrides_checked_fill_across_appearances_while_preserving_off
 enum SwitchRepairMode {
     Normal,
     Disabled,
+    Unfocusable,
     Hidden,
     ZeroSize,
     Invisible,
     Inert,
+    Removed,
     Replaced,
     RoleChanged,
     ParentDisabled,
     ParentInvisible,
+    ParentInert,
+    Modal,
+    A11yHidden,
 }
 
 fn all_states_of(node: &rune::rune_json::Value) -> Vec<&str> {
@@ -252,6 +257,42 @@ fn all_states_of(node: &rune::rune_json::Value) -> Vec<&str> {
 
 fn focused_key_of<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
+fn focused_path_of<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).map(|e| e.path)
+}
+
+fn boot_and_focus<S: 'static>(rt: &mut Runtime<S>, key: Option<&str>, dt: f64) {
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(dt);
+    if let Some(key) = key {
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(dt);
+        if rt.stale() {
+            rt.frame(dt);
+        }
+    }
+}
+
+fn assert_focus_fallback<S: 'static>(
+    iso: &Runtime<S>,
+    full: &Runtime<S>,
+    views: &AtomicUsize,
+    v0: usize,
+    label: &str,
+) {
+    assert!(views.load(Ordering::Relaxed) > v0, "{label}: expected outer rebuild");
+    let stats = iso.retained_stats();
+    assert_eq!(
+        (stats.splices, stats.fallbacks, stats.last_fallback),
+        (0, 1, Some(RetainedFallbackReason::FocusOrIme)),
+        "{label}: expected FocusOrIme fallback",
+    );
+    assert_eq!(focused_path_of(iso), focused_path_of(full), "{label}: focused path");
+    assert_eq!(iso.accessibility_json(), full.accessibility_json(), "{label}: a11y");
+    assert_instances_eq(iso, full, label);
 }
 
 fn assert_instances_eq<S: 'static>(iso: &Runtime<S>, full: &Runtime<S>, ctx: &str) {
@@ -524,33 +565,61 @@ fn focused_switch_in_retained_region_falls_back_when_focus_needs_repair() {
                             s.focus_events.push(focused);
                         })
                 };
-                let (inner, parent_disabled, parent_opacity) = match s.mode {
-                    SwitchRepairMode::Normal => (make_switch("toggle", false), false, 1.0),
-                    SwitchRepairMode::Disabled => (make_switch("toggle", true), false, 1.0),
-                    SwitchRepairMode::Hidden => {
-                        (make_switch("toggle", false).hidden(true), false, 1.0)
+                let (mut parent_disabled, mut parent_opacity, mut parent_inert) = (false, 1.0, false);
+                let mut extra = None;
+                let inner = match s.mode {
+                    SwitchRepairMode::Normal => Some(make_switch("toggle", false)),
+                    SwitchRepairMode::Disabled => Some(make_switch("toggle", true)),
+                    SwitchRepairMode::Unfocusable => {
+                        Some(make_switch("toggle", false).focusable(false))
                     }
+                    SwitchRepairMode::Hidden => Some(make_switch("toggle", false).hidden(true)),
                     SwitchRepairMode::ZeroSize => {
-                        (el().key("toggle").role("switch").focusable(true).size(0.0, 0.0), false, 1.0)
+                        Some(el().key("toggle").role("switch").focusable(true).size(0.0, 0.0))
                     }
-                    SwitchRepairMode::Invisible => {
-                        (make_switch("toggle", false).opacity(0.0), false, 1.0)
+                    SwitchRepairMode::Invisible => Some(make_switch("toggle", false).opacity(0.0)),
+                    SwitchRepairMode::Inert => Some(make_switch("toggle", false).inert()),
+                    SwitchRepairMode::Removed => None,
+                    SwitchRepairMode::Replaced => Some(make_switch("toggle-b", false)),
+                    SwitchRepairMode::RoleChanged => {
+                        Some(el().key("toggle").role("button").focusable(true).size(80.0, 24.0))
                     }
-                    SwitchRepairMode::Inert => (make_switch("toggle", false).inert(), false, 1.0),
-                    SwitchRepairMode::Replaced => (make_switch("toggle-b", false), false, 1.0),
-                    SwitchRepairMode::RoleChanged => (
-                        el().key("toggle").role("button").focusable(true).size(80.0, 24.0),
-                        false,
-                        1.0,
-                    ),
-                    SwitchRepairMode::ParentDisabled => (make_switch("toggle", false), true, 1.0),
-                    SwitchRepairMode::ParentInvisible => (make_switch("toggle", false), false, 0.0),
+                    SwitchRepairMode::ParentDisabled => {
+                        parent_disabled = true;
+                        Some(make_switch("toggle", false))
+                    }
+                    SwitchRepairMode::ParentInvisible => {
+                        parent_opacity = 0.0;
+                        Some(make_switch("toggle", false))
+                    }
+                    SwitchRepairMode::ParentInert => {
+                        parent_inert = true;
+                        Some(make_switch("toggle", false))
+                    }
+                    SwitchRepairMode::Modal => {
+                        let ok = el().key("dlg-ok").role("button").label("OK").focusable(true).size(40.0, 20.0);
+                        extra = Some(el().key("dlg").role("dialog").label("Confirm").modal_trap().absolute(0.0, 0.0).size(80.0, 24.0).child(ok));
+                        Some(make_switch("toggle", false))
+                    }
+                    SwitchRepairMode::A11yHidden => {
+                        Some(make_switch("toggle", false).a11y_hidden())
+                    }
                 };
-                el().key("wrap")
+                let mut wrap = el()
+                    .key("wrap")
                     .size(200.0, 32.0)
                     .disabled(parent_disabled)
-                    .opacity(parent_opacity)
-                    .child(inner)
+                    .opacity(parent_opacity);
+                if parent_inert {
+                    wrap = wrap.inert();
+                }
+                if let Some(inner) = inner {
+                    wrap = wrap.child(inner);
+                }
+                if let Some(extra) = extra {
+                    wrap = wrap.child(extra);
+                }
+                wrap
             })
             .size(200.0, 32.0);
         let after = el()
@@ -608,14 +677,18 @@ fn focused_switch_in_retained_region_falls_back_when_focus_needs_repair() {
 
     for mode in [
         SwitchRepairMode::Disabled,
+        SwitchRepairMode::Unfocusable,
         SwitchRepairMode::Hidden,
         SwitchRepairMode::ZeroSize,
         SwitchRepairMode::Invisible,
         SwitchRepairMode::Inert,
+        SwitchRepairMode::Removed,
         SwitchRepairMode::Replaced,
         SwitchRepairMode::RoleChanged,
         SwitchRepairMode::ParentDisabled,
         SwitchRepairMode::ParentInvisible,
+        SwitchRepairMode::ParentInert,
+        SwitchRepairMode::Modal,
     ] {
         let label = format!("repair mode {mode:?}");
         let (mut iso, iso_views) = make(true);
@@ -632,17 +705,9 @@ fn focused_switch_in_retained_region_falls_back_when_focus_needs_repair() {
         });
         iso.frame(DT);
         full.frame(DT);
-        assert!(iso_views.load(Ordering::Relaxed) > v0, "{label}: expected outer rebuild");
-        let stats = iso.retained_stats();
-        assert_eq!(
-            (stats.splices, stats.fallbacks, stats.last_fallback),
-            (0, 1, Some(RetainedFallbackReason::FocusOrIme)),
-            "{label}: expected FocusOrIme fallback",
-        );
+        assert_focus_fallback(&iso, &full, &iso_views, v0, &label);
         assert_eq!(focused_key_of(&iso), focused_key_of(&full), "{label}: focused key");
         assert_eq!(iso.state.focus_events, full.state.focus_events, "{label}: focus_events");
-        assert_eq!(iso.accessibility_json(), full.accessibility_json(), "{label}: a11y");
-        assert_instances_eq(&iso, &full, &label);
 
         iso.key(space());
         iso.frame(DT);
@@ -662,5 +727,174 @@ fn focused_switch_in_retained_region_falls_back_when_focus_needs_repair() {
             iso.state.focus_events, full.state.focus_events,
             "{label}: focus_events after Space"
         );
+    }
+
+    // Opening a modal while focus sits outside the region still reports UnsupportedSubtree.
+    let (mut iso, iso_views) = make(true);
+    iso.update(|_, tx| tx.focus("after", true)); iso.frame(DT); if iso.stale() { iso.frame(DT); }
+    let v0 = iso_views.load(Ordering::Relaxed);
+    iso.update_retained(|s, tx| { s.mode = SwitchRepairMode::Modal; tx.instant(); s.handle.invalidate(); });
+    iso.frame(DT);
+    assert!(iso_views.load(Ordering::Relaxed) > v0);
+    assert_eq!(iso.retained_stats().last_fallback, Some(RetainedFallbackReason::UnsupportedSubtree));
+
+    // `a11y_hidden` omits the switch from accessibility without moving focus or forcing rebuild.
+    let (mut iso, iso_views) = make(true);
+    let (mut full, _) = make(false);
+    assert_eq!(iso.accessibility_json(), full.accessibility_json());
+    let v0 = iso_views.load(Ordering::Relaxed);
+    iso.update_retained(|s, tx| { s.mode = SwitchRepairMode::A11yHidden; tx.instant(); s.handle.invalidate(); });
+    full.update(|s, tx| { s.mode = SwitchRepairMode::A11yHidden; tx.instant(); });
+    iso.frame(DT);
+    full.frame(DT);
+    assert_eq!(iso_views.load(Ordering::Relaxed), v0);
+    let st = iso.retained_stats();
+    assert_eq!((st.splices, st.fallbacks, st.last_fallback), (1, 0, None));
+    assert_eq!(focused_key_of(&iso).as_deref(), Some("toggle"));
+    assert!(find_a11y(&iso.accessibility_json(), "toggle").is_none());
+    assert_eq!(iso.accessibility_json(), full.accessibility_json());
+    assert_instances_eq(&iso, &full, "a11y_hidden");
+    iso.key(space()); iso.frame(DT);
+    full.key(space()); full.frame(DT);
+    assert_eq!((iso.state.count, full.state.count), (1, 1));
+    assert_eq!(iso.accessibility_json(), full.accessibility_json());
+    assert_instances_eq(&iso, &full, "a11y_hidden after Space");
+}
+
+#[test]
+fn retained_switch_guards_keys_return_anchor_and_focus_follows() {
+    const DT: f64 = 1.0 / 60.0;
+
+    // 1. Keyed sibling insertion and removal around a keyed focused switch still splices cleanly.
+    struct Keyed { on: bool, lead: bool, trail: bool, handle: RetainedRegion, kit: Kit, views: Arc<AtomicUsize> }
+    fn keyed_view(s: &Keyed, _: &mut Cx<Keyed>) -> El {
+        s.views.fetch_add(1, Ordering::Relaxed);
+        let header = s.handle.view("header", |s: &Keyed, _| {
+            let mut r = row().key("wrap").size(260.0, 32.0);
+            if s.lead { r = r.child(el().key("lead").size(20.0, 20.0)); }
+            r = r.child(Switch::new(s.on).key("toggle").label("Show").build(&s.kit));
+            if s.trail { r = r.child(el().key("trail").size(20.0, 20.0)); }
+            r
+        }).size(260.0, 32.0);
+        col().size(320.0, 120.0).child(header)
+    }
+    let make_keyed = || {
+        let views = Arc::new(AtomicUsize::new(0));
+        let mut rt = Runtime::new(
+            Keyed { on: false, lead: false, trail: false, handle: RetainedRegion::new(), kit: Kit::neutral(true), views: Arc::clone(&views) },
+            keyed_view, (320.0, 120.0), Env::new(true, 1.0),
+        );
+        boot_and_focus(&mut rt, Some("toggle"), DT);
+        (rt, views)
+    };
+    let (mut iso, iso_views) = make_keyed();
+    let (mut full, _) = make_keyed();
+    let v0 = iso_views.load(Ordering::Relaxed);
+    for (i, (lead, trail, on)) in [(true, false, true), (true, true, false), (false, true, true), (false, false, false)].into_iter().enumerate() {
+        iso.update_retained(|s, tx| { (s.lead, s.trail, s.on) = (lead, trail, on); tx.instant(); s.handle.invalidate(); });
+        full.update(|s, tx| { (s.lead, s.trail, s.on) = (lead, trail, on); tx.instant(); });
+        iso.frame(DT); full.frame(DT);
+        assert_eq!(iso_views.load(Ordering::Relaxed), v0, "keyed shift {i} rebuilt outer");
+        let st = iso.retained_stats();
+        assert_eq!((st.splices, st.fallbacks, st.last_fallback), (i as u64 + 1, 0, None));
+        assert_switch_parity(&iso, &full, on, true, true, &format!("keyed shift {i}"));
+    }
+
+    // 2. Unkeyed switches (replacement or sibling shift) and unkeyed wrappers fall back.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum UnkeyedCase { Replace, InsertBefore, RemoveBefore, UnkeyedWrap }
+    struct Unkeyed { case: UnkeyedCase, step: u8, toggles: u32, handle: RetainedRegion, kit: Kit, views: Arc<AtomicUsize> }
+    fn unkeyed_view(s: &Unkeyed, _: &mut Cx<Unkeyed>) -> El {
+        s.views.fetch_add(1, Ordering::Relaxed);
+        let header = s.handle.view("header", |s: &Unkeyed, _| {
+            let sw = Switch::new(s.case == UnkeyedCase::UnkeyedWrap && s.step != 0)
+                .label(if s.step == 0 { "First" } else { "Second" })
+                .on_toggle(|s: &mut Unkeyed| s.toggles += 1);
+            if s.case == UnkeyedCase::UnkeyedWrap {
+                return row().size(260.0, 32.0).child(sw.key("toggle").build(&s.kit));
+            }
+            let mut r = row().key("wrap").size(260.0, 32.0);
+            let lead = matches!((s.case, s.step != 0), (UnkeyedCase::InsertBefore, true) | (UnkeyedCase::RemoveBefore, false));
+            if lead { r = r.child(el().key("lead").size(20.0, 20.0)); }
+            r.child(sw.build(&s.kit))
+        }).size(260.0, 32.0);
+        col().size(320.0, 120.0).child(header)
+    }
+    for case in [UnkeyedCase::Replace, UnkeyedCase::InsertBefore, UnkeyedCase::RemoveBefore, UnkeyedCase::UnkeyedWrap] {
+        let make = || {
+            let views = Arc::new(AtomicUsize::new(0));
+            let mut rt = Runtime::new(
+                Unkeyed { case, step: 0, toggles: 0, handle: RetainedRegion::new(), kit: Kit::neutral(true), views: Arc::clone(&views) },
+                unkeyed_view, (320.0, 120.0), Env::new(true, 1.0),
+            );
+            if case == UnkeyedCase::UnkeyedWrap {
+                boot_and_focus(&mut rt, Some("toggle"), DT);
+            } else {
+                boot_and_focus(&mut rt, None, DT);
+                let sw = rt.elements().into_iter().find(|e| e.role == "switch").expect("unkeyed switch");
+                assert!(sw.key.is_none(), "{case:?}: expected unkeyed switch");
+                let (x, y) = (sw.rect[0] + sw.rect[2] * 0.5, sw.rect[1] + sw.rect[3] * 0.5);
+                rt.pointer_move(x, y); rt.pointer_down(x, y); rt.pointer_up(x, y);
+                rt.frame(DT);
+                if rt.stale() { rt.frame(DT); }
+            }
+            assert!(rt.elements().into_iter().any(|e| e.focused && e.role == "switch"), "{case:?}: not focused");
+            (rt, views)
+        };
+        let (mut iso, iso_views) = make();
+        let (mut full, _) = make();
+        assert_eq!(iso.state.toggles, full.state.toggles);
+        let v0 = iso_views.load(Ordering::Relaxed);
+        iso.update_retained(|s, tx| { s.step = 1; tx.instant(); s.handle.invalidate(); });
+        full.update(|s, tx| { s.step = 1; tx.instant(); });
+        iso.frame(DT); full.frame(DT);
+        assert_focus_fallback(&iso, &full, &iso_views, v0, &format!("unkeyed {case:?}"));
+    }
+
+    // 3. Host `focus_return` anchors and `focus_follows()` groups (inner, outer, dynamic) fall back.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GuardCase { HostReturnAnchor, InnerFollows, OuterFollows, DynamicFollows }
+    struct Guard { case: GuardCase, triggered: bool, handle: RetainedRegion, kit: Kit, views: Arc<AtomicUsize> }
+    fn guard_view(s: &Guard, _: &mut Cx<Guard>) -> El {
+        s.views.fetch_add(1, Ordering::Relaxed);
+        let mut header = s.handle.view("header", |s: &Guard, _| {
+            let toggle = Switch::new(s.case == GuardCase::HostReturnAnchor && s.triggered).key("toggle").label("Show").build(&s.kit);
+            let mut wrap = row().key("wrap").size(220.0, 32.0);
+            if s.case == GuardCase::HostReturnAnchor { return wrap.child(toggle); }
+            if s.case == GuardCase::InnerFollows || (s.case == GuardCase::DynamicFollows && s.triggered) {
+                wrap = wrap.focus_group().focus_follows();
+            } else if s.case == GuardCase::DynamicFollows {
+                wrap = wrap.focus_group();
+            }
+            let sib = el().key("sib").role("button").label("Other").focusable(true).focus_selected(s.triggered).size(60.0, 24.0);
+            wrap.child(toggle).child(sib)
+        }).size(220.0, 32.0);
+        if s.case == GuardCase::HostReturnAnchor { header = header.focus_return("after"); }
+        let mut root = col().key("root").size(320.0, 120.0);
+        if s.case == GuardCase::OuterFollows { root = root.focus_group().focus_follows(); }
+        root.child(header).child(el().key("after").role("button").label("After").focusable(true).size(60.0, 24.0))
+    }
+    for case in [GuardCase::HostReturnAnchor, GuardCase::InnerFollows, GuardCase::OuterFollows, GuardCase::DynamicFollows] {
+        let make = || {
+            let views = Arc::new(AtomicUsize::new(0));
+            let mut rt = Runtime::new(
+                Guard { case, triggered: false, handle: RetainedRegion::new(), kit: Kit::neutral(true), views: Arc::clone(&views) },
+                guard_view, (320.0, 120.0), Env::new(true, 1.0),
+            );
+            boot_and_focus(&mut rt, Some("toggle"), DT);
+            assert_eq!(focused_key_of(&rt).as_deref(), Some("toggle"));
+            (rt, views)
+        };
+        let (mut iso, iso_views) = make();
+        let (mut full, _) = make();
+        let v0 = iso_views.load(Ordering::Relaxed);
+        iso.update_retained(|s, tx| { s.triggered = true; tx.instant(); s.handle.invalidate(); });
+        full.update(|s, tx| { s.triggered = true; tx.instant(); });
+        iso.frame(DT); full.frame(DT);
+        let label = format!("guard {case:?}");
+        assert_focus_fallback(&iso, &full, &iso_views, v0, &label);
+        if case != GuardCase::HostReturnAnchor {
+            assert_eq!(focused_key_of(&iso).as_deref(), Some("sib"), "{label}: redirected focus");
+        }
     }
 }

@@ -14,8 +14,8 @@ use super::*;
 #[doc(hidden)] pub mod virtuals;
 #[doc(hidden)] pub use virtuals::VirtualSpliceCheckpoint;
 use eligibility::{
-    arr_close, el_splice_blocker, extend_coalesceable_keyed_leaf_run, move_slice_preserving_inputs,
-    path_eq_or_under, rect_close, repair_child_keys,
+    arr_close, el_splice_blocker_with_focus, extend_coalesceable_keyed_leaf_run,
+    move_slice_preserving_inputs, path_eq_or_under, rect_close, repair_child_keys,
 };
 use solve::{
     UntouchedScan, has_definite_size, is_independent_subtree_container, mark_plans_dirty_to_root,
@@ -198,10 +198,18 @@ impl Measurement<'_> {
                         fallback = Some(RetainedFallbackReason::WindowSettingsChanged);
                         break;
                     }
-                    if let Some(reason) =
-                        el_splice_blocker(&child, &plan.path, plan.expected_focused_input.as_deref())
-                            .or_else(|| plan.virtual_focus_blocker(&child))
-                    {
+                    let blocker = el_splice_blocker_with_focus(
+                        &child,
+                        &plan.path,
+                        plan.expected_focused_input.as_deref(),
+                        plan.expected_focused_control.is_some(),
+                    );
+                    if let Some(reason) = match blocker {
+                        Some(RetainedFallbackReason::UnsupportedSubtree) | None => {
+                            plan.virtual_focus_blocker(&child).or(blocker)
+                        }
+                        Some(_) => blocker,
+                    } {
                         fallback = Some(reason);
                         break;
                     }
@@ -489,8 +497,10 @@ impl Measurement<'_> {
                     self.retained,
                     self.defaults.web_focus,
                     &mut can_subtree,
-                ) {
-                    post_flatten_blocker.get_or_insert(reason);
+                ) && (reason == RetainedFallbackReason::FocusOrIme
+                    || post_flatten_blocker.is_none())
+                {
+                    post_flatten_blocker = Some(reason);
                 }
                 old_idx = plan.subtree_end;
             } else if on_spine[old_idx] {

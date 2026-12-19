@@ -21,6 +21,40 @@ fn has_return_to(n: &Node) -> bool {
         .is_some_and(|f| f.return_to.is_some())
 }
 
+/// Whether `nodes[idx]` and every ancestor strictly inside `container_idx` carry a non-empty
+/// explicit key so unkeyed positional segments (`#<index>`) cannot alias a replacement.
+#[inline]
+fn has_explicit_key_chain(nodes: &[Node], container_idx: usize, idx: usize) -> bool {
+    if idx <= container_idx || idx >= nodes.len() {
+        return false;
+    }
+    let mut cur = idx;
+    while cur > container_idx {
+        let Some(n) = nodes.get(cur) else {
+            return false;
+        };
+        if n.key.as_deref().is_none_or(str::is_empty) {
+            return false;
+        }
+        let Some(parent) = n.parent() else {
+            return false;
+        };
+        if parent >= cur {
+            return false;
+        }
+        cur = parent;
+    }
+    cur == container_idx
+}
+
+/// Whether `nodes[idx]` is an item of a `focus_follows()` group whose post-commit `sync_follows`
+/// pass can redirect focus to a selected sibling.
+#[inline]
+fn in_focus_follows_group(nodes: &[Node], idx: usize, web_focus: bool) -> bool {
+    input::focus::query::node_focus_group(nodes, idx, web_focus)
+        .is_some_and(|g| nodes[g].focus.follows == crate::el::FocusFollows::Always)
+}
+
 #[inline]
 fn focused_control_node_eligible(n: &Node, web_focus: bool) -> bool {
     n.input.is_none()
@@ -71,6 +105,9 @@ impl ExpectedFocusedControl {
         web_focus: bool,
     ) -> bool {
         self.new_idx = None;
+        if nodes.get(container_idx).is_some_and(has_return_to) {
+            return false;
+        }
         let mut matched: Option<usize> = None;
         for (offset, n) in nodes[(container_idx + 1)..subtree_end].iter().enumerate() {
             if n.virtual_list() || n.virtual_items() || has_return_to(n) {
@@ -79,17 +116,20 @@ impl ExpectedFocusedControl {
             if n.path.as_str() != self.path.as_str() {
                 continue;
             }
+            let idx = container_idx + 1 + offset;
             if matched.is_some()
+                || !has_explicit_key_chain(nodes, container_idx, idx)
                 || n.key.as_deref() != self.key.as_deref()
                 || n.role() != self.role
                 || n.focus.selected != self.selected
                 || n.focus.follows != self.follows
                 || n.focus.group_opt_out != self.group_opt_out
                 || !focused_control_node_eligible(n, web_focus)
+                || in_focus_follows_group(nodes, idx, web_focus)
             {
                 return false;
             }
-            matched = Some(container_idx + 1 + offset);
+            matched = Some(idx);
         }
         self.new_idx = matched;
         matched.is_some()
@@ -114,6 +154,9 @@ impl SplicePlan {
         can_subtree: &mut bool,
     ) -> Option<RetainedFallbackReason> {
         let container_idx = self.new_idx;
+        let has_focus =
+            self.expected_focused_input.is_some() || self.expected_focused_control.is_some();
+        let mut unsupported = false;
         for i in (container_idx + 1)..self.new_subtree_end {
             let n = &nodes[i];
             let unwindowed_virtual = (n.virtual_list() || n.virtual_items())
@@ -126,13 +169,23 @@ impl SplicePlan {
                 || n.text().is_some_and(|t| t.redacted)
                 || retained.path_to_id.contains_key(n.path.as_str())
             {
-                return Some(if n.input.is_some() || n.ime_cursor() {
-                    RetainedFallbackReason::FocusOrIme
-                } else if retained.path_to_id.contains_key(n.path.as_str()) {
-                    RetainedFallbackReason::NestedRetained
-                } else {
-                    RetainedFallbackReason::UnsupportedSubtree
-                });
+                if n.input.is_some()
+                    || n.ime_cursor()
+                    || (has_focus
+                        && (n.handlers.get().is_some_and(|h| h.modal.is_some())
+                            || n.virtual_list()
+                            || n.virtual_items()))
+                {
+                    return Some(RetainedFallbackReason::FocusOrIme);
+                }
+                if retained.path_to_id.contains_key(n.path.as_str()) {
+                    return Some(RetainedFallbackReason::NestedRetained);
+                }
+                if has_focus {
+                    unsupported = true;
+                    continue;
+                }
+                return Some(RetainedFallbackReason::UnsupportedSubtree);
             }
             if *can_subtree
                 && (node_has_external_layout_dep(n)
@@ -143,9 +196,12 @@ impl SplicePlan {
                 *can_subtree = false;
             }
         }
-        let expected = self.expected_focused_control.as_mut()?;
-        (!expected.match_flattened(nodes, container_idx, self.new_subtree_end, web_focus))
-            .then_some(RetainedFallbackReason::FocusOrIme)
+        if let Some(expected) = self.expected_focused_control.as_mut()
+            && !expected.match_flattened(nodes, container_idx, self.new_subtree_end, web_focus)
+        {
+            return Some(RetainedFallbackReason::FocusOrIme);
+        }
+        unsupported.then_some(RetainedFallbackReason::UnsupportedSubtree)
     }
 }
 
@@ -167,6 +223,7 @@ impl Measurement<'_> {
                 && input::focus::node_sized(nodes, idx)
                 && input::focus::node_visible(nodes, idx)
                 && !input::focus::ancestor_disabled(nodes, idx)
+                && !in_focus_follows_group(nodes, idx, self.defaults.web_focus)
         })
     }
 
@@ -261,13 +318,17 @@ impl Measurement<'_> {
         let mut old_focused_input: Option<String> = None;
         let mut old_focused_control: Option<ExpectedFocusedControl> = None;
         let mut region_has_virtual = false;
-        let mut region_has_return_to = false;
+        let mut region_has_return_to = has_return_to(container);
         for (offset, n) in self.nodes[old_idx + 1..subtree_end].iter().enumerate() {
             if self.retained.path_to_id.contains_key(n.path.as_str()) {
                 return Err(RetainedFallbackReason::NestedRetained);
             }
             if !node_base_spliceable(n) {
-                let reason = if n.input.is_some() || n.ime_cursor() {
+                let reason = if n.input.is_some()
+                    || n.ime_cursor()
+                    || (focused_in_region.is_some()
+                        && n.handlers.get().is_some_and(|h| h.modal.is_some()))
+                {
                     RetainedFallbackReason::FocusOrIme
                 } else {
                     RetainedFallbackReason::UnsupportedSubtree
@@ -309,10 +370,12 @@ impl Measurement<'_> {
                     || old_focused_input.is_some()
                     || old_focused_control.is_some()
                     || n.id == NodeId(0)
+                    || !has_explicit_key_chain(self.nodes, old_idx, idx)
                     || !focused_control_node_eligible(n, self.defaults.web_focus)
                     || !input::focus::node_sized(self.nodes, idx)
                     || !input::focus::node_visible(self.nodes, idx)
                     || input::focus::ancestor_disabled(self.nodes, idx)
+                    || in_focus_follows_group(self.nodes, idx, self.defaults.web_focus)
                 {
                     return Err(RetainedFallbackReason::FocusOrIme);
                 }
@@ -329,7 +392,11 @@ impl Measurement<'_> {
                             && path_eq_or_under(&v.scroll_path, &entry.path)
                     });
                 if !interior_scroll {
-                    return Err(RetainedFallbackReason::UnsupportedSubtree);
+                    return Err(if focused_in_region.is_some() {
+                        RetainedFallbackReason::FocusOrIme
+                    } else {
+                        RetainedFallbackReason::UnsupportedSubtree
+                    });
                 }
             }
         }
