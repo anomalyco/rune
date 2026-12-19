@@ -503,7 +503,7 @@ impl RuntimeCore {
                     P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
                     P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
                     P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
-                    P::Elements { f } => if let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
                     P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },

@@ -129,6 +129,7 @@ mod theme_blend;
 mod titlebar_action_compat;
 mod tx_blur;
 mod virtual_rows_append;
+mod virtual_rows_grid_latch;
 mod virtual_rows_rekey;
 mod virtual_sticky_headers;
 mod wayland_csd_title;

@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "aat", "accessibility", "animated", "autohint", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
+default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -161,7 +161,7 @@ alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-ren
 # sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
 # `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
 # instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
-desktop-shell = ["full-runtime", "uber-shaders", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
+desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
 hot = ["devtools", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot", "rune-shell/hot", "rune-devtools/hot"]
@@ -301,7 +301,31 @@ pdf-preview = ["rune-image?/pdf-preview"]
 # `rune-text-raster/icons`). Enabled by `default`, `svg`, and `web-browser`; omit under
 # `default-features = false` (for example `text-full` alone) so icon-free builds compile the inert
 # `icon/stub.rs` counterpart instead of the icon rasterizer.
-icons = ["text-full", "rune-text/icons"]
+icons = ["text-full", "rune-text/icons", "rune-runtime-paint/icons"]
+# SMIL-animated SVG icon paint hooks and sampling in `rune-runtime-paint` (`icon_slots_ready`,
+# `predict_icon_slots`, `sample_icon_slots`, `node_has_live_animated_icon`, and
+# `IconPaint::animated`). Enabled by `default` and `desktop-shell`; omit under
+# `default-features = false` (even when `icons` or `web-browser` is on) to fall back to static
+# icon painting without pinning the animated-icon paint hooks.
+animated-icons = ["icons", "rune-runtime-paint/animated-icons"]
+# In-app drag preview paint hooks and rendering (`app_drag_window_pointer`, `app_drag_view_dirty`,
+# `init_app_drag_preview`, `sync_app_drag_preview`, and `paint_app_drag_preview`). Enabled by
+# `default` and `desktop-shell`; omit under `default-features = false` to drop drag-preview
+# painting while keeping public `DragPayload` and `El::drag_preview*` APIs intact.
+app-drag = ["full-runtime", "rune-runtime-paint/app-drag"]
+# CSS Grid layout solver forwarded to `rune-layout/css-grid`. Enabled by `default` and
+# `desktop-shell`; omit under `default-features = false` so Flex-only builds compile out the Grid
+# solver while keeping public `GridTrack`, `GridPlacement`, and `Display::Grid` APIs intact.
+css-grid = ["full-runtime", "rune-layout/css-grid"]
+# Terminal cell-grid paint hook registration (`grid()` / `paint_grid`). Enabled by `default` and
+# `desktop-shell`; omit under `default-features = false` to skip registering
+# `GRID_PAINT_HOOK` while keeping public `Grid` / `GridRow` types intact.
+terminal-grid = ["full-runtime", "rune-runtime-paint/terminal-grid"]
+# Web (`wasm32`) live island/primary memory inspection registry and `AppHandle::memory` /
+# `IslandHandle::memory` sampling backing (`RuntimeCore::memory_estimate`). Enabled by `default`
+# and `desktop-shell`; omit under `default-features = false` so lean web builds keep GPU residency
+# tracking while omitting the memory-inspection registry and returning `None`.
+memory-inspect = ["full-runtime"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by pure-Rust `rune-svg`. Off, those images resolve to `Image::error`.
 svg = ["text-full", "icons", "rune-image/svg", "rune-text/svg"]
@@ -549,6 +573,7 @@ rune-wgsl = { workspace = true }
 rune-a11y = { workspace = true }
 rune-cpu-boot = { workspace = true, features = ["test-hooks"] }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
+rune-layout = { workspace = true, features = ["css-grid"] }
 rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection", "virtual-list"] }
 rune-runtime-a11y = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-runtime-paint = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection"] }

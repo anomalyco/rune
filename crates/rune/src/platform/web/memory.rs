@@ -7,15 +7,19 @@
 
 use crate::platform::web::app::WebAppExt as _;
 use std::cell::RefCell;
+#[cfg(feature = "memory-inspect")]
 use std::collections::HashMap;
 use std::rc::Weak;
 
 use rune_window::window::Window;
 
-use crate::app::{IslandMemory, IslandMemorySharing, SurfaceConfigSummary};
+use crate::app::IslandMemory;
+#[cfg(feature = "memory-inspect")]
+use crate::app::{IslandMemorySharing, SurfaceConfigSummary};
 
 use super::Running;
 
+#[cfg(feature = "memory-inspect")]
 struct MemoryEntry {
     running: Weak<RefCell<Option<Running>>>,
     include_shared: bool,
@@ -23,22 +27,41 @@ struct MemoryEntry {
     last_published: Option<IslandMemory>,
 }
 
+#[cfg(feature = "memory-inspect")]
 #[derive(Default)]
 struct MemoryRegistry {
     primary: HashMap<u64, MemoryEntry>,
     islands: HashMap<u64, MemoryEntry>,
 }
 
+#[cfg(feature = "memory-inspect")]
 thread_local! {
     static MEMORY_REGISTRY: RefCell<MemoryRegistry> = RefCell::default();
 }
 
 /// RAII guard unregistering a [`Running`] canvas from [`MEMORY_REGISTRY`] on close or teardown.
+#[cfg(feature = "memory-inspect")]
 pub(super) struct Registration {
     primary_id: Option<u64>,
     island_id: Option<u64>,
 }
 
+#[cfg(not(feature = "memory-inspect"))]
+pub(super) struct Registration;
+
+#[cfg(not(feature = "memory-inspect"))]
+impl Registration {
+    #[inline(always)]
+    pub(super) fn register(
+        _primary_id: Option<u64>,
+        _island_id: Option<u64>,
+        _running: Weak<RefCell<Option<Running>>>,
+    ) -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "memory-inspect")]
 impl Registration {
     pub(super) fn register(
         primary_id: Option<u64>,
@@ -78,6 +101,7 @@ impl Registration {
     }
 }
 
+#[cfg(feature = "memory-inspect")]
 impl Drop for Registration {
     fn drop(&mut self) {
         let _ = MEMORY_REGISTRY.try_with(|cell| {
@@ -95,6 +119,7 @@ impl Drop for Registration {
 
 /// Drops all live memory-inspection registrations on page exit or fatal shutdown.
 pub(super) fn clear_all() {
+    #[cfg(feature = "memory-inspect")]
     let _ = MEMORY_REGISTRY.try_with(|cell| {
         if let Ok(mut reg) = cell.try_borrow_mut() {
             reg.primary.clear();
@@ -103,6 +128,7 @@ pub(super) fn clear_all() {
     });
 }
 
+#[cfg(feature = "memory-inspect")]
 fn sample_entry(primary: bool, id: u64) -> Option<IslandMemory> {
     let (weak, include_shared, fallback) = MEMORY_REGISTRY
         .try_with(|cell| {
@@ -145,12 +171,18 @@ fn sample_entry(primary: bool, id: u64) -> Option<IslandMemory> {
 
 /// Samples the primary web canvas backing `shared_id` (`AppHandle::memory`).
 pub(crate) fn sample_primary_memory(shared_id: u64) -> Option<IslandMemory> {
-    sample_entry(true, shared_id)
+    #[cfg(feature = "memory-inspect")]
+    { sample_entry(true, shared_id) }
+    #[cfg(not(feature = "memory-inspect"))]
+    { let _ = shared_id; None }
 }
 
 /// Samples the sibling web island backing `island_id` (`IslandHandle::memory`).
 pub(crate) fn sample_island_memory(island_id: u64) -> Option<IslandMemory> {
-    sample_entry(false, island_id)
+    #[cfg(feature = "memory-inspect")]
+    { sample_entry(false, island_id) }
+    #[cfg(not(feature = "memory-inspect"))]
+    { let _ = island_id; None }
 }
 
 impl Running {
@@ -163,6 +195,13 @@ impl Running {
         self.draw.gpu().filter(|side| !side.gpu.is_lost())
     }
 
+    #[cfg(not(feature = "memory-inspect"))]
+    #[inline(always)]
+    fn has_memory_inspector(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "memory-inspect")]
     fn has_memory_inspector(&self) -> bool {
         let primary_id = self._memory.primary_id;
         let island_id = self._memory.island_id;
@@ -183,6 +222,7 @@ impl Running {
     }
 
     /// Samples this web canvas's live GPU, surface, CPU runtime, and sharing footprint.
+    #[cfg(feature = "memory-inspect")]
     pub(super) fn sample_memory(&mut self, include_shared: bool) -> IslandMemory {
         let (gpu, configured_surface, device_shared) = match self.live_gpu() {
             Some(side) => {
@@ -210,6 +250,11 @@ impl Running {
         )
     }
 
+    #[cfg(not(feature = "memory-inspect"))]
+    #[inline(always)]
+    fn update_cached_memory_snapshot(&mut self) {}
+
+    #[cfg(feature = "memory-inspect")]
     fn update_cached_memory_snapshot(&mut self) {
         let primary_id = self._memory.primary_id;
         let island_id = self._memory.island_id;
@@ -235,6 +280,11 @@ impl Running {
         });
     }
 
+    #[cfg(not(feature = "memory-inspect"))]
+    #[inline(always)]
+    fn clear_cached_memory_gpu(&self) {}
+
+    #[cfg(feature = "memory-inspect")]
     fn clear_cached_memory_gpu(&self) {
         let primary_id = self._memory.primary_id;
         let island_id = self._memory.island_id;

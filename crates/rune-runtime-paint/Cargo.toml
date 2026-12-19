@@ -14,34 +14,46 @@ doctest = false
 [features]
 default = [
     "a11y-tree",
+    "animated-icons",
+    "app-drag",
     "desktop-shell",
     "devtools",
     "headless",
     "hunspell",
+    "icons",
     "json",
     "media",
     "retained-paint",
     "spellcheck",
+    "terminal-grid",
     "text-edit",
     "text-selection",
     "web-video",
 ]
 a11y-tree = ["rune-el/a11y-tree", "rune-runtime/a11y-tree"]
+animated-icons = ["icons"]
+app-drag = []
 desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
 frame-profile = ["tooling", "rune-el/frame-profile", "rune-render-core/frame-profile", "rune-runtime/frame-profile"]
 headless = ["rune-el/headless", "rune-runtime/headless"]
 hot = ["devtools", "rune-runtime/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell", "rune-runtime/hunspell"]
+icons = []
 json = ["rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json"]
 media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media", "rune-runtime/media"]
 retained-paint = ["rune-runtime/retained-paint"]
 spellcheck = ["dep:rune-spell", "rune-el/spellcheck", "rune-runtime/spellcheck"]
+terminal-grid = []
 test-helpers = [
     "a11y-tree",
+    "animated-icons",
+    "app-drag",
     "devtools",
     "headless",
+    "icons",
     "retained-paint",
+    "terminal-grid",
     "text-selection",
     "rune-el/test-helpers",
     "rune-runtime/test-helpers",
