@@ -321,6 +321,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         if let Some(why) = c.missed { return why; }
         for &i in &c.drawn_loops {
             if c.slots.iter().any(|s| s.node == i)
+                || c.sequences.iter().any(|s| s.node == i)
                 || c.rotations.iter().any(|s| s.node == i)
                 || c.slides.iter().any(|s| s.owns_node(i))
             {
@@ -349,6 +350,13 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
                         else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a rotation that takes input" }
                         else if n.vis.icon.is_none() { "a rotation without an icon" }
                         else { "a rotation paint didn't record" };
+                }
+                Some(rune_motion::LoopKind::Sequence(seq)) => {
+                    return if self.motion.loop_track(n.id).is_none_or(rune_motion::LoopTrack::is_finite) { "a finite sequence" }
+                        else if seq.moves() { "a sequence that moves" }
+                        else if !n.a11y.hidden { "a sequence screen readers see" }
+                        else if self.motion.loop_track(n.id).and_then(|tr| tr.pose(self.scene.store().node_time(n.id), self.reduced_motion)).is_some_and(|p| p.scale != 1.0) { "a sequence that scales" }
+                        else { "a sequence paint didn't record" };
                 }
                 _ => return "a loop that isn't a cycle, a rotation or a window",
             }
@@ -410,7 +418,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
         let c = &self.paint.keep.or_init().cycles;
-        let has_other_loops = !c.slots.is_empty() || !c.rotations.is_empty() || !c.slides.is_empty();
+        let has_other_loops = !c.slots.is_empty() || !c.sequences.is_empty() || !c.rotations.is_empty() || !c.slides.is_empty();
         let store = self.scene.store();
         for s in &c.dot_cycles {
             let node_time_scale = self
@@ -467,6 +475,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let c = &self.paint.keep.or_init().cycles;
         if c.has_keyed_cycle {
             for s in &c.slots { s.push_rewind_nodes(&self.tree.nodes, &mut changed); }
+            for s in &c.sequences { s.push_rewind_nodes(&self.tree.nodes, &mut changed); }
         }
         if any_slide {
             for sl in &c.slides { sl.push_rewind_nodes(&self.tree.nodes, &mut changed); }

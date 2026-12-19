@@ -489,6 +489,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
         let lists = self.node_lists();
         let slots = &self.paint.keep.or_init().cycles.scrolls;
         let track_slots = &self.paint.keep.or_init().cycles.track_slots;
+        let fill_slots = &self.paint.keep.or_init().cycles.fill_slots;
         let scale_f64 = f64::from(self.env.scale);
         let land_wheels = !self.wheel_glides();
         let commit_gen = self.commit.commit_gen();
@@ -502,7 +503,9 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             if !is_scroll_moving(st, axes_x, axes_y) { continue; }
             let slot_idx = slots.iter().position(|sl| sl.node == v && sl.node_id == vn.id).ok_or("motion: a scroll")?;
             let sl = &slots[slot_idx];
-            if track_slots.iter().any(|ts| ts.node >= sl.node && ts.node < sl.end) { return Err("motion: a scroll"); }
+            if track_slots.iter().any(|ts| ts.node >= sl.node && ts.node < sl.end)
+                || fill_slots.iter().any(|fs| fs.node >= sl.node && fs.node < sl.end)
+            { return Err("motion: a scroll"); }
             if sl.has_pointer_interactive && self.pointer.pos.is_some() { return Err("motion: a scroll"); }
             if axes_y && self.scroll_overflow(v).max(0.0).to_bits() != st.max.to_bits() { return Err("motion: a scroll"); }
             if axes_x && self.plain_scroll_overflow_x(v).max(0.0).to_bits() != st.x.max.to_bits() { return Err("motion: a scroll"); }
