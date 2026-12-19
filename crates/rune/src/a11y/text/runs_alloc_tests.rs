@@ -373,7 +373,7 @@ fn waiting_paragraphs_skip_contextual_shaping_in_fast_mode_and_preserve_exact_mo
                 text(s.as_str())
                     .key("log")
                     .selectable(true)
-                    .font(crate::TextStyle::new(14.0, 400.0))
+                    .font(crate::TextStyle::new(14.0, 400.0).mono())
                     .w(350.0)
                     .by_line(),
             )
