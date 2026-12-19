@@ -18,7 +18,7 @@ impl Drop for TypedPage {
         if !std::thread::panicking()
             && let Some(t) = self.gpu_telemetry.as_deref_mut()
         {
-            t.flush_discarded_touch_presents(&self.frame_reports);
+            t.flush_discarded_touch_presents();
         }
         self.notify_released();
     }
@@ -361,6 +361,10 @@ impl TypedPage {
     pub(in super::super) fn mark_closed_inner(&mut self) {
         self.clear_unlatched_touch();
         #[cfg(target_os = "android")]
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+            t.flush_discarded_touch_presents();
+        }
+        #[cfg(target_os = "android")]
         self.release_hidden_damage();
         self.notify_released();
         self.ready_notified = false;
@@ -559,7 +563,7 @@ impl TypedPage {
         self.renderer_generation = 0;
         self.renderer_gpu_generation = 0;
         if let Some(t) = self.gpu_telemetry.as_deref_mut() {
-            t.flush_discarded_touch_presents(&self.frame_reports);
+            t.flush_discarded_touch_presents();
             t.invalidate_gpu_meta();
             t.clear_pending();
         }
@@ -618,7 +622,7 @@ impl TypedPage {
             self.renderer_generation = generation;
             self.renderer_gpu_generation = gpu_generation;
             if let Some(t) = self.gpu_telemetry.as_deref_mut() {
-                t.flush_discarded_touch_presents(&self.frame_reports);
+                t.flush_discarded_touch_presents();
                 t.invalidate_gpu_meta();
                 t.clear_pending();
             }
@@ -629,7 +633,7 @@ impl TypedPage {
             self.damage.reset();
             self.renderer_generation = generation;
             if let Some(t) = self.gpu_telemetry.as_deref_mut() {
-                t.flush_discarded_touch_presents(&self.frame_reports);
+                t.flush_discarded_touch_presents();
                 t.invalidate_gpu_meta();
             }
         }

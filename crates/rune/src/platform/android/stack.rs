@@ -19,6 +19,7 @@ use super::editor::EditorSnapshot;
 use crate::Haptic;
 #[cfg(test)]
 use crate::KeyEvent;
+#[cfg(test)]
 use crate::TouchPhase;
 
 use super::page::{AndroidPage, PageShellAction, StackEnv};

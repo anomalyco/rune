@@ -104,9 +104,9 @@ impl FrameReports {
         }
     }
 
-    /// Delivers `FrameObservation::TouchPresented(timing)` when the gated observation consumer is
-    /// still active at `expected_epoch`, preventing stale resolutions from leaking across a
-    /// `FrameGate` disable/re-enable cycle.
+    /// Delivers `FrameObservation::TouchPresented(timing)` only when the live `FrameGate` is
+    /// still enabled at `expected_epoch`, preventing stale resolutions (including synchronous
+    /// deliveries after `FrameObservation::Encoded`) from leaking across a disable/re-enable cycle.
     #[inline]
     pub fn deliver_touch_presented_for_epoch(
         &self,
@@ -114,22 +114,15 @@ impl FrameReports {
         timing: &TouchPresentTiming,
     ) {
         if let Some(r) = self.0.as_ref()
-            && r.obs_active_epoch() == Some(expected_epoch)
             && let Some(obs) = &r.obs
         {
-            obs.deliver_touch_presented(timing);
+            obs.deliver_touch_presented_for_epoch(expected_epoch, timing);
         }
     }
 
-    /// Delivers a synchronous `FrameObservation::TouchPresented(timing)` immediately after the
-    /// corresponding `FrameObservation::Encoded` report for a frame attempt whose `FrameGate` was
-    /// already verified active before `drawn_with_present` cleared the latched attempt demand.
+    /// Returns a cloned handle to the registered gated observation slot, if any.
     #[inline]
-    pub fn deliver_touch_presented_for_attempt(&self, timing: &TouchPresentTiming) {
-        if let Some(r) = self.0.as_ref()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_touch_presented(timing);
-        }
+    pub fn observation_slot(&self) -> Option<crate::timing::stage::ObservationSlot> {
+        self.0.as_ref().and_then(|r| r.obs.clone())
     }
 }

@@ -396,3 +396,154 @@ fn post_latch_rollover_unchanged_skipped_and_clear_unlatched() {
     tracker.clear_unlatched();
     assert!(tracker.is_idle());
 }
+
+#[test]
+fn mixed_valid_and_invalid_timestamps_preserve_valid_extrema_and_merge() {
+    let mut tracker = TouchLatencyTracker::new();
+    let t0 = now();
+    let base = 10_000_000_000u64;
+    let enc = t0 + Duration::from_millis(20);
+    let enc_ns = base + 20_000_000;
+
+    // 1. [100, invalid, 90] -> earliest = 90, latest = 100, count = 3 (invalid must not erase 100).
+    let ev100 = base + 100_000;
+    let ev90 = base + 90_000;
+    tracker.on_touch(
+        0,
+        ev100 as i64,
+        t0 + Duration::from_millis(1),
+        base + 1_000_000,
+    );
+    tracker.on_touch(0, -1, t0 + Duration::from_millis(2), base + 2_000_000);
+    tracker.on_touch(
+        0,
+        ev90 as i64,
+        t0 + Duration::from_millis(3),
+        base + 3_000_000,
+    );
+    tracker.on_runtime_latch(0);
+    let d1 = tracker.on_drawn(0, 1, enc, enc, enc_ns).unwrap();
+    assert_eq!(d1.encoded.sample_count, 3);
+    assert_eq!(d1.pending.earliest_event_mono_ns, Some(ev90));
+    assert_eq!(d1.pending.latest_event_mono_ns, Some(ev100));
+    assert_eq!(
+        d1.encoded.earliest.event_to_dispatch,
+        Some(Duration::from_nanos((base + 3_000_000) - ev90))
+    );
+    assert_eq!(
+        d1.encoded.latest.event_to_dispatch,
+        Some(Duration::from_nanos((base + 1_000_000) - ev100))
+    );
+
+    // 2. [invalid, 100, invalid] -> earliest = 100, latest = 100, count = 3.
+    tracker.on_touch(0, 0, t0 + Duration::from_millis(1), base + 1_000_000);
+    tracker.on_touch(
+        0,
+        ev100 as i64,
+        t0 + Duration::from_millis(2),
+        base + 2_000_000,
+    );
+    tracker.on_touch(
+        0,
+        (base + 5_000_000) as i64,
+        t0 + Duration::from_millis(3),
+        base + 3_000_000,
+    );
+    tracker.on_runtime_latch(0);
+    let d2 = tracker.on_drawn(0, 2, enc, enc, enc_ns).unwrap();
+    assert_eq!(d2.encoded.sample_count, 3);
+    assert_eq!(d2.pending.earliest_event_mono_ns, Some(ev100));
+    assert_eq!(d2.pending.latest_event_mono_ns, Some(ev100));
+    assert_eq!(
+        d2.encoded.earliest.dispatch_to_encode,
+        Some(Duration::from_millis(18))
+    );
+    assert_eq!(
+        d2.encoded.latest.dispatch_to_encode,
+        Some(Duration::from_millis(18))
+    );
+
+    // 3. [invalid1, invalid2] -> earliest = invalid1, latest = invalid2, count = 2.
+    tracker.on_touch(0, -1, t0 + Duration::from_millis(1), base + 1_000_000);
+    tracker.on_touch(0, -2, t0 + Duration::from_millis(4), base + 4_000_000);
+    tracker.on_runtime_latch(0);
+    let d3 = tracker.on_drawn(0, 3, enc, enc, enc_ns).unwrap();
+    assert_eq!(d3.encoded.sample_count, 2);
+    assert_eq!(d3.pending.earliest_event_mono_ns, None);
+    assert_eq!(d3.pending.latest_event_mono_ns, None);
+    assert_eq!(
+        d3.encoded.earliest.dispatch_to_encode,
+        Some(Duration::from_millis(19))
+    );
+    assert_eq!(
+        d3.encoded.latest.dispatch_to_encode,
+        Some(Duration::from_millis(16))
+    );
+
+    // 4. Tie on equal valid timestamps: earliest keeps first arrival, latest takes last arrival.
+    tracker.on_touch(
+        0,
+        ev100 as i64,
+        t0 + Duration::from_millis(1),
+        base + 1_000_000,
+    );
+    tracker.on_touch(
+        0,
+        ev100 as i64,
+        t0 + Duration::from_millis(5),
+        base + 5_000_000,
+    );
+    tracker.on_runtime_latch(0);
+    let d4 = tracker.on_drawn(0, 4, enc, enc, enc_ns).unwrap();
+    assert_eq!(
+        d4.encoded.earliest.dispatch_to_encode,
+        Some(Duration::from_millis(19))
+    );
+    assert_eq!(
+        d4.encoded.latest.dispatch_to_encode,
+        Some(Duration::from_millis(15))
+    );
+
+    // 5. Merge of mixed batches: [100, invalid] merged with [invalid, 90] via double latch.
+    tracker.on_touch(
+        0,
+        ev100 as i64,
+        t0 + Duration::from_millis(1),
+        base + 1_000_000,
+    );
+    tracker.on_touch(0, -1, t0 + Duration::from_millis(2), base + 2_000_000);
+    tracker.on_runtime_latch(0);
+    tracker.on_touch(0, 0, t0 + Duration::from_millis(3), base + 3_000_000);
+    tracker.on_touch(
+        0,
+        ev90 as i64,
+        t0 + Duration::from_millis(4),
+        base + 4_000_000,
+    );
+    tracker.on_runtime_latch(0);
+    let d5 = tracker.on_drawn(0, 5, enc, enc, enc_ns).unwrap();
+    assert_eq!(d5.encoded.sample_count, 4);
+    assert_eq!(d5.pending.earliest_event_mono_ns, Some(ev90));
+    assert_eq!(d5.pending.latest_event_mono_ns, Some(ev100));
+
+    // 6. Merge of [invalid1] with [invalid2, 100] via `on_skipped` adopts valid anchor 100.
+    tracker.on_touch(0, -1, t0 + Duration::from_millis(1), base + 1_000_000);
+    tracker.on_runtime_latch(0);
+    tracker.on_touch(0, -2, t0 + Duration::from_millis(2), base + 2_000_000);
+    tracker.on_touch(
+        0,
+        ev100 as i64,
+        t0 + Duration::from_millis(3),
+        base + 3_000_000,
+    );
+    let skip = tracker.on_skipped(0, 6, FrameSkip::Surface).unwrap();
+    assert_eq!(skip.sample_count, 3);
+    assert_eq!(
+        skip.earliest.event_to_dispatch,
+        Some(Duration::from_nanos((base + 3_000_000) - ev100))
+    );
+    assert_eq!(
+        skip.latest.event_to_dispatch,
+        skip.earliest.event_to_dispatch
+    );
+}

@@ -324,8 +324,21 @@ impl TouchAnchor {
 }
 
 #[inline]
-fn is_strictly_earlier(candidate: Option<u64>, current: Option<u64>) -> bool {
-    matches!((candidate, current), (Some(new_ev), Some(cur_ev)) if new_ev < cur_ev)
+fn pick_earliest(current: TouchAnchor, candidate: TouchAnchor) -> TouchAnchor {
+    match (current.event_mono_ns, candidate.event_mono_ns) {
+        (Some(cur), Some(new)) if new < cur => candidate,
+        (None, Some(_)) => candidate,
+        _ => current,
+    }
+}
+
+#[inline]
+fn pick_latest(current: TouchAnchor, candidate: TouchAnchor) -> TouchAnchor {
+    match (current.event_mono_ns, candidate.event_mono_ns) {
+        (Some(cur), Some(new)) if new >= cur => candidate,
+        (Some(_), _) => current,
+        (None, _) => candidate,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,22 +359,14 @@ impl TouchBatch {
 
     fn push(&mut self, anchor: TouchAnchor) {
         self.sample_count = self.sample_count.saturating_add(1);
-        if is_strictly_earlier(anchor.event_mono_ns, self.earliest.event_mono_ns) {
-            self.earliest = anchor;
-        }
-        if !is_strictly_earlier(anchor.event_mono_ns, self.latest.event_mono_ns) {
-            self.latest = anchor;
-        }
+        self.earliest = pick_earliest(self.earliest, anchor);
+        self.latest = pick_latest(self.latest, anchor);
     }
 
     fn merge(mut self, later: Self) -> Self {
         self.sample_count = self.sample_count.saturating_add(later.sample_count);
-        if is_strictly_earlier(later.earliest.event_mono_ns, self.earliest.event_mono_ns) {
-            self.earliest = later.earliest;
-        }
-        if !is_strictly_earlier(later.latest.event_mono_ns, self.latest.event_mono_ns) {
-            self.latest = later.latest;
-        }
+        self.earliest = pick_earliest(self.earliest, later.earliest);
+        self.latest = pick_latest(self.latest, later.latest);
         self
     }
 

@@ -159,10 +159,18 @@ impl ObservationSlot {
         self.deliver(FrameObservation::TouchEncoded(timing));
     }
 
-    /// Delivers `FrameObservation::TouchPresented(timing)` outside any `RefCell` borrow, including
-    /// when invoked while this window's own `FrameStageScope` is open.
-    pub fn deliver_touch_presented(&self, timing: &TouchPresentTiming) {
-        self.deliver_with(FrameObservation::TouchPresented(timing), true);
+    /// Delivers `FrameObservation::TouchPresented(timing)` outside any `RefCell` borrow only when
+    /// the live `FrameGate` is still enabled at `expected_epoch`, including when invoked while
+    /// this window's own `FrameStageScope` is open.
+    #[inline]
+    pub fn deliver_touch_presented_for_epoch(
+        &self,
+        expected_epoch: u64,
+        timing: &TouchPresentTiming,
+    ) {
+        if self.gate.state() == (true, expected_epoch) {
+            self.deliver_with(FrameObservation::TouchPresented(timing), true);
+        }
     }
 
     /// Drains any pending off-UI-thread `PipelineBuildEvent`s belonging to this observer's active

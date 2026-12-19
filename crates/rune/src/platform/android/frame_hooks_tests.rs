@@ -549,10 +549,10 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
     tracker.set_refresh_duration_ns(Some(8_333_333));
     assert_eq!(tracker.refresh_duration_ns(), Some(8_333_333));
 
-    let (id1, _) = tracker.alloc_and_record(10, Some(now + Duration::from_millis(8)), now, now_ns);
-    let (id2, _) = tracker.alloc_and_record(11, Some(now + Duration::from_millis(16)), now, now_ns);
-    let (id3, _) = tracker.alloc_and_record(12, Some(now + Duration::from_millis(24)), now, now_ns);
-    let (id4, _) = tracker.alloc_and_record(13, Some(now + Duration::from_millis(32)), now, now_ns);
+    let (id1, _) = tracker.alloc_and_record(1, 10, Some(now + Duration::from_millis(8)), now, now_ns);
+    let (id2, _) = tracker.alloc_and_record(1, 11, Some(now + Duration::from_millis(16)), now, now_ns);
+    let (id3, _) = tracker.alloc_and_record(1, 12, Some(now + Duration::from_millis(24)), now, now_ns);
+    let (id4, _) = tracker.alloc_and_record(1, 13, Some(now + Duration::from_millis(32)), now, now_ns);
     assert_ne!(id1, 0);
     assert_eq!(id2, id1 + 1);
 
@@ -567,8 +567,8 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
             sample(id4, now_ns + 33_000_000),
         ],
         now_ns + 34_000_000,
-        |pt| out.push(pt),
-        |_| {},
+        |_, pt| out.push(pt),
+        |_, _| {},
     );
     assert_eq!(
         out,
@@ -581,9 +581,9 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
 
     // Skewed timestamp (> 60 s from submitted_ns) is discarded before updating cadence history so
     // it neither emits a bogus sample nor poisons subsequent valid frame cadence.
-    let (id5, _) = tracker.alloc_and_record(14, Some(now), now, now_ns);
-    let (id5a, _) = tracker.alloc_and_record(140, Some(now + Duration::from_millis(41)), now, now_ns);
-    let (id5b, _) = tracker.alloc_and_record(141, Some(now + Duration::from_millis(49)), now, now_ns);
+    let (id5, _) = tracker.alloc_and_record(1, 14, Some(now), now, now_ns);
+    let (id5a, _) = tracker.alloc_and_record(1, 140, Some(now + Duration::from_millis(41)), now, now_ns);
+    let (id5b, _) = tracker.alloc_and_record(1, 141, Some(now + Duration::from_millis(49)), now, now_ns);
     out.clear();
     tracker.ingest(
         &[
@@ -592,8 +592,8 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
             sample(id5b, now_ns + 49_000_000),
         ],
         now_ns + 50_000_000,
-        |pt| out.push(pt),
-        |_| {},
+        |_, pt| out.push(pt),
+        |_, _| {},
     );
     assert_eq!(
         out,
@@ -604,14 +604,14 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
     );
 
     // Clear drops pending entries and cadence while advancing next_id so old tags cannot alias.
-    let (id6, _) = tracker.alloc_and_record(15, None, now, now_ns);
+    let (id6, _) = tracker.alloc_and_record(1, 15, None, now, now_ns);
     tracker.clear();
     assert_eq!(tracker.refresh_duration_ns(), None);
-    let (id7, _) = tracker.alloc_and_record(16, None, now, now_ns);
+    let (id7, _) = tracker.alloc_and_record(1, 16, None, now, now_ns);
     assert_ne!(id6, id7);
     assert_ne!(id7, 0);
     out.clear();
-    tracker.ingest(&[sample(id6, now_ns + 1_000_000)], now_ns + 1_000_000, |pt| out.push(pt), |_| {});
+    tracker.ingest(&[sample(id6, now_ns + 1_000_000)], now_ns + 1_000_000, |_, pt| out.push(pt), |_, _| {});
     assert!(out.is_empty());
 
     // AndroidGpuTelemetry clears stale correlations on swapchain generation change and delivers
@@ -633,25 +633,21 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
         },
         Some("main"),
     );
+    use crate::platform::android::surface::telemetry::SharedDisplayTiming;
     let slot: Option<ObservationSlot> = obs.observation_slot();
+    let owner = slot.as_ref().unwrap().observer_id();
     let mut reports = FrameReports::with_observability(None, obs.wants_stages(), slot, Some("main"));
-    let mut telemetry = AndroidGpuTelemetry::new();
-    let stale_id = telemetry.record_present_submitted(1, 20, None, now, now_ns);
-    let live_id = telemetry.record_present_submitted(
-        2,
-        21,
-        Some(now + Duration::from_millis(4)),
-        now,
-        now_ns,
-    );
-    telemetry.ingest_display_timings(
+    let shared = SharedDisplayTiming::new_handle();
+    let stale_id = shared.borrow_mut().record_present_submitted(1, owner, || reports.observation_slot(), 20, None, now, now_ns).unwrap();
+    let live_id = shared.borrow_mut().record_present_submitted(2, owner, || reports.observation_slot(), 21, Some(now + Duration::from_millis(4)), now, now_ns).unwrap();
+    shared.borrow_mut().ingest(
         &[sample(stale_id, now_ns + 1_000_000), sample(live_id, now_ns + 5_000_000)],
         now_ns + 5_000_000,
     );
     let mut scope = obs.enter_frame(&mut reports);
     let saved = scope.saved_attempt();
     scope.end();
-    telemetry.deliver_pending_present_times(&reports);
+    let _ = SharedDisplayTiming::deliver_all(&shared, None);
     reports.end_attempt(saved);
     assert_eq!(
         *seen.borrow(),
@@ -663,14 +659,14 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
     let mut batch = Vec::with_capacity(16);
     for i in 0u64..16 {
         let target = now + Duration::from_millis((i + 1) * 8);
-        let id = telemetry.record_present_submitted(2, 100 + i, Some(target), now, now_ns);
+        let id = shared.borrow_mut().record_present_submitted(2, owner, || reports.observation_slot(), 100 + i, Some(target), now, now_ns).unwrap();
         batch.push(sample(id, now_ns + (i + 1) * 8_000_000));
     }
-    telemetry.ingest_display_timings(&batch, now_ns + 16 * 8_000_000);
+    shared.borrow_mut().ingest(&batch, now_ns + 16 * 8_000_000);
     let mut scope2 = obs.enter_frame(&mut reports);
     let saved2 = scope2.saved_attempt();
     scope2.end();
-    telemetry.deliver_pending_present_times(&reports);
+    let _ = SharedDisplayTiming::deliver_all(&shared, None);
     reports.end_attempt(saved2);
     let delivered = seen.borrow();
     assert_eq!(delivered.len(), 16, "all 16 completed present-time samples must be retained");

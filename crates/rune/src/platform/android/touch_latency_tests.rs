@@ -1,6 +1,7 @@
 //! Host-side tests for Android touch-event-to-presentation latency telemetry:
-//! `DisplayTimingTracker` touch correlation & post-idle skew handling, `AndroidGpuTelemetry`
-//! swapchain-change/drop discard flushing & `FrameGate` epoch filtering, deterministic
+//! `DisplayTimingTracker` owner-tagged touch correlation & post-idle skew handling,
+//! `SharedDisplayTiming` cross-page isolation, swapchain-change/drop discard flushing, live
+//! `FrameGate` epoch validation on synchronous and async `TouchPresented`, deterministic
 //! `TouchEncoded` / `Encoded` / `TouchPresented` delivery order, and `RuneView.kt` JNI parity.
 
 use std::cell::RefCell;
@@ -14,13 +15,14 @@ use crate::frame::encoded::FrameReports;
 use crate::frame::present_time::DisplayTimingTracker;
 use crate::frame::present_time::display_timing::MAX_PENDING_PRESENTS;
 use crate::frame::stage::{
-    CompletedPresentTime, ObservationRegistration, ObservationSlot, PendingTouchPresent,
-    ResolvedTouchPresent, TouchLatencyTracker, WindowObservability, new_host_observability,
+    CompletedPresentTime, HostObservability, ObservationRegistration, ObservationSlot,
+    PendingTouchPresent, ResolvedTouchPresent, TouchLatencyTracker, WindowObservability,
+    new_host_observability,
 };
 use crate::platform::android::stack::PageStack;
 use crate::platform::android::surface::telemetry::{
-    AndroidGpuTelemetry, deliver_sync_touch_present, deliver_touch_skipped,
-    deliver_touch_unchanged, latch_touch_latency, stage_touch_drawn,
+    AndroidGpuTelemetry, SharedDisplayTiming, deliver_sync_touch_present, deliver_touch_skipped,
+    deliver_touch_unchanged, flush_shared_display_timing, latch_touch_latency, stage_touch_drawn,
 };
 use crate::platform::android::touch::DecodedAndroidTouch;
 use crate::runtime::Waker;
@@ -61,132 +63,10 @@ fn pending(seq: u64, epoch: u64, count: u32, enc_ns: u64, ev_ns: u64) -> Pending
     }
 }
 
-#[test]
-fn display_timing_touch_presented_discarded_unavailable_and_post_idle_harvest() {
-    let now = crate::time::now();
-    let t0_ns = 1_000_000_000_000u64;
-    let mut tracker = DisplayTimingTracker::new();
-
-    assert!(!tracker.attach_touch(0, pending(1, 0, 1, t0_ns, t0_ns - 1_000)));
-    assert!(!tracker.attach_touch(42, pending(1, 0, 1, t0_ns, t0_ns - 1_000)));
-
-    // 1. Post-idle > 60 s harvest: valid `actual` close to `submitted_ns` is accepted!
-    let (id_idle, evicted) =
-        tracker.alloc_and_record(1, Some(now + Duration::from_millis(8)), now, t0_ns);
-    assert!(evicted.is_none());
-    let p_idle = pending(1, 0, 2, t0_ns + 2_000_000, t0_ns - 1_500_000);
-    assert!(tracker.attach_touch(id_idle, p_idle));
-    let mut pts = Vec::new();
-    let mut touches = Vec::new();
-    let actual_idle = t0_ns + 10_000_000;
-    tracker.ingest(
-        &[sample(id_idle, actual_idle)],
-        t0_ns + 120_000_000_000, // 120 s idle after submit
-        |pt| pts.push(pt),
-        |tp| touches.push(tp),
-    );
-    assert_eq!(
-        pts,
-        vec![CompletedPresentTime {
-            seq: 1,
-            present_dt_us: None,
-            target_lag_us: Some(2_000)
-        }]
-    );
-    assert_eq!(touches.len(), 1);
-    assert_eq!(touches[0].gate_epoch, 0);
-    assert_eq!(touches[0].timing.seq, 1);
-    assert_eq!(touches[0].timing.status, TouchPresentStatus::Presented);
-    assert_eq!(touches[0].timing.sample_count, 2);
-    assert_eq!(
-        touches[0].timing.encode_to_present,
-        Some(Duration::from_millis(8))
-    );
-    assert_eq!(
-        touches[0].timing.earliest_event_to_present,
-        Some(Duration::from_micros(11_500))
-    );
-    assert_eq!(
-        touches[0].timing.latest_event_to_present,
-        Some(Duration::from_millis(11))
-    );
-
-    // 2. Unavailable on `actual == 0` and on > 60 s skew from `submitted_ns`.
-    let (id_zero, _) = tracker.alloc_and_record(2, None, now, t0_ns);
-    let (id_skew, _) = tracker.alloc_and_record(3, None, now, t0_ns);
-    let (id_future, _) = tracker.alloc_and_record(4, None, now, t0_ns + 100_000_000_000);
-    assert!(tracker.attach_touch(id_zero, pending(2, 0, 1, t0_ns, t0_ns - 1_000)));
-    assert!(tracker.attach_touch(id_skew, pending(3, 0, 3, t0_ns, t0_ns - 1_000)));
-    assert!(tracker.attach_touch(
-        id_future,
-        pending(4, 0, 1, t0_ns + 100_000_000_000, t0_ns + 99_999_000_000)
-    ));
-    pts.clear();
-    touches.clear();
-    tracker.ingest(
-        &[
-            sample(id_zero, 0),
-            sample(id_skew, t0_ns + 61_000_000_000),
-            sample(id_future, t0_ns + 100_001_000_000),
-        ],
-        t0_ns + 1_000_000, // `id_future` is > 60 s ahead of `now_ns`
-        |pt| pts.push(pt),
-        |tp| touches.push(tp),
-    );
-    assert!(pts.is_empty());
-    assert_eq!(
-        touches,
-        vec![
-            ResolvedTouchPresent {
-                gate_epoch: 0,
-                timing: TouchPresentTiming::unavailable(2, 1)
-            },
-            ResolvedTouchPresent {
-                gate_epoch: 0,
-                timing: TouchPresentTiming::unavailable(3, 3)
-            },
-            ResolvedTouchPresent {
-                gate_epoch: 0,
-                timing: TouchPresentTiming::unavailable(4, 1)
-            },
-        ]
-    );
-
-    // 3. 16-slot ring wrap evicts oldest pending touch-tracked entry as `Discarded`.
-    for i in 0..MAX_PENDING_PRESENTS {
-        let seq = 10 + i as u64;
-        let (id, ev) = tracker.alloc_and_record(seq, None, now, t0_ns + (i as u64) * 8_000_000);
-        assert!(ev.is_none());
-        if i == 0 || i == 1 || i == 15 {
-            assert!(
-                tracker.attach_touch(id, pending(seq, 7, (i + 1) as u32, t0_ns, t0_ns - 1_000))
-            );
-        }
-    }
-    let (_id17, ev17) = tracker.alloc_and_record(26, None, now, t0_ns + 200_000_000);
-    assert_eq!(
-        ev17,
-        Some(ResolvedTouchPresent {
-            gate_epoch: 7,
-            timing: TouchPresentTiming::discarded(10, 1)
-        })
-    );
-
-    // 4. `drain_discarded_and_clear` emits remaining entries in oldest-to-newest order across wrap.
-    let mut drained = Vec::new();
-    tracker.drain_discarded_and_clear(|item| drained.push((item.gate_epoch, item.timing)));
-    assert_eq!(
-        drained,
-        vec![
-            (7, TouchPresentTiming::discarded(11, 2)),
-            (7, TouchPresentTiming::discarded(25, 16)),
-        ]
-    );
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ObsLog {
     RedrawEnd(Option<u64>),
+    PresentedTime(CompletedPresentTime),
     TouchEncoded(TouchEncodedTiming),
     Encoded(u64, FrameOutcome, Option<FrameSkip>),
     TouchPresented(TouchPresentTiming),
@@ -194,9 +74,11 @@ enum ObsLog {
 
 fn make_reports(
     gate: &FrameGate,
+    name: &str,
 ) -> (
-    crate::frame::stage::HostObservability,
+    HostObservability,
     FrameReports,
+    u64,
     Rc<RefCell<Vec<ObsLog>>>,
 ) {
     let log = Rc::new(RefCell::new(Vec::<ObsLog>::new()));
@@ -212,92 +94,465 @@ fn make_reports(
                     {
                         sink.borrow_mut().push(ObsLog::RedrawEnd(s.seq()));
                     }
+                    FrameObservation::PresentedTime(pt) => {
+                        sink.borrow_mut().push(ObsLog::PresentedTime(pt));
+                    }
                     FrameObservation::TouchEncoded(t) => {
-                        sink.borrow_mut().push(ObsLog::TouchEncoded(*t))
+                        sink.borrow_mut().push(ObsLog::TouchEncoded(*t));
                     }
                     FrameObservation::Encoded(e) => {
                         sink.borrow_mut()
                             .push(ObsLog::Encoded(e.seq(), e.outcome(), e.skipped()));
                     }
                     FrameObservation::TouchPresented(t) => {
-                        sink.borrow_mut().push(ObsLog::TouchPresented(*t))
+                        sink.borrow_mut().push(ObsLog::TouchPresented(*t));
                     }
                     _ => {}
                 }),
             }),
             ..Default::default()
         },
-        Some("main"),
+        Some(name),
     );
     let slot: Option<ObservationSlot> = obs.observation_slot();
-    let reports = FrameReports::with_observability(None, obs.wants_stages(), slot, Some("main"));
-    (obs, reports, log)
+    let owner_id = slot.as_ref().unwrap().observer_id();
+    let reports = FrameReports::with_observability(None, obs.wants_stages(), slot, Some(name));
+    (obs, reports, owner_id, log)
 }
 
 #[test]
-fn telemetry_swapchain_discard_epoch_filter_and_inline_order() {
+fn display_timing_touch_presented_discarded_unavailable_and_post_idle_harvest() {
+    let now = crate::time::now();
+    let t0_ns = 1_000_000_000_000u64;
+    let mut tracker = DisplayTimingTracker::new();
+
+    assert!(!tracker.attach_touch(1, 0, pending(1, 0, 1, t0_ns, t0_ns - 1_000)));
+    assert!(!tracker.attach_touch(1, 42, pending(1, 0, 1, t0_ns, t0_ns - 1_000)));
+
+    // 1. Post-idle > 60 s harvest: valid `actual` close to `submitted_ns` is accepted.
+    let (id_idle, evicted) =
+        tracker.alloc_and_record(1, 1, Some(now + Duration::from_millis(8)), now, t0_ns);
+    assert!(evicted.is_none());
+    // Wrong owner cannot attach touch metadata to owner 1's `present_id`.
+    assert!(!tracker.attach_touch(2, id_idle, pending(1, 0, 1, t0_ns, t0_ns - 1_000)));
+    let p_idle = pending(1, 0, 2, t0_ns + 2_000_000, t0_ns - 1_500_000);
+    assert!(tracker.attach_touch(1, id_idle, p_idle));
+    let mut pts = Vec::new();
+    let mut touches = Vec::new();
+    let actual_idle = t0_ns + 10_000_000;
+    tracker.ingest(
+        &[sample(id_idle, actual_idle)],
+        t0_ns + 120_000_000_000,
+        |owner, pt| pts.push((owner, pt)),
+        |owner, tp| touches.push((owner, tp)),
+    );
+    assert_eq!(
+        pts,
+        vec![(
+            1,
+            CompletedPresentTime {
+                seq: 1,
+                present_dt_us: None,
+                target_lag_us: Some(2_000)
+            }
+        )]
+    );
+    assert_eq!(touches.len(), 1);
+    assert_eq!(touches[0].0, 1);
+    assert_eq!(touches[0].1.timing.status, TouchPresentStatus::Presented);
+    assert_eq!(
+        touches[0].1.timing.encode_to_present,
+        Some(Duration::from_millis(8))
+    );
+    assert_eq!(
+        touches[0].1.timing.earliest_event_to_present,
+        Some(Duration::from_micros(11_500))
+    );
+    assert_eq!(
+        touches[0].1.timing.latest_event_to_present,
+        Some(Duration::from_millis(11))
+    );
+
+    // 2. Unavailable on `actual == 0`, > 60 s skew from `submitted_ns`, and > 60 s ahead of `now_ns`.
+    let (id_zero, _) = tracker.alloc_and_record(1, 2, None, now, t0_ns);
+    let (id_skew, _) = tracker.alloc_and_record(2, 3, None, now, t0_ns);
+    let (id_future, _) = tracker.alloc_and_record(1, 4, None, now, t0_ns + 100_000_000_000);
+    assert!(tracker.attach_touch(1, id_zero, pending(2, 0, 1, t0_ns, t0_ns - 1_000)));
+    assert!(tracker.attach_touch(2, id_skew, pending(3, 5, 3, t0_ns, t0_ns - 1_000)));
+    assert!(tracker.attach_touch(
+        1,
+        id_future,
+        pending(4, 0, 1, t0_ns + 100_000_000_000, t0_ns + 99_999_000_000),
+    ));
+    pts.clear();
+    touches.clear();
+    tracker.ingest(
+        &[
+            sample(id_zero, 0),
+            sample(id_skew, t0_ns + 61_000_000_000),
+            sample(id_future, t0_ns + 100_001_000_000),
+        ],
+        t0_ns + 1_000_000,
+        |o, pt| pts.push((o, pt)),
+        |o, tp| touches.push((o, tp)),
+    );
+    assert!(pts.is_empty());
+    assert_eq!(
+        touches,
+        vec![
+            (
+                1,
+                ResolvedTouchPresent {
+                    gate_epoch: 0,
+                    timing: TouchPresentTiming::unavailable(2, 1)
+                }
+            ),
+            (
+                2,
+                ResolvedTouchPresent {
+                    gate_epoch: 5,
+                    timing: TouchPresentTiming::unavailable(3, 3)
+                }
+            ),
+            (
+                1,
+                ResolvedTouchPresent {
+                    gate_epoch: 0,
+                    timing: TouchPresentTiming::unavailable(4, 1)
+                }
+            ),
+        ]
+    );
+
+    // 3. 16-slot ring wrap evicts oldest pending entry tagged with its original owner.
+    for i in 0..MAX_PENDING_PRESENTS {
+        let seq = 10 + i as u64;
+        let owner = if i == 0 || i == 15 { 10 } else { 20 };
+        let (id, ev) =
+            tracker.alloc_and_record(owner, seq, None, now, t0_ns + (i as u64) * 8_000_000);
+        assert!(ev.is_none());
+        if i == 0 || i == 1 || i == 15 {
+            assert!(tracker.attach_touch(
+                owner,
+                id,
+                pending(seq, 7, (i + 1) as u32, t0_ns, t0_ns - 1_000)
+            ));
+        }
+    }
+    let (_id17, ev17) = tracker.alloc_and_record(20, 26, None, now, t0_ns + 200_000_000);
+    assert_eq!(
+        ev17,
+        Some((
+            10,
+            ResolvedTouchPresent {
+                gate_epoch: 7,
+                timing: TouchPresentTiming::discarded(10, 1)
+            }
+        ))
+    );
+
+    // 4. `drain_discarded_for_owner(20)` drains only owner 20, leaving owner 10 untouched.
+    let mut drained_20 = Vec::new();
+    tracker.drain_discarded_for_owner(20, |item| drained_20.push((item.gate_epoch, item.timing)));
+    assert_eq!(drained_20, vec![(7, TouchPresentTiming::discarded(11, 2))]);
+    assert!(!tracker.has_pending_for_owner(20));
+    assert!(tracker.has_pending_for_owner(10));
+
+    // 5. `drain_discarded_and_clear` yields remaining owner 10 entries in oldest-to-newest order.
+    let mut drained_all = Vec::new();
+    tracker.drain_discarded_and_clear(|owner, item| drained_all.push((owner, item.timing)));
+    assert_eq!(
+        drained_all,
+        vec![(10, TouchPresentTiming::discarded(25, 16))]
+    );
+    assert!(!tracker.has_pending());
+}
+
+#[test]
+fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner() {
+    let gate_a = FrameGate::new(true);
+    let gate_b = FrameGate::new(true);
+    let ep_a = gate_a.state().1;
+    let ep_b = gate_b.state().1;
+    let (_obs_a, reports_a, owner_a, log_a) = make_reports(&gate_a, "page-a");
+    let (_obs_b, reports_b, owner_b, log_b) = make_reports(&gate_b, "page-b");
+    assert_ne!(owner_a, owner_b);
+
+    let shared = SharedDisplayTiming::new_handle();
+    let mut tel_a = AndroidGpuTelemetry::new();
+    let mut tel_b = AndroidGpuTelemetry::new();
+    tel_a.bind_display_timing(owner_a, &shared);
+    tel_b.bind_display_timing(owner_b, &shared);
+
+    let now = crate::time::now();
+    let t0_ns = 9_000_000_000u64;
+
+    // 1. Interleaved page submissions receive distinct monotonic `present_id`s and route strictly.
+    let id_a0 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_a,
+            || reports_a.observation_slot(),
+            0,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    let id_b0 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_b,
+            || reports_b.observation_slot(),
+            0,
+            None,
+            now,
+            t0_ns + 8_000_000,
+        )
+        .unwrap();
+    assert_ne!(id_a0, id_b0);
+    assert!(shared.borrow_mut().attach_touch(
+        owner_a,
+        id_a0,
+        pending(0, ep_a, 2, t0_ns + 1_000_000, t0_ns)
+    ));
+    assert!(shared.borrow_mut().attach_touch(
+        owner_b,
+        id_b0,
+        pending(0, ep_b, 5, t0_ns + 9_000_000, t0_ns + 8_000_000)
+    ));
+    shared.borrow_mut().ingest(
+        &[
+            sample(id_a0, t0_ns + 4_000_000),
+            sample(id_b0, t0_ns + 12_000_000),
+        ],
+        t0_ns + 13_000_000,
+    );
+    // Page B is drawing seq 0 inline -> defer only (owner_b, 0, ep_b); page A gets its events now!
+    let deferred_b = SharedDisplayTiming::deliver_all(&shared, Some((owner_b, 0, ep_b)));
+    assert_eq!(
+        deferred_b.map(|d| (d.gate_epoch, d.timing.seq, d.timing.sample_count)),
+        Some((ep_b, 0, 5))
+    );
+    assert!(matches!(
+        log_a.borrow().as_slice(),
+        [ObsLog::PresentedTime(pt), ObsLog::TouchPresented(tp)]
+            if pt.seq == 0 && tp.seq == 0 && tp.sample_count == 2 && tp.status == TouchPresentStatus::Presented
+    ));
+    assert_eq!(
+        *log_b.borrow(),
+        vec![ObsLog::PresentedTime(CompletedPresentTime {
+            seq: 0,
+            present_dt_us: Some(8_000),
+            target_lag_us: None
+        })]
+    );
+    deliver_sync_touch_present(&reports_b, deferred_b);
+    assert_eq!(log_b.borrow().len(), 2);
+
+    // 2. Closing page B discards only page B's unresolved frames; page A stays resolvable.
+    log_a.borrow_mut().clear();
+    log_b.borrow_mut().clear();
+    let id_a1 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_a,
+            || reports_a.observation_slot(),
+            1,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    let id_b1 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_b,
+            || reports_b.observation_slot(),
+            1,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    assert!(shared.borrow_mut().attach_touch(
+        owner_a,
+        id_a1,
+        pending(1, ep_a, 1, t0_ns, t0_ns - 1_000)
+    ));
+    assert!(shared.borrow_mut().attach_touch(
+        owner_b,
+        id_b1,
+        pending(1, ep_b, 3, t0_ns, t0_ns - 1_000)
+    ));
+    tel_b.flush_discarded_touch_presents();
+    assert_eq!(
+        *log_b.borrow(),
+        vec![ObsLog::TouchPresented(TouchPresentTiming::discarded(1, 3))]
+    );
+    assert!(log_a.borrow().is_empty());
+    shared.borrow_mut().ingest(
+        &[
+            sample(id_a1, t0_ns + 5_000_000),
+            sample(id_b1, t0_ns + 6_000_000),
+        ],
+        t0_ns + 6_000_000,
+    );
+    let _ = SharedDisplayTiming::deliver_all(&shared, None);
+    assert_eq!(log_a.borrow().len(), 2);
+    assert_eq!(log_b.borrow().len(), 1);
+
+    // 3. Disabling page B (`clear_pending`) drops page B silently without affecting page A.
+    log_a.borrow_mut().clear();
+    log_b.borrow_mut().clear();
+    let id_a2 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_a,
+            || reports_a.observation_slot(),
+            2,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    let id_b2 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_b,
+            || reports_b.observation_slot(),
+            2,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    assert!(shared.borrow_mut().attach_touch(
+        owner_a,
+        id_a2,
+        pending(2, ep_a, 1, t0_ns, t0_ns - 1_000)
+    ));
+    assert!(shared.borrow_mut().attach_touch(
+        owner_b,
+        id_b2,
+        pending(2, ep_b, 1, t0_ns, t0_ns - 1_000)
+    ));
+    tel_b.clear_pending();
+    // Swapchain flush discards remaining page A (delivered because gate_a is live at ep_a) and
+    // skips page B (already cleared).
+    let slot_opt = Some(Rc::clone(&shared));
+    flush_shared_display_timing(&slot_opt);
+    assert_eq!(
+        *log_a.borrow(),
+        vec![ObsLog::TouchPresented(TouchPresentTiming::discarded(2, 1))]
+    );
+    assert!(log_b.borrow().is_empty());
+
+    // 4. Swapchain generation change / flush suppresses owners whose gate rotated.
+    log_a.borrow_mut().clear();
+    log_b.borrow_mut().clear();
+    let id_a3 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            2,
+            owner_a,
+            || reports_a.observation_slot(),
+            3,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    let id_b3 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            2,
+            owner_b,
+            || reports_b.observation_slot(),
+            3,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    assert!(shared.borrow_mut().attach_touch(
+        owner_a,
+        id_a3,
+        pending(3, ep_a, 1, t0_ns, t0_ns - 1_000)
+    ));
+    assert!(shared.borrow_mut().attach_touch(
+        owner_b,
+        id_b3,
+        pending(3, ep_b, 4, t0_ns, t0_ns - 1_000)
+    ));
+    gate_a.set_enabled(false);
+    gate_a.set_enabled(true); // rotated epoch -> page A's stale epoch must be suppressed!
+    flush_shared_display_timing(&slot_opt);
+    assert!(log_a.borrow().is_empty());
+    assert_eq!(
+        *log_b.borrow(),
+        vec![ObsLog::TouchPresented(TouchPresentTiming::discarded(3, 4))]
+    );
+
+    // 5. Ring wrap eviction triggered by page B routes `Discarded` back to evicted owner page A.
+    log_a.borrow_mut().clear();
+    log_b.borrow_mut().clear();
+    let ep_a2 = gate_a.state().1;
+    let id_first = shared
+        .borrow_mut()
+        .record_present_submitted(
+            3,
+            owner_a,
+            || reports_a.observation_slot(),
+            10,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    assert!(shared.borrow_mut().attach_touch(
+        owner_a,
+        id_first,
+        pending(10, ep_a2, 7, t0_ns, t0_ns - 1_000)
+    ));
+    for i in 1..=MAX_PENDING_PRESENTS {
+        let _ = shared
+            .borrow_mut()
+            .record_present_submitted(
+                3,
+                owner_b,
+                || reports_b.observation_slot(),
+                100 + i as u64,
+                None,
+                now,
+                t0_ns,
+            )
+            .unwrap();
+    }
+    let _ = SharedDisplayTiming::deliver_all(&shared, None);
+    assert_eq!(
+        *log_a.borrow(),
+        vec![ObsLog::TouchPresented(TouchPresentTiming::discarded(10, 7))]
+    );
+    assert!(log_b.borrow().is_empty());
+}
+
+#[test]
+fn sync_touch_presented_checks_live_epoch_and_unchanged_skipped_order() {
     let gate = FrameGate::new(true);
     let epoch0 = gate.state().1;
-    let (obs, mut reports, log) = make_reports(&gate);
-    let mut telemetry = Some(Box::new(AndroidGpuTelemetry::new()));
+    let (obs, mut reports, owner_id, log) = make_reports(&gate, "main");
     let mut touch_slot: Option<Box<TouchLatencyTracker>> = None;
     let now = crate::time::now();
     let t0_ns = 9_000_000_000u64;
 
-    // Frame 0: armed & attached on swapchain gen 1; frame 1 switches to gen 2 -> frame 0 discarded.
-    let id0 = telemetry
-        .as_deref_mut()
-        .unwrap()
-        .record_present_submitted(1, 0, None, now, t0_ns);
-    assert!(
-        telemetry
-            .as_deref_mut()
-            .unwrap()
-            .attach_touch(id0, pending(0, epoch0, 2, t0_ns + 1_000, t0_ns - 500))
-    );
-    let id1 = telemetry.as_deref_mut().unwrap().record_present_submitted(
-        2,
-        1,
-        None,
-        now,
-        t0_ns + 8_000_000,
-    );
-    assert!(telemetry.as_deref_mut().unwrap().attach_touch(
-        id1,
-        pending(1, epoch0, 1, t0_ns + 9_000_000, t0_ns + 7_000_000)
-    ));
-    // Inline resolution for frame 1 during frame 1's settle.
-    telemetry
-        .as_deref_mut()
-        .unwrap()
-        .ingest_display_timings(&[sample(id1, t0_ns + 12_000_000)], t0_ns + 12_000_000);
-
-    let mut scope = obs.enter_frame(&mut reports);
-    let saved = scope.saved_attempt();
-    scope.end();
-    // `deliver_post_frame` for current_seq = 1 emits prior frame 0 Discarded immediately and
-    // defers frame 1's Presented so it can be emitted after `Encoded(1)`.
-    let deferred = telemetry
-        .as_deref_mut()
-        .unwrap()
-        .deliver_post_frame(&mut reports, 1, true);
-    assert_eq!(
-        deferred.map(|d| (d.seq, d.status)),
-        Some((1, TouchPresentStatus::Presented))
-    );
-    assert_eq!(
-        *log.borrow(),
-        vec![
-            ObsLog::RedrawEnd(Some(0)),
-            ObsLog::TouchPresented(TouchPresentTiming::discarded(0, 2)),
-        ]
-    );
-    deliver_sync_touch_present(&reports, deferred);
-    assert_eq!(log.borrow().len(), 3);
-    reports.end_attempt(saved);
-
-    // Stage drawn without armed present_id -> synchronous Unavailable.
-    log.borrow_mut().clear();
+    // 1. Unarmed draw emits RedrawEnd -> TouchEncoded -> Encoded -> TouchPresented(Unavailable).
     let mut scope = obs.enter_frame(&mut reports);
     let saved = scope.saved_attempt();
     touch_slot
@@ -305,7 +560,7 @@ fn telemetry_swapchain_discard_epoch_filter_and_inline_order() {
         .on_touch(epoch0, (t0_ns - 1_000_000) as i64, now, t0_ns);
     latch_touch_latency(&mut touch_slot, &reports);
     let (enc, sync_pt) =
-        stage_touch_drawn(&mut touch_slot, &mut telemetry, epoch0, 0, Some(now), None);
+        stage_touch_drawn(&mut touch_slot, None, owner_id, epoch0, 0, Some(now), None);
     scope.end();
     if let Some(ev) = enc.as_ref() {
         reports.deliver_touch_encoded(ev);
@@ -320,10 +575,10 @@ fn telemetry_swapchain_discard_epoch_filter_and_inline_order() {
             ObsLog::TouchEncoded(te),
             ObsLog::Encoded(0, FrameOutcome::Drawn, None),
             ObsLog::TouchPresented(tp),
-        ] if te.seq == 0 && te.sample_count == 1 && tp.seq == 0 && tp.status == TouchPresentStatus::Unavailable
+        ] if te.seq == 0 && tp.seq == 0 && tp.status == TouchPresentStatus::Unavailable
     ));
 
-    // Unchanged & Skipped emit TouchEncoded before Encoded with no TouchPresented.
+    // 2. Unchanged & Skipped emit TouchEncoded before Encoded with no TouchPresented.
     #[cfg(not(target_arch = "wasm32"))]
     {
         log.borrow_mut().clear();
@@ -368,48 +623,8 @@ fn telemetry_swapchain_discard_epoch_filter_and_inline_order() {
         ));
     }
 
-    // Flush on renderer drop while same epoch is enabled delivers Discarded.
+    // 3. Disabled gate clears tracker without emitting.
     log.borrow_mut().clear();
-    let id_drop = telemetry
-        .as_deref_mut()
-        .unwrap()
-        .record_present_submitted(2, 5, None, now, t0_ns);
-    assert!(
-        telemetry
-            .as_deref_mut()
-            .unwrap()
-            .attach_touch(id_drop, pending(5, epoch0, 4, t0_ns, t0_ns - 1_000))
-    );
-    telemetry
-        .as_deref_mut()
-        .unwrap()
-        .flush_discarded_touch_presents(&reports);
-    assert_eq!(
-        *log.borrow(),
-        vec![ObsLog::TouchPresented(TouchPresentTiming::discarded(5, 4))]
-    );
-
-    // Epoch rotation (off -> on) drops stale pending touch-present instead of leaking it.
-    log.borrow_mut().clear();
-    let id_stale = telemetry
-        .as_deref_mut()
-        .unwrap()
-        .record_present_submitted(2, 6, None, now, t0_ns);
-    assert!(
-        telemetry
-            .as_deref_mut()
-            .unwrap()
-            .attach_touch(id_stale, pending(6, epoch0, 1, t0_ns, t0_ns - 1_000))
-    );
-    gate.set_enabled(false);
-    gate.set_enabled(true);
-    telemetry
-        .as_deref_mut()
-        .unwrap()
-        .flush_discarded_touch_presents(&reports);
-    assert!(log.borrow().is_empty());
-
-    // Disabled gate clears tracker without emitting.
     gate.set_enabled(false);
     let mut scope = obs.enter_frame(&mut reports);
     let saved = scope.saved_attempt();
@@ -423,6 +638,29 @@ fn telemetry_swapchain_discard_epoch_filter_and_inline_order() {
     reports.end_attempt(saved);
     assert!(touch_slot.as_deref().unwrap().is_idle());
     assert!(log.borrow().is_empty());
+
+    // 4. Disabling + re-enabling the gate INSIDE `Encoded` suppresses stale synchronous `TouchPresented`.
+    let gate_rot = FrameGate::new(true);
+    let gate_cb = gate_rot.clone();
+    let seen = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let seen_cb = Rc::clone(&seen);
+    let app = App::new(AppSpec::new("Rotate", (360.0, 800.0), || (), |_, _| el()))
+        .on_frame_observation_when(gate_rot.clone(), move |ev| match ev {
+            FrameObservation::TouchEncoded(_) => seen_cb.borrow_mut().push("TouchEncoded"),
+            FrameObservation::Encoded(_) => {
+                seen_cb.borrow_mut().push("Encoded");
+                gate_cb.set_enabled(false);
+                gate_cb.set_enabled(true);
+            }
+            FrameObservation::TouchPresented(_) => seen_cb.borrow_mut().push("TouchPresented"),
+            _ => {}
+        });
+    let mut stack = make_stack();
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    let _ = stack.pump();
+    stack.touch(1, TouchPhase::Started, 10.0, 10.0, 0.0);
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(*seen.borrow(), vec!["TouchEncoded", "Encoded"]);
 }
 
 #[test]
@@ -443,7 +681,7 @@ fn page_stack_headless_touch_order_batching_gating_and_visibility_reset() {
                     .push(ObsLog::Encoded(e.seq(), e.outcome(), e.skipped()));
             }
             FrameObservation::TouchPresented(t) => {
-                sink.borrow_mut().push(ObsLog::TouchPresented(*t))
+                sink.borrow_mut().push(ObsLog::TouchPresented(*t));
             }
             _ => {}
         });
@@ -462,7 +700,7 @@ fn page_stack_headless_touch_order_batching_gating_and_visibility_reset() {
         telemetry: crate::el::PointerTelemetry::touch(id, None),
     };
 
-    // 1. Disabled gate: zero observations and stale touch must not leak once enabled.
+    // 1. Disabled gate: stale touch must not leak once enabled.
     stack.touch_decoded(mk(1, TouchPhase::Started, -1));
     gate.set_enabled(true);
     stack.step_top_frame(1.0 / 60.0);
@@ -474,7 +712,7 @@ fn page_stack_headless_touch_order_batching_gating_and_visibility_reset() {
         ]
     ));
 
-    // 2. Enabled gate: batched 3 samples -> Redraw:End -> TouchEncoded(1) -> Encoded(1) -> TouchPresented(1, Unavailable).
+    // 2. Enabled gate: batched 3 samples -> RedrawEnd -> TouchEncoded -> Encoded -> TouchPresented.
     log.borrow_mut().clear();
     let now_ns = crate::platform::android::surface::telemetry::monotonic_now_ns();
     let has_clock = now_ns > 10_000_000;

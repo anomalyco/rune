@@ -2,10 +2,14 @@
 //! and headless Android page tests.
 
 use crate::frame::encoded::FrameReports;
-use crate::frame::stage::{DrawnTouchTiming, TouchLatencyTracker};
+use crate::frame::stage::{DrawnTouchTiming, ResolvedTouchPresent, TouchLatencyTracker};
 use crate::time::Instant;
 
+#[cfg(target_os = "android")]
 use super::AndroidGpuTelemetry;
+#[cfg(target_os = "android")]
+use super::display_timing::SharedDisplayTiming;
+use super::display_timing::SharedDisplayTimingHandle;
 
 /// Reads the host monotonic clock in nanoseconds (`0` on `wasm32` test targets where no host
 /// monotonic nanosecond clock is exposed).
@@ -72,45 +76,55 @@ pub(crate) fn finish_touch_drawn(
 
 /// Settles a touch-attributed `Drawn` frame on a backend without `VK_GOOGLE_display_timing`
 /// (CPU fallback or headless tests), delivering `TouchEncoded` immediately and returning a
-/// synchronous `TouchPresented(Unavailable)` to emit right after `FrameObservation::Encoded`.
+/// synchronous epoch-tagged `TouchPresented(Unavailable)` to emit after `FrameObservation::Encoded`.
 #[cfg_attr(not(any(feature = "cpu-boot", test)), allow(dead_code))]
 pub(crate) fn deliver_touch_drawn_unavailable(
     slot: &mut Option<Box<TouchLatencyTracker>>,
     reports: &FrameReports,
     encoded: Option<Instant>,
-) -> Option<crate::TouchPresentTiming> {
+) -> Option<ResolvedTouchPresent> {
     let Some((gate_epoch, seq)) = reports.obs_fast_path_target() else {
         clear_touch_latency(slot);
         return None;
     };
     let drawn = finish_touch_drawn(slot, gate_epoch, seq, encoded)?;
     reports.deliver_touch_encoded(&drawn.encoded);
-    Some(drawn.pending.into_unavailable())
+    Some(ResolvedTouchPresent {
+        gate_epoch: drawn.pending.gate_epoch,
+        timing: drawn.pending.into_unavailable(),
+    })
 }
 
-/// Settles a `Drawn` frame on the GPU path prior to `harvest_display_timings`, attaching touch
-/// metadata to the armed `present_id` (or returning a synchronous `Unavailable` record when no
-/// display timing tag is armed/pending).
+/// Settles a `Drawn` frame on the GPU path prior to harvesting display timings, attaching touch
+/// metadata to the armed `(owner_id, present_id)` on `shared` (or returning a synchronous
+/// epoch-tagged `Unavailable` record when no display timing tag is armed/pending).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_touch_drawn(
     slot: &mut Option<Box<TouchLatencyTracker>>,
-    gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
+    shared: Option<&SharedDisplayTimingHandle>,
+    owner_id: u64,
     gate_epoch: u64,
     current_seq: u64,
     encoded: Option<Instant>,
     armed_present_id: Option<u32>,
 ) -> (
     Option<crate::TouchEncodedTiming>,
-    Option<crate::TouchPresentTiming>,
+    Option<ResolvedTouchPresent>,
 ) {
     let Some(drawn) = finish_touch_drawn(slot, gate_epoch, current_seq, encoded) else {
         return (None, None);
     };
     let attached = armed_present_id.is_some_and(|id| {
-        gpu_telemetry
-            .as_deref_mut()
-            .is_some_and(|tel| tel.attach_touch(id, drawn.pending))
+        shared.is_some_and(|handle| {
+            handle
+                .borrow_mut()
+                .attach_touch(owner_id, id, drawn.pending)
+        })
     });
-    let sync_present = (!attached).then(|| drawn.pending.into_unavailable());
+    let sync_present = (!attached).then(|| ResolvedTouchPresent {
+        gate_epoch: drawn.pending.gate_epoch,
+        timing: drawn.pending.into_unavailable(),
+    });
     (Some(drawn.encoded), sync_present)
 }
 
@@ -149,20 +163,20 @@ pub(crate) fn deliver_touch_skipped(
     }
 }
 
-/// Delivers a deferred synchronous `TouchPresented` record immediately after `Encoded(seq)` on
-/// the same latched frame attempt.
+/// Delivers a deferred synchronous `TouchPresented` record immediately after `Encoded(seq)` only
+/// if the live `FrameGate` is still enabled at the originating `gate_epoch`.
 #[inline]
 pub(crate) fn deliver_sync_touch_present(
     reports: &FrameReports,
-    sync_present: Option<crate::TouchPresentTiming>,
+    sync_present: Option<ResolvedTouchPresent>,
 ) {
-    if let Some(pt) = sync_present {
-        reports.deliver_touch_presented_for_attempt(&pt);
+    if let Some(resolved) = sync_present {
+        reports.deliver_touch_presented_for_epoch(resolved.gate_epoch, &resolved.timing);
     }
 }
 
-/// Resets per-frame draw stats and arms `VK_GOOGLE_display_timing` when `obs_seq` is active on a
-/// live Vulkan swapchain that advertises the extension, returning the armed `presentID`.
+/// Resets per-frame draw stats and arms `VK_GOOGLE_display_timing` on the shared swapchain when an
+/// observer session is active on a live Vulkan swapchain advertising the extension.
 #[cfg(target_os = "android")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn begin_observed_draw(
@@ -170,21 +184,51 @@ pub(crate) fn begin_observed_draw(
     is_vulkan: bool,
     gpu_lost: bool,
     surface: Option<&rune_gpu::Surface<'_>>,
-    obs_seq: Option<u64>,
+    reports: &FrameReports,
     obs_target: Option<Instant>,
     gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
+    shared_slot: &mut Option<SharedDisplayTimingHandle>,
 ) -> Option<u32> {
-    let frame_seq = obs_seq?;
+    let (session, frame_seq) = reports.obs_session()?;
     renderer.reset_frame_draw_stats();
     if is_vulkan
         && !gpu_lost
         && let Some(surface) = surface
         && surface.supports_display_timing()
     {
-        let swap_gen = crate::window::surface_generation(surface);
-        return gpu_telemetry
+        let shared = shared_slot.get_or_insert_with(SharedDisplayTiming::new_handle);
+        gpu_telemetry
             .get_or_insert_with(|| Box::new(AndroidGpuTelemetry::new()))
-            .arm_display_timing(surface, swap_gen, frame_seq, obs_target);
+            .bind_display_timing(session.observer_id, shared);
+        let swap_gen = crate::window::surface_generation(surface);
+        return shared.borrow_mut().arm(
+            surface,
+            swap_gen,
+            session.observer_id,
+            || reports.observation_slot(),
+            frame_seq,
+            obs_target,
+        );
     }
     None
+}
+
+/// Harvests and delivers completed display timings for all owners on the shared swapchain when any
+/// entry is pending (zero work when no page has armed display timing).
+#[cfg(target_os = "android")]
+pub(crate) fn harvest_and_deliver_display_timings(
+    shared_slot: &Option<SharedDisplayTimingHandle>,
+    can_harvest: bool,
+    surface: Option<&rune_gpu::Surface<'_>>,
+    defer: Option<(u64, u64, u64)>,
+) -> Option<ResolvedTouchPresent> {
+    let shared = shared_slot.as_ref()?;
+    if !shared.borrow().has_pending() {
+        return None;
+    }
+    if can_harvest && let Some(surface) = surface {
+        let swap_gen = crate::window::surface_generation(surface);
+        shared.borrow_mut().harvest(surface, swap_gen);
+    }
+    SharedDisplayTiming::deliver_all(shared, defer)
 }

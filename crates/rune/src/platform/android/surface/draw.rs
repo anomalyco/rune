@@ -28,8 +28,8 @@ use super::telemetry::{
     can_record_android_presented, can_time_android_gpu, capture_worker_origin, clear_touch_latency,
     compositor_state_blocks_unchanged_skip, compute_report_started, deliver_acquire_timing,
     deliver_sync_touch_present, deliver_touch_skipped, deliver_touch_unchanged,
-    latch_touch_latency, record_offloaded_present_timing, stage_touch_drawn, store_submit_nanos,
-    use_encoder_gpu_timer,
+    harvest_and_deliver_display_timings, latch_touch_latency, record_offloaded_present_timing,
+    stage_touch_drawn, store_submit_nanos, use_encoder_gpu_timer,
 };
 use super::{
     AcquireOutcome, AndroidSurface, acquire_guarded, android_frame_is_unchanged,
@@ -231,7 +231,7 @@ impl AndroidSurface {
         rt: &mut RuntimeCore,
         frame: rune_gpu::SurfaceTexture,
         has_compositor: bool,
-        obs_seq: Option<u64>,
+        frame_reports: &FrameReports,
         obs_target: Option<Instant>,
         gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
     ) -> PreparedPageFrame {
@@ -251,8 +251,9 @@ impl AndroidSurface {
             );
             (target_format, target, size, dmg_target)
         };
+        let obs_seq = frame_reports.obs_fast_path_target().map(|(_, seq)| seq);
         let surf_ref = self.surface.as_ref().map(|a| &a.surface);
-        let armed_present_id = begin_observed_draw(renderer, self.is_vulkan, self.gpu.is_lost(), surf_ref, obs_seq, obs_target, gpu_telemetry);
+        let armed_present_id = begin_observed_draw(renderer, self.is_vulkan, self.gpu.is_lost(), surf_ref, frame_reports, obs_target, gpu_telemetry, &mut self.display_timing);
         #[cfg(feature = "native-surface")]
         let mut pre_surface_revs = Vec::new();
         #[cfg(feature = "native-surface")]
@@ -482,15 +483,15 @@ impl FrameHost for PageDraw<'_> {
         let rt = self.page.core();
         self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
         self.frame_scope.end();
+        let can_harvest = self.surface.is_vulkan && !self.surface.gpu.is_lost();
+        let surf_ref = self.surface.surface.as_ref().map(|a| &a.surface);
         if self.frame_reports.obs_fast_path_target().is_some() {
-            if self.surface.is_vulkan && !self.surface.gpu.is_lost() && let Some(attached) = &self.surface.surface && let Some(t) = self.gpu_telemetry.as_deref_mut() {
-                t.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
-                t.deliver_pending_present_times(self.frame_reports);
-            }
+            let _ = harvest_and_deliver_display_timings(&self.surface.display_timing, can_harvest, surf_ref, None);
             deliver_touch_unchanged(self.touch_latency, self.frame_reports);
         } else {
             clear_touch_latency(self.touch_latency);
             if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.clear_pending(); }
+            let _ = harvest_and_deliver_display_timings(&self.surface.display_timing, can_harvest, surf_ref, None);
         }
         self.frame_reports.unchanged(self.target);
     }
@@ -615,10 +616,9 @@ impl FrameHost for PageDraw<'_> {
     ) -> RenderPrep<PreparedPageFrame> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         crate::frame::encoded::begin_sampled_surfaces(self.frame_reports, self.renderer);
-        let obs_seq = self.frame_reports.obs_fast_path_target().map(|(_, seq)| seq);
         let has_compositor = self.page.has_compositor();
         RenderPrep::Ready(self.surface.prepare_draw(
-            self.renderer, self.damage, self.page.core_mut(), drawable, has_compositor, obs_seq, info.presents_at, self.gpu_telemetry,
+            self.renderer, self.damage, self.page.core_mut(), drawable, has_compositor, self.frame_reports, info.presents_at, self.gpu_telemetry,
         ))
     }
 
@@ -753,20 +753,22 @@ impl FrameHost for PageDraw<'_> {
         self.frame_scope.end();
 
         let (mut touch_encoded, mut sync_touch) = (None, None);
-        if let Some((gate_epoch, current_seq)) = self.frame_reports.obs_fast_path_target() {
-            (touch_encoded, sync_touch) = stage_touch_drawn(self.touch_latency, self.gpu_telemetry, gate_epoch, current_seq, self.encoded, self.armed_present_id);
+        let can_harvest = !self.offloaded_present && self.surface.is_vulkan && !self.surface.gpu.is_lost();
+        if let Some((session, current_seq)) = self.frame_reports.obs_session() {
+            (touch_encoded, sync_touch) = stage_touch_drawn(self.touch_latency, self.surface.display_timing.as_ref(), session.observer_id, session.epoch, current_seq, self.encoded, self.armed_present_id);
             if !self.offloaded_present && !self.surface.gpu.is_lost() {
                 let mode = if self.renderer.gpu_timer_has_idle_slot() { rune_render_core::gpu_timer::TimerPollMode::HarvestSignalsOnly } else { rune_render_core::gpu_timer::TimerPollMode::PollDevice };
                 self.surface.harvest_completed_gpu_times(self.renderer, self.gpu_telemetry, mode);
-                if self.surface.is_vulkan && let Some(attached) = &self.surface.surface && let Some(t) = self.gpu_telemetry.as_deref_mut() {
-                    t.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
-                }
             }
-            let inline = AndroidGpuTelemetry::deliver_observed_frame(self.gpu_telemetry, self.frame_reports, gate_epoch, current_seq, self.page.core(), self.renderer);
+            if can_harvest && let Some(attached) = &self.surface.surface && let Some(shared) = &self.surface.display_timing {
+                shared.borrow_mut().harvest(&attached.surface, crate::window::surface_generation(&attached.surface));
+            }
+            let inline = AndroidGpuTelemetry::deliver_observed_frame(self.gpu_telemetry, self.frame_reports, &self.surface.display_timing, session, current_seq, self.page.core(), self.renderer);
             sync_touch = sync_touch.or(inline);
         } else {
             clear_touch_latency(self.touch_latency);
             if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.clear_pending(); }
+            let _ = harvest_and_deliver_display_timings(&self.surface.display_timing, can_harvest, self.surface.surface.as_ref().map(|a| &a.surface), None);
         }
 
         self.frame_reports.set_cache_counts(self.page.core().cache_counts());
