@@ -761,7 +761,7 @@ impl HintScratch {
             .saturating_add(vec_bytes(&self.components))
             .saturating_add(vec_bytes(&self.comp_deltas));
         #[cfg(not(feature = "tt-hinting"))]
-        let tt = 0;
+        let tt = 0usize;
         #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
         let auto = self.auto.allocated_bytes();
         #[cfg(not(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]

@@ -117,9 +117,10 @@ svg = ["text-full", "icons", "rune-image/svg", "rune-svg/svg", "rune-text-raster
 # WASI, and browser `wasm32`). Off by default so minimal native and web builds omit `rune-brotli`
 # (and its 122,784-byte static RFC 7932 dictionary) and WOFF2 table reconstruction.
 woff2 = ["text-full", "rune-text-fonts/woff2"]
-# No-op compatibility feature alias retained after migrating from `skrifa` to `rune-font` (DEP-6).
-# `text-full` provides TrueType v40 hinting (`SmoothLcd`/`Vertical`) and light vertical
-# autohinting (`AutoLight`) directly via `rune-font`.
+# Compatibility feature alias retained after migrating from `skrifa` to `rune-font` (DEP-6).
+# Implies `text-full` only; enable `tt-hinting` and/or `autohint` (both included in `default`)
+# under `default-features = false` if TrueType v40 bytecode hinting or light vertical autohinting
+# is desired.
 autohint-shaping = ["text-full"]
 
 [dependencies]

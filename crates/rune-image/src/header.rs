@@ -108,6 +108,7 @@ pub(crate) fn probe_with_limits(
 
 /// Validates encoded raster image headers against `limits` and returns the declared `(width, height)`
 /// without decoding pixel buffers.
+#[cfg(any(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg", feature = "lottie"))]
 pub(crate) fn probe_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
     probe_with_limits(bytes, limits).map(|(_, dims)| dims)
 }

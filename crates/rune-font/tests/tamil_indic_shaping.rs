@@ -6,9 +6,9 @@ use common::{
 };
 #[cfg(feature = "aat")]
 use common::pu32;
-use rune_font::{
-    Direction, FontRef, GlyphId, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, tags,
-};
+#[cfg(feature = "aat")]
+use rune_font::GlyphId;
+use rune_font::{Direction, FontRef, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, tags};
 
 fn gids(buf: &ShapeBuffer) -> Vec<u16> {
     buf.glyphs().iter().map(|g| g.gid.0).collect()
