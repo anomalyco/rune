@@ -534,77 +534,136 @@ impl RuntimeCore {
         any_loop
     }
 
+    fn retire_pruned_node(&mut self, n: &mut Node) -> bool {
+        let mut pruned_text_layout = false;
+        if let Some(tl) = n.take_text_layout() {
+            pruned_text_layout = true;
+            self.text.retire_text_layout(tl);
+        }
+        if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
+            self.tree.retired_paths.push(n.path.as_str().to_owned());
+        }
+        self.hover_pruned(n);
+        self.motion.remove_reveal(n.id);
+        self.motion.retreating_shadows.remove(&n.id);
+        pruned_text_layout
+    }
+
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn prune_exited(&mut self) {
         let _apply_time = (!self.tree.nodes.is_empty())
             .then(|| crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply));
-        let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let old_len = self.tree.nodes.len();
+        let old_present_len = self.commit.memo.present_len.min(old_len);
+        let prev_nodes_gen = self.tree.nodes_gen();
         let mut present_unchanged = self.commit.apply_scratch.prev_summary.matches(
-            self.tree.nodes_gen(),
+            prev_nodes_gen,
             old_present_len,
-            self.tree.nodes.len(),
+            old_len,
             self.tree.nodes.as_ptr() as usize,
         );
-        // Fills last commit's spare buffer and keeps this one as the next spare: a few thousand
-        // nodes would otherwise grow a fresh Vec, megabytes, on every frame a node exits.
-        let prev_nodes_gen = self.tree.nodes_gen();
+        let cur_scene_gen = self.scene.presence_gen();
+        let scratch = &self.commit.apply_scratch;
+        let prefix_present = scratch.prefix_present_scene_gen == Some((prev_nodes_gen, cur_scene_gen))
+            || (present_unchanged && scratch.last_apply_scene_gen == Some(cur_scene_gen));
+        let tail_only = !self.tracing()
+            && prefix_present
+            && self.tree.node_index.is_synced_len(old_len)
+            && self.tree.node_index.fits_len(old_present_len);
         self.nodes_replaced();
-        let mut old = std::mem::replace(
-            &mut self.tree.nodes,
-            std::mem::take(&mut self.tree.spare_nodes),
-        );
-        if self.tracing() {
-            self.note_pruned_declared_cuts(&old);
-        }
-        self.tree.nodes.clear();
-        self.tree.nodes.reserve(old.len());
         let mut remap = std::mem::take(&mut self.commit.apply_scratch.remap);
-        remap.clear();
-        remap.resize(old.len(), None);
-        self.tree.node_index.rebuild(old.len());
         let mut pruned_text_layout = false;
-        types::NodePath::without_retired_tracking(|| {
-            for (old_idx, mut n) in old.drain(..).enumerate() {
-                if !self.scene.contains(n.id) {
-                    if old_idx < old_present_len {
+        if tail_only {
+            debug_assert!(self.tree.nodes[..old_present_len].iter().all(|n| self.scene.contains(n.id)));
+            debug_assert!(
+                self.commit.memo_reuse.flattened.values().all(|f| f.start + f.len <= old_present_len)
+                    && self.commit.memo_reuse.flattened_lists.values().all(|f| f.start + f.len <= old_present_len)
+                    && self.commit.memo_reuse.flattened_siblings.values().all(|f| f.start + f.len <= old_present_len),
+            );
+            remap.clear();
+            remap.resize(old_len - old_present_len, None);
+            let mut nodes = std::mem::take(&mut self.tree.nodes);
+            types::NodePath::without_retired_tracking(|| {
+                let mut write = old_present_len;
+                for read in old_present_len..old_len {
+                    let id = nodes[read].id;
+                    if !self.scene.contains(id) {
+                        self.tree.node_index.remove(&id);
+                        pruned_text_layout |= self.retire_pruned_node(&mut nodes[read]);
+                        continue;
+                    }
+                    let old_parent = nodes[read].parent();
+                    let new_parent = old_parent.and_then(|p| {
+                        if p < old_present_len { Some(p) } else { remap[p - old_present_len] }
+                    });
+                    if new_parent != old_parent {
+                        nodes[read].set_parent(new_parent);
+                    }
+                    if write != read {
+                        nodes.swap(write, read);
+                        self.tree.node_index.insert(id, write);
+                    }
+                    remap[read - old_present_len] = Some(write);
+                    write += 1;
+                }
+                nodes.truncate(write);
+            });
+            self.tree.nodes = nodes;
+            self.commit.memo.present_len = old_present_len;
+            self.commit.a11y_reused.on_prune_tail(prev_nodes_gen, self.tree.nodes_gen(), old_present_len, &remap);
+            self.commit.apply_scratch.prefix_present_scene_gen = Some((self.tree.nodes_gen(), cur_scene_gen));
+        } else {
+            // Fills last commit's spare buffer and keeps this one as the next spare: a few thousand
+            // nodes would otherwise grow a fresh Vec, megabytes, on every frame a node exits.
+            let mut old = std::mem::replace(
+                &mut self.tree.nodes,
+                std::mem::take(&mut self.tree.spare_nodes),
+            );
+            if self.tracing() {
+                self.note_pruned_declared_cuts(&old);
+            }
+            self.tree.nodes.clear();
+            self.tree.nodes.reserve(old.len());
+            remap.clear();
+            remap.resize(old.len(), None);
+            self.tree.node_index.rebuild(old.len());
+            types::NodePath::without_retired_tracking(|| {
+                for (old_idx, mut n) in old.drain(..).enumerate() {
+                    if !self.scene.contains(n.id) {
+                        if old_idx < old_present_len {
+                            present_unchanged = false;
+                        }
+                        pruned_text_layout |= self.retire_pruned_node(&mut n);
+                        continue;
+                    }
+                    let old_parent = n.parent();
+                    let new_parent = old_parent.and_then(|p| remap[p]);
+                    n.set_parent(new_parent);
+                    let idx = self.tree.nodes.len();
+                    if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
                         present_unchanged = false;
                     }
-                    if let Some(tl) = n.take_text_layout() {
-                        pruned_text_layout = true;
-                        self.text.retire_text_layout(tl);
-                    }
-                    if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
-                        self.tree.retired_paths.push(n.path.as_str().to_owned());
-                    }
-                    self.hover_pruned(&n);
-                    self.motion.remove_reveal(n.id);
-                    self.motion.retreating_shadows.remove(&n.id);
-                    continue;
+                    remap[old_idx] = Some(idx);
+                    self.tree.node_index.insert(n.id, idx);
+                    self.tree.nodes.push(n);
                 }
-                let old_parent = n.parent();
-                let new_parent = old_parent.and_then(|p| remap[p]);
-                n.set_parent(new_parent);
-                let idx = self.tree.nodes.len();
-                if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
-                    present_unchanged = false;
-                }
-                remap[old_idx] = Some(idx);
-                self.tree.node_index.insert(n.id, idx);
-                self.tree.nodes.push(n);
-            }
-        });
-        self.tree.spare_nodes = old;
+            });
+            self.tree.spare_nodes = old;
+            self.commit.memo.present_len = remap
+                .get(..old_present_len)
+                .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
+            self.commit.memo_reuse.on_prune(&remap);
+            self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
+        }
         self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len());
+        if tail_only {
+            debug_assert!(self.tree.node_index.is_synced_len(self.tree.nodes.len()));
+        }
         if pruned_text_layout {
             self.text.touch_kept_layouts_now();
             self.text.end_commit();
         }
-        self.commit.memo.present_len = remap
-            .get(..self.commit.memo.present_len.min(remap.len()))
-            .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
-        self.commit.memo_reuse.on_prune(&remap);
-        self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
         remap.clear();
         self.commit.apply_scratch.remap = remap;
         self.tree.prune_exit_slots();

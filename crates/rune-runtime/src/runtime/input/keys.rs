@@ -568,14 +568,13 @@ impl RuntimeCore {
         let (before, visual) = match (&access, can_read_live) {
             (Some(access), true) => {
                 let Some(edit) = access(app.states()) else { return false };
-                let before = need_before
-                    .then(|| self.kbd.focus.owned().map(|path| selection::caret::CaretFollowCheck::new(path, edit)))
-                    .flatten();
+                let before = (need_before && self.kbd.focus.path().is_some())
+                    .then(|| selection::caret::CaretFollowCheck::new(String::new(), edit));
                 (before, self.focused_input_visual_for(Some(edit)))
             }
             _ => {
-                let before = need_before
-                    .then(|| Some(selection::caret::CaretFollowCheck::new(self.kbd.focus.owned()?, &self.focused_input()?.edit)))
+                let before = (need_before && self.kbd.focus.path().is_some())
+                    .then(|| self.focused_input().map(|inp| selection::caret::CaretFollowCheck::new(String::new(), &inp.edit)))
                     .flatten();
                 (before, self.focused_input_visual_for(None))
             }
@@ -595,7 +594,11 @@ impl RuntimeCore {
             return false;
         }
         if self.focused_input_local_only() { one.local_only = true; }
-        if !one.live_only && let Some(check) = before {
+        if !one.live_only
+            && let Some(mut check) = before
+            && let Some(path) = self.kbd.focus.owned()
+        {
+            check.path = path;
             self.edit.caret_follow_check = Some(check);
         }
         self.edit.caret_blink.activity();

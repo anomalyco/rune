@@ -216,6 +216,44 @@ fn preserve_unchanged_epochs_skips_same_path_reused_spans_with_exact_parity() {
 }
 
 #[test]
+fn preserve_unchanged_epochs_sparse_released_layouts_matches_and_rejects_wrong_id() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(200.0, 100.0)
+            .child(el().key("gap").size(10.0, 10.0))
+            .child(text("alpha").key("a").w(100.0))
+            .child(el().key("gap2").size(10.0, 10.0))
+            .child(text("beta").key("b").w(100.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let core = rt.core();
+    let mut old_nodes = core.tree.nodes.clone();
+    let mut nodes = core.tree.nodes.clone();
+    for n in &mut nodes {
+        n.epoch = crate::runtime::paint_keep::next_epoch();
+    }
+    let ia = old_nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
+    let ib = old_nodes.iter().position(|n| n.key.as_deref() == Some("b")).unwrap();
+    let single_id = |n: &mut Node| match n.take_text_layout().unwrap() {
+        TextLayout::Single(l) => apply_scratch::ReleasedLayoutId::Single {
+            id: core.text.layout_id(&l).and_then(std::num::NonZeroU64::new),
+            addr: std::ptr::from_ref(&*l).addr(),
+        },
+        _ => panic!("expected Single layout"),
+    };
+    let lid_a = single_id(&mut old_nodes[ia]);
+    let lid_b = single_id(&mut old_nodes[ib]);
+    let released = [(ia, old_nodes[ia].id, lid_a), (ib, old_nodes[ia].id, lid_b)];
+    let mut scratch = Vec::new();
+    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes, &[], &mut scratch, &core.tree.node_index, &released, &core.text);
+    assert_eq!(nodes[ia].epoch, old_nodes[ia].epoch, "matching sparse released layout must preserve epoch");
+    assert_ne!(nodes[ib].epoch, old_nodes[ib].epoch, "mismatched NodeId in sparse entry must not preserve epoch");
+}
+
+#[test]
 fn scroll_viewport_sync_parity_across_memo_reused_scroll_containers() {
     struct State {
         use_memo: bool,

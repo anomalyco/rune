@@ -761,3 +761,148 @@ fn detached_picked_path_never_evades_pruning_after_active_trim_with_parked_tab()
     assert_eq!(picked_path.strong_count(), 1);
     drop(picked_path);
 }
+
+#[test]
+fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
+    fn view(show: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col()
+            .key("root")
+            .size(200.0, 120.0)
+            .child(el().key("keep-a").size(40.0, 20.0).fill(crate::Color::BLACK))
+            .child(el().key("keep-b").size(40.0, 20.0).fill(crate::Color::BLACK));
+        if *show {
+            root = root
+                .child(
+                    el().key("fast-exit")
+                        .size(20.0, 20.0)
+                        .fill(crate::Color::BLACK)
+                        .transition(crate::Transition::opacity()),
+                )
+                .child(
+                    col()
+                        .key("slow-exit")
+                        .size(20.0, 20.0)
+                        .fill(crate::Color::BLACK)
+                        .transition(crate::Transition::opacity())
+                        .exit_delay(3.0)
+                        .child(el().key("slow-child").size(10.0, 10.0).fill(crate::Color::BLACK)),
+                );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(true, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let id_of = |rt: &Runtime<bool>, k: &str| {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    };
+    let keep_b = id_of(&rt, "keep-b");
+    let fast_id = id_of(&rt, "fast-exit");
+    let slow_id = id_of(&rt, "slow-exit");
+    let slow_child_id = id_of(&rt, "slow-child");
+
+    rt.update(|show, _| *show = false);
+    rt.frame(1.0 / 60.0);
+    let present_len = rt.commit.memo.present_len;
+    assert_eq!(present_len, 3);
+    assert!(rt.tree.nodes.len() >= present_len + 2);
+    let ptr_before = rt.tree.nodes.as_ptr();
+    let prefix_before: Vec<_> = rt.tree.nodes[..present_len]
+        .iter()
+        .map(|n| (n.id, n.taffy, n.parent()))
+        .collect();
+
+    for _ in 0..150 {
+        rt.frame(1.0 / 60.0);
+        if !rt.tree.node_index.contains_key(&fast_id) {
+            break;
+        }
+    }
+    assert!(!rt.tree.node_index.contains_key(&fast_id), "fast exit must prune first");
+    assert_eq!(rt.tree.nodes.as_ptr(), ptr_before, "tail-only prune must compact in place");
+    assert_eq!(rt.commit.memo.present_len, present_len);
+    for (i, &(id, taffy, parent)) in prefix_before.iter().enumerate() {
+        assert_eq!((rt.tree.nodes[i].id, rt.tree.nodes[i].taffy, rt.tree.nodes[i].parent()), (id, taffy, parent));
+        assert_eq!(rt.tree.node_index.get(&id), Some(&i));
+    }
+    let slow_idx = *rt.tree.node_index.get(&slow_id).expect("slow exit must still be alive");
+    assert!(slow_idx >= present_len && rt.tree.nodes[slow_idx].id == slow_id);
+    if let Some(&child_idx) = rt.tree.node_index.get(&slow_child_id) {
+        assert_eq!(rt.tree.nodes[child_idx].parent(), Some(slow_idx));
+    }
+    assert!(rt.tree.node_index.is_synced_len(rt.tree.nodes.len()));
+
+    for _ in 0..360 {
+        rt.frame(1.0 / 60.0);
+        if !rt.tree.node_index.contains_key(&slow_id) {
+            break;
+        }
+    }
+    assert!(!rt.tree.node_index.contains_key(&slow_id), "slow exit must prune once delay finishes");
+    assert_eq!(rt.tree.nodes.as_ptr(), ptr_before, "second consecutive prune must stay tail-only");
+    assert_eq!(rt.tree.nodes.len(), present_len);
+    assert!(rt.tree.node_index.is_synced_len(present_len));
+
+    // External Scene removal of a present node bumps presence_gen and forces the full rebuild path.
+    rt.scene.unmount(keep_b);
+    rt.prune_exited();
+    assert!(!rt.tree.node_index.contains_key(&keep_b));
+    assert_eq!(rt.commit.memo.present_len, present_len - 1);
+    assert!(rt.tree.node_index.is_synced_len(rt.tree.nodes.len()));
+}
+
+#[test]
+fn retained_commits_preserve_mounted_text_layouts_across_rest() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct S {
+        tick: u32,
+        region: crate::RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        col()
+            .key("root")
+            .size(200.0, 120.0)
+            .child(text("outer-alpha").key("outer-a").size(160.0, 24.0))
+            .child(text("outer-beta").key("outer-b").size(160.0, 24.0))
+            .child(
+                s.region
+                    .view("inner", |s: &S, _| {
+                        text(format!("tok-{}", s.tick)).key("inner-tok").size(160.0, 24.0)
+                    })
+                    .size(160.0, 24.0),
+            )
+    }
+
+    let views = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        S { tick: 0, region: crate::RetainedRegion::new(), root_views: Arc::clone(&views) },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(views.load(Ordering::Relaxed), 1);
+
+    for tick in 1..=6 {
+        rt.update_retained(|s, tx| {
+            s.tick = tick;
+            tx.instant();
+            s.region.invalidate();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(views.load(Ordering::Relaxed), 1, "expected CommitKind::Retained at tick {tick}");
+        assert_eq!(rt.stats.layout_commit_kind, Some("retained"));
+    }
+
+    rt.rest();
+    assert_eq!(
+        rt.core().text.cached_layout_count(),
+        3,
+        "rest() must keep both untouched outer labels and the latest retained text while evicting stale ticks",
+    );
+}

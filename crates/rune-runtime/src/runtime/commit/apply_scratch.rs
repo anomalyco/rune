@@ -171,9 +171,9 @@ use super::*;
     #[doc(hidden)] pub old_ids: Vec<NodeId>,
     #[doc(hidden)] pub moved_spans: Vec<(usize, usize)>,
     #[doc(hidden)] pub remap: Vec<Option<usize>>,
-    /// Cached layout identity of each old text released by `release_kept_layouts`, indexed by old
-    /// node index, so `apply` can check whether a rebuilt text kept the same layout.
-    #[doc(hidden)] pub released_layouts: Vec<Option<(NodeId, ReleasedLayoutId)>>,
+    /// Sparse `(old_idx, id, layout)` entries emitted in ascending `old_idx` order by
+    /// `release_kept_layouts` so `apply` checks rebuilt text without sizing an `old.len()` vector.
+    #[doc(hidden)] pub released_layouts: Vec<(usize, NodeId, ReleasedLayoutId)>,
     /// Whether the currently committed `tree.nodes` contains any revealed secure field or
     /// redacted text, gating `apply`'s conceal-detection scan. Retained across `rest()`.
     #[doc(hidden)] pub has_revealed: bool,
@@ -202,6 +202,8 @@ use super::*;
     /// `Scene::mutation_gen()` observed at the end of the previous `apply`, guarding
     /// `assume_old_present` against external mutations through `Runtime::scene`.
     #[doc(hidden)] pub last_apply_scene_gen: Option<u64>,
+    /// `(nodes_gen, presence_gen)` proving `0..present_len` stayed in `Scene` across motion ticks.
+    #[doc(hidden)] pub prefix_present_scene_gen: Option<(u64, u64)>,
     /// Commit-registered virtual-list ownership per enclosing scroll viewport (`scroll_path`).
     #[doc(hidden)] pub virtual_scroll_owners: HashMap<NodeId, VirtualScrollOwner>,
     /// Reusable per-commit map of removed node -> next surviving sibling for `plan_exit_slots`.
@@ -418,7 +420,7 @@ impl ApplyScratch {
             + self.old_ids.capacity() * size_of::<NodeId>()
             + self.moved_spans.capacity() * size_of::<(usize, usize)>()
             + self.remap.capacity() * size_of::<Option<usize>>()
-            + self.released_layouts.capacity() * size_of::<Option<(NodeId, ReleasedLayoutId)>>()
+            + self.released_layouts.capacity() * size_of::<(usize, NodeId, ReleasedLayoutId)>()
             + self.pruned.capacity() * size_of::<Node>()
             + self.drew_nothing.capacity() * size_of::<bool>()
             + self.unseen_ids.capacity() * (size_of::<NodeId>() + 1)

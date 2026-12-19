@@ -165,7 +165,7 @@ use super::*;
     /// thread-local empty snapshot with zero heap allocations).
     #[doc(hidden)] pub layout_seen: layout_read::LayoutRects,
     #[doc(hidden)] pub layout_reads: layout_read::LayoutReads,
-    #[doc(hidden)] pub released_layouts: &'a mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
+    #[doc(hidden)] pub released_layouts: &'a mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
     #[doc(hidden)] pub departing_glides: &'a mut crate::runtime::motion::tracks::DepartingGlides,
     #[doc(hidden)] pub panic: &'a mut panic_recovery::PanicRecovery,
     #[doc(hidden)] pub frozen_texts: Option<&'a selectable::freeze::FrozenMap>,

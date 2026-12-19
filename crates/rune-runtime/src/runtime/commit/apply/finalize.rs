@@ -480,7 +480,9 @@ impl RuntimeCore {
             above_fit_styles,
             root_authored_height,
         );
-        if (had_reused && self.stats.layout_commit_kind != Some("remount_bounded"))
+        if (had_reused
+            && self.stats.layout_commit_kind != Some("remount_bounded")
+            && kind != relayout::CommitKind::Retained)
             || carried_non_reused
             || matches!(kind, relayout::CommitKind::Relayout)
         {
