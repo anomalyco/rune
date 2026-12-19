@@ -1,4 +1,4 @@
-//! Plain-ASCII single-line direct shaping fast path for `TextSystem::layout_with_scratch`.
+//! Plain-ASCII single-paragraph direct shaping fast path for `TextSystem::layout_with_scratch`.
 
 use super::super::*;
 use crate::layout::shape_styles::{
@@ -251,37 +251,76 @@ fn cached_ascii_cmap_mask_with(
     mask
 }
 
+/// Returns `true` when `family` came from a loaded system font file and has no variable `wght`
+/// axis, so Windows DirectWrite nearest-weight / synthetic-bold rules require the full path.
+/// `sys_ids` must be sorted in ascending `FamilyId` order.
+#[inline]
+pub(super) fn is_non_variable_system_family(
+    fonts: &Collection,
+    sys_ids: &[FamilyId],
+    family: FamilyId,
+) -> bool {
+    sys_ids.binary_search(&family).is_ok()
+        && fonts
+            .family(family)
+            .is_none_or(|fam| !fam.fonts().iter().any(|f| f.has_weight_axis()))
+}
+
 impl TextSystem {
-    /// Resolves the first candidate face in `families` matching `(weight, italic)` that carries a
+    /// Resolves the first candidate face in `stack` matching `(weight, italic)` that carries a
     /// valid `cmap`, paired with its cached printable-ASCII (`0x20..=0x7E`) coverage bitmask.
     ///
     /// Queries only the explicit family stack (without script fallbacks) so any face covering all
     /// ASCII bytes in the paragraph matches per-cluster font selection identically.
     fn resolve_plain_ascii_font_hint(
-        &mut self,
-        families: &[FontFamilyName<'_>],
+        &self,
+        stack: &[FamilyId],
         weight: f32,
         italic: bool,
-    ) -> Option<crate::engine::shaper::AsciiFontHint> {
+    ) -> Option<(crate::engine::shaper::AsciiFontHint, FamilyId)> {
         use crate::fonts::locale::{
             Attributes as RuneAttrs, FontStyle as RuneFontStyle, FontWeight as RuneFontWeight,
             FontWidth as RuneFontWidth,
         };
-        let stack = super::compose::resolve_family_stack(&self.font_state.fonts, &self.font_state.family_aliases, families);
         let attrs = RuneAttrs::new(
             RuneFontWidth::NORMAL,
             if italic { RuneFontStyle::Italic } else { RuneFontStyle::Normal },
             RuneFontWeight::new(weight),
         );
-        let matched = self.font_state.fonts.first_matching_face(stack.as_slice(), attrs)?;
+        let matched = self.font_state.fonts.first_matching_face(stack, attrs)?;
         let cm = matched.face.charmap_index().charmap(matched.face.blob().data())?;
         if !printable_ascii_fully_covered_rune(matched.face.blob().id(), matched.face.index(), &cm) {
             return None;
         }
-        Some(crate::engine::shaper::AsciiFontHint {
-            blob_id: matched.face.blob().id(),
-            index: matched.face.index(),
-        })
+        Some((
+            crate::engine::shaper::AsciiFontHint {
+                blob_id: matched.face.blob().id(),
+                index: matched.face.index(),
+            },
+            matched.family,
+        ))
+    }
+
+    fn cache_ineligible_plain_ascii_plan(
+        &mut self,
+        key: PlainAsciiPlanKey,
+        element_features: &[([u8; 4], u16)],
+    ) {
+        let current_bytes = self.family_stacks.plain_ascii_plan_bytes();
+        let ef_bytes = if element_features.is_empty() {
+            0
+        } else {
+            (2 * std::mem::size_of::<usize>())
+                .saturating_add(std::mem::size_of_val(element_features))
+        };
+        self.family_stacks.plain_ascii_plan.insert(
+            key,
+            element_features,
+            PlainAsciiPlan::Ineligible,
+            current_bytes,
+            ef_bytes,
+        );
+        self.family_stacks.sync_gauge();
     }
 
     fn resolve_plain_ascii_plan(
@@ -315,30 +354,40 @@ impl TextSystem {
                 PlainAsciiPlan::Ready(plan) => Some(plan),
             };
         }
-        if (cfg!(target_os = "windows") && !self.font_state.font_files.is_empty())
-            || self
-                .primary_trak(style.family, style.weight, style.italic)
-                .is_some()
+        if self
+            .primary_trak(style.family, style.weight, style.italic)
+            .is_some()
         {
             if cacheable_elem_features {
-                let current_bytes = self.family_stacks.plain_ascii_plan_bytes();
-                let ef_bytes = if element_features.is_empty() {
-                    0
-                } else {
-                    (2 * std::mem::size_of::<usize>())
-                        .saturating_add(std::mem::size_of_val(element_features))
-                };
-                self.family_stacks.plain_ascii_plan.insert(
-                    key,
-                    element_features,
-                    PlainAsciiPlan::Ineligible,
-                    current_bytes,
-                    ef_bytes,
-                );
-                self.family_stacks.sync_gauge();
+                self.cache_ineligible_plain_ascii_plan(key, element_features);
             }
             return None;
         }
+        let (sans_stack, _) = self.resolve_base_family_stacks(style.family, false);
+        let (sans, primary_len): (Rc<[FontFamilyName<'static>]>, usize) = match sans_stack {
+            FamilyStack::Shared(rc, n) => (rc, n),
+            FamilyStack::Owned(v, n) => (Rc::from(v), n),
+        };
+        let resolved_families =
+            super::compose::resolve_family_stack_split(&self.font_state.fonts, &self.font_state.family_aliases, &sans, primary_len);
+        let hint_and_family =
+            self.resolve_plain_ascii_font_hint(resolved_families.as_slice(), style.weight, style.italic);
+        if cfg!(target_os = "windows") && !self.font_state.font_files.is_empty() {
+            let ineligible = match hint_and_family {
+                None => true,
+                Some((_, family)) => {
+                    let (fonts, sys_ids) = self.font_state.fonts_and_loaded_family_ids();
+                    is_non_variable_system_family(fonts, sys_ids, family)
+                }
+            };
+            if ineligible {
+                if cacheable_elem_features {
+                    self.cache_ineligible_plain_ascii_plan(key, element_features);
+                }
+                return None;
+            }
+        }
+        let hint = hint_and_family.map(|(h, _)| h);
         let resolved_features = self.feature_cache.resolve(style.features, element_features);
         let features_slice = resolved_features.features();
         let raw_feature_len = features_slice.len();
@@ -373,14 +422,6 @@ impl TextSystem {
         );
         let resolved_features: Box<[crate::engine::Feature]> = default_feats.into_boxed_slice();
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
-        let (sans_stack, _) = self.resolve_base_family_stacks(style.family, false);
-        let (sans, primary_len): (Rc<[FontFamilyName<'static>]>, usize) = match sans_stack {
-            FamilyStack::Shared(rc, n) => (rc, n),
-            FamilyStack::Owned(v, n) => (Rc::from(v), n),
-        };
-        let resolved_families =
-            super::compose::resolve_family_stack_split(&self.font_state.fonts, &self.font_state.family_aliases, &sans, primary_len);
-        let hint = self.resolve_plain_ascii_font_hint(&sans, style.weight, style.italic);
         let ready = Rc::new(PlainAsciiReadyPlan {
             hint,
             sans,
@@ -419,10 +460,12 @@ impl TextSystem {
         Some(ready)
     }
 
-    /// Direct shaping fast path for plain, printable, single-line ASCII text with no spans,
-    /// span styles, inline extras, tabs, script fallbacks, `trak`, or Windows system-font
-    /// weight/bold overrides. Falls back to the full path if `plain_ascii_single_face_clean`
-    /// detects a fallback face requiring post-shaping adjustments.
+    /// Direct shaping fast path for plain, printable, single-paragraph ASCII text with no spans,
+    /// span styles, inline extras, tabs, script fallbacks, `trak`, or non-variable Windows
+    /// system-font weight/bold overrides. Applies `text-wrap-style: pretty` in place when enabled
+    /// and the layout wraps onto two or more lines. Falls back to the full path if
+    /// `plain_ascii_single_face_clean` or the Windows face guard detects a fallback face requiring
+    /// post-shaping adjustments.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_layout_plain_ascii(
         &mut self,
@@ -430,6 +473,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
+        pretty: bool,
         keep: Keep,
         no_wrap_analysis: bool,
         stamp_id: bool,
@@ -520,15 +564,41 @@ impl TextSystem {
             ..EngineBreakParams::default()
         };
         self.engine_scratch.rebreak_into(layout, shaped, &params);
-        if !self.plain_ascii_single_face_clean(
+        let clean = self.plain_ascii_single_face_clean(
             &layout_rc,
             plan.predicted_family_feats.as_deref(),
             false,
-        ) {
+        );
+        let win_face_ok = !clean
+            || !cfg!(target_os = "windows")
+            || self.font_state.font_files.is_empty()
+            || plan.hint.is_some_and(|h| {
+                layout_rc.shaped.runs.first().is_some_and(|r| {
+                    let f = &layout_rc.shaped.faces[r.face_id as usize];
+                    f.blob.id() == h.blob_id && f.index == h.index
+                })
+            });
+        if !clean || !win_face_ok {
             if from_ephemeral {
                 self.layouts.put_ephemeral(layout_rc);
             }
             return None;
+        }
+        if pretty
+            && layout_rc.len() >= 2
+            && let Some(width) = max_width
+        {
+            let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
+            line_break::apply_plain_pretty(
+                &mut self.engine_scratch,
+                layout,
+                text,
+                style.size,
+                scale,
+                width,
+                spec.wrap_anywhere,
+                align,
+            );
         }
         #[cfg(test)]
         PLAIN_ASCII_FAST_HITS.with(|c| c.set(c.get() + 1));
@@ -552,7 +622,8 @@ impl TextSystem {
         if !self.font_state.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout_rc) {
             self.font_state.has_unresolved_fallback = true;
         }
-        let owned_span = (keep != Keep::Secret
+        let owned_span = (!pretty
+            && keep != Keep::Secret
             && !spec.redacted
             && stamp_id
             && text.len() >= super::super::incremental::MIN_INCR_TEXT_BYTES
