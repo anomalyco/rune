@@ -223,12 +223,17 @@ impl Layers {
             || l.fade_stops.is_some()
             || l.motion_blur.is_some()
             || l.drop_shadow.is_some()
+            || !l.filter.is_linear()
+            || l.mips
             || is_sfb;
         if !has_any {
             return Some((0, 0));
         }
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+        if !l.filter.is_linear() || l.mips {
+            mix_words(&mut h1, &mut h2, &[7, u32::from(l.filter.as_u8()), u32::from(l.mips)]);
+        }
         if let Some(shader_idx) = l.shader {
             let draw = pending.shaders.get(shader_idx)?;
             if !draw.logical_size.iter().all(|v| v.is_finite())
@@ -428,7 +433,9 @@ impl Layers {
                 || l.mask.is_some()
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
-                || l.fade_stops.is_some();
+                || l.fade_stops.is_some()
+                || !l.filter.is_linear()
+                || l.mips;
             if !is_tiled && !has_effect && l.turn.is_none() && !l.free && l.blur == 0.0 {
                 continue;
             }

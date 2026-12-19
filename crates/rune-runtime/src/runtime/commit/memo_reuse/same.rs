@@ -142,6 +142,8 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         color_matrix,
         ignores_invert_colors,
         blend_mode,
+        layer_filter,
+        layer_mips,
         paint_contain,
         motion_snaps,
         reflow_motion,
@@ -241,7 +243,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         && a.hover_scale == *hover_scale && a.group_scale == *group_scale
         && a.hover_radius == *hover_radius && a.group_radius == *group_radius
         && opt_box_eq(&a.brightness_motion, brightness_motion)
-        && opt_box_eq(&a.color_matrix, color_matrix) && a.ignores_invert_colors == *ignores_invert_colors && a.blend_mode == *blend_mode
+        && opt_box_eq(&a.color_matrix, color_matrix) && a.ignores_invert_colors == *ignores_invert_colors && a.blend_mode == *blend_mode && a.layer_filter == *layer_filter && a.layer_mips == *layer_mips
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn) && a.glide_wrap == *glide_wrap && a.hairline == *hairline && a.no_offset_snap == *no_offset_snap && a.growth_card == *growth_card
         && a.offset == *offset && a.paint_alpha == *paint_alpha && a.layer_opacity == *layer_opacity
         && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)

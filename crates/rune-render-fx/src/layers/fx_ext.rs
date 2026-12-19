@@ -24,6 +24,7 @@ pub(crate) use crate::layers::descriptor::LayersDescriptorFxExt;
 pub(crate) use crate::layers::drop_shadow::encode::LayersDropShadowEncodeFxExt;
 pub(crate) use crate::layers::drop_shadow::gpu::LayersDropShadowGpuFxExt;
 pub(crate) use crate::layers::encode::LayersEncodeFxExt;
+pub(crate) use crate::layers::filter::LayersFilterFxExt;
 pub(crate) use crate::layers::LayersFxExt;
 pub(crate) use crate::layers::hooks::LayersHooksFxExt;
 pub(crate) use crate::layers::mask::LayersMaskFxExt;

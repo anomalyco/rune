@@ -34,6 +34,10 @@ pub struct Layer {
     pub blend_mode: BlendMode,
     /// Explicit offscreen isolation (`Instance::isolated`, CSS `isolation: isolate`).
     pub isolated: bool,
+    /// Composite sampling filter (`El::layer_filter`, default `LayerFilter::Linear`).
+    pub filter: LayerFilter,
+    /// Opt-in mip-chain generation (`El::layer_mips`, default `false`).
+    pub mips: bool,
     pub blur: f32,
     /// True when `plan_blur_atlas` packed this layer into the frame's shared blur atlas.
     pub blur_atlas: bool,
@@ -67,6 +71,18 @@ pub struct Layer {
     /// Inline leaf cutout role when this cutout scope (and up to 3 nested cutout children) wraps
     /// a single `Kind::Rect` or `Kind::Image` and renders without an offscreen layer pass.
     pub inline_cutout: super::cutout::InlineCutout,
+}
+
+impl Layer {
+    /// True when this layer composites through `FilteredAffinePipelines` instead of the default
+    /// uber or unfiltered affine pipeline.
+    #[inline]
+    pub fn uses_filtered_composite(&self) -> bool {
+        self.drop_shadow.is_none()
+            && self.motion_blur.is_none()
+            && self.mask.is_none()
+            && (!self.filter.is_linear() || self.mips)
+    }
 }
 
 /// What the planning walk knew when it reached a layer, before the frame settles it into a
@@ -134,6 +150,7 @@ pub struct Held {
     pub cache: Option<(u64, u64)>,
     pub last_used: u64,
     pub content: [f32; 2],
+    pub mipped: bool,
 }
 
 impl Held {
@@ -145,6 +162,20 @@ impl Held {
             cache: None,
             last_used: 0,
             content: [0.0; 2],
+            mipped: false,
+        }
+    }
+
+    /// What a mipped target of `size` costs, and holds, before anything draws into it.
+    fn new_mipped(size: [u32; 2], bpp: u64) -> Self {
+        let levels = crate::layer_mip_level_count(size[0], size[1]);
+        Self {
+            size,
+            bytes: crate::mip_chain_bytes(size[0], size[1], levels, 1, bpp),
+            cache: None,
+            last_used: 0,
+            content: [0.0; 2],
+            mipped: levels > 1,
         }
     }
 }

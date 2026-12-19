@@ -784,7 +784,7 @@ fn reentrant_dispose_during_timeout_skips_queued_spawn_and_timer() {
 
 #[test]
 fn blake3_and_expected_size_integrity_verification() {
-    let wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+    let wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00];
     let digest = *rune_core::blake3::hash(&wasm).as_bytes();
 
     // Omitting both blake3 and expected_size passes through to validate_wasm_bytes unchanged.
@@ -870,7 +870,7 @@ fn integrity_failure_is_terminal_and_never_spawns_or_retries() {
 
 #[test]
 fn fetched_wasm_classification_for_pinned_and_unpinned_urls() {
-    let wasm = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+    let wasm = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00];
     let digest = *rune_core::blake3::hash(&wasm).as_bytes();
     let plain = WasmWorkerConfig::default().with_max_wasm_bytes(16);
     let by_hash = plain.clone().blake3(digest);

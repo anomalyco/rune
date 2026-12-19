@@ -55,10 +55,39 @@ pub fn bind_group(
         image_sampler,
         target,
         false,
+        false,
         0,
     )
 }
 
+/// Like [`bind_group`], but binds `@binding(2)` (`images`) with the texture's full mip chain so
+/// opt-in mipped layer composites can sample across levels with `textureSampleGrad`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn bind_group_all_mips(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
+    globals: &rune_gpu::Buffer,
+    outlines: Option<&rune_gpu::Texture>,
+    atlas: &rune_gpu::Texture,
+    images: &rune_gpu::Texture,
+    image_sampler: &rune_gpu::Sampler,
+    target: Option<(&rune_gpu::Buffer, u64)>,
+) -> rune_gpu::BindGroup {
+    bind_group_inner(
+        device,
+        layout,
+        globals,
+        outlines,
+        atlas,
+        images,
+        image_sampler,
+        target,
+        true,
+        false,
+        0,
+    )
+}
 /// Like [`bind_group`], but binds `@binding(6)` (`images_plain`) through the image texture's plain
 /// non-sRGB view for `mip` when supported by `device`. Callers must pass an aliasable image
 /// texture created by `Renderer::image_texture` or `Renderer::block_image_texture`, never a layer target.
@@ -85,6 +114,7 @@ pub fn image_bind_group_mip(
         images,
         image_sampler,
         target,
+        false,
         true,
         mip,
     )
@@ -100,11 +130,12 @@ fn bind_group_inner(
     images: &rune_gpu::Texture,
     image_sampler: &rune_gpu::Sampler,
     target: Option<(&rune_gpu::Buffer, u64)>,
+    all_mips: bool,
     alias_plain: bool,
     mip: u32,
 ) -> rune_gpu::BindGroup {
     let atlas_view = atlas.create_view(&Default::default());
-    let image_view = crate::pipelines::descriptors::sampled_image_view_mip(images, mip);
+    let image_view = crate::pipelines::descriptors::sampled_image_view(images, all_mips, mip);
     let image_plain =
         crate::pipelines::descriptors::plain_image_view_mip(device, images, alias_plain, mip);
     let outline_view = outlines.map(|t| t.create_view(&Default::default()));

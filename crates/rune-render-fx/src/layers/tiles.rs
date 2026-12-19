@@ -40,7 +40,7 @@ const MAX_RESIDENT_COORD_CAP: usize = MAX_VISIBLE_TILES_PER_LAYER;
 
 #[inline]
 fn target_is_reusable(t: &Target) -> bool {
-    !t.encode_sync.has_unsubmitted() && !t.encode_sync.has_unsubmitted_readers()
+    t.texture.mip_level_count() == 1 && !t.encode_sync.has_unsubmitted() && !t.encode_sync.has_unsubmitted_readers()
 }
 
 fn take_coord_buf(pool: &mut Vec<Vec<u64>>, min_cap: usize) -> Vec<u64> {

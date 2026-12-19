@@ -19,7 +19,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>, clip: [f32; 4]) -> La
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
-        isolated: false,
+        isolated: false, filter: crate::LayerFilter::Linear, mips: false,
         blur: 0.0,
         blur_atlas: false,
         shader: None,

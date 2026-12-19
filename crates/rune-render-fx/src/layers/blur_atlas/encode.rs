@@ -407,12 +407,12 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
         } else if let Some(mask_idx) = l.mask {
             self.draw_masked_pass(pass, format, blend_mode, t, mask_idx);
             self.frame_draw_counters.add_draws(1);
-        } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
-            if let Some(pipeline) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode))
+        } else if l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+            if let Some(pipeline) = crate::layers::filter::lookup_pipeline(fx, format, blend_mode, l.uses_filtered_composite())
                 && let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index())
             {
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_bind_group(0, crate::layers::filter::composite_bg(t), &[]);
                 pass.set_vertex_buffer(0, quad);
                 self.frame_draw_counters.add_draws(1);
                 pass.draw(0..4, 0..1);

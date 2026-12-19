@@ -81,6 +81,7 @@ impl LinuxMediaHost for MockGstHost {
         _video_only: bool,
         muted: bool,
         volume: f32,
+        _output_device: Option<&str>,
     ) -> Result<(), String> {
         if let Some(err) = self.start_error.clone() {
             return Err(err);

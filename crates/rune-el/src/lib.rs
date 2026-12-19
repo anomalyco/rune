@@ -179,7 +179,7 @@ pub use rune_motion::{
     fling_commits, project, rubber_band, rubber_band_clamp, rubber_band_with,
 };
 pub use rune_paint::{
-    MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
+    LayerFilter, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
     MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
 };
 pub use rune_transfer::clipboard::{

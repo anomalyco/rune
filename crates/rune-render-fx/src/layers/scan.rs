@@ -19,7 +19,9 @@ pub(super) fn instance_needs_layer_shaders(i: &Instance) -> bool {
             || i.params[3] == LAYER_DROP_SHADOW_PARAM
             || (i.params[3] != 1.0 && i.radii != [0.0; 4])
             || i.is_affine_layer()
-            || i.is_perspective_layer())
+            || i.is_perspective_layer()
+            || !i.layer_filter().is_linear()
+            || i.layer_mips())
 }
 
 /// Content fingerprint of an uncached isolated layer's encoded offscreen target.
@@ -572,6 +574,8 @@ impl LayersScanPrivFxExt for crate::Renderer {
                 blend: i.layer_blend(),
                 blend_mode: i.layer_blend_mode(),
                 isolated: i.layer_isolated(),
+                filter: i.layer_filter(),
+                mips: i.layer_mips(),
                 blur,
                 blur_atlas: false,
                 shader,

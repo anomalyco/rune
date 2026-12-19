@@ -226,6 +226,8 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
                 || l.fade_stops.is_some()
                 || !blend_ok
                 || !l.blend_mode.is_normal()
+                || !l.filter.is_linear()
+                || l.mips
                 || !turn_ok
                 || l.inline_cutout != cutout::InlineCutout::None
             {

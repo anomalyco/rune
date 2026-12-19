@@ -349,14 +349,14 @@ pub(super) trait LinuxMediaHost {
         headers: &[(String, String)],
         kind: Kind,
         video_only: bool,
-        muted: bool,
-        volume: f32,
+        muted: bool, volume: f32, output_device: Option<&str>,
     ) -> Result<(), String>;
     fn stop_worker(&mut self);
     fn item(&self) -> Item;
     fn meta(&self) -> Option<Meta>;
     fn set_muted(&mut self, muted: bool);
     fn set_volume(&mut self, volume: f32);
+    fn set_output_device(&mut self, _device_id: Option<&str>) {}
     fn seek_to(&mut self, at: f64, exact: bool, rate: f32);
     fn set_rate(&mut self, rate: f32);
     fn restart(&mut self, rate: f32);
@@ -652,9 +652,8 @@ fn carry_effects(
         match effect {
             Effect::AskPoster(..)
             | Effect::ShowPoster
-            | Effect::Orient
-            | Effect::SetOutputDevice
-            | Effect::MakePlayer => {}
+            | Effect::Orient | Effect::MakePlayer => {}
+            Effect::SetOutputDevice => host.set_output_device(c.output_device.as_deref()),
             Effect::DropPlayer => host.stop_worker(),
             Effect::ReadFacts => {
                 if let Some(meta) = host.meta() {
@@ -697,9 +696,8 @@ pub(super) fn run_linux_turn(
     }
 
     if !c.stage.has_player() || !host.has_worker() {
-        if let Err(err) =
-            host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume)
-        {
+        let dev = c.output_device.as_deref();
+        if let Err(err) = host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume, dev) {
             c.fail(err);
             return false;
         }

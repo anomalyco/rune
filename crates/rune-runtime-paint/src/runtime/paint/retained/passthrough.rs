@@ -256,7 +256,9 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                     | (u64::from(vc.color_matrix.is_some()) << 20)
                     | (u64::from(vc.alpha_cast != 0) << 21)
                     | (u64::from(vc.clip_in_scroll) << 22)
-                    | (u64::from(vc.clip_to_content) << 23);
+                    | (u64::from(vc.clip_to_content) << 23)
+                    | (u64::from(vc.layer_filter.as_u8()) << 24)
+                    | (u64::from(vc.layer_mips) << 26);
                 fnv_mix(&mut h, u64::from(vc.alpha_cast));
                 for v in [
                     vc.layer_opacity.to_bits(),

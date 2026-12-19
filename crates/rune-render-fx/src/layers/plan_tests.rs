@@ -109,7 +109,7 @@ fn plan_of(scene: &[Spec], held: &[Held]) -> Vec<Layer> {
         Layer {
             begin: begin[index], end: end[index], parent: spec.parent,
             edges: spec.edges, vis: spec.vis, clip: spec.clip, limit: NO_CLIP,
-            fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blend_mode: BlendMode::Normal, isolated: false, blur: spec.blur, blur_atlas: false,
+            fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blend_mode: BlendMode::Normal, isolated: false, filter: crate::LayerFilter::Linear, mips: false, blur: spec.blur, blur_atlas: false,
             shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], scroll_fade_blur: None, drop_shadow: None, drop_shadow_reach: [0.0; 4], fade_stops: None, support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
             free: spec.turn.is_some(), hw_bilinear: false, frame: spec.edges, hole: spec.hole,
             inline_cutout: cutout::InlineCutout::None,
@@ -191,7 +191,7 @@ impl OldHeld {
 
 impl From<&OldHeld> for Held {
     fn from(h: &OldHeld) -> Self {
-        Self { size: h.size, bytes: h.bytes(), cache: h.cache, last_used: h.last_used, content: h.content }
+        Self { size: h.size, bytes: h.bytes(), cache: h.cache, last_used: h.last_used, content: h.content, mipped: false }
     }
 }
 
@@ -845,7 +845,7 @@ fn cyclic_oscillation_reclaims_before_trim_and_cache_budget_guards_spares() {
             match m {
                 Move::Park(s) => if let Some(t) = slots[s].take() { spare.push(t); }
                 Move::Set { slot, from: Kept::Spare(at) } => slots[slot] = Some(spare.swap_remove(at)),
-                Move::Create { slot, size } => slots[slot] = Some(Sdr(Held { size, bytes: u64::from(size[0]) * u64::from(size[1]) * 4, cache: None, last_used: i as u64 + 1, content: [0.0; 2] })),
+                Move::Create { slot, size } => slots[slot] = Some(Sdr(Held { size, bytes: u64::from(size[0]) * u64::from(size[1]) * 4, cache: None, last_used: i as u64 + 1, content: [0.0; 2], mipped: false })),
                 Move::Drop(Kept::Spare(at)) => { spare.swap_remove(at); }
                 Move::DropSlot(s) => slots[s] = None,
                 _ => {}
@@ -915,7 +915,7 @@ fn sdr_spare_cap_drops_oversized_and_bounds_pool_to_8_mib() {
             bytes: u64::from(size[0]) * u64::from(size[1]) * bpp,
             cache: None,
             last_used,
-            content: [0.0; 2],
+            content: [0.0; 2], mipped: false,
         })
     };
 

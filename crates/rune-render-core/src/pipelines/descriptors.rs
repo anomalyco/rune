@@ -375,6 +375,20 @@ pub(crate) fn plain_view_formats(
     }
 }
 
+/// Creates the `@binding(2)` (`images`) texture view: exposes the full mip chain when `all_mips`
+/// is `true` (used by opt-in mipped layer composites), or restricts to a single mip level otherwise.
+#[inline]
+pub(crate) fn sampled_image_view(
+    images: &rune_gpu::Texture,
+    all_mips: bool,
+    mip: u32,
+) -> rune_gpu::TextureView {
+    if all_mips {
+        images.create_view(&Default::default())
+    } else {
+        sampled_image_view_mip(images, mip)
+    }
+}
 /// Creates the `@binding(2)` (`images`) texture view, restricting to a single mip level when
 /// `images` carries multiple mips or `mip > 0`.
 #[inline]

@@ -59,7 +59,69 @@ impl Default for LayerSpec {
     }
 }
 
+/// Sampling filter used when compositing a transformed or isolated layer
+/// ([`crate::Instance::with_layer_filter`], `El::layer_filter`).
+///
+/// Falls back to [`Self::Linear`] on native builds without a runtime WGSL compiler or when
+/// filtered-composite shader compilation fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LayerFilter {
+    /// Bilinear interpolation between neighbouring texels (the default).
+    ///
+    /// When paired with `El::layer_mips(true)`, samples the layer's mip chain trilinearly
+    /// (with anisotropy where supported) when minified.
+    #[default]
+    Linear = 0,
+    /// Nearest-neighbour (point) sampling when magnified, preserving crisp hard texel edges.
+    Nearest = 1,
+    /// Anti-aliased sharp magnification: nearest inside each texel with a smooth one-output-pixel
+    /// transition across texel boundaries derived from screen-space derivatives, keeping square
+    /// texels crisp without shimmering as they move.
+    Sharp = 2,
+}
+
+impl LayerFilter {
+    /// Returns the compact 2-bit discriminant (`0` = `Linear`, `1` = `Nearest`, `2` = `Sharp`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a 2-bit discriminant, returning `None` for unknown values.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Linear),
+            1 => Some(Self::Nearest),
+            2 => Some(Self::Sharp),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this filter is the default [`Self::Linear`].
+    #[inline]
+    pub const fn is_linear(self) -> bool {
+        matches!(self, Self::Linear)
+    }
+}
+
+/// Returns the full mip-chain level count for a `width × height` layer target
+/// (`max_dim.ilog2() + 1`, clamped so `0` and `1×1` dimensions yield `1`).
+#[inline]
+pub const fn layer_mip_level_count(width: u32, height: u32) -> u32 {
+    let max_dim = if width > height { width } else { height };
+    if max_dim <= 1 {
+        1
+    } else {
+        max_dim.ilog2() + 1
+    }
+}
+
 const _: () = {
+    assert!(size_of::<LayerFilter>() == 1);
+    assert!(align_of::<LayerFilter>() == 1);
+    assert!(size_of::<Option<LayerFilter>>() == 1);
     assert!(size_of::<ClipCurve>() == 1);
     assert!(align_of::<ClipCurve>() == 1);
     assert!(size_of::<Option<ClipCurve>>() == 1);

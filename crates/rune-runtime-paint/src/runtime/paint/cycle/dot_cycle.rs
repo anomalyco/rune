@@ -441,7 +441,7 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
             && p.pcold.blur == 0.0 && n.vis.blur == 0.0 && n.vis.backdrop_blur == 0.0
             && p.pcold.rounded.is_none() && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none()
             && n.vis.slant == 0.0 && !n.vis.has_layer_affine() && n.vis.rotate == 0.0 && !n.vis.has_3d_static()
-            && n.vis.blend_mode.is_normal() && n.vis.cutouts.is_empty() && n.vis.mask.is_none()
+            && n.vis.blend_mode.is_normal() && n.vis.layer_filter().is_linear() && !n.vis.layer_mips() && n.vis.cutouts.is_empty() && n.vis.mask.is_none()
             && n.vis.motion_blur.is_none() && n.vis.shader.is_none() && n.vis.effect.is_none() && !n.vis_flags.cache()
             && n.text().is_none_or(|t| !t.truncate_fade && t.cold.live.is_none())
             && no_filter && vis_non_empty && ca_stops_valid(&spec);
