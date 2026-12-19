@@ -353,7 +353,7 @@ impl Renderer {
             .as_ref()
             .map_or(0, |staging| sp.flush(staging, &self.spatial_buf));
         self.uploads.record_spatial_bytes(written as u64);
-        if changed {
+        if changed && self.armed() {
             self.disarm_damage();
         }
         if allocated {

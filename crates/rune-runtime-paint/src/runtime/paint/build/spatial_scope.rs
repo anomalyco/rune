@@ -329,12 +329,16 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 || self.paint.is_masked_snapshot_pass()
                 || self.paint.paint_rank.is_some();
             let sp = &mut self.paint.spatial;
-            let (hints, next_vp) = rune_runtime::runtime::paint::damage_emit::emit_full_build_damage(
-                sp, inst_stamp, drawn_gen, vp, is_snap,
-            );
-            sp.last_damage_gen = hints.generation;
-            sp.prev_vp_size = next_vp;
-            sp.damage_hints = Some(hints);
+            if is_snap || !sp.is_chunks_valid_for(inst_stamp) {
+                (sp.last_damage_gen, sp.prev_vp_size, sp.damage_hints) = (0, None, None);
+            } else {
+                let (hints, next_vp) = rune_runtime::runtime::paint::damage_emit::emit_full_build_damage(
+                    sp, inst_stamp, drawn_gen, vp, is_snap,
+                );
+                sp.last_damage_gen = hints.generation;
+                sp.prev_vp_size = next_vp;
+                sp.damage_hints = Some(hints);
+            }
             sp.prev_draw_chunks_scratch.clear();
         }
         #[cfg(any(test, feature = "test-helpers"))]
@@ -449,10 +453,14 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         } else {
             try_commit_spatial_rigid_scroll(self, len, s, vp, &next_offsets, (&next_fade_sids, &next_fades, next_fade_len))
         };
-        // On failure, `flatten_within_populated` restores prior `nodes[1..].(offset, clip)` and `offsets_pt[1..]` so
-        // `build.rs:48`'s `begin_pass(false, ...)` snapshots accurate `prev_scopes` geometry.
+        // On failure, `flatten_within_populated` restores full `nodes[1..]` and `offsets_pt[1..]`;
+        // also copy `prev_damage_nodes` back into `nodes` so fallback `begin_pass(false, ...)`
+        // snapshots exact prior `offset`/`clip`/`fade`/`meta`/`opacity` into `prev_nodes`.
         if !committed {
-            self.paint.spatial.prev_nodes = prev_damage_nodes;
+            let sp = &mut self.paint.spatial;
+            let n = prev_damage_nodes.len().min(sp.nodes.len());
+            sp.nodes[..n].copy_from_slice(&prev_damage_nodes[..n]);
+            sp.prev_nodes = prev_damage_nodes;
             return false;
         }
         if let Some((ime_sid, prev_off)) = ime_prev
@@ -477,12 +485,16 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             let inst_stamp = self.instances_digest_key();
             let drawn_gen = self.paint.drawn_gen();
             let sp = &mut self.paint.spatial;
-            let (hints, next_vp) = rune_runtime::runtime::paint::damage_emit::emit_pure_scroll_damage(
-                &prev_damage_nodes, sp, inst_stamp, drawn_gen, vp,
-            );
-            sp.last_damage_gen = hints.generation;
-            sp.prev_vp_size = next_vp;
-            sp.damage_hints = Some(hints);
+            if !sp.is_chunks_valid_for(inst_stamp) {
+                (sp.last_damage_gen, sp.prev_vp_size, sp.damage_hints) = (0, None, None);
+            } else {
+                let (hints, next_vp) = rune_runtime::runtime::paint::damage_emit::emit_pure_scroll_damage(
+                    &prev_damage_nodes, sp, inst_stamp, drawn_gen, vp,
+                );
+                sp.last_damage_gen = hints.generation;
+                sp.prev_vp_size = next_vp;
+                sp.damage_hints = Some(hints);
+            }
             sp.prev_nodes = prev_damage_nodes;
         }
         let mut stuck_changed = false;

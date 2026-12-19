@@ -53,7 +53,7 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
         && rt.paint.backdrop_filters.is_empty()
         && rt.paint.effect_backdrops.is_empty();
     if !eligible_frame {
-        rt.paint.spatial.clear_draw_chunks(false);
+        rt.paint.spatial.clear_draw_chunks(true);
         return;
     }
 

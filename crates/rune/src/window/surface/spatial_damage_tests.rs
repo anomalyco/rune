@@ -498,12 +498,18 @@ fn shrunk_and_removed_sibling_includes_prev_world_bounds() {
             (2u8, [0, 140, 200, 160], "removed"),
             (0u8, [0, 140, 200, 200], "re-added"),
         ] {
-            rt.state = mode;
-            rt.invalidate();
+            rt.update(|s, tx| {
+                *s = mode;
+                tx.instant();
+            });
             rt.frame(1.0 / 60.0);
             let hints = *rt.damage_hints().expect("hints");
             assert!(hints.full_reason.is_none(), "{label}: {hints:?}");
-            assert!(rect_covered(hints.dirty_rects(), expected_cov), "{label}: missing prev bounds");
+            assert!(
+                rect_covered(hints.dirty_rects(), expected_cov),
+                "{label}: missing expected bounds {expected_cov:?}, got {:?}",
+                hints.dirty_rects()
+            );
             let fresh = render_cpu(&rt, 200, 200);
             let plan = plan_rt(&mut damage, &rt, 200, 200, true);
             apply_plan_and_assert(&mut retained, &fresh, 200, 200, &plan, label);
@@ -617,6 +623,7 @@ fn in_place_live_fill_and_stamp_mutations_fail_closed() {
         }
 
         // Direct drawn_gen and instance-length mutations invalidate hints via stamp mismatch.
+        rt.core_mut().paint.spatial.pure_scroll_stamp = None;
         let _ = rt.build();
         assert!(rt.damage_hints().is_some());
         rt.core_mut().paint.bump_drawn_gen();
@@ -626,5 +633,46 @@ fn in_place_live_fill_and_stamp_mutations_fail_closed() {
         assert!(rt.damage_hints().is_some());
         let _ = rt.core_mut().instances.pop();
         assert!(rt.damage_hints().is_none());
+    });
+}
+
+#[test]
+fn ineligible_frame_resets_prev_chunks_and_failed_pure_scroll_restores_node() {
+    fn view(masked: &bool, _: &mut Cx<bool>) -> El {
+        let footer = el().key("footer").size(200.0, 40.0).shrink_by(0.0).fill(rgb(0.3, 0.5, 0.7));
+        let footer = if *masked { footer.mask_fade_y(0.25, 0.25) } else { footer };
+        col().size(200.0, 200.0).child(rows_el(200.0, 140.0, 24)).child(footer)
+    }
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new(false, view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.damage_hints().is_some());
+        let (mut dmg_seen, mut dmg_skipped) = (Damage::default(), Damage::default());
+        let _ = plan_rt(&mut dmg_seen, &rt, 200, 200, true);
+        let _ = plan_rt(&mut dmg_skipped, &rt, 200, 200, true);
+
+        // Frame N-1: ineligible sibling layer_mask clears prev_draw_chunks and last_damage_gen.
+        rt.update(|s, tx| { *s = true; tx.instant(); });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.damage_hints().is_none());
+        assert!(rt.core().paint.spatial.prev_draw_chunks.is_empty());
+        assert_eq!(rt.core().paint.spatial.last_damage_gen, 0);
+        assert!(matches!(plan_rt(&mut dmg_seen, &rt, 200, 200, true), Plan::All(_)));
+
+        // Frame N: reverting to exact N-2 content must emit All, never empty Part.
+        rt.update(|s, tx| { *s = false; tx.instant(); });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(plan_rt(&mut dmg_seen, &rt, 200, 200, true), Plan::All("first spatial"));
+        assert_eq!(plan_rt(&mut dmg_skipped, &rt, 200, 200, true), Plan::All("first spatial"));
+
+        // Failed flatten_within_populated restores full SpatialNode (fade/meta/opacity included).
+        let before = rt.core().paint.spatial.nodes[1];
+        let e = &mut rt.core_mut().paint.spatial.entries[1];
+        e.fade = ([12.0; 4], [0.0, 0.0, 200.0, 140.0]);
+        e.opacity = 0.5;
+        e.offset_pt = [0.0, -500.0];
+        assert!(!rt.core_mut().paint.spatial.flatten_within_populated(1.0, [0.0, 0.0, 200.0, 200.0]));
+        assert_eq!(rt.core().paint.spatial.nodes[1], before);
     });
 }
