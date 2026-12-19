@@ -41,6 +41,26 @@ impl crate::raster::RasterState {
         {
             return placed;
         }
+        self.push_glyph_atlas(atlas, smoothing, face, coords, glyph, at, k, ink, byte, out)
+    }
+
+    /// Atlas and colour-glyph placement path of [`Self::push_glyph`] after platform-face,
+    /// `glyph_effect`, and `Emit::Outline` checks have already run.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_glyph_atlas(
+        &mut self,
+        atlas: &mut Atlas,
+        smoothing: FontSmoothing,
+        face: &Face,
+        coords: &[i16],
+        glyph: u32,
+        at: [f32; 2],
+        k: f32,
+        ink: u32,
+        byte: u32,
+        out: &mut Vec<GlyphQuad>,
+    ) -> Placed {
         let [gx, gy] = at;
         let glide = self.glide;
         let (font, font_size, skew) = (&face.font, face.size * k, face.skew);

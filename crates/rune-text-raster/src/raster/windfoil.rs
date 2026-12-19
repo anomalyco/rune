@@ -39,6 +39,32 @@ enum Found {
     Elsewhere,
 }
 
+#[derive(Clone, Copy)]
+enum RunLook {
+    Ready { ink: u32, radius: f32, hint_id: u32 },
+    /// CoreGraphics hint values computed from `FontRef` in `prepare_outline_run`, waiting to be
+    /// interned into `atlas.outlines` on the first drawn glyph so blank-only runs leave it untouched.
+    PendingCg { ink: u32, radius: f32, values: [f64; 11] },
+}
+
+/// Owned, run-invariant `Emit::Outline` state hoisted out of the per-glyph loop.
+#[doc(hidden)]
+pub struct ResolvedOutlineRun {
+    smoothing: FontSmoothing,
+    font_id: u64,
+    index: u32,
+    coords_key: u64,
+    skew: u8,
+    ppem: f32,
+    hinting: outline::Hinting,
+    hinted_key: u64,
+    tt_hinted: bool,
+    quarters: bool,
+    whole_pens: bool,
+    coverage: u32,
+    look: RunLook,
+}
+
 impl RasterState {
     /// Whether moving text draws from its outlines: in a mode drawn from them, when the active
     /// renderer can evaluate per-pixel outlines (`Support::Untried` or `Support::Drawn`).
@@ -123,8 +149,14 @@ impl RasterState {
     /// `face` at `ppem` draws with, widened for synthetic bold; a TrueType-hinted outline
     /// (`tt_hinted`) takes CoreGraphics' hint no further.
     fn outline_look(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], ppem: f32, ink: u32, tt_hinted: bool) -> (f32, u32, Option<[f64; 11]>) {
+        let (radius, values) = self.outline_look_values(smoothing, face, coords, ppem, ink, tt_hinted, None);
+        (radius, values.map_or(0, |v| atlas.outlines.hint(v)), values)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn outline_look_values(&mut self, smoothing: FontSmoothing, face: &Face, coords: &[i16], ppem: f32, ink: u32, tt_hinted: bool, font_ref: Option<&FontRef<'_>>) -> (f32, Option<[f64; 11]>) {
         if self.direct_write(smoothing) {
-            return (0.0, 0, None);
+            return (0.0, None);
         }
         let weight = if smoothing != FontSmoothing::Windfoil { 1.0 } else if tt_hinted { CJK_WEIGHT } else { outline::TEXT_WEIGHT };
         // Synthetic bold grows the outline by half Skia's stroke on every side (`synthetic_bold`).
@@ -132,13 +164,125 @@ impl RasterState {
         let radius = self.apple.radius(ink, ppem) * weight + bold;
         let cg_hint = smoothing.look().is_none_or(|l| l.hint == coretext_match::OutlineHint::CoreGraphics);
         if face.skew != 0 || tt_hinted || !cg_hint {
-            return (radius as f32, 0, None);
+            return (radius as f32, None);
         }
         let font = &face.font;
-        let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, 0, None) };
-        let hint = self.apple.hint(&font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius);
-        let values = hint.map(|t| t.values);
-        (radius as f32, values.map_or(0, |v| atlas.outlines.hint(v)), values)
+        let key = (font.data.id(), font.index, face.coords_key);
+        let hint = match font_ref {
+            Some(fr) => self.apple.hint(fr, key, coords, ppem as f64, radius),
+            None => {
+                let Ok(fr) = FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, None) };
+                self.apple.hint(&fr, key, coords, ppem as f64, radius)
+            }
+        };
+        (radius as f32, hint.map(|t| t.values))
+    }
+
+    /// Resolves all run-invariant `Emit::Outline` state once per glyph run so [`Self::push_outline_run`]
+    /// probes `atlas.outlines.cached_glyph` directly and parses `FontRef::from_index` only on a cache
+    /// miss (or on an ink transition requiring a CoreGraphics hint). Returns `None` for invalid fonts
+    /// or [`FaceKind::Color`] faces, which keep the atlas/colour fallback unchanged.
+    #[doc(hidden)]
+    pub fn prepare_outline_run(&mut self, smoothing: FontSmoothing, face: &Face, coords: &[i16], k: f32, ink: u32) -> Option<ResolvedOutlineRun> {
+        let (font, skew) = (&face.font, face.skew);
+        let face_key = (font.data.id(), font.index);
+        let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+        let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(&font_ref));
+        if kind == FaceKind::Color {
+            return None;
+        }
+        let ppem = face.size * k;
+        let hinting = outline_hinting(smoothing, kind, &font_ref, ppem);
+        self.note_mask_font(face);
+        if !coords.is_empty() {
+            self.outline_coords
+                .entry((face_key.0, face_key.1, face.coords_key))
+                .or_insert_with(|| coords.into());
+        }
+        let tt_hinted = is_tt_hinted(hinting);
+        let quarters = self.quarter_pens(smoothing);
+        let whole_pens = self.whole_pens(smoothing, tt_hinted);
+        let coverage = self.coverage_fn(smoothing);
+        let (radius, hint_values) = self.outline_look_values(smoothing, face, coords, ppem, ink, tt_hinted, Some(&font_ref));
+        let look = match hint_values {
+            Some(values) => RunLook::PendingCg { ink, radius, values },
+            None => RunLook::Ready { ink, radius, hint_id: 0 },
+        };
+        Some(ResolvedOutlineRun {
+            smoothing,
+            font_id: face_key.0,
+            index: face_key.1,
+            coords_key: face.coords_key,
+            skew,
+            ppem,
+            hinting,
+            hinted_key: hinting.key(),
+            tt_hinted,
+            quarters,
+            whole_pens,
+            coverage,
+            look,
+        })
+    }
+
+    /// Like [`Self::push_outline`], reusing run-invariant lookups from [`Self::prepare_outline_run`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_outline_run(&mut self, atlas: &mut Atlas, run: &mut ResolvedOutlineRun, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
+        let key = outline::Key { font: run.font_id, index: run.index, glyph, coords: run.coords_key, skew: run.skew, hinted: run.hinted_key };
+        let found = match atlas.outlines.cached_glyph(&key) {
+            Some(found) => found,
+            None => {
+                let font_ref = FontRef::from_index(face.font.data.as_ref(), run.index).ok()?;
+                outline::extract_into_store(
+                    &mut atlas.outlines, key, &font_ref, run.font_id, run.index, coords, glyph as u16, run.skew, run.hinting,
+                    || rune_core::marks::Timed::start("text.outline_ns", true),
+                )
+            }
+        };
+        let g = match found {
+            outline::Found::Outline(g) => g,
+            outline::Found::Empty => return Some(Placed::Other),
+            outline::Found::Full => return None,
+        };
+        let (radius, hint) = match run.look {
+            RunLook::Ready { ink: cached_ink, radius, hint_id } if cached_ink == ink => (radius, hint_id),
+            RunLook::PendingCg { ink: cached_ink, radius, values } if cached_ink == ink => {
+                let hint_id = atlas.outlines.hint(values);
+                run.look = RunLook::Ready { ink, radius, hint_id };
+                (radius, hint_id)
+            }
+            _ => {
+                let (radius, hint_id, _) = self.outline_look(atlas, run.smoothing, face, coords, run.ppem, ink, run.tt_hinted);
+                run.look = RunLook::Ready { ink, radius, hint_id };
+                (radius, hint_id)
+            }
+        };
+        Some(self.emit_outline_quad(g, run.ppem, run.quarters, run.whole_pens, run.coverage, radius, hint, at, ink, byte, out))
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_outline_quad(&self, g: outline::Glyph, ppem: f32, quarters: bool, whole_pens: bool, coverage: u32, radius: f32, hint: u32, at: [f32; 2], ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
+        let (rx, r_subpx) = if quarters { windows::glyph_x(at[0]) } else { coretext_match::glyph_x(at[0], ppem) };
+        let (phase_x, nudge) = pen_phase(whole_pens, r_subpx);
+        let mut o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage };
+        // The quad of the atlas mask it lands on, shifted continuously by `self.glide` while
+        // translating so `rect` and `pen` stay exact and translation-invariant across frames.
+        let [left, top, w, h] = mask_box(&o, g.bbox);
+        let base_x = rx + nudge;
+        let base_y = at[1].round();
+        o.pen = [base_x + phase_x + self.glide[0], base_y + self.glide[1]];
+        out.push(GlyphQuad {
+            rect: [base_x + left + self.glide[0], base_y + top + self.glide[1], w, h],
+            uv: [0.0; 2],
+            ink,
+            byte,
+            color: 0,
+            outline: Some(o),
+            lcd: false,
+        });
+        Placed::Other
     }
 
     /// [`Self::push_glyph`] from the glyph's outline, on the pen its atlas mask would sit at.
@@ -156,26 +300,10 @@ impl RasterState {
             Found::Elsewhere => return None,
         };
         let quarters = self.quarter_pens(smoothing);
-        let (rx, r_subpx) = if quarters { windows::glyph_x(at[0]) } else { coretext_match::glyph_x(at[0], ppem) };
+        let whole_pens = self.whole_pens(smoothing, tt_hinted);
+        let coverage = self.coverage_fn(smoothing);
         let (radius, hint, _) = self.outline_look(atlas, smoothing, face, coords, ppem, ink, tt_hinted);
-        let (phase_x, nudge) = pen_phase(self.whole_pens(smoothing, tt_hinted), r_subpx);
-        let mut o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn(smoothing) };
-        // The quad of the atlas mask it lands on, shifted continuously by `self.glide` while
-        // translating so `rect` and `pen` stay exact and translation-invariant across frames.
-        let [left, top, w, h] = mask_box(&o, g.bbox);
-        let base_x = rx + nudge;
-        let base_y = at[1].round();
-        o.pen = [base_x + phase_x + self.glide[0], base_y + self.glide[1]];
-        out.push(GlyphQuad {
-            rect: [base_x + left + self.glide[0], base_y + top + self.glide[1], w, h],
-            uv: [0.0; 2],
-            ink,
-            byte,
-            color: 0,
-            outline: Some(o),
-            lcd: false,
-        });
-        Some(Placed::Other)
+        Some(self.emit_outline_quad(g, ppem, quarters, whole_pens, coverage, radius, hint, at, ink, byte, out))
     }
 
     /// A Windfoil atlas mask for `key` (`phase`: x in sixtieths, y in glide steps): queued for the
@@ -788,3 +916,170 @@ fn is_tt_hinted(hint: outline::Hinting) -> bool {
 #[cfg(test)]
 #[path = "windfoil_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod outline_run_tests {
+    use super::*;
+    use crate::fonts::blob::{FontBlob, FontData};
+    use rune_core::color::Color;
+
+    const EMPTY_SFNT: [u8; 12] = [0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    fn sfnt_with_tables(tables: &[([u8; 4], &[u8])]) -> Vec<u8> {
+        let mut sorted: Vec<([u8; 4], &[u8])> = tables.to_vec();
+        sorted.sort_by_key(|(tag, _)| u32::from_be_bytes(*tag));
+        let n = sorted.len() as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        out.extend_from_slice(&n.to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        let mut offset = (12 + sorted.len() * 16) as u32;
+        for (tag, data) in &sorted {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += ((data.len() + 3) & !3) as u32;
+        }
+        for (_, data) in &sorted {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn quad_bits(q: &GlyphQuad) -> ([u32; 4], [u32; 2], u32, u32, u32, Option<([u32; 2], u32, u32, u32, u32, u32, u32)>, bool) {
+        (
+            q.rect.map(f32::to_bits),
+            q.uv.map(f32::to_bits),
+            q.ink,
+            q.byte,
+            q.color,
+            q.outline.map(|o| (
+                o.pen.map(f32::to_bits),
+                o.scale.to_bits(),
+                o.zoom.to_bits(),
+                o.record,
+                o.hint,
+                o.radius.to_bits(),
+                o.coverage,
+            )),
+            q.lcd,
+        )
+    }
+
+    fn make_face(blob: FontBlob, coords_key: u64, skew: u8, bold: bool) -> Face {
+        Face { font: FontData::new(blob, 0), size: 14.0, coords_key, skew, bold, baseline: 11.0 }
+    }
+
+    #[test]
+    fn resolved_outline_run_matches_push_outline_across_inks_and_cache_transitions() {
+        let plain_blob = FontBlob::from_static(&EMPTY_SFNT);
+        // `fpgm` + `gasp` denying gridfit above 10 ppem (`gasp_grid_fits` is false at 21 ppem, true at 7 ppem).
+        let gasp = [0, 0, 0, 2, 0, 10, 0, 1, 0xFF, 0xFF, 0, 0];
+        let hinted_blob = FontBlob::from_vec(sfnt_with_tables(&[(*b"fpgm", &[0; 4]), (*b"gasp", &gasp)]));
+        let spans = [
+            Span::new(0, 1).color(Color::WHITE),
+            Span::new(1, 2).color(Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }),
+        ];
+
+        for blob in [&plain_blob, &hinted_blob] {
+            for smoothing in [
+                FontSmoothing::WindfoilChromium,
+                FontSmoothing::Windfoil,
+                FontSmoothing::Slug,
+                FontSmoothing::WindfoilRgb,
+            ] {
+                for (skew, bold, coords, coords_key) in [
+                    (0u8, false, &[][..], 0u64),
+                    (12u8, true, &[400i16][..], 42u64),
+                ] {
+                    for k in [1.5f32, 0.5f32] {
+                        let face = make_face(blob.clone(), coords_key, skew, bold);
+                        let ppem = face.size * k;
+                        let fr = FontRef::from_index(blob.as_ref(), 0).expect("valid sfnt");
+                        let expected_hint = outline_hinting(smoothing, face_kind(&fr), &fr, ppem);
+                        let pipeline = if smoothing == FontSmoothing::Windfoil {
+                            ApplePipeline::SMOOTHED
+                        } else {
+                            ApplePipeline::UNSMOOTHED
+                        };
+
+                        let mut r_ref = RasterState::empty();
+                        let mut r_run = RasterState::empty();
+                        for r in [&mut r_ref, &mut r_run] {
+                            r.respect_user_smoothing = false;
+                            r.apple.set_pipeline(pipeline);
+                            r.set_glyph_inks(Color::BLACK, &spans);
+                            r.glide = [0.37, -0.25];
+                        }
+                        let mut a_ref = Atlas::new();
+                        let mut a_run = Atlas::new();
+
+                        let key_hit = outline::Key {
+                            font: blob.id(),
+                            index: 0,
+                            glyph: 7,
+                            coords: coords_key,
+                            skew,
+                            hinted: expected_hint.key(),
+                        };
+                        let texels = [[1u32, 2, 3, 4]; 4];
+                        assert!(matches!(a_ref.outlines.insert_glyph_texels(key_hit, &texels, [1.0, -2.0, 9.0, 10.0], 1000.0), outline::Found::Outline(_)));
+                        assert!(matches!(a_run.outlines.insert_glyph_texels(key_hit, &texels, [1.0, -2.0, 9.0, 10.0], 1000.0), outline::Found::Outline(_)));
+                        assert!(a_run.outlines.cached_glyph(&key_hit).is_some());
+
+                        let mut run = r_run
+                            .prepare_outline_run(smoothing, &face, coords, k, 0)
+                            .expect("non-color valid font prepares");
+                        assert_eq!(run.ppem, ppem);
+                        assert!(r_run.masks.font_hashes.contains_key(&blob.id()));
+                        assert_eq!(r_run.outline_coords.contains_key(&(blob.id(), 0, coords_key)), !coords.is_empty());
+
+                        let key_miss = outline::Key { glyph: 8, ..key_hit };
+                        assert!(a_run.outlines.cached_glyph(&key_miss).is_none());
+
+                        let mut out_ref = Vec::new();
+                        let mut out_run = Vec::new();
+                        let calls = [
+                            (7u32, [2.1f32, 10.4], 0u32, 0u32),
+                            (8, [9.3, 10.4], 0, 1), // miss -> recorded empty
+                            (8, [12.3, 10.4], 0, 2), // hit empty
+                            (7, [15.7, 10.4], 1, 3), // ink transition 0 -> 1
+                            (7, [22.2, 10.4], 1, 4), // ink 1 hit
+                            (7, [29.8, 10.4], 2, 5), // ink transition 1 -> 2
+                            (7, [36.0, 10.4], 0, 6), // ink transition 2 -> 0
+                        ];
+                        for (glyph, at, ink, byte) in calls {
+                            let p_ref = r_ref.push_outline(&mut a_ref, smoothing, &face, coords, glyph, at, k, ink, byte, &mut out_ref);
+                            let p_run = r_run.push_outline_run(&mut a_run, &mut run, &face, coords, glyph, at, ink, byte, &mut out_run);
+                            assert!(matches!(p_ref, Some(Placed::Other)));
+                            assert!(matches!(p_run, Some(Placed::Other)));
+                        }
+                        assert!(matches!(a_run.outlines.cached_glyph(&key_miss), Some(outline::Found::Empty)));
+                        assert_eq!(run.hinted_key, expected_hint.key());
+                        let got: Vec<_> = out_run.iter().map(quad_bits).collect();
+                        let exp: Vec<_> = out_ref.iter().map(quad_bits).collect();
+                        assert_eq!(got, exp);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolved_outline_run_returns_none_for_color_and_invalid_fonts() {
+        let mut r = RasterState::empty();
+        r.respect_user_smoothing = false;
+        let color_blob = FontBlob::from_vec(sfnt_with_tables(&[(*b"COLR", &[0; 16])]));
+        let color_face = make_face(color_blob, 0, 0, false);
+        assert!(r.prepare_outline_run(FontSmoothing::WindfoilChromium, &color_face, &[], 1.0, 0).is_none());
+
+        let bad_blob = FontBlob::from_static(&[0u8; 4]);
+        let bad_face = make_face(bad_blob, 0, 0, false);
+        assert!(r.prepare_outline_run(FontSmoothing::WindfoilChromium, &bad_face, &[], 1.0, 0).is_none());
+    }
+}
