@@ -16665,3 +16665,226 @@ test('scheduleA11yIdle captures requestIdleCallback and cancelIdleCallback toget
         else delete globalThis.scheduler;
     }
 });
+
+test('IME preedit tracks caret and selection moves inside uncommitted text and cleans up selectionchange listener', async () => {
+    const { doc, events, h } = setup();
+    try {
+        // (a) compositionupdate + input across pos = 3, 8, 1, 0 with zero duplicate on trailing selectionchange.
+        bridge.sync(h, 'field', '开头中间末尾', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        assert.deepEqual(h.compRange, [2, 2]);
+        for (const pos of [3, 8, 1, 0]) {
+            events.length = 0;
+            h.textarea.value = '开头zhongwen中间末尾';
+            h.textarea.selectionStart = 2 + pos;
+            h.textarea.selectionEnd = 2 + pos;
+            h.textarea.selectionDirection = 'none';
+            h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'zhongwen' });
+            h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'zhongwen', isComposing: true });
+            await Promise.resolve();
+            h.textarea.dispatchEvent({ type: 'selectionchange' });
+            doc.dispatchEvent({ type: 'selectionchange' });
+            assert.deepEqual(events, [
+                { kind: 'preedit', key: 'field', base: 0, expected: '开头中间末尾', start: 2, end: 2, text: 'zhongwen', anchor: 2 + pos, focus: 2 + pos },
+            ]);
+        }
+        events.length = 0;
+        h.textarea.value = '开头中文中间末尾';
+        h.textarea.selectionStart = 4;
+        h.textarea.selectionEnd = 4;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '中文' });
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+        assert.deepEqual(events.find(e => e.kind === 'edit'), {
+            kind: 'edit', key: 'field', base: 0, expected: '开头中间末尾', start: 2, end: 2, text: '中文', anchor: 4, focus: 4,
+        });
+
+        // (b) compositionupdate microtask alone across pos = 3, 8, 1, 0.
+        bridge.sync(h, 'field', '开头中间末尾', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        for (const pos of [3, 8, 1, 0]) {
+            events.length = 0;
+            h.textarea.value = '开头zhongwen中间末尾';
+            h.textarea.selectionStart = 2 + pos;
+            h.textarea.selectionEnd = 2 + pos;
+            h.textarea.selectionDirection = 'forward';
+            h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'zhongwen' });
+            h.textarea.dispatchEvent({ type: 'selectionchange' });
+            assert.equal(events.length, 0, 'selectionchange must wait while compositionupdate microtask is pending');
+            await Promise.resolve();
+            doc.dispatchEvent({ type: 'selectionchange' });
+            assert.deepEqual(events, [
+                { kind: 'preedit', key: 'field', base: 0, expected: '开头中间末尾', start: 2, end: 2, text: 'zhongwen', anchor: 2 + pos, focus: 2 + pos },
+            ]);
+        }
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+
+        // (c) selectionchange (element + document) and select alone across pos = 8, 1, 0, with deduplication.
+        bridge.sync(h, 'field', '开头中间末尾', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = '开头zhongwen中间末尾';
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        h.textarea.selectionDirection = 'none';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'zhongwen' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'zhongwen', isComposing: true });
+
+        events.length = 0;
+        h.textarea.selectionDirection = 'backward';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0, 'direction-only change on collapsed caret must not re-emit');
+
+        for (const [pos, target, type] of [[8, h.textarea, 'selectionchange'], [1, doc, 'selectionchange'], [0, h.textarea, 'select']]) {
+            events.length = 0;
+            h.textarea.selectionStart = 2 + pos;
+            h.textarea.selectionEnd = 2 + pos;
+            h.textarea.selectionDirection = 'forward';
+            target.dispatchEvent({ type });
+            doc.dispatchEvent({ type: 'selectionchange' });
+            h.textarea.dispatchEvent({ type: 'selectionchange' });
+            assert.deepEqual(events, [
+                { kind: 'preedit', key: 'field', base: 0, expected: '开头中间末尾', start: 2, end: 2, text: 'zhongwen', anchor: 2 + pos, focus: 2 + pos },
+            ]);
+        }
+        bridge.cancelIme(h);
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+
+        // (d) Matching prefix/suffix after soft reset (compRange cleared, input restores composition).
+        bridge.sync(h, 'field', '开头zhong末尾', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(h);
+        events.length = 0;
+        h.textarea.value = '开头zhongwenzhong末尾';
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        h.textarea.selectionDirection = 'forward';
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'zhongwen', isComposing: true });
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: '开头zhong末尾', start: 2, end: 2, text: 'zhongwen', anchor: 5, focus: 5 },
+            { kind: 'preedit', key: 'field', base: 0, expected: '开头zhong末尾', start: 2, end: 2, text: 'zhongwen', anchor: 2, focus: 2 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        bridge.sync(h, 'field', '开头wen末尾', 0, 5, 5, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(h);
+        events.length = 0;
+        h.textarea.value = '开头wenzhongwen末尾';
+        h.textarea.selectionStart = 8;
+        h.textarea.selectionEnd = 8;
+        h.textarea.selectionDirection = 'forward';
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'zhongwen', isComposing: true });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: '开头wen末尾', start: 5, end: 5, text: 'zhongwen', anchor: 8, focus: 8 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // (e) Same-text recomposition "abcdefghij" -> "abc" moving caret to 1 (collapsed-start and selected-start).
+        bridge.sync(h, 'field', 'abcdefghij', 0, 3, 3, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'abc' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'abcdefghij', start: 0, end: 3, text: 'abc', anchor: 3, focus: 3 },
+        ]);
+        assert.deepEqual(h.compRange, [0, 3]);
+        events.length = 0;
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'abcdefghij', start: 0, end: 3, text: 'abc', anchor: 1, focus: 1 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        bridge.sync(h, 'field', 'abcdefghij', 0, 0, 3, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'abc' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'abcdefghij', start: 0, end: 3, text: 'abc', anchor: 1, focus: 1 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // (f) CRLF + supplementary emoji coordinate translation.
+        const crlfEmoji = 'a\r\n🎉b';
+        bridge.sync(h, 'field', crlfEmoji, 0, 5, 5, false);
+        assert.equal(h.textarea.selectionStart, 4);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        events.length = 0;
+        h.textarea.value = 'a\n🎉x😀yb';
+        h.textarea.selectionStart = 7;
+        h.textarea.selectionEnd = 7;
+        h.textarea.selectionDirection = 'forward';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'x😀y' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'x😀y', isComposing: true });
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: crlfEmoji, start: 5, end: 5, text: 'x😀y', anchor: 8, focus: 8 },
+            { kind: 'preedit', key: 'field', base: 0, expected: crlfEmoji, start: 5, end: 5, text: 'x😀y', anchor: 6, focus: 6 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // (g) Non-collapsed forward and backward preedit selection, plus sync/blur reset of compRange.
+        bridge.sync(h, 'field', 'ab', 0, 1, 1, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        events.length = 0;
+        h.textarea.value = 'a日本語b';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 3;
+        h.textarea.selectionDirection = 'forward';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: '日本語' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '日本語', isComposing: true });
+        h.textarea.selectionDirection = 'backward';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: '日本語', anchor: 1, focus: 3 },
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: '日本語', anchor: 3, focus: 1 },
+        ]);
+
+        bridge.sync(h, 'other', 'hello', 0, 0, 0, false);
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'ahello';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'a' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'a', isComposing: true });
+        assert.deepEqual(h.compRange, [0, 0]);
+        h.textarea.dispatchEvent({ type: 'blur' });
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+
+        // (h) document selectionchange listener is registered and removed cleanly on destroy.
+        assert.equal(doc.listeners.get('selectionchange')?.length ?? 0, 1);
+        events.length = 0;
+        bridge.destroy(h);
+        assert.equal(doc.listeners.get('selectionchange')?.length ?? 0, 0);
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+    } finally {
+        if (!h.disposed) bridge.destroy(h);
+    }
+});

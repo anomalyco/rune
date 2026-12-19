@@ -152,3 +152,173 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
     rt.frame(0.0);
     assert_eq!(rt.state.copy_results, vec![Ok(())]);
 }
+
+#[test]
+fn web_edit_preedit_tracks_utf16_caret_selection_and_paints_caret() {
+    struct State {
+        edit: crate::TextEdit,
+    }
+    fn view(state: &State, _: &mut Cx<State>) -> El {
+        crate::col().size(400.0, 100.0).child(
+            crate::text_input(&state.edit, crate::TextStyle::new(14.0, 400.0).lh(20.0))
+                .key("input")
+                .size(360.0, 32.0)
+                .color(crate::Color::WHITE)
+                .caret(
+                    crate::Color::WHITE,
+                    crate::Color { r: 0.2, g: 0.4, b: 0.9, a: 0.3 },
+                )
+                .on_edit(|s: &mut State| &mut s.edit),
+        )
+    }
+
+    let mut edit = crate::TextEdit::new("开头中间末尾");
+    let mid = "开头".len();
+    edit.set_selection(mid, mid);
+    edit.focused = true;
+    let mut rt = Runtime::new(State { edit }, view, (400.0, 100.0), Env::new(true, 1.0));
+    rt.window_focus(true);
+    rt.frame(0.0);
+    let key = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("input"))
+        .unwrap()
+        .path
+        .to_string();
+    rt.set_focus(Some(key.clone()), true);
+    rt.frame(0.0);
+    let mut mirror = Mirror::default();
+    assert!(rt.web_context(&mut mirror));
+    assert_eq!(
+        (mirror.base, mirror.text.as_str(), mirror.anchor, mirror.focus),
+        (0, "开头中间末尾", 2, 2)
+    );
+
+    // 1. Moving only the caret inside "zhongwen" updates preedit cursor, caret_index, and painted x.
+    let mut xs = [0.0_f32; 9];
+    for pos in [3usize, 8, 1, 0] {
+        let ev = json!({
+            "kind": "preedit",
+            "key": key.as_str(),
+            "base": mirror.base,
+            "expected": mirror.text.as_str(),
+            "start": 2,
+            "end": 2,
+            "text": "zhongwen",
+            "anchor": 2 + pos,
+            "focus": 2 + pos,
+        });
+        rt.web_edit(&ev, &mut mirror);
+        assert_eq!(rt.state.edit.preedit(), Some(("zhongwen", Some((pos, pos)))));
+        let (display, _) = rt.state.edit.display();
+        assert_eq!(crate::runtime::caret_index(&rt.state.edit, &display), mid + pos);
+        assert!(!rt.web_context(&mut mirror));
+        let out = rt.frame_snapshot(0.0);
+        let (rect, byte_offset) = out
+            .snapshot
+            .commands
+            .iter()
+            .find_map(|c| match *c {
+                crate::PaintCommand::Caret {
+                    rect,
+                    kind: crate::CaretKind::Primary,
+                    byte_offset,
+                    ..
+                } => Some((rect, byte_offset)),
+                _ => None,
+            })
+            .expect("expected painted primary caret during preedit");
+        assert_eq!(byte_offset, Some(mid + pos));
+        xs[pos] = rect[0];
+    }
+    assert!(
+        xs[0] < xs[1] && xs[1] < xs[3] && xs[3] < xs[8],
+        "expected strictly increasing caret x across 0, 1, 3, 8; got {:?}",
+        [xs[0], xs[1], xs[3], xs[8]]
+    );
+
+    let commit = json!({
+        "kind": "edit",
+        "key": key.as_str(),
+        "base": mirror.base,
+        "expected": mirror.text.as_str(),
+        "start": 2,
+        "end": 2,
+        "text": "中文",
+        "anchor": 4,
+        "focus": 4,
+    });
+    rt.web_edit(&commit, &mut mirror);
+    assert!(!rt.state.edit.is_composing());
+    assert_eq!(&*rt.state.edit.text, "开头中文中间末尾");
+    assert_eq!((rt.state.edit.anchor, rt.state.edit.focus), (12, 12));
+
+    // 2. Supplementary emoji prefix + preedit: UTF-16 offsets, mid-surrogate, out-of-range, and omitted fallback.
+    let mut emoji_edit = crate::TextEdit::new("a🎉");
+    let emoji_end = emoji_edit.text.len();
+    emoji_edit.set_selection(emoji_end, emoji_end);
+    emoji_edit.focused = true;
+    rt.state.edit = emoji_edit;
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    assert_eq!((mirror.anchor, mirror.focus), (3, 3));
+    let pre = "a😀zhong";
+    for (anchor, focus, expected) in [
+        (Some(4usize), Some(4usize), (1, 1)),
+        (Some(6), Some(6), (5, 5)),
+        (Some(5), Some(5), (pre.len(), pre.len())),
+        (Some(1), Some(1), (pre.len(), pre.len())),
+        (Some(99), Some(99), (pre.len(), pre.len())),
+        (None, None, (pre.len(), pre.len())),
+    ] {
+        let ev = match (anchor, focus) {
+            (Some(a), Some(f)) => json!({
+                "kind": "preedit",
+                "key": key.as_str(),
+                "base": mirror.base,
+                "expected": mirror.text.as_str(),
+                "start": 3,
+                "end": 3,
+                "text": pre,
+                "anchor": a,
+                "focus": f,
+            }),
+            _ => json!({
+                "kind": "preedit",
+                "key": key.as_str(),
+                "base": mirror.base,
+                "expected": mirror.text.as_str(),
+                "start": 3,
+                "end": 3,
+                "text": pre,
+            }),
+        };
+        rt.web_edit(&ev, &mut mirror);
+        assert_eq!(rt.state.edit.preedit(), Some((pre, Some(expected))));
+    }
+
+    // 3. Non-collapsed forward and backward preedit selections map to ordered UTF-8 byte ranges.
+    let mut jp_edit = crate::TextEdit::new("ab");
+    jp_edit.set_selection(1, 1);
+    jp_edit.focused = true;
+    rt.state.edit = jp_edit;
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    for (anchor, focus, expected) in [(1, 3, (0, 6)), (4, 2, (3, 9))] {
+        let ev = json!({
+            "kind": "preedit",
+            "key": key.as_str(),
+            "base": mirror.base,
+            "expected": mirror.text.as_str(),
+            "start": 1,
+            "end": 1,
+            "text": "日本語",
+            "anchor": anchor,
+            "focus": focus,
+        });
+        rt.web_edit(&ev, &mut mirror);
+        assert_eq!(rt.state.edit.preedit(), Some(("日本語", Some(expected))));
+    }
+}
