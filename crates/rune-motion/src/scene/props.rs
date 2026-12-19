@@ -180,15 +180,8 @@ impl Scene {
         }
     }
 
-    /// True when `id` is present and its last-presented pose is at rest: either in the lazy
-    /// resting tier, or in an active slot that is presented, clean, not retiring, not following a
-    /// path, not riding a parent's trailing or vertical edge, presence-resting, stationary at its
-    /// exact resting origin/frame, and has no animating store tracks.
-    ///
-    /// Unlike [`Self::is_resting`], this returns `true` for settled active-tier nodes (which may
-    /// still carry static transforms or blur), so callers that assume zero transforms/blur must
-    /// keep calling [`Self::is_resting`]. Evaluates `id`'s own last-presented state; call after
-    /// [`Self::frame_at`] so ancestor mutations have cascaded.
+    /// Active-tier check shared by [`Self::is_pose_settled`] and
+    /// [`Self::presented_stationary_top_down`].
     #[inline]
     pub(in crate::scene) fn is_active_pose_settled(&self, i: usize, id: NodeId) -> bool {
         let n = &self.nodes[i];
@@ -206,6 +199,16 @@ impl Scene {
             && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
     }
 
+    /// True when `id` is present and its last-presented pose is at rest: either in the lazy
+    /// resting tier, or in an active slot that is presented, clean, not retiring, not following a
+    /// path, not riding a parent's trailing or vertical edge, presence-resting, stationary at its
+    /// exact resting origin/frame, and has no animating store tracks.
+    ///
+    /// Unlike [`Self::is_resting`], this returns `true` for settled active-tier nodes (which may
+    /// still carry static transforms or blur), so callers that assume zero transforms/blur must
+    /// keep calling [`Self::is_resting`]. Evaluates `id`'s own last-presented state; call after
+    /// [`Self::frame_at`] so ancestor mutations have cascaded.
+    #[inline]
     pub fn is_pose_settled(&self, id: NodeId) -> bool {
         match self.slot_ref(id) {
             Some(SlotRef::Resting(_)) => true,

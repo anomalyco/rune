@@ -46,7 +46,7 @@ const ZERO_BITS: u32 = 0.0_f32.to_bits();
 /// Compact per-node scene + layout stamp stored alongside each banked frame.
 ///
 /// `NONE` encodes any node that cannot be proven bit-identical in `O(1)` without an ancestor walk
-/// (active/animating/non-present nodes, non-resting ancestors, unsnapped or rotated/scaled
+/// (unsettled/moving/animating/non-present nodes, mismatched/unsettled ancestors, unsnapped or rotated/scaled
 /// geometry, editable/secure/table-overflow nodes, or waiting/multi-column/custom text layouts).
 /// Matched nodes with `NONE` on either side are conservatively marked `SCAN_MOVED` and repainted.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -212,7 +212,7 @@ fn resolve_resting_top_down(
         return None;
     }
     // Only propagate `origin` when no ancestor intent bits are active (required by
-    // `presented_resting_with_parent_origin`'s `anc_parent_intent == 0` contract).
+    // `presented_stationary_top_down`'s `anc_parent_intent == 0` contract).
     if (p.flags & 0xFFFF_0000) == 0 && nodes.get(i + 1).is_some_and(|next| next.parent() == Some(i)) {
         stack.push((i, n.id, origin));
     }
@@ -220,7 +220,7 @@ fn resolve_resting_top_down(
 }
 
 /// Captures per-node [`BankStamp`] entries in a single `O(N)` top-down preorder pass using
-/// `scene.presented_resting_with_parent_origin` (never walking ancestor chains).
+/// `scene.presented_stationary_top_down` (never walking ancestor chains).
 pub(super) fn capture_all(
     out: &mut Vec<BankStamp>,
     bank: &mut PaintBank,
