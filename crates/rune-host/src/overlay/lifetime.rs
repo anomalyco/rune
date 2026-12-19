@@ -209,7 +209,7 @@ impl OverlayCore {
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
         if wayland {
-            match self.start_layer(event_loop, showing, app.rt().has_secure_focus()) {
+            match self.start_layer(event_loop, showing, app.rt()) {
                 super::layer_configure::StartLayer::Started => {
                     // An earlier attempt's failure no longer holds while waiting for initial configure.
                     crate::sync::lock_unpoisoned(&self.shared.failure).take();

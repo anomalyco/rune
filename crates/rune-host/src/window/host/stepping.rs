@@ -356,8 +356,9 @@ impl Host {
     }
 
     /// Wayland: lazily binds or schedules teardown of `wl_data_device` (and the unwatched
-    /// press/touch serial listener for `drag_out`) when `(commit_generation, active_modal)` or
-    /// active-drag state changes. Zero work before frame 1 or on steady/animation frames.
+    /// press/touch serial listener for `drag_out`) when `(commit_generation, active_modal)`,
+    /// active-drag state, or `text_drag_and_drop` changes. Zero work before frame 1 or on
+    /// steady/animation frames.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn sync_wayland_drop(&mut self) {
         if !self.wayland { return; }
@@ -371,25 +372,31 @@ impl Host {
                 commit: rt.commit_generation(),
                 modal: rt.active_modal(),
                 active_drag,
+                text_drag_and_drop: rt.text_drag_and_drop(),
             }
         };
         if !self.win.as_ref().is_some_and(|w| w.native.drop_binding.needs_sync(key)) {
             return;
         }
-        let (has_drop, has_drag_out) = {
+        let (files, text, has_drag_out) = {
             let rt = self.app.rt();
-            (rt.has_drop_targets(), rt.has_drag_out())
+            let (files, text) = rt.drop_target_kinds();
+            (files, text, rt.has_drag_out())
         };
+        let interest = crate::platform::wayland::drop::types::DropInterest { files, text };
         let active_drag = key.active_drag;
-        let has_targets = has_drop || has_drag_out || active_drag;
+        let has_targets = files || text || has_drag_out || active_drag;
         self.step_wayland_drop_binding(crate::platform::wayland::drop::binding::Event::TreeSynced {
             key,
             has_targets,
             now: crate::time::now(),
         });
-        // Keep the unwatched press/touch serial listener bound only while `drag_out` is mounted
-        // (or an outgoing drag is in flight) and the window's `wl_data_device` is bound.
+        // Sync payload interest immediately (including `NONE` during `TEARDOWN_GRACE`) and keep
+        // the press/touch serial listener bound only while `drag_out` is mounted or in flight.
         if let Some(w) = &mut self.win {
+            if w.native.drop_target.is_some() {
+                crate::platform::wayland::drop::set_interest(&w.window, interest);
+            }
             let wants_serial = w.native.drop_target.is_some() && (has_drag_out || active_drag);
             if wants_serial && w.native.drag_serial.is_none() {
                 w.native.drag_serial = crate::platform::wayland::serial::wire::attach_window(&w.window);
@@ -431,6 +438,11 @@ impl Host {
                         );
                         if target.is_some() {
                             w.native.drop_target = target;
+                            let (files, text) = self.app.rt().drop_target_kinds();
+                            crate::platform::wayland::drop::set_interest(
+                                &w.window,
+                                crate::platform::wayland::drop::types::DropInterest { files, text },
+                            );
                             if w.native.drag_serial.is_none()
                                 && (self.app.rt().has_drag_out() || self.app.rt().has_active_drag_out())
                             {

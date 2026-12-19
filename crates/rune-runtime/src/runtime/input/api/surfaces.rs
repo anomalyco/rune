@@ -55,6 +55,11 @@ impl<S: 'static> Runtime<S> {
         core #[doc(hidden)] pub fn drag_end_sink(&self) -> crate::drag_out::DragEnds;
         core #[doc(hidden)] pub fn drag_ends_pending(&self) -> bool;
         core_mut #[doc(hidden)] pub fn set_os_drag(&mut self, supported: bool);
+        /// Whether built-in text drag-and-drop is enabled for `text_input` fields in this runtime
+        /// (default `true`; set via `App::text_drag_and_drop` or `WindowOptions::text_drag_and_drop`).
+        core pub fn text_drag_and_drop(&self) -> bool;
+        /// Enables or disables built-in text drag-and-drop for `text_input` fields in this runtime.
+        core_mut pub fn set_text_drag_and_drop(&mut self, on: bool);
         #[cfg(target_os = "macos")]
         core_mut #[doc(hidden)] pub fn set_native_help(&mut self, on: bool);
         core pub fn help_regions(&self) -> &[([f32; 4], String)];

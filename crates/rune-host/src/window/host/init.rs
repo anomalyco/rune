@@ -166,7 +166,7 @@ impl Host {
         ) {
             app.rest_after = after;
         }
-        app.window_options.set_blur_policy_override(options.blur_policy_override());
+        app.window_options.copy_runtime_overrides(&options);
         let mut args = app.resolve_args(args);
         if let Some(hook) = app.on_display_close.take() {
             cx.on_display_close.push(hook);

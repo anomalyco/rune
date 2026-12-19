@@ -120,6 +120,8 @@ pub struct CodeEditor {
     pub(super) auto_close_pairs: bool,
     pub(super) line_home_end: bool,
     pub(super) reveal_caret_on_focus: bool,
+    pub(super) drag_selection: bool,
+    pub(super) accepts_text_drop: bool,
     pub(super) spellcheck: bool,
     pub(super) trailing_space_on_double_click: bool,
     pub(super) multi_caret_click: MultiCaretClick,
@@ -169,6 +171,8 @@ impl CodeEditor {
             auto_close_pairs: false,
             line_home_end: true,
             reveal_caret_on_focus: false,
+            drag_selection: true,
+            accepts_text_drop: true,
             spellcheck: false,
             trailing_space_on_double_click: false,
             multi_caret_click: MultiCaretClick::Primary,
@@ -286,6 +290,20 @@ impl CodeEditor {
     /// Brings the caret into view when the editor gains focus (`false` by default).
     pub fn reveal_caret_on_focus(mut self, on: bool) -> Self {
         self.reveal_caret_on_focus = on;
+        self
+    }
+
+    /// Whether dragging inside a non-empty selection starts a built-in text drag
+    /// ([`El::drag_selection`](rune::El::drag_selection)). On by default (`true`).
+    pub fn drag_selection(mut self, on: bool) -> Self {
+        self.drag_selection = on;
+        self
+    }
+
+    /// Whether dropping plain text inserts it into this editor
+    /// ([`El::accepts_text_drop`](rune::El::accepts_text_drop)). On by default (`true`).
+    pub fn accepts_text_drop(mut self, on: bool) -> Self {
+        self.accepts_text_drop = on;
         self
     }
 

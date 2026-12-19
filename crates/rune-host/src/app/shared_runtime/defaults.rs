@@ -20,6 +20,7 @@
     #[doc(hidden)] pub trackpad_momentum: Option<bool>,
     #[doc(hidden)] pub in_window_popup_menus: bool,
     #[doc(hidden)] pub tab_visits_controls: bool,
+    #[doc(hidden)] pub text_drag_and_drop: bool,
     #[doc(hidden)] pub max_native_materials: usize,
     #[doc(hidden)] pub blur_policy: crate::BlurPolicy,
     #[doc(hidden)] pub virtual_row_cold_budget: (u64, usize),
@@ -61,6 +62,7 @@ impl Default for SharedWindowDefaults {
             trackpad_momentum: None,
             in_window_popup_menus: false,
             tab_visits_controls: false,
+            text_drag_and_drop: true,
             max_native_materials: rune_el::system_material::MAX_NATIVE_MATERIALS,
             blur_policy: crate::BlurPolicy::default(),
             virtual_row_cold_budget: (
@@ -100,6 +102,7 @@ impl SharedWindowDefaults {
             trackpad_momentum: app.runtime.trackpad_momentum,
             in_window_popup_menus: app.runtime.in_window_popup_menus,
             tab_visits_controls: app.runtime.tab_visits_controls,
+            text_drag_and_drop: app.runtime.text_drag_and_drop,
             max_native_materials: app.runtime.max_native_materials,
             blur_policy: app.runtime.blur_policy,
             virtual_row_cold_budget: app.runtime.virtual_row_cold_budget,

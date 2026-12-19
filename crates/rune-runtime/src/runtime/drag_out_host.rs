@@ -24,6 +24,17 @@ impl RuntimeCore {
     /// none.
     #[doc(hidden)] pub fn set_os_drag(&mut self, supported: bool) { self.pointer.os_drag = supported; }
 
+    /// Whether built-in text drag-and-drop for `text_input` fields is enabled in this runtime
+    /// (default `true`; configured by `App::text_drag_and_drop` or `WindowOptions::text_drag_and_drop`).
+    #[inline]
+    pub fn text_drag_and_drop(&self) -> bool { self.pointer.text_drag_and_drop }
+
+    /// Enables or disables built-in text drag-and-drop for `text_input` fields in this runtime
+    /// (default `true`). When `false`, text fields neither start selection drags nor accept
+    /// built-in plain-text drops and do not count toward `has_drop_targets()` or `has_drag_out()`.
+    #[inline]
+    pub fn set_text_drag_and_drop(&mut self, on: bool) { self.pointer.text_drag_and_drop = on; }
+
     #[doc(hidden)] pub fn drags_out(&self, n: &Node) -> bool { self.pointer.os_drag && n.handlers.get().is_some_and(|h| h.drag_out.is_some()) }
 
     /// Whether the live, allowed view tree currently mounts any `El::drag_out` element while the
