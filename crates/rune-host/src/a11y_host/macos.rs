@@ -185,7 +185,13 @@ mod native {
     }
 
     impl MacWorkerTarget {
-        fn publish(&self, needs_promote: bool, specs: SmallBuf<MacEventSpec, 4>) {
+        fn publish(
+            &self,
+            needs_promote: bool,
+            specs: SmallBuf<MacEventSpec, 4>,
+            needs_reconcile: bool,
+            shutting_down: &AtomicBool,
+        ) {
             if needs_promote {
                 *self.pending_full_tree.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(self.tree.clone());
@@ -198,7 +204,9 @@ mod native {
                     .extend(specs);
             }
             // All locks are dropped before firing `WakeEvent::A11y`.
-            if needs_promote || had_specs {
+            if (needs_promote || had_specs || needs_reconcile)
+                && !shutting_down.load(Ordering::Acquire)
+            {
                 (self.wake)();
             }
         }
@@ -209,9 +217,9 @@ mod native {
 
         fn enter_thread(&self) {}
 
-        fn apply_urgent(&mut self, op: UrgentA11yOp) {
+        fn apply_urgent(&mut self, op: UrgentA11yOp, shutting_down: &AtomicBool) {
             match op {
-                UrgentA11yOp::HostFocus(focused) => {
+                UrgentA11yOp::HostFocus { focused, .. } => {
                     self.host_focused = focused;
                     if !self.promoted {
                         return;
@@ -220,26 +228,34 @@ mod native {
                     {
                         self.tree.write().update_host_focus(focused, &mut diff);
                     }
-                    self.publish(false, diff.into_specs());
+                    if !shutting_down.load(Ordering::Acquire) {
+                        self.publish(false, diff.into_specs(), false, shutting_down);
+                    }
                 }
                 UrgentA11yOp::FocusOnly { focus } => {
-                    self.apply_batch(QueuedBatch {
-                        batch: A11yCommitBatch::FocusOnly { focus },
-                        host_focus: None,
-                        motion: false,
-                    });
+                    self.apply_batch(
+                        QueuedBatch {
+                            batch: A11yCommitBatch::FocusOnly { focus },
+                            host_focus: None,
+                            motion: false,
+                        },
+                        shutting_down,
+                    );
                 }
                 UrgentA11yOp::AnnounceOnly { focus, pass, print, announcer } => {
-                    self.apply_batch(QueuedBatch {
-                        batch: A11yCommitBatch::AnnounceOnly { focus, pass, print, announcer },
-                        host_focus: None,
-                        motion: false,
-                    });
+                    self.apply_batch(
+                        QueuedBatch {
+                            batch: A11yCommitBatch::AnnounceOnly { focus, pass, print, announcer },
+                            host_focus: None,
+                            motion: false,
+                        },
+                        shutting_down,
+                    );
                 }
             }
         }
 
-        fn apply_batch(&mut self, mut queued: QueuedBatch) {
+        fn apply_batch(&mut self, mut queued: QueuedBatch, shutting_down: &AtomicBool) {
             queued.batch.expand_deferred();
             let mut commit = MacCommit {
                 promoted: &mut self.promoted,
@@ -247,9 +263,17 @@ mod native {
                 needs_promote: false,
                 diff: MacEventDiff::new(),
             };
-            let _ = queued.batch.commit_to_target(&mut self.tree, &mut commit, None);
+            let outcome = queued.batch.commit_to_target(&mut self.tree, &mut commit, None);
             let needs_promote = commit.needs_promote;
-            self.publish(needs_promote, commit.diff.into_specs());
+            let needs_reconcile = !outcome.committed_deferred_ids.is_empty();
+            if !shutting_down.load(Ordering::Acquire) {
+                self.publish(
+                    needs_promote,
+                    commit.diff.into_specs(),
+                    needs_reconcile,
+                    shutting_down,
+                );
+            }
         }
     }
 

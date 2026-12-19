@@ -106,6 +106,8 @@ pub(super) fn remove_sent_subtree(
     sticky_geom: rune_core::fx::FxHashMap<u64, (Option<AkRect>, Option<rune_a11y::Affine>)>,
     /// Latest canonical `CanonicalTree::heap_bytes()` published by the worker or sync commit.
     shared_heap_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Async-worker return mailbox for `defer_if_bounds_only` nodes that were committed.
+    #[doc(hidden)] pub deferred_reconcile: std::sync::Arc<rune_runtime::a11y::batch::DeferredReconcile>,
     /// Incrementally maintained count of top-level nodes (`is_top_sent_id`) currently in `shared`.
     top_count: usize,
     /// Spoken-content signatures for active live-region roots (`0` entries when no live regions exist).
@@ -441,6 +443,7 @@ thread_local! {
     tree.sent_sub_children.clear();
     tree.sticky_geom.clear();
     tree.shared_heap_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    tree.deferred_reconcile = std::sync::Arc::new(rune_runtime::a11y::batch::DeferredReconcile::default());
     tree.top_count = 0;
     tree.live_sigs.clear();
     tree.sub_prints.clear();
@@ -601,6 +604,7 @@ fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
     let vp = view.viewport();
     let vp_bits = (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits());
     let geometry_dirty = view.motion_active()
+        || !tree.deferred_reconcile.is_empty()
         || tree.drawn_gen == 0
         || last.commits != view.commits()
         || last.nodes_gen != view.nodes_gen()

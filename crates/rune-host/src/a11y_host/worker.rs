@@ -1,7 +1,7 @@
 //! Lazy dedicated `"rune-a11y"` background worker and bounded lock-free-handoff mailbox for
 //! desktop accessibility adapters (Windows, Linux, macOS).
 //!
-//! Zero threads and zero heap allocations occur for unactivated users (99%+ of sessions). On
+//! Zero threads and zero heap allocations occur when no assistive technology is active. On
 //! first assistive-technology activation, [`A11yWorkerHandle::ensure_spawned`] starts a single
 //! `"rune-a11y"` OS thread that drains urgent operations (`FocusOnly`, `AnnounceOnly`,
 //! `HostFocus`, Windows root WinEvents, Linux root bounds) ahead of FIFO tree batches.
@@ -16,9 +16,10 @@
 )]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rune_a11y::{Node as AkNode, NodeId as AkId};
 use rune_runtime::a11y::batch::A11yCommitBatch;
@@ -26,6 +27,11 @@ use rune_runtime::a11y::batch::A11yCommitBatch;
 /// Maximum number of queued urgent operations before the oldest entry is evicted.
 #[doc(hidden)]
 pub const MAX_URGENT_OPS: usize = 64;
+
+/// Maximum time [`A11yWorkerHandle::shutdown`] waits for the worker thread to exit before
+/// detaching, avoiding UI-thread deadlocks on an in-flight synchronous OS accessibility RPC.
+#[doc(hidden)]
+pub const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// High-priority operation drained ahead of queued tree batches on the `"rune-a11y"` worker.
 #[doc(hidden)]
@@ -39,8 +45,8 @@ pub enum UrgentA11yOp {
         print: u64,
         announcer: AkNode,
     },
-    /// Host window keyboard-focus state change (`WM_SETFOCUS` / `WM_ACTIVATEAPP` / `Focused`).
-    HostFocus(bool),
+    /// Host window keyboard-focus state change tagged with a monotonic sequence number (`seq`).
+    HostFocus { focused: bool, seq: u64 },
     /// Debounced Windows root `OBJID_CLIENT` WinEvent flush on rest.
     #[cfg(target_os = "windows")]
     FlushWinEvents { now: crate::time::Instant },
@@ -56,8 +62,8 @@ pub enum UrgentA11yOp {
 #[doc(hidden)]
 pub struct QueuedBatch {
     #[doc(hidden)] pub batch: A11yCommitBatch,
-    /// Host-focus flag sampled on the UI thread immediately before submission (Windows only).
-    #[doc(hidden)] pub host_focus: Option<bool>,
+    /// Optional host-focus `(focused, seq)` pair sampled on the UI thread before submission.
+    #[doc(hidden)] pub host_focus: Option<(bool, u64)>,
     /// Whether continuous motion was active when the batch was extracted (Windows WinEvents).
     #[doc(hidden)] pub motion: bool,
 }
@@ -71,11 +77,13 @@ pub trait WorkerTarget: Send + 'static {
     /// Initializes thread-affine state once on worker entry (before any batch executes).
     fn enter_thread(&self) -> Self::ThreadGuard;
 
-    /// Applies one urgent operation. Must drop all Rust locks before invoking any OS FFI.
-    fn apply_urgent(&mut self, op: UrgentA11yOp);
+    /// Applies one urgent operation. Must drop all Rust locks before invoking any OS FFI and
+    /// check `shutting_down` before raising blocking OS notifications.
+    fn apply_urgent(&mut self, op: UrgentA11yOp, shutting_down: &AtomicBool);
 
-    /// Expands deferred payloads, commits `queued`, drops all Rust locks, and notifies the OS.
-    fn apply_batch(&mut self, queued: QueuedBatch);
+    /// Expands deferred payloads, commits `queued`, drops all Rust locks, and notifies the OS
+    /// unless `shutting_down` is set.
+    fn apply_batch(&mut self, queued: QueuedBatch, shutting_down: &AtomicBool);
 }
 
 #[derive(Default)]
@@ -84,6 +92,7 @@ struct MailboxState {
     batches: VecDeque<QueuedBatch>,
     wake_on_idle: bool,
     shutdown: bool,
+    exited: bool,
 }
 
 /// Shared synchronization mailbox connecting the UI thread (and `WndProc` hook on Windows) to the
@@ -93,7 +102,10 @@ struct MailboxState {
 pub struct WorkerMailbox {
     state: Mutex<MailboxState>,
     condvar: Condvar,
+    done_cv: Condvar,
     busy: AtomicBool,
+    shutting_down: AtomicBool,
+    next_focus_seq: AtomicU64,
 }
 
 const _: () = {
@@ -103,8 +115,13 @@ const _: () = {
 
 fn push_urgent_locked(queue: &mut VecDeque<UrgentA11yOp>, op: UrgentA11yOp) {
     match &op {
-        UrgentA11yOp::HostFocus(_) => {
-            queue.retain(|item| !matches!(item, UrgentA11yOp::HostFocus(_)));
+        UrgentA11yOp::HostFocus { seq, .. } => {
+            if queue.iter().any(|item| {
+                matches!(item, UrgentA11yOp::HostFocus { seq: existing, .. } if *existing > *seq)
+            }) {
+                return;
+            }
+            queue.retain(|item| !matches!(item, UrgentA11yOp::HostFocus { .. }));
         }
         UrgentA11yOp::FocusOnly { .. } => {
             if let Some(UrgentA11yOp::FocusOnly { .. }) = queue.back() {
@@ -135,6 +152,20 @@ impl WorkerMailbox {
         Self::default()
     }
 
+    /// Mints the next strictly positive monotonic host-focus sequence number (`1, 2, ...`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn next_focus_seq(&self) -> u64 {
+        self.next_focus_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns `true` once shutdown has been signaled on this mailbox.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
     /// Returns `true` while the worker is executing or has queued work.
     #[inline]
     #[doc(hidden)]
@@ -142,25 +173,50 @@ impl WorkerMailbox {
         self.busy.load(Ordering::Acquire)
     }
 
+    /// Returns the number of queued (not yet popped) tree batches.
+    #[inline]
+    #[doc(hidden)]
+    pub fn queued_batch_len(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).batches.len()
+    }
+
+    /// Returns the number of queued (not yet popped) urgent operations.
+    #[inline]
+    #[doc(hidden)]
+    pub fn queued_urgent_len(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).urgent.len()
+    }
+
     /// Gate called on the UI thread before extracting a tree snapshot.
     ///
-    /// When `busy` is `true` and `!urgent`, sets `wake_on_idle` under the mailbox mutex and
-    /// returns `false` so the UI thread skips extraction entirely without advancing
-    /// `A11yTree::stamp`; the worker calls `wake()` when it goes idle so the next turn diffs
-    /// `last_committed -> latest` with zero lost mutations.
+    /// When `busy` is `true` and either `!urgent` or a pending tree batch is already queued, sets
+    /// `wake_on_idle` under the mailbox mutex and returns `false` so the UI thread skips extraction
+    /// without advancing `A11yTree::stamp`; the worker calls `wake()` once idle so the next turn
+    /// diffs `last_committed -> latest` with zero lost mutations and a single-slot pending bound.
     #[inline]
     #[doc(hidden)]
     pub fn try_begin(&self, urgent: bool) -> bool {
-        if urgent || !self.busy.load(Ordering::Acquire) {
+        if !self.busy.load(Ordering::Acquire) {
             return true;
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.busy.load(Ordering::Acquire) && !state.shutdown {
+        if self.busy.load(Ordering::Acquire)
+            && !state.shutdown
+            && (!urgent || !state.batches.is_empty())
+        {
             state.wake_on_idle = true;
             false
         } else {
             true
         }
+    }
+
+    /// Mints a monotonic `seq` and enqueues [`UrgentA11yOp::HostFocus`]. Returns `false` if shutting down.
+    #[inline]
+    #[doc(hidden)]
+    pub fn push_host_focus(&self, focused: bool) -> bool {
+        let seq = self.next_focus_seq();
+        self.push_urgent(UrgentA11yOp::HostFocus { focused, seq })
     }
 
     /// Enqueues an urgent operation and wakes the worker. Returns `false` if shutting down.
@@ -180,17 +236,26 @@ impl WorkerMailbox {
     /// Enqueues a [`QueuedBatch`] and wakes the worker. Returns `false` if shutting down.
     ///
     /// `Full` batches supersede all older queued deltas and pending `FocusOnly` / `AnnounceOnly`
-    /// ops. When no earlier tree batch is waiting, standalone `FocusOnly` and `AnnounceOnly`
-    /// batches route into the urgent queue so they drain ahead of subsequent tree deltas while
-    /// preserving ordering behind any earlier in-flight delta that may introduce the target node.
+    /// ops (preserving any newer `host_focus` tag). When no earlier tree batch is waiting,
+    /// standalone `FocusOnly` and `AnnounceOnly` batches with `host_focus: None` route into the
+    /// bounded urgent queue so they drain ahead of subsequent tree deltas while preserving
+    /// ordering behind any earlier in-flight delta that may introduce the target node.
     #[doc(hidden)]
-    pub fn push_batch(&self, queued: QueuedBatch) -> bool {
+    pub fn push_batch(&self, mut queued: QueuedBatch) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown {
             return false;
         }
         if queued.batch.is_full() {
-            state.batches.clear();
+            let mut newest_focus = queued.host_focus;
+            for old in state.batches.drain(..) {
+                if let Some((f, s)) = old.host_focus
+                    && newest_focus.is_none_or(|(_, prev)| s > prev)
+                {
+                    newest_focus = Some((f, s));
+                }
+            }
+            queued.host_focus = newest_focus;
             state.urgent.retain(|item| {
                 !matches!(
                     item,
@@ -231,8 +296,10 @@ impl WorkerMailbox {
             && matches!(back.batch, A11yCommitBatch::FocusOnly { .. })
         {
             back.batch = queued.batch;
-            if queued.host_focus.is_some() {
-                back.host_focus = queued.host_focus;
+            if let Some((f, s)) = queued.host_focus
+                && back.host_focus.is_none_or(|(_, prev)| s >= prev)
+            {
+                back.host_focus = Some((f, s));
             }
         } else {
             state.batches.push_back(queued);
@@ -278,7 +345,35 @@ impl A11yWorkerHandle {
         self.running.as_ref().is_some_and(|r| r.mailbox.is_busy())
     }
 
-    /// Returns `false` (and arms an idle wakeup) when the worker is busy and `!urgent`.
+    /// Mints the next monotonic host-focus sequence number (`0` when no worker is running).
+    #[inline]
+    #[doc(hidden)]
+    pub fn next_focus_seq(&self) -> u64 {
+        self.running
+            .as_ref()
+            .map_or(0, |r| r.mailbox.next_focus_seq())
+    }
+
+    /// Returns the number of queued (not yet popped) tree batches (`0` when not running).
+    #[inline]
+    #[doc(hidden)]
+    pub fn queued_batch_len(&self) -> usize {
+        self.running
+            .as_ref()
+            .map_or(0, |r| r.mailbox.queued_batch_len())
+    }
+
+    /// Returns the number of queued (not yet popped) urgent ops (`0` when not running).
+    #[inline]
+    #[doc(hidden)]
+    pub fn queued_urgent_len(&self) -> usize {
+        self.running
+            .as_ref()
+            .map_or(0, |r| r.mailbox.queued_urgent_len())
+    }
+
+    /// Returns `false` (and arms an idle wakeup) when the worker is busy and `!urgent` or a
+    /// pending tree batch is already queued.
     #[inline]
     #[doc(hidden)]
     pub fn try_begin(&self, urgent: bool) -> bool {
@@ -312,6 +407,15 @@ impl A11yWorkerHandle {
         Some(mailbox)
     }
 
+    /// Enqueues a sequenced [`UrgentA11yOp::HostFocus`] if the worker is currently running.
+    #[inline]
+    #[doc(hidden)]
+    pub fn submit_host_focus(&self, focused: bool) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.mailbox.push_host_focus(focused))
+    }
+
     /// Enqueues an urgent operation if the worker is currently running.
     #[inline]
     #[doc(hidden)]
@@ -330,29 +434,64 @@ impl A11yWorkerHandle {
             .is_some_and(|r| r.mailbox.push_batch(queued))
     }
 
-    /// Signals `shutdown = true`, notifies the worker condvar, and joins the thread cleanly.
+    /// Signals `shutdown = true` and `shutting_down = true`, wakes the worker, and waits up to
+    /// `timeout` (in 10 ms slices) for completion. Returns `true` if joined cleanly, or `false` if
+    /// the thread was detached after `timeout` to avoid deadlocking the UI thread.
     #[doc(hidden)]
-    pub fn shutdown(&mut self) {
+    pub fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
         let Some(mut running) = self.running.take() else {
-            return;
+            return true;
         };
-        {
-            let mut state = running.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.shutdown = true;
-            state.wake_on_idle = false;
-            state.urgent.clear();
-            state.batches.clear();
-            running.mailbox.condvar.notify_one();
+        running.mailbox.shutting_down.store(true, Ordering::Release);
+        let mut state = running.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        state.wake_on_idle = false;
+        state.urgent.clear();
+        state.batches.clear();
+        running.mailbox.condvar.notify_one();
+        let deadline = crate::time::now() + timeout;
+        let slice = Duration::from_millis(10);
+        while !state.exited {
+            let remaining = deadline.saturating_duration_since(crate::time::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = running
+                .mailbox
+                .done_cv
+                .wait_timeout(state, remaining.min(slice))
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
         }
-        if let Some(handle) = running.thread.take() {
-            drop(handle.join());
+        let exited = state.exited;
+        drop(state);
+        if exited {
+            if let Some(handle) = running.thread.take() {
+                drop(handle.join());
+            }
+            true
+        } else {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "rune: a11y worker did not exit within {} ms during shutdown; detaching",
+                timeout.as_millis()
+            );
+            // Dropping `running.thread` detaches the OS thread instead of blocking the UI thread.
+            false
         }
+    }
+
+    /// Signals shutdown and waits up to [`SHUTDOWN_JOIN_TIMEOUT`], returning `true` if joined.
+    #[inline]
+    #[doc(hidden)]
+    pub fn shutdown(&mut self) -> bool {
+        self.shutdown_with_timeout(SHUTDOWN_JOIN_TIMEOUT)
     }
 }
 
 impl Drop for A11yWorkerHandle {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -361,17 +500,31 @@ enum WorkItem {
     Batch(QueuedBatch),
 }
 
-fn run_worker<T: WorkerTarget>(mailbox: Arc<WorkerMailbox>, mut target: T, wake: crate::Waker) {
-    // Declared first so `target`, `mailbox`, and `wake` (including any COM pointers) drop
-    // strictly before `_thread_guard` (e.g. Windows `CoUninitialize`).
+struct ExitSignal(Arc<WorkerMailbox>);
+
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.exited = true;
+        drop(state);
+        self.0.done_cv.notify_all();
+    }
+}
+
+fn run_worker<T: WorkerTarget>(mailbox: Arc<WorkerMailbox>, target: T, wake: crate::Waker) {
+    // Declared first so `_exit` signals completion strictly after `wake`, `target`, and
+    // `_thread_guard` have all dropped (including on unwind).
+    let _exit = ExitSignal(Arc::clone(&mailbox));
+    // Re-bind `target` and `wake` after `_thread_guard` so COM pointers drop before `CoUninitialize`.
     let _thread_guard = target.enter_thread();
+    let mut target = target;
+    let wake = wake;
     run_loop(&mailbox, &mut target, &wake);
-    drop(target);
-    drop(mailbox);
-    drop(wake);
 }
 
 fn run_loop<T: WorkerTarget>(mailbox: &WorkerMailbox, target: &mut T, wake: &crate::Waker) {
+    let mut applied_focus_seq: u64 = 0;
     loop {
         let mut should_wake = false;
         let item = {
@@ -403,12 +556,33 @@ fn run_loop<T: WorkerTarget>(mailbox: &WorkerMailbox, target: &mut T, wake: &cra
         };
         // Mailbox lock is dropped before invoking `wake()` or backend commit / OS FFI.
         if should_wake {
-            wake();
+            if !mailbox.is_shutting_down() {
+                wake();
+            }
             continue;
         }
         match item {
-            Some(WorkItem::Urgent(op)) => target.apply_urgent(op),
-            Some(WorkItem::Batch(batch)) => target.apply_batch(batch),
+            Some(WorkItem::Urgent(UrgentA11yOp::HostFocus { focused, seq })) => {
+                if seq <= applied_focus_seq {
+                    continue;
+                }
+                applied_focus_seq = seq;
+                target.apply_urgent(
+                    UrgentA11yOp::HostFocus { focused, seq },
+                    &mailbox.shutting_down,
+                );
+            }
+            Some(WorkItem::Urgent(op)) => target.apply_urgent(op, &mailbox.shutting_down),
+            Some(WorkItem::Batch(mut batch)) => {
+                if let Some((_, seq)) = batch.host_focus {
+                    if seq <= applied_focus_seq {
+                        batch.host_focus = None;
+                    } else {
+                        applied_focus_seq = seq;
+                    }
+                }
+                target.apply_batch(batch, &mailbox.shutting_down);
+            }
             None => {}
         }
     }

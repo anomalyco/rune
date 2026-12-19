@@ -14,8 +14,8 @@
 
 use std::cell::Cell;
 use std::ops::Deref;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rune_a11y::{
     A11yTree as CanonicalTree, BridgeChangeHandler, DetachMode, Node as AkNode,
@@ -258,6 +258,55 @@ impl DeferredTextPayload {
     }
 }
 
+/// Lock-free-checked mailbox returning `defer_if_bounds_only` node IDs that were actually
+/// committed (because non-geometry attributes differed or prior bounds were collapsed) from an
+/// async worker back to the UI thread's `A11yTree` so `sent_prints` never retains a stale print.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct DeferredReconcile {
+    has_pending: AtomicBool,
+    ids: Mutex<Vec<AkId>>,
+}
+
+impl DeferredReconcile {
+    /// Returns `true` when no committed deferred node IDs are waiting to be reconciled.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        !self.has_pending.load(Ordering::Acquire)
+    }
+
+    /// Records `committed` deferred `(id, print)` entries and marks the mailbox non-empty.
+    #[doc(hidden)]
+    pub fn push_committed(&self, committed: &[(AkId, u64)]) -> bool {
+        if committed.is_empty() {
+            return false;
+        }
+        let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+        ids.extend(committed.iter().map(|&(id, _)| id));
+        self.has_pending.store(true, Ordering::Release);
+        true
+    }
+
+    /// Drains all recorded node IDs on the UI thread with a single acquire load when empty.
+    #[doc(hidden)]
+    pub fn drain(&self) -> Vec<AkId> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_pending.store(false, Ordering::Release);
+        core::mem::take(&mut *ids)
+    }
+}
+
+/// Returns `true` when `bounds` is present and collapsed to zero or negative width/height.
+#[inline]
+#[doc(hidden)]
+pub fn is_collapsed_bounds(bounds: Option<AkRect>) -> bool {
+    bounds.is_some_and(|r| r.x1 <= r.x0 || r.y1 <= r.y0)
+}
+
 /// One node queued inside an [`A11yCommitBatch`].
 #[doc(hidden)]
 pub struct BatchNode {
@@ -307,6 +356,7 @@ pub enum A11yCommitBatch {
         removed_top_ids: Vec<AkId>,
         shrink_if_oversized: bool,
         heap_bytes: Option<Arc<AtomicUsize>>,
+        deferred_reconcile: Option<Arc<DeferredReconcile>>,
     },
     ScrolledOnly(ScrollBatch),
     FocusOnly {
@@ -424,8 +474,7 @@ fn is_bounds_only_update(old_node: &AkNode, new_node: &AkNode) -> bool {
     {
         return false;
     }
-    let collapsed = |r: Option<AkRect>| r.is_some_and(|r| r.x1 <= r.x0 || r.y1 <= r.y0);
-    if collapsed(old_node.bounds()) || collapsed(new_node.bounds()) {
+    if is_collapsed_bounds(old_node.bounds()) || is_collapsed_bounds(new_node.bounds()) {
         return false;
     }
     old_node.eq_ignoring_geometry(new_node)
@@ -555,6 +604,7 @@ impl A11yCommitBatch {
                 removed_top_ids,
                 shrink_if_oversized,
                 heap_bytes,
+                deferred_reconcile,
                 ..
             } => {
                 let mut outcome = CommitOutcome::default();
@@ -644,6 +694,9 @@ impl A11yCommitBatch {
                     shrink_tree_if_oversized(a11y_tree);
                 }
                 record_heap_bytes(a11y_tree, heap_bytes.as_deref());
+                if let Some(slot) = deferred_reconcile {
+                    let _ = slot.push_committed(&outcome.committed_deferred_ids);
+                }
                 outcome
             }
             Self::ScrolledOnly(scroll) => apply_scroll_batch(scroll, a11y_tree, handler, out_delta),

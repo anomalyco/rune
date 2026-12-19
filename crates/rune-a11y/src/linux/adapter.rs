@@ -532,6 +532,29 @@ impl Debug for AdapterState {
     }
 }
 
+/// Buffered AT-SPI2 wakeup messages returned from deferred [`Adapter`] mutations so callers
+/// holding an outer mutex can drop it strictly before invoking `WakeSender::try_send`.
+#[must_use = "pending AT-SPI2 messages must be flushed outside locks"]
+pub struct PendingMessages {
+    sender: WakeSender<Message>,
+    messages: Vec<Message>,
+}
+
+impl PendingMessages {
+    /// Returns `true` when no messages are buffered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Sends all buffered messages onto the AT-SPI2 wakeup channel. Call outside all mutexes.
+    pub fn flush(self) {
+        for msg in self.messages {
+            drop(self.sender.try_send(msg));
+        }
+    }
+}
+
 /// Top-level Linux AT-SPI2 adapter for one window or layer-shell surface.
 ///
 /// The D-Bus session connection and `poll(2)` worker thread start lazily on the first
@@ -570,9 +593,16 @@ impl Adapter {
         adapter
     }
 
+    fn into_pending(&self, messages: Vec<Message>) -> Option<PendingMessages> {
+        (!messages.is_empty()).then(|| PendingMessages {
+            sender: self.messages.clone(),
+            messages,
+        })
+    }
+
     fn flush_messages(&self, msgs: Vec<Message>) {
-        for msg in msgs {
-            drop(self.messages.try_send(msg));
+        if let Some(pending) = self.into_pending(msgs) {
+            pending.flush();
         }
     }
 
@@ -621,18 +651,18 @@ impl Adapter {
         self.flush_messages(queued);
     }
 
-    pub fn commit_shared_full(
+    pub fn commit_shared_full_deferred(
         &mut self,
         shared: &mut SharedA11yTree,
         apply_reset: &mut dyn FnMut(&mut A11yTree),
         apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
-    ) {
+    ) -> Option<PendingMessages> {
         let mut state = self.state.lock().unwrap();
         let queued = match &mut *state {
             AdapterState::Inactive { .. } => {
                 drop(state);
                 apply_reset(&mut shared.write());
-                return;
+                return None;
             }
             AdapterState::Pending {
                 is_window_focused,
@@ -658,7 +688,36 @@ impl Adapter {
             AdapterState::Active(active) => active.commit_shared_with(shared, apply_diff),
         };
         drop(state);
-        self.flush_messages(queued);
+        self.into_pending(queued)
+    }
+
+    pub fn commit_shared_full(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut A11yTree),
+        apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) {
+        if let Some(pending) = self.commit_shared_full_deferred(shared, apply_reset, apply_diff) {
+            pending.flush();
+        }
+    }
+
+    pub fn commit_shared_delta_deferred(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<PendingMessages> {
+        let mut state = self.state.lock().unwrap();
+        let queued = match &mut *state {
+            AdapterState::Inactive { .. } | AdapterState::Pending { .. } => {
+                drop(state);
+                apply(&mut shared.write(), &mut NoopChangeHandler);
+                return None;
+            }
+            AdapterState::Active(active) => active.commit_shared_with(shared, apply),
+        };
+        drop(state);
+        self.into_pending(queued)
     }
 
     pub fn commit_shared_delta(
@@ -666,20 +725,12 @@ impl Adapter {
         shared: &mut SharedA11yTree,
         apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
     ) {
-        let mut state = self.state.lock().unwrap();
-        let queued = match &mut *state {
-            AdapterState::Inactive { .. } | AdapterState::Pending { .. } => {
-                drop(state);
-                apply(&mut shared.write(), &mut NoopChangeHandler);
-                return;
-            }
-            AdapterState::Active(active) => active.commit_shared_with(shared, apply),
-        };
-        drop(state);
-        self.flush_messages(queued);
+        if let Some(pending) = self.commit_shared_delta_deferred(shared, apply) {
+            pending.flush();
+        }
     }
 
-    pub fn update_window_focus_state(&mut self, is_focused: bool) {
+    pub fn update_window_focus_state_deferred(&mut self, is_focused: bool) -> Option<PendingMessages> {
         let mut state = self.state.lock().unwrap();
         let queued = match &mut *state {
             AdapterState::Inactive {
@@ -694,7 +745,13 @@ impl Adapter {
             AdapterState::Active(active) => active.update_window_focus_deferred(is_focused),
         };
         drop(state);
-        self.flush_messages(queued);
+        self.into_pending(queued)
+    }
+
+    pub fn update_window_focus_state(&mut self, is_focused: bool) {
+        if let Some(pending) = self.update_window_focus_state_deferred(is_focused) {
+            pending.flush();
+        }
     }
 
     #[cfg(test)]

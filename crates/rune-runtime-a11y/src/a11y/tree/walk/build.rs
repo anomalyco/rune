@@ -119,24 +119,8 @@ pub fn build_with_deferred(
             }
             // Always there, so its first words are a change a reader announces, not a node
             // that appeared.
-            let mut ann_node = AkNode::new(Role::Status);
-            let (words, how) = view.announcement().words().unwrap_or_default();
-            if !words.is_empty() && !hold_words {
-                ann_node.set_label(words);
-            }
-            ann_node.set_live(if how == crate::LiveRegion::Assertive {
-                rune_a11y::Live::Assertive
-            } else {
-                rune_a11y::Live::Polite
-            });
-            ann_node.set_bounds(AkRect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 1.0,
-                y1: 1.0,
-            });
             kids.push(ANNOUNCER);
-            out.push(BuiltNode::plain(ANNOUNCER, ann_node, s.print));
+            out.push(BuiltNode::plain(ANNOUNCER, build_announcer_node(view, hold_words), s.print));
             if let Some((size, _)) = s.set_size {
                 root.set_size_of_set(size);
             }
@@ -258,6 +242,27 @@ pub fn build_with_deferred(
         }
     }
     out
+}
+
+/// Builds the persistent `ANNOUNCER` live-region `Role::Status` node for `view`.
+pub(crate) fn build_announcer_node(view: SemanticView<'_>, hold_words: bool) -> AkNode {
+    let mut ann_node = AkNode::new(Role::Status);
+    let (words, how) = view.announcement().words().unwrap_or_default();
+    if !words.is_empty() && !hold_words {
+        ann_node.set_label(words);
+    }
+    ann_node.set_live(if how == crate::LiveRegion::Assertive {
+        rune_a11y::Live::Assertive
+    } else {
+        rune_a11y::Live::Polite
+    });
+    ann_node.set_bounds(AkRect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 1.0,
+        y1: 1.0,
+    });
+    ann_node
 }
 
 /// Row `i`'s 0-based index in the virtual list it is a direct row of (for table `row_index`).

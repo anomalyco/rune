@@ -12,7 +12,9 @@ use rune_a11y::{
     A11yTree as CanonicalTree, BridgeChangeHandler, Node as AkNode, NodeId as AkId,
     NoopChangeHandler, SharedA11yTree, TreeId, TreeUpdate, UpdateKind,
 };
-use rune_runtime::a11y::batch::{A11yCommitBatch, DeferredTextPayload, PreparedBatch};
+use rune_runtime::a11y::batch::{
+    A11yCommitBatch, DeferredTextPayload, PreparedBatch, is_collapsed_bounds,
+};
 
 use super::super::key_index::Relations;
 use super::super::semantic::SemanticRevision;
@@ -66,6 +68,10 @@ fn commit_prepared_sync(
     target: &mut dyn TreeCommitTarget,
     out_delta: Option<&mut Vec<(AkId, AkNode)>>,
 ) -> (AkId, bool, UpdateKind, SemanticRevision) {
+    if let A11yCommitBatch::Delta { deferred_reconcile, .. } = &mut prepared.batch {
+        // Synchronous callers apply `outcome.committed_deferred_ids` directly below.
+        *deferred_reconcile = None;
+    }
     let outcome = prepared
         .batch
         .commit_to_target(&mut prepared.shared, target, out_delta);
@@ -169,13 +175,26 @@ pub fn prepare_batch(
             return None;
         }
     }
+    let reconciled = host
+        .a11y()
+        .map(|t| t.deferred_reconcile.drain())
+        .unwrap_or_default();
+    if !reconciled.is_empty()
+        && let Some(tree) = host.a11y_mut()
+    {
+        for id in reconciled {
+            tree.sent_prints.remove(&id);
+        }
+        tree.stamp = None;
+        tree.drawn_gen = 0;
+    }
     if !host.a11y().is_some_and(|t| t.held) {
         host.announcement_mut().advance_if_delivered();
     }
     let stamp = stamp::compute(host);
     let mut animating_only_unchanged = false;
     let mut live_clean_drawn_gen = None;
-    let (scrolled_only, focus_only) = {
+    let (scrolled_only, focus_only, announce_only) = {
         let view = host.view();
         let tree = view.a11y()?;
         if !tree.full && !tree.held {
@@ -197,7 +216,7 @@ pub fn prepare_batch(
             }
         }
         if animating_only_unchanged || live_clean_drawn_gen.is_some() {
-            (false, false)
+            (false, false, false)
         } else {
             let scrolled_only = !flush_bounds
                 && !tree.full
@@ -231,7 +250,25 @@ pub fn prepare_batch(
                         .is_some_and(|i| tree.contains_sent(link_id(view.nodes()[i].id, k)))
                 })
                 && tree.cache.allows_focus_only(view);
-            (scrolled_only, focus_only)
+            let announce_only = !flush_bounds
+                && !scrolled_only
+                && !focus_only
+                && !tree.full
+                && !tree.held
+                && tree.drawn_gen != 0
+                && tree.drawn_gen == view.drawn_gen()
+                && !stamp.animating
+                && tree.cache.matches_nodes_gen(view.nodes_gen())
+                && tree.contains_sent(ANNOUNCER)
+                && tree.stamp.as_ref().is_some_and(|s| {
+                    !s.animating
+                        && s.announced != stamp.announced
+                        && Stamp {
+                            announced: stamp.announced,
+                            ..s.clone()
+                        } == stamp
+                });
+            (scrolled_only, focus_only, announce_only)
         }
     };
     if let Some(drawn_gen) = live_clean_drawn_gen {
@@ -287,6 +324,55 @@ pub fn prepare_batch(
             focus,
             full: false,
             kind: UpdateKind::FocusOnly,
+            shared,
+            drawn_gen,
+            had_defer_candidates: false,
+            check_shrink: false,
+        });
+    }
+
+    if announce_only {
+        let (focus, drawn_gen, ann_print, announcer) = {
+            let view = host.view();
+            (
+                focus_now(view),
+                view.drawn_gen(),
+                walk::root_print(view),
+                walk::build_announcer_node(view, false),
+            )
+        };
+        host.announcement_mut().mark_delivered();
+        if host.view().announcement().has_queued() {
+            host.schedule_immediate_wake();
+        }
+        let revision = host.next_semantic_revision();
+        let (shared, pass) = {
+            let tree = host.a11y_mut()?;
+            tree.pass = tree.pass.wrapping_add(1);
+            let pass = tree.pass;
+            tree.sent_prints.insert(ANNOUNCER, ann_print);
+            tree.stamp = Some(stamp);
+            tree.changes = Changes::default();
+            tree.revision = revision;
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                tree.last_stats = cache::A11yWalkStats::default();
+            }
+            (tree.shared.clone(), pass)
+        };
+        on_revision(revision);
+        host.clear_a11y_commit_why();
+        return Some(PreparedBatch {
+            batch: A11yCommitBatch::AnnounceOnly {
+                focus,
+                pass,
+                print: ann_print,
+                announcer,
+            },
+            revision,
+            focus,
+            full: false,
+            kind: UpdateKind::Incremental,
             shared,
             drawn_gen,
             had_defer_candidates: false,
@@ -414,7 +500,11 @@ pub fn prepare_batch(
             built
                 .iter()
                 .map(|b| {
-                    if b.id == ROOT || b.id == ANNOUNCER || b.id == TOOLTIP {
+                    if b.id == ROOT
+                        || b.id == ANNOUNCER
+                        || b.id == TOOLTIP
+                        || is_collapsed_bounds(b.node.bounds())
+                    {
                         return false;
                     }
                     let Some(i) = b.element else { return false };
@@ -445,7 +535,7 @@ pub fn prepare_batch(
     let focus = found.focus;
     let drawn_gen = host.view().drawn_gen();
     let revision = host.next_semantic_revision();
-    let (shared, pass, mut mirror, heap_bytes_slot) = {
+    let (shared, pass, mut mirror, heap_bytes_slot, deferred_reconcile_slot) = {
         let tree = host.a11y_mut()?;
         tree.pass = tree.pass.wrapping_add(1);
         (
@@ -461,6 +551,7 @@ pub fn prepare_batch(
                 sticky_geom: std::mem::take(&mut tree.sticky_geom),
             },
             Arc::clone(&tree.shared_heap_bytes),
+            Arc::clone(&tree.deferred_reconcile),
         )
     };
     let heap_bytes = procwatch::gauges_enabled().then_some(heap_bytes_slot);
@@ -483,6 +574,7 @@ pub fn prepare_batch(
             &mut sub_stack,
             pass,
             heap_bytes,
+            Some(deferred_reconcile_slot),
         )
     };
 

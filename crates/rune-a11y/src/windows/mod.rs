@@ -9,6 +9,7 @@
 mod adapter;
 mod changes;
 mod com;
+mod commit;
 mod context;
 mod node;
 mod patterns;
@@ -24,6 +25,7 @@ mod util;
 mod wrapper;
 
 pub use adapter::{Adapter, QueuedEvents};
+pub use commit::CommitHandle;
 pub use context::PartialScrollOffset;
 pub use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 

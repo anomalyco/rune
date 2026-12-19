@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use rune_a11y::{Affine, NodeId as AkId, Rect as AkRect};
 use rune_core::fx::{FxHashMap, FxHashSet};
 use rune_runtime::a11y::batch::{
-    A11yCommitBatch, BatchNode, DeferredTextPayload, NO_DEFERRED_TEXT,
+    A11yCommitBatch, BatchNode, DeferredReconcile, DeferredTextPayload, NO_DEFERRED_TEXT,
 };
 
 use super::super::{
@@ -156,6 +156,7 @@ pub(super) fn build_delta_batch(
     sub_stack: &mut Vec<u64>,
     pass: u32,
     heap_bytes: Option<Arc<AtomicUsize>>,
+    deferred_reconcile: Option<Arc<DeferredReconcile>>,
 ) -> (A11yCommitBatch, bool) {
     let prev_sent_len = m.sent_prints.len();
     let mut prev_top_count = m.top_count;
@@ -333,6 +334,7 @@ pub(super) fn build_delta_batch(
         removed_top_ids,
         shrink_if_oversized,
         heap_bytes,
+        deferred_reconcile: deferred_reconcile.filter(|_| had_defer_candidates),
     };
     (batch, had_defer_candidates)
 }

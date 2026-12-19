@@ -29,4 +29,4 @@ mod node_tests;
 #[cfg(test)]
 mod table_tests;
 
-pub use adapter::Adapter;
+pub use adapter::{Adapter, PendingMessages};

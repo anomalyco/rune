@@ -38,7 +38,13 @@ use super::windows;
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 impl Drop for Adapter {
     fn drop(&mut self) {
-        self.shutdown_worker();
+        let joined = self.shutdown_worker();
+        #[cfg(target_os = "windows")]
+        if !joined {
+            self.inner.mark_disconnected_for_shutdown();
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = joined;
     }
 }
 
@@ -100,10 +106,10 @@ impl Adapter {
         })
     }
 
-    fn shutdown_worker(&mut self) {
+    fn shutdown_worker(&mut self) -> bool {
         #[cfg(target_os = "windows")]
         self.inner.detach_worker_mailbox();
-        self.worker.shutdown();
+        self.worker.shutdown()
     }
 
     #[allow(unused_variables)]
@@ -134,7 +140,8 @@ impl Adapter {
         #[cfg(target_os = "linux")]
         {
             let inner = &self.inner;
-            self.worker.ensure_spawned(|| inner.make_worker_target(), wake).is_some()
+            let worker_wake = std::sync::Arc::clone(&wake);
+            self.worker.ensure_spawned(|| inner.make_worker_target(worker_wake), wake).is_some()
         }
     }
 
@@ -144,17 +151,24 @@ impl Adapter {
             let outcome = prepared.batch.commit_to_target(&mut prepared.shared, &mut self.inner, None);
             #[cfg(target_os = "windows")]
             self.inner.notify(outcome.changes, rt.a11y_motion_active(), crate::time::now());
-            #[cfg(not(target_os = "windows"))]
-            let _ = outcome;
+            if !outcome.committed_deferred_ids.is_empty() {
+                (self.link.shared.wake)();
+            }
             return;
         }
+        // Emit Windows host-focus changes separately via the sequenced urgent op so unchanged
+        // standalone `FocusOnly` / `AnnounceOnly` batches keep `host_focus: None` and enter the
+        // bounded urgent queue directly.
         #[cfg(target_os = "windows")]
-        let (host_focus, motion) = (Some(self.inner.take_focus_for_batch()), rt.a11y_motion_active());
+        let motion = {
+            self.inner.sync_changed_focus_to_worker();
+            rt.a11y_motion_active()
+        };
         #[cfg(not(target_os = "windows"))]
-        let (host_focus, motion) = (None, false);
+        let motion = false;
         let _ = self.worker.submit_batch(QueuedBatch {
             batch: prepared.batch,
-            host_focus,
+            host_focus: None,
             motion,
         });
     }
@@ -175,12 +189,12 @@ impl Adapter {
         #[cfg(target_os = "macos")]
         {
             self.inner.set_view_focused(focused);
-            if !self.worker.submit_urgent(UrgentA11yOp::HostFocus(focused)) {
+            if !self.worker.submit_host_focus(focused) {
                 self.inner.focus(focused);
             }
         }
         #[cfg(target_os = "linux")]
-        if !self.worker.submit_urgent(UrgentA11yOp::HostFocus(focused)) {
+        if !self.worker.submit_host_focus(focused) {
             self.inner.focus(focused);
         }
     }
@@ -324,6 +338,9 @@ impl Adapter {
         if !rt.a11y_active() {
             #[cfg(target_os = "windows")]
             self.flush_win_events(now);
+            return;
+        }
+        if !self.worker.try_begin(rt.a11y_urgent()) {
             return;
         }
         self.throttle.reset();
