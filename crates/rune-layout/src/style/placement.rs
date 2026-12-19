@@ -185,7 +185,7 @@ impl LayoutStyle {
             self.align_self_u8 = ALIGN_SELF_NONE;
             return outer;
         }
-        let whole = self.whole_rows();
+        let row_flags = self.justify_content_u8 & JUSTIFY_ROW_FLAGS;
         let mut b = self.to_style();
         let was_grid = self.extra.as_deref().is_some_and(ColdStyle::has_grid_fields);
         let definite_main = is_definite_dim(b.size.height)
@@ -250,9 +250,7 @@ impl LayoutStyle {
         b.justify_self = None;
         b.aspect_ratio = None;
         *self = Self::from_style_unhooked(b);
-        if whole {
-            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
+        self.justify_content_u8 |= row_flags;
         Self::from_style_unhooked(outer)
     }
 

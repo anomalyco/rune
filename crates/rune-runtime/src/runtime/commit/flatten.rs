@@ -116,7 +116,7 @@ fn enter_node<E: FlattenEl>(
     }
     if header.inherited_whole_rows && el.as_el().cold.growth.is_some() {
         let st = el.style(&s);
-        if !st.whole_rows()
+        if !st.whole_rows() && !st.no_whole_rows()
             && st.display() == Display::Flex
             && st.flex_direction() == FlexDirection::Column
             && st.flex_wrap() == FlexWrap::NoWrap

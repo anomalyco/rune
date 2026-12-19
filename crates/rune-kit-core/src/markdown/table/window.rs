@@ -583,6 +583,7 @@ impl Renderer<'_> {
             .role("rowgroup")
             .transition(rune::Transition::none())
             .growth(rune::GrowthSpec::default())
+            .exact_rows()
             .virtual_selection_skip_eager(true)
             .virtual_rows_erased_key_with(
                 row_count,

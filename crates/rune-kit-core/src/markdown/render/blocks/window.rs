@@ -748,6 +748,7 @@ impl Renderer<'_> {
             .w_full()
             .transition(rune::Transition::none())
             .growth(rune::GrowthSpec::default())
+            .exact_rows()
             .virtual_selection_skip_eager(true)
             .virtual_rows_erased(
                 block_count,
