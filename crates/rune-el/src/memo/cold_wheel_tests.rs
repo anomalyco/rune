@@ -55,7 +55,11 @@ fn scope_partial(cache: MemoCache, kept: &HashSet<u64>) -> Guard {
     )
 }
 
-fn commit_rebuild(mut cache: MemoCache, now_s: f64, f: impl FnOnce()) -> (MemoCache, bool) {
+pub(super) fn commit_rebuild(
+    mut cache: MemoCache,
+    now_s: f64,
+    f: impl FnOnce(),
+) -> (MemoCache, bool) {
     let since = cache.next_pass();
     let g = scope(cache);
     f();
@@ -64,7 +68,7 @@ fn commit_rebuild(mut cache: MemoCache, now_s: f64, f: impl FnOnce()) -> (MemoCa
     (cache, dropped)
 }
 
-fn commit_retained(
+pub(super) fn commit_retained(
     mut cache: MemoCache,
     dirty: &[u64],
     now_s: f64,
@@ -91,7 +95,7 @@ fn entry_fingerprint(e: &Entry) -> (u64, u64, u64, u64, bool, u16, u64) {
     )
 }
 
-fn assert_cache_parity(step: &str, cand: &MemoCache, oracle: &MemoCache) {
+pub(super) fn assert_cache_parity(step: &str, cand: &MemoCache, oracle: &MemoCache) {
     assert_eq!(cand.pass, oracle.pass, "{step}: pass mismatch");
     assert_eq!(
         cand.last_since, oracle.last_since,
@@ -984,16 +988,11 @@ fn randomized_lockstep_parity_against_full_scan_oracle() {
 
     assert!(
         rebuild_fast_hits > 10,
-        "expected rebuild fast hits, got {rebuild_fast_hits}"
+        "rebuild_fast_hits={rebuild_fast_hits}"
     );
     assert!(
         retained_unmount_fast_hits > 5,
-        "expected retained unmount fast hits, got {retained_unmount_fast_hits}"
+        "retained_fast={retained_unmount_fast_hits}"
     );
-    assert!(
-        cand.retention.full_retain_scans < oracle.retention.full_retain_scans,
-        "candidate scans {} must be fewer than oracle {}",
-        cand.retention.full_retain_scans,
-        oracle.retention.full_retain_scans
-    );
+    assert!(cand.retention.full_retain_scans < oracle.retention.full_retain_scans);
 }

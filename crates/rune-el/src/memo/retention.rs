@@ -12,9 +12,11 @@ use super::{Built, MemoCache};
 mod slru;
 #[doc(hidden)] pub mod vrow;
 mod wheel;
+mod wheel_rc;
 
 pub(super) use wheel::{RetentionTrack, touch_and_revive};
 use wheel::{ColdOutcome, classify_cold_entry, push_cold_wheel, take_cleared_wheel};
+use wheel_rc::{entry_has_shared_rc, record_shared_rc_map, take_cleared_shared_rc};
 
 #[doc(hidden)] pub use vrow::{
     DroppedVirtualRows, VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES,
@@ -188,31 +190,6 @@ impl GhostRing {
     }
 }
 
-/// Marks `e` live (`cold_since = 0`, cold clock stamp cleared), transferring its bytes from
-/// `cold` to `live` when gauges are enabled and it was previously cold.
-#[inline]
-#[doc(hidden)] pub fn revive_entry(gauges: &mut MemoGauges, e: &mut super::Entry) {
-    if e.cold.cold_since != 0 {
-        let cold_before = if procwatch::gauges_enabled() {
-            entry_cold_bytes(e)
-        } else {
-            0
-        };
-        e.clear_cold_state();
-        if procwatch::gauges_enabled() {
-            let live_after = entry_cold_bytes(e);
-            let cold = (gauges.cold.bytes() as u64).saturating_sub(cold_before);
-            let live = (gauges.live.bytes() as u64).saturating_add(live_after);
-            gauges.set(live, cold);
-            let extra = e.built.closure_extra_bytes;
-            if extra > 0 {
-                gauges.cold_closures = gauges.cold_closures.saturating_sub(extra);
-                gauges.live_closures = gauges.live_closures.saturating_add(extra);
-            }
-        }
-    }
-}
-
 #[inline]
 fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
@@ -359,6 +336,9 @@ impl MemoCache {
         if !procwatch::gauges_enabled() {
             return;
         }
+        if self.retention.counters_exact && !self.retention.shared_rc.is_empty() {
+            self.retention.invalidate();
+        }
         let (mut live, mut cold) = (0u64, 0u64);
         let (mut live_c, mut cold_c) = (0usize, 0usize);
         for e in self.entries.values().chain(self.digest_entries.values()) {
@@ -391,8 +371,13 @@ impl MemoCache {
         };
         let new_built_id = entry.built.id;
         let new_pass = entry.pass;
-        let new_is_cold_or_stamped =
-            entry.cold.cold_since != 0 || !entry.cold.cold_at_s.is_nan();
+        let new_vrow = entry.virtual_row;
+        let new_is_invalid = entry.cold.cold_since != 0
+            || !entry.cold.cold_at_s.is_nan()
+            || new_pass < self.last_since;
+        let track_on = self.retention.counters_exact;
+        let key_for_rc = (track_on && gauges_on && !new_is_invalid && entry_has_shared_rc(&entry))
+            .then(|| key.clone());
         let region = entry.cold.retained_region;
         let key_for_index = (region != 0).then(|| key.clone());
         let prev = match key {
@@ -415,16 +400,26 @@ impl MemoCache {
         {
             self.dead_built_ids.insert(old.built.id);
         }
-        let track_on = self.retention.counters_exact;
         let old_bytes = if let Some(old) = prev.as_ref()
             && (gauges_on || (track_on && old.cold.cold_since != 0))
         {
-            entry_cold_bytes(old)
+            if track_on {
+                self.retention.take_shared_rc_bytes(&old.id, old)
+            } else {
+                entry_cold_bytes(old)
+            }
         } else {
             0
         };
-        self.retention
-            .note_insert(prev.as_ref(), old_bytes, new_pass, new_is_cold_or_stamped);
+        self.retention.note_insert(
+            prev.as_ref(),
+            old_bytes,
+            new_pass,
+            new_is_invalid,
+            key_for_rc,
+            added,
+            new_vrow,
+        );
         if !gauges_on {
             return;
         }
@@ -476,7 +471,7 @@ impl MemoCache {
         let since = self.last_since;
         if since == 0 || (self.entries.is_empty() && self.digest_entries.is_empty()) {
             if self.entries.is_empty() && self.digest_entries.is_empty() {
-                let had_wheel = self.retention.cold_wheel.is_some();
+                let had_wheel = self.retention.has_heap();
                 self.retention.clear();
                 if had_wheel {
                     self.sync_tables_gauge();
@@ -639,7 +634,14 @@ impl MemoCache {
             self.retention.cold_wheel = None;
             None
         };
+        let mut shared_rc = if default_budget {
+            take_cleared_shared_rc(&mut self.retention.shared_rc)
+        } else {
+            self.retention.shared_rc = rune_core::HashMap::default();
+            rune_core::HashMap::default()
+        };
         let mut has_future_cold = false;
+        let mut rc_overflow = false;
         let mut live_count = 0usize;
         let mut dropped_tags = std::mem::take(&mut self.dropped_virtual_rows);
         let mut live_bytes = 0u64;
@@ -659,8 +661,22 @@ impl MemoCache {
                 }
                 live_count += 1;
                 if gauges_on {
-                    live_bytes = live_bytes.saturating_add(entry_cold_bytes(e));
+                    let b = entry_cold_bytes(e);
+                    live_bytes = live_bytes.saturating_add(b);
                     live_closures = live_closures.saturating_add(e.built.closure_extra_bytes);
+                    if default_budget
+                        && !rc_overflow
+                        && entry_has_shared_rc(e)
+                        && !record_shared_rc_map(
+                            &mut shared_rc,
+                            e.id.clone(),
+                            b,
+                            false,
+                            e.virtual_row,
+                        )
+                    {
+                        rc_overflow = true;
+                    }
                 }
                 return true;
             }
@@ -697,6 +713,18 @@ impl MemoCache {
                 } else if !has_future_cold {
                     push_cold_wheel(&mut wheel, e.cold.cold_since, e.id.clone());
                 }
+                if !rc_overflow
+                    && entry_has_shared_rc(e)
+                    && !record_shared_rc_map(
+                        &mut shared_rc,
+                        e.id.clone(),
+                        bytes,
+                        true,
+                        e.virtual_row,
+                    )
+                {
+                    rc_overflow = true;
+                }
             }
             if gauges_on {
                 cold_closures = cold_closures.saturating_add(e.built.closure_extra_bytes);
@@ -716,6 +744,7 @@ impl MemoCache {
         dropped_tags.clear_and_shrink();
         self.dropped_virtual_rows = dropped_tags;
 
+        let had_oversized = oversized_ids.is_some();
         if let Some(dropped) = oversized_ids {
             self.cascade_evict_oversized(
                 dropped,
@@ -746,8 +775,12 @@ impl MemoCache {
                 max_cold_bytes,
             );
         }
-        if default_budget && !has_future_cold && effective_since > 0 {
+        if (had_oversized || evicted_cold) && !shared_rc.is_empty() {
+            rc_overflow = true;
+        }
+        if default_budget && !has_future_cold && !rc_overflow && effective_since > 0 {
             self.retention.cold_wheel = wheel;
+            self.retention.shared_rc = shared_rc;
             self.retention.wheel_last_epoch = epoch;
             self.retention.live_count = live_count;
             self.retention.view_cold_count = view_cold_count;
@@ -757,6 +790,7 @@ impl MemoCache {
             self.retention.counters_exact = true;
         } else {
             self.retention.cold_wheel = None;
+            self.retention.shared_rc = rune_core::HashMap::default();
         }
         let dropped_any = self.entries.len() + self.digest_entries.len() < before;
         self.dead_built_ids.clear();
@@ -882,7 +916,7 @@ impl MemoCache {
                 }
             }
         }
-        if shrank_cold {
+        if shrank_cold || (track_on && !self.retention.shared_rc.is_empty()) {
             self.retention.invalidate();
         } else {
             self.retention.shrink_sparse();

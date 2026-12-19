@@ -65,6 +65,8 @@ pub mod provided;
 #[cfg(test)]
 mod derived_tests;
 #[cfg(test)]
+mod cold_wheel_rc_tests;
+#[cfg(test)]
 mod cold_wheel_tests;
 #[cfg(test)]
 mod diet_tests;

@@ -490,6 +490,11 @@ fn recycle_reads_rc(mut rc: Rc<Reads>) {
     b
 }
 
+/// Whether [`reads_heap_bytes`] for `r` includes any `Rc::strong_count`-divided payload.
+#[inline] pub(super) fn reads_has_shared_rc(r: &Reads) -> bool {
+    r.cx.iter().any(|read| matches!(read, Read::Caret(..) | Read::Layout(..) | Read::LayoutWith(..) | Read::AnchorPlacement(..) | Read::FieldSelection(..) | Read::Selection(..)))
+}
+
 impl Reads {
     /// Whether no `Cx`, `Tracked`, `Selector`, or deferred reads are recorded.
     #[inline]

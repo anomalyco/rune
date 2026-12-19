@@ -166,7 +166,7 @@ impl MemoCache {
         self.virtual_row_cold_budget = next;
         let shrank = next.max_bytes < prev.max_bytes || next.max_entries < prev.max_entries;
         if shrank {
-            let had_wheel = self.retention.cold_wheel.is_some();
+            let had_wheel = self.retention.has_heap();
             self.retention.invalidate();
             if had_wheel {
                 self.sync_tables_gauge();
