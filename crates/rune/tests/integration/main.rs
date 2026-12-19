@@ -40,6 +40,7 @@ mod fly_text_extent;
 mod fly_text_scoped;
 mod font_families;
 mod font_swap;
+mod frame_profile_feature;
 mod growth_whole;
 mod headless_place;
 mod headless_screen_layout;

@@ -149,8 +149,10 @@ keys-overlay = ["tooling", "rune-host/keys-overlay"]
 # word/line dictionaries have been retired in favour of `rune-unicode` plus OS system ICU /
 # browser `Intl.Segmenter` delegation.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
-# Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["tooling", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-el/frame-profile", "rune-runtime/frame-profile", "rune-runtime-paint/frame-profile", "rune-host/frame-profile", "rune-devtools/frame-profile"]
+# Phase clocks and `RUNE_FRAME_LOG` instrumentation without implying `tooling`, `devtools`,
+# `headless`, `uber-shaders`, or `rune-preview` (enable `tooling` separately for headless CLI
+# flags in release/`perf` builds); ordinary builds contain no phase clocks.
+frame-profile = ["full-runtime", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-el/frame-profile", "rune-runtime/frame-profile", "rune-runtime-paint/frame-profile", "rune-host/frame-profile", "rune-devtools?/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
 alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core?/alloc-sites", "rune-render-fx?/alloc-sites", "rune-host?/alloc-sites"]
 # OS peripheral desktop-shell modules and platform backends: printing, login items, native message
