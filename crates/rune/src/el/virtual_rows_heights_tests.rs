@@ -153,7 +153,7 @@ fn known_mixed_heights_are_exact_from_frame_one_for_extent_visible_rows_and_jump
     rt.frame(1.0 / 60.0);
     let p35 = node_by_key(&rt, "p35").expect("p35 mounted after scroll_into_view");
     let off = scroll_offset(&rt, "scroll") as f32;
-    let p35_bottom = p35.target[1] + p35.local.h;
+    let p35_bottom = p35.target[1] + rt.geom().h(p35);
     assert!(
         (p35_bottom - (off + VIEWPORT_H)).abs() < 1.0,
         "tall p35 bottom must align with viewport bottom after scroll_into_view: bottom={p35_bottom}, vp_bottom={}",
