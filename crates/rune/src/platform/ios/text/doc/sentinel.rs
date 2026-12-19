@@ -198,16 +198,19 @@ impl TextDoc {
         ))]
     }
 
-    /// Splices `s..e` inside an `AppEditor`'s active marked range `mr`, preserving unaffected
-    /// marked characters for partial edits and committing/cancelling only when all of `mr` is
-    /// replaced.
-    pub(super) fn replace_app_marked(
+    /// Splices `s..e` inside a terminal `AppEditor`'s active marked range `mr`, preserving
+    /// unaffected marked characters for partial edits and committing/cancelling only when all of
+    /// `mr` is replaced.
+    pub(super) fn replace_terminal_marked(
         &mut self,
         mr: Range<usize>,
         s: usize,
         e: usize,
         text: &str,
     ) -> Vec<KeyboardEdit> {
+        if s == e && text.is_empty() {
+            return Vec::new();
+        }
         let a = utf16_to_byte_floor(&self.text, s);
         let b = utf16_to_byte_ceil(&self.text, e).max(a);
         if a == b && text.is_empty() {
@@ -248,10 +251,10 @@ impl TextDoc {
         ))]
     }
 
-    /// Resolves the relative marked-text cursor during `AppEditor` reconciliation. When the
-    /// runtime does not report a cursor (`None`), preserves an existing interior selection offset
-    /// (clamped to `comp_text`'s UTF-8 char boundaries) instead of snapping it to the end.
-    pub(super) fn resolve_app_marked_cursor(
+    /// Resolves the relative marked-text cursor during terminal `AppEditor` reconciliation. When
+    /// the runtime does not report a cursor (`None`), preserves an existing interior selection
+    /// offset (clamped to `comp_text`'s UTF-8 char boundaries) instead of snapping it to the end.
+    fn resolve_terminal_marked_cursor(
         &self,
         mr: Option<&Range<usize>>,
         comp_text: &str,
@@ -288,7 +291,7 @@ impl TextDoc {
             Some((comp_text, cursor)) if !comp_text.is_empty() => {
                 self.pending_sentinel_delete = None;
                 let (ca, cb) =
-                    self.resolve_app_marked_cursor(self.marked.as_ref(), comp_text, cursor);
+                    self.resolve_terminal_marked_cursor(self.marked.as_ref(), comp_text, cursor);
                 if let Some(mr) = self.marked.clone()
                     && mr.end == self.text.len()
                     && is_valid_terminal_sentinel(&self.text[..mr.start])

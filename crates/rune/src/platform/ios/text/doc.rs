@@ -516,7 +516,21 @@ impl TextDoc {
             }
             DocKind::AppEditor => {
                 if let Some(mr) = self.marked.clone() {
-                    self.replace_app_marked(mr, s, e, text)
+                    if self.delete_sentinel {
+                        return self.replace_terminal_marked(mr, s, e, text);
+                    }
+                    self.marked = None;
+                    self.text.clear();
+                    self.selection = 0..0;
+                    if text.is_empty() {
+                        vec![KeyboardEdit::Ime(Ime::Preedit(
+                            String::new(),
+                            None,
+                            Vec::new(),
+                        ))]
+                    } else {
+                        vec![KeyboardEdit::Ime(Ime::Commit(text.to_owned()))]
+                    }
                 } else if text.is_empty() {
                     if self.delete_sentinel {
                         self.delete_terminal_sentinel_range(s, e)
@@ -671,8 +685,9 @@ impl TextDoc {
             DocKind::AppEditor if self.delete_sentinel => self.reconcile_terminal_app(preedit),
             DocKind::AppEditor => match preedit {
                 Some((comp_text, cursor)) if !comp_text.is_empty() => {
-                    let (ca, cb) =
-                        self.resolve_app_marked_cursor(self.marked.as_ref(), comp_text, cursor);
+                    let (ca, cb) = cursor.unwrap_or((comp_text.len(), comp_text.len()));
+                    let ca = clamp_char_boundary(comp_text, ca);
+                    let cb = clamp_char_boundary(comp_text, cb).max(ca);
                     let next_marked = Some(0..comp_text.len());
                     let next_sel = ca..cb;
                     if self.text == comp_text

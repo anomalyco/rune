@@ -444,8 +444,20 @@ fn app_editor_replace_range_splices_partial_marked_text_and_commits_full() {
         Some((SENTINEL_LEN, SENTINEL_LEN + 2))
     );
 
-    // Surrogate-splitting partial replacement keeps the unaffected prefix char intact.
+    // Surrogate-splitting partial replacement keeps the unaffected prefix char intact, while an
+    // empty range splitting a surrogate pair is a no-op and must not delete the emoji.
     let _ = doc.set_marked_text("a😀", (3, 0));
+    let mid = SENTINEL_LEN + 2;
+    assert_eq!(doc.replace_range(mid, mid, ""), Vec::new());
+    assert_eq!(
+        doc.marked_range_utf16(),
+        Some((SENTINEL_LEN, SENTINEL_LEN + 3))
+    );
+    assert_eq!(doc.text_in_range(SENTINEL_LEN, SENTINEL_LEN + 3), "a😀");
+    assert_eq!(
+        doc.selected_range_utf16(),
+        (SENTINEL_LEN + 3, SENTINEL_LEN + 3)
+    );
     assert_eq!(
         doc.replace_range(SENTINEL_LEN + 1, SENTINEL_LEN + 2, "!"),
         vec![KeyboardEdit::Ime(Ime::Preedit(
@@ -463,19 +475,29 @@ fn app_editor_replace_range_splices_partial_marked_text_and_commits_full() {
     assert_eq!(doc.marked_range_utf16(), None);
     assert_eq!(doc.utf16_len(), SENTINEL_LEN);
 
-    // Non-terminal `AppEditor` also splices partial marked edits without dropping composition.
+    // Non-terminal `AppEditor` keeps pre-PR behavior: any marked replacement clears composition.
     let mut normal = TextDoc::new(DocKind::AppEditor, false, false, None, None, false);
     let _ = normal.set_marked_text("にほん", (3, 0));
     assert_eq!(
         normal.replace_range(1, 2, ""),
         vec![KeyboardEdit::Ime(Ime::Preedit(
-            "にん".into(),
-            Some((3, 3)),
+            String::new(),
+            None,
             Vec::new(),
         ))]
     );
-    assert_eq!(normal.marked_range_utf16(), Some((0, 2)));
-    assert_eq!(normal.selected_range_utf16(), (1, 1));
+    assert_eq!(normal.marked_range_utf16(), None);
+    assert_eq!(normal.selected_range_utf16(), (0, 0));
+    assert_eq!(normal.utf16_len(), 0);
+
+    let _ = normal.set_marked_text("にほん", (3, 0));
+    assert_eq!(
+        normal.replace_range(1, 2, "x"),
+        vec![KeyboardEdit::Ime(Ime::Commit("x".into()))]
+    );
+    assert_eq!(normal.marked_range_utf16(), None);
+    assert_eq!(normal.selected_range_utf16(), (0, 0));
+    assert_eq!(normal.utf16_len(), 0);
 }
 
 #[test]
@@ -516,6 +538,13 @@ fn reconcile_preserves_interior_marked_cursor_and_clamps_when_shortened() {
         doc.selected_range_utf16(),
         (SENTINEL_LEN + 1, SENTINEL_LEN + 1)
     );
+
+    // Non-terminal `AppEditor` keeps snapping an omitted cursor (`None`) to the preedit end.
+    let mut normal = TextDoc::new(DocKind::AppEditor, false, false, None, None, false);
+    let _ = normal.set_marked_text("にほん", (1, 0));
+    assert_eq!(normal.selected_range_utf16(), (1, 1));
+    assert!(normal.reconcile(false, false, None, Some(("にほん", None)), false));
+    assert_eq!(normal.selected_range_utf16(), (3, 3));
 }
 
 #[test]
