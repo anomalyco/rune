@@ -154,6 +154,7 @@ impl AtlasPrepareBefore {
         |baseline_paint| renderer.core.matches_prepared_ui_baseline(baseline_paint, len),
     ) {
         PreparedUiConsume::Ready => {
+            renderer.set_spatial_nodes(rt.spatial_nodes());
             renderer.draw(encoder, target, clear);
             return;
         }

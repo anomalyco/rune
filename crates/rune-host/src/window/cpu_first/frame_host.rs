@@ -609,7 +609,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
     } else {
         let rt = app.rt();
         let (inst, atlas, imgs) = (&rt.instances, &rt.text.atlas, &rt.images);
-        let scene = Scene::new(
+        let mut scene = Scene::new(
             inst,
             atlas,
             imgs,
@@ -624,6 +624,8 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         .native_surfaces(!rt.surfaces.is_empty())
         .compositor(has_comp)
         .font_smoothing(rt.font_smoothing());
+        let spatial_nodes = rt.spatial_nodes();
+        if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
         let first = {
             let _encode = StageGuard::enter(FrameStage::Encode);
             painter.paint(&scene, &mut Target::with_stride(bytes, w, h, stride))

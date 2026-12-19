@@ -360,6 +360,7 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
     );
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
     renderer.set_effect_backdrops(rt.effect_backdrops());
+    renderer.set_spatial_nodes(rt.spatial_nodes());
 }
 
 /// Uploads dirty images and prepares native surfaces (with async build and frame wake when

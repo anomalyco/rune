@@ -16,6 +16,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
                 self.begin_upload_prefix_frame();
                 self.keep_swap();
             }
+            self.begin_spatial_frame(retry, [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s]);
             self.instances.clear();
             self.paint.keep.or_insert().built_srgb_blend = (!self.paint.is_snapshot()).then_some(self.paint.srgb_blend);
             self.paint.selection_rect_indices.clear();
@@ -201,7 +202,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
         let vp = [0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale];
-        self.record_scroll_slots(vp);
+        if !self.paint.spatial.is_active_entries() { self.record_scroll_slots(vp); }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         self.record_offset_slots(vp);
         self.prune_versioned_shape_slots();
@@ -280,6 +281,10 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             self.paint.fast.or_insert().last_build_interaction = true;
         } else if let Some(fast) = self.paint.fast.get_mut() {
             fast.last_build_interaction = false;
+        }
+        self.paint.spatial.frame_enabled = false;
+        if !self.paint.spatial.is_empty() {
+            self.finish_spatial_frame(self.env.scale, vp, build_changed);
         }
         build_changed
     }

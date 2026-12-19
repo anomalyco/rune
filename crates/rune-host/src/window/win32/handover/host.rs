@@ -421,6 +421,7 @@ impl Host {
                 renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
                 renderer.set_backdrop_filters(rt.backdrop_filters());
                 renderer.set_effect_backdrops(rt.effect_backdrops());
+                renderer.set_spatial_nodes(rt.spatial_nodes());
                 renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
                 renderer.draw(&mut enc, &view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
             }

@@ -30,6 +30,7 @@ use super::*;
     #[doc(hidden)] pub use stub::SnapshotRecorder;
     #[doc(hidden)] pub use stub::open_turned_or_snapshot;
 }
+#[doc(hidden)] pub mod spatial_scope;
 #[doc(hidden)] pub mod subtree;
 
 impl PaintBuildCoreExt for RuntimeCore {
@@ -37,8 +38,8 @@ impl PaintBuildCoreExt for RuntimeCore {
         let (_paint_time, _blend) = (crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint), crate::theme::scope(self.paint.srgb_blend));
         self.motion.landed.flush_pending();
         let s = self.env.scale;
-        let snap_px = |v: f32| grid(v, s) * s;
-        let mut retry = false;
+        if spatial::spatial_nodes_enabled() && !self.paint.is_masked_snapshot_pass() && self.try_spatial_pure_scroll(s) { return false; }
+        let (snap_px, mut retry) = (|v: f32| grid(v, s) * s, false);
         loop {
         let finish::PaintFrameInit {
             video_clock, mut video_signature, n_nodes, sel_ranges, mark_ranges,
@@ -70,15 +71,10 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.close_layers_for_node(i, node_parent, &mut layers, &mut active_cache, &mut glyph_count);
-            if !tree_order
-                && !self.commit.eager_scroll_cull.is_empty()
-                && !lift
-                && !raised
+            if self.paint.spatial.has_open() { self.close_spatial_scopes_for_node(node_parent, lift || raised); }
+            if !tree_order && !self.paint.spatial.has_open() && !self.commit.eager_scroll_cull.is_empty() && !lift && !raised
                 && let Some(len) = self.try_skip_deferred_cull_run(i, node_parent, vp, tree_order)
-            {
-                skip_to = paint_index + len;
-                continue;
-            }
+            { skip_to = paint_index + len; continue; }
             self.keep_open(i, glyph_count);
             let mut pinh = node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             if self.tree.nodes[i].hidden() {
@@ -168,11 +164,8 @@ impl PaintBuildCoreExt for RuntimeCore {
             {
                 continue;
             }
-            let kids_fade = if self.tree.has_sticky {
-                self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers)
-            } else {
-                1.0
-            };
+            let kids_fade = if self.tree.has_sticky { self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers) } else { 1.0 };
+            let node_vp = self.paint.spatial.active_cull_vp(vp);
             let fallback_baked = self.tree.has_retained_layer.then(|| self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)).flatten();
             #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
             if tree_order {
@@ -181,8 +174,8 @@ impl PaintBuildCoreExt for RuntimeCore {
             if self.tree.has_sticky && self.tree.has_retained_layer { self.maybe_open_retained_stationary_span(i); }
             if fallback_baked.is_none()
                 && !(self.tree.has_retained_layer && self.is_lazy_chrome_arm_node(i))
-                && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
-                    .or_else(|| self.try_skip_offscreen_subtree(i, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, vp, s, tree_order))
+                && let Some(len) = self.paint.spatial.can_reuse_keep(i).then(|| self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)).flatten()
+                    .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, tree_order)).flatten())
             {
                 if self.tree.has_sticky && self.tree.has_retained_layer { self.close_retained_stationary_span_if_node(i); }
                 skip_to = paint_index + len;
@@ -447,7 +440,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let can_snap = base_can_snap && !(counter_slide_parent.is_some()
                 && paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                 && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
-            let snap_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
+            let snap_vp = self.paint.retained_capture_cull_px().unwrap_or(node_vp);
             let snaps = can_snap && (pinh.in_cache() || n.vis_flags.cache() || {
                 let m = filter_margin + 2.0;
                 r_exact[2].max(r_exact[0]) >= clip[0].max(snap_vp[0]) - m && r_exact[0] <= clip[2].min(snap_vp[2]) + m
@@ -634,7 +627,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let m = filter_margin + 2.0;
             let n = &self.tree.nodes[i];
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, self.tree.geom(&self.commit.layout).inset(n), screen_r, sc, s);
-            let eff_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
+            let eff_vp = self.paint.retained_leaf_vp_px(node_vp, self.instances.len());
             let mut visible = match node_turn {
                 None => {
                     let vis_clip = if pinh.in_cache() { intersect(pinh_clips.0, clip) } else { clip };
@@ -645,7 +638,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                         && vis_r[3] >= vis_clip[1].max(eff_vp[1]) - m
                         && vis_r[1] <= vis_clip[3].min(eff_vp[3]) + m
                 }
-                Some(t) => motion_cold::turned_node_visible_cold(t, direct_shape_turn.is_some(), pinh_clips.0, clip, r, screen_r, vp, m),
+                Some(t) => motion_cold::turned_node_visible_cold(t, direct_shape_turn.is_some(), pinh_clips.0, clip, r, screen_r, node_vp, m),
             };
             self.paint.seen.set(i, visible);
 
@@ -655,7 +648,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 _ => (clip, pinh_clips.0),
             };
             // A loop at its brightest under one 8-bit step can't be seen: let it sleep.
-            let loop_vis = pose::loop_visible(&self.tree.nodes, &self.scene, i, counter_slide_parent, r, loop_clip, loop_pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn.is_some());
+            let loop_vis = pose::loop_visible(&self.tree.nodes, &self.scene, i, counter_slide_parent, r, loop_clip, loop_pinh_clip, node_vp, filter_margin, s, node_turn, direct_shape_turn.is_some());
             if has_loop && self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !loop_held && loop_vis {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
             }
@@ -680,7 +673,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
                 additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, gpu_presence_k, turned_layer_idx,
-                node_turn: node_turn.as_ref(), next, scale_motion, vp, paint_state_hash, glyph_count,
+                node_turn: node_turn.as_ref(), next, scale_motion, vp: node_vp, paint_state_hash, glyph_count,
                 clip: &mut clip, fade: &mut fade, fade_origin: &mut fade_origin, rounded: &mut rounded,
                 isolate: &mut isolate, mixed_mask_fade: mixed_mask_fade.as_ref(), layers: &mut layers, active_cache: &mut active_cache,
             });
@@ -720,7 +713,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 self.note_marquee_for_build_cold(i, s, &pinh, pcold_buf.as_ref(), mq_ok, [clip, fade, fade_origin]);
             }
             let (faded_slot, text_start, border_inset) = if painted {
-                let leaf_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
+                let leaf_vp = self.paint.retained_leaf_vp_px(node_vp, self.instances.len());
                 self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: pcold_buf.as_ref(), r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),
@@ -762,13 +755,12 @@ impl PaintBuildCoreExt for RuntimeCore {
                 in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso, loop_drawn, layers: &mut layers,
             });
             if self.tree.has_retained_layer { self.activate_retained_viewport_children(i, layers.len()); }
+            if self.paint.spatial.needs_retry { break; }
         }
-        if !retry && !self.paint.is_masked_snapshot_pass() && self.tree.has_retained_layer
-            && self.maybe_retry_retained_fallback_cold(&mut layers, &mut active_cache, &mut glyph_count)
-        {
-            retry = true;
-            continue;
-        }
+        if (self.paint.spatial.needs_retry && self.abort_spatial_pass_for_retry(&mut layers, &mut active_cache, &mut glyph_count))
+            || (!retry && !self.paint.is_masked_snapshot_pass() && self.tree.has_retained_layer
+                && self.maybe_retry_retained_fallback_cold(&mut layers, &mut active_cache, &mut glyph_count))
+        { retry = true; continue; }
         break self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient);
         }
     }

@@ -1,0 +1,445 @@
+//! Content-local spatial scope push/pop, instance tagging, sticky placement, and pure-scroll fast
+//! path for `RUNE_SPATIAL_NODES=1` (`default = 0`).
+//!
+//! Isolated `Kind::Layer` scopes (`El::cache`, blur, backdrop blur, effect, shader, affine,
+//! perspective, turn, `scroll_fade_blur`), active `.growth(...)` stacks, `below_sticky` / sticky
+//! fade-exemption, `stuck_fade`, and overflow past 255 non-identity nodes fail closed to `sid = 0`
+//! (or the enclosing scope) so rendered pixels match the `RUNE_SPATIAL_NODES=0` baseline.
+
+#![forbid(unsafe_code)]
+
+use crate::el::{ClipAxes, StickyEdge};
+use crate::render::{Kind, MAX_SPATIAL_NODES, NO_CLIP};
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
+use crate::runtime::paint::spatial::{
+    self, SpatialEntry, SpatialPureScrollStamp, SpatialSticky, has_nonzero_fade,
+};
+
+use super::*;
+
+const MAX_SPATIAL_RETRIES: u8 = 32;
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline(always)]
+fn fx_step(acc: u64, word: u64) -> u64 {
+    (acc.rotate_left(5) ^ word).wrapping_mul(FX_K)
+}
+
+#[inline(always)]
+fn is_ancestor(nodes: &[Node], mut node_parent: Option<usize>, ancestor: usize) -> bool {
+    while let Some(p) = node_parent {
+        if p == ancestor { return true; }
+        node_parent = nodes[p].parent();
+    }
+    false
+}
+
+/// Inputs passed from `finish_node_paint` when evaluating whether scrollport `i` opens a spatial
+/// scope for its descendants.
+#[doc(hidden)] pub struct SpatialScrollArgs<'a> {
+    #[doc(hidden)] pub i: usize,
+    #[doc(hidden)] pub s: f32,
+    #[doc(hidden)] pub r: [f32; 4],
+    #[doc(hidden)] pub presented_bottom_pt: f32,
+    #[doc(hidden)] pub sc: f32,
+    #[doc(hidden)] pub anchor: [f32; 2],
+    #[doc(hidden)] pub anchor_to: [f32; 2],
+    #[doc(hidden)] pub turn_index: u32,
+    #[doc(hidden)] pub has_own_turn: bool,
+    #[doc(hidden)] pub has_cover: bool,
+    #[doc(hidden)] pub has_origin_contain: bool,
+    #[doc(hidden)] pub in_cache: bool,
+    #[doc(hidden)] pub open_cache: bool,
+    #[doc(hidden)] pub skip_paint: bool,
+    #[doc(hidden)] pub is_flight: bool,
+    #[doc(hidden)] pub raised: bool,
+    #[doc(hidden)] pub loop_drawn: bool,
+    #[doc(hidden)] pub pinh: &'a Inh,
+    #[doc(hidden)] pub pcold_buf: Option<&'a InhCold>,
+    #[doc(hidden)] pub next_cold: Option<&'a mut InhCold>,
+    #[doc(hidden)] pub layers: &'a [(usize, usize, usize)],
+    #[doc(hidden)] pub pre_offset: (f32, f32, [f32; 2]),
+    #[doc(hidden)] pub dx: &'a mut f32,
+    #[doc(hidden)] pub dy: &'a mut f32,
+    #[doc(hidden)] pub next_rigid: &'a mut [f32; 2],
+    #[doc(hidden)] pub clip: &'a mut [f32; 4],
+    #[doc(hidden)] pub hit_clip: &'a mut [f32; 4],
+    #[doc(hidden)] pub fade: &'a mut [f32; 4],
+    #[doc(hidden)] pub fade_origin: &'a mut [f32; 4],
+    #[doc(hidden)] pub hit_fade: &'a mut [f32; 4],
+    #[doc(hidden)] pub hit_origin: &'a mut [f32; 4],
+    #[doc(hidden)] pub rounded: &'a mut Option<([f32; 4], [f32; 4])>,
+    #[doc(hidden)] pub outer_fade: ([f32; 4], [f32; 4]),
+}
+
+impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
+    #[inline]
+    fn begin_spatial_frame(&mut self, retry: bool, vp: [f32; 4]) {
+        if !spatial::spatial_nodes_enabled() {
+            if !self.paint.spatial.is_empty() {
+                self.paint.spatial.clear();
+                self.paint.keep.or_insert().off_once = true;
+            } else {
+                self.paint.spatial.frame_enabled = false;
+            }
+            return;
+        }
+        let allow = !self.paint.is_snapshot()
+            && self.paint.paint_rank.is_none()
+            && !self.paint.has_active_retained_layers()
+            && (!retry || self.paint.spatial.retry_count < MAX_SPATIAL_RETRIES);
+        let nodes_gen = self.tree.nodes_gen();
+        self.paint.spatial.begin_pass(retry, vp, nodes_gen, allow);
+    }
+
+    #[inline]
+    fn close_spatial_scopes_for_node(&mut self, node_parent: Option<usize>, lifted: bool) {
+        if lifted {
+            let inside = self.paint.spatial.active_stack.iter().any(|&(o, _)| is_ancestor(&self.tree.nodes, node_parent, o));
+            if inside { self.spill_active_spatial(); } else { self.paint.spatial.active_stack.clear(); }
+            return;
+        }
+        while let Some(&(owner, _)) = self.paint.spatial.active_stack.last() {
+            if is_ancestor(&self.tree.nodes, node_parent, owner) { break; }
+            self.paint.spatial.active_stack.pop();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_active_spatial(&mut self) {
+        self.paint.spatial.mark_active_spilled();
+        let k = self.paint.keep.or_insert();
+        k.recording = false;
+        k.off_once = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_spatial_sticky(
+        &mut self,
+        i: usize,
+        node_parent: Option<usize>,
+        p: &rune_motion::Presented,
+        sticky_y: Option<(StickyEdge, f32, bool)>,
+        sticky_x: Option<(StickyEdge, f32)>,
+        pinh: &Inh,
+        pinh_clips: ([f32; 4], [f32; 4]),
+        pcold_buf: Option<&InhCold>,
+        layers: &[(usize, usize, usize)],
+    ) -> f32 {
+        if self.paint.spatial.needs_retry { return 1.0; }
+        let Some(pr) = node_parent else { self.spill_active_spatial(); return 1.0; };
+        let n = &self.tree.nodes[i];
+        let pmod = self.paint.inh_mod_of(pinh);
+        let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+        let parent_sid = self.paint.spatial.cur_sid();
+        let bad_sticky = n.sticky.as_deref().is_some_and(|st| st.fade.is_some() || st.reveal.is_some() || !st.shadows.is_empty());
+        let has_band = crate::runtime::scroll::edge::sticky_band_for(&self.scroll.sticky_bands, pr).is_some();
+        if !layers.is_empty() || self.paint.spatial.current_is_sticky() || !self.paint.spatial.can_push()
+            || (pmod.scale - 1.0).abs() > 1e-5 || pmod.turn != 0 || pinh.in_cache()
+            || pinh_clips.1 != NO_CLIP || pcold.rounded.is_some() || has_nonzero_fade(pcold.paint_fade)
+            || bad_sticky || has_band || self.scroll.hold_of(&n.path).is_some()
+            || !self.paint.row_dy.is_empty() || !self.commit.virtuals.is_empty() || n.above.is_some()
+        {
+            self.spill_active_spatial();
+            return 1.0;
+        }
+        let own_off = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
+        let row_h = self.paint.row_h_at(i);
+        let h = if row_h >= 0.0 { row_h } else { p.rect.h };
+        let mut spec = SpatialSticky {
+            edge_y: None, edge_x: None, local_rect: [top, top + h, left, left + p.rect.w],
+            local_box: [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
+            band_y: [f32::NEG_INFINITY, f32::INFINITY], band_x: [f32::NEG_INFINITY, f32::INFINITY],
+            vp_y_parent_sid: 0, vp_x_parent_sid: 0,
+        };
+        if let Some((edge, inset, tail)) = sticky_y {
+            let (frame, Some(vp_idx)) = self.sticky_frame_of(i, edge) else { self.spill_active_spatial(); return 1.0; };
+            let Some(vp_parent) = self.paint.spatial.find_vp_parent_sid(vp_idx) else { self.spill_active_spatial(); return 1.0; };
+            if self.tree.nodes[vp_idx].scroll_edges.fade > 0.0 { self.spill_active_spatial(); return 1.0; }
+            spec.edge_y = Some((edge, if tail { inset - h } else { inset }));
+            spec.band_y = [frame[0], frame[1]];
+            (spec.local_box[0], spec.local_box[1], spec.vp_y_parent_sid) = (frame[2], frame[3], vp_parent);
+        }
+        if let Some((edge, inset)) = sticky_x {
+            let (frame, Some(vp_idx)) = self.sticky_frame_of(i, edge) else { self.spill_active_spatial(); return 1.0; };
+            let Some(vp_parent) = self.paint.spatial.find_vp_parent_sid(vp_idx) else { self.spill_active_spatial(); return 1.0; };
+            if self.tree.nodes[vp_idx].scroll_edges.fade > 0.0 { self.spill_active_spatial(); return 1.0; }
+            spec.edge_x = Some((edge, inset));
+            spec.band_x = [frame[4], frame[5]];
+            (spec.local_box[2], spec.local_box[3], spec.vp_x_parent_sid) = (frame[6], frame[7], vp_parent);
+        }
+        let snap_int = self.paint.spatial.entries[usize::from(parent_sid)].snap_int;
+        let entry = SpatialEntry {
+            parent: parent_sid, node_id: self.tree.nodes[i].id, node_idx: i,
+            is_sticky: true, snap_int, sticky: Some(spec), ..SpatialEntry::IDENTITY
+        };
+        let Some(sid) = self.paint.spatial.push_entry(entry, self.env.scale) else {
+            self.spill_active_spatial();
+            return 1.0;
+        };
+        self.paint.spatial.active_stack.push((i, sid));
+        let off = self.paint.spatial.entries[usize::from(sid)].offset_pt;
+        let stuck_xy = [off[0] as f32, off[1] as f32];
+        if let Some(slot) = self.scroll.stuck.get_mut(i) { *slot = stuck_xy; }
+        if stuck_xy[1] > 0.0 { self.scroll.sticky_nodes.record_painted(i); }
+        1.0
+    }
+
+    #[inline]
+    fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool) {
+        let cur_sid = self.paint.spatial.cur_sid();
+        if cur_sid == 0 || self.paint.spatial.needs_retry { return; }
+        let n = &self.tree.nodes[i];
+        let unsupported = blocked || n.above.is_some() || n.vis.has_surface()
+            || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some()
+            || n.vis.cold.get().is_some_and(|c| c.paint_contain.is_some() || c.clip_in_scroll);
+        if unsupported { self.spill_active_spatial(); return; }
+        for inst in &mut self.instances[first_instance..] {
+            match inst.kind() {
+                Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect) => {
+                    self.spill_active_spatial();
+                    return;
+                }
+                Some(_) => *inst = inst.with_spatial_id(cur_sid),
+                None => {}
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_open_scroll_spatial_scope(&mut self, a: SpatialScrollArgs<'_>) -> bool {
+        if self.paint.spatial.needs_retry { return false; }
+        let parent_sid = self.paint.spatial.cur_sid();
+        if !a.layers.is_empty() {
+            if parent_sid != 0 { self.spill_active_spatial(); }
+            return false;
+        }
+        let n = &self.tree.nodes[a.i];
+        let id = n.id;
+        let has_edge_fade = n.scroll_edges.fade > 0.0;
+        let own_soft = has_nonzero_fade(*a.fade) || has_edge_fade;
+        if parent_sid != 0 && self.paint.spatial.has_soft_fade(parent_sid) && own_soft {
+            self.spill_active_spatial();
+            return false;
+        }
+        if !self.paint.spatial.can_push() || self.paint.spatial.is_spilled(id)
+            || a.in_cache || a.open_cache || a.skip_paint || a.is_flight || a.raised
+            || n.above.is_some() || (a.sc - 1.0).abs() > 1e-5 || a.anchor != a.anchor_to
+            || a.turn_index != 0 || a.has_own_turn || a.has_cover || a.has_origin_contain
+            || a.loop_drawn || n.looping.is_some() || n.growth.is_some()
+            || self.motion.growth_active() || !self.paint.row_dy.is_empty()
+            || self.scroll.requests.has_keeps() || self.paint.has_active_retained_layers()
+            || (has_edge_fade && (n.scroll_edges.fade_style.has_blur()
+                || n.scroll_edges.fade_style.below_sticky
+                || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(a.i))))
+            || n.vis.cold.get().is_some_and(|c| c.paint_contain.is_some())
+        {
+            return false;
+        }
+        if let Some((mask, _)) = *a.rounded && (0..4).any(|k| (a.clip[k] - mask[k]).abs() > 1e-3) {
+            return false;
+        }
+        let Some(nc) = a.next_cold else { return false; };
+        let Some(st) = self.scroll.scrolls.get(&id) else { return false; };
+        if st.slack.height() != 0.0 { return false; }
+        let (has_scroll_y_state, drawn_y) = if n.scroll.is_some() {
+            let (off, lag) = self.stuck_offset_with_lag(a.i, a.presented_bottom_pt).unwrap_or((st.offset, 0.0));
+            if lag != 0.0 { return false; }
+            (true, st.drawn.draw(off, st.offset, st.pinned(), a.s).0)
+        } else { (false, 0.0) };
+        let drawn_x = if n.scroll_axes.x() { f64::from(st.drawn_x) } else { 0.0 };
+        let snap_int = [!nc.rigid_gliding[0], !nc.rigid_gliding[1] || self.snaps_scroll_y(a.s) || self.reduced_motion];
+        let snap_phase_px = [
+            if !snap_int[0] { f64::from(nc.rigid_corr[0]) } else { 0.0 },
+            f64::from(nc.snap_phase) + nc.snap_phase_err + if !snap_int[1] { f64::from(nc.rigid_corr[1]) } else { 0.0 },
+        ];
+        let authored_fade_pt = n.clip_axes().unwrap_or(ClipAxes::Both).mask_fade(n.vis.clip.unwrap_or([0.0; 4]));
+        let entry = SpatialEntry {
+            parent: parent_sid, node_id: id, node_idx: a.i, is_sticky: false,
+            scroll_axes: [n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
+            has_scroll_y_state, has_edge_fade, snap_int,
+            offset_pt: [-drawn_x, -drawn_y], snap_phase_px,
+            local_clip_px: *a.clip, own_bounds_px: a.r, authored_fade_pt,
+            outer_fade: a.outer_fade, fade: (*a.fade, *a.fade_origin),
+            round_clip: *a.rounded, presented_bottom_pt: a.presented_bottom_pt,
+            opacity: 1.0, flags: 0, sticky: None, ..SpatialEntry::IDENTITY
+        };
+        let Some(sid) = self.paint.spatial.push_entry(entry, a.s) else { return false; };
+        self.paint.spatial.active_stack.push((a.i, sid));
+        (*a.dx, *a.dy, *a.next_rigid) = a.pre_offset;
+        let pc_orig = a.pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(a.pinh));
+        (nc.in_scroll, nc.scroll_dy_err, nc.scroll_rigid_err) = (pc_orig.in_scroll, pc_orig.scroll_dy_err, pc_orig.scroll_rigid_err);
+        (nc.snap_phase, nc.snap_phase_err, nc.snap_phase_exact, nc.snap_shift_int) = (pc_orig.snap_phase, pc_orig.snap_phase_err, pc_orig.snap_phase_exact, pc_orig.snap_shift_int);
+        (nc.rigid_corr, nc.rigid_gliding) = (pc_orig.rigid_corr, pc_orig.rigid_gliding);
+        (*a.clip, *a.hit_clip) = (NO_CLIP, NO_CLIP);
+        (*a.fade, *a.fade_origin, *a.hit_fade, *a.hit_origin) = ([0.0; 4], NO_CLIP, [0.0; 4], NO_CLIP);
+        *a.rounded = None;
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn abort_spatial_pass_for_retry(
+        &mut self,
+        layers: &mut Vec<(usize, usize, usize)>,
+        active_cache: &mut Option<ActiveCache>,
+        glyph_count: &mut usize,
+    ) -> bool {
+        self.paint.spatial.active_stack.clear();
+        self.paint.spatial.needs_retry = false;
+        self.paint.spatial.retry_count = self.paint.spatial.retry_count.saturating_add(1);
+        let k = self.paint.keep.or_insert();
+        k.recording = false;
+        k.off_once = true;
+        self.close_layers(None, layers, active_cache, glyph_count);
+        self.paint.layer_scratch = std::mem::take(layers);
+        true
+    }
+
+    fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool) {
+        self.paint.spatial.frame_enabled = false;
+        self.paint.spatial.active_stack.clear();
+        if !self.paint.spatial.is_active_entries() {
+            self.paint.spatial.clear();
+            return;
+        }
+        self.paint.spatial.flatten(s);
+        #[cfg(any(test, feature = "test-helpers"))]
+        { self.paint.spatial.full_builds = self.paint.spatial.full_builds.saturating_add(1); }
+        let stamp_ok = !build_changed && !self.paint.is_snapshot() && !self.paint.is_masked_snapshot_pass()
+            && self.paint.paint_rank.is_none() && self.frame.queue.is_empty()
+            && self.scroll.requests.is_empty() && self.edit.input_scroll.is_empty()
+            && !self.motion.growth_active() && self.motion.flights().is_empty()
+            && self.motion.flying.is_empty() && !self.motion.loops_active()
+            && self.scene.exiting().is_empty() && !self.paint.videos_active()
+            && !self.paint.shader_clocks_active() && !self.paint.animated_icons()
+            && !self.has_pull_video_surface() && !self.paint.has_active_retained_layers()
+            && !self.paint.drawn_rect_wrote && !self.paint.scale_settling();
+        self.paint.spatial.pure_scroll_stamp = stamp_ok.then(|| SpatialPureScrollStamp {
+            idle_base: self.compute_idle_paint_stamp_with_scroll_mix(Some(0)),
+            vp, scale: s,
+            non_spatial_scroll_mix: non_spatial_scroll_mix(&self.scroll.scrolls, &self.paint.spatial.entries),
+            scroll_count: self.scroll.scrolls.len(),
+            virtual_count: self.commit.virtuals.len(),
+        });
+    }
+
+    fn try_spatial_pure_scroll(&mut self, s: f32) -> bool {
+        let Some(stamp) = self.paint.spatial.pure_scroll_stamp else { return false; };
+        let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
+        let len = self.paint.spatial.entries.len();
+        if len <= 1 || len > MAX_SPATIAL_NODES || !self.paint.spatial.is_active()
+            || !self.tree.built || !self.tree.built_matches()
+            || self.commit.dirty || self.paint.repaint_pending || self.paint.is_snapshot()
+            || self.paint.paint_rank.is_some() || self.paint.has_active_retained_layers()
+            || stamp.scale.to_bits() != s.to_bits() || stamp.vp.map(f32::to_bits) != vp.map(f32::to_bits)
+            || stamp.scroll_count != self.scroll.scrolls.len() || stamp.virtual_count != self.commit.virtuals.len()
+            || !self.edit.input_scroll.is_empty() || !self.scroll.requests.is_empty()
+            || self.motion.growth_active() || !self.motion.flights().is_empty()
+            || !self.motion.flying.is_empty() || self.motion.loops_active()
+            || self.scene.store().running() || self.scene.store().has_pending_sets()
+            || !self.scene.exiting().is_empty() || !self.scene.changed().is_empty()
+            || self.pointer.hover_dirty || self.pointer.any_button_down() || self.pointer_captured()
+            || !self.frame.queue.is_empty() || self.text.atlas.missed_this_frame()
+            || self.paint.videos_active() || self.paint.shader_clocks_active()
+            || self.paint.animated_icons() || self.paint.scale_settling()
+            || self.edit.caret_blink.is_pulsing() || self.edit.app_ime_composing()
+            || self.has_pull_video_surface() || !self.images.all_shown_current()
+            || self.paint.keep.get().is_some_and(|k| !k.moved.is_empty())
+            || self.virtual_viewport_uncovered()
+            || self.text.has_pending_smoothing_change()
+        {
+            return false;
+        }
+        if non_spatial_scroll_mix(&self.scroll.scrolls, &self.paint.spatial.entries) != stamp.non_spatial_scroll_mix
+            || self.compute_idle_paint_stamp_with_scroll_mix(Some(0)) != stamp.idle_base
+        {
+            return false;
+        }
+        let commit_gen = self.commit.commit_gen();
+        let mut next_offsets = [[0.0f64; 2]; MAX_SPATIAL_NODES];
+        let mut next_holds = [None; MAX_SPATIAL_NODES];
+        let mut next_fades: Vec<(usize, ([f32; 4], [f32; 4]))> = Vec::new();
+        for sid in 1..len {
+            let e = self.paint.spatial.entries[sid];
+            if self.tree.nodes.get(e.node_idx).is_none_or(|n| n.id != e.node_id) { return false; }
+            if e.is_sticky { continue; }
+            if e.snap_int != [true, true] { return false; }
+            let Some(st) = self.scroll.scrolls.get(&e.node_id) else { return false; };
+            if st.slack.height() != 0.0 || (!e.scroll_axes[0] && st.x.offset != 0.0) { return false; }
+            let drawn_y = if e.has_scroll_y_state {
+                let (off, lag) = self.stuck_offset_with_lag(e.node_idx, e.presented_bottom_pt).unwrap_or((st.offset, 0.0));
+                if lag != 0.0 || st.snap_phase.needs_sample(commit_gen, st.pinned(), s) { return false; }
+                let held = self.bottom_offset(e.node_idx, e.presented_bottom_pt).is_some_and(|b| (off - b).abs() < 0.5);
+                let (dy, hold) = st.drawn.draw(off, st.offset, st.pinned(), s);
+                next_holds[sid] = Some((held, hold, dy));
+                dy
+            } else { 0.0 };
+            let drawn_x = if e.scroll_axes[0] { f64::from(grid(st.x.shift() as f32, s)) } else { 0.0 };
+            next_offsets[sid] = [-drawn_x, -drawn_y];
+            if e.has_edge_fade {
+                if self.tree.nodes[e.node_idx].scroll_edges.fade_style.has_blur() { return false; }
+                let (own_f, own_o) = self.scroll_edge_fade(e.node_idx, e.authored_fade_pt, e.own_bounds_px, s, e.presented_bottom_pt);
+                let (mut f, mut o) = e.outer_fade;
+                crate::runtime::paint::soft_edges::inherit_fade(&mut f, &mut o, e.local_clip_px, own_o, own_f);
+                next_fades.push((sid, (f, o)));
+            }
+        }
+        for sid in 1..len {
+            if !self.paint.spatial.entries[sid].is_sticky {
+                self.paint.spatial.entries[sid].offset_pt = next_offsets[sid];
+            }
+        }
+        for &(sid, fade) in &next_fades {
+            self.paint.spatial.entries[sid].fade = fade;
+        }
+        if !self.paint.spatial.flatten_within_populated(s, vp) { return false; }
+        for sid in 1..len {
+            let e = self.paint.spatial.entries[sid];
+            if e.is_sticky {
+                if let Some(slot) = self.scroll.stuck.get_mut(e.node_idx) {
+                    *slot = [e.offset_pt[0] as f32, e.offset_pt[1] as f32];
+                }
+            } else if let Some(st) = self.scroll.scrolls.get_mut(&e.node_id) {
+                if e.scroll_axes[0] { st.drawn_x = (-e.offset_pt[0]) as f32; }
+                if let Some((held, hold, dy)) = next_holds[sid] {
+                    (st.held, st.drawn, st.paint_drawn_y, st.paint_exact_y, st.paint_scroll_idx) = (held, hold, dy, dy, Some(e.node_idx));
+                }
+            }
+        }
+        #[cfg(any(test, feature = "test-helpers"))]
+        { self.paint.spatial.fast_scroll_hits = self.paint.spatial.fast_scroll_hits.saturating_add(1); }
+        true
+    }
+}
+
+fn non_spatial_scroll_mix(scrolls: &crate::runtime::HashMap<NodeId, crate::runtime::types::ScrollState>, entries: &[SpatialEntry]) -> u64 {
+    let tracked = &entries[1.min(entries.len())..];
+    let mut mix = 0u64;
+    for (&id, st) in scrolls {
+        if tracked.iter().any(|e| !e.is_sticky && e.node_id == id) { continue; }
+        let packed = (u64::from(st.held) << 32) | u64::from(st.slack.height().to_bits());
+        let h = fx_step(fx_step(fx_step(fx_step(0, id.0), st.offset.to_bits()), st.x.offset.to_bits()), packed);
+        mix = mix.wrapping_add(h);
+    }
+    mix
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+#[doc(hidden)] pub trait PaintBuildSpatialScopeCoreExt {
+    fn begin_spatial_frame(&mut self, retry: bool, vp: [f32; 4]);
+    fn close_spatial_scopes_for_node(&mut self, node_parent: Option<usize>, lifted: bool);
+    fn spill_active_spatial(&mut self);
+    fn apply_spatial_sticky(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(StickyEdge, f32, bool)>, sticky_x: Option<(StickyEdge, f32)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, layers: &[(usize, usize, usize)]) -> f32;
+    fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool);
+    fn try_open_scroll_spatial_scope(&mut self, a: SpatialScrollArgs<'_>) -> bool;
+    fn abort_spatial_pass_for_retry(&mut self, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) -> bool;
+    fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool);
+    fn try_spatial_pure_scroll(&mut self, s: f32) -> bool;
+}

@@ -1,7 +1,7 @@
 //! Per-node `ShiftRec` and `PaintKeep` instance classification recorded after painting a node
 //! (`note_painted`).
 
-use crate::render::{KIND_BACKDROP_BLUR, KIND_LAYER, KIND_LAYER_END};
+use crate::render::Kind;
 use crate::runtime::paint::PaintSlotExt;
 
 use super::*;
@@ -181,28 +181,28 @@ impl NotePainted {
             rt.text.icon_kind_source(ic) == crate::text::IconKind::Mono
         });
     for q in &rt.instances[start..] {
-        let kind = q.params[1];
-        if kind == KIND_LAYER_END {
+        let kind = q.kind();
+        if kind == Some(Kind::LayerEnd) {
             continue;
         }
-        if kind == KIND_LAYER {
+        if kind == Some(Kind::Layer) {
             self_layer = true;
             if !layers::shift_layer_ok(q) {
                 shift_vis = false;
                 layout_vis = false;
             }
-        } else if kind == KIND_IMAGE {
+        } else if kind == Some(Kind::Image) {
             img_insts += 1;
-        } else if kind == KIND_EFFECT {
+        } else if kind == Some(Kind::Effect) {
             has_marker = true;
             if capture_slot != 0 {
                 inst_keep_ok = false;
             }
-        } else if kind == KIND_BACKDROP_BLUR {
+        } else if kind == Some(Kind::BackdropBlur) {
             inst_keep_ok = false;
-        } else if (kind == KIND_SHADOW
+        } else if (kind == Some(Kind::Shadow)
             || (has_outer_shadow
-                && kind == KIND_RECT
+                && kind == Some(Kind::Rect)
                 && q.params[0] == 0.0
                 && q.border == [0.0; 4]))
             && q.fade == [0; 4]
@@ -215,7 +215,7 @@ impl NotePainted {
                 || q.clip[3] < info.r[3] + 1.0)
         {
             has_clipped_shadow = true;
-        } else if kind == KIND_GLYPH {
+        } else if kind == Some(Kind::Glyph) {
             if q.radii[3] > 0.0 {
                 has_outline_glyph = true;
                 if q.radii[3] == 1.0 {

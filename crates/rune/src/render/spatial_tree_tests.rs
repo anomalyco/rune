@@ -1,0 +1,369 @@
+//! Parity and unit tests for EG1-PR3 gated `SpatialTree` flattening, content-local emission,
+//! isolated-layer / overflow spill, and the pure-scroll fast path (`RUNE_SPATIAL_NODES=1`).
+
+#![forbid(unsafe_code)]
+
+use rune_runtime::runtime::paint::inh::Inh;
+use rune_runtime::runtime::paint::spatial::{spatial_nodes_enabled, with_spatial_nodes_enabled};
+
+use rune_paint::MAX_SPATIAL_NODES;
+
+use super::cpu_boot::{self, Scene, Target};
+use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el, row};
+
+const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
+
+fn rgb(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+fn palette(i: usize) -> Color {
+    let k = (i % 7) as f32;
+    rgb(0.15 + 0.11 * k, 0.85 - 0.10 * k, 0.25 + 0.09 * ((i % 5) as f32))
+}
+
+fn render_cpu(rt: &Runtime<()>, w: u32, h: u32) -> Vec<u8> {
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let core = rt.core();
+    let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, (w, h), CLEAR)
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops());
+    let sn = core.spatial_nodes();
+    if !sn.is_empty() {
+        scene = scene.spatial_nodes(sn);
+    }
+    cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
+    px
+}
+
+fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+}
+
+fn new_rt(view: fn(&(), &mut Cx<()>) -> El, size: (f32, f32), scale: f32) -> Runtime<()> {
+    let mut rt = Runtime::new((), view, size, Env::new(true, scale));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn set_scroll(rt: &mut Runtime<()>, key: &str, x: Option<f64>, y: Option<f64>) {
+    let id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing scroll node {key:?}"))
+        .id;
+    let st = rt
+        .core_mut()
+        .scroll
+        .scrolls
+        .get_mut(&id)
+        .unwrap_or_else(|| panic!("missing scroll state {key:?}"));
+    if let Some(vx) = x {
+        st.x.offset = vx;
+    }
+    if let Some(vy) = y {
+        st.offset = vy;
+    }
+}
+
+fn vertical_rows_view(_: &(), _: &mut Cx<()>) -> El {
+    col()
+        .key("vp")
+        .size(160.0, 100.0)
+        .scroll(ScrollSpec::default())
+        .children((0..24).map(|i| el().size(160.0, 24.0).shrink_by(0.0).fill(palette(i))))
+}
+
+#[test]
+fn disabled_is_zero_heap_and_inh_stays_32_bytes() {
+    assert_eq!(std::mem::size_of::<Inh>(), 32);
+    with_spatial_nodes_enabled(false, || {
+        assert!(!spatial_nodes_enabled());
+        let mut rt = new_rt(vertical_rows_view, (160.0, 100.0), 1.0);
+        assert!(rt.spatial_nodes().is_empty());
+        assert_eq!(rt.core().paint.spatial.heap_bytes(), 0);
+        assert!(rt.instances.iter().all(|i| i.spatial_id() == 0));
+
+        set_scroll(&mut rt, "vp", None, Some(40.0));
+        let _ = rt.build();
+        assert!(rt.spatial_nodes().is_empty());
+        assert_eq!(rt.core().paint.spatial.heap_bytes(), 0);
+        assert!(rt.instances.iter().all(|i| i.spatial_id() == 0));
+    });
+}
+
+#[test]
+fn vertical_scroll_parity_and_pure_scroll_fast_path() {
+    let mut rt_off = with_spatial_nodes_enabled(false, || new_rt(vertical_rows_view, (160.0, 100.0), 1.0));
+    let mut rt_on = with_spatial_nodes_enabled(true, || new_rt(vertical_rows_view, (160.0, 100.0), 1.0));
+
+    assert_eq!(rt_on.spatial_nodes().len(), 2);
+    assert_eq!(rt_on.spatial_nodes()[1].offset, [0.0, 0.0]);
+    assert!(rt_on.core().paint.spatial.heap_bytes() > 0);
+    assert_eq!(max_channel_diff(&render_cpu(&rt_off, 160, 100), &render_cpu(&rt_on, 160, 100)), 0);
+
+    let full_before = rt_on.core().paint.spatial.full_builds;
+    let hits_before = rt_on.core().paint.spatial.fast_scroll_hits;
+    let pc_before = rt_on.paint_count();
+    let ptr_before = rt_on.instances.as_ptr();
+    let bytes_before = bytemuck::cast_slice::<_, u8>(&rt_on.instances).to_vec();
+
+    // Small scroll stays strictly inside `populated_local_rect` (0.5x = 50 px overscan).
+    with_spatial_nodes_enabled(false, || {
+        set_scroll(&mut rt_off, "vp", None, Some(25.0));
+        let _ = rt_off.build();
+    });
+    with_spatial_nodes_enabled(true, || {
+        set_scroll(&mut rt_on, "vp", None, Some(25.0));
+        let _ = rt_on.build();
+    });
+    assert_eq!(rt_on.spatial_nodes()[1].offset, [0.0, -25.0]);
+    assert_eq!(rt_on.core().paint.spatial.full_builds, full_before, "pure scroll must not rebuild");
+    assert_eq!(rt_on.core().paint.spatial.fast_scroll_hits, hits_before + 1);
+    assert_eq!(rt_on.paint_count(), pc_before);
+    assert_eq!(rt_on.instances.as_ptr(), ptr_before);
+    assert_eq!(bytemuck::cast_slice::<_, u8>(&rt_on.instances), bytes_before.as_slice());
+    assert_eq!(max_channel_diff(&render_cpu(&rt_off, 160, 100), &render_cpu(&rt_on, 160, 100)), 0);
+
+    // Second pure scroll via `rt.frame` also hits fast path without rebuilding instances.
+    with_spatial_nodes_enabled(false, || {
+        set_scroll(&mut rt_off, "vp", None, Some(40.0));
+        rt_off.frame(1.0 / 60.0);
+    });
+    with_spatial_nodes_enabled(true, || {
+        set_scroll(&mut rt_on, "vp", None, Some(40.0));
+        rt_on.frame(1.0 / 60.0);
+    });
+    assert_eq!(rt_on.spatial_nodes()[1].offset, [0.0, -40.0]);
+    assert_eq!(rt_on.core().paint.spatial.full_builds, full_before);
+    assert_eq!(rt_on.core().paint.spatial.fast_scroll_hits, hits_before + 2);
+    assert_eq!(max_channel_diff(&render_cpu(&rt_off, 160, 100), &render_cpu(&rt_on, 160, 100)), 0);
+
+    // Large scroll leaves `populated_local_rect` and triggers a clean rebuild with newly visible rows.
+    with_spatial_nodes_enabled(false, || {
+        set_scroll(&mut rt_off, "vp", None, Some(160.0));
+        let _ = rt_off.build();
+    });
+    with_spatial_nodes_enabled(true, || {
+        set_scroll(&mut rt_on, "vp", None, Some(160.0));
+        let _ = rt_on.build();
+    });
+    assert_eq!(rt_on.spatial_nodes()[1].offset, [0.0, -160.0]);
+    assert_eq!(rt_on.core().paint.spatial.full_builds, full_before + 1);
+    assert_eq!(max_channel_diff(&render_cpu(&rt_off, 160, 100), &render_cpu(&rt_on, 160, 100)), 0);
+}
+
+#[test]
+fn horizontal_and_nested_scroll_parity() {
+    fn h_view(_: &(), _: &mut Cx<()>) -> El {
+        row()
+            .key("vp")
+            .size(120.0, 60.0)
+            .scroll_x()
+            .children((0..12).map(|i| el().size(36.0, 60.0).shrink_by(0.0).fill(palette(i))))
+    }
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(h_view, (120.0, 60.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(h_view, (120.0, 60.0), 1.0));
+    assert_eq!(on.spatial_nodes().len(), 2);
+    for x in [0.0, 22.0, 130.0] {
+        with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "vp", Some(x), None); let _ = off.build(); });
+        with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "vp", Some(x), None); let _ = on.build(); });
+        assert_eq!(on.spatial_nodes()[1].offset, [-(x as f32), 0.0]);
+        assert_eq!(max_channel_diff(&render_cpu(&off, 120, 60), &render_cpu(&on, 120, 60)), 0, "x={x}");
+    }
+
+    fn nested_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("outer")
+            .size(160.0, 120.0)
+            .scroll(ScrollSpec::default())
+            .child(el().size(160.0, 20.0).shrink_by(0.0).fill(rgb(0.2, 0.2, 0.25)))
+            .child(
+                col()
+                    .key("inner")
+                    .size(140.0, 70.0)
+                    .shrink_by(0.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..10).map(|i| el().size(140.0, 20.0).shrink_by(0.0).fill(palette(i + 2)))),
+            )
+            .child(el().size(160.0, 200.0).shrink_by(0.0).fill(rgb(0.15, 0.25, 0.2)))
+    }
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(nested_view, (160.0, 120.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(nested_view, (160.0, 120.0), 1.0));
+    assert_eq!(on.spatial_nodes().len(), 3);
+    for (oy, iy) in [(0.0, 0.0), (15.0, 0.0), (15.0, 30.0), (40.0, 80.0)] {
+        with_spatial_nodes_enabled(false, || {
+            set_scroll(&mut off, "outer", None, Some(oy));
+            set_scroll(&mut off, "inner", None, Some(iy));
+            let _ = off.build();
+        });
+        with_spatial_nodes_enabled(true, || {
+            set_scroll(&mut on, "outer", None, Some(oy));
+            set_scroll(&mut on, "inner", None, Some(iy));
+            let _ = on.build();
+        });
+        assert_eq!(max_channel_diff(&render_cpu(&off, 160, 120), &render_cpu(&on, 160, 120)), 0, "oy={oy} iy={iy}");
+    }
+}
+
+#[test]
+fn sticky_top_unstuck_clamped_and_pushed_parity() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let section = col()
+            .size(140.0, 160.0)
+            .shrink_by(0.0)
+            .child(el().key("hdr").size(140.0, 24.0).shrink_by(0.0).fill(rgb(0.95, 0.85, 0.15)).sticky_top(0.0))
+            .children((0..6).map(|i| el().size(140.0, 22.0).shrink_by(0.0).fill(palette(i))));
+        col()
+            .key("vp")
+            .size(140.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(el().size(140.0, 20.0).shrink_by(0.0).fill(rgb(0.1, 0.1, 0.3)))
+            .child(section)
+            .child(el().size(140.0, 200.0).shrink_by(0.0).fill(rgb(0.1, 0.3, 0.1)))
+    }
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(view, (140.0, 100.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(view, (140.0, 100.0), 1.0));
+    assert_eq!(on.spatial_nodes().len(), 3);
+    for y in [0.0, 10.0, 40.0, 120.0, 166.0] {
+        with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "vp", None, Some(y)); let _ = off.build(); });
+        with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "vp", None, Some(y)); let _ = on.build(); });
+        assert_eq!(max_channel_diff(&render_cpu(&off, 140, 100), &render_cpu(&on, 140, 100)), 0, "y={y}");
+    }
+}
+
+#[test]
+fn clip_fade_edge_fade_and_clip_rounded_parity() {
+    fn fade_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(120.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .clip_fade(0.0, 20.0, 0.0, 20.0)
+            .children((0..12).map(|i| el().size(120.0, 24.0).shrink_by(0.0).fill(palette(i))))
+    }
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(fade_view, (120.0, 100.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(fade_view, (120.0, 100.0), 1.0));
+    assert_ne!(&on.spatial_nodes()[1].fade[..3], &[0, 0, 0]);
+    for y in [0.0, 32.0, 110.0] {
+        with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "vp", None, Some(y)); let _ = off.build(); });
+        with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "vp", None, Some(y)); let _ = on.build(); });
+        assert!(max_channel_diff(&render_cpu(&off, 120, 100), &render_cpu(&on, 120, 100)) <= 1, "fade y={y}");
+    }
+
+    fn edge_fade_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(120.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(20.0)
+            .children((0..10).map(|i| el().size(120.0, 24.0).shrink_by(0.0).fill(palette(i))))
+    }
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(edge_fade_view, (120.0, 100.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(edge_fade_view, (120.0, 100.0), 1.0));
+    for y in [0.0, 8.0, 30.0, 140.0] {
+        with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "vp", None, Some(y)); let _ = off.build(); });
+        with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "vp", None, Some(y)); let _ = on.build(); });
+        assert!(max_channel_diff(&render_cpu(&off, 120, 100), &render_cpu(&on, 120, 100)) <= 1, "edge y={y}");
+    }
+
+    fn round_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(120.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .clip_rounded(14.0)
+            .children((0..10).map(|i| el().size(120.0, 24.0).shrink_by(0.0).fill(palette(i))))
+    }
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(round_view, (120.0, 100.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(round_view, (120.0, 100.0), 1.0));
+    assert_ne!(on.spatial_nodes()[1].fade[3], 0);
+    for y in [0.0, 30.0] {
+        with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "vp", None, Some(y)); let _ = off.build(); });
+        with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "vp", None, Some(y)); let _ = on.build(); });
+        assert!(max_channel_diff(&render_cpu(&off, 120, 100), &render_cpu(&on, 120, 100)) <= 1, "round y={y}");
+    }
+}
+
+#[test]
+fn isolated_layer_and_overflow_spill_to_identity() {
+    fn layer_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(120.0, 80.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .size(100.0, 40.0)
+                    .shrink_by(0.0)
+                    .opacity(0.5)
+                    .child(el().size(80.0, 20.0).fill(rgb(0.9, 0.2, 0.2)))
+                    .child(el().size(80.0, 20.0).fill(rgb(0.2, 0.2, 0.9))),
+            )
+            .child(el().size(120.0, 120.0).shrink_by(0.0).fill(rgb(0.2, 0.7, 0.3)))
+    }
+    let off = with_spatial_nodes_enabled(false, || new_rt(layer_view, (120.0, 80.0), 1.0));
+    let on = with_spatial_nodes_enabled(true, || new_rt(layer_view, (120.0, 80.0), 1.0));
+    assert!(on.instances.iter().all(|i| i.spatial_id() == 0), "isolated layer must spill to sid=0");
+    assert_eq!(max_channel_diff(&render_cpu(&off, 120, 80), &render_cpu(&on, 120, 80)), 0);
+
+    fn blur_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(120.0, 80.0)
+            .scroll(ScrollSpec::default())
+            .child(el().size(60.0, 40.0).shrink_by(0.0).blur(4.0).fill(rgb(0.8, 0.4, 0.1)))
+            .child(el().size(120.0, 120.0).shrink_by(0.0).fill(rgb(0.2, 0.3, 0.5)))
+    }
+    let off_b = with_spatial_nodes_enabled(false, || new_rt(blur_view, (120.0, 80.0), 1.0));
+    let on_b = with_spatial_nodes_enabled(true, || new_rt(blur_view, (120.0, 80.0), 1.0));
+    assert!(on_b.instances.iter().all(|i| i.spatial_id() == 0));
+    assert_eq!(bytemuck::cast_slice::<_, u8>(&off_b.instances), bytemuck::cast_slice::<_, u8>(&on_b.instances));
+
+    fn many_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(260.0, 400.0).children((0..20).map(|r| {
+            row().size(260.0, 20.0).shrink_by(0.0).children((0..13).map(move |c| {
+                let idx = r * 13 + c;
+                col()
+                    .key(format!("s{idx}"))
+                    .size(20.0, 20.0)
+                    .shrink_by(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(el().size(20.0, 16.0).shrink_by(0.0).fill(palette(idx)))
+                    .child(el().size(20.0, 16.0).shrink_by(0.0).fill(palette(idx + 3)))
+            }))
+        }))
+    }
+    let mut off_m = with_spatial_nodes_enabled(false, || new_rt(many_view, (260.0, 400.0), 1.0));
+    let mut on_m = with_spatial_nodes_enabled(true, || new_rt(many_view, (260.0, 400.0), 1.0));
+    assert_eq!(on_m.spatial_nodes().len(), MAX_SPATIAL_NODES);
+    assert!(on_m.instances.iter().all(|i| usize::from(i.spatial_id()) < MAX_SPATIAL_NODES));
+    assert_eq!(max_channel_diff(&render_cpu(&off_m, 260, 400), &render_cpu(&on_m, 260, 400)), 0);
+
+    // Scrolling both a tracked slot (#0) and a spilled overflow slot (#259) preserves parity.
+    for key in ["s0", "s259"] {
+        set_scroll(&mut off_m, key, None, Some(10.0));
+        set_scroll(&mut on_m, key, None, Some(10.0));
+    }
+    with_spatial_nodes_enabled(false, || { let _ = off_m.build(); });
+    with_spatial_nodes_enabled(true, || { let _ = on_m.build(); });
+    assert_eq!(max_channel_diff(&render_cpu(&off_m, 260, 400), &render_cpu(&on_m, 260, 400)), 0);
+}
+
+#[test]
+fn fractional_and_hidpi_scale_parity() {
+    for (scale, w, h) in [(1.25_f32, 200_u32, 125_u32), (2.0_f32, 320_u32, 200_u32)] {
+        let mut off = with_spatial_nodes_enabled(false, || new_rt(vertical_rows_view, (160.0, 100.0), scale));
+        let mut on = with_spatial_nodes_enabled(true, || new_rt(vertical_rows_view, (160.0, 100.0), scale));
+        for y in [0.0, 10.0, 20.0, 44.0] {
+            with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "vp", None, Some(y)); let _ = off.build(); });
+            with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "vp", None, Some(y)); let _ = on.build(); });
+            assert!(max_channel_diff(&render_cpu(&off, w, h), &render_cpu(&on, w, h)) <= 1, "scale={scale} y={y}");
+        }
+    }
+}

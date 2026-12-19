@@ -476,6 +476,7 @@ impl PaintStateReclipRestExt for PaintState {
         self.icon_aprons = Vec::new();
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { self.pixel_probes = None; }
+        self.spatial.release_hidden();
         self.sync_paint_gauge(0, 0);
     }
 }
@@ -618,6 +619,7 @@ impl PaintStateReclipRestExt for PaintState {
     if let Some(fast) = ps.fast_mut() {
         fast.rest(idle_rest, tree);
     }
+    ps.spatial.rest(idle_rest);
     if let Some(keep) = ps.keep.get_mut() {
         let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames, ps.inh_mods.len());
         keep.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, live_side, idle_rest);
