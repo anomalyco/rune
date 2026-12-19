@@ -93,13 +93,13 @@ pub struct Tx {
     #[doc(hidden)] pub input_cause: Option<InputCause>,
     #[doc(hidden)] pub physical_key: Option<crate::PhysicalKeyCode>,
     #[doc(hidden)] pub key_base: Option<char>,
-    #[doc(hidden)] pub focused: Option<Box<str>>,
+    #[doc(hidden)] pub focused: Option<Rc<str>>,
     /// `Tx::text_focused`.
     #[doc(hidden)] pub text_focused: bool,
     /// Full tree path of the focused element, for [`Tx::focused_path`] and [`Tx::focus_within`].
-    #[doc(hidden)] pub focused_path: Option<Box<str>>,
+    #[doc(hidden)] pub focused_path: Option<Rc<str>>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
-    #[doc(hidden)] pub focused_link: Option<Box<str>>,
+    #[doc(hidden)] pub focused_link: Option<Rc<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     #[doc(hidden)] pub hover: Option<Rc<HoverSnapshot>>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).

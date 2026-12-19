@@ -200,11 +200,11 @@ impl RuntimeCore {
             FrameStage::Input,
         );
         let ended: Vec<_> = self.pointer.drag_ends.borrow_mut().drain(..).collect();
-        let queue = order_drag_ends(
-            std::mem::take(&mut self.frame.queue),
-            ended,
-            &mut self.pointer.drags_open,
-        );
+        let queue = if self.frame.queue.is_empty() && ended.is_empty() {
+            ActionQueue::default()
+        } else {
+            order_drag_ends(self.take_action_queue(), ended, &mut self.pointer.drags_open)
+        };
         let mut queue = self.hold_files(queue, ran || self.commit.dirty || self.scroll_tell_pending());
         // Something besides a checked live-only event wants this frame's commit, so a change
         // it makes isn't the live-only handler's.
@@ -702,6 +702,77 @@ impl RuntimeCore {
         self.pointer.hover_hold_frame_ends();
         self.animating
     }
+
+    /// Detaches `self.frame.queue` for draining while leaving it empty and swapping in any
+    /// recycled backing buffer so steady frames reuse `ActionQueue` capacity.
+    #[inline]
+    #[doc(hidden)] pub fn take_action_queue(&mut self) -> ActionQueue {
+        if self.frame.queue.is_empty() {
+            return ActionQueue::default();
+        }
+        let spare = ACTION_QUEUE_SPARE.try_with(std::cell::Cell::take).unwrap_or_default();
+        std::mem::replace(&mut self.frame.queue, ActionQueue::from_empty_vec(spare))
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn recycle_action_queue(&mut self, queue: ActionQueue) {
+        if queue.capacity() > 0 {
+            self.recycle_action_vec(queue.into_vec());
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn recycle_action_deque(&mut self, mut deque: std::collections::VecDeque<Queued>) {
+        deque.clear();
+        if deque.capacity() > 0 {
+            self.recycle_action_vec(Vec::from(deque));
+        }
+    }
+
+    fn recycle_action_vec(&mut self, mut buf: Vec<Queued>) {
+        buf.clear();
+        if buf.capacity() == 0 {
+            return;
+        }
+        if buf.capacity() > ACTION_QUEUE_MAX_RETAINED {
+            buf.shrink_to(ACTION_QUEUE_MAX_RETAINED);
+        }
+        if self.frame.queue.is_empty() && self.frame.queue.capacity() < buf.capacity() {
+            buf = std::mem::replace(&mut self.frame.queue, ActionQueue::from_empty_vec(buf)).into_vec();
+        }
+        if buf.capacity() == 0 {
+            return;
+        }
+        if let Ok(false) = ACTION_QUEUE_HOOKS_REGISTERED.try_with(|c| c.replace(true)) {
+            crate::runtime::rest::register_thread_rest_hook(clear_action_queue_spare);
+            crate::runtime::rest::register_thread_trim_hook(trim_action_queue_spare);
+        }
+        ACTION_QUEUE_SPARE.try_with(|cell| {
+            let prev = cell.take();
+            cell.set(if buf.capacity() > prev.capacity() { buf } else { prev });
+        }).ok();
+    }
+}
+
+const ACTION_QUEUE_MAX_RETAINED: usize = 64;
+
+thread_local! {
+    static ACTION_QUEUE_SPARE: std::cell::Cell<Vec<Queued>> = const { std::cell::Cell::new(Vec::new()) };
+    static ACTION_QUEUE_HOOKS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn clear_action_queue_spare() {
+    ACTION_QUEUE_SPARE.try_with(|c| c.set(Vec::new())).ok();
+}
+
+fn trim_action_queue_spare() {
+    ACTION_QUEUE_SPARE.try_with(|c| {
+        let mut buf = c.take();
+        if buf.capacity() > ACTION_QUEUE_MAX_RETAINED {
+            buf.shrink_to(ACTION_QUEUE_MAX_RETAINED);
+        }
+        c.set(buf);
+    }).ok();
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
