@@ -1,0 +1,1 @@
+- **Test fix for web mirror and preedit unit tests.** Use `Runtime::update` before `Runtime::frame` when mutating test state and assert `web_edit_context` before `frame_snapshot` (with `web_context` after) in `runtime_tests.rs` and `runtime_mirror_tests.rs`.
