@@ -1,6 +1,6 @@
 //! Streaming C^2 jerk-limited climb parameters (`pace`), `Pace` state, and `GrowTrack::climb`.
 
-use super::{GrowTrack, Spring, StreamEdge, cadence::Cadence, caps, pace};
+use super::{FoldGlide, GrowTrack, Lift, Motion, Spring, Stage, StreamEdge, cadence::Cadence, caps, pace};
 
 /// 1st-pole arrival-rate time constant (s); unit DC gain into `raw_rate`.
 pub const TAU_RATE: f32 = 0.50;
@@ -84,6 +84,204 @@ impl GrowTrack {
     #[inline]
     pub fn arrival_rates(&self) -> (f32, f32) {
         (self.raw_rate, self.rate)
+    }
+
+    pub(super) fn reset_pace(&mut self) {
+        self.pace = Pace::Rest;
+        self.rate = 0.0;
+        self.raw_rate = 0.0;
+        self.a = 0.0;
+        self.rest_age = 0.0;
+        self.rested_at = None;
+    }
+
+    pub(super) fn begin_pace(&mut self) {
+        // `paced |= streaming`: a row already off its stream climbs again from where it was.
+        match &mut self.pace {
+            Pace::Rest => {
+                let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
+                self.pace = Pace::Climbing {
+                    ended: 0.0,
+                    restart,
+                    active: 0.0,
+                    quiet: 0.0,
+                    superseded: false,
+                    cadence: Cadence::Off,
+                };
+            }
+            Pace::Climbing { superseded, .. } => *superseded = false,
+        }
+    }
+
+    pub(super) fn is_deferred_stage(&self) -> bool {
+        self.streaming && self.stage.is_set() && matches!(self.motion, Motion::Fold { shut: false, .. })
+    }
+
+    pub(super) fn activate_deferred_stream(&mut self) {
+        self.begin_pace();
+        self.motion = Motion::Spring;
+    }
+
+    /// The same row kind, restarted at `h` with nothing else carried over.
+    #[doc(hidden)]
+    pub fn restarted(&self, h: f32) -> GrowTrack {
+        GrowTrack {
+            streaming: self.streaming,
+            whole: self.whole,
+            motion: if self.streaming {
+                Motion::Spring
+            } else {
+                match self.motion {
+                    Motion::Fold { spring, feather, limit, .. } => Motion::Fold { spring, feather, limit, shut: false },
+                    other => other,
+                }
+            },
+            ..GrowTrack::settled(h)
+        }
+    }
+
+    /// Lands an active staged stop once it reaches `stage_eps`: the remainder past the stop lands
+    /// at once, any lifted contents transfer to `restore`, and a deferred stream activates.
+    pub(super) fn land_stage(&mut self, target64: f64) {
+        self.restore += self.lift();
+        self.lift = Lift::None;
+        self.lift_cap = None;
+        self.set_exact_h(target64);
+        self.v = 0.0;
+        self.a = 0.0;
+        self.rest_age = 0.0;
+        self.stage = Stage::Free;
+        self.stage_lift_start = None;
+        if self.streaming && matches!(self.motion, Motion::Fold { .. }) {
+            self.mask = 0.0;
+            self.activate_deferred_stream();
+        }
+    }
+
+    /// Snaps a settled track onto `target64`, transferring any remaining staged lift to `restore`,
+    /// activating a deferred stream, or clearing `Pace::Climbing` once off the stream.
+    pub(super) fn finish_at_rest(&mut self, target64: f64) {
+        let landed_stage = self.stage.is_set();
+        if landed_stage {
+            self.restore += self.lift();
+            self.lift = Lift::None;
+            self.lift_cap = None;
+            self.stage = Stage::Free;
+            self.stage_lift_start = None;
+        }
+        self.set_exact_h(target64);
+        self.v = 0.0;
+        self.a = 0.0;
+        // A glide that shut keeps its contents lifted until what it folded away has left.
+        if !self.shut() {
+            self.lift = Lift::None;
+            self.lift_cap = None;
+        }
+        if landed_stage && self.streaming && matches!(self.motion, Motion::Fold { .. }) {
+            self.activate_deferred_stream();
+        } else if !self.streaming {
+            self.reset_pace();
+        }
+    }
+
+    /// Leaves a staged stop (`StopAt`/`RideTo`) for [`Stage::Free`] without having landed at
+    /// `target`, re-interpolating any [`Lift::Easing`] that does not converge to `0.0` at
+    /// `target` so positive-slope `RideTo` lifts never extrapolate past their stop.
+    pub(crate) fn set_stage_free(&mut self) {
+        if !self.stage.is_set() {
+            return;
+        }
+        self.stage = Stage::Free;
+        self.stage_lift_start = None;
+        if let Lift::Easing { a, b } = self.lift {
+            let at_target = a + b * self.target;
+            if !at_target.is_finite() || at_target.abs() > 1e-4 {
+                let lift = self.lift();
+                let d = self.target - self.h;
+                let next = (lift > 1e-4 && d.abs() >= 1e-4)
+                    .then(|| Lift::Easing { a: lift * self.target / d, b: -lift / d })
+                    .filter(|l| matches!(l, Lift::Easing { a, b } if a.is_finite() && b.is_finite()));
+                self.lift = next.unwrap_or(Lift::None);
+                self.lift_cap = (next.is_some() && d < 0.0).then_some(lift);
+            }
+        }
+    }
+
+    /// Keeps an opening fold's active [`Stage`] intact when a deferred-streaming row retargets
+    /// without crossing below its stop, re-aiming any [`Lift::Easing`] so `lift(aim)` matches the
+    /// new remainder `target - aim` continuously from `self.h` while keeping any explicit
+    /// `stage_lift_start` unlifted prefix (`lift == 0` for `h <= stage_lift_start`).
+    pub(super) fn retarget_deferred_stage(&mut self, target: f32, lift: f32) -> bool {
+        let Some(aim) = self.stop_at() else {
+            return false;
+        };
+        if target < aim || self.h > aim {
+            return false;
+        }
+        let lift_anchor = if let Some(base_start) = self.stage_lift_start {
+            Some(if self.h < base_start && lift <= 1.0 / 64.0 {
+                (base_start.min(aim), 0.0)
+            } else {
+                (self.h, lift)
+            })
+        } else if matches!(self.lift, Lift::Easing { .. }) {
+            Some((self.h, lift))
+        } else {
+            None
+        };
+        let next_lift = if let Some((lift_start, start_lift)) = lift_anchor {
+            let end = (target - aim).max(0.0);
+            let lift_d = aim - lift_start;
+            if end <= 1e-4 && start_lift <= 1e-4 {
+                Some(Lift::None)
+            } else if lift_d > 1e-4 {
+                let next_b = (end - start_lift) / lift_d;
+                Some(Lift::Easing { a: start_lift - next_b * lift_start, b: next_b })
+            } else if (end - start_lift).abs() <= 1e-4 {
+                Some(Lift::Easing { a: end, b: 0.0 })
+            } else {
+                // Zero-length ramp (e.g. an opening that fit entirely inside `spare`, so
+                // `lift_start == aim`, or `h == aim`): release the stage before mutating `target`
+                // so `retarget` activates streaming without jumping `lift` from `start_lift` to `end`.
+                return false;
+            }
+        } else {
+            None
+        };
+        self.target = target;
+        if let Some(lift_expr) = next_lift {
+            self.lift = lift_expr;
+            self.lift_cap = None;
+        }
+        true
+    }
+
+    /// The row's `El::streaming`, `El::arrives_whole` and `El::fold_glide` (which streaming
+    /// overrides once any active opening fold stage lands) with the height at which its bottom
+    /// leaves the window.
+    #[doc(hidden)]
+    pub fn set_kind(&mut self, streaming: bool, whole: bool, glide: Option<(FoldGlide, f32)>) {
+        self.streaming = streaming;
+        self.whole = whole;
+        // Let an active opening fold stage land before switching to `Pace::Climbing` so its
+        // positive-slope `Lift::Easing` never extrapolates past its stop.
+        if !self.paced() && self.is_deferred_stage() {
+            return;
+        }
+        if streaming {
+            self.begin_pace();
+        }
+        let glide = glide.filter(|_| !streaming);
+        let shut = self.shut();
+        self.motion = match glide {
+            Some((g, limit)) => Motion::Fold { spring: g.spring, feather: g.feather, limit, shut },
+            None => {
+                // A glide's stop at the window's edge goes with it: the row it hands over to
+                // carries on from where it is, rather than landing the rest at once.
+                self.set_stage_free();
+                Motion::Spring
+            }
+        };
     }
 
     pub(super) fn decay_rest_step(&mut self, dt: f32) {
