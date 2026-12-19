@@ -442,6 +442,26 @@ fn push_sentinel_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: 
     writeln!(out, "pub(crate) const {name}: &str = \"{b3}\";").unwrap();
 }
 
+const INLINE_FX_WGSL: [(&str, &str, &str, &str); 10] = [
+    ("BACKDROP_FILTER_COMPOSITE", "src/backdrop_blur/filter.rs", "FILTER_COMPOSITE_WGSL", "Backdrop filter composite shader body (`backdrop_blur/filter.rs`), pre-minified for `wasm32`."),
+    ("AFFINE", "src/layers/affine.rs", "WGSL", "Affine layer composite shader body (`layers/affine.rs`), pre-minified for `wasm32`."),
+    ("LAYER_MASK", "src/layers/mask.rs", "WGSL", "Linear-mask layer composite shader body (`layers/mask.rs`), pre-minified for `wasm32`."),
+    ("SCROLL_FADE_BLUR_PROGRESSIVE_GAUSSIAN", "src/layers/scroll_fade_blur/wgsl.rs", "PROGRESSIVE_GAUSSIAN_WGSL", "Shared progressive Gaussian helper (`layers/scroll_fade_blur/wgsl.rs`), pre-minified for `wasm32`."),
+    ("SCROLL_FADE_BLUR_PASS1_BODY", "src/layers/scroll_fade_blur/wgsl.rs", "BLUR_PASS_BODY_WGSL", "Scroll-fade blur pass 1 body (`layers/scroll_fade_blur/wgsl.rs`), pre-minified for `wasm32`."),
+    ("SCROLL_FADE_BLUR_COMPOSITE_BODY", "src/layers/scroll_fade_blur/wgsl.rs", "COMPOSITE_BODY_WGSL", "Scroll-fade blur composite body (`layers/scroll_fade_blur/wgsl.rs`), pre-minified for `wasm32`."),
+    ("DROP_SHADOW_ALPHA_BLUR", "src/layers/drop_shadow/wgsl.rs", "ALPHA_BLUR_WGSL", "Drop-shadow alpha blur shader (`layers/drop_shadow/wgsl.rs`), pre-minified for `wasm32`."),
+    ("DROP_SHADOW_COMPOSITE", "src/layers/drop_shadow/wgsl.rs", "COMPOSITE_WGSL", "Drop-shadow composite shader body (`layers/drop_shadow/wgsl.rs`), pre-minified for `wasm32`."),
+    ("CUTOUT", "src/layers/cutout/wgsl.rs", "WGSL", "Inline cutout leaf shader body (`layers/cutout/wgsl.rs`), pre-minified for `wasm32`."),
+    ("MOTION_BLUR", "src/layers/motion_blur/wgsl.rs", "WGSL", "Motion-blur layer composite shader body (`layers/motion_blur/wgsl.rs`), pre-minified for `wasm32`."),
+];
+
+fn push_wasm_only_wgsl(out: &mut String, doc: &str, name: &str, src: &str) {
+    let min = wgsl_minify::minify(src);
+    writeln!(out, "/// {doc}").unwrap();
+    writeln!(out, "#[cfg(target_arch = \"wasm32\")]").unwrap();
+    writeln!(out, "pub(crate) const {name}: &str = {min:?};").unwrap();
+}
+
 fn append_wgsl_digest_checks(out: &mut String, entries: &[(&str, &str)]) {
     for &(file, src) in entries {
         let digest = rune_render_core::uber_wgsl::fnv1a_64_lf(src.as_bytes());
@@ -497,6 +517,11 @@ fn render_fx_wgsl_gen(core_root: &Path, fx_root: &Path) -> String {
     push_sentinel_wgsl(&mut fx, "Batched blur atlas pass shader (`blur_atlas.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BLUR_ATLAS", "blur_atlas.wgsl", &fx_wgsl.blur_atlas, &b3(&fx_wgsl.blur_atlas));
     push_sentinel_wgsl(&mut fx, "Batched blur atlas composite shader (`blur_atlas_composite.wgsl`, or pre-hashed sentinel on lean native).", "BLUR_ATLAS_COMPOSITE", "blur_atlas_composite.wgsl", &fx_wgsl.blur_atlas_composite, &b3(&format!("{clip}\n{}", fx_wgsl.blur_atlas_composite)));
     push_sentinel_wgsl(&mut fx, "Backdrop blur shader (`backdrop_blur.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BACKDROP_BLUR", "backdrop_blur.wgsl", &fx_wgsl.backdrop_blur, &b3(&fx_wgsl.backdrop_blur));
+    for (gen_name, rel_path, src_const, doc) in INLINE_FX_WGSL {
+        let rs_src = read_lf_rel(fx_root, rel_path, &mut noop);
+        let raw = precompiled_check::extract_const(&rs_src, src_const);
+        push_wasm_only_wgsl(&mut fx, doc, gen_name, raw);
+    }
     fx.push_str(&fx_dxbc_decls);
     append_wgsl_digest_checks(&mut fx, &[
         ("layer_blur.wgsl", fx_wgsl.layer_blur.as_str()),
@@ -584,6 +609,81 @@ fn fx_wgsl_sources_have_lf_endings_and_match_embedded() {
         assert_eq!(embedded, normalized, "embedded {name} drifted from LF source");
         assert_eq!(crate::fx_wgsl::SHADER_SOURCES[idx], embedded, "fx_wgsl::SHADER_SOURCES[{idx}] must match {name}");
     }
+}
+
+#[test]
+fn inline_fx_wgsl_matches_minified_wasm_entries() {
+    let fx_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let checked_in = include_str!("fx_wgsl_gen.rs.inc").replace("\r\n", "\n");
+    let mut noop = |_: &str| {};
+    for (gen_name, rel_path, src_const, doc) in INLINE_FX_WGSL {
+        let rs_src = read_lf_rel(fx_root, rel_path, &mut noop);
+        let raw = precompiled_check::extract_const(&rs_src, src_const);
+        let min = wgsl_minify::minify(raw);
+        assert!(!min.is_empty(), "{gen_name} minified WGSL must not be empty");
+        assert!(
+            min.len() < raw.len(),
+            "{gen_name} minified WGSL ({}) must shrink raw ({})",
+            min.len(),
+            raw.len()
+        );
+        assert!(!min.contains("//"), "{gen_name} minified WGSL retained line comment");
+        assert!(!min.contains("/*") && !min.contains("*/"), "{gen_name} minified WGSL retained block comment");
+        let expected_decl = format!(
+            "/// {doc}\n#[cfg(target_arch = \"wasm32\")]\npub(crate) const {gen_name}: &str = {min:?};\n"
+        );
+        assert!(
+            checked_in.contains(&expected_decl),
+            "fx_wgsl_gen.rs.inc missing exact wasm32 minified entry for {gen_name}"
+        );
+    }
+
+    let extract = |rel_path: &str, src_const: &str| {
+        let rs_src = read_lf_rel(fx_root, rel_path, &mut |_: &str| {});
+        precompiled_check::extract_const(&rs_src, src_const).to_owned()
+    };
+    assert_eq!(crate::backdrop_blur::filter::FILTER_COMPOSITE_WGSL, extract("src/backdrop_blur/filter.rs", "FILTER_COMPOSITE_WGSL"));
+    assert_eq!(crate::layers::affine::WGSL, extract("src/layers/affine.rs", "WGSL"));
+    assert_eq!(crate::layers::mask::WGSL, extract("src/layers/mask.rs", "WGSL"));
+    assert_eq!(crate::layers::drop_shadow::ALPHA_BLUR_WGSL, extract("src/layers/drop_shadow/wgsl.rs", "ALPHA_BLUR_WGSL"));
+    assert_eq!(crate::layers::drop_shadow::COMPOSITE_WGSL, extract("src/layers/drop_shadow/wgsl.rs", "COMPOSITE_WGSL"));
+    assert_eq!(crate::layers::motion_blur::WGSL, extract("src/layers/motion_blur/wgsl.rs", "WGSL"));
+    assert!(
+        crate::layers::cutout::source().ends_with(&format!("\n{}", extract("src/layers/cutout/wgsl.rs", "WGSL"))),
+        "cutout::source() must embed native WGSL body"
+    );
+    let sfb_gauss = extract("src/layers/scroll_fade_blur/wgsl.rs", "PROGRESSIVE_GAUSSIAN_WGSL");
+    let sfb_pass1 = extract("src/layers/scroll_fade_blur/wgsl.rs", "BLUR_PASS_BODY_WGSL");
+    let sfb_comp = extract("src/layers/scroll_fade_blur/wgsl.rs", "COMPOSITE_BODY_WGSL");
+    assert_eq!(crate::layers::scroll_fade_blur::pass1_source(), format!("{sfb_pass1}\n{sfb_gauss}"));
+    assert!(
+        crate::layers::scroll_fade_blur::composite_source().ends_with(&format!("\n{sfb_comp}\n{sfb_gauss}")),
+        "scroll_fade_blur::composite_source() must embed native WGSL body"
+    );
+}
+
+#[test]
+fn wgsl_minifier_preserves_comments_operators_and_token_boundaries() {
+    assert_eq!(
+        wgsl_minify::minify("let/* outer /* inner */ still */x: f32 = 1.0;"),
+        "let x: f32 = 1.0;"
+    );
+    assert_eq!(
+        wgsl_minify::minify("/* line 1\n// not line\n/* nested */\nline 2 */\n\nfn foo() {}\n"),
+        "fn foo() {}"
+    );
+    assert_eq!(
+        wgsl_minify::minify("fn/* c */main() { // trailing /* not a block\n    let a = 1; // keep next\n}"),
+        "fn main() {\nlet a = 1;\n}"
+    );
+    assert_eq!(
+        wgsl_minify::minify("    let y = a + +b;\n    @group(0) @binding(0) var<uniform> u: Globals;\n    let z = (a << 1u) | (b >> 2u);\n"),
+        "let y = a + +b;\n@group(0) @binding(0) var<uniform> u: Globals;\nlet z = (a << 1u) | (b >> 2u);"
+    );
+    assert_eq!(
+        wgsl_minify::minify("    fn   fs_main(\tx: f32)  ->  f32  {  return/*gap*/x;  }"),
+        "fn fs_main( x: f32) -> f32 { return x; }"
+    );
 }
 
 #[test]

@@ -23,6 +23,7 @@ use super::*;
 ///   skew, `transform_matrix`, and perspective on exact f32 4-tap sampling)
 /// - `params.x == 1.0` marks `Blend::PlusLighter` source clamping before bilinear filtering
 /// - `radii` carries an optional `El::cutout_circle` hole `[cx, cy, r_in, r_out]`
+#[cfg(not(target_arch = "wasm32"))]
 pub const WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -146,6 +147,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * affine_hole_alpha(screen, i.radii);
 }
 "#;
+/// Affine layer composite shader body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const WGSL: &str = crate::fx_wgsl::AFFINE;
 
 /// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for affine layer composites.
 pub fn source() -> String {

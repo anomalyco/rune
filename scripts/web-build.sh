@@ -2,7 +2,7 @@
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli] [--size] [--split] [--keep-chunks N] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli] [--size] [--build-std] [--split] [--keep-chunks N] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
 print_help() {
     cat <<EOF
 $usage
@@ -17,7 +17,13 @@ Options:
   --opt-by brotli        Trial wasm-opt -Oz/-Os/-O3 and raw bytes per .wasm artifact
                          and keep the smallest brotli-compressed output
   --size                 Size-optimized release preset: opt-level=z, fat LTO,
-                         codegen-units=1, panic=abort, plus wasm-opt -Oz when available
+                         codegen-units=1, panic=abort, plus wasm-opt -Oz and per-file
+                         esbuild JS minification when available on PATH
+  --build-std            Opt-in nightly build: rebuild std from source with
+                         -Z build-std=std,panic_abort,
+                         -Z build-std-features=optimize_for_size,
+                         -Z unstable-options -C panic=immediate-abort, and
+                         -Z location-detail=none (requires nightly rustc + rust-src)
   --split                Release-only code-split build: --size preset + relocs, rune split,
                          main-only wasm-bindgen, shared chunk-loader.js, and split-manifest.json
   --keep-chunks N        Keep up to N previous split builds' content-addressed chunks on disk
@@ -52,6 +58,7 @@ opt_level=
 opt_level_explicit=false
 opt_by=
 size=false
+build_std=false
 split=false
 keep_chunks=0
 size_report=false
@@ -78,6 +85,7 @@ while (($#)); do
         --opt-by) opt_by=${2:?--opt-by needs a metric (brotli)}; shift 2 ;;
         --opt-by=*) opt_by=${1#--opt-by=}; shift ;;
         --size) size=true; shift ;;
+        --build-std) build_std=true; shift ;;
         --split) split=true; shift ;;
         --keep-chunks) keep_chunks=${2:?--keep-chunks needs a non-negative integer}; shift 2 ;;
         --keep-chunks=*) keep_chunks=${1#--keep-chunks=}; shift ;;
@@ -121,6 +129,10 @@ if $split && $dev; then
     echo "--split is release-only and cannot be combined with --dev" >&2
     exit 2
 fi
+if $build_std && $dev; then
+    echo "--build-std is release-only and cannot be combined with --dev" >&2
+    exit 2
+fi
 # Build with the toolchain's own cargo rather than a `cargo` wrapper on PATH, which may run
 # the build on another machine and leave no wasm here. Set CARGO to choose a cargo binary.
 cargo=${CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}
@@ -128,6 +140,40 @@ cargo=${CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}
 # rustc it runs too: build scripts compile outside the repo, where rust-toolchain.toml can't reach.
 if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>/dev/null); then
     export RUSTUP_TOOLCHAIN=${toolchain%% *}
+fi
+build_std_cargo_args=()
+build_std_rustflags=""
+if $build_std; then
+    rustc_bin=${RUSTC:-}
+    if [[ -z $rustc_bin ]]; then
+        cargo_dir=$(dirname -- "$cargo")
+        if [[ -x "$cargo_dir/rustc" ]]; then
+            rustc_bin="$cargo_dir/rustc"
+        else
+            rustc_bin=$(rustup which rustc 2>/dev/null || command -v rustc || true)
+        fi
+    fi
+    if [[ -z $rustc_bin ]]; then
+        echo "error: --build-std requires a nightly rustc (rustc not found on PATH)" >&2
+        exit 2
+    fi
+    rustc_release=$("$rustc_bin" -vV 2>/dev/null | sed -n 's/^release: //p' | tr -d '\r' || true)
+    case "$rustc_release" in
+        *-nightly*) ;;
+        *)
+            echo "error: --build-std requires a nightly rustc (active: ${rustc_release:-unknown}); run with RUSTUP_TOOLCHAIN=nightly or rustup run nightly" >&2
+            exit 2
+            ;;
+    esac
+    rustc_sysroot=$("$rustc_bin" --print sysroot 2>/dev/null | tr -d '\r' || true)
+    if [[ -z $rustc_sysroot || ! -f "$rustc_sysroot/lib/rustlib/src/rust/library/std/Cargo.toml" ]]; then
+        echo "error: --build-std requires the rust-src component (not found under ${rustc_sysroot:-<unknown-sysroot>}/lib/rustlib/src/rust); install it with: rustup component add rust-src --toolchain nightly" >&2
+        exit 2
+    fi
+    # Current nightly rejects `-Z build-std-features=panic_immediate_abort` in
+    # `core/src/panicking.rs`; immediate-abort is selected via `-C panic=immediate-abort`.
+    build_std_cargo_args+=(-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size)
+    build_std_rustflags="-Z unstable-options -C panic=immediate-abort -Z location-detail=none"
 fi
 meta=$("$cargo" metadata --format-version 1 --no-deps)
 selection=$(python3 -c '
@@ -731,6 +777,31 @@ optimize_wasm_file() {
             "$wasm_path" -o "${wasm_path}.opt.wasm" || return 1
         mv "${wasm_path}.opt.wasm" "$wasm_path" || return 1
     fi
+}
+
+# Minifies wasm-bindgen's emitted JS entry module and standalone ESM snippets per file
+# (without bundling) so `./snippets/<hash>/` imports stay intact. Runs before
+# `content_address_snippets` so snippet directory hashes reflect the minified bytes.
+# Symlinks are skipped here so `content_address_snippets` rejects them fail-closed.
+minify_bindgen_js() {
+    local bindgen_dir=$1 out_name=$2
+    local -a files=()
+    local entry="$bindgen_dir/${out_name}.js"
+    if [[ -f $entry && ! -L $entry ]]; then
+        files+=("$entry")
+    fi
+    if [[ -d "$bindgen_dir/snippets" && ! -L "$bindgen_dir/snippets" ]]; then
+        local snip_file
+        while IFS= read -r -d '' snip_file; do
+            files+=("$snip_file")
+        done < <(find "$bindgen_dir/snippets" -type f \( -name '*.js' -o -name '*.mjs' \) -print0)
+    fi
+    local f tmp
+    for f in ${files[@]+"${files[@]}"}; do
+        tmp="${f}.min.js"
+        esbuild "$f" --minify --loader=js --outfile="$tmp" || { rm -f "$tmp"; return 1; }
+        mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    done
 }
 
 run_rune_split() {
@@ -1527,17 +1598,24 @@ PY
 }
 
 build_wasm_variant() {
-    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4
-    shift 4
+    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4 run_esbuild=$5
+    shift 5
     local extra=()
     if (($#)); then
         extra=("$@")
     fi
+    local -a cargo_env=()
     if [[ $out_name == app-webgl && -n $webgl_lto ]]; then
-        CARGO_PROFILE_RELEASE_LTO="$webgl_lto" \
-            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+        cargo_env+=(CARGO_PROFILE_RELEASE_LTO="$webgl_lto")
+    fi
+    if [[ -n $build_std_rustflags ]]; then
+        cargo_env+=(RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$build_std_rustflags")
+    fi
+    if ((${#cargo_env[@]})); then
+        env "${cargo_env[@]}" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
     else
-        "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+        "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
     fi
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
@@ -1557,6 +1635,9 @@ build_wasm_variant() {
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$artifact" || { rm -rf "$bindgen_dir"; return 1; }
     patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir"; return 1; }
+    if $run_esbuild; then
+        minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir"; return 1; }
+    fi
     content_address_snippets "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir"; return 1; }
     if [[ -d "$bindgen_dir/snippets" ]]; then
         local snip snip_name
@@ -1685,8 +1766,8 @@ PY
 }
 
 build_split_wasm() {
-    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4
-    shift 4
+    local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4 run_esbuild=$5
+    shift 5
     local extra=()
     if (($#)); then
         extra=("$@")
@@ -1696,16 +1777,20 @@ build_split_wasm() {
         manifest_name="split-manifest-webgl.json"
         chunk_tag="webgl"
     fi
-    # Scope wasm-split RUSTFLAGS strictly to the wasm32 target build so host invocations
-    # like `cargo run -p rune-cli -- split` never inherit wasm-ld flags.
+    # Scope wasm-split (and optional --build-std) RUSTFLAGS strictly to the wasm32 target build
+    # so host invocations like `cargo run -p rune-cli -- split` never inherit wasm-ld or nightly flags.
+    local split_rustflags="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments"
+    if [[ -n $build_std_rustflags ]]; then
+        split_rustflags="$split_rustflags $build_std_rustflags"
+    fi
     if [[ $out_name == app-webgl ]]; then
         local gl_lto=${webgl_lto:-thin}
         CARGO_PROFILE_RELEASE_LTO="$gl_lto" \
-            RUSTFLAGS="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments" \
-            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+            RUSTFLAGS="$split_rustflags" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
     else
-        RUSTFLAGS="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments" \
-            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
+        RUSTFLAGS="$split_rustflags" \
+            "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${build_std_cargo_args[@]+"${build_std_cargo_args[@]}"} ${features[@]+"${features[@]}"} ${extra[@]+"${extra[@]}"} "${args[@]}" || return 1
     fi
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
@@ -1771,6 +1856,9 @@ PY
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    if $run_esbuild; then
+        minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    fi
     content_address_snippets "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     if [[ -d "$bindgen_dir/snippets" ]]; then
         local snip snip_name
@@ -2732,15 +2820,23 @@ build_once() {
             echo "note: wasm-opt not found; skipping -Oz pass (install binaryen for smaller output)" >&2
         fi
     fi
+    local run_esbuild=false
+    if $size || $split; then
+        if command -v esbuild >/dev/null 2>&1; then
+            run_esbuild=true
+        else
+            echo "note: esbuild not found; skipping JS minification (install esbuild for smaller output)" >&2
+        fi
+    fi
     local report_named=""
     local build_wasm_features="$DEFAULT_WASM_FEATURES_JSON"
     if $size_report && ! ($dev || $names); then
         report_named="$out/.wasm-size-report.named.wasm"
     fi
     if $split; then
-        build_split_wasm app "$next" "$run_wasm_opt" "$report_named" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        build_split_wasm app "$next" "$run_wasm_opt" "$report_named" "$run_esbuild" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     else
-        build_wasm_variant app "$next" "$run_wasm_opt" "$report_named" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        build_wasm_variant app "$next" "$run_wasm_opt" "$report_named" "$run_esbuild" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
     copy_inter_faces "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     copy_math_assets "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
@@ -2750,10 +2846,10 @@ build_once() {
     copy_i18n_blobs "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $dual_gpu; then
         if $split; then
-            build_split_wasm app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+            build_split_wasm app-webgl "$next" "$run_wasm_opt" "" "$run_esbuild" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
             verify_dual_split_manifests "$next/split-manifest.json" "$next/split-manifest-webgl.json" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         else
-            build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+            build_wasm_variant app-webgl "$next" "$run_wasm_opt" "" "$run_esbuild" --features "$resolved_webgl_feature" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         fi
         copy_i18n_blobs "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi

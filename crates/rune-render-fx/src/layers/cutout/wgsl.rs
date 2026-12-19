@@ -10,6 +10,7 @@
 /// Shares group 0 (`Renderer::bind_layout`, bound via `Renderer::bind_group` / `Renderer::images`
 /// or enclosing `Target::base` / `Target::images`) and vertex buffer 0 (`Instance`, 128 bytes)
 /// with the uber shader; group 1 binding 0 holds the dynamic-offset `InlineCutoutUniforms` block.
+#[cfg(not(target_arch = "wasm32"))]
 pub const WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -288,3 +289,6 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return source;
 }
 "#;
+/// Inline cutout leaf shader body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const WGSL: &str = crate::fx_wgsl::CUTOUT;
