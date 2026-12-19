@@ -4,9 +4,52 @@ use super::{
     LayoutEngine, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_index,
     anchor_position, anchor_position_finite, boundary_index, clean_viewport_bounds,
     clear_resolved_anchor, in_subtree, inherited_zoom, propagate_placed_subtree_with,
-    rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap, zoomed_rect,
+    rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, types, zoomed_gap, zoomed_rect,
 };
 use crate::runtime::memo_reuse::ReusedSpan;
+
+/// Reusable scratch buffers for [`Measurement::place_in_place`].
+#[derive(Default)]
+#[doc(hidden)] pub struct PlaceScratch {
+    #[doc(hidden)] pub clean_text_spans: Vec<(usize, usize)>,
+    #[doc(hidden)] pub deferred: Vec<(usize, Option<usize>, Option<usize>)>,
+    #[doc(hidden)] pub span_y: Vec<usize>,
+    #[doc(hidden)] pub moved_roots: Vec<usize>,
+}
+
+impl PlaceScratch {
+    /// Clears entries while retaining allocated capacity across consecutive in-place passes.
+    #[inline]
+    #[doc(hidden)] pub fn clear(&mut self) {
+        self.clean_text_spans.clear();
+        self.deferred.clear();
+        self.span_y.clear();
+        self.moved_roots.clear();
+    }
+
+    /// Clears and shrinks pooled buffers to bounded floors during rest and periodic trim.
+    #[doc(hidden)] pub fn rest(&mut self) {
+        crate::runtime::rest::shrink_clear(&mut self.clean_text_spans, 16);
+        crate::runtime::rest::shrink_clear(&mut self.deferred, 8);
+        crate::runtime::rest::shrink_clear(&mut self.span_y, 8);
+        crate::runtime::rest::shrink_clear(&mut self.moved_roots, 8);
+    }
+
+    /// Heap capacity (bytes) currently retained across pooled placement buffers.
+    #[inline]
+    #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
+        self.clean_text_spans
+            .capacity()
+            .saturating_mul(size_of::<(usize, usize)>())
+            .saturating_add(
+                self.deferred
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, Option<usize>, Option<usize>)>()),
+            )
+            .saturating_add(self.span_y.capacity().saturating_mul(size_of::<usize>()))
+            .saturating_add(self.moved_roots.capacity().saturating_mul(size_of::<usize>()))
+    }
+}
 
 #[cfg(any(test, feature = "test-helpers"))]
 thread_local! {
@@ -41,6 +84,53 @@ thread_local! {
 }
 
 impl Measurement<'_> {
+    /// Places `nodes` in place using caller-pooled `scratch` buffers. When `preserve_index` is
+    /// `true`, keeps `self.node_index` intact (skipping `rebuild` and per-node inserts, and
+    /// preserving any trailing exiting entries past `nodes.len()`) while still clearing per-solve
+    /// metadata. Returns whether any node in `nodes` carries an `above.fit` overlay.
+    #[doc(hidden)] pub fn place_in_place(
+        &mut self,
+        taffy: &LayoutEngine,
+        nodes: &mut [Node],
+        preserve_index: bool,
+        scratch: &mut PlaceScratch,
+    ) -> bool {
+        let summary = self.place_with_reused_inner(taffy, nodes, &[], None, preserve_index, scratch);
+        scratch.clean_text_spans = summary.clean_text_spans;
+        scratch.clear();
+        summary.has_above_fit
+    }
+
+    pub(super) fn resolve_reuse_index(
+        &mut self,
+        nodes: &mut [Node],
+        reused: &[ReusedSpan],
+        preserve_index: bool,
+    ) -> bool {
+        if preserve_index {
+            debug_assert!(self.node_index.len() >= nodes.len());
+            #[cfg(debug_assertions)]
+            for (j, n) in nodes.iter().enumerate() {
+                debug_assert!(
+                    n.id != NodeId(0) && self.node_index.get(&n.id).copied() == Some(j),
+                    "place_in_place node_index mismatch at node {j}"
+                );
+            }
+            return true;
+        }
+        let (node_index, old_nodes, path_ids, next_id) =
+            (&*self.node_index, &*self.nodes, &mut *self.path_ids, &mut *self.next_id);
+        node_index.reuse_if_same_ids(old_nodes, nodes, reused, |path| {
+            if let Some(&id) = path_ids.get(path) {
+                return id;
+            }
+            let id = NodeId(*next_id);
+            *next_id += 1;
+            path_ids.insert(types::NodePath::from(path), id);
+            id
+        })
+    }
+
     /// Fast-copies contiguous `DEFERRED_OFFSCREEN` descendants under `root_i` inside a
     /// `same_path` `moved` [`ReusedSpan`] when `root_i` kept its origin (`target[0..2]`) while
     /// changing `(w, h)` (e.g. a width resize over culled eager scroll rows). Returns the number
