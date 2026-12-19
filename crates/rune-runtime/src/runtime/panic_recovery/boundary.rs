@@ -296,6 +296,11 @@ impl PanicRecovery {
         };
         let next_touch = store.touch_counter.saturating_add(1);
         let Some(entry) = store.entries.get_mut(key) else {
+            if store.overflow_epoch.is_some() {
+                store.bump_overflow_epoch();
+                store.last_clock = store.last_clock.max(now);
+                return true;
+            }
             return false;
         };
         let effects = step(&mut entry.state, RecoveryEvent::Recover { now });
@@ -306,6 +311,7 @@ impl PanicRecovery {
             store.touch_counter = next_touch;
             store.last_clock = store.last_clock.max(now);
             store.overflow_notified = false;
+            store.bump_overflow_epoch();
         }
         rebuild
     }
@@ -446,6 +452,7 @@ fn before_build(
                 if let Some(removed) = store.entries.remove(key) {
                     removed.bump_epoch();
                     store.overflow_notified = false;
+                    store.bump_overflow_epoch();
                 }
                 if store.entries.is_empty() {
                     scope.store = None;
@@ -509,6 +516,7 @@ fn note_boundary_healthy(key: &str) {
         if remove {
             store.entries.remove(key);
             store.overflow_notified = false;
+            store.bump_overflow_epoch();
             if store.entries.is_empty() {
                 scope.store = None;
             }
@@ -581,7 +589,7 @@ fn record_boundary_panic(
                     store.overflow_notified = true;
                     scope.pending_notifies.push(report.clone());
                 }
-                return (report, None);
+                return (report, Some(store.overflow_epoch()));
             }
             let touch = store.next_touch();
             store

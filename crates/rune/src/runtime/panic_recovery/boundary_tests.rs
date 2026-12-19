@@ -740,6 +740,8 @@ mod unwind {
         const TOTAL: usize = 257;
         struct State {
             row_count: usize,
+            memo_overflow: bool,
+            overflow_broken: bool,
             view_runs: Cell<u32>,
             tracked_builds: Cell<u32>,
             overflow_builds: Cell<u32>,
@@ -750,6 +752,8 @@ mod unwind {
             (320.0, 200.0),
             || State {
                 row_count: TOTAL,
+                memo_overflow: false,
+                overflow_broken: true,
                 view_runs: Cell::new(0),
                 tracked_builds: Cell::new(0),
                 overflow_builds: Cell::new(0),
@@ -759,19 +763,18 @@ mod unwind {
                 s.view_runs.set(s.view_runs.get() + 1);
                 let mut root = col().key("root");
                 for i in 0..s.row_count {
-                    root = root.child(panic_boundary(
-                        format!("row-{i}"),
-                        0u32,
-                        || -> El {
+                    let build = || {
+                        panic_boundary(format!("row-{i}"), 0u32, || -> El {
                             if i < 256 {
                                 s.tracked_builds.set(s.tracked_builds.get() + 1);
                             } else {
                                 s.overflow_builds.set(s.overflow_builds.get() + 1);
+                                if !s.overflow_broken { return el().key("ok-256"); }
                             }
                             panic!("row {i} boom");
-                        },
-                        |_| el().key(format!("fb-{i}")),
-                    ));
+                        }, |_| el().key(format!("fb-{i}")))
+                    };
+                    root = root.child(if i == 256 && s.memo_overflow { memo("m-256", 0u32, || col().child(build())) } else { build() });
                 }
                 root
             },
@@ -845,6 +848,26 @@ mod unwind {
         assert_eq!(rt.state.notified, TOTAL + 4);
         assert!(!rt.core().commit.dirty);
         assert!(!rt.frame(0.016));
+
+        // A memoized 257th overflow fallback stays cached at cap until recovery invalidates it.
+        rt.update(|s, _| s.memo_overflow = true);
+        rt.frame(0.016);
+        let base = rt.state.overflow_builds.get();
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(has_key(&rt, "fb-256") && rt.state.overflow_builds.get() == base);
+        assert!(!rt.core().commit.dirty && !rt.frame(0.016));
+        rt.recover_panic_at("row-256");
+        rt.frame(0.016);
+        assert_eq!(rt.state.overflow_builds.get(), base + 1);
+        assert_eq!(rt.state.notified, TOTAL + 4);
+        rt.invalidate();
+        rt.frame(0.016);
+        assert_eq!(rt.state.overflow_builds.get(), base + 1);
+        rt.state.overflow_broken = false;
+        rt.recover_panic_at("row-0");
+        rt.frame(0.016);
+        assert!(has_key(&rt, "ok-256") && rt.state.overflow_builds.get() == base + 2);
     }
 
     #[test]

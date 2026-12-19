@@ -51,6 +51,10 @@ pub(super) struct BoundaryStore {
     /// Latched once a committing panic overflows [`MAX_TRACKED_BOUNDARIES`] without an evictable
     /// slot so repeat renders do not keep queuing `on_panic` and dirtying every frame.
     pub(super) overflow_notified: bool,
+    /// Lazily allocated generation cell shared by memos that cached an overflow fallback when all
+    /// [`MAX_TRACKED_BOUNDARIES`] slots are active; bumped when capacity returns or explicit
+    /// recovery targets an untracked key so those fallbacks do not stay cached indefinitely.
+    pub(super) overflow_epoch: Option<Rc<Cell<u64>>>,
 }
 
 impl BoundaryStore {
@@ -61,6 +65,7 @@ impl BoundaryStore {
             touch_counter: 0,
             last_clock: clock,
             overflow_notified: false,
+            overflow_epoch: None,
         }
     }
 
@@ -68,6 +73,24 @@ impl BoundaryStore {
     pub(super) fn next_touch(&mut self) -> u64 {
         self.touch_counter = self.touch_counter.saturating_add(1);
         self.touch_counter
+    }
+
+    #[inline]
+    pub(super) fn overflow_epoch(&mut self) -> Rc<Cell<u64>> {
+        Rc::clone(
+            self.overflow_epoch
+                .get_or_insert_with(|| Rc::new(Cell::new(0))),
+        )
+    }
+
+    #[inline]
+    pub(super) fn bump_overflow_epoch(&mut self) {
+        if let Some(epoch) = &self.overflow_epoch {
+            epoch.set(epoch.get().wrapping_add(1));
+            if Rc::strong_count(epoch) == 1 {
+                self.overflow_epoch = None;
+            }
+        }
     }
 
     /// Removes `Healthy` entries, `Recovering` entries whose repeat window has elapsed, and (when
@@ -89,6 +112,7 @@ impl BoundaryStore {
         });
         if self.entries.len() < MAX_TRACKED_BOUNDARIES {
             self.overflow_notified = false;
+            self.bump_overflow_epoch();
         }
         if shrink && !self.entries.is_empty() && self.entries.len() < before {
             crate::runtime::rest::shrink_map(&mut self.entries, 0);
