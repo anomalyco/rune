@@ -208,6 +208,13 @@ impl PendingWrites {
     fn discard_and_run(&self, shared: &VulkanDeviceShared) {
         run_work_done(self.discard(shared));
     }
+
+    /// Discards any buffered batch and retires its deferred callbacks against the last submitted
+    /// serial (or runs them immediately when the device is already lost/destroyed) so callbacks
+    /// never fire while earlier GPU submissions remain outstanding.
+    fn discard_and_retire(&self, shared: &Arc<VulkanDeviceShared>) {
+        retire_work_done(shared, self.discard(shared));
+    }
 }
 
 impl Drop for PendingWrites {
@@ -230,6 +237,20 @@ pub(super) fn is_device_lost(shared: &VulkanDeviceShared) -> bool {
 fn run_work_done(callbacks: Vec<WorkDoneCallback>) {
     for cb in callbacks {
         cb();
+    }
+}
+
+fn retire_work_done(shared: &Arc<VulkanDeviceShared>, callbacks: Vec<WorkDoneCallback>) {
+    if callbacks.is_empty() {
+        return;
+    }
+    if is_device_lost(shared) {
+        run_work_done(callbacks);
+        return;
+    }
+    let serial = shared.sync.last_submitted_serial();
+    for cb in callbacks {
+        shared.sync.retire_at(shared, serial, RetainedObject::Callback(cb));
     }
 }
 
@@ -259,7 +280,7 @@ fn drop_or_flush_slot(
         shared.pending_writes.clear_pending_serial(rem.reserved_serial());
         drop(rem);
     }
-    run_work_done(rem_done);
+    retire_work_done(shared, rem_done);
 }
 
 /// Flushes buffered writes when the last `VulkanQueue` clone drops (discarding on error or loss).
@@ -272,7 +293,7 @@ pub(super) fn drop_queue_pending(
         && shared.pending_writes.is_unique(&pw)
         && flush_pending_writes(shared, &pw).is_err()
     {
-        pw.discard_and_run(shared);
+        pw.discard_and_retire(shared);
     }
     drop(pw);
 }
@@ -358,7 +379,7 @@ pub(crate) fn flush_pending_writes_shared(
     };
     let res = flush_pending_writes(shared, &pw);
     if res.is_err() && shared.pending_writes.is_unique(&pw) {
-        pw.discard_and_run(shared);
+        pw.discard_and_retire(shared);
     }
     res
 }
@@ -537,26 +558,30 @@ fn submit_one_for_image(
     cb: VulkanCommandBuffer,
     swapchain_image: Option<vk::Image>,
 ) -> Result<u64, VulkanError> {
+    const STALE_SWAPCHAIN: &str = "write_texture target swapchain frame is no longer active";
     let mut cbs = [cb];
-    let slot = swapchain_image.and_then(|img| lock_unpoison(&shared.active_surfaces).get(&img).cloned());
-    let (res, callbacks) = if let Some(slot) = slot {
+    let (res, callbacks) = if let Some(img) = swapchain_image {
+        let Some(slot) = lock_unpoison(&shared.active_surfaces).get(&img).cloned() else {
+            drop(cbs);
+            return Err(VulkanError::InvalidArgument(STALE_SWAPCHAIN));
+        };
         let mut guard = lock_unpoison(&slot);
-        if let Some(st) = guard.as_mut() {
-            if let Err(err) = check_same_device(shared, &st.generation.device) {
-                drop(guard);
-                drop(cbs);
-                return Err(err);
-            }
-            let out = submit_shared(shared, pw, &mut cbs, &mut [st], false, false);
-            if out.0.is_err() {
-                st.submit_failed = true;
-            }
+        let Some(st) = guard.as_mut() else {
             drop(guard);
-            out
-        } else {
+            drop(cbs);
+            return Err(VulkanError::InvalidArgument(STALE_SWAPCHAIN));
+        };
+        if let Err(err) = check_same_device(shared, &st.generation.device) {
             drop(guard);
-            submit_shared(shared, pw, &mut cbs, &mut [], false, false)
+            drop(cbs);
+            return Err(err);
         }
+        let out = submit_shared(shared, pw, &mut cbs, &mut [st], false, false);
+        if out.0.is_err() {
+            st.submit_failed = true;
+        }
+        drop(guard);
+        out
     } else {
         submit_shared(shared, pw, &mut cbs, &mut [], false, false)
     };
