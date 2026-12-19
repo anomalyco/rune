@@ -408,7 +408,7 @@ fn cpu_fallback_scaled_paint_and_subtree_capture() {
     // CPU fallback reports degradable LayerMotionBlur and paints cleanly in degraded mode.
     let mut painter = CpuPainter::new(1);
     let mut pixels = vec![0u8; 120 * 60 * 4];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (120, 60), [0.0, 0.0, 0.0, 1.0]);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (120, 60), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     assert!(NeedsGpu::LayerMotionBlur.is_degradable());
     assert_eq!(NeedsGpu::LayerMotionBlur.name(), "LayerMotionBlur");
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerMotionBlur));

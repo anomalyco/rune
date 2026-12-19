@@ -682,7 +682,7 @@ fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_pun
         &rt_punch.images,
         (w, h),
         rt_punch.clear_color_for([w as f32, h as f32]),
-    );
+    ).spatial_nodes(rt_punch.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None);
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot paint");
     let px = |x: u32, y: u32| -> [u8; 4] {
@@ -746,7 +746,7 @@ fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
         &rt.images,
         (w, h),
         rt.clear_color_for([w as f32, h as f32]),
-    );
+    ).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot paint");
     let px = |x: u32, y: u32| -> [u8; 4] {
         let at = ((y * w + x) * 4) as usize;
@@ -896,7 +896,7 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
         &rt.images,
         (w, h),
         rt.clear_color_for([w as f32, h as f32]),
-    );
+    ).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot suppressed");
     let at = ((22 * w + 28) * 4) as usize;
     assert_eq!(bgra[at + 3], 255, "suppressed under-host must paint opaque fill");
@@ -918,7 +918,7 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
         &rt.images,
         (w, h),
         rt.clear_color_for([w as f32, h as f32]),
-    );
+    ).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene2, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot punched");
     assert_eq!(&bgra[at..at + 4], &[0, 0, 0, 0], "unsuppressed under-host must punch alpha to 0");
 }

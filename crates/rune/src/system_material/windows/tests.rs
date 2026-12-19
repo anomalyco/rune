@@ -856,7 +856,7 @@ fn present_runs_before_visual_update_and_commit_across_fractional_scales() {
                         let pres = rt.presented("overlay-pill").unwrap().0;
                         let pres_px = [pres[0] * scale, pres[1] * scale, pres[2] * scale, pres[3] * scale];
                         let border_rects: Vec<[f32; 4]> = rt.instances.iter()
-                            .filter(|inst| inst.params[0] > 0.0 && inst.params[1] == 0.0)
+                            .filter(|inst| inst.params[0] > 0.0 && inst.kind() == Some(crate::render::Kind::Rect))
                             .map(|inst| inst.rect)
                             .collect();
                         assert!(!border_rects.is_empty());
@@ -881,7 +881,7 @@ fn present_runs_before_visual_update_and_commit_across_fractional_scales() {
                             assert_eq!(*br, m.rect, "scale={scale} cycle={cycle} exp={target_expanded} frame={frame}: border rect != mat rect");
                         }
                         // Every glyph instance must be clipped inside the springing pill's right edge.
-                        for inst in rt.instances.iter().filter(|inst| inst.params[1] == 2.0) {
+                        for inst in rt.instances.iter().filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph)) {
                             assert!(
                                 inst.clip[2] <= m.rect[0] + m.rect[2] + 0.5,
                                 "scale={scale} cycle={cycle} exp={target_expanded} frame={frame}: glyph clip right ({}) exceeds pill right ({})",

@@ -62,13 +62,13 @@ gamma");
     let caret_count = |rt: &Runtime<State>| {
         rt.instances
             .iter()
-            .filter(|inst| inst.params[1] == 0.0 && color_matches(inst.fill, CARET_COLOR))
+            .filter(|inst| inst.kind() == Some(crate::render::Kind::Rect) && color_matches(inst.fill, CARET_COLOR))
             .count()
     };
     let sel_count = |rt: &Runtime<State>| {
         rt.instances
             .iter()
-            .filter(|inst| inst.params[1] == 0.0 && color_matches(inst.fill, SEL_COLOR))
+            .filter(|inst| inst.kind() == Some(crate::render::Kind::Rect) && color_matches(inst.fill, SEL_COLOR))
             .count()
     };
     assert_eq!(caret_count(&rt), 3, "should paint primary + 2 secondary carets");

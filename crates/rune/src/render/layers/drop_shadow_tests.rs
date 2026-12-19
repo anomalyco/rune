@@ -376,7 +376,7 @@ fn cpu_needs_gpu_classification_damage_hazards_and_captures() {
     assert_eq!(NeedsGpu::LayerDropShadow.name(), "LayerDropShadow");
     let mut painter = CpuPainter::new(1);
     let mut pixels = vec![0u8; 160 * 120 * 4];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (160, 120), [1.0; 4]);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (160, 120), [1.0; 4]).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerDropShadow));
     assert_eq!(
         painter.paint(&scene, &mut CpuTarget::new(&mut pixels, 160, 120)).unwrap_err(),

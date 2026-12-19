@@ -22,7 +22,7 @@ fn srgb_rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
     let mut bgra = vec![0u8; (w * h * 4) as usize];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), None, "BlendMode must render natively on cpu_boot without NeedsGpu");
     cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1)
         .expect("cpu_boot paints BlendMode layers");
