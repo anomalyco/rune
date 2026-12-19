@@ -130,3 +130,44 @@ fn macos_canonical_system_and_mobileasset_fonts_match() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_symlink_rejected_by_nofollow_and_temp_symlink_loads_owned() {
+    use std::os::unix::fs::symlink;
+
+    use super::{load_file, open_readonly_no_follow};
+
+    let dir = std::env::temp_dir().join(format!("rune-mmap-symlink-test-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp symlink test dir");
+    let target = dir.join("target.ttf");
+    let link = dir.join("link.ttf");
+    let dangling = dir.join("dangling.ttf");
+    let original = vec![0x5Au8; 32 * 1024];
+    std::fs::write(&target, &original).expect("write temp font target");
+    symlink(&target, &link).expect("create symlink to temp font target");
+    symlink(dir.join("missing.ttf"), &dangling).expect("create dangling symlink");
+
+    // Regular files open cleanly; symlinks in mutable temp directories are rejected as immutable
+    // system font paths and refused by `open_readonly_no_follow` (`O_NOFOLLOW`).
+    assert!(open_readonly_no_follow(&target).is_ok());
+    assert!(!is_immutable_system_font_path(&link));
+    assert!(!is_immutable_system_font_path(&dangling));
+    assert!(load_file(&dangling).is_none());
+    let err = open_readonly_no_follow(&link).expect_err("O_NOFOLLOW must reject symlink");
+    #[cfg(target_os = "freebsd")]
+    assert_eq!(err.raw_os_error(), Some(libc::EMLINK));
+    #[cfg(not(target_os = "freebsd"))]
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+
+    // `load_file` still serves the symlink's bytes via bounded owned read (never `mmap`), so
+    // overwriting and removing the target afterwards leaves the returned blob intact.
+    let loaded = load_file(&link).expect("temp symlink loads via bounded owned read");
+    std::fs::write(&target, vec![0xA5u8; 32 * 1024]).expect("overwrite temp font target");
+    std::fs::remove_file(&target).expect("remove temp font target");
+    assert_eq!(loaded.data(), original.as_slice());
+
+    drop(loaded);
+    drop(std::fs::remove_dir_all(&dir));
+}
