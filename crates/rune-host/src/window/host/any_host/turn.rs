@@ -188,6 +188,7 @@ impl Host {
 
     /// Runs `f` inside the app's turn scope, entered once however deep the turn's calls go.
     #[doc(hidden)] pub fn in_turn<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let _wd_window = crate::watchdog::enter_window(self.native_handle.key());
         if self.turn != Turn::Between || !self.app.enter_turn() { return f(self); }
         struct Guard<'a>(&'a mut Host);
         impl Drop for Guard<'_> {

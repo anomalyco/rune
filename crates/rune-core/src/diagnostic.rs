@@ -82,6 +82,8 @@ pub enum DiagnosticSubsystem {
     Overlay,
     /// Internal image decoding workers, codec panics, and cursor/font asset failures.
     Image,
+    /// UI-thread runtime stall watchdog events and over-budget commits.
+    Runtime,
 }
 
 impl DiagnosticSubsystem {
@@ -93,6 +95,7 @@ impl DiagnosticSubsystem {
             Self::Shader => "shader",
             Self::Overlay => "overlay",
             Self::Image => "image",
+            Self::Runtime => "runtime",
         }
     }
 }
@@ -192,6 +195,12 @@ pub enum DiagnosticCode {
     ImageCursorRejected,
     /// A font asset or fetched font payload failed to load or decode.
     ImageFontLoadFailed,
+    /// A runtime commit exceeded the configured commit budget.
+    CommitOverBudget,
+    /// The UI thread stayed in one turn past the configured stall-watchdog threshold.
+    UiStalled,
+    /// The UI thread exited a turn that previously emitted [`Self::UiStalled`].
+    UiResumed,
     /// Further diagnostics for a code (or per-device uncaptured GPU errors) were suppressed after
     /// reaching the bounded distinct-message limit.
     DiagnosticsMuted,
@@ -235,6 +244,9 @@ impl DiagnosticCode {
             Self::ImagePixelUpdateDropped => "image_pixel_update_dropped",
             Self::ImageCursorRejected => "image_cursor_rejected",
             Self::ImageFontLoadFailed => "image_font_load_failed",
+            Self::CommitOverBudget => "commit_over_budget",
+            Self::UiStalled => "ui_stalled",
+            Self::UiResumed => "ui_resumed",
             Self::DiagnosticsMuted => "diagnostics_muted",
         }
     }
@@ -277,6 +289,7 @@ impl DiagnosticCode {
             | Self::ImagePixelUpdateDropped
             | Self::ImageCursorRejected
             | Self::ImageFontLoadFailed => Some(DiagnosticSubsystem::Image),
+            Self::CommitOverBudget | Self::UiStalled | Self::UiResumed => Some(DiagnosticSubsystem::Runtime),
             Self::DiagnosticsMuted => None,
         }
     }
@@ -285,7 +298,7 @@ impl DiagnosticCode {
     /// rather than a repeatable per-frame error: repeated occurrences with identical text are
     /// still delivered up to [`MAX_DISTINCT_PER_CODE`] and reset on recovery.
     const fn is_discrete(self) -> bool {
-        matches!(self, Self::GpuDeviceLost | Self::DisplayLinkWatchdogTripped)
+        matches!(self, Self::GpuDeviceLost | Self::DisplayLinkWatchdogTripped | Self::UiStalled | Self::UiResumed)
     }
 }
 

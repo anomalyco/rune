@@ -36,6 +36,8 @@ use super::Factory;
     #[doc(hidden)] pub fonts: &'static [&'static [u8]],
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub service_messages: Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub stall_watchdog: Option<std::time::Duration>,
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -52,6 +54,7 @@ impl LaunchConfig {
             cpu_first: app.cpu_first,
             fonts: app.spec.fonts,
             service_messages: app.collect_service_messages(),
+            stall_watchdog: app.stall_watchdog,
         }
     }
 
@@ -69,6 +72,8 @@ impl LaunchConfig {
             fonts: &[],
             #[cfg(not(target_arch = "wasm32"))]
             service_messages: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            stall_watchdog: None,
         }
     }
 
@@ -422,7 +427,9 @@ fn run_configured(
         }),
     );
     crate::marks::mark("loop.run");
+    let stall_watchdog = config.stall_watchdog.and_then(crate::watchdog::StallWatchdog::start);
     let result = event_loop.run_app(&mut windows);
+    drop(stall_watchdog);
     crate::marks::mark("loop.exited");
     drop(_desktop_pointer_guard);
     #[cfg(target_os = "macos")]

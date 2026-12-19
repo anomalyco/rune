@@ -300,6 +300,7 @@ impl RuntimeCore {
                 self.handler_location(&action),
             )
         };
+        let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         let stall = crate::runtime::tooling_hooks::Stall::start();
         let timed = self
             .interaction_note(&action)

@@ -425,3 +425,75 @@ fn live_only_on_layout_tx_verification_commits_stay_quiet_through_a_scroll() {
     let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("of a scroll")).collect();
     assert_eq!(log, Vec::<String>::new());
 }
+
+#[test]
+fn effective_budget_prefers_env_override_and_marks_stderr_source() {
+    assert_eq!(budget::effective_budget(None, None), None);
+    assert_eq!(budget::effective_budget(Some(0.0), None), None);
+    assert_eq!(budget::effective_budget(Some(f64::NAN), None), None);
+    assert_eq!(budget::effective_budget(None, Some(8.0)), Some((8.0, false)));
+    assert_eq!(budget::effective_budget(Some(4.0), Some(8.0)), Some((4.0, true)));
+    assert_eq!(budget::effective_budget(Some(-1.0), Some(8.0)), Some((8.0, false)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn commit_budget_emits_diagnostic_without_env_var() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::{
+        App, AppSpec, Diagnostic, DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem,
+        tap_diagnostics,
+    };
+
+    static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+    struct ResetBudget;
+    impl Drop for ResetBudget {
+        fn drop(&mut self) {
+            rune_runtime::runtime::watchdog::set_commit_budget(Duration::ZERO);
+            budget::reset_for_test();
+        }
+    }
+
+    let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetBudget;
+    budget::reset_for_test();
+
+    let spec = AppSpec::new("budget", (200.0, 120.0), || (), |_, _| crate::el::el());
+    let app = App::new(spec).commit_budget(Duration::from_micros(100));
+    assert!(budget::on());
+
+    let tid = std::thread::current().id();
+    let seen: Arc<Mutex<Vec<Diagnostic>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _tap = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid
+            && diag.code() == DiagnosticCode::CommitOverBudget
+            && diag.window() == Some("budget-test-win")
+        {
+            sink.lock().unwrap_or_else(|e| e.into_inner()).push(diag.clone());
+        }
+    });
+
+    let commit = budget::Commit::start();
+    budget::add(crate::frame::profile::Phase::View, 3.0);
+    budget::add(crate::frame::profile::Phase::Layout, 1.5);
+    std::thread::sleep(Duration::from_millis(2));
+    commit.end_for(crate::runtime::CommitWhy::POLL, Some("budget-test-win"));
+
+    let list = seen.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(list.len(), 1, "expected one CommitOverBudget diagnostic: {list:?}");
+    let diag = &list[0];
+    assert_eq!(diag.subsystem(), DiagnosticSubsystem::Runtime);
+    assert_eq!(diag.severity(), DiagnosticSeverity::Degraded);
+    assert_eq!(diag.code(), DiagnosticCode::CommitOverBudget);
+    assert_eq!(diag.window(), Some("budget-test-win"));
+    assert!(diag.message().contains("view 3.0"), "{}", diag.message());
+    assert!(diag.message().contains("layout 1.5"), "{}", diag.message());
+    assert!(diag.message().contains("poll"), "{}", diag.message());
+    drop(list);
+
+    let _disabled = app.commit_budget(Duration::ZERO);
+    assert_eq!(rune_runtime::runtime::watchdog::commit_budget_ms(), None);
+}
