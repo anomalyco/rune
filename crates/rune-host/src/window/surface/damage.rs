@@ -152,9 +152,8 @@ fn fade_stops_bits(stops: [f32; 2]) -> [u32; 2] {
     /// Per-instance scroll-hint continuity preserved across coasting ticks.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub scroll_continuity: plan::ScrollContinuity,
-    /// The last change seen, however much was drawn (frame-profile).
-    #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
-    #[doc(hidden)] pub seen: Option<[u32; 4]>,
+    #[doc(hidden)] pub last_spatial_frame_id: Option<u64>,
+    #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))] #[doc(hidden)] pub seen: Option<[u32; 4]>,
 }
 
 /// Rectangles `[x0, y0, x1, y1]` in the window's pixels.

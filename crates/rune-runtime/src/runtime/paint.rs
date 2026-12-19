@@ -15,6 +15,7 @@ pub mod build {
         pub mod types;
     }
 }
+#[doc(hidden)] pub mod damage_emit;
 #[doc(hidden)] pub mod exit_mask;
 #[doc(hidden)] pub mod inh;
 #[doc(hidden)] pub mod soft_edges;

@@ -1937,9 +1937,8 @@ pub mod surface {
         #[cfg(all(test, not(target_arch = "wasm32")))]
         #[path = "surface/damage/scroll_nested_tests.rs"]
         mod scroll_nested_tests;
-        #[cfg(all(test, not(target_arch = "wasm32")))]
-        #[path = "surface/damage/bimodal_slide_tests.rs"]
-        mod bimodal_slide_tests;
+        #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "surface/damage/bimodal_slide_tests.rs"] mod bimodal_slide_tests;
+        #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))] #[path = "surface/spatial_damage_tests.rs"] mod spatial_damage_tests;
         #[cfg(test)]
         #[path = "surface/damage_tests.rs"]
         mod tests;
