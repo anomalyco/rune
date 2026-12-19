@@ -277,6 +277,7 @@ fn update_slot(slot: &mut CaretSlot, a: &AppliedCaret, epoch: f64, media_now: f6
     slots: Vec<CaretSlot>,
     clock_epoch: Option<f64>,
     epoch_gen: u64,
+    setup_failed: bool,
 }
 
 impl CaretLayers {
@@ -289,8 +290,14 @@ impl CaretLayers {
             slots: Vec::new(),
             clock_epoch: None,
             epoch_gen: 0,
+            setup_failed: false,
         }
     }
+
+    /// True after a native `CALayer` / `CAMetalLayer` lookup or allocation failed for a non-empty
+    /// caret draw; callers fall back to GPU caret painting until [`Self::detach_all`] resets it.
+    #[inline]
+    #[doc(hidden)] pub fn setup_failed(&self) -> bool { self.setup_failed }
 
     fn update_flag(&self, f: impl FnOnce(&mut PresentFlag) -> Option<bool>) -> Option<bool> {
         let mut flag = self.flag.get();
@@ -329,19 +336,25 @@ impl CaretLayers {
         window: &winit::window::Window,
         surface: &rune_gpu::Surface<'_>,
     ) -> bool {
-        if self.matches(draws, scale, color) {
+        if self.setup_failed || self.matches(draws, scale, color) {
             if let Some(on) = self.update_flag(|f| f.carets(false)) {
                 crate::platform::macos::present_with_transaction(surface, on);
             }
             return false;
         }
         if self.root_layer.is_none() && !draws.is_empty() {
-            let Some(view) = super::geometry::rune_content_view(window) else { return false };
+            let Some(view) = super::geometry::rune_content_view(window) else {
+                self.setup_failed = true;
+                return false;
+            };
             view.set_wants_layer(true);
             // SAFETY: `view` is a live layer-backed `NSView` on the main thread; `layer` is `+0`.
             let root_raw: *mut AnyObject = unsafe { msg_send![&*view, layer] };
             // SAFETY: `root_raw` is null or a live `CALayer`.
-            let Some(root) = (unsafe { Retained::retain_raw(root_raw) }) else { return false };
+            let Some(root) = (unsafe { Retained::retain_raw(root_raw) }) else {
+                self.setup_failed = true;
+                return false;
+            };
             self.root_layer = Some(root);
         }
         if self.metal.is_none() {
@@ -350,6 +363,10 @@ impl CaretLayers {
                 unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }
             })
             .flatten();
+            if self.metal.is_none() && !draws.is_empty() {
+                self.setup_failed = true;
+                return false;
+            }
         }
         if let Some(on) = self.update_flag(|f| f.carets(true)) {
             crate::platform::macos::present_with_transaction(surface, on);
@@ -366,7 +383,7 @@ impl CaretLayers {
         rt_clock: f64,
         present: impl FnOnce(),
     ) {
-        if self.matches(draws, scale, color) {
+        if self.setup_failed || self.matches(draws, scale, color) {
             self.release_present_flag();
             return present();
         }
@@ -417,6 +434,7 @@ impl CaretLayers {
         self.root_layer = None;
         self.metal = None;
         self.clock_epoch = None;
+        self.setup_failed = false;
     }
 
     fn resolve_epoch(&mut self, media_now: f64, rt_clock: f64) -> (f64, u64) {
@@ -484,7 +502,15 @@ impl CaretLayers {
             return;
         }
         let scale_f64 = f64::from(scale.max(1e-3));
-        let Some(host) = self.ensure_host(scale_f64) else { return };
+        let Some(host) = self.ensure_host(scale_f64) else {
+            self.setup_failed = true;
+            if NSThread::is_main_thread() {
+                for slot in self.slots.drain(..) { slot.detach(); }
+            } else {
+                self.slots.clear();
+            }
+            return;
+        };
         let (epoch, epoch_gen) = self.resolve_epoch(media_now, rt_clock);
         let mut old_slots = std::mem::take(&mut self.slots);
         let mut next_slots = Vec::with_capacity(draws.len());
@@ -496,6 +522,11 @@ impl CaretLayers {
                 next_slots.push(slot);
             } else if let Some(slot) = create_slot(&host, &desired, epoch, media_now) {
                 next_slots.push(slot);
+            } else {
+                self.setup_failed = true;
+                for slot in next_slots { slot.detach(); }
+                for leftover in old_slots { leftover.detach(); }
+                return;
             }
         }
         for leftover in old_slots { leftover.detach(); }

@@ -132,7 +132,7 @@ impl Drop for PaintCarry<'_> {
         paint.host_carets.truncate(self.host_carets_len);
         paint.gpu_caret_blink = self.gpu_caret_blink;
         paint.caret_blink_wake_due = self.caret_blink_wake_due;
-        paint.in_paint_build = self.in_paint_build;
+        paint.in_paint_build.set(self.in_paint_build);
         paint.ca_seq = self.ca_seq;
         paint.dot_cycle_ambient = self.dot_cycle_ambient;
         // A drag preview's layers stay in `instances`, so its element shaders, shader-clock wake,
@@ -269,7 +269,7 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             host_carets_len: self.paint.host_carets.len(),
             gpu_caret_blink: self.paint.gpu_caret_blink,
             caret_blink_wake_due: self.paint.caret_blink_wake_due,
-            in_paint_build: self.paint.in_paint_build,
+            in_paint_build: self.paint.in_paint_build.get(),
             ca_seq: self.paint.ca_seq,
             dot_cycle_ambient: self.paint.dot_cycle_ambient,
             element_shaders_len: self.paint.element_shaders.len(),

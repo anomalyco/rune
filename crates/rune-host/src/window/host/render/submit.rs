@@ -164,6 +164,12 @@ use super::*;
                         })
                     })
             });
+        if native.carets.setup_failed() {
+            let rt = host.app.rt_mut();
+            rt.paint.set_native_dot_cycles(false);
+            rt.commit.dirty = true;
+            l.window.request_redraw();
+        }
     }
     #[cfg(target_os = "windows")]
     if !gpu.forces_whole_frames()

@@ -624,7 +624,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
 
     #[inline]
     fn resolve_ca_carets(&mut self) {
-        self.paint.in_paint_build = false;
+        self.paint.in_paint_build.set(false);
         if let Some(due) = self.paint.caret_blink_wake_due.take() {
             self.wake_for_caret_blink(due);
         }

@@ -382,7 +382,7 @@ impl<'a> ScaledGuard<'a> {
         let pending_shape_slot = core.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
         let caret_blink_seen = core.paint.caret_blink_seen;
-        let in_paint_build = std::mem::replace(&mut core.paint.in_paint_build, false);
+        let in_paint_build = core.paint.in_paint_build.replace(false);
         let gpu_caret_blink = core.paint.gpu_caret_blink;
         let caret_blink_wake_due = core.paint.caret_blink_wake_due;
         let isolated_scale_ratio = core.paint.fast.or_insert().isolated_scale_ratio.replace(ratio);
@@ -470,7 +470,7 @@ impl Drop for ScaledGuard<'_> {
         }
         self.core.paint.node_image = self.node_image;
         self.core.paint.caret_blink_seen = self.caret_blink_seen;
-        self.core.paint.in_paint_build = self.in_paint_build;
+        self.core.paint.in_paint_build.set(self.in_paint_build);
         self.core.paint.gpu_caret_blink = self.gpu_caret_blink;
         self.core.paint.caret_blink_wake_due = self.caret_blink_wake_due;
         if let Some(scroll) = self.input_scroll.take() {

@@ -24,6 +24,7 @@ impl PaintStateRetainedFallbackExt for crate::runtime::paint::state::PaintState 
     #[inline]
     fn has_untracked_recomposite_effects(&self) -> bool {
         !self.host_dot_cycles.is_empty()
+            || !self.host_carets.is_empty()
             || !self.layer_drop_shadows.is_empty()
             || !self.layer_motion_blurs.is_empty()
             || !self.layer_scroll_fade_blurs.is_empty()

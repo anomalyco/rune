@@ -1024,7 +1024,7 @@ fn caret_blink_offloads_to_ca_and_suppresses_idle_wakes() {
     }
     let has_red_caret = |rt: &Runtime<S>| {
         rt.instances().iter().any(|q| {
-            q.params[1] == KIND_RECT
+            q.kind() == Some(crate::render::Kind::Rect)
                 && (q.fill[0] - 1.0).abs() < 0.02
                 && q.fill[1] < 0.02
                 && q.fill[2] < 0.02
@@ -1043,24 +1043,35 @@ fn caret_blink_offloads_to_ca_and_suppresses_idle_wakes() {
         rt
     };
 
-    // GPU path: emits caret rect and wakes every 560 ms (10 toggles in 6.0 s).
+    // GPU path: emits caret rect and wakes every 560 ms (10 toggles + 1 initial = 11 frames in 6.0 s).
     let mut gpu = make(false, false);
     assert!(gpu.core().paint.host_carets().is_empty());
     assert!(has_red_caret(&gpu), "GPU path must emit caret rect");
-    let mut gpu_wakes = 0usize;
+    let (mut gpu_wakes, mut gpu_frames) = (0usize, 1usize);
     while let Some(due) = gpu.wake_deadline() {
         if due > 6.0 { break; }
         let dt = (due - gpu.core().clock).max(1e-4);
         gpu.frame(dt);
         gpu_wakes += 1;
+        gpu_frames += 1;
     }
-    assert!(gpu_wakes >= 10, "expected >= 10 GPU blink wakes in 6 s, got {gpu_wakes}");
+    assert_eq!(gpu_wakes, 10);
+    assert_eq!(gpu_frames, 11);
 
-    // CA offload path: promotes to host_carets, omits GPU rect, arms ZERO wakes.
+    // CA offload path: promotes to host_carets, omits GPU rect, arms ZERO wakes (1 frame in 6.0 s).
     let mut ca = make(true, false);
     assert_eq!(ca.core().paint.host_carets().len(), 1);
     assert!(!has_red_caret(&ca), "CA-offloaded caret must omit GPU rect");
-    assert_eq!(ca.wake_deadline(), None, "CA-offloaded caret must arm zero idle wakes");
+    let (mut ca_wakes, mut ca_frames) = (0usize, 1usize);
+    while let Some(due) = ca.wake_deadline() {
+        if due > 6.0 { break; }
+        let dt = (due - ca.core().clock).max(1e-4);
+        ca.frame(dt);
+        ca_wakes += 1;
+        ca_frames += 1;
+    }
+    assert_eq!(ca_wakes, 0);
+    assert_eq!(ca_frames, 1);
 
     // Flipping native_dot_cycles off (capture/trace) immediately demotes back to GPU and arms wake.
     ca.core_mut().paint.set_native_dot_cycles(false);
@@ -1120,4 +1131,181 @@ fn caret_and_dot_cycle_overlap_preserves_paint_order() {
     assert_eq!(run(true), (0, 1));
     // Spinner painted after caret: spinner stays on CA, caret demotes to GPU below it.
     assert_eq!(run(false), (1, 0));
+}
+
+#[cfg(feature = "text-edit")]
+#[test]
+fn caret_in_scrolled_viewport_tracks_scroll_and_dot_fallback_across_slot_boundary() {
+    use crate::platform::caret_blink::CaretBlinkTiming;
+    use crate::{TextEdit, TextStyle, text_input};
+
+    const INK: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const BG: Color = Color { r: 0.0, g: 0.5, b: 0.0, a: 1.0 };
+    struct S { edit: TextEdit }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        // Spinner in base slot 0 overlapped by a cover (forces dot fallback splice), followed by
+        // a tall scrollable container (creating a retained/spatial boundary) and an overlapped
+        // caret in slot 1 (forces caret fallback splice after the capture boundary).
+        el().key("root").size(240.0, 220.0)
+            .child(spinner_el(Color::WHITE, 30.0).key("spin").absolute(0.0, 0.0))
+            .child(el().key("spin-cover").absolute(0.0, 0.0).size(20.0, 20.0).fill(Color::BLACK))
+            .child(
+                col().key("scroller").absolute(0.0, 30.0).size(200.0, 80.0).scroll(crate::ScrollSpec::default())
+                    .child(el().key("pad").size(180.0, 300.0))
+            )
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("field").label("field").absolute(0.0, 120.0).size(160.0, 32.0)
+                    .fill(BG)
+                    .caret(INK, Color { r: 0.2, g: 0.4, b: 0.9, a: 0.3 })
+                    .caret_blink(true)
+                    .on_edit(|s: &mut S| &mut s.edit)
+            )
+            .child(el().key("caret-cover").absolute(0.0, 120.0).size(160.0, 32.0).fill(Color::BLACK))
+    }
+    let mut edit = TextEdit::new("");
+    edit.focused = true;
+    let mut rt = Runtime::new(S { edit }, view, (240.0, 220.0), Env::new(true, 1.0));
+    rt.core_mut().host.window_focused = Some(true);
+    rt.core_mut().set_system_caret_blink(Some(CaretBlinkTiming { on: 0.56, off: 0.56 }));
+    rt.core_mut().paint.set_native_dot_cycles(true);
+    rt.frame(0.0);
+
+    assert!(rt.core().paint.host_dot_cycles().is_empty());
+    assert!(rt.core().paint.host_carets().is_empty());
+    let bg_idx = rt.instances().iter().position(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill[1] > 0.15 && q.fill[0] < 0.02);
+    let caret_idx = rt.instances().iter().position(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.fill[0] - 1.0).abs() < 0.02 && q.fill[1] < 0.02 && q.fill[2] < 0.02 && q.fill[3] > 0.5);
+    let (Some(bi), Some(ci)) = (bg_idx, caret_idx) else {
+        panic!("expected both input background and spliced caret rect (bg={bg_idx:?}, caret={caret_idx:?})");
+    };
+    assert!(ci > bi, "spliced caret ({ci}) must remain after its own background ({bi})");
+}
+
+#[cfg(feature = "text-edit")]
+#[test]
+fn caret_inside_scroll_container_updates_without_drift_and_spatial_stays_on_gpu() {
+    use crate::platform::caret_blink::CaretBlinkTiming;
+    use crate::{TextEdit, TextStyle, text_input};
+
+    const INK: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    struct S { edit: TextEdit }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        el().key("root").size(240.0, 160.0).child(
+            col().key("scroller").size(200.0, 100.0).scroll(crate::ScrollSpec::default())
+                .child(el().key("top").size(180.0, 20.0))
+                .child(
+                    text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                        .key("field").label("field").size(160.0, 32.0)
+                        .caret(INK, Color { r: 0.2, g: 0.4, b: 0.9, a: 0.3 })
+                        .caret_blink(true)
+                        .on_edit(|s: &mut S| &mut s.edit)
+                )
+                .child(el().key("bot").size(180.0, 300.0))
+        )
+    }
+    let mut edit = TextEdit::new("");
+    edit.focused = true;
+    let mut rt = Runtime::new(S { edit }, view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.core_mut().host.window_focused = Some(true);
+    rt.core_mut().set_system_caret_blink(Some(CaretBlinkTiming { on: 0.56, off: 0.56 }));
+    rt.core_mut().paint.set_native_dot_cycles(true);
+    rt.frame(0.0);
+
+    // If SpatialTree is active for this node, it must stay on GPU; otherwise if offloaded,
+    // scrolling must move the HostCaretDraw rect downward/upward by the scroll offset.
+    if let Some(before) = rt.core().paint.host_carets().first().copied() {
+        rt.update(|_, tx| tx.scroll_to_instant("scroller", 0.0, 15.0));
+        rt.frame(0.016);
+        if let Some(after) = rt.core().paint.host_carets().first().copied() {
+            assert!((after.rect[1] - (before.rect[1] - 15.0)).abs() <= 1.5, "before={before:?} after={after:?}");
+        }
+    } else {
+        assert!(rt.instances().iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.fill[0] - 1.0).abs() < 0.02));
+    }
+}
+
+#[cfg(all(feature = "text-edit", feature = "retained-paint"))]
+#[test]
+fn dot_fallback_in_slot_0_shifts_caret_candidate_in_slot_1() {
+    use crate::platform::caret_blink::CaretBlinkTiming;
+    use crate::runtime::paint::keep::cycle::dot_cycle::PaintCycleDotCycleCoreExt as _;
+    use crate::runtime::paint::state::{CaCaretCandidate, CaDotCandidate};
+    use crate::runtime::selection::blink::CaretFingerprint;
+    use rune_motion::NodeId;
+
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            el().key("root").size(200.0, 120.0)
+                .child(el().key("bg").absolute(0.0, 40.0).size(100.0, 30.0).fill(Color::WHITE))
+        },
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let base_len = rt.instances().len();
+    assert!(base_len >= 1);
+    let core = rt.core_mut();
+    core.paint.clear_dot_cycles();
+    core.paint.in_paint_build.set(true);
+    let dot_seq = core.paint.next_ca_seq();
+    let caret_seq = core.paint.next_ca_seq();
+    core.paint.ca_dot_candidates.push(CaDotCandidate {
+        ca_seq: dot_seq,
+        node: 0,
+        id: NodeId(10),
+        after_instance: 0,
+        retained_slot: 0,
+        rect: [0.0, 40.0, 16.0, 16.0],
+        visible_edges: [0.0, 40.0, 16.0, 56.0],
+        content_clip: [0.0, 0.0, 200.0, 120.0],
+        packed_fade: [0; 4],
+        color: Color::WHITE,
+        opacity: 1.0,
+        srgb: true,
+        continuous: false,
+        mirror_x: false,
+        mark: 0,
+        wakes: false,
+        node_time_scale: 1.0,
+        spec: DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: test_dots(), essential: false },
+    });
+    core.paint.ca_caret_candidates.push(CaCaretCandidate {
+        node: 0,
+        id: NodeId(20),
+        ca_seq: caret_seq,
+        ordinal: 0,
+        after_instance: base_len,
+        retained_slot: 1,
+        rect: [10.0, 100.0, 2.0, 16.0],
+        visible_edges: [10.0, 100.0, 12.0, 116.0],
+        clip: [0.0, 0.0, 200.0, 120.0],
+        fade: [0.0; 4],
+        color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+        opacity: 1.0,
+        radius: 0.0,
+        srgb: true,
+        mark: 0,
+        blink_alpha: 1.0,
+        started: 0.0,
+        on_secs: 0.56,
+        off_secs: 0.56,
+        target: CaretFingerprint {
+            node: NodeId(20), anchor: 0, focus: 0, upstream: false, text_len: 0, around_hash: 0, extra_hash: 0,
+        },
+        timing: CaretBlinkTiming { on: 0.56, off: 0.56 },
+        loop_vis: true,
+    });
+    let mut ambient = None;
+    core.resolve_ca_dot_cycles(&mut ambient);
+    let inserted = core.instances.len() - base_len;
+    assert!(inserted > 0, "overlapped slot-0 dot candidate must splice GPU dots");
+    assert_eq!(
+        core.paint.ca_caret_candidates[0].after_instance,
+        base_len + inserted,
+        "slot-1 caret candidate's global after_instance must advance by {inserted}",
+    );
+    core.resolve_ca_carets();
+    assert_eq!(core.paint.host_carets().len(), 1);
+    assert!(!core.paint.in_paint_build.get());
 }

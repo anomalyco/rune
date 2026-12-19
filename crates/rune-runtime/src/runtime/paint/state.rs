@@ -246,7 +246,7 @@ use super::*;
     /// True when any blinking/pulsing caret in the current frame remains GPU-painted.
     #[doc(hidden)] pub gpu_caret_blink: bool,
     /// True while inside a primary live paint build (between `clear_dot_cycles` and `resolve_ca_carets`).
-    #[doc(hidden)] pub in_paint_build: bool,
+    #[doc(hidden)] pub in_paint_build: std::rc::Rc<std::cell::Cell<bool>>,
     /// Monotonic paint-order sequence assigned to CA dot-cycle and caret offload candidates.
     #[doc(hidden)] pub ca_seq: u32,
     /// Earliest ambient wake interval armed by GPU-painted `El::dot_cycle` elements this frame.
@@ -439,7 +439,7 @@ impl PaintState {
             host_carets: Vec::new(),
             caret_blink_wake_due: None,
             gpu_caret_blink: false,
-            in_paint_build: false,
+            in_paint_build: std::rc::Rc::new(std::cell::Cell::new(false)),
             ca_seq: 0,
             dot_cycle_ambient: None,
             has_materials: false,

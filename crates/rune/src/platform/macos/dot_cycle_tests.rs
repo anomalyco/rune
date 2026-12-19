@@ -576,3 +576,31 @@ fn caret_blink_animation_timing_bounds_and_timeout() {
     assert!(blink_animation_timing(10.0, 0.0, 0.56, 100.0, 110.0).is_none());
     assert!(blink_animation_timing(10.0, 0.56, f64::NAN, 100.0, 110.0).is_none());
 }
+
+#[test]
+fn caret_layers_marks_setup_failed_without_root_layer_and_resets_on_detach() {
+    use super::super::caret::CaretLayers;
+    use crate::runtime::HostCaretDraw;
+
+    let flag = Rc::new(Cell::new(PresentFlag::default()));
+    let mut layers = CaretLayers::new(flag);
+    assert!(!layers.setup_failed());
+    let draw = HostCaretDraw {
+        id: NodeId(7),
+        ordinal: 0,
+        rect: [10.0, 10.0, 2.0, 16.0],
+        clip: [0.0, 0.0, 100.0, 100.0],
+        color: Color::WHITE,
+        opacity: 1.0,
+        radius: 1.0,
+        started: 0.0,
+        on_secs: 0.56,
+        off_secs: 0.56,
+    };
+    let mut presented = false;
+    layers.present(&[draw], 1.0, SRGB_SDR, 0.0, || presented = true);
+    assert!(presented, "Metal present closure must still run on setup failure");
+    assert!(layers.setup_failed(), "missing root layer must flag setup_failed for GPU recovery");
+    layers.detach_all();
+    assert!(!layers.setup_failed(), "detach_all must clear setup_failed for retry after recovery");
+}

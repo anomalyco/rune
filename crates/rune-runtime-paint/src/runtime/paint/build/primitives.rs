@@ -431,6 +431,11 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         let ca_caret_eligible = self.paint.native_dot_cycles
             && cfg!(any(feature = "retained-paint", test, feature = "test-helpers"))
             && self.tree.nodes[i].input.is_some()
+            && self.paint.spatial.cur_sid_of(i) == 0
+            && !gliding
+            && !pos_gliding
+            && !pc_gliding[0]
+            && !pc_gliding[1]
             && !self.paint.is_snapshot()
             && self.frame.live.visible()
             && (self.time_scale - 1.0).abs() <= 1e-5

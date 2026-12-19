@@ -130,7 +130,7 @@ pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) 
 #[inline(never)]
 fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> bool {
     let s = rt.env.scale;
-    if !(s.is_finite() && s > 0.0) || !rt.paint.host_dot_cycles.is_empty() {
+    if !(s.is_finite() && s > 0.0) || !rt.paint.host_dot_cycles.is_empty() || !rt.paint.host_carets.is_empty() {
         return false;
     }
     let vp = PresentRect::new(0.0, 0.0, rt.viewport.0, rt.viewport.1);

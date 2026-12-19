@@ -677,8 +677,8 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
                 let first_rect = scratch[0].rect;
                 self.splice_ca_fallback(base_at, at, cand.retained_slot, cand.mark, &scratch, retained_active);
                 for cc in &mut self.paint.ca_caret_candidates {
-                    if cc.retained_slot == cand.retained_slot
-                        && (cc.after_instance > base_at || (cc.after_instance == base_at && cc.ca_seq > cand.ca_seq))
+                    if (cc.after_instance, cc.retained_slot, cc.ca_seq)
+                        > (base_at, cand.retained_slot, cand.ca_seq)
                     {
                         cc.after_instance += count;
                     }
@@ -745,7 +745,7 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
         if !self.paint.ca_caret_candidates.is_empty() {
             self.resolve_ca_carets_cold();
         }
-        self.paint.in_paint_build = false;
+        self.paint.in_paint_build.set(false);
         if let Some(due) = self.paint.caret_blink_wake_due.take()
             && (self.paint.gpu_caret_blink || self.paint.host_carets.is_empty())
         {
