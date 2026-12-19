@@ -164,7 +164,7 @@ impl PrimaryPointer {
     pub shader_status_reads: std::cell::RefCell<Vec<u64>>,
     #[doc(hidden)] pub network_status: Rc<std::cell::Cell<crate::NetworkStatus>>, #[doc(hidden)] pub network_status_read: std::cell::Cell<bool>,
     pub clock_generation: Rc<std::cell::Cell<u64>>, pub clock_generation_read: std::cell::Cell<bool>,
-    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub shortcuts_inhibit_status_read: std::cell::Cell<bool>,
+    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub shortcuts_inhibit_status_read: std::cell::Cell<bool>, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: std::cell::Cell<bool>,
     pub wall_now_ns: Rc<std::cell::Cell<i128>>,
     #[doc(hidden)] pub wall_wake: std::cell::Cell<Option<i128>>,
     pub display_features: Option<Rc<[display_features::DisplayFeature]>>,
@@ -245,7 +245,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read), (&*self.keyboard_inset_read, &*other.keyboard_inset_read),
+            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read), (&self.blur_allowed_read, &other.blur_allowed_read), (&*self.keyboard_inset_read, &*other.keyboard_inset_read),
         ] {
             dst.set(dst.get() || src.get());
         }

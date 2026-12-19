@@ -122,7 +122,7 @@ pub use locale::DecimalSymbols;
 pub use locale::NameWidth;
 pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
-pub use renderer_kind::{RenderTier, RendererKind};
+pub use renderer_kind::{BlurPolicy, RenderTier, RendererKind};
 #[doc(hidden)]
 pub use rest_hooks::hash_usable_cap;
 #[doc(hidden)]

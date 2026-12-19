@@ -159,7 +159,7 @@ impl RuntimeCore {
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, blur_allowed_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
@@ -262,7 +262,7 @@ impl Measurement<'_> {
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
             shader_status_reads: Default::default(),
-            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false),
+            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false), blur_allowed: self.blur_allowed.clone(), blur_allowed_read: std::cell::Cell::new(false),
             clock_generation: self.clock_generation.clone(), clock_generation_read: std::cell::Cell::new(false),
             wall_now_ns: self.wall_now_ns.clone(),
             wall_wake: std::cell::Cell::new(None),
@@ -525,7 +525,7 @@ impl Measurement<'_> {
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read),
             clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
@@ -638,7 +638,7 @@ impl Measurement<'_> {
             let mut shader_reads = cx.shader_status_reads.into_inner();
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
-            self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status;
+            self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status; self.blur_allowed_read = cx.blur_allowed_read.get() || replayed.blur_allowed;
             self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation; self.keyboard_inset_read = cx.keyboard_inset_read.get() || replayed.keyboard_inset;
             self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -774,7 +774,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub wm_state_read: Option<bool>, #[doc(hidden)] pub window_focused_read: Option<bool>,
     #[doc(hidden)] pub primary_pointer_read: Option<bool>, #[doc(hidden)] pub edr_headroom_read: Option<bool>,
     #[doc(hidden)] pub shader_status_reads: Option<Vec<u64>>,
-    #[doc(hidden)] pub network_status_read: Option<bool>, #[doc(hidden)] pub shortcuts_inhibit_status_read: Option<bool>,
+    #[doc(hidden)] pub network_status_read: Option<bool>, #[doc(hidden)] pub shortcuts_inhibit_status_read: Option<bool>, #[doc(hidden)] pub blur_allowed_read: Option<bool>,
     #[doc(hidden)] pub clock_generation_read: Option<bool>, #[doc(hidden)] pub keyboard_inset_read: Option<bool>, #[doc(hidden)] pub view_wall_wake: Option<Option<i128>>,
     #[doc(hidden)] pub app_drag_read: Option<AppDragCommitRead>,
     #[doc(hidden)] pub layout_reads: layout_read::LayoutReads,

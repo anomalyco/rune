@@ -118,6 +118,7 @@ impl RuntimeCore {
             self.track_marks,
             self.reduced_motion,
             self.host.system_reduced_transparency,
+            self.host.blur_allowed(),
             self.env.system_dark,
             self.host.window_focused,
             self.host.nonactivating_overlay,

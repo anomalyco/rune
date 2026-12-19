@@ -454,6 +454,9 @@ impl<S: 'static> App<S> {
         if !scene_setup.is_empty() {
             self.runtime.scene_setup = Some(scene_setup);
         }
+        if let Some(policy) = self.window_options.blur_policy_override() {
+            self.runtime.blur_policy = policy;
+        }
         Ok((self.spec, state, self.shared, self.runtime))
     }
 }

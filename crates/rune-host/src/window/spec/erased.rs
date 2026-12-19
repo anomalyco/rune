@@ -701,6 +701,7 @@ mod hosted {
             ) {
                 app.rest_after = after;
             }
+            app.window_options.set_blur_policy_override(self.spec.options.blur_policy_override());
         }
         fn has_playground(&self) -> bool {
             self.spec.app.playground.as_ref().is_some_and(ErasedPlayground::is_enabled) && self.spec.app.attach_playground.is_some()
@@ -715,7 +716,7 @@ mod hosted {
         fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, StartError> { self.spec.app.try_resolve_args(inherited) }
         fn build(self: Box<Self>, req: HostedBuildRequest<'_>, on_core: &mut dyn FnMut(&mut RuntimeCore)) -> Result<HostedBuiltWindow, StartError> {
             let Erased { spec: WindowSpec { key, mut app, options, .. }, handle, secondary } = *self;
-            if req.sync_window_options { app.window_options = options.clone(); }
+            if req.sync_window_options { app.window_options = options.clone(); } else { app.window_options.set_blur_policy_override(options.blur_policy_override()); }
             let shared_defaults = SharedWindowDefaults::from_app(&app);
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             let overlay_defaults = req.attach_guards.then(|| crate::overlay::headless::overlay_defaults_from_app(&app));

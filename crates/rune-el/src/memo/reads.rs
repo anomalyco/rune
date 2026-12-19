@@ -15,7 +15,7 @@ mod api;
 mod dep_scratch;
 
 #[doc(hidden)] pub use api::{
-    read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    read_a11y_active, read_anchor_placement, read_blur_allowed, read_caret, read_clock_generation, read_edr_headroom,
     read_external_generation,
     read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, record_keyboard_shift, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status,
@@ -86,7 +86,7 @@ pub use api::{
     /// A `Cx::system_chrome` read: its live shared cell and the preferences it returned.
     SystemChrome(Rc<Cell<crate::SystemChrome>>, crate::SystemChrome),
     /// A `Cx::shortcuts_inhibit_status` read: its live shared cell and the status it returned.
-    ShortcutsInhibitStatus(Rc<Cell<crate::ShortcutsInhibitStatus>>, crate::ShortcutsInhibitStatus),
+    ShortcutsInhibitStatus(Rc<Cell<crate::ShortcutsInhibitStatus>>, crate::ShortcutsInhibitStatus), BlurAllowed(Rc<Cell<bool>>, bool),
 }
 
 impl PartialEq for Read {
@@ -116,7 +116,7 @@ impl PartialEq for Read {
             (Read::ExternalGeneration(a, x), Read::ExternalGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
-            (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y, (Read::BlurAllowed(a, x), Read::BlurAllowed(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -160,7 +160,7 @@ impl Seen {
             Read::ExternalGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
             Read::SystemChrome(cell, value) => cell.get() == *value,
-            Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value,
+            Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value, Read::BlurAllowed(cell, value) => cell.get() == *value,
         }
     }
 }
@@ -208,7 +208,7 @@ impl Seen {
                 });
             }
             Read::SystemChrome(..) => {}
-            Read::ShortcutsInhibitStatus(..) => replayed.shortcuts_inhibit_status = true,
+            Read::ShortcutsInhibitStatus(..) => replayed.shortcuts_inhibit_status = true, Read::BlurAllowed(..) => replayed.blur_allowed = true,
         }
     }
 }
@@ -263,7 +263,7 @@ impl Seen {
     #[doc(hidden)] pub edr_headroom: bool,
     pub shader_statuses: Vec<u64>,
     #[doc(hidden)] pub network_status: bool,
-    pub shortcuts_inhibit_status: bool,
+    pub shortcuts_inhibit_status: bool, pub blur_allowed: bool,
     #[doc(hidden)] pub clock_generation: bool, #[doc(hidden)] pub keyboard_inset: bool,
     pub wall_wake: Option<i128>, #[doc(hidden)] pub keyboard_shift: Option<crate::KeyboardShift>,
     #[doc(hidden)] pub retained_seen: bool,
