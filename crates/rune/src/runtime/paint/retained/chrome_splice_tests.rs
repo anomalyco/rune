@@ -418,7 +418,10 @@ fn close_ineligible_memo_survives_unrelated_commit_and_invalidates_on_scrollport
     // Frame 2: unrelated sibling commit bumps `nodes_gen`; memo must survive without reopening,
     // splicing, or clearing `PaintKeep::recording`, and must refresh `entry.nodes_gen`.
     let ng1 = rt.core().tree.nodes_gen();
-    rt.update(|s, _| s.sibling_tick += 1);
+    rt.update(|s, tx| {
+        s.sibling_tick += 1;
+        tx.instant();
+    });
     let _ = rt.frame(1.0 / 60.0);
     let ng2 = rt.core().tree.nodes_gen();
     assert_ne!(ng2, ng1, "sibling commit must bump nodes_gen");
@@ -440,15 +443,53 @@ fn close_ineligible_memo_survives_unrelated_commit_and_invalidates_on_scrollport
         "surviving memo must refresh stored nodes_gen"
     );
 
-    // Ancestor visual change invalidates memo env without changing scrollport epochs.
-    rt.update(|s, _| s.wrap_opacity = 0.6);
+    // Ancestor visual change snaps via `tx.instant()` (a bare `Runtime` keeps `Commit::Animate`
+    // motion, so default springs would otherwise stay `< 1.0` and keep an enclosing `Kind::Layer`
+    // open past a single frame) and invalidates memo env without changing scrollport epochs.
+    rt.update(|s, tx| {
+        s.wrap_opacity = 0.6;
+        tx.instant();
+    });
     let _ = rt.frame(1.0 / 60.0);
     assert!(rt.present_layer_content(RetainedLayerId(46)).is_none());
+    assert!(
+        rt.core()
+            .paint
+            .keep
+            .or_init()
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .all(|m| m.id != RetainedLayerId(46)),
+        "ancestor opacity change must invalidate close_ineligible_memo before layer_depth passthrough"
+    );
 
-    // Restoring ancestor opacity and fixing the scrollport driver must invalidate and certify.
-    rt.update(|s, _| {
+    // Restoring ancestor opacity with the skewed driver still attached re-populates the memo.
+    rt.update(|s, tx| {
         s.wrap_opacity = 1.0;
+        tx.instant();
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    let ng4 = rt.core().tree.nodes_gen();
+    assert!(rt.present_layer_content(RetainedLayerId(46)).is_none());
+    assert!(
+        rt.core()
+            .paint
+            .keep
+            .or_init()
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .any(|m| m.id == RetainedLayerId(46) && m.nodes_gen == ng4),
+        "restoring ancestor opacity with skewed driver must re-populate close_ineligible_memo"
+    );
+
+    // Fixing the scrollport driver must invalidate the memo and certify immediately.
+    rt.update(|s, tx| {
         s.skewed = false;
+        tx.instant();
     });
     let _ = rt.frame(1.0 / 60.0);
     assert!(
