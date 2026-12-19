@@ -14,6 +14,7 @@ use crate::Autofill;
 use crate::platform::ios::host::objc::add_method;
 use crate::platform::ios::view::{handle_text_resigned, mutate_text_session, query_text_session};
 
+use super::super::traits::UI_WRITING_TOOLS_BEHAVIOR_NONE;
 use super::positions::{read_range_for, return_range};
 use super::{bridge_ptr, read_ns_string, set_bridge_ptr, with_bridge};
 
@@ -59,6 +60,8 @@ pub(super) unsafe fn register_methods(builder: &mut ClassBuilder) {
         add_method!(builder, sel!(isSecureTextEntry), c"B@:", ti_is_secure_text_entry => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
         add_method!(builder, sel!(enablesReturnKeyAutomatically), c"B@:", ti_enables_return_key_automatically => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
         add_method!(builder, sel!(textContentType), c"@@:", ti_text_content_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        add_method!(builder, sel!(writingToolsBehavior), c"q@:", ti_writing_tools_behavior => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(allowedWritingToolsResultOptions), c"Q@:", ti_allowed_writing_tools_result_options => extern "C-unwind" fn(*mut AnyObject, Sel) -> usize);
 
         // UIKeyInput
         add_method!(builder, sel!(hasText), c"B@:", ti_has_text => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
@@ -166,6 +169,21 @@ extern "C-unwind" fn ti_is_secure_text_entry(this: *mut AnyObject, _cmd: Sel) ->
 
 extern "C-unwind" fn ti_enables_return_key_automatically(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
     NO
+}
+
+extern "C-unwind" fn ti_writing_tools_behavior(this: *mut AnyObject, _cmd: Sel) -> isize {
+    // SAFETY: UIKit calls `writingToolsBehavior` on a live main-thread `RuneTextInput`.
+    unsafe { with_bridge(this, |b| b.traits.get().writing_tools_behavior) }
+        .unwrap_or(UI_WRITING_TOOLS_BEHAVIOR_NONE)
+}
+
+extern "C-unwind" fn ti_allowed_writing_tools_result_options(
+    this: *mut AnyObject,
+    _cmd: Sel,
+) -> usize {
+    // SAFETY: UIKit calls `allowedWritingToolsResultOptions` on a live main-thread `RuneTextInput`.
+    unsafe { with_bridge(this, |b| b.traits.get().allowed_writing_tools_result_options) }
+        .unwrap_or(0)
 }
 
 extern "C-unwind" fn ti_text_content_type(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {

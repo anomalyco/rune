@@ -4,7 +4,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use rune_objc::foundation::NSArray;
 use rune_objc::{
     AnyObject, BOOL, CGFloat, CGPoint, CGRect, CGSize, Class, NSString, RcBlock, Retained, Sel,
     YES, class, from_objc_bool, ivar_ptr_mut, lookup_class, msg_send, msg_send_super, sel,
@@ -18,13 +17,19 @@ use crate::platform::ios::context_menu::{
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::host::objc::{
-    add_method, downcast_ref, lookup_protocol, opt_obj_ptr, responds_to, rune_subclass,
+    add_method, lookup_protocol, opt_obj_ptr, responds_to, rune_subclass,
 };
 use crate::platform::ios::view::{
     handle_edit_menu_dismissed, handle_edit_menu_pick, handle_edit_menu_popup_pick,
+    query_writing_tools_enabled,
 };
 
-use super::{EditMenuActions, EditMenuContent, EditMenuNode};
+use super::suggested::{
+    append_menu_elements, collect_writing_tools_actions, find_suggested_paste_command,
+};
+use super::{
+    EditMenuActions, EditMenuContent, EditMenuNode, standard_menu_allows_writing_tools,
+};
 
 const DELEGATE_STATE_IVAR: &CStr = c"_runeEditMenuState";
 
@@ -205,44 +210,6 @@ unsafe fn make_ui_menu(
     }
 }
 
-/// Recursively scans UIKit's `suggestedActions` (`NSArray<UIMenuElement *> *`) and nested
-/// `UIMenu.children` for the system-authenticated `paste:` `UICommand` so iOS 16+ preserves
-/// paste authorization without triggering the "Allow Paste" alert.
-unsafe fn find_suggested_paste_command(
-    elements: *mut AnyObject,
-    depth: usize,
-) -> Option<Retained<AnyObject>> {
-    if elements.is_null() || depth >= 8 {
-        return None;
-    }
-    // SAFETY: UIKit delivers `NSArray<UIMenuElement *> *` on the main thread.
-    let arr = unsafe {
-        elements
-            .as_ref()
-            .and_then(|o| downcast_ref::<NSArray>(o, class!(NSArray)))
-    }?;
-    for idx in 0..arr.count() {
-        let Some(elem) = arr.object_at_index(idx) else {
-            continue;
-        };
-        // SAFETY: guarded selector checks on a live main-thread `UIMenuElement`.
-        if unsafe { responds_to(elem.as_ptr(), sel!(action)) } {
-            let action: Option<Sel> = unsafe { msg_send![&*elem, action] };
-            if action == Some(sel!(paste:)) {
-                return Some(elem);
-            }
-        }
-        // SAFETY: guarded selector check for nested `UIMenu.children`.
-        if unsafe { responds_to(elem.as_ptr(), sel!(children)) } {
-            let children: *mut AnyObject = unsafe { msg_send![&*elem, children] };
-            if let Some(found) = unsafe { find_suggested_paste_command(children, depth + 1) } {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
 unsafe fn make_paste_command(
     classes: &UiMenuClasses,
     title: &NSString,
@@ -272,13 +239,14 @@ unsafe fn build_standard_menu(
     slot: &Arc<WakeSlot>,
     classes: &UiMenuClasses,
     suggested_paste: Option<&Retained<AnyObject>>,
+    extra_elements: &[Retained<AnyObject>],
 ) -> Option<Retained<AnyObject>> {
     let list = actions.ordered_actions();
     if list.is_empty() {
         return None;
     }
     // SAFETY: main thread with verified `NSMutableArray`.
-    let arr = unsafe { new_mutable_array(classes.array, list.len()) }?;
+    let arr = unsafe { new_mutable_array(classes.array, list.len() + extra_elements.len()) }?;
     for act in list {
         let title = NSString::from_str(&action_title(act));
         if act == EditAction::Paste
@@ -316,6 +284,8 @@ unsafe fn build_standard_menu(
             let _: () = unsafe { msg_send![&*arr, addObject: ui_act.as_ptr()] };
         }
     }
+    // SAFETY: `arr` is a live `NSMutableArray` and `extra_elements` are live `UIMenuElement`s.
+    unsafe { append_menu_elements(&arr, extra_elements) };
     // SAFETY: `UIMenu` factory selector was verified in `UiMenuClasses::load`.
     unsafe { make_ui_menu(classes, "", 0, &arr) }
 }
@@ -486,11 +456,32 @@ extern "C-unwind" fn em_menu_for_config(
         };
         // SAFETY: `suggested` is null or UIKit's live `NSArray<UIMenuElement *> *` on main thread.
         let suggested_paste = unsafe { find_suggested_paste_command(suggested, 0) };
+        let allow_wt = state.slot.upgrade().is_some_and(|view| {
+            // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+            unsafe { query_writing_tools_enabled(&view) }
+        });
+        let suggested_wt = if allow_wt {
+            // SAFETY: `suggested` is null or UIKit's live `NSArray<UIMenuElement *> *` on main thread.
+            unsafe { collect_writing_tools_actions(suggested) }
+        } else {
+            Vec::new()
+        };
         let menu = match content {
             EditMenuContent::Standard(actions) => {
+                let extra = if standard_menu_allows_writing_tools(actions, allow_wt) {
+                    suggested_wt.as_slice()
+                } else {
+                    &[]
+                };
                 // SAFETY: main thread with verified `UiMenuClasses`.
                 unsafe {
-                    build_standard_menu(actions, &state.slot, &classes, suggested_paste.as_ref())
+                    build_standard_menu(
+                        actions,
+                        &state.slot,
+                        &classes,
+                        suggested_paste.as_ref(),
+                        extra,
+                    )
                 }
             }
             EditMenuContent::Popup(plan) => {
@@ -502,7 +493,19 @@ extern "C-unwind" fn em_menu_for_config(
                         &classes,
                         suggested_paste.as_ref(),
                     )
-                    .and_then(|children| make_ui_menu(&classes, "", 0, &children))
+                    .and_then(|children| {
+                        if !suggested_wt.is_empty() && plan.sections.len() > 1
+                            && let Some(wt_arr) = new_mutable_array(classes.array, suggested_wt.len())
+                        {
+                            append_menu_elements(&wt_arr, &suggested_wt);
+                            if let Some(inline) = make_ui_menu(&classes, "", UI_MENU_OPTIONS_DISPLAY_INLINE, &wt_arr) {
+                                let (): () = msg_send![&*children, addObject: inline.as_ptr()];
+                            }
+                        } else if !suggested_wt.is_empty() {
+                            append_menu_elements(&children, &suggested_wt);
+                        }
+                        make_ui_menu(&classes, "", 0, &children)
+                    })
                 }
             }
         };

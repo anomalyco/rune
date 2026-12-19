@@ -445,7 +445,7 @@ impl RuntimeCore {
     /// [`El::secure`](crate::El::secure) subtree, or carrying inherited `El::secure` ancestry on
     /// an offscreen virtual input).
     #[inline]
-    fn focused_ime_is_secure(&self) -> bool {
+    #[doc(hidden)] pub fn focused_ime_is_secure(&self) -> bool {
         self.focused_input()
             .is_some_and(|i| i.edit.is_secure() || i.secure)
             || self
@@ -539,8 +539,8 @@ impl RuntimeCore {
     /// Whether the focused secure field currently contains non-empty text (without revealing it).
     #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn focused_secure_nonempty(&self) -> bool {
-        self.focused_input()
-            .is_some_and(|i| i.edit.is_secure() && !i.edit.text.is_empty())
+        self.focused_ime_is_secure()
+            && self.focused_input().is_some_and(|i| !i.edit.text.is_empty())
     }
 
     /// Editing metadata of the currently focused editable text field (plain or secure), for
@@ -558,7 +558,7 @@ impl RuntimeCore {
         if self.focused_index().is_some_and(|i| !self.can_focus(i)) {
             return None;
         }
-        Some((input.input_mode, input.single_line, input.edit.is_secure()))
+        Some((input.input_mode, input.single_line, input.edit.is_secure() || self.focused_ime_is_secure()))
     }
 
     /// Routes committed soft-keyboard text into the focused secure field as `Key::Text`,
