@@ -146,17 +146,28 @@ pub fn commit_budget_ms() -> Option<f64> {
 }
 
 /// Bit 0 of `WATCH_GEN` marks an exclusive in-flight update to the shared turn/window slots.
-/// Active generation IDs are always even and non-zero (`2, 4, 6, ...`); `TRANSITION_GEN` (`1`)
-/// marks an attach or detach resetting shared state before publishing a generation or `0`.
+/// Bit 1 marks a deferred detach requested while a `SlotGuard` held `BUSY_BIT`; the holder clears
+/// shared state and resets `WATCH_GEN` to `0` on drop. Active generation IDs are always non-zero
+/// multiples of `GEN_STEP` (`4, 8, 12, ...`); `TRANSITION_GEN` (`1`) marks an attach or detach
+/// resetting shared state before publishing a generation or `0`.
 #[cfg(not(target_arch = "wasm32"))]
 const BUSY_BIT: u64 = 1;
 #[cfg(not(target_arch = "wasm32"))]
+const DETACH_BIT: u64 = 1 << 1;
+#[cfg(not(target_arch = "wasm32"))]
+const GEN_FLAGS_MASK: u64 = BUSY_BIT | DETACH_BIT;
+#[cfg(not(target_arch = "wasm32"))]
 const TRANSITION_GEN: u64 = BUSY_BIT;
+#[cfg(not(target_arch = "wasm32"))]
+const GEN_STEP: u64 = 1 << 2;
+/// Default maximum wait for an in-flight `BUSY_BIT` writer during detachment or slot contention.
+#[cfg(not(target_arch = "wasm32"))]
+const DETACH_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[cfg(not(target_arch = "wasm32"))]
 static WATCH_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_arch = "wasm32"))]
-static NEXT_GEN: AtomicU64 = AtomicU64::new(2);
+static NEXT_GEN: AtomicU64 = AtomicU64::new(GEN_STEP);
 #[cfg(not(target_arch = "wasm32"))]
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,26 +186,67 @@ thread_local! {
     static LAST_WINDOW: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Atomically transitions `WATCH_GEN` from `gen_id` to `target`, spinning briefly only if an
-/// in-flight update on the same `gen_id` currently holds `BUSY_BIT`. Returns `false` if `gen_id`
-/// is invalid, transitioning, or has already been replaced by another generation.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+const fn is_valid_gen(gen_id: u64) -> bool {
+    gen_id != 0 && (gen_id & GEN_FLAGS_MASK) == 0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+const fn decode_active_gen(raw: u64) -> u64 {
+    if (raw & DETACH_BIT) != 0 {
+        0
+    } else {
+        raw & !GEN_FLAGS_MASK
+    }
+}
+
+/// Spins briefly, yields, and then sleeps in short increments until `timeout` elapses, returning
+/// `false` once the budget is exhausted so contended waiters never spin indefinitely.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-fn claim_generation(gen_id: u64, target: u64) -> bool {
-    if gen_id == 0 || (gen_id & BUSY_BIT) != 0 {
+fn wait_for_slot(spins: &mut u32, start: &mut Option<Instant>, timeout: Duration) -> bool {
+    if *spins < 64 {
+        *spins += 1;
+        std::hint::spin_loop();
+        return true;
+    }
+    let elapsed = start.get_or_insert_with(now).elapsed();
+    let Some(remaining) = timeout.checked_sub(elapsed) else {
+        return false;
+    };
+    if remaining.is_zero() {
+        return false;
+    }
+    if *spins < 128 {
+        *spins += 1;
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+    true
+}
+
+/// Atomically transitions `WATCH_GEN` from `gen_id` to `target`, waiting up to `timeout` if an
+/// in-flight update on the same `gen_id` currently holds `BUSY_BIT`. Returns `false` if `gen_id`
+/// is invalid, transitioning/detaching, replaced by another generation, or still contended past
+/// `timeout`.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn claim_generation(gen_id: u64, target: u64, timeout: Duration) -> bool {
+    if !is_valid_gen(gen_id) {
         return false;
     }
     let busy = gen_id | BUSY_BIT;
     let mut spins = 0u32;
+    let mut start = None;
     loop {
         match WATCH_GEN.compare_exchange_weak(gen_id, target, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return true,
             Err(cur) if cur == gen_id || cur == busy => {
-                spins = spins.wrapping_add(1);
-                if spins <= 64 {
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::yield_now();
+                if !wait_for_slot(&mut spins, &mut start, timeout) {
+                    return false;
                 }
             }
             Err(_) => return false,
@@ -211,7 +263,7 @@ struct SlotGuard(u64);
 impl SlotGuard {
     #[inline]
     fn try_lock(gen_id: u64) -> Option<Self> {
-        claim_generation(gen_id, gen_id | BUSY_BIT).then_some(Self(gen_id))
+        claim_generation(gen_id, gen_id | BUSY_BIT, DETACH_TIMEOUT).then(|| Self(gen_id))
     }
 }
 
@@ -219,7 +271,12 @@ impl SlotGuard {
 impl Drop for SlotGuard {
     #[inline]
     fn drop(&mut self) {
-        WATCH_GEN.store(self.0, Ordering::Release);
+        let busy = self.0 | BUSY_BIT;
+        match WATCH_GEN.compare_exchange(busy, self.0, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {}
+            Err(cur) if cur == (busy | DETACH_BIT) => finish_deferred_detach(self.0),
+            Err(_) => {}
+        }
     }
 }
 
@@ -295,7 +352,7 @@ pub fn now_ns() -> u64 {
 #[inline(always)]
 #[doc(hidden)]
 pub fn active_gen() -> u64 {
-    WATCH_GEN.load(Ordering::Relaxed) & !BUSY_BIT
+    decode_active_gen(WATCH_GEN.load(Ordering::Relaxed))
 }
 
 /// Returns `true` while `gen_id` is still the active watchdog generation (ignoring `BUSY_BIT`).
@@ -303,9 +360,7 @@ pub fn active_gen() -> u64 {
 #[inline(always)]
 #[doc(hidden)]
 pub fn is_generation_active(gen_id: u64) -> bool {
-    gen_id != 0
-        && (gen_id & BUSY_BIT) == 0
-        && (WATCH_GEN.load(Ordering::Acquire) & !BUSY_BIT) == gen_id
+    is_valid_gen(gen_id) && decode_active_gen(WATCH_GEN.load(Ordering::Acquire)) == gen_id
 }
 
 /// Returns `true` when the calling thread owns generation `gen_id`.
@@ -313,7 +368,38 @@ pub fn is_generation_active(gen_id: u64) -> bool {
 #[inline(always)]
 #[doc(hidden)]
 pub fn is_watched_thread(gen_id: u64) -> bool {
-    gen_id != 0 && (gen_id & BUSY_BIT) == 0 && THREAD_GEN.get() == gen_id
+    is_valid_gen(gen_id) && THREAD_GEN.get() == gen_id
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_thread_state_for(gen_id: u64) {
+    if !is_valid_gen(gen_id) {
+        return;
+    }
+    let _cleared = THREAD_GEN
+        .try_with(|cell| {
+            if cell.get() == gen_id {
+                cell.set(0);
+                let _d = TURN_DEPTH.try_with(|d| d.set(0)).is_ok();
+                let _w = LAST_WINDOW
+                    .try_with(|w| {
+                        if let Ok(mut slot) = w.try_borrow_mut() {
+                            *slot = None;
+                        }
+                    })
+                    .is_ok();
+            }
+        })
+        .is_ok();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn finish_deferred_detach(gen_id: u64) {
+    clear_shared_state();
+    clear_thread_state_for(gen_id);
+    WATCH_GEN.store(0, Ordering::SeqCst);
 }
 
 /// Claims the global atomic slot for the calling (UI) thread. Returns `None` if a watchdog is
@@ -321,9 +407,9 @@ pub fn is_watched_thread(gen_id: u64) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn attach_current_thread() -> Option<u64> {
-    let mut gen_id = NEXT_GEN.fetch_add(2, Ordering::Relaxed);
+    let mut gen_id = NEXT_GEN.fetch_add(GEN_STEP, Ordering::Relaxed);
     if gen_id == 0 {
-        gen_id = NEXT_GEN.fetch_add(2, Ordering::Relaxed);
+        gen_id = NEXT_GEN.fetch_add(GEN_STEP, Ordering::Relaxed);
     }
     let _ = epoch();
     WATCH_GEN
@@ -337,25 +423,78 @@ pub fn attach_current_thread() -> Option<u64> {
     Some(gen_id)
 }
 
-/// Clears shared state and releases the global atomic slot if `gen_id` is still active.
+/// Clears shared state and releases the global atomic slot if `gen_id` is still active, waiting
+/// up to `timeout` for any in-flight `BUSY_BIT` writer to finish.
+///
+/// Returns `true` when `gen_id` is detached and cleared (or was already inactive), or `false` if
+/// `gen_id` is invalid or remained contended past `timeout` (in which case `DETACH_BIT` defers
+/// cleanup to that writer's `SlotGuard` drop without overwriting live shared state).
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-pub fn detach_generation(gen_id: u64) {
-    // Transition `gen_id -> TRANSITION_GEN` first so in-flight writers for `gen_id` drain and no
-    // new watchdog can attach until all shared state is cleared and `0` is published.
-    if claim_generation(gen_id, TRANSITION_GEN) {
-        clear_shared_state();
-        WATCH_GEN.store(0, Ordering::SeqCst);
+pub fn detach_generation_within(gen_id: u64, timeout: Duration) -> bool {
+    if !is_valid_gen(gen_id) {
+        return false;
     }
-    let _cleared = THREAD_GEN
-        .try_with(|cell| {
-            if cell.get() == gen_id {
-                cell.set(0);
-                let _d = TURN_DEPTH.try_with(|d| d.set(0)).is_ok();
-                let _w = LAST_WINDOW.try_with(|w| *w.borrow_mut() = None).is_ok();
+    let busy = gen_id | BUSY_BIT;
+    let detaching = busy | DETACH_BIT;
+    let mut spins = 0u32;
+    let mut start = None;
+    let mut cur = gen_id;
+    let detached = loop {
+        if cur == gen_id {
+            match WATCH_GEN.compare_exchange_weak(
+                gen_id,
+                TRANSITION_GEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    clear_shared_state();
+                    clear_thread_state_for(gen_id);
+                    WATCH_GEN.store(0, Ordering::SeqCst);
+                    break true;
+                }
+                Err(next) => cur = next,
             }
-        })
-        .is_ok();
+        } else if cur == busy {
+            match WATCH_GEN.compare_exchange_weak(
+                busy,
+                detaching,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    cur = detaching;
+                    continue;
+                }
+                Err(next) => cur = next,
+            }
+        } else if cur == detaching {
+            if !wait_for_slot(&mut spins, &mut start, timeout) {
+                break false;
+            }
+            cur = WATCH_GEN.load(Ordering::Acquire);
+            continue;
+        } else {
+            break true;
+        }
+        if cur != gen_id && cur != busy && cur != detaching {
+            break true;
+        }
+        if !wait_for_slot(&mut spins, &mut start, timeout) {
+            break false;
+        }
+    };
+    clear_thread_state_for(gen_id);
+    detached
+}
+
+/// Clears shared state and releases the global atomic slot if `gen_id` is still active, waiting
+/// up to the default `250 ms` timeout for any in-flight `BUSY_BIT` writer to finish.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn detach_generation(gen_id: u64) -> bool {
+    detach_generation_within(gen_id, DETACH_TIMEOUT)
 }
 
 /// Outcome of calling [`arm_turn`] on the current thread.
@@ -509,6 +648,7 @@ fn sync_window_str(key: &str) {
 #[doc(hidden)]
 pub struct WindowGuard {
     gen_id: u64,
+    seq: u64,
     prev_had: bool,
     prev_key: Option<String>,
     _not_send: PhantomData<*const ()>,
@@ -519,6 +659,7 @@ impl WindowGuard {
     const fn inactive() -> Self {
         Self {
             gen_id: 0,
+            seq: 0,
             prev_had: false,
             prev_key: None,
             _not_send: PhantomData,
@@ -536,6 +677,10 @@ pub fn push_window(gen_id: u64, key: &str) -> WindowGuard {
     let Some(_slot) = SlotGuard::try_lock(gen_id) else {
         return WindowGuard::inactive();
     };
+    let (seq, phase) = unpack(PACKED.load(Ordering::Relaxed));
+    if phase == UiPhase::Idle || seq == 0 {
+        return WindowGuard::inactive();
+    }
     let prev_had = HAS_WINDOW.load(Ordering::Relaxed);
     let prev_key = if prev_had {
         LAST_WINDOW.with_borrow(|cached| {
@@ -551,6 +696,7 @@ pub fn push_window(gen_id: u64, key: &str) -> WindowGuard {
     HAS_WINDOW.store(true, Ordering::Release);
     WindowGuard {
         gen_id,
+        seq,
         prev_had,
         prev_key,
         _not_send: PhantomData,
@@ -567,6 +713,10 @@ impl Drop for WindowGuard {
         let Some(_slot) = SlotGuard::try_lock(self.gen_id) else {
             return;
         };
+        let (cur_seq, phase) = unpack(PACKED.load(Ordering::Relaxed));
+        if phase == UiPhase::Idle || cur_seq != self.seq {
+            return;
+        }
         if let Some(prev) = self.prev_key.as_deref() {
             sync_window_str(prev);
         }
@@ -581,6 +731,8 @@ pub struct PhaseGuard {
     #[cfg(not(target_arch = "wasm32"))]
     gen_id: u64,
     #[cfg(not(target_arch = "wasm32"))]
+    seq: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     prev: u8,
     _not_send: PhantomData<*const ()>,
 }
@@ -591,6 +743,8 @@ impl PhaseGuard {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             gen_id: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            seq: 0,
             #[cfg(not(target_arch = "wasm32"))]
             prev: 0,
             _not_send: PhantomData,
@@ -637,16 +791,15 @@ fn enter_phase_slow(gen_id: u64, phase: UiPhase) -> PhaseGuard {
     let Some(_slot) = SlotGuard::try_lock(gen_id) else {
         return PhaseGuard::inactive();
     };
-    let cur = PACKED.load(Ordering::Relaxed);
-    let prev = (cur & PHASE_MASK) as u8;
-    if prev == UiPhase::Idle as u8 || prev == phase as u8 {
+    let (seq, prev_phase) = unpack(PACKED.load(Ordering::Relaxed));
+    if prev_phase == UiPhase::Idle || seq == 0 || prev_phase == phase {
         return PhaseGuard::inactive();
     }
-    let seq = cur >> PHASE_SHIFT;
     PACKED.store(pack(seq, phase), Ordering::Release);
     PhaseGuard {
         gen_id,
-        prev,
+        seq,
+        prev: prev_phase as u8,
         _not_send: PhantomData,
     }
 }
@@ -654,15 +807,14 @@ fn enter_phase_slow(gen_id: u64, phase: UiPhase) -> PhaseGuard {
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
-fn exit_phase_slow(gen_id: u64, prev: u8) {
+fn exit_phase_slow(gen_id: u64, seq: u64, prev: u8) {
     let Some(_slot) = SlotGuard::try_lock(gen_id) else {
         return;
     };
-    let cur = PACKED.load(Ordering::Relaxed);
-    if (cur & PHASE_MASK) as u8 == UiPhase::Idle as u8 {
+    let (cur_seq, cur_phase) = unpack(PACKED.load(Ordering::Relaxed));
+    if cur_phase == UiPhase::Idle || cur_seq != seq {
         return;
     }
-    let seq = cur >> PHASE_SHIFT;
     PACKED.store(pack(seq, UiPhase::from_u8(prev)), Ordering::Release);
 }
 
@@ -671,7 +823,61 @@ impl Drop for PhaseGuard {
     #[inline(always)]
     fn drop(&mut self) {
         if self.gen_id != 0 {
-            exit_phase_slow(self.gen_id, self.prev);
+            exit_phase_slow(self.gen_id, self.seq, self.prev);
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use super::*;
+
+    static SLOT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn failed_slot_lock_does_not_overwrite_active_or_idle_generation() {
+        let _lock = SLOT_TEST_LOCK.lock();
+        let gen1 = attach_current_thread().expect("attach gen1");
+        let stale = gen1.wrapping_add(GEN_STEP);
+        assert!(SlotGuard::try_lock(stale).is_none());
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), gen1);
+
+        assert!(detach_generation(gen1));
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+        assert!(SlotGuard::try_lock(gen1).is_none());
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn detach_times_out_when_busy_and_defers_cleanup_to_slot_drop() {
+        let _lock = SLOT_TEST_LOCK.lock();
+        let gen_id = attach_current_thread().expect("attach gen");
+        let seq = match arm_turn(gen_id) {
+            ArmOutcome::Armed(seq) => seq,
+            other => panic!("expected Armed turn, got {other:?}"),
+        };
+        assert_ne!(seq, 0);
+        let guard = SlotGuard::try_lock(gen_id).expect("lock slot");
+
+        let started = now();
+        assert!(!detach_generation_within(gen_id, Duration::from_millis(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            WATCH_GEN.load(Ordering::Acquire),
+            gen_id | BUSY_BIT | DETACH_BIT
+        );
+        assert_eq!(active_gen(), 0);
+        assert!(!is_generation_active(gen_id));
+        assert_eq!(unpack(PACKED.load(Ordering::Acquire)).0, seq);
+
+        drop(guard);
+        assert_eq!(WATCH_GEN.load(Ordering::Acquire), 0);
+        assert_eq!(PACKED.load(Ordering::Acquire), 0);
+        assert!(!is_watched_thread(gen_id));
+
+        let next_gen = attach_current_thread().expect("re-attach after deferred detach");
+        assert_ne!(next_gen, gen_id);
+        assert!(detach_generation(next_gen));
     }
 }

@@ -235,7 +235,8 @@ pub(crate) fn spawn_count() -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for StallWatchdog {
     fn drop(&mut self) {
-        rt_watchdog::detach_generation(self.gen_id);
+        let shutdown_start = rune_core::time::now();
+        let _detached = rt_watchdog::detach_generation_within(self.gen_id, SHUTDOWN_TIMEOUT);
         clear_local_watchdog(self.gen_id);
         let handle = self.handle.take();
         let same_thread = handle
@@ -249,9 +250,9 @@ impl Drop for StallWatchdog {
                 state.detached = true;
                 false
             } else {
-                let start = rune_core::time::now();
                 while !state.exited {
-                    let Some(remaining) = SHUTDOWN_TIMEOUT.checked_sub(start.elapsed()) else {
+                    let Some(remaining) = SHUTDOWN_TIMEOUT.checked_sub(shutdown_start.elapsed())
+                    else {
                         break;
                     };
                     if remaining.is_zero() {

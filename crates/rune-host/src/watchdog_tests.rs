@@ -496,3 +496,43 @@ fn stale_guards_and_detach_do_not_erase_new_generation_turn() {
     assert_eq!(rt_watchdog::unpack(rt_watchdog::read_packed_acquire()).1, UiPhase::Idle);
     drop(wd2);
 }
+
+#[test]
+fn stale_phase_and_window_guards_do_not_overwrite_next_turn_in_same_generation() {
+    let _lock = WATCHDOG_TEST_LOCK.lock();
+    let wd = StallWatchdog::start(Duration::from_secs(60)).expect("watchdog starts");
+    let gen_id = rt_watchdog::active_gen();
+    assert_ne!(gen_id, 0);
+
+    let turn1 = enter_turn();
+    let stale_win_a = rt_watchdog::push_window(gen_id, "turn1-outer");
+    let stale_win_b = rt_watchdog::push_window(gen_id, "turn1-inner");
+    let stale_phase = rt_watchdog::enter_phase(UiPhase::Paint);
+    let (seq1, _) = rt_watchdog::unpack(rt_watchdog::read_packed_acquire());
+    drop(turn1);
+    assert_eq!(rt_watchdog::unpack(rt_watchdog::read_packed_acquire()).1, UiPhase::Idle);
+
+    // Dropping a stale guard while idle must not resurrect turn 1's window key.
+    drop(stale_win_b);
+    assert_eq!(rt_watchdog::unpack(rt_watchdog::read_packed_acquire()).1, UiPhase::Idle);
+    assert_eq!(rt_watchdog::snapshot_window(), None);
+
+    let turn2 = enter_window("turn2-win");
+    let phase2 = rt_watchdog::enter_phase(UiPhase::Layout);
+    let packed2 = rt_watchdog::read_packed_acquire();
+    let (seq2, _) = rt_watchdog::unpack(packed2);
+    assert_ne!(seq1, seq2);
+
+    // Dropping stale turn 1 guards during turn 2 in the same generation must be ignored.
+    drop(stale_phase);
+    drop(stale_win_a);
+    assert_eq!(rt_watchdog::active_gen(), gen_id);
+    assert_eq!(rt_watchdog::read_packed_acquire(), packed2);
+    assert_eq!(rt_watchdog::snapshot_window().as_deref(), Some("turn2-win"));
+
+    drop(phase2);
+    assert_eq!(rt_watchdog::unpack(rt_watchdog::read_packed_acquire()).1, UiPhase::Turn);
+    drop(turn2);
+    assert_eq!(rt_watchdog::unpack(rt_watchdog::read_packed_acquire()).1, UiPhase::Idle);
+    drop(wd);
+}
