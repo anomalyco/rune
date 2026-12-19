@@ -79,8 +79,38 @@ pub(crate) enum SwapId {
 }
 
 impl SwapId {
+    #[cfg(test)]
     pub(crate) fn is_stamp(&self) -> bool {
         matches!(self, Self::Stamp(_))
+    }
+
+    /// Upgrades a [`Self::Stamp`] into [`Self::Full`] by bracketing [`bundle::identify_with`] with
+    /// two stamp checks against the same original [`BundleStamp`].
+    ///
+    /// Returns `Ok(None)` when already [`Self::Full`], or `Err` if `dir` no longer matches the
+    /// original stamp before or after hashing, or if hashing fails.
+    pub(crate) fn upgrade_to_full(
+        &self,
+        dir: &Path,
+        exe_name: &str,
+        companion_dll: Option<&str>,
+        digest: &dyn DigestProvider,
+    ) -> io::Result<Option<Self>> {
+        let Self::Stamp(expected) = self else {
+            return Ok(None);
+        };
+        if stamp_bundle(dir, exe_name, companion_dll).as_ref() != Some(expected) {
+            return Err(io::Error::other(
+                "bundle identity changed before full hash upgrade",
+            ));
+        }
+        let full = bundle::identify_with(dir, exe_name, companion_dll, digest)?;
+        if stamp_bundle(dir, exe_name, companion_dll).as_ref() != Some(expected) {
+            return Err(io::Error::other(
+                "bundle identity changed during full hash upgrade",
+            ));
+        }
+        Ok(Some(Self::Full(full)))
     }
 
     pub(crate) fn matches(
@@ -204,10 +234,10 @@ fn stamp_regular_file(path: &Path, invalid_msg: &'static str) -> io::Result<Opti
     let Some(basic) = query_basic_info_handle(&file) else {
         return Ok(None);
     };
-    if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || basic.LastWriteTime <= 0
-        || basic.ChangeTime <= 0
-    {
+    if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(invalid_msg));
+    }
+    if basic.LastWriteTime <= 0 || basic.ChangeTime <= 0 {
         return Ok(None);
     }
     Ok(Some(FileStamp {

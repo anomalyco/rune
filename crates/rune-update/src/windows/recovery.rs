@@ -18,7 +18,9 @@ use super::stamp::SwapId;
 use super::supervisor::SupervisorConfig;
 #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
 use super::supervisor::TEST_UNINSTALL_KEY_ENV;
-use super::{beside, bundle, plain, receipt, sweep};
+#[cfg(test)]
+use super::bundle;
+use super::{beside, plain, receipt, sweep};
 
 pub(super) fn finalize_cleanup(
     args: &WindowsApplyArgs,
@@ -168,15 +170,14 @@ pub(crate) fn recover_post_publish_mismatch_with(
             "rolling back {} after post-publish identity mismatch",
             args.version
         ));
-        let mut on_inplace = || {
-            if upgraded_prior.is_none()
-                && prior_id.is_some_and(|id| {
-                    id.is_stamp() && id.matches(old_dir, &args.exe, companion_dll, digest)
-                })
-                && let Ok(full) = bundle::identify_with(old_dir, &args.exe, companion_dll, digest)
+        let mut on_inplace = || -> std::io::Result<()> {
+            if let Some(id) = prior_id
+                && let Some(full) =
+                    id.upgrade_to_full(old_dir, &args.exe, companion_dll, digest)?
             {
-                upgraded_prior = Some(SwapId::Full(full));
+                upgraded_prior = Some(full);
             }
+            Ok(())
         };
         match rollback_published_inner(
             &args.root,
@@ -264,7 +265,7 @@ pub(super) fn rollback_published(
         prefer_inplace,
         store,
         log,
-        &mut || {},
+        &mut || Ok(()),
     )
 }
 
@@ -278,15 +279,21 @@ fn rollback_published_inner(
     prefer_inplace: bool,
     store: Option<&dyn UpdateStore>,
     log: &ApplyLog,
-    on_inplace: &mut dyn FnMut(),
+    on_inplace: &mut dyn FnMut() -> std::io::Result<()>,
 ) -> Result<(), String> {
     let discard = beside(root, &format!("failed-{}", std::process::id()));
     let mut try_txf = true;
+    let mut inplace_prepared = false;
     for attempt in 0..32u32 {
         let allow_inplace = prefer_inplace || attempt >= 4;
         let res = if root.exists() {
-            if allow_inplace {
-                on_inplace();
+            if allow_inplace && !inplace_prepared {
+                inplace_prepared = true;
+                if let Err(err) = on_inplace() {
+                    return Err(format!(
+                        "prior bundle verification failed before in-place rollback: {err}"
+                    ));
+                }
             }
             plain::publish_ext(
                 root,

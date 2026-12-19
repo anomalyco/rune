@@ -358,16 +358,16 @@ impl WindowsPlatform {
             dir: dest,
             had_companion_dll,
             channel: Some(stage_channel),
-            verified_stamp,
+            verified_stamp: verified_stamp.filter(|b| b.dll.is_some() == had_companion_dll),
         })
     }
 
     pub(super) fn capture_policy_stamp(&self, dir: &Path) -> Option<stamp::BundleStamp> {
         #[cfg(feature = "authenticode")]
         {
-            if matches!(
-                self.config.trust.windows_publisher,
-                crate::trust::WindowsPublisherPolicy::Disabled
+            if !matches!(
+                &self.config.trust.windows_publisher,
+                crate::trust::WindowsPublisherPolicy::AnyOf(allowed) if !allowed.is_empty()
             ) {
                 return None;
             }

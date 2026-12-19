@@ -16,10 +16,13 @@ use crate::model::UpdateError;
 use crate::store::ApplyFailureKind;
 use crate::tx::windows::{FAULT_WIN_TXF_UNSUPPORTED, os_has_txf_driver};
 use crate::windows::bundle::FAULT_WIN_DISABLE_FILE_ID_INFO;
-use crate::windows::receipt::ApplyLog;
+use crate::windows::receipt::{ApplyLog, peek_apply_failure_info};
 use crate::windows::recovery::recover_post_publish_mismatch_with;
 use crate::windows::stamp::{BundleStamp, SwapId, identify_for_swap_with, stamp_bundle};
-use crate::windows::supervisor::{SupervisorConfig, run_apply_args_with_digest};
+use crate::windows::supervisor::{
+    FAULT_WIN_PUBLISH_SHARING_VIOLATION, QUICK_TRIES, SupervisorConfig,
+    publish_with_retry_for_inner, run_apply_args_with_digest,
+};
 use crate::windows::{beside, verify_staged_authenticode};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -410,6 +413,296 @@ fn supervisor_quit_only_swap_and_stamp_mismatch_recovery_avoid_hashing() {
     assert_eq!(rec_bad.status, PublishFailure::Unrestored);
     assert!(!rec_bad.relaunch_verified);
 
+    std::fs::remove_dir_all(&sandbox).ok();
+}
+
+struct MutatingDigest {
+    calls: AtomicUsize,
+    mutate_on_call: usize,
+    target: PathBuf,
+    replacement: Vec<u8>,
+}
+
+impl MutatingDigest {
+    fn new(mutate_on_call: usize, target: PathBuf, replacement: &[u8]) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            mutate_on_call,
+            target,
+            replacement: replacement.to_vec(),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+impl DigestProvider for MutatingDigest {
+    fn sha256(&self) -> Result<Box<dyn DigestHasher>, UpdateError> {
+        let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        if n == self.mutate_on_call {
+            std::thread::sleep(Duration::from_millis(25));
+            std::fs::write(&self.target, &self.replacement).unwrap();
+        }
+        ShaDigestProvider.sha256()
+    }
+
+    fn sha512(&self) -> Result<Box<dyn DigestHasher>, UpdateError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        ShaDigestProvider.sha512()
+    }
+}
+
+fn pin_dir_handle(dir: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .expect("pin Win32 directory handle")
+}
+
+fn fast_reach_inplace_plan() -> FaultPlan {
+    FaultPlan::default().with_rule(
+        FaultSite::Custom(FAULT_WIN_PUBLISH_SHARING_VIOLATION.to_owned()),
+        FaultAction::RetryThenSucceed {
+            attempts: QUICK_TRIES,
+        },
+    )
+}
+
+#[test]
+fn inplace_upgrade_hashes_intact_bundle_and_aborts_on_tampered_staged() {
+    // 1. Intact pinned root + staged: upgrades both stamps to SHA-256 and finishes via InPlace.
+    let sandbox = temp_sandbox("inplace-ok");
+    let root = sandbox.join("App");
+    let updates = sandbox.join("updates");
+    let staged = beside(&root, "ready-v2");
+    for d in [&root, &updates, &staged] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(root.join("app.dll"), b"v1-dll").unwrap();
+    std::fs::write(staged.join("app.exe"), b"v2-exe").unwrap();
+    std::fs::write(staged.join("app.dll"), b"v2-dll-payload").unwrap();
+
+    let cfg = SupervisorConfig {
+        companion_dll: Some("app.dll".to_owned()),
+        on_post_publish_refresh: Some(Arc::new(|_| Ok(false))),
+        ..Default::default()
+    };
+    let args = WindowsApplyArgs {
+        wait: 0,
+        cwd: sandbox.clone(),
+        root: root.clone(),
+        staged: staged.clone(),
+        exe: "app.exe".to_owned(),
+        version: "2.0.0".to_owned(),
+        sha256: "2".repeat(64),
+        updates: updates.clone(),
+        relaunch: false,
+        rest: Vec::new(),
+    };
+    let counter = CountingDigest::new();
+    let pin = pin_dir_handle(&root);
+    let code = with_fault_plan(fast_reach_inplace_plan(), || {
+        run_apply_args_with_digest(&args, &cfg, &counter)
+    });
+    drop(pin);
+    assert_eq!(code, 0);
+    assert!(
+        counter.calls() >= 6,
+        "expected staged upgrade (2) + prior upgrade (2) + post-publish match (2), got {}",
+        counter.calls()
+    );
+    assert_eq!(
+        std::fs::read(root.join("app.dll")).unwrap(),
+        b"v2-dll-payload"
+    );
+    let log_text = std::fs::read_to_string(updates.join("apply.log")).unwrap();
+    assert!(
+        log_text.contains("2.0.0 is in place (in-place-fallback)"),
+        "{log_text}"
+    );
+    std::fs::remove_dir_all(&sandbox).ok();
+
+    // 2. Tampered staged BEFORE on_inplace hashes: publish_with_retry_for_inner aborts Unchanged
+    //    with zero hash calls and leaves root completely untouched.
+    let sandbox = temp_sandbox("inplace-tamper-pre");
+    let root = sandbox.join("App");
+    let updates = sandbox.join("updates");
+    let staged = beside(&root, "ready-v2");
+    let old = beside(&root, "old-1");
+    for d in [&root, &updates, &staged] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(staged.join("app.exe"), b"v2-exe").unwrap();
+    std::fs::write(staged.join("app.dll"), b"v2-dll-orig").unwrap();
+
+    let counter = CountingDigest::new();
+    let expected =
+        identify_for_swap_with(&staged, "app.exe", Some("app.dll"), &counter).expect("stamp");
+    std::thread::sleep(Duration::from_millis(25));
+    std::fs::write(staged.join("app.dll"), b"v2-dll-EVIL").unwrap();
+
+    let log = ApplyLog::new(&updates);
+    let pin = pin_dir_handle(&root);
+    let (err, status) = with_fault_plan(fast_reach_inplace_plan(), || {
+        publish_with_retry_for_inner(
+            &root,
+            &staged,
+            &old,
+            Some("app.exe"),
+            Some("app.dll"),
+            &log,
+            &mut || {
+                expected
+                    .upgrade_to_full(&staged, "app.exe", Some("app.dll"), &counter)
+                    .map(|_| ())
+            },
+        )
+    })
+    .unwrap_err();
+    drop(pin);
+    assert_eq!(status, PublishFailure::Unchanged);
+    assert_eq!(err.phase, "verify");
+    assert_eq!(counter.calls(), 0);
+    assert_eq!(std::fs::read(root.join("app.exe")).unwrap(), b"v1-exe");
+    assert!(!root.join("app.dll").exists());
+    assert!(!old.exists());
+    std::fs::remove_dir_all(&sandbox).ok();
+
+    // 3. Mid-hash TOCTOU tampering of staged during on_inplace: post-hash stamp bracket rejects
+    //    promotion, aborts before publish_inplace with VerificationFailed, and leaves root intact.
+    let sandbox = temp_sandbox("inplace-tamper-mid");
+    let root = sandbox.join("App");
+    let updates = sandbox.join("updates");
+    let staged = beside(&root, "ready-v2");
+    for d in [&root, &updates, &staged] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(root.join("app.dll"), b"v1-dll").unwrap();
+    std::fs::write(staged.join("app.exe"), b"v2-exe").unwrap();
+    std::fs::write(staged.join("app.dll"), b"v2-dll-orig").unwrap();
+
+    let args = WindowsApplyArgs {
+        wait: 0,
+        cwd: sandbox.clone(),
+        root: root.clone(),
+        staged: staged.clone(),
+        exe: "app.exe".to_owned(),
+        version: "2.0.0".to_owned(),
+        sha256: "2".repeat(64),
+        updates: updates.clone(),
+        relaunch: false,
+        rest: Vec::new(),
+    };
+    let mutating = MutatingDigest::new(1, staged.join("app.dll"), b"v2-dll-EVIL");
+    let pin = pin_dir_handle(&root);
+    let code = with_fault_plan(fast_reach_inplace_plan(), || {
+        run_apply_args_with_digest(&args, &cfg, &mutating)
+    });
+    drop(pin);
+    assert_eq!(code, 1);
+    assert_eq!(mutating.calls(), 2);
+    assert_eq!(std::fs::read(root.join("app.exe")).unwrap(), b"v1-exe");
+    assert_eq!(std::fs::read(root.join("app.dll")).unwrap(), b"v1-dll");
+    let fail = peek_apply_failure_info(&updates, "1.0.0", None, None).expect("failure receipt");
+    assert_eq!(fail.kind, ApplyFailureKind::VerificationFailed);
+    let log_text = std::fs::read_to_string(updates.join("apply.log")).unwrap();
+    assert!(
+        !log_text.contains("switching to in-place fallback"),
+        "{log_text}"
+    );
+    std::fs::remove_dir_all(&sandbox).ok();
+
+    // 4. Mid-hash tampering of prior root is non-blocking when staged is intact.
+    let sandbox = temp_sandbox("inplace-prior-nonblock");
+    let root = sandbox.join("App");
+    let updates = sandbox.join("updates");
+    let staged = beside(&root, "ready-v2");
+    for d in [&root, &updates, &staged] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(root.join("app.dll"), b"v1-dll-orig").unwrap();
+    std::fs::write(staged.join("app.exe"), b"v2-exe").unwrap();
+    std::fs::write(staged.join("app.dll"), b"v2-dll-good").unwrap();
+
+    let args = WindowsApplyArgs {
+        wait: 0,
+        cwd: sandbox.clone(),
+        root: root.clone(),
+        staged,
+        exe: "app.exe".to_owned(),
+        version: "2.0.0".to_owned(),
+        sha256: "2".repeat(64),
+        updates,
+        relaunch: false,
+        rest: Vec::new(),
+    };
+    // Calls 1-2 hash staged (exe, dll); call 3 starts hashing root/app.exe and alters root/app.dll.
+    let mutating_prior = MutatingDigest::new(3, root.join("app.dll"), b"v1-dll-EDIT");
+    let pin = pin_dir_handle(&root);
+    let code = with_fault_plan(fast_reach_inplace_plan(), || {
+        run_apply_args_with_digest(&args, &cfg, &mutating_prior)
+    });
+    drop(pin);
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read(root.join("app.dll")).unwrap(), b"v2-dll-good");
+    std::fs::remove_dir_all(&sandbox).ok();
+
+    // 5. Pinned InPlace rollback aborts before touching root when old_dir fails stamp upgrade.
+    let sandbox = temp_sandbox("inplace-rb-abort");
+    let root = sandbox.join("App");
+    let updates = sandbox.join("updates");
+    let old_dir = beside(&root, "old-9");
+    let staged = beside(&root, "ready-v2");
+    for d in [&root, &updates, &old_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("app.exe"), b"v2-live").unwrap();
+    std::fs::write(old_dir.join("app.exe"), b"v1-prior").unwrap();
+    let counter = CountingDigest::new();
+    let prior_stamp = identify_for_swap_with(&old_dir, "app.exe", None, &counter).unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    std::fs::write(old_dir.join("app.exe"), b"v1-TAMPR").unwrap();
+    let args = WindowsApplyArgs {
+        wait: 0,
+        cwd: sandbox.clone(),
+        root: root.clone(),
+        staged,
+        exe: "app.exe".to_owned(),
+        version: "2.0.0".to_owned(),
+        sha256: "2".repeat(64),
+        updates: updates.clone(),
+        relaunch: true,
+        rest: Vec::new(),
+    };
+    let log = ApplyLog::new(&updates);
+    let pin = pin_dir_handle(&root);
+    let rec = recover_post_publish_mismatch_with(
+        &args,
+        &old_dir,
+        None,
+        Some(&prior_stamp),
+        None,
+        &counter,
+        &log,
+    );
+    drop(pin);
+    assert_eq!(rec.status, PublishFailure::Unrestored);
+    assert_eq!(rec.kind, ApplyFailureKind::RollbackFailed);
+    assert!(!rec.relaunch_verified);
+    assert_eq!(counter.calls(), 0);
+    assert_eq!(std::fs::read(root.join("app.exe")).unwrap(), b"v2-live");
     std::fs::remove_dir_all(&sandbox).ok();
 }
 

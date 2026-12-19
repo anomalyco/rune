@@ -516,7 +516,9 @@ impl Platform for WindowsPlatform {
                 }
             };
             let stamp_after = self.capture_policy_stamp(&staged_dir);
-            let verified_stamp = stamp_before.filter(|b| stamp_after.as_ref() == Some(b));
+            let verified_stamp = stamp_before.filter(|b| {
+                b.dll.is_some() == had_companion_dll && stamp_after.as_ref() == Some(b)
+            });
             if self.config.prewarm {
                 first_start(&staged_dir.join(&self.exe_name));
             }
