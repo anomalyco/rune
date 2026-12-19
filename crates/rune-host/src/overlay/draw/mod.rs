@@ -241,7 +241,14 @@ impl OverlayCore {
                 return;
             }
             Input::FileDrop(step) => {
-                if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None) {
+                let moved = matches!(
+                    step,
+                    crate::window::FileStep::EnterWith { .. }
+                        | crate::window::FileStep::MoveWith { .. }
+                );
+                if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None)
+                    || (moved && self.has_pending_promised_drop_feedback())
+                {
                     self.dirty = true;
                     self.release_frame_hold();
                 }

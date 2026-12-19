@@ -57,6 +57,7 @@ impl Host {
                 #[cfg(feature = "x11")]
                 if l.native.x11_drag_window.is_some() {
                     use winit::platform::x11::WindowExtX11;
+                    l.native.x11_dnd_gen.set(0);
                     l.window.set_x11_dnd_feedback(false);
                 }
             }
@@ -89,6 +90,14 @@ impl Host {
             }
             steps
         };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let wayland_has_move = native.iter().any(|s| matches!(s, FileStep::EnterWith { .. } | FileStep::MoveWith { .. }));
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        let x11_gen = if l.native.x11_drag_window.is_some() {
+            winit::platform::x11::WindowExtX11::x11_dnd_feedback_gen(l.window.as_ref())
+        } else {
+            0
+        };
         let steps: Vec<_> = native.into_iter().chain(std::mem::take(&mut f.steps)).collect();
         let mut queued = f.dispatch_steps(
             rt,
@@ -115,11 +124,27 @@ impl Host {
         }
         let queued = queued || app_drag_queued;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if !queued && self.wayland && rt.has_app_drag_pending() {
+        let needs_promised_redraw = {
+            let wl = self.wayland
+                && wayland_has_move
+                && l.native.drop_target.is_some()
+                && crate::platform::wayland::drop::has_pending_promised_feedback(&l.window);
+            #[cfg(feature = "x11")]
+            let x11 = l.native.x11_drag_window.is_some()
+                && l.native.x11_dnd_gen.replace(x11_gen) != x11_gen
+                && rt.dragging_files();
+            #[cfg(not(feature = "x11"))]
+            let x11 = false;
+            wl || x11
+        };
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let needs_promised_redraw = false;
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if !queued && !needs_promised_redraw && self.wayland && rt.has_app_drag_pending() {
             l.request_redraw();
             return;
         }
-        if !queued { return; }
+        if !queued && !needs_promised_redraw { return; }
         let covered = self.life.covered() || l.minimized();
         let _ = l;
         self.note_input_now();

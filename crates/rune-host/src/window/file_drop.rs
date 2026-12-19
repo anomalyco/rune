@@ -14,6 +14,9 @@ use rune_transfer::drag_out::{DragOperation, DragOperations};
     /// Samples the pointer while the drag is over the window, and where it last was.
     #[doc(hidden)] pub pointer: Option<crate::input::drop_pointer::DropPointer>,
     #[doc(hidden)] pub at: Option<(f32, f32)>,
+    /// Latest X11 XDND position generation dispatched into the runtime by `OverlayCore`.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+    #[doc(hidden)] pub x11_dnd_gen: u64,
 }
 
 /// One step of a file drag over a window. Native drop targets (AppKit, Win32 OLE, Wayland

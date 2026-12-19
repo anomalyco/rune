@@ -103,7 +103,10 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
         #[cfg(feature = "x11")]
         if l.native.x11_drag_window.is_some() && let Some(fb) = rt.drop_feedback() {
             use winit::platform::x11::WindowExtX11;
-            l.window.set_x11_dnd_feedback(!fb.accepted_operations().is_empty());
+            l.window.set_x11_dnd_feedback_for_gen(
+                !fb.accepted_operations().is_empty(),
+                l.native.x11_dnd_gen.get(),
+            );
         }
         if let Some(cmd) = rt.take_native_view_focus_command() {
             l.native.native_views.schedule_focus(cmd);

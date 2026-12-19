@@ -20,9 +20,10 @@ macro_rules! if_x11 {
 pub use super::x11_dnd::X11PromisedDragGuard;
 #[allow(unused_imports)]
 pub(crate) use super::x11_dnd::{
-    DND_FEEDBACK_REJECTED, DND_FEEDBACK_UNKNOWN, DeferOutcome, PromisedPositionStatus,
+    DND_FEEDBACK_REJECTED, DeferAction, PromisedPositionStatus, advance_feedback_gen,
     decode_xdnd_position_root, defer_pending_status, lookup_x11_promised_drag, pack_dnd_drop_root,
-    store_feedback_and_take_pending, unpack_dnd_drop_root, x11_promised_drop_accepted,
+    plan_dnd_enter_cleanup, store_feedback_for_gen, unpack_dnd_drop_root, unpack_dnd_feedback,
+    unpack_dnd_feedback_gen, unpack_pending_status, x11_promised_drop_accepted,
     x11_promised_position_status,
 };
 
@@ -218,6 +219,13 @@ pub trait WindowExtX11 {
     fn set_x11_dnd_feedback_managed(&self, managed: bool);
     /// Updates the hovered XDND acceptance for this window and flushes any deferred `XdndStatus`.
     fn set_x11_dnd_feedback(&self, accepted: bool);
+    /// Updates the hovered XDND acceptance only when the window's position generation still
+    /// matches `generation`, preventing stale feedback from an earlier `XdndPosition`.
+    fn set_x11_dnd_feedback_for_gen(&self, accepted: bool, generation: u64);
+    /// Returns the window's monotonic X11 XDND position/session feedback generation.
+    fn x11_dnd_feedback_gen(&self) -> u64;
+    /// Returns the latched root-window coordinates `(x, y)` of an active promised `XdndPosition`.
+    fn x11_dnd_hover_root_position(&self) -> Option<(i32, i32)>;
     /// Returns the latched root-window coordinates `(x, y)` of an accepted promised XDND drop.
     fn x11_dnd_drop_root_position(&self) -> Option<(i32, i32)>;
 }
@@ -310,7 +318,16 @@ impl WindowExtX11 for Window {
         if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback_managed(managed); }, else { let _ = managed; })
     }
     fn set_x11_dnd_feedback(&self, accepted: bool) {
-        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback(accepted); }, else { let _ = accepted; })
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback(accepted, None); }, else { let _ = accepted; })
+    }
+    fn set_x11_dnd_feedback_for_gen(&self, accepted: bool, generation: u64) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback(accepted, Some(generation)); }, else { let _ = (accepted, generation); })
+    }
+    fn x11_dnd_feedback_gen(&self) -> u64 {
+        if_x11!(as_x11_window(self).map_or(0, |w| w.inner.dnd_feedback_gen()), else 0)
+    }
+    fn x11_dnd_hover_root_position(&self) -> Option<(i32, i32)> {
+        if_x11!(as_x11_window(self).and_then(|w| w.inner.dnd_hover_root_position()), else None)
     }
     fn x11_dnd_drop_root_position(&self) -> Option<(i32, i32)> {
         if_x11!(as_x11_window(self).and_then(|w| w.inner.dnd_drop_root_position()), else None)

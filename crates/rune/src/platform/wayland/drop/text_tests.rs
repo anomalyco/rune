@@ -107,6 +107,7 @@ fn pure_text_offer_hovers_immediately_and_reads_on_drop() {
     // SetFeedback false -> accept(None); SetFeedback true -> restores exact "UTF8_STRING" MIME.
     let refuse = step_vec(&mut seq, &mut state, Event::SetFeedback {
         surface: 10, token: 1, accepted: false, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE,
+        position_gen: 0,
     });
     assert_eq!(refuse, vec![
         Effect::AcceptOffer { offer: 10, serial: 4, mime: None },
@@ -115,6 +116,7 @@ fn pure_text_offer_hovers_immediately_and_reads_on_drop() {
     ]);
     let accept = step_vec(&mut seq, &mut state, Event::SetFeedback {
         surface: 10, token: 1, accepted: true, actions: DND_ACTION_COPY, preferred: DND_ACTION_COPY,
+        position_gen: 0,
     });
     assert_eq!(accept, vec![
         Effect::AcceptOffer { offer: 10, serial: 4, mime: Some(Cow::Owned("UTF8_STRING".into())) },
@@ -174,6 +176,7 @@ fn rejected_or_failed_text_drop_emits_leave_and_never_finishes() {
     });
     let _ = step_vec(&mut seq, &mut state, Event::SetFeedback {
         surface: 10, token: 1, accepted: false, actions: 0, preferred: 0,
+        position_gen: 0,
     });
     assert_eq!(step_vec(&mut seq, &mut state, Event::Drop), vec![
         Effect::EnqueueStep { surface: 10, token: 1, step: FileStep::Leave },
@@ -336,6 +339,7 @@ fn text_ask_drop_waits_for_finish_ask() {
         accepted: true,
         actions: DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK,
         preferred: DND_ACTION_ASK,
+        position_gen: 0,
     });
     let _ = step_vec(&mut seq, &mut state, Event::Drop);
     let attempt = seq.current();

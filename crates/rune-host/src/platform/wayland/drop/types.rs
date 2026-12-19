@@ -24,6 +24,8 @@ use crate::window::FileStep;
 #[doc(hidden)] pub const DROP_READ_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// Post-drop pipe-read timeout for an in-process promised-file drag whose writers stage on drop.
 #[doc(hidden)] pub const PROMISED_DROP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound to wait for host `SetFeedback` after `drop` arrives for a promised-file drag.
+#[doc(hidden)] pub const PROMISED_FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cap on unclaimed `wl_data_offer` proxies retained between `data_offer` and `enter`/`selection`.
 #[doc(hidden)] pub const MAX_PENDING_OFFERS: usize = 16;
 
@@ -344,6 +346,8 @@ impl DropInterest {
     token: WindowToken,
     interest: DropInterest,
     steps: Vec<FileStep>,
+    enqueued_promised: (u64, u64),
+    taken_promised: (u64, u64),
 }
 
 impl WindowMap {
@@ -362,7 +366,13 @@ impl WindowMap {
     ) -> WindowToken {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let token = self.next_token;
-        self.windows.insert(surface, WindowEntry { token, interest, steps: Vec::new() });
+        self.windows.insert(surface, WindowEntry {
+            token,
+            interest,
+            steps: Vec::new(),
+            enqueued_promised: (0, 0),
+            taken_promised: (0, 0),
+        });
         token
     }
 
@@ -410,9 +420,26 @@ impl WindowMap {
         true
     }
 
+    /// Records the latest promised-drag `(offer_seq, position_gen)` enqueued for `surface`.
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn note_promised_position(&mut self, surface: SurfaceId, token: WindowToken, offer_seq: u64, position_gen: u64) {
+        if let Some(entry) = self.windows.get_mut(&surface).filter(|w| w.token == token) {
+            entry.enqueued_promised = (offer_seq, position_gen);
+        }
+    }
+
+    /// Returns the latest promised-drag `(offer_seq, position_gen)` drained via `take`.
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn taken_promised(&self, surface: SurfaceId, token: WindowToken) -> (u64, u64) {
+        self.windows.get(&surface).filter(|w| w.token == token).map_or((0, 0), |w| w.taken_promised)
+    }
+
     /// Drains pending `FileStep`s for `surface`.
     #[doc(hidden)] pub fn take(&mut self, surface: SurfaceId) -> Vec<FileStep> {
-        self.windows.get_mut(&surface).map(|w| std::mem::take(&mut w.steps)).unwrap_or_default()
+        self.windows.get_mut(&surface).map(|w| {
+            w.taken_promised = w.enqueued_promised;
+            std::mem::take(&mut w.steps)
+        }).unwrap_or_default()
     }
 
     #[doc(hidden)] pub fn is_empty(&self) -> bool {

@@ -758,7 +758,7 @@ fn foreign_enter_never_rejects_destroys_on_leave_and_keeps_offer_past_drop_until
     assert!(step_vec(&mut seq, &mut state, Event::Motion { x: 42.0, y: 18.0 }).is_empty());
     assert!(step_vec(&mut seq, &mut state, Event::OfferSourceActions { offer: 200, actions: DragOperations::COPY }).is_empty());
     assert!(step_vec(&mut seq, &mut state, Event::OfferAction { offer: 200, action: SelectedAction::Copy }).is_empty());
-    assert!(step_vec(&mut seq, &mut state, Event::SetFeedback { surface: 10, token: 1, accepted: false, actions: 0, preferred: 0 }).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::SetFeedback { surface: 10, token: 1, accepted: false, actions: 0, preferred: 0, position_gen: 0 }).is_empty());
     assert!(step_vec(&mut seq, &mut state, Event::FinishAsk { surface: 10, token: 1, action: None }).is_empty());
     assert!(step_vec(&mut seq, &mut state, Event::UnregisterWindow { surface: 10, token: 1 }).is_empty());
     assert_eq!(state, State::Foreign { offer: 200, dropped: false });

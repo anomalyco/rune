@@ -11,7 +11,8 @@ use std::time::Duration;
 use super::machine::{
     self, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, DropInterest, Effect, Event,
     MAX_TEXT_DROP_BYTES, MAX_URI_LIST_BYTES, OfferInfo, OfferSet, PROMISED_DROP_READ_TIMEOUT,
-    ReadOutcome, ReadPhase, SelectedAction, State, URI_LIST_MIME, WindowMap, route_enter,
+    PROMISED_FEEDBACK_TIMEOUT, ReadOutcome, ReadPhase, SelectedAction, State, URI_LIST_MIME,
+    WindowMap, route_enter,
 };
 use crate::Mods;
 use crate::drag_out::{DragItem, DragOperation, DragOperations};
@@ -187,6 +188,7 @@ fn promised_rejected_feedback_then_drop_never_reads_pipe() {
             accepted: false,
             actions: DND_ACTION_NONE,
             preferred: DND_ACTION_NONE,
+            position_gen: 1,
         },
     );
     let drop_fx = step_vec(&mut seq, &mut state, Event::Drop);
@@ -231,6 +233,7 @@ fn promised_drop_before_feedback_waits_and_handles_accept_reject_and_teardown() 
             accepted: true,
             actions: DND_ACTION_COPY,
             preferred: DND_ACTION_COPY,
+            position_gen: 1,
         },
     );
     assert_eq!(
@@ -240,7 +243,7 @@ fn promised_drop_before_feedback_waits_and_handles_accept_reject_and_teardown() 
                 offer: 30,
                 mime: Cow::Borrowed(URI_LIST_MIME),
                 max_bytes: MAX_URI_LIST_BYTES,
-                attempt: Attempt(1),
+                attempt: Attempt(2),
                 phase: ReadPhase::PromisedDrop,
             },
             Effect::Flush,
@@ -250,7 +253,7 @@ fn promised_drop_before_feedback_waits_and_handles_accept_reject_and_teardown() 
         &mut seq,
         &mut state,
         Event::ReadComplete {
-            attempt: Attempt(1),
+            attempt: Attempt(2),
             outcome: ReadOutcome::Bytes(b"file:///tmp/staged.pdf\r\n".to_vec()),
         },
     );
@@ -287,7 +290,7 @@ fn promised_drop_before_feedback_waits_and_handles_accept_reject_and_teardown() 
         let rej = step_vec(
             &mut seq,
             &mut state,
-            Event::SetFeedback { surface: 3, token: 11, accepted, actions, preferred: actions },
+            Event::SetFeedback { surface: 3, token: 11, accepted, actions, preferred: actions, position_gen: 1 },
         );
         assert_eq!(
             rej,
@@ -353,6 +356,7 @@ fn promised_drop_failure_and_teardown_emit_leave_without_finish() {
             accepted: true,
             actions: DND_ACTION_COPY,
             preferred: DND_ACTION_COPY,
+            position_gen: 1,
         },
     );
     let drop_fx = step_vec(&mut seq, &mut state, Event::Drop);
@@ -400,6 +404,7 @@ fn promised_drop_failure_and_teardown_emit_leave_without_finish() {
             accepted: true,
             actions: DND_ACTION_COPY,
             preferred: DND_ACTION_COPY,
+            position_gen: 1,
         },
     );
     let _ = step_vec(&mut seq, &mut state, Event::Drop);
@@ -434,6 +439,7 @@ fn promised_fallback_text_propagates_hover_emitted_and_text_only_window_skips_ur
             accepted: true,
             actions: DND_ACTION_COPY,
             preferred: DND_ACTION_COPY,
+            position_gen: 1,
         },
     );
     let _ = step_vec(&mut seq, &mut state, Event::Drop);
@@ -515,4 +521,155 @@ fn forged_or_expired_token_fetches_normally_and_muted_rejects() {
         e,
         Effect::StartRead { offer: 61, .. } | Effect::EnqueueStep { step: FileStep::EnterWith { .. }, .. }
     )));
+}
+
+#[test]
+fn promised_motion_invalidates_feedback_and_ignores_stale_generation() {
+    let guard = PromisedDragGuard::register(Arc::from([PathBuf::from("secret.pdf")]));
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let offer = make_offer(70, 3, &[URI_LIST_MIME, guard.mime()]);
+    let _ = step_vec(
+        &mut seq,
+        &mut state,
+        Event::Enter { serial: 1, surface: 7, target: Some(5), x: 10.0, y: 10.0, offer: Some(offer) },
+    );
+
+    // Accept at initial position (position_gen == 1).
+    let _ = step_vec(
+        &mut seq,
+        &mut state,
+        Event::SetFeedback {
+            surface: 7,
+            token: 5,
+            accepted: true,
+            actions: DND_ACTION_COPY,
+            preferred: DND_ACTION_COPY,
+            position_gen: 1,
+        },
+    );
+
+    // Stationary motion preserves feedback_ready and position_gen.
+    let _ = step_vec(&mut seq, &mut state, Event::Motion { x: 10.0, y: 10.0 });
+    assert!(matches!(
+        &state,
+        State::Hovering { active, payload: super::machine::HoverPayload::Promised { feedback_ready: true, .. } }
+            if active.position_gen == 1
+    ));
+
+    // Moving to a new (rejecting) position invalidates feedback_ready and bumps position_gen to 2.
+    let _ = step_vec(&mut seq, &mut state, Event::Motion { x: 90.0, y: 90.0 });
+    assert!(matches!(
+        &state,
+        State::Hovering { active, payload: super::machine::HoverPayload::Promised { feedback_ready: false, .. } }
+            if active.position_gen == 2
+    ));
+
+    // Stale accepting feedback for gen 1 while hovering must be ignored.
+    assert!(
+        step_vec(
+            &mut seq,
+            &mut state,
+            Event::SetFeedback {
+                surface: 7,
+                token: 5,
+                accepted: true,
+                actions: DND_ACTION_COPY,
+                preferred: DND_ACTION_COPY,
+                position_gen: 1,
+            },
+        )
+        .is_empty()
+    );
+    assert!(matches!(
+        &state,
+        State::Hovering { payload: super::machine::HoverPayload::Promised { feedback_ready: false, .. }, .. }
+    ));
+
+    // Dropping before gen 2 feedback arrives must wait instead of starting a pipe read.
+    let drop_fx = step_vec(&mut seq, &mut state, Event::Drop);
+    assert!(drop_fx.is_empty());
+    assert!(matches!(state, State::AwaitingPromisedFeedback { ref active, .. } if active.position_gen == 2));
+
+    // Stale accepting feedback for gen 1 while awaiting must still be ignored.
+    assert!(
+        step_vec(
+            &mut seq,
+            &mut state,
+            Event::SetFeedback {
+                surface: 7,
+                token: 5,
+                accepted: true,
+                actions: DND_ACTION_COPY,
+                preferred: DND_ACTION_COPY,
+                position_gen: 1,
+            },
+        )
+        .is_empty()
+    );
+    assert!(matches!(state, State::AwaitingPromisedFeedback { .. }));
+
+    // Fresh rejecting feedback for gen 2 cancels cleanly with zero StartRead.
+    let reject_fx = step_vec(
+        &mut seq,
+        &mut state,
+        Event::SetFeedback {
+            surface: 7,
+            token: 5,
+            accepted: false,
+            actions: DND_ACTION_NONE,
+            preferred: DND_ACTION_NONE,
+            position_gen: 2,
+        },
+    );
+    assert_eq!(
+        reject_fx,
+        vec![
+            Effect::EnqueueStep { surface: 7, token: 5, step: FileStep::Leave },
+            Effect::DestroyOffer(70),
+            Effect::Flush,
+        ]
+    );
+    assert_eq!(state, State::Idle);
+}
+
+#[test]
+fn promised_awaiting_feedback_times_out_and_ignores_stale_timeout() {
+    assert_eq!(PROMISED_FEEDBACK_TIMEOUT, Duration::from_secs(2));
+    let guard = PromisedDragGuard::register(Arc::from([PathBuf::from("hang.pdf")]));
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let offer = make_offer(80, 3, &[URI_LIST_MIME, guard.mime()]);
+    let _ = step_vec(
+        &mut seq,
+        &mut state,
+        Event::Enter { serial: 1, surface: 8, target: Some(6), x: 5.0, y: 5.0, offer: Some(offer) },
+    );
+    assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
+    let attempt = match state {
+        State::AwaitingPromisedFeedback { attempt, .. } => attempt,
+        ref other => panic!("expected AwaitingPromisedFeedback, got {other:?}"),
+    };
+    // Immediate post-drop Leave keeps awaiting feedback.
+    assert!(step_vec(&mut seq, &mut state, Event::Leave).is_empty());
+    assert!(matches!(state, State::AwaitingPromisedFeedback { .. }));
+
+    // Stale timeout attempt is ignored.
+    assert!(
+        step_vec(&mut seq, &mut state, Event::FeedbackTimeout { attempt: Attempt(attempt.0 + 99) })
+            .is_empty()
+    );
+    assert!(matches!(state, State::AwaitingPromisedFeedback { .. }));
+
+    // Matching timeout cancels without invoking writers.
+    let timed_out = step_vec(&mut seq, &mut state, Event::FeedbackTimeout { attempt });
+    assert_eq!(
+        timed_out,
+        vec![
+            Effect::EnqueueStep { surface: 8, token: 6, step: FileStep::Leave },
+            Effect::DestroyOffer(80),
+            Effect::Flush,
+        ]
+    );
+    assert_eq!(state, State::Idle);
 }

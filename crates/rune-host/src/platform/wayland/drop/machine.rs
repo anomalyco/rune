@@ -18,7 +18,7 @@ use super::types::{can_deliver_drop, effective_allowed, is_ask_drop, normalize_f
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use super::types::{
     DROP_READ_TIMEOUT, ENTER_READ_TIMEOUT, MAX_PENDING_OFFERS, PROMISED_DROP_READ_TIMEOUT,
-    wayland_mask_from_drag_operations,
+    PROMISED_FEEDBACK_TIMEOUT, wayland_mask_from_drag_operations,
 };
 use rune_transfer::drag_out::{DragOperation, DragOperations};
 use crate::machine::{Attempt, Effects, Seq};
@@ -42,6 +42,8 @@ use crate::window::FileStep;
     #[doc(hidden)] pub surface: SurfaceId,
     #[doc(hidden)] pub token: WindowToken,
     #[doc(hidden)] pub pos: (f32, f32),
+    /// Starts at 1 on `Enter` and increments on each promised-drag `Motion` to a new position.
+    #[doc(hidden)] pub position_gen: u64,
 }
 
 /// Active drag-and-drop mode on one `wl_data_device`.
@@ -77,7 +79,7 @@ use crate::window::FileStep;
         payload: HoverPayload,
     },
     /// `wl_data_device.drop` arrived for a promised drag before the host's first `SetFeedback`.
-    AwaitingPromisedFeedback { active: Box<ActiveOffer>, fallback_text: Option<Box<TextMime>> },
+    AwaitingPromisedFeedback { active: Box<ActiveOffer>, attempt: Attempt, fallback_text: Option<Box<TextMime>> },
     /// `wl_data_device.drop` arrived while waiting for a pipe read (either the in-flight enter
     /// read, a post-drop fallback, or a plain-text drop read). Ignores immediate post-drop `leave`.
     Dropping {
@@ -132,7 +134,10 @@ const _: () = assert!(std::mem::size_of::<State>() <= 56);
     OfferAction { offer: OfferId, action: SelectedAction },
     /// Target updated its hovered `DropFeedback`, synced to `accept` and `set_actions`.
     #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    SetFeedback { surface: SurfaceId, token: WindowToken, accepted: bool, actions: u32, preferred: u32 },
+    SetFeedback { surface: SurfaceId, token: WindowToken, accepted: bool, actions: u32, preferred: u32, position_gen: u64 },
+    /// `PROMISED_FEEDBACK_TIMEOUT` elapsed while waiting in `AwaitingPromisedFeedback`.
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    FeedbackTimeout { attempt: Attempt },
     /// App resolved a pending `Ask` drop via `Tx::finish_drop(id, action)`.
     #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     FinishAsk { surface: SurfaceId, token: WindowToken, action: Option<DragOperation> },
@@ -330,6 +335,7 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 surface,
                 token,
                 pos: (x, y),
+                position_gen: 1,
             });
             if info.has_uri_list {
                 effects.push(Effect::AcceptOffer { offer: info.id, serial, mime: Some(Cow::Borrowed(URI_LIST_MIME)) });
@@ -381,8 +387,13 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
         }
         Event::Motion { x, y } => match state {
             State::Fetching { active, .. } | State::Deferred { active, .. } => { active.pos = (x, y); Effects::none() }
-            State::Hovering { active, .. } => {
+            State::Hovering { active, payload } => {
+                let moved = active.pos != (x, y);
                 active.pos = (x, y);
+                if moved && let HoverPayload::Promised { feedback_ready, .. } = payload {
+                    *feedback_ready = false;
+                    active.position_gen = active.position_gen.wrapping_add(1).max(1);
+                }
                 Effects::one(Effect::EnqueueStep {
                     surface: active.surface,
                     token: active.token,
@@ -446,7 +457,7 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                         Effects::two(start_text_read(offer, text_mime.mime, attempt), Effect::Flush)
                     }
                     HoverPayload::Promised { fallback_text, feedback_ready: false } => {
-                        *state = State::AwaitingPromisedFeedback { active, fallback_text };
+                        *state = State::AwaitingPromisedFeedback { active, attempt: seq.next(), fallback_text };
                         Effects::none()
                     }
                     HoverPayload::Promised { fallback_text, feedback_ready: true } => {
@@ -534,9 +545,10 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
             }
             _ => Effects::none(),
         },
-        Event::SetFeedback { surface, token, accepted, actions, preferred } => match state {
+        Event::SetFeedback { surface, token, accepted, actions, preferred, position_gen } => match state {
             State::Hovering { active, payload } if active.surface == surface && active.token == token => {
                 if let HoverPayload::Promised { feedback_ready, .. } = payload {
+                    if position_gen < active.position_gen { return Effects::none(); }
                     *feedback_ready = true;
                 }
                 let (accepted, actions, preferred) = normalize_feedback(active.version, accepted, actions, preferred);
@@ -553,8 +565,10 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 if !effects.is_empty() { effects.push(Effect::Flush); }
                 effects
             }
-            State::AwaitingPromisedFeedback { active, .. } if active.surface == surface && active.token == token => {
-                let State::AwaitingPromisedFeedback { mut active, fallback_text } = std::mem::take(state) else { unreachable!() };
+            State::AwaitingPromisedFeedback { active, .. }
+                if active.surface == surface && active.token == token && position_gen >= active.position_gen =>
+            {
+                let State::AwaitingPromisedFeedback { mut active, fallback_text, .. } = std::mem::take(state) else { unreachable!() };
                 let (accepted, actions, preferred) = normalize_feedback(active.version, accepted, actions, preferred);
                 active.sent_accepted = accepted;
                 if active.version >= 3 {
@@ -568,6 +582,12 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 }
             }
             _ => Effects::none(),
+        },
+        Event::FeedbackTimeout { attempt } => match std::mem::take(state) {
+            State::AwaitingPromisedFeedback { active, attempt: armed, .. } if armed == attempt => {
+                destroy_dropping(active.surface, active.token, active.offer, true)
+            }
+            other => { *state = other; Effects::none() }
         },
         Event::FinishAsk { surface, token, action } => match std::mem::take(state) {
             State::AwaitingFinish { offer, version, source_actions, surface: s, token: t }

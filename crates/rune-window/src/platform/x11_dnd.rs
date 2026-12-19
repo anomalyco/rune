@@ -2,8 +2,9 @@
 //! `within_app()` promised-file drags.
 //!
 //! Kept cross-platform (and `#![forbid(unsafe_code)]`) so the public `X11PromisedDragGuard` API,
-//! strict drop-acceptance rules, Dekker-ordered feedback handoff, and packed root-coordinate
-//! encoding compile and run unit tests on every host OS.
+//! strict drop-acceptance rules, generation-gated Dekker-ordered feedback handoff, packed
+//! `(source, count)` deferred status replies, replacement `XdndEnter` cleanup planning, and packed
+//! root-coordinate encoding compile and run unit tests on every host OS.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -21,20 +22,22 @@
 )]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_core::FxHashMap;
 
-/// No hovered `DropFeedback` has been delivered for the active X11 XDND session yet.
+/// No hovered `DropFeedback` has been delivered for the active X11 XDND position yet.
 pub(crate) const DND_FEEDBACK_UNKNOWN: u8 = 0;
-/// The hovered window rejected the active X11 XDND session (`DropFeedback::none()` or hidden).
+/// The hovered window rejected the active X11 XDND position (`DropFeedback::none()` or hidden).
 pub(crate) const DND_FEEDBACK_REJECTED: u8 = 1;
-/// The hovered window accepted the active X11 XDND session.
+/// The hovered window accepted the active X11 XDND position.
 pub(crate) const DND_FEEDBACK_ACCEPTED: u8 = 2;
 
 /// Non-zero sentinel bit distinguishing a latched `(0, 0)` root position from an empty slot (`0`).
 const DND_DROP_ROOT_SET: u64 = 1u64 << 32;
+/// Mask for the 62-bit monotonic generation stored in bits `2..64` of `dnd_feedback_state`.
+const DND_FEEDBACK_GEN_MASK: u64 = (1u64 << 62) - 1;
 
 struct X11PromisedDrag {
     hover_paths: Arc<[PathBuf]>,
@@ -128,6 +131,52 @@ pub(crate) const fn unpack_dnd_drop_root(packed: u64) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+/// Packs a deferred `XdndStatus` `(source, count)` into `AtomicU64` (`0` means none).
+#[inline]
+pub(crate) const fn pack_pending_status(source: u32, count: u32) -> u64 {
+    if source == 0 || count == 0 {
+        0
+    } else {
+        (source as u64) << 32 | (count as u64)
+    }
+}
+
+/// Unpacks a deferred `XdndStatus` `(source, count)` from `AtomicU64`, or `None` when empty.
+#[inline]
+pub(crate) const fn unpack_pending_status(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0 {
+        return None;
+    }
+    let source = (packed >> 32) as u32;
+    let count = packed as u32;
+    if source == 0 || count == 0 { None } else { Some((source, count)) }
+}
+
+/// Extracts the 2-bit feedback state (`UNKNOWN` / `REJECTED` / `ACCEPTED`) from packed state.
+#[inline]
+pub(crate) const fn unpack_dnd_feedback(state: u64) -> u8 {
+    (state & 0b11) as u8
+}
+
+/// Extracts the 62-bit monotonic position generation from packed `dnd_feedback_state`.
+#[inline]
+pub(crate) const fn unpack_dnd_feedback_gen(state: u64) -> u64 {
+    state >> 2
+}
+
+/// Atomically bumps the monotonic generation and resets feedback to `DND_FEEDBACK_UNKNOWN`.
+pub(crate) fn advance_feedback_gen(state: &AtomicU64) -> u64 {
+    let mut cur = state.load(Ordering::SeqCst);
+    loop {
+        let next_gen = ((cur >> 2).wrapping_add(1) & DND_FEEDBACK_GEN_MASK).max(1);
+        let next = (next_gen << 2) | u64::from(DND_FEEDBACK_UNKNOWN);
+        match state.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next_gen,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Immediate `XdndStatus` decision for a promised-file `XdndPosition` on a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PromisedPositionStatus {
@@ -137,7 +186,7 @@ pub(crate) enum PromisedPositionStatus {
 }
 
 /// Decides whether `XdndPosition` for a promised drag should reply immediately or defer until the
-/// host reports its first `DropFeedback`.
+/// host reports its `DropFeedback` for the current position.
 #[inline]
 pub(crate) const fn x11_promised_position_status(
     feedback: u8,
@@ -154,8 +203,8 @@ pub(crate) const fn x11_promised_position_status(
 /// Returns `true` only when a promised-file `XdndDrop` may invoke `ConvertSelection`.
 ///
 /// Requires a genuine button-1 release recorded by the drag source, and either explicit host
-/// acceptance or an unmanaged window (so a 0 ms drop while `UNKNOWN` on a managed window rejects
-/// cleanly without invoking promise writers).
+/// acceptance for the latest position or an unmanaged window (so a 0 ms drop while `UNKNOWN` on a
+/// managed window—including immediately after moving—rejects cleanly without invoking writers).
 #[inline]
 pub(crate) const fn x11_promised_drop_accepted(
     drop_released: bool,
@@ -165,51 +214,122 @@ pub(crate) const fn x11_promised_drop_accepted(
     drop_released && (feedback == DND_FEEDBACK_ACCEPTED || !managed)
 }
 
-/// Result of arming `pending_dnd_status_source` and re-checking `dnd_feedback`.
+/// Reply action after arming `pending_dnd_status` and re-checking `dnd_feedback_state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeferOutcome {
+pub(crate) enum DeferAction {
     /// No feedback arrived yet; caller should request a redraw and wake the event loop.
     Deferred,
-    /// Feedback arrived concurrently before deferral completed and this thread claimed the reply.
-    SendNow(bool),
-    /// Feedback arrived concurrently and `store_feedback_and_take_pending` already claimed it.
+    /// Feedback arrived concurrently before deferral completed and this call claimed the reply.
+    SendNow { source: u32, count: u32, accepted: bool },
+    /// Feedback arrived concurrently and `store_feedback_for_gen` already claimed the reply.
     AlreadySent,
 }
 
-/// Records `accepted` in `feedback` and atomically claims any deferred `XdndStatus` source XID.
+/// Combined result of [`defer_pending_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeferOutcome {
+    /// Prior `(source, count)` displaced when a different source deferred over it (must be
+    /// flushed with `XdndStatus(Rejected)` `count` times).
+    pub(crate) displaced: Option<(u32, u32)>,
+    pub(crate) action: DeferAction,
+}
+
+/// Records `accepted` in `state` when `expected_gen` is `None` or matches the current generation,
+/// and atomically claims any accumulated `(source, count)` deferred `XdndStatus` replies.
 ///
 /// Uses `SeqCst` ordering paired with [`defer_pending_status`] (Dekker pattern) so neither thread
 /// can miss the other's write across store buffers.
-pub(crate) fn store_feedback_and_take_pending(
-    feedback: &AtomicU8,
-    pending_source: &AtomicU32,
+pub(crate) fn store_feedback_for_gen(
+    state: &AtomicU64,
+    pending: &AtomicU64,
     accepted: bool,
-) -> Option<u32> {
-    let value = if accepted { DND_FEEDBACK_ACCEPTED } else { DND_FEEDBACK_REJECTED };
-    feedback.store(value, Ordering::SeqCst);
-    let source = pending_source.swap(0, Ordering::SeqCst);
-    (source != 0).then_some(source)
+    expected_gen: Option<u64>,
+) -> Option<(u32, u32)> {
+    let fb = if accepted { DND_FEEDBACK_ACCEPTED } else { DND_FEEDBACK_REJECTED };
+    let updated = state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+        let current_gen = cur >> 2;
+        if expected_gen.is_some_and(|expected| expected != current_gen) {
+            None
+        } else {
+            Some((current_gen << 2) | u64::from(fb))
+        }
+    });
+    if updated.is_err() {
+        return None;
+    }
+    unpack_pending_status(pending.swap(0, Ordering::SeqCst))
 }
 
-/// Arms `pending_source` with `source` and re-checks `feedback` so a concurrent
-/// [`store_feedback_and_take_pending`] call cannot be lost or emit duplicate `XdndStatus` replies.
+/// Accumulates one deferred `XdndStatus` reply for `source` (displacing any different prior
+/// source's count so it can be rejected) and re-checks `state` under `SeqCst` ordering.
 pub(crate) fn defer_pending_status(
-    feedback: &AtomicU8,
-    pending_source: &AtomicU32,
+    state: &AtomicU64,
+    pending: &AtomicU64,
     source: u32,
 ) -> DeferOutcome {
-    pending_source.store(source, Ordering::SeqCst);
-    let refreshed = feedback.load(Ordering::SeqCst);
+    let mut displaced = None;
+    if source != 0 {
+        let mut cur = pending.load(Ordering::SeqCst);
+        loop {
+            let (next, old_displaced) = match unpack_pending_status(cur) {
+                None => (pack_pending_status(source, 1), None),
+                Some((old_source, old_count)) if old_source == source => {
+                    (pack_pending_status(source, old_count.saturating_add(1)), None)
+                }
+                Some((old_source, old_count)) => {
+                    (pack_pending_status(source, 1), Some((old_source, old_count)))
+                }
+            };
+            match pending.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => {
+                    displaced = old_displaced;
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    let refreshed = unpack_dnd_feedback(state.load(Ordering::SeqCst));
     let accepted = match x11_promised_position_status(refreshed, true) {
         PromisedPositionStatus::Accept => true,
         PromisedPositionStatus::Reject => false,
-        PromisedPositionStatus::Defer => return DeferOutcome::Deferred,
+        PromisedPositionStatus::Defer => {
+            return DeferOutcome { displaced, action: DeferAction::Deferred };
+        }
     };
-    if pending_source.swap(0, Ordering::SeqCst) != 0 {
-        DeferOutcome::SendNow(accepted)
-    } else {
-        DeferOutcome::AlreadySent
-    }
+    let action = match unpack_pending_status(pending.swap(0, Ordering::SeqCst)) {
+        Some((reply_source, count)) => {
+            DeferAction::SendNow { source: reply_source, count, accepted }
+        }
+        None => DeferAction::AlreadySent,
+    };
+    DeferOutcome { displaced, action }
+}
+
+/// Cleanup actions emitted when a replacement `XdndEnter` arrives without an intervening
+/// `XdndLeave`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DndEnterCleanup {
+    /// `(requestor, source)` that must receive `XdndFinished(Rejected)` for a displaced drop.
+    pub(crate) reject_finished: Option<(u32, u32)>,
+    /// Prior target window XID that must receive `WindowEvent::HoveredFileCancelled`.
+    pub(crate) cancel_hover_window: Option<u32>,
+}
+
+/// Computes cleanup actions for a replacement `XdndEnter` given any in-flight `for_drop`
+/// `(requestor, source)` request and the prior session's target window and hover flag.
+#[inline]
+pub(crate) const fn plan_dnd_enter_cleanup(
+    pending_drop: Option<(u32, u32)>,
+    prev_target: Option<u32>,
+    prev_hover_emitted: bool,
+) -> DndEnterCleanup {
+    let reject_finished = match pending_drop {
+        Some((requestor, source)) if source != 0 => Some((requestor, source)),
+        _ => None,
+    };
+    let cancel_hover_window = if prev_hover_emitted { prev_target } else { None };
+    DndEnterCleanup { reject_finished, cancel_hover_window }
 }
 
 #[cfg(test)]

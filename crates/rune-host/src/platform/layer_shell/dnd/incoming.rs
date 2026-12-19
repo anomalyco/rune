@@ -54,6 +54,16 @@ impl LayerSurface {
         }
     }
 
+    /// True when this layer surface has a promised-file drag awaiting feedback for its latest move.
+    #[doc(hidden)]
+    pub fn has_pending_promised_drop_feedback(&self) -> bool {
+        self.state
+            .dnd
+            .reg
+            .as_ref()
+            .is_some_and(|reg| overlay_drop::has_pending_promised_feedback(reg, self.globals.is_dead()))
+    }
+
     /// Resolves or cancels a pending Wayland v3 `Ask` drop on this layer surface
     /// (`Tx::finish_drop`).
     #[doc(hidden)]

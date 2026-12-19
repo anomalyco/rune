@@ -160,7 +160,10 @@ impl Host {
             #[cfg(feature = "x11")]
             if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
                 use winit::platform::x11::WindowExtX11;
-                l.window.set_x11_dnd_feedback(!fb.accepted_operations().is_empty());
+                l.window.set_x11_dnd_feedback_for_gen(
+                    !fb.accepted_operations().is_empty(),
+                    l.native.x11_dnd_gen.get(),
+                );
             }
         }
         for effect in effects {
@@ -246,7 +249,10 @@ impl Host {
                 #[cfg(feature = "x11")]
                 if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
                     use winit::platform::x11::WindowExtX11;
-                    l.window.set_x11_dnd_feedback(!fb.accepted_operations().is_empty());
+                    l.window.set_x11_dnd_feedback_for_gen(
+                        !fb.accepted_operations().is_empty(),
+                        l.native.x11_dnd_gen.get(),
+                    );
                 }
             }
             let _ = self.app.rt_mut().take_hold_frame();

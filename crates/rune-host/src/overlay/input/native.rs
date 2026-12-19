@@ -161,6 +161,12 @@ impl OverlayCore {
             self.files = Default::default();
             return;
         };
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        let x11_gen = if self.x11_drag_window.is_some() {
+            winit::platform::x11::WindowExtX11::x11_dnd_feedback_gen(window.as_ref())
+        } else {
+            0
+        };
         let rt = app.rt_mut();
         let zoom = rt.zoom();
         let steps = std::mem::take(&mut self.files.steps);
@@ -185,7 +191,13 @@ impl OverlayCore {
             queued = rt.drag_files_to(Some(at));
             if queued { crate::input::time::record_last(now); }
         }
-        if queued {
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        let x11_gen_changed = self.x11_drag_window.is_some()
+            && std::mem::replace(&mut self.files.x11_dnd_gen, x11_gen) != x11_gen
+            && rt.dragging_files();
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
+        let x11_gen_changed = false;
+        if queued || x11_gen_changed {
             self.dirty = true;
             self.release_frame_hold();
         }
@@ -434,6 +446,15 @@ impl OverlayCore {
         if self.options.input.resolved(self.interactive) != OverlayInput::None { self.left_button(app, pressed, point); }
     }
 
+    /// True when a Wayland layer-shell overlay has a promised drag awaiting feedback.
+    #[doc(hidden)] pub fn has_pending_promised_drop_feedback(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live() {
+            return layer.has_pending_promised_drop_feedback();
+        }
+        false
+    }
+
     /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to Wayland layer-shell.
     #[doc(hidden)] pub fn sync_drop_feedback(&mut self, rt: &mut RuntimeCore) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -452,7 +473,10 @@ impl OverlayCore {
                 && let Some(fb) = rt.drop_feedback()
             {
                 use winit::platform::x11::WindowExtX11;
-                window.set_x11_dnd_feedback(!fb.accepted_operations().is_empty());
+                window.set_x11_dnd_feedback_for_gen(
+                    !fb.accepted_operations().is_empty(),
+                    self.files.x11_dnd_gen,
+                );
             }
         }
         let _ = rt.take_drop_finishes();

@@ -32,7 +32,10 @@ impl DropPointer {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         {
             use winit::platform::x11::WindowExtX11;
-            if let Some(pos) = window.x11_dnd_drop_root_position() {
+            if let Some(pos) = window
+                .x11_dnd_drop_root_position()
+                .or_else(|| window.x11_dnd_hover_root_position())
+            {
                 return screen_to_window(window, pos).map(|(x, y)| (x / zoom, y / zoom));
             }
         }

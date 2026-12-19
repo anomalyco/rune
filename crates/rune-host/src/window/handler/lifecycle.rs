@@ -230,6 +230,7 @@ impl Windows {
                 if wayland && !event_loop.exiting() {
                     let pw = crate::platform::wayland::primary_selection::wire::needs_wake_on_read();
                     let pp = pw && crate::platform::wayland::primary_selection::wire::has_pending_events();
+                    crate::platform::wayland::drop::poll_feedback_timeouts(now);
                     let dw = crate::platform::wayland::drop::needs_wayland_wake();
                     let dp = crate::platform::wayland::drop::has_pending_wayland_events();
                     (pw, pp, dw, dp)
@@ -261,6 +262,12 @@ impl Windows {
             let inspect_deadline = this.inspect.as_ref().and_then(|i| i.next_deadline());
             #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks")))]
             let inspect_deadline = None;
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            let wayland_drop_feedback_deadline = (wayland && !event_loop.exiting())
+                .then(crate::platform::wayland::drop::next_feedback_deadline)
+                .flatten();
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            let wayland_drop_feedback_deadline = None;
             let deadline = this
                 .hosts
                 .iter()
@@ -269,6 +276,7 @@ impl Windows {
                 .chain((!event_loop.exiting()).then(|| this.retired_gpus.deadline()).flatten())
                 .chain(this.quit_cleanup.deadline())
                 .chain(inspect_deadline)
+                .chain(wayland_drop_feedback_deadline)
                 .min();
             if !event_loop.exiting()
                 && !crate::quit::quitting()

@@ -156,6 +156,7 @@ fn set_feedback_updates_accept_and_set_actions_deduplicates_and_handles_refusal(
         accepted: true,
         actions: DND_ACTION_COPY,
         preferred: DND_ACTION_COPY,
+        position_gen: 0,
     }).is_empty());
 
     // Hover writable folder -> sends set_actions(COPY | MOVE | ASK, ASK) + Flush.
@@ -165,6 +166,7 @@ fn set_feedback_updates_accept_and_set_actions_deduplicates_and_handles_refusal(
         accepted: true,
         actions: DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK,
         preferred: DND_ACTION_ASK,
+        position_gen: 0,
     });
     assert_eq!(eff, vec![
         Effect::SetActions {
@@ -182,6 +184,7 @@ fn set_feedback_updates_accept_and_set_actions_deduplicates_and_handles_refusal(
         accepted: false,
         actions: DND_ACTION_NONE,
         preferred: DND_ACTION_NONE,
+        position_gen: 0,
     });
     assert_eq!(refuse, vec![
         Effect::AcceptOffer { offer: 41, serial: 10, mime: None },
@@ -196,6 +199,7 @@ fn set_feedback_updates_accept_and_set_actions_deduplicates_and_handles_refusal(
         accepted: true,
         actions: DND_ACTION_COPY | DND_ACTION_MOVE,
         preferred: DND_ACTION_MOVE,
+        position_gen: 0,
     });
     assert_eq!(reaccept, vec![
         Effect::AcceptOffer { offer: 41, serial: 10, mime: Some(Cow::Borrowed("text/uri-list")) },
@@ -210,6 +214,7 @@ fn set_feedback_updates_accept_and_set_actions_deduplicates_and_handles_refusal(
         accepted: false,
         actions: DND_ACTION_NONE,
         preferred: DND_ACTION_NONE,
+        position_gen: 0,
     }).is_empty());
 }
 
@@ -226,6 +231,7 @@ fn move_drop_delivers_and_auto_finishes_when_opted_in_on_v3() {
         accepted: true,
         actions: DND_ACTION_COPY | DND_ACTION_MOVE,
         preferred: DND_ACTION_NONE,
+        position_gen: 0,
     });
     let _ = step_vec(&mut seq, &mut state, Event::OfferAction { offer: 42, action: SelectedAction::Move });
 
@@ -263,6 +269,7 @@ fn ask_drop_holds_offer_alive_across_post_drop_leave_until_finish_ask_commits_or
         accepted: true,
         actions: DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK,
         preferred: DND_ACTION_ASK,
+        position_gen: 0,
     });
 
     let drop_eff = step_vec(&mut seq, &mut state, Event::Drop);
@@ -300,6 +307,7 @@ fn ask_drop_holds_offer_alive_across_post_drop_leave_until_finish_ask_commits_or
     let _ = enter_hover(&mut seq, &mut state, offer_with_actions(51, 3, all, SelectedAction::Ask), b"file:///tmp/b.txt\n");
     let _ = step_vec(&mut seq, &mut state, Event::SetFeedback {
         surface: 10, token: 1, accepted: true, actions: DND_ACTION_COPY | DND_ACTION_ASK, preferred: DND_ACTION_ASK,
+        position_gen: 0,
     });
     let _ = step_vec(&mut seq, &mut state, Event::Drop);
     let cancel_eff = step_vec(&mut seq, &mut state, Event::FinishAsk {
@@ -314,6 +322,7 @@ fn ask_drop_holds_offer_alive_across_post_drop_leave_until_finish_ask_commits_or
         let _ = enter_hover(&mut seq, &mut state, offer_with_actions(52, 3, copy_ask, SelectedAction::Ask), b"file:///tmp/c.txt\n");
         let _ = step_vec(&mut seq, &mut state, Event::SetFeedback {
             surface: 10, token: 1, accepted: true, actions: DND_ACTION_COPY | DND_ACTION_ASK, preferred: DND_ACTION_ASK,
+            position_gen: 0,
         });
         let _ = step_vec(&mut seq, &mut state, Event::Drop);
         let eff = step_vec(&mut seq, &mut state, Event::FinishAsk { surface: 10, token: 1, action: bad });
@@ -336,6 +345,7 @@ fn unresolved_ask_offer_auto_cancels_on_window_close_next_drag_or_seat_gone() {
             accepted: true,
             actions: DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK,
             preferred: DND_ACTION_ASK,
+            position_gen: 0,
         });
         let _ = step_vec(seq, state, Event::Drop);
         assert!(matches!(state, State::AwaitingFinish { offer, .. } if *offer == offer_id));
