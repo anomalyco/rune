@@ -327,6 +327,8 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn is_multiline(&self) -> bool { self.role() == Role::MultilineTextInput || self.node.is_multiline() }
 
+    #[inline] pub fn is_text_runs_suppressed(&self) -> bool { self.node.is_text_runs_suppressed() }
+
     #[inline] pub fn is_password_input(&self) -> bool { self.role() == Role::PasswordInput }
 
     pub fn is_read_only_supported(&self) -> bool {

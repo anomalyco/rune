@@ -101,7 +101,8 @@ impl SharedState {
     ) -> Self {
         let focus = HostFocus::from_native(native);
         let inbox = Arc::clone(&activation.0);
-        let (scroll_shared, batch_shared, wake_shared) = (
+        let (scroll_shared, batch_shared, wake_shared, text_wake) = (
+            Arc::clone(&actions.0),
             Arc::clone(&actions.0),
             Arc::clone(&actions.0),
             Arc::clone(&actions.0),
@@ -124,7 +125,8 @@ impl SharedState {
                     }
                 });
             })
-            .with_reactivate_handler(move || wake_shared.push(Inbox::activate));
+            .with_reactivate_handler(move || wake_shared.push(Inbox::activate))
+            .with_text_pattern_handler(move || text_wake.wake());
         Self {
             state: Mutex::new(WinAdapterCore {
                 adapter,
@@ -141,6 +143,14 @@ impl SharedState {
             worker_session: AtomicU64::new(0),
             worker_mailbox: Mutex::new(None),
         }
+    }
+
+    #[doc(hidden)] pub fn is_text_pattern_requested(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adapter
+            .is_text_pattern_requested()
     }
 
     fn attach_worker(&self, mailbox: Arc<WorkerMailbox>) {
@@ -548,6 +558,10 @@ impl Adapter {
 
     #[doc(hidden)] pub fn clear_pending_events(&self) {
         *self.win_events.lock().unwrap_or_else(|e| e.into_inner()) = RootWinEventState::default();
+    }
+
+    #[doc(hidden)] pub fn is_text_pattern_requested(&self) -> bool {
+        self.shared.is_text_pattern_requested()
     }
 
     #[doc(hidden)] pub fn idle_deadline(&self) -> Option<crate::time::Instant> {
