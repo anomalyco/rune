@@ -17,6 +17,7 @@ use crate::app_drag::ActiveAppDragInfo;
 pub struct PerfWarnHooks {
     pub live_text_ignored: fn(Option<&Location<'_>>, &str),
     pub text_wrap_ignored: fn(&str, &Location<'_>),
+    pub text_align_ignored: fn(&str, &Location<'_>),
     pub virtual_rows_append_broken: fn(&str, Option<&Location<'_>>, usize, &str, &str),
     pub reveal_selected_on_virtual_rows: fn(&str, Option<&Location<'_>>),
     pub memo_key_replaced: fn(&str, &str, &Location<'_>),
@@ -97,6 +98,11 @@ pub fn live_text_ignored(site: Option<&Location<'_>>, reason: &str) {
 #[inline]
 pub fn text_wrap_ignored(method: &str, site: &Location<'_>) {
     if let Some(h) = PERF_WARN.get() { (h.text_wrap_ignored)(method, site); }
+}
+
+#[inline]
+pub fn text_align_ignored(method: &str, site: &Location<'_>) {
+    if let Some(h) = PERF_WARN.get() { (h.text_align_ignored)(method, site); }
 }
 
 #[inline]
