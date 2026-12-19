@@ -2,10 +2,13 @@
 //! rotation-to-affine conversion, and filtered WGSL invariants.
 
 use std::f32::consts::FRAC_PI_2;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    FILTERED_WGSL, filtered_source, mip_sampler_anisotropy, mip_sampler_descriptor,
-    rotate_to_affine,
+    FILTERED_WGSL, FilteredAffinePipelines, apply_mip_generation_outcome,
+    backend_supports_runtime_wgsl, cache_ready_for_mips, downgrade_filtered_layers,
+    filtered_source, mip_sampler_anisotropy, mip_sampler_descriptor, rotate_to_affine,
+    uses_mip0_fallback,
 };
 use crate::layers::cutout::InlineCutout;
 use crate::layers::plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools};
@@ -206,4 +209,171 @@ fn filtered_wgsl_preserves_uniform_derivatives_and_avoids_reserved_filter_ident(
     let dpdy_pos = FILTERED_WGSL.find("dpdy(p)").expect("dpdy(p)");
     let discard_pos = FILTERED_WGSL.find("discard;").expect("discard;");
     assert!(dpdx_pos < discard_pos && dpdy_pos < discard_pos);
+}
+
+#[test]
+fn runtime_wgsl_availability_gates_direct_native_backends() {
+    for backend in [
+        rune_gpu::Backend::Metal,
+        rune_gpu::Backend::Dx12,
+        rune_gpu::Backend::Vulkan,
+    ] {
+        assert!(!backend_supports_runtime_wgsl(backend, false), "{backend:?}");
+        assert!(backend_supports_runtime_wgsl(backend, true), "{backend:?}");
+    }
+    for backend in [
+        rune_gpu::Backend::BrowserWebGpu,
+        rune_gpu::Backend::Gl,
+        rune_gpu::Backend::Noop,
+    ] {
+        assert!(backend_supports_runtime_wgsl(backend, false), "{backend:?}");
+        assert!(backend_supports_runtime_wgsl(backend, true), "{backend:?}");
+    }
+}
+
+#[test]
+fn unavailable_filtered_pipelines_stay_cached_and_downgrade_plan() {
+    let mut cache = FilteredAffinePipelines::unavailable();
+    assert!(cache.is_unavailable());
+    assert!(cache.get(rune_gpu::TextureFormat::Rgba8Unorm, BlendMode::Normal).is_none());
+    cache.drop_shader_module();
+    assert!(cache.is_unavailable(), "dropping shader module must not clear unavailable flag");
+
+    let mut plan = [
+        test_layer(64.0, 64.0, LayerFilter::Nearest, false, None),
+        test_layer(64.0, 64.0, LayerFilter::Sharp, true, Some((1, 2))),
+        test_layer(64.0, 64.0, LayerFilter::Linear, true, None),
+    ];
+    downgrade_filtered_layers(&mut plan);
+    for layer in &plan {
+        assert_eq!(layer.filter, LayerFilter::Linear);
+        assert!(!layer.mips);
+        assert!(!layer.uses_filtered_composite());
+    }
+}
+
+#[test]
+fn mip_generation_failure_marks_mip0_fallback_and_blocks_caching() {
+    let mips_valid = AtomicBool::new(true);
+    let sync = crate::layers::encode::TargetEncodeSync::default();
+
+    // A failure on a multi-mip target must clear stale `mips_valid = true`, leave `encode_sync`
+    // unconfirmed/unrecorded, route sampling to mip-0 fallback, and block cache retention.
+    assert!(!apply_mip_generation_outcome(&mips_valid, &sync, true, false));
+    assert!(!mips_valid.load(Ordering::Acquire));
+    assert!(!sync.is_confirmed());
+    assert!(!sync.has_unsubmitted());
+    assert!(uses_mip0_fallback(true, &mips_valid));
+    assert!(!cache_ready_for_mips(4, &mips_valid));
+
+    // Succeeding restores `mips_valid`, full mip-chain sampling, and cache readiness.
+    assert!(apply_mip_generation_outcome(&mips_valid, &sync, true, true));
+    assert!(mips_valid.load(Ordering::Acquire));
+    assert!(!uses_mip0_fallback(true, &mips_valid));
+    assert!(cache_ready_for_mips(4, &mips_valid));
+
+    // Targets without mip generation clear `mips_valid` without failing encode, and single-mip
+    // targets stay cache-ready without requesting a mip-0 fallback bind group.
+    assert!(apply_mip_generation_outcome(&mips_valid, &sync, false, false));
+    assert!(!mips_valid.load(Ordering::Acquire));
+    assert!(!uses_mip0_fallback(false, &mips_valid));
+    assert!(cache_ready_for_mips(1, &mips_valid));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_device() -> Option<rune_gpu::Device> {
+    let (opts, desc) = (
+        rune_gpu::RequestAdapterOptions::default(),
+        rune_gpu::DeviceDescriptor::default(),
+    );
+    let inst = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    if let Ok(a) = rune_core::task::block_on(inst.request_adapter(&opts))
+        && let Ok((d, _)) = rune_core::task::block_on(a.request_device(&desc))
+    {
+        return Some(d);
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let mut id = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        (id.backends, id.backend_options.noop.enable) = (rune_gpu::Backends::NOOP, true);
+        let a =
+            rune_core::task::block_on(rune_gpu::Instance::new(id).request_adapter(&opts)).ok()?;
+        rune_core::task::block_on(a.request_device(&desc))
+            .ok()
+            .map(|(d, _)| d)
+    }
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn generate_layer_mipmaps_failure_clears_mips_valid_and_invalidates_confirmed_sync() {
+    use std::sync::{Arc, Mutex};
+
+    use super::generate_layer_mipmaps;
+    use crate::layers::Layers;
+    use crate::layers::encode::{EncodeTracker, TargetEncodeSync};
+
+    let Some(device) = test_device() else {
+        return;
+    };
+    let bad_tex = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("unsupported mipmap layer target"),
+        size: rune_gpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 4,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Uint,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let single_tex = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("single mip layer target"),
+        size: rune_gpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+
+    let tracker = EncodeTracker::default();
+    let sync = Arc::new(TargetEncodeSync::default());
+    let mut prev_encoder =
+        device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: None });
+    let seq = tracker.alloc_seq();
+    sync.on_record(seq);
+    tracker.record_encoder_one(&mut prev_encoder, Arc::clone(&sync), seq);
+    tracker.confirm_submit(&prev_encoder);
+    assert!(sync.is_confirmed());
+
+    let mut encoder =
+        device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: None });
+    let mut layers = Layers::default();
+    assert!(!generate_layer_mipmaps(&layers, &mut encoder, &bad_tex));
+
+    layers.mipmap_gen = Some(Mutex::new(rune_gpu::MipmapGenerator::new(&device)));
+    let mips_valid = AtomicBool::new(true);
+    let ok = generate_layer_mipmaps(&layers, &mut encoder, &bad_tex);
+    assert!(!ok, "integer Rgba8Uint mipmap generation must fail across all backends");
+    assert!(!apply_mip_generation_outcome(&mips_valid, &sync, true, ok));
+    assert!(!mips_valid.load(Ordering::Acquire));
+    assert!(!sync.is_confirmed(), "failed mipgen must invalidate previously confirmed sync");
+    assert!(uses_mip0_fallback(true, &mips_valid));
+    assert!(!cache_ready_for_mips(bad_tex.mip_level_count(), &mips_valid));
+
+    assert!(generate_layer_mipmaps(&layers, &mut encoder, &single_tex));
+
+    let mut unavailable = FilteredAffinePipelines::unavailable();
+    unavailable.ensure(&device, rune_gpu::TextureFormat::Rgba8Unorm, BlendMode::Normal);
+    unavailable.ensure_for_format(&device, rune_gpu::TextureFormat::Rgba8Unorm);
+    assert!(unavailable.is_unavailable());
+    assert!(unavailable.get(rune_gpu::TextureFormat::Rgba8Unorm, BlendMode::Normal).is_none());
+
+    drop(encoder);
+    drop(prev_encoder);
 }

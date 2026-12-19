@@ -534,7 +534,9 @@ impl LayersRestFxExt for crate::Renderer {
         }
         let Some(fx) = self.layers.fx.layers_ref() else { return };
         for t in fx.targets.iter().flatten().chain(fx.retained.iter()) {
-            if let Some((node, sig)) = t.cache {
+            if let Some((node, sig)) = t.cache
+                && super::filter::target_cache_ready(t)
+            {
                 out.insert(node, sig);
             }
         }

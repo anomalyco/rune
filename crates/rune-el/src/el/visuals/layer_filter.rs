@@ -19,6 +19,10 @@ impl El {
     /// or [`Self::cache`]) and are routed through the lazy FX composite pipeline without altering
     /// the default uber shader.
     ///
+    /// On native builds without the runtime WGSL compiler (`wgsl-compiler` / `metal-wgsl-compiler`)
+    /// or if shader compilation fails, non-default filters fall back to [`LayerFilter::Linear`]
+    /// through the built-in uber, blend-mode, or precompiled affine composite pipeline.
+    ///
     /// ```
     /// use rune::{LayerFilter, el};
     ///
@@ -50,6 +54,11 @@ impl El {
     /// GPU memory or pass work. Enabling mips allocates a full mip chain on the layer's offscreen
     /// target (~1.33× mip-0 bytes) and generates levels on demand via `rune_gpu::MipmapGenerator`
     /// whenever the layer renders.
+    ///
+    /// On native builds without the runtime WGSL compiler (`wgsl-compiler` / `metal-wgsl-compiler`)
+    /// or if shader compilation fails, the layer falls back to unmipped linear compositing. If
+    /// runtime mipmap generation fails for a rendered target, sampling falls back to mip 0 and the
+    /// target is not cached with stale mip levels.
     ///
     /// ```
     /// use rune::el;

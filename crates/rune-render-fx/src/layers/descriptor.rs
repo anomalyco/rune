@@ -113,10 +113,13 @@ impl LayersDescriptorFxExt for crate::Renderer {
                 }
                 None => LayerTransform::Affine([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
             };
+            let has_mips = l.mips
+                && t.texture.mip_level_count() > 1
+                && ((!cached_uv && !t.skip_render) || super::filter::target_mips_valid(t));
             quad = quad
                 .with_layer_transform(lt)
                 .with_layer_filter(l.filter)
-                .with_layer_mips(l.mips && t.texture.mip_level_count() > 1);
+                .with_layer_mips(has_mips);
         } else if let Some(lt) = l.turn {
             quad = quad.with_layer_transform(lt);
             if l.hw_bilinear && matches!(lt, LayerTransform::Affine(_)) {

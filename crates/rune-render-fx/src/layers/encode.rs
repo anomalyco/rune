@@ -366,10 +366,11 @@ impl LayersEncodeFxExt for crate::Renderer {
             if l.drop_shadow.is_some() {
                 self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
             }
-            if l.mips { super::filter::generate_layer_mipmaps(fx, encoder, &target.texture); }
-            let seq = self.layers.encode_tracker.alloc_seq();
-            target.encode_sync.on_record(seq);
-            recorded_targets.push((Arc::clone(&target.encode_sync), seq));
+            if super::filter::record_layer_mipmaps(fx, encoder, target, l.mips) {
+                let seq = self.layers.encode_tracker.alloc_seq();
+                target.encode_sync.on_record(seq);
+                recorded_targets.push((Arc::clone(&target.encode_sync), seq));
+            }
         }
         self.encode_blur_atlas_depth(encoder, depth, &mut first, begin_ts, &mut recorded_targets);
         }
@@ -453,7 +454,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                     if let Some(pipeline) = super::filter::lookup_pipeline(fx, format, blend_mode, l.uses_filtered_composite()) {
                         if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                             pass.set_pipeline(pipeline);
-                            pass.set_bind_group(0, &t.composite, &[]);
+                            pass.set_bind_group(0, super::filter::composite_bg(t), &[]);
                             pass.set_vertex_buffer(0, quad);
                             self.frame_draw_counters.add_draws(1);
                             pass.draw(0..4, 0..1);
@@ -793,7 +794,6 @@ impl LayersEncodePrivFxExt for crate::Renderer {
 trait LayersEncodePrivFxExt {
     fn ensure_blend_mode_pipeline(&mut self, p0: &rune_gpu::Device, p1: rune_gpu::TextureFormat, p2: BlendMode);
 }
-
 
 #[cfg(test)]
 #[path = "encode_tests.rs"]

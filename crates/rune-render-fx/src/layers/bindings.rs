@@ -399,9 +399,11 @@ pub fn rebind_target(
     );
     // Rebuild `composite` against the current `atlas`/`outlines` so old texture views are
     // dropped immediately, and mark `composite_parent = Some((0, 0))` so parented composites rebind.
-    t.composite = super::filter::composite_bind_group(
+    let (composite, composite_mip0) = super::filter::composite_bind_groups(
         device, layout, globals, outlines, atlas, &t.texture, image_sampler, mip_sampler, None,
     );
+    t.composite = composite;
+    t.composite_mip0 = composite_mip0;
     t.composite_parent = Some((0, 0));
     t.composite_globals_state = CompositeGlobalsState::Main;
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only

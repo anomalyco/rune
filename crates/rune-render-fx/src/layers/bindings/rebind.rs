@@ -99,12 +99,13 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
             } else {
                 &self.globals
             };
-            let composite = super::super::filter::composite_bind_group(
+            let (composite, composite_mip0) = super::super::filter::composite_bind_groups(
                 device, &self.bind_layout, globals_buf, self.uber.outlines(),
                 &self.atlas, &t.texture, &self.image_sampler, fx.mip_sampler.as_ref(), parent_proj,
             );
             if let Some(t) = fx.targets.get_mut(index).and_then(Option::as_mut) {
                 t.composite = composite;
+                t.composite_mip0 = composite_mip0;
                 t.composite_parent = parent_key;
                 t.composite_slab_gen = slab_gen;
                 t.composite_globals_state = want_state;
@@ -130,7 +131,9 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
                 device, layout, globals, outlines, atlas, stand_in, sampler,
                 slabs.projection_binding(t.slab_slot.index()),
             );
-            t.composite = super::super::filter::composite_bind_group(device, layout, globals, outlines, atlas, &t.texture, sampler, mip_sampler, None);
+            let (composite, composite_mip0) = super::super::filter::composite_bind_groups(device, layout, globals, outlines, atlas, &t.texture, sampler, mip_sampler, None);
+            t.composite = composite;
+            t.composite_mip0 = composite_mip0;
             t.composite_parent = Some((0, 0));
             t.composite_globals_state = CompositeGlobalsState::Main;
             t.clear_bound_pages();
@@ -204,9 +207,11 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
                 slabs.projection_binding(t.slab_slot.index()),
             );
             if t.composite_parent.is_some() {
-                t.composite = super::super::filter::composite_bind_group(
+                let (composite, composite_mip0) = super::super::filter::composite_bind_groups(
                     device, layout, globals, outlines, atlas, &t.texture, sampler, mip_sampler, None,
                 );
+                t.composite = composite;
+                t.composite_mip0 = composite_mip0;
                 t.composite_parent = Some((0, 0));
                 t.composite_slab_gen = slab_gen;
                 t.composite_globals_state = CompositeGlobalsState::Main;

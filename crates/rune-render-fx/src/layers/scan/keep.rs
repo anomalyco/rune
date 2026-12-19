@@ -390,7 +390,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         .targets
                         .get(i)
                         .and_then(Option::as_ref)
-                        .filter(|t| t.cache == Some(key))
+                        .filter(|t| t.cache == Some(key) && crate::layers::filter::target_cache_ready(t))
                         .map(|t| t.content_size)
                     else {
                         return false;
@@ -650,6 +650,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     any_target = true;
                     if !layers.targets[i].as_ref().is_some_and(|t| {
                         t.cache == Some(key)
+                            && crate::layers::filter::target_cache_ready(t)
                             && stops_valid(t, l.fade_stops)
                             && layers.slabs.quad_has_bytes(t.slab_slot.index())
                     }) {
@@ -704,7 +705,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                 || (l.blur > 0.0 && layers.blur.is_none())
                 || (uses_standard_composite
                     && l.uses_filtered_composite()
-                    && layers.filtered_affine.is_none())
+                    && layers.filtered_affine.as_ref().is_none_or(crate::layers::filter::FilteredAffinePipelines::is_unavailable))
                 || (l.mips
                     && matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. })
                     && (layers.mipmap_gen.is_none() || layers.mip_sampler.is_none()))

@@ -412,7 +412,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                 && let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index())
             {
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &t.composite, &[]);
+                pass.set_bind_group(0, crate::layers::filter::composite_bg(t), &[]);
                 pass.set_vertex_buffer(0, quad);
                 self.frame_draw_counters.add_draws(1);
                 pass.draw(0..4, 0..1);

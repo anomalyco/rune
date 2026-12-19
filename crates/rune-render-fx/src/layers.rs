@@ -388,8 +388,6 @@ impl Layers {
         })
     }
 
-
-
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
     /// `El::cache` targets in `retained` and parked targets in `spare` still age out during
     /// sustained animation while live targets keep a fresh stamp and receive their full grace if
@@ -772,6 +770,8 @@ pub struct Target {
     pub encoded_error_gen: u64,
     pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,
     pub skip_render: bool,
+    pub mips_valid: std::sync::atomic::AtomicBool,
+    pub composite_mip0: Option<rune_gpu::BindGroup>,
     /// Test-only: the outline texture's height the base bind group was made against.
     #[cfg(any(test, feature = "test-hooks"))]
     pub outline_rows: u32,
@@ -783,7 +783,7 @@ impl Describe for Target {
         Held {
             size: [self.texture.width(), self.texture.height()],
             bytes: <Renderer as LayersFxExt>::target_bytes(self),
-            cache: self.cache,
+            cache: self.cache.filter(|_| filter::target_cache_ready(self)),
             last_used: self.last_used,
             content: self.content_size,
             mipped: self.texture.mip_level_count() > 1,
@@ -951,7 +951,7 @@ impl LayersPrivFxExt for crate::Renderer {
         let slab_gen = fx.slabs.generation();
         let proj_binding = fx.slabs.projection_binding(slab_slot.index());
         let base = bindings::base_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.stand_in, &self.image_sampler, proj_binding);
-        let composite = filter::composite_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, fx.mip_sampler.as_ref(), None);
+        let (composite, composite_mip0) = filter::composite_bind_groups(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, fx.mip_sampler.as_ref(), None);
         fx.allocations += 1;
         let identity = fx.allocations;
         crate::build_obs::emit_layer_target_allocated(size, texture.format(), false);
@@ -963,7 +963,7 @@ impl LayersPrivFxExt for crate::Renderer {
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
-            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false,
+            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false, mips_valid: std::sync::atomic::AtomicBool::new(false), composite_mip0,
             #[cfg(any(test, feature = "test-hooks"))]
             outline_rows: self.uber.outlines().map_or(0, rune_gpu::Texture::height) }
     }

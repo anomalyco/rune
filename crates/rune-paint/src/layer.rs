@@ -61,6 +61,9 @@ impl Default for LayerSpec {
 
 /// Sampling filter used when compositing a transformed or isolated layer
 /// ([`crate::Instance::with_layer_filter`], `El::layer_filter`).
+///
+/// Falls back to [`Self::Linear`] on native builds without a runtime WGSL compiler or when
+/// filtered-composite shader compilation fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum LayerFilter {

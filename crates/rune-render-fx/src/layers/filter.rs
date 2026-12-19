@@ -4,8 +4,18 @@
 //! Kept separate from `layers::affine::WGSL` and the uber shader so all precompiled `.dxbc`,
 //! `.spv`, and `.metallib` archives remain untouched, and compiled strictly on demand only when a
 //! visible layer requests a non-default filter or mip chain.
+//!
+//! On native builds without a registered runtime WGSL compiler (`wgsl-compiler` /
+//! `metal-wgsl-compiler`), or if shader/pipeline creation fails on the active device,
+//! [`FilteredAffinePipelines`] caches the unavailable state to avoid per-frame retries and callers
+//! downgrade planned layers back to [`crate::LayerFilter::Linear`] without mips (compositing via
+//! the built-in uber, blend-mode, or precompiled affine pipeline). If runtime mipmap generation
+//! fails for a rendered multi-mip target, its `mips_valid` flag stays `false`, its `encode_sync`
+//! is invalidated (so it is not cached or reused with stale mips), and draws bind its mip-0-only
+//! fallback bind group.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_alloc::SmallBuf;
 
@@ -222,11 +232,51 @@ pub(crate) fn create_mip_sampler(device: &rune_gpu::Device) -> rune_gpu::Sampler
     device.create_sampler(&desc)
 }
 
-/// Builds a layer target's group-0 composite bind group, exposing the full mip chain and binding
-/// `mip_sampler` when `texture` has multiple mip levels.
+/// Returns `true` when `backend` can compile unarchived runtime WGSL ([`FILTERED_WGSL`]) given
+/// whether `rune_gpu::wgsl_hooks` has an installed compiler table.
+///
+/// Direct native backends (`Metal`, `Dx12`, `Vulkan`) require a registered runtime WGSL compiler
+/// hook table (and `metal-wgsl-compiler` on `Metal`, also caught by error-scope checks during
+/// compilation). `BrowserWebGpu`, `Gl`, and `Noop` compile or stub WGSL without `wgsl_hooks`.
+#[inline]
+pub(crate) const fn backend_supports_runtime_wgsl(
+    backend: rune_gpu::Backend,
+    has_wgsl_hooks: bool,
+) -> bool {
+    !matches!(
+        backend,
+        rune_gpu::Backend::Metal | rune_gpu::Backend::Dx12 | rune_gpu::Backend::Vulkan
+    ) || has_wgsl_hooks
+}
+
+#[inline]
+pub(crate) fn can_compile_runtime_wgsl(device: &rune_gpu::Device) -> bool {
+    let backend = device.adapter_info().backend;
+    if backend_supports_runtime_wgsl(backend, false) {
+        return true;
+    }
+    crate::register_wgsl_compiler();
+    backend_supports_runtime_wgsl(backend, rune_gpu::wgsl_hooks::get().is_some())
+}
+
+/// Clears non-default filter and opt-in mip flags across `plan` so layers fall back cleanly to the
+/// built-in linear sampler / default affine composite pipeline.
+#[inline]
+pub(crate) fn downgrade_filtered_layers(plan: &mut [Layer]) {
+    for l in plan {
+        l.filter = crate::LayerFilter::Linear;
+        l.mips = false;
+    }
+}
+
+/// Builds a layer target's group-0 composite bind group(s).
+///
+/// Single-mip textures return `(mip0_bg, None)`. Multi-mip textures return
+/// `(all_mips_bg, Some(mip0_fallback_bg))` so draws can switch immediately to the mip-0-only view
+/// and `image_sampler` (including within the same frame) if mipmap generation fails during encode.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn composite_bind_group(
+pub(crate) fn composite_bind_groups(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,
@@ -236,12 +286,68 @@ pub(crate) fn composite_bind_group(
     image_sampler: &rune_gpu::Sampler,
     mip_sampler: Option<&rune_gpu::Sampler>,
     parent_proj: Option<(&rune_gpu::Buffer, u64)>,
-) -> rune_gpu::BindGroup {
+) -> (rune_gpu::BindGroup, Option<rune_gpu::BindGroup>) {
+    let mip0 = slab::bind_group(device, layout, globals, outlines, atlas, texture, image_sampler, parent_proj);
     if texture.mip_level_count() > 1 {
         let sampler = mip_sampler.unwrap_or(image_sampler);
-        slab::bind_group_all_mips(device, layout, globals, outlines, atlas, texture, sampler, parent_proj)
+        let all = slab::bind_group_all_mips(device, layout, globals, outlines, atlas, texture, sampler, parent_proj);
+        (all, Some(mip0))
     } else {
-        slab::bind_group(device, layout, globals, outlines, atlas, texture, image_sampler, parent_proj)
+        (mip0, None)
+    }
+}
+
+#[inline]
+pub(crate) fn uses_mip0_fallback(has_mip0_bg: bool, mips_valid: &AtomicBool) -> bool {
+    has_mip0_bg && !mips_valid.load(Ordering::Acquire)
+}
+
+/// Returns `t`'s composite bind group, falling back to its mip-0-only bind group whenever `t`
+/// owns a multi-mip texture whose mip chain has not been validly generated.
+#[inline]
+pub(crate) fn composite_bg(t: &Target) -> &rune_gpu::BindGroup {
+    if uses_mip0_fallback(t.composite_mip0.is_some(), &t.mips_valid)
+        && let Some(mip0) = t.composite_mip0.as_ref()
+    {
+        mip0
+    } else {
+        &t.composite
+    }
+}
+
+#[inline]
+pub(crate) fn target_mips_valid(t: &Target) -> bool {
+    t.mips_valid.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn cache_ready_for_mips(mip_level_count: u32, mips_valid: &AtomicBool) -> bool {
+    mip_level_count <= 1 || mips_valid.load(Ordering::Acquire)
+}
+
+/// Returns `true` when `t` is safe to retain, advertise in `resident_caches`, or reuse without
+/// re-rendering: always `true` for single-mip targets, and requires `mips_valid` for multi-mip
+/// targets so failed mip generation never caches stale mip levels.
+#[inline]
+pub(crate) fn target_cache_ready(t: &Target) -> bool {
+    cache_ready_for_mips(t.texture.mip_level_count(), &t.mips_valid)
+}
+
+/// Moves cache-ready targets into `fx.retained` before replanning; multi-mip targets whose mip
+/// chain was not generated have `cache` cleared and render reuse invalidated so their physical
+/// slot is reused and re-rendered cleanly without stale mips.
+pub(crate) fn retain_cached_targets(fx: &mut Layers) {
+    for slot in &mut fx.targets {
+        if let Some(t) = slot.as_mut()
+            && t.cache.is_some()
+        {
+            if target_cache_ready(t) {
+                fx.retained.push(slot.take().unwrap());
+            } else {
+                t.cache = None;
+                t.invalidate_render_reuse();
+            }
+        }
     }
 }
 
@@ -261,7 +367,8 @@ pub(crate) fn rotate_to_affine(angle: f32, pivot: [f32; 2]) -> [f32; 6] {
     ]
 }
 
-/// Looks up the compiled composite pipeline for a filtered or standard affine/perspective layer.
+/// Looks up the compiled composite pipeline for a filtered or standard affine/perspective layer,
+/// falling back to `Layers::affine` if `filtered_affine` is absent or unavailable for `format`.
 #[inline]
 pub(crate) fn lookup_pipeline(
     fx: &Layers,
@@ -269,40 +376,92 @@ pub(crate) fn lookup_pipeline(
     blend_mode: BlendMode,
     filtered: bool,
 ) -> Option<&rune_gpu::RenderPipeline> {
-    if filtered {
-        fx.filtered_affine.as_ref()?.get(format, blend_mode)
-    } else {
-        fx.affine.as_ref()?.get(format, blend_mode)
+    if filtered
+        && let Some(pipeline) = fx.filtered_affine.as_ref().and_then(|f| f.get(format, blend_mode))
+    {
+        return Some(pipeline);
     }
+    fx.affine.as_ref()?.get(format, blend_mode)
 }
 
 /// Generates mip levels `1..texture.mip_level_count()` from mip 0 using `Layers::mipmap_gen`.
+///
+/// Returns `true` when `texture` has at most one mip level or `MipmapGenerator::generate`
+/// succeeds, and `false` when the generator is absent or returns `Err`.
 pub(crate) fn generate_layer_mipmaps(
     fx: &Layers,
     encoder: &mut rune_gpu::CommandEncoder,
     texture: &rune_gpu::Texture,
-) {
+) -> bool {
     if texture.mip_level_count() <= 1 {
-        return;
+        return true;
     }
     let Some(mip_gen) = fx.mipmap_gen.as_ref() else {
-        debug_assert!(false, "prepared MipmapGenerator for mipped layer target");
-        return;
+        return false;
     };
     let mut guard = mip_gen.lock().unwrap_or_else(|e| e.into_inner());
     let res = guard.generate(encoder, texture);
     drop(guard);
-    if let Err(err) = res {
-        debug_assert!(false, "layer mipmap generation failed: {err:?}");
-        let _ = err;
+    res.is_ok()
+}
+
+/// Updates `mips_valid` and `encode_sync` from a mipmap generation result, returning `true` when
+/// the target may be recorded as validly encoded.
+#[inline]
+pub(crate) fn apply_mip_generation_outcome(
+    mips_valid: &AtomicBool,
+    encode_sync: &super::encode::TargetEncodeSync,
+    has_mips: bool,
+    generated_ok: bool,
+) -> bool {
+    if !has_mips {
+        mips_valid.store(false, Ordering::Release);
+        return true;
+    }
+    if generated_ok {
+        mips_valid.store(true, Ordering::Release);
+        true
+    } else {
+        mips_valid.store(false, Ordering::Release);
+        encode_sync.invalidate();
+        false
     }
 }
 
+/// Generates and records mipmap state for `target` after rendering mip 0.
+///
+/// Returns `true` when `target` is safe to record on `encode_sync` (single-mip texture, mips not
+/// requested, or `MipmapGenerator::generate` succeeded). On failure, leaves `target.mips_valid`
+/// set to `false` (routing draws to `target.composite_mip0`), invalidates `target.encode_sync`,
+/// and returns `false` so callers skip marking the target rendered/cached with stale mips.
+pub(crate) fn record_layer_mipmaps(
+    fx: &Layers,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &Target,
+    want_mips: bool,
+) -> bool {
+    if target.texture.mip_level_count() <= 1 {
+        return true;
+    }
+    if !want_mips {
+        return apply_mip_generation_outcome(&target.mips_valid, &target.encode_sync, false, false);
+    }
+    let ok = generate_layer_mipmaps(fx, encoder, &target.texture);
+    apply_mip_generation_outcome(&target.mips_valid, &target.encode_sync, true, ok)
+}
+
 /// Lazily compiled per-`(format, blend)` composite pipelines for filtered and mipped layers.
+///
+/// Because [`FILTERED_WGSL`] is compiled at runtime rather than embedded in precompiled shader
+/// archives, compilation is skipped when a direct native backend lacks a registered WGSL compiler
+/// hook (`rune_gpu::wgsl_hooks::get()`), and shader/pipeline creation runs inside
+/// [`crate::shader_check::checked_sync`]. Any failure latches `unavailable` so subsequent frames
+/// fall back to the built-in linear / precompiled affine pipeline without retrying every frame.
 pub struct FilteredAffinePipelines {
-    layout: rune_gpu::PipelineLayout,
+    layout: Option<rune_gpu::PipelineLayout>,
     shader: Option<crate::dxbc::Shaders>,
     entries: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
+    unavailable: bool,
 }
 
 impl FilteredAffinePipelines {
@@ -312,24 +471,36 @@ impl FilteredAffinePipelines {
             bind_group_layouts: &[Some(bind_layout)],
             immediate_size: 0,
         });
-        Self { layout, shader: None, entries: Vec::new() }
+        Self { layout: Some(layout), shader: None, entries: Vec::new(), unavailable: false }
+    }
+
+    #[inline]
+    pub(crate) fn unavailable() -> Self {
+        Self { layout: None, shader: None, entries: Vec::new(), unavailable: true }
+    }
+
+    /// Returns `true` when runtime WGSL compilation is unavailable or previously failed on this
+    /// device.
+    #[inline]
+    pub fn is_unavailable(&self) -> bool {
+        self.unavailable
+    }
+
+    #[inline]
+    pub(crate) fn mark_unavailable(&mut self) {
+        self.unavailable = true;
+        self.shader = None;
+    }
+
+    #[inline]
+    pub(crate) fn release_resources(&mut self) {
+        self.layout = None;
+        self.shader = None;
+        self.entries.clear();
     }
 
     pub fn drop_shader_module(&mut self) {
         self.shader = None;
-    }
-
-    fn ensure_shaders(&mut self, device: &rune_gpu::Device) {
-        if self.shader.is_some() {
-            return;
-        }
-        crate::register_wgsl_compiler();
-        let wgsl = filtered_source();
-        self.shader = Some(crate::dxbc::Shaders::from_flat_wgsl(
-            device,
-            Some("filtered affine layer composite"),
-            &wgsl,
-        ));
     }
 
     pub fn ensure(
@@ -338,32 +509,67 @@ impl FilteredAffinePipelines {
         format: rune_gpu::TextureFormat,
         blend: BlendMode,
     ) {
-        if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
+        if self.unavailable
+            || self.entries.iter().any(|(f, b, _)| *f == format && *b == blend)
+        {
             return;
         }
-        self.ensure_shaders(device);
+        if self.shader.is_none() && !can_compile_runtime_wgsl(device) {
+            self.mark_unavailable();
+            return;
+        }
+        let Some(layout) = self.layout.as_ref() else {
+            self.mark_unavailable();
+            return;
+        };
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let shaders = self.shader.as_ref().expect("filtered affine shaders ensured");
-        let pipeline = shaders.create_render_pipeline(
-            device,
-            &crate::dxbc::RenderPipelineSpec {
-                label: Some("filtered affine layer composite"),
-                layout: Some(&self.layout),
-                vertex_entry: Some("vs"),
-                vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-                primitive: super::super::metallib::uber_primitive(),
-                fragment_entry: Some("fs"),
-                fragment_constants: &[],
-                targets: &[Some(rune_gpu::ColorTargetState {
-                    format,
-                    blend: Some(super::super::blend_mode_state(blend)),
-                    write_mask: rune_gpu::ColorWrites::ALL,
-                })],
-                cache: pipeline_cache.as_deref(),
-            },
-        );
-        super::super::pipelines::cache::note_pipeline_compiled(device);
-        self.entries.push((format, blend, pipeline));
+        // Check both shader and pipeline creation together: Vulkan and Metal reject missing/invalid
+        // WGSL eagerly in `create_shader_module`, while DX12 defers WGSL-to-HLSL translation until
+        // `create_render_pipeline`.
+        let built = crate::shader_check::checked_sync(device, || {
+            let shaders = match &self.shader {
+                Some(existing) => existing.clone(),
+                None => {
+                    let wgsl = filtered_source();
+                    crate::dxbc::Shaders::from_flat_wgsl(
+                        device,
+                        Some("filtered affine layer composite"),
+                        &wgsl,
+                    )
+                }
+            };
+            let pipeline = shaders.create_render_pipeline(
+                device,
+                &crate::dxbc::RenderPipelineSpec {
+                    label: Some("filtered affine layer composite"),
+                    layout: Some(layout),
+                    vertex_entry: Some("vs"),
+                    vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+                    primitive: super::super::metallib::uber_primitive(),
+                    fragment_entry: Some("fs"),
+                    fragment_constants: &[],
+                    targets: &[Some(rune_gpu::ColorTargetState {
+                        format,
+                        blend: Some(super::super::blend_mode_state(blend)),
+                        write_mask: rune_gpu::ColorWrites::ALL,
+                    })],
+                    cache: pipeline_cache.as_deref(),
+                },
+            );
+            (shaders, pipeline)
+        });
+        match built {
+            Ok((shaders, pipeline)) => {
+                if self.shader.is_none() {
+                    self.shader = Some(shaders);
+                }
+                super::super::pipelines::cache::note_pipeline_compiled(device);
+                self.entries.push((format, blend, pipeline));
+            }
+            Err(_err) => {
+                self.mark_unavailable();
+            }
+        }
     }
 
     pub fn ensure_for_format(
@@ -371,6 +577,9 @@ impl FilteredAffinePipelines {
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
     ) {
+        if self.unavailable {
+            return;
+        }
         let mut modes: SmallBuf<BlendMode, 16> = SmallBuf::new();
         modes.push(BlendMode::Normal);
         for &(_, m, _) in &self.entries {
@@ -380,6 +589,9 @@ impl FilteredAffinePipelines {
         }
         for mode in modes {
             self.ensure(device, format, mode);
+            if self.unavailable {
+                break;
+            }
         }
     }
 
@@ -396,12 +608,22 @@ impl FilteredAffinePipelines {
 impl LayersFilterFxExt for crate::Renderer {
     /// Lazily ensures the filtered affine composite pipeline, trilinear mip sampler, and
     /// `MipmapGenerator` when the current frame has visible filtered or mipped layers.
-    fn ensure_filtered_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
+    ///
+    /// Returns `true` when requested filtered pipelines are ready (or none were needed). When the
+    /// runtime WGSL compiler is absent or shader/pipeline creation fails, caches the unavailable
+    /// state on `Layers::filtered_affine`, downgrades planned layers to
+    /// [`crate::LayerFilter::Linear`] without mips, and returns `false` so callers can ensure
+    /// fallback blend-mode and precompiled affine pipelines instead.
+    fn ensure_filtered_layer_pipelines(
+        &mut self,
+        device: &rune_gpu::Device,
+        plus_lighter: bool,
+    ) -> bool {
         let mut modes: SmallBuf<BlendMode, 16> = SmallBuf::new();
         let mut has_filtered = false;
         let mut has_mips = false;
         let Some(fx) = self.layers.fx.layers_ref() else {
-            return;
+            return true;
         };
         for l in &fx.plan {
             if l.planned == Planned::Hidden {
@@ -418,7 +640,65 @@ impl LayersFilterFxExt for crate::Renderer {
             }
         }
         if !has_filtered && !has_mips {
-            return;
+            return true;
+        }
+        if has_filtered {
+            let already_unavailable = fx
+                .filtered_affine
+                .as_ref()
+                .is_some_and(FilteredAffinePipelines::is_unavailable);
+            if already_unavailable {
+                let fx = self.layers.fx.layers_or_init();
+                if let Some(cache) = fx.filtered_affine.as_mut() {
+                    cache.release_resources();
+                }
+                downgrade_filtered_layers(&mut fx.plan);
+                return false;
+            }
+            if fx.filtered_affine.is_none() && !can_compile_runtime_wgsl(device) {
+                let fx = self.layers.fx.layers_or_init();
+                fx.filtered_affine = Some(FilteredAffinePipelines::unavailable());
+                downgrade_filtered_layers(&mut fx.plan);
+                return false;
+            }
+            if !modes.iter().any(|seen| *seen == BlendMode::Normal) {
+                modes.push(BlendMode::Normal);
+            }
+            if plus_lighter && !modes.iter().any(|seen| *seen == BlendMode::PlusLighter) {
+                modes.push(BlendMode::PlusLighter);
+            }
+            let layer_fmt = self.layer_format();
+            let main_fmt = self.format;
+            let cache = self
+                .layers
+                .fx
+                .layers_or_init()
+                .filtered_affine
+                .get_or_insert_with(|| FilteredAffinePipelines::new(device, &self.bind_layout));
+            'ensure: for &mode in &modes {
+                for fmt in [main_fmt, layer_fmt]
+                    .into_iter()
+                    .chain(self.layers.explicit_formats.iter().copied())
+                    .chain(self.extra.iter().map(|&(f, _)| f))
+                {
+                    cache.ensure(device, fmt, mode);
+                    if cache.is_unavailable() {
+                        break 'ensure;
+                    }
+                }
+            }
+            let failed = if cache.is_unavailable() {
+                cache.release_resources();
+                true
+            } else {
+                false
+            };
+            if failed {
+                if let Some(fx) = self.layers.fx.layers_mut() {
+                    downgrade_filtered_layers(&mut fx.plan);
+                }
+                return false;
+            }
         }
         if has_mips {
             let fx = self.layers.fx.layers_or_init();
@@ -429,42 +709,13 @@ impl LayersFilterFxExt for crate::Renderer {
                 fx.mipmap_gen = Some(Mutex::new(rune_gpu::MipmapGenerator::new(device)));
             }
         }
-        if !has_filtered {
-            return;
-        }
-        if !modes.iter().any(|seen| *seen == BlendMode::Normal) {
-            modes.push(BlendMode::Normal);
-        }
-        if plus_lighter && !modes.iter().any(|seen| *seen == BlendMode::PlusLighter) {
-            modes.push(BlendMode::PlusLighter);
-        }
-        let layer_fmt = self.layer_format();
-        let main_fmt = self.format;
-        let cache = self
-            .layers
-            .fx
-            .layers_or_init()
-            .filtered_affine
-            .get_or_insert_with(|| FilteredAffinePipelines::new(device, &self.bind_layout));
-        for &mode in &modes {
-            cache.ensure(device, main_fmt, mode);
-            cache.ensure(device, layer_fmt, mode);
-            for fmt in self
-                .layers
-                .explicit_formats
-                .iter()
-                .copied()
-                .chain(self.extra.iter().map(|&(f, _)| f))
-            {
-                cache.ensure(device, fmt, mode);
-            }
-        }
+        true
     }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersFilterFxExt {
-    fn ensure_filtered_layer_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
+    fn ensure_filtered_layer_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool) -> bool;
 }
 
 #[cfg(test)]

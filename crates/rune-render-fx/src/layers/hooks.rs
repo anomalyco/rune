@@ -477,8 +477,10 @@ fn ensure_shader_layer_pipelines_impl(
     device: &rune_gpu::Device,
     plus_lighter: bool,
 ) {
+    if !renderer.ensure_filtered_layer_pipelines(device, plus_lighter) {
+        renderer.ensure_blend_mode_pipelines(device);
+    }
     renderer.ensure_affine_layer_pipelines(device, plus_lighter);
-    renderer.ensure_filtered_layer_pipelines(device, plus_lighter);
     renderer.ensure_mask_layer_pipelines(device, plus_lighter);
     renderer.ensure_motion_blur_layer_pipelines(device, plus_lighter);
     renderer.ensure_scroll_fade_blur_pipelines(device, plus_lighter);
