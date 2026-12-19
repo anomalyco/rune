@@ -29,10 +29,13 @@
 //!   replacement frame is needed), after which the producer may write the buffer again.
 //!
 //! When a frame cannot be imported (unless another device already owns a live direct-sampled
-//! import) or a copy-wait fails, `on_read` gets the error instead. A frame replaced, cleared, or
-//! dropped before it is submitted for sampling or copy is never read and its callback is dropped
-//! without running: wrap the frame in [`GpuFrame`] and use [`GpuFrame::on_release`] if you also
-//! need a notification for skipped, cleared, or dropped frames.
+//! import) or a copy-wait fails, `on_read` gets the error instead. Frames dropped without ever
+//! being submitted for sampling or copy are never read, and their `on_read` callback is dropped
+//! without running (replacing or clearing a frame on the surface does not guarantee it is never
+//! read, because the importer retains pending imports independently of the surface). Wrap the
+//! frame in [`GpuFrame`] and use [`GpuFrame::on_release`] (which replaces any existing `on_read`
+//! callback rather than supplementing it) if you also need a notification for skipped, cleared,
+//! or dropped frames.
 
 mod acquire;
 mod importer;
@@ -336,10 +339,13 @@ impl Dmabuf {
     /// direct-sampled buffer safe to overwrite while it remains retained).
     ///
     /// Import or copy-wait failures deliver `f(Err(reason))` once (unless another device already
-    /// owns a live direct-sampled import). A frame replaced, cleared, or dropped before being
-    /// submitted for sampling or copy drops `f` without running it; wrap the frame in
-    /// [`GpuFrame`] and attach [`GpuFrame::on_release`] if you also need notifications for
-    /// skipped, cleared, or dropped frames. `f` may run on the thread that drops the retired
+    /// owns a live direct-sampled import). Frames dropped without ever being submitted for
+    /// sampling or copy drop `f` without running it (replacing or clearing a frame on the surface
+    /// does not guarantee it is never read, because the importer retains pending imports
+    /// independently of the surface). Wrap the frame in [`GpuFrame`] and attach
+    /// [`GpuFrame::on_release`] if you also need notifications for skipped, cleared, or dropped
+    /// frames; note that [`GpuFrame::on_release`] replaces an existing [`Dmabuf::on_read`]
+    /// callback rather than supplementing it. `f` may run on the thread that drops the retired
     /// frame or on a Rune GPU completion thread, and any panic inside `f` is caught.
     pub fn on_read(self, f: impl FnOnce(Result<(), String>) + Send + 'static) -> Self {
         let wrapped: OnRead = Box::new(move |result| {
