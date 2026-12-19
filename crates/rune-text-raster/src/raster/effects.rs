@@ -339,7 +339,7 @@ fn bitmap_or_color_alpha(
     }
     let (alpha, at) = if let Some(hit) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem) {
         hit
-    } else {
+    } else if crate::raster::apple_hvgl::is_hvgl_only(font) {
         use crate::raster::apple_hvgl::{HvglRaster, Job, rasterize_alpha};
         match rasterize_alpha(
             hvgl_faces,
@@ -361,6 +361,8 @@ fn bitmap_or_color_alpha(
             HvglRaster::Empty => return Ok(None),
             HvglRaster::Failed => return Err(()),
         }
+    } else {
+        return Ok(None);
     };
     let (w, h) = (at.width, at.height);
     if w == 0
