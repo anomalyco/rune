@@ -186,8 +186,8 @@ const buildable: { title: string; text: ReactNode; status: Status; meta: string;
     title: "Web",
     text: (
       <>
-        The same apps in a browser over WebGPU (with an opt-in WebGL2 fallback via the <code>webgl</code> feature), in
-        one canvas on the page's main thread. Experimental: includes a semantic DOM accessibility mirror (full
+        The same apps in a browser over WebGPU (with a software CPU canvas fallback when WebGPU is unavailable), on
+        the page's main thread. Experimental: includes a semantic DOM accessibility mirror (full
         AccessKit parity is #118); real-device Safari keyboard verification and EditContext remain follow-up work.
       </>
     ),

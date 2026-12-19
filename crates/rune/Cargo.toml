@@ -269,7 +269,8 @@ web-audio = ["media", "rune-media-av?/web-audio"]
 # or DOM external-image bindings (`web-video`). Implied by `web-video`. No effect on native.
 web-surface = ["native-surface", "rune-media-surface?/web-surface", "rune-host/web-surface"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
-# and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
+# and composite decoded video frames in Rune's GPU video pass (WebGPU, with 2D CPU canvas
+# fallback). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web video
 # backend are omitted so size-constrained web builds pay zero bytes (enabling `web-audio` alone
 # keeps `<audio>` playback). No effect on native targets.

@@ -41,11 +41,14 @@ Options:
   --no-html              Do not generate or update index.html
   --names                Keep the wasm function-name section in release builds
   --dual-gpu, --split-webgl
-                         Build slim WebGPU (app) and WebGL2 fallback (app-webgl) variants
-                         with runtime loader.js selection (composable with --split)
+                         Deprecated: the WebGL2 GPU renderer was retired (rune/webgl is a
+                         no-op alias). Kept for compatibility; drop --dual-gpu for a single
+                         WebGPU + CPU-fallback build (composable with --split)
   --webgl-feature FEATURE
-                         Cargo feature for the WebGL2 variant (default: crate webgl or rune/webgl)
-  --webgl-lto fat|thin   LTO mode for the WebGL2 variant (default: thin under --split --dual-gpu)
+                         Deprecated (--dual-gpu compatibility): Cargo feature for the legacy
+                         second variant (default: crate webgl or rune/webgl)
+  --webgl-lto fat|thin   Deprecated (--dual-gpu compatibility): LTO mode for the legacy
+                         second variant (default: thin under --split --dual-gpu)
   -h, --help             Show this help message
 EOF
 }
@@ -2223,6 +2226,7 @@ PY
 
 resolved_webgl_feature=
 if $dual_gpu; then
+    echo "note: --dual-gpu is deprecated: the WebGL2 GPU renderer was retired (rune/webgl is a no-op alias); drop --dual-gpu for a single WebGPU + CPU-fallback build" >&2
     resolved_webgl_feature=$(resolve_webgl_feature)
     validate_dual_gpu_features "$resolved_webgl_feature" ${features[@]+"${features[@]}"}
 fi

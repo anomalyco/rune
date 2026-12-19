@@ -244,7 +244,7 @@ enum Wake {
 }
 
 /// How a page's or island's frames start (`crate::window::WebStart`): on the CPU until
-/// WebGPU/WebGL2 takes over (a full-window app under `CpuFirst::Auto`, the default, or
+/// WebGPU takes over (a full-window app under `CpuFirst::Auto`, the default, or
 /// `CpuFirst::Gpu`, which also accepts software/fallback adapters), on the CPU only
 /// (`CpuFirst::Only` on a full-window app, inline canvas, or web island), or on the GPU from the
 /// first frame (`CpuFirst::Off`, a document page, or an inline canvas/island under `Auto`/`Gpu`).

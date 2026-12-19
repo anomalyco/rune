@@ -117,7 +117,7 @@ display-link render thread over a serializable command channel remains **Target*
   leaf modules ([04](research/04-language-gpu-renderer.md)).
 - **4.2 GPU:** `crates/rune-gpu` runs Rune's native `objc2-metal` backend (`metal-backend`) via
   `wgpu::custom` by default on macOS ([34](research/34-own-gpu-plan.md)), and `wgpu` on Windows
-  (D3D12 + WARP fallback), Linux (Vulkan), web (WebGPU + optional WebGL2), Android, and iOS.
+  (D3D12 + WARP fallback), Linux (Vulkan), web (WebGPU + CPU fallback canvas), Android, and iOS.
   Built-in shaders precompile to `.metallib` on Apple and DXBC on Windows.
 - **4.3 Renderer:** one 128-byte uber-quad pipeline (`Classic`, `Windfoil`, `Lcd`) plus passes for
   isolated layers, dual-filter backdrop blur, custom `Compositor` effects (`rune-fx`,
@@ -230,7 +230,7 @@ Reserved-hardware wall-clock gates remain **Target**:
 | **M2** Desktop settings & shells | Native menus, trays, shortcuts, file dialogs, IME bridges, AccessKit, `metal-backend` on macOS | **Built** |
 | **M3** Flagship desktop apps | `rune-kit` app shell, streaming Markdown, 80-language syntax (`rune-highlights`), 17 Mermaid diagrams (`rune-mermaid`), virtualized Tree/Table/DiffView | **Built** |
 | **M4** Mac overlays & materials | Non-activating `NSPanel` / Wayland `wlr-layer-shell` / Win32 overlays, `NSGlassEffectView` transaction sync, zero-copy video | **Built** |
-| **M5** Web (`wasm32`) | WebGPU + WebGL2 canvas host, DOM a11y mirror, sliding `<textarea>` IME, `CpuFirst`, static `--html` export ([`WEB.md`](WEB.md)) | **Built** |
+| **M5** Web (`wasm32`) | WebGPU + CPU fallback canvas host, DOM a11y mirror, sliding `<textarea>` IME, `CpuFirst`, static `--html` export ([`WEB.md`](WEB.md)) | **Built** |
 | **M6** iOS | UIKit `RuneView` shell (`platform/ios`, `ios/RuneView`, [`IOS.md`](IOS.md)), `LayerHost` `CAMetalLayer`, precompiled iOS `.metallib`, `UITextInput` + selection handles/edit menu, VoiceOver, clipboard/haptics built; magnifying loupe UI, Writing Tools, and split-process dev mode **Target** | **In progress** |
 | **M7** Android | Native `RuneView` JNI host, touch/IME/clipboard, APK tooling and CI ([`ANDROID.md`](ANDROID.md)) | **Built** |
 | **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3; opt-in macOS direct-Metal single-direct-layer `PoseOnly` presentation lease built), rope `TextEdit`, CI perf/fuzz gates (`--inspect-socket` built in tooling builds) | **Target** |

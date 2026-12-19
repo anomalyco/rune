@@ -481,14 +481,15 @@ async function loadVariant(variant, options) {
 
 /**
  * Verifies WebAssembly support and required features via `checkWasmSupport`, then selects and
- * boots either the slim WebGPU build (`app.js`) or the WebGL2 fallback build (`app-webgl.js`),
- * composing with `chunk-loader.js` on split builds. When WebAssembly is unsupported, no GPU probe,
+ * boots either the primary WebGPU build (`app.js`) or the legacy `--dual-gpu` second variant
+ * (`app-webgl.js`; deprecated since the WebGL2 GPU renderer was retired), composing with
+ * `chunk-loader.js` on split builds. When WebAssembly is unsupported, no GPU probe,
  * storage read, listener, reload, or module/wasm fetch runs: `onUnsupported(unsupported, result)`
  * is awaited if provided (returning `result` unless `throwOnUnsupported === true`), otherwise a
- * `WasmUnsupportedError` is thrown. In the WebGPU happy path, the WebGL2 bundle is never fetched.
- * On non-split builds, WebGPU init errors fall back to WebGL2 in-page; on split builds, fallback
- * always goes through a one-shot `sessionStorage` reload so page globals and wasm tables never
- * mix across variants.
+ * `WasmUnsupportedError` is thrown. In the WebGPU happy path, the second bundle is never fetched.
+ * On non-split builds, WebGPU init errors fall back to the second variant in-page; on split builds,
+ * fallback always goes through a one-shot `sessionStorage` reload so page globals and wasm tables
+ * never mix across variants.
  */
 export async function bootRune(options = {}) {
     const wasmSupport = await checkWasmSupport(options);

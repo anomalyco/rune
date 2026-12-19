@@ -4092,3 +4092,32 @@ PY
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+test('--help marks --dual-gpu flags deprecated and --dual-gpu emits a deprecation note without changing single builds (#10293)', () => {
+    const help = execFileSync('bash', [SCRIPT, '--help'], { encoding: 'utf8' });
+    assert.match(help, /--dual-gpu, --split-webgl[\s\S]*Deprecated: the WebGL2 GPU renderer was retired/);
+    assert.match(help, /--webgl-feature FEATURE[\s\S]*Deprecated \(--dual-gpu compatibility\)/);
+    assert.match(help, /--webgl-lto fat\|thin[\s\S]*Deprecated \(--dual-gpu compatibility\)/);
+    assert.doesNotMatch(help, /WebGL2 fallback \(app-webgl\)/);
+
+    const ws = makeStubWorkspace();
+    try {
+        const single = spawnSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(single.status, 0, single.stderr);
+        assert.doesNotMatch(single.stderr, /--dual-gpu is deprecated/);
+
+        const dual = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(dual.status, 0, dual.stderr);
+        assert.match(dual.stderr, /note: --dual-gpu is deprecated: the WebGL2 GPU renderer was retired/);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});

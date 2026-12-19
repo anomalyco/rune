@@ -1,7 +1,7 @@
 //! WebGL2 `texSubImage2D` upload backend for [`super::CpuCanvas`] (`cpu_canvas_gl.js`).
 //!
-//! Keeps all WebGL2 calls in JS so `rune` needs zero extra `web-sys` features and works even when
-//! the optional `webgl` renderer feature is disabled. Only [`super::CpuCanvas::under`] sibling
+//! Keeps all WebGL2 calls in JS so `rune` needs zero extra `web-sys` features and stays
+//! completely independent of the retired `webgl` GPU backend. Only [`super::CpuCanvas::under`] sibling
 //! canvases promote to WebGL2; the host/GPU canvas (`over`) and in-place [`super::CpuCanvas::on`]
 //! canvases are never touched with `getContext("webgl2")`.
 
