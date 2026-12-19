@@ -235,11 +235,16 @@ impl State {
         },
         Event::Turn {
             now,
-            motion,
+            motion: true,
             urgent: false,
-            geometry_only_dirty,
             ..
-        } if motion || geometry_only_dirty => match *state {
+        }
+        | Event::Turn {
+            now,
+            geometry_only_dirty: true,
+            urgent: false,
+            ..
+        } => match *state {
             State::Defer { cap_due, settle_due } => {
                 if now >= cap_due || now >= settle_due {
                     *state = State::SettleCooldown { last_sync: now };
