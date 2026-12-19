@@ -29,6 +29,8 @@ pub use rune_core::{Waker, tok};
 #[cfg(feature = "full-runtime")]
 mod app;
 #[cfg(feature = "full-runtime")]
+mod compute_module;
+#[cfg(feature = "full-runtime")]
 mod flight;
 #[cfg(feature = "full-runtime")]
 mod frame;
@@ -341,7 +343,7 @@ pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 #[cfg(feature = "full-runtime")]
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AppHideRequest, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
+    AlignContent, Anchor, AnyPressHandler, AppHideRequest, AsHostedNativeView, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
     BackdropBlur, BoolHandler,
     ButtonHandler, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
@@ -364,12 +366,12 @@ pub use el::{
     ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop, ScrollSnapType, ScrollSpec, SecretEditLens,
     SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler, SelectionStyle,
     ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side,
-    SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
+    DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SubtreeCaptureOptions, SwipeEdge,
     SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine,
     TextHelp, TextPath, TextShadow, TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler,
     VirtualFill, VirtualItems, VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey,
-    WheelHandler, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector,
-    canvas_vector_fit, canvas_with, canvas_with_live, col, col_reverse, edit_access,
+    WheelForward, WheelHandler, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live,
+    canvas_vector, canvas_vector_fit, canvas_with, canvas_with_live, col, col_reverse, edit_access,
     edit_access_opt, effect, el, grid, hairline, icon, lottie, lottie_fit, lottie_static,
     positioned_text, rich, rich_shared, row, row_reverse, rule, secret_edit_access,
     secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
@@ -390,7 +392,7 @@ pub use frame::after_presented::PresentedOutcome;
 #[cfg(feature = "full-runtime")]
 pub use frame::capture::{CaptureError, FramePixels, LinearFramePixels};
 #[cfg(feature = "full-runtime")]
-pub use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
+pub use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip, NativeSurfaceId, SampledSurfaceFrame};
 #[cfg(feature = "full-runtime")]
 pub use frame::presented::FramePresented;
 #[cfg(feature = "full-runtime")]
@@ -636,6 +638,7 @@ pub use native_view::{
     NativeViewDraw,
     NativeViewId,
     NativeViewPlacement,
+    NativeViewRoundedClip,
 };
 #[cfg(feature = "full-runtime")]
 pub use open_path::{
@@ -794,7 +797,7 @@ pub use raw_window_handle;
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 #[cfg(feature = "full-runtime")]
 pub use render::{
-    ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
+    BlurPolicy, ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
     GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RenderTier,
     RendererKind, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
     prewarm_gpu_with, set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
@@ -810,14 +813,26 @@ pub mod live {
     pub use rune_shape::LiveShape;
 }
 #[cfg(feature = "full-runtime")]
+pub mod task {
+    pub use crate::compute_module::{
+        ComputeModule, ComputeModuleSpec, ModuleConfig, ModuleError, ModuleExports, ModuleStatus,
+        WireError,
+    };
+    pub use rune_core::task::*;
+}
+#[cfg(feature = "full-runtime")]
+pub use compute_module::{
+    ComputeModule, ComputeModuleSpec, ModuleConfig, ModuleError, ModuleExports, ModuleStatus,
+};
+#[cfg(feature = "full-runtime")]
 pub use rune_core::{
     BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder, DateSep,
     DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
     DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
     Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
     color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
-    marks, network, on_diagnostic, prefs, process, selector, sync, tap_diagnostics, task, theme,
-    time, tok, tracked,
+    marks, network, on_diagnostic, prefs, process, selector, sync, tap_diagnostics, theme, time,
+    tok, tracked,
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_shape as shape;
@@ -852,8 +867,8 @@ pub use rune_media_av as media;
 #[cfg(feature = "native-surface")]
 pub use rune_media_surface::{
     DisplayGeometry, FrameError, FrameIndex, FrameMemory, FrameRate, FrameStorageKind,
-    NativeSurface, RationalTime, SampleAspect, VideoFrame, VideoFrameBuilder, WeakVideoFrame,
-    native_surface,
+    NativeSurface, RationalTime, SampleAspect, StridedByteFrameView, VideoFrame, VideoFrameBuilder,
+    WeakVideoFrame, native_surface,
 };
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "media")]
@@ -871,7 +886,7 @@ pub use rune_media_av::{
     MediaStream, MicPermission, MixerConfig, MixerError, MixerEvent, MixerEventKind,
     MultiTrackMixer, NeighborWindow, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,
     PlayerState, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
-    RecorderConfig, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
+    RecorderConfig, RecorderError, RecorderState, Recording, SampleFormat, ScrubDirection, ScrubError,
     SeekReceipt, ShuttleConfig, ShuttleEffect, ShuttleEffects, ShuttleEvent, ShuttleRate,
     ShuttleState, ShuttleTransport, SoloMode, StreamingPcmRing, StripBatchStats, StripCancelToken,
     StripSampleCallback, StripSampleEvent, StripScopeId, Thumbnail, ThumbnailAssetId,
@@ -934,7 +949,7 @@ pub use runtime::{
     CaretKind, ClickError, Cx, DEFAULT_STATIC_HTML_MAX_BYTES, DISPLAY_FEATURES_ENV, DisplayFeature,
     DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState,
     DuplicateKey, EdrHeadroom, ElementDetails, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor,
-    HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, KeyboardCurve,
+    HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, KeyboardCurve, KeyboardShift,
     LargeContentItem, LayoutNode, LayoutSeed, MatchedHandover, MotionElement, Occluder, OverflowKind,
     OverflowWarning, PaintCluster,
     PaintCommand, PaintTextRun, PanicPhase, PanicReport, PasteCompletion, PasteRequest, Pick, Picked, Pose,
@@ -1141,6 +1156,7 @@ fn init_rune_el_hooks_cold() {
     rune_el::hooks::register_perf_warn(rune_el::hooks::PerfWarnHooks {
         live_text_ignored: |site, reason| { #[cfg(debug_assertions)] runtime::tooling_hooks::live_text_ignored(site, reason); #[cfg(not(debug_assertions))] let _ = (site, reason); },
         text_wrap_ignored: |method, site| { #[cfg(debug_assertions)] tooling::perf_warn::text_wrap_ignored(method, site); #[cfg(not(debug_assertions))] let _ = (method, site); },
+        #[cfg(debug_assertions)] text_align_ignored: tooling::perf_warn::text_align_ignored,
         virtual_rows_append_broken: |path, site, index, expected, actual| { #[cfg(debug_assertions)] tooling::perf_warn::virtual_rows_append_broken(path, site, index, expected, actual); #[cfg(not(debug_assertions))] let _ = (path, site, index, expected, actual); },
         reveal_selected_on_virtual_rows: |path, site| { #[cfg(debug_assertions)] tooling::perf_warn::reveal_selected_on_virtual_rows(path, site); #[cfg(not(debug_assertions))] let _ = (path, site); },
         memo_key_replaced: |id, existing, site| { #[cfg(debug_assertions)] tooling::perf_warn::memo_key_replaced(id, existing, site); #[cfg(not(debug_assertions))] let _ = (id, existing, site); },

@@ -238,14 +238,22 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         self.update_help();
         if self.paint.is_snapshot() {
             self.snapshot_drag_preview();
-        } else if crate::app_drag::peek_global().is_some() {
-            self.paint_app_drag_preview();
         } else {
+            #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
+            if crate::app_drag::peek_global().is_some() {
+                self.paint_app_drag_preview();
+            } else {
+                self.pointer.app_drag.preview.clear_drawn();
+            }
+            #[cfg(not(any(feature = "app-drag", test, feature = "test-helpers")))]
             self.pointer.app_drag.preview.clear_drawn();
         }
         self.resolve_native_view_occluders();
         self.resolve_ca_dot_cycles(&mut ambient);
         self.tree.built = true;
+        if self.scroll.scoped_anchors_skipped {
+            self.scroll.clear_scoped_anchor_skips();
+        }
         self.tree.build_gen = self.tree.build_gen.wrapping_add(1);
         self.land_unseen_entrances();
         self.tree.note_built();

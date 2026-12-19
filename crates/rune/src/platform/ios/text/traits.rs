@@ -90,6 +90,9 @@ pub(crate) struct TextTraits {
     pub(crate) secure_text_entry: bool,
     pub(crate) single_line: bool,
     pub(crate) return_inserts_newline: bool,
+    /// Whether an `El::ime_cursor` session (`ImePurpose::Terminal`) should keep a synthetic
+    /// delete sentinel before the caret so UIKit repeats held Delete and emits word deletes.
+    pub(crate) delete_sentinel: bool,
     pub(crate) autofill: Option<Autofill>,
 }
 
@@ -194,6 +197,7 @@ impl TextTraits {
                 secure_text_entry: true,
                 single_line,
                 return_inserts_newline: effective_newline,
+                delete_sentinel: false,
                 autofill,
             });
         }
@@ -280,6 +284,7 @@ impl TextTraits {
             secure_text_entry: false,
             single_line,
             return_inserts_newline: effective_newline,
+            delete_sentinel: false,
             autofill,
         })
     }
@@ -299,6 +304,7 @@ impl TextTraits {
                 secure_text_entry: true,
                 single_line: false,
                 return_inserts_newline: false,
+                delete_sentinel: false,
                 autofill: None,
             },
             ImePurpose::Terminal => Self {
@@ -313,6 +319,7 @@ impl TextTraits {
                 secure_text_entry: false,
                 single_line: false,
                 return_inserts_newline: false,
+                delete_sentinel: true,
                 autofill: None,
             },
             ImePurpose::Normal | _ => Self {
@@ -327,6 +334,7 @@ impl TextTraits {
                 secure_text_entry: false,
                 single_line: false,
                 return_inserts_newline: false,
+                delete_sentinel: false,
                 autofill: None,
             },
         }

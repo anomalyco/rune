@@ -388,7 +388,7 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
         assert!(text.icon_quad(&ICON, icon_px, [0.0, 0.0]).is_some(), "missing icon at step {i}");
     }
     assert!(text.atlas.resets() >= 4, "72 wide scales must cycle the atlas multiple times (resets={})", text.atlas.resets());
-    assert!(text.atlas.page_count() <= MAX_STEADY_PAGES, "steady single-page frames stay within 2 pages");
+    assert!(text.atlas.page_count() <= MAX_STEADY_PAGES, "steady single-page frames stay within {MAX_STEADY_PAGES} pages");
 
     // Fresh string at scale 1.0 after 400 scales must have every glyph present and non-empty.
     text.begin_frame();

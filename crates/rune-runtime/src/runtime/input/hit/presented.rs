@@ -376,7 +376,8 @@ impl RuntimeCore {
     #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
     #[doc(hidden)] pub fn window_drag_hit_at(&self, x: f32, y: f32) -> crate::runtime::DragHitKind {
         use crate::runtime::DragHitKind;
-        if self.has_window_modal() { return DragHitKind::Client; }
+        let exempt_only = self.has_window_modal();
+        if exempt_only && !self.has_modal_exempt() { return DragHitKind::Client; }
         let zoom = self.zoom();
         if !(zoom > 0.0 && zoom.is_finite()) { return DragHitKind::Client; }
         let (vx, vy) = (x / zoom, y / zoom);
@@ -404,7 +405,7 @@ impl RuntimeCore {
         let Some((hit_k, hit_i)) = top else {
             return DragHitKind::Client;
         };
-        if !self.win32_bare_drag_region(hit_i) { return DragHitKind::Client; }
+        if !self.win32_bare_drag_region(hit_i) || (exempt_only && !self.is_modal_exempt(hit_i)) { return DragHitKind::Client; }
         let hit = DragHitKind::Caption {
             double_click: self.tree.nodes[hit_i].window_drag() == crate::el::WindowDrag::Drag,
         };

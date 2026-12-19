@@ -69,6 +69,14 @@ impl CxCore {
     #[doc(hidden)] pub fn gpu_adapter_info(&self) -> Option<&rune_core::AdapterInfo> {
         self.gpu_adapter_info.as_deref()
     }
+
+    #[inline]
+    #[doc(hidden)] pub fn blur_allowed(&self) -> bool {
+        let value = self.blur_allowed.get();
+        self.blur_allowed_read.set(true);
+        crate::memo::read_blur_allowed(&self.blur_allowed, value);
+        value
+    }
 }
 
 impl<S> Cx<S> {
@@ -234,10 +242,29 @@ impl<S> Cx<S> {
     /// Settled target of [`Self::keyboard_inset`] in logical points while a software-keyboard
     /// show or hide animation is in flight (equal to [`Self::keyboard_inset`] at rest). Views can
     /// read this to lay out against the keyboard's end state while padding with the animated
-    /// [`Self::keyboard_inset`]. Latches keyboard-inset observation just like
-    /// [`Self::keyboard_inset`].
+    /// [`Self::keyboard_inset`]. Marks keyboard-inset observation for this commit just like
+    /// [`Self::keyboard_inset`] (override automatic web canvas shifting with
+    /// [`Self::keyboard_shift`]).
     #[inline(always)]
     pub fn keyboard_inset_target(&self) -> f32 { self.core.keyboard_inset_target() }
+    /// Sets how the mobile web shell handles automatic whole-canvas shifting when a software
+    /// keyboard overlays the visual viewport (`resizes-visual`) for this commit.
+    ///
+    /// Defaults to [`crate::KeyboardShift::Auto`]: automatic shifting stays enabled unless this
+    /// commit reads [`Self::keyboard_inset`], [`Self::keyboard_inset_target`], or
+    /// [`Self::visible_viewport`] (including inside a reused `memo` or mounted
+    /// `RetainedRegion`). Pass [`crate::KeyboardShift::Enabled`] to keep automatic shifting active
+    /// while inspecting those metrics, or [`crate::KeyboardShift::Disabled`] to suppress it (and
+    /// keep iOS Safari scroll-drift realignment active) without reading them. Set it on every
+    /// commit that wants a non-default policy; omitting it returns to `Auto`. When called more
+    /// than once in a commit, the last call wins (including an explicit `Auto` overriding an
+    /// earlier `Enabled` or `Disabled`), and calls inside a `memo` or `region` replay in call
+    /// order on cache hits. Ignored on native platforms, embedded/page canvases, and
+    /// `resizes-content` browsers.
+    #[inline(always)]
+    pub fn keyboard_shift(&mut self, policy: crate::KeyboardShift) {
+        self.core.keyboard_shift(policy);
+    }
     /// The stable pre-keyboard layout viewport size `(width, height)` in view points (matching
     /// [`Self::window_size`], divided by [`Self::zoom`]).
     ///
@@ -673,6 +700,36 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn gpu_adapter_info(&self) -> Option<&rune_core::AdapterInfo> { self.core.gpu_adapter_info() }
+    /// Whether multi-pass blur effects (`El::blur`, `El::live_blur`, `El::backdrop_blur`,
+    /// `Transition::blur`, `Transition::blur_replace`, and `ScrollFade::blur`) are currently
+    /// allowed for this window under its configured [`BlurPolicy`](crate::BlurPolicy).
+    ///
+    /// Defaults to `true` (matching [`BlurPolicy::Always`](crate::BlurPolicy::Always)). Configure
+    /// per app via [`App::blur_policy`](crate::App::blur_policy), override per window via
+    /// [`WindowOptions::blur_policy`](crate::WindowOptions::blur_policy), or change in headless
+    /// tests via [`Runtime::set_blur_policy`](crate::Runtime::set_blur_policy). When `false`,
+    /// views can raise solid fallback fill opacity on translucent surfaces without sniffing
+    /// backends.
+    ///
+    /// Lazy read-tracked: views, `memo`, and `region` scopes that read this rebuild automatically
+    /// when the resolved value flips (for example on a policy change, CPU/GPU handover,
+    /// render-tier change, adapter change, or Reduce Transparency toggle under
+    /// [`BlurPolicy::Auto`](crate::BlurPolicy::Auto)), while unrelated memos and views that never
+    /// call this stay cached.
+    ///
+    /// ```
+    /// # use rune::{BlurPolicy, Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     if cx.blur_allowed() { el().blur(8.0) } else { el() }
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// assert!(rt.blur_allowed());
+    /// rt.set_blur_policy(BlurPolicy::Disabled);
+    /// assert!(!rt.blur_allowed());
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn blur_allowed(&self) -> bool { self.core.blur_allowed() }
     /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
     /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
     /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark

@@ -618,9 +618,9 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
         out
     }
 
-    // Mirrors `accesskit_consumer::Node::hit_test` / `node_at_point` verbatim: root inverse
-    // transform, last-to-first child descent with `child.direct_transform().inverse() * pt`,
-    // and deepest `raw_bounds().contains(pt)` match (excluding non-hit-testable containers).
+    // Mirrors `rune_a11y::NodeRef::node_at_point` with `common_filter`: root inverse transform,
+    // last-to-first child descent with `child.direct_transform().inverse() * pt`, and deepest
+    // `raw_bounds().contains(pt)` match (excluding `GenericContainer` and `TextRun` wrappers).
     fn node_at_point(mirror: &TreeMirror, screen_pt: Point) -> Option<NodeId> {
         let root_id = mirror.root?;
         let root = mirror.nodes.get(&root_id)?;
@@ -634,6 +634,7 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
             match frame {
                 Frame::Test(id, pt) => {
                     if let Some(n) = mirror.nodes.get(&id)
+                        && !matches!(n.role(), Role::GenericContainer | Role::TextRun)
                         && n.bounds().is_some_and(|r| r.contains(pt))
                     {
                         return Some(id);

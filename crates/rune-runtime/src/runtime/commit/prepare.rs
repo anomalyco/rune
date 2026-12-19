@@ -102,7 +102,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn prepare_text_with(&mut self, app: &dyn ViewDriver, size: (f32, f32)) -> usize {
         let _warm = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::TextWarm);
         let before = self.text.layout_keys();
-        let (mut nodes, mut spare_nodes, mut layout) = (Vec::new(), Vec::new(), LayoutEngine::new());
+        let (mut nodes, mut spare_nodes, mut layout, mut spare_layout) = (Vec::new(), Vec::new(), LayoutEngine::new(), None);
         let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
         let mut memo_reuse = memo_reuse::MemoReuseCache::default();
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
@@ -117,7 +117,7 @@ impl RuntimeCore {
         let mut departing_glides = crate::runtime::motion::tracks::DepartingGlides::default();
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
-        let mut m = measurement!(self, {
+        let m = measurement!(self, {
             app,
             a11y_active: false,
             selection_active: false,
@@ -143,6 +143,8 @@ impl RuntimeCore {
             shader_status_reads: Vec::new(),
             network_status_read: false,
             shortcuts_inhibit_status_read: false,
+            blur_allowed_read: false,
+            system_screen_reader_read: false,
             clock_generation_read: false,
             view_wall_wake: None,
             app_drag_pointer: None,
@@ -155,6 +157,7 @@ impl RuntimeCore {
             committing: false,
             spare_nodes: &mut spare_nodes,
             layout: &mut layout,
+            spare_layout: &mut spare_layout,
             node_index: &mut node_index,
             path_ids: &mut path_ids,
             tables: &mut tables,
@@ -187,7 +190,6 @@ impl RuntimeCore {
             reflow_widths: None,
             motion: None,
         });
-        m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)
     }

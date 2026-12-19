@@ -175,8 +175,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if len == 0 {
             return Err(WgslError::msg("SPIR-V: cannot load zero-length array"));
         }
-        let elem_spv = if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = *elem {
-            SpvType::UniformMatCols(c)
+        let elem_spv = if sc == SC_UNIFORM && let Type::Mat(c, r, s) = *elem && matrix::is_split_uniform_mat(r, s) {
+            SpvType::UniformMatCols(c, r, self.b.spv_scalar(s))
         } else {
             self.b.spv_type_for_sc(elem, sc)?
         };
@@ -295,19 +295,19 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
     }
 
-    fn pack_uniform_mat_cols(&mut self, mat_id: u32, c: u8) -> Result<u32, WgslError> {
-        let vec2_id = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
-        let dst_id = self.b.intern_type(SpvType::UniformMatCols(c))?;
+    fn pack_uniform_mat_cols(&mut self, mat_id: u32, c: u8, r: u8, s: Scalar) -> Result<u32, WgslError> {
+        let spv_s = self.b.spv_scalar(s);
+        let col_ty_id = self.b.intern_type(SpvType::Vec(r, spv_s))?;
+        let dst_id = self.b.intern_type(SpvType::UniformMatCols(c, r, spv_s))?;
         let out = self.b.alloc_id();
-        let mut words = Vec::with_capacity(2 + usize::from(c));
-        words.push(dst_id);
-        words.push(out);
-        for i in 0..u32::from(c) {
+        let mut w = [0u32; 6];
+        (w[0], w[1]) = (dst_id, out);
+        for i in 0..usize::from(c) {
             let col = self.b.alloc_id();
-            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[vec2_id, col, mat_id, i]);
-            words.push(col);
+            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[col_ty_id, col, mat_id, i as u32]);
+            w[2 + i] = col;
         }
-        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w[..2 + usize::from(c)]);
         Ok(out)
     }
 
@@ -331,11 +331,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let src_f_spv = self.b.intern_type(self.b.spv_type_for(&fl.ty, false)?)?;
                     let ext = self.b.alloc_id();
                     push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[src_f_spv, ext, src_id, i as u32]);
-                    if is_uniform && let Type::Mat(c, 2, _) = fl.ty {
-                        let vec2_id = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
+                    if is_uniform && let Type::Mat(c, r, s) = fl.ty && matrix::is_split_uniform_mat(r, s) {
+                        let col_ty_id = self.b.intern_type(SpvType::Vec(r, self.b.spv_scalar(s)))?;
                         for col_i in 0..u32::from(c) {
                             let col = self.b.alloc_id();
-                            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[vec2_id, col, ext, col_i]);
+                            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[col_ty_id, col, ext, col_i]);
                             fields.push(col);
                         }
                     } else {
@@ -370,8 +370,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 for i in 0..*n {
                     let ext = self.b.alloc_id();
                     push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[src_e_spv, ext, src_id, i]);
-                    let converted = if is_uniform && let Type::Mat(c, 2, _) = **elem {
-                        self.pack_uniform_mat_cols(ext, c)?
+                    let converted = if is_uniform && let Type::Mat(c, r, s) = **elem && matrix::is_split_uniform_mat(r, s) {
+                        self.pack_uniform_mat_cols(ext, c, r, s)?
                     } else {
                         self.convert_layout_for_sc(ext, elem, sc)?
                     };
@@ -416,7 +416,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
                     if g.wrapped_block {
-                        if g.storage_class == SC_UNIFORM && matches!(g.ty, Type::Mat(_, 2, _)) {
+                        if g.storage_class == SC_UNIFORM && matches!(g.ty, Type::Mat(_, r, s) if matrix::is_split_uniform_mat(r, s)) {
                             return Err(WgslError::msg(
                                 "SPIR-V: split uniform matCx2 is not addressable",
                             ));
@@ -481,7 +481,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         .enumerate()
                         .find(|(_, f)| f.name == *field)
                         .ok_or_else(|| WgslError::msg(format!("unknown field '{sn}.{field}'")))?;
-                    if sc == SC_UNIFORM && matches!(fl.ty, Type::Mat(_, 2, _)) {
+                    if sc == SC_UNIFORM && matches!(fl.ty, Type::Mat(_, r, s) if matrix::is_split_uniform_mat(r, s)) {
                         return Err(WgslError::msg(
                             "SPIR-V: split uniform matCx2 is not addressable",
                         ));
@@ -499,7 +499,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             Expr::Index { base, index } => {
                 let (base_ptr, base_ty) = self.emit_lvalue_base(base)?;
                 let sc = self.lvalue_storage_class(base);
-                if sc == SC_UNIFORM && matches!(base_ty, Type::Mat(_, 2, _)) {
+                if sc == SC_UNIFORM && matches!(base_ty, Type::Mat(_, r, s) if matrix::is_split_uniform_mat(r, s)) {
                     return Err(WgslError::msg(
                         "SPIR-V: split uniform matCx2 column uses value indexing",
                     ));
@@ -511,8 +511,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     Type::Mat(_, r, s) => Type::Vec(*r, *s),
                     other => return Err(WgslError::msg(format!("SPIR-V: cannot index {other:?}"))),
                 };
-                let espv = if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = elem_ty {
-                    SpvType::UniformMatCols(c)
+                let espv = if sc == SC_UNIFORM && let Type::Mat(c, r, s) = elem_ty && matrix::is_split_uniform_mat(r, s) {
+                    SpvType::UniformMatCols(c, r, self.b.spv_scalar(s))
                 } else {
                     self.b.spv_type_for_sc(&elem_ty, sc)?
                 };

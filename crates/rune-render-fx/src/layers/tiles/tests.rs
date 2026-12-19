@@ -13,14 +13,20 @@ use std::sync::Arc;
 use bytemuck::Zeroable;
 
 use super::gpu::{saturate_tile_scissor, tile_scissor};
+use super::resize::{
+    RESIZE_CHANGE_WINDOW, RESIZE_COOL_FRAMES, RESIZE_STALE_GAP, TileResizeTracker,
+    layer_can_inline_on_resize,
+};
 use super::{
     MAX_RESIDENT_COORD_CAP, MAX_RESIDENT_COORD_POOL, TiledLayers, pack_tile_coord,
     recycle_coord_buf, take_coord_buf,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::plan::Disposition;
+use super::super::plan::{Layer, Planned};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::{Instance, KIND_RECT, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::{Blend, BlendMode, LayerTransform, NO_CLIP};
 
 #[test]
 fn saturate_tile_scissor_clamps_bounds_and_rejects_empty_or_oob() {
@@ -555,4 +561,436 @@ fn unsubmitted_tile_reader_blocks_slot_recycling_until_submitted_or_dropped() {
     assert!(sync2.has_unsubmitted_readers());
     renderer.submit(&queue, enc_range);
     assert!(!sync2.has_unsubmitted_readers());
+}
+
+fn plain_test_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
+    Layer {
+        begin,
+        end,
+        parent,
+        edges: [0.0, 0.0, 5000.0, 5000.0],
+        vis: [0.0, 0.0, 256.0, 256.0],
+        clip: [0.0, 0.0, 256.0, 256.0],
+        limit: NO_CLIP,
+        fade: [0; 4],
+        opacity: 1.0,
+        blend: Blend::SourceOver,
+        blend_mode: BlendMode::Normal,
+        isolated: false,
+        blur: 0.0,
+        blur_atlas: false,
+        shader: None,
+        mask: None,
+        motion_blur: None,
+        motion_blur_reach: [0.0; 2],
+        scroll_fade_blur: None,
+        drop_shadow: None,
+        drop_shadow_reach: [0.0; 4],
+        fade_stops: None,
+        support: 0.0,
+        cache: Some((77, 1)),
+        cached_hit: false,
+        planned: Planned::Inline,
+        turn: None,
+        free: false,
+        hw_bilinear: false,
+        frame: [0.0; 4],
+        hole: [0.0; 4],
+        inline_cutout: super::super::cutout::InlineCutout::None,
+    }
+}
+
+#[test]
+fn resize_tracker_keeps_steady_and_one_shot_tiled_and_inlines_consecutive_flights() {
+    let (mut tracker, mut seq) = (TileResizeTracker::default(), 0u64);
+    let mut next = || { seq += 1; seq };
+
+    // Baseline + steady frames stay tiled with no pending promotion.
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(7, [600, 6000], true));
+    assert!(!tracker.has_deferred());
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(7, [600, 6000], true));
+
+    // Single-frame 1-shot resize stays tiled; after the change window elapses, a second 1-shot
+    // resize also stays tiled.
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(7, [620, 6000], true));
+    assert!(!tracker.has_deferred());
+    for _ in 0..RESIZE_CHANGE_WINDOW {
+        tracker.begin_frame(next());
+        assert!(!tracker.should_inline(7, [620, 6000], true));
+    }
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(7, [640, 6000], true));
+
+    // A second change on the very next frame enters resize flight and stays inline across a burst.
+    for step in 1..=20u32 {
+        tracker.begin_frame(next());
+        assert!(tracker.should_inline(7, [640 + step * 10, 6000], true));
+        assert!(tracker.has_deferred());
+    }
+    let settled = [840, 6000];
+
+    // Stays inline for `RESIZE_COOL_FRAMES - 1` steady frames, then promotes back on frame `N`.
+    for _ in 1..RESIZE_COOL_FRAMES {
+        tracker.begin_frame(next());
+        assert!(tracker.should_inline(7, settled, true));
+        assert!(tracker.has_deferred());
+    }
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(7, settled, true));
+    assert!(!tracker.has_deferred());
+
+    // Stepped resize (changing every other frame, within the 3-frame window) also stays inline.
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(7, [850, 6000], true));
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(7, [850, 6000], true));
+    tracker.begin_frame(next());
+    assert!(tracker.should_inline(7, [860, 6000], true));
+    tracker.begin_frame(next());
+    assert!(tracker.should_inline(7, [860, 6000], true));
+    tracker.begin_frame(next());
+    assert!(tracker.should_inline(7, [870, 6000], true));
+}
+
+#[test]
+fn resize_tracker_respects_allow_inline_dedup_pruning_and_kept_frames() {
+    let (mut tracker, mut seq) = (TileResizeTracker::default(), 0u64);
+    let mut next = || { seq += 1; seq };
+
+    // `allow_inline == false` never demotes or sets `has_deferred`, even on consecutive resizes.
+    for w in [600, 610, 620, 630] {
+        tracker.begin_frame(next());
+        assert!(!tracker.should_inline(1, [w, 6000], false));
+        assert!(!tracker.has_deferred());
+    }
+
+    // Node 2 enters flight independently; duplicate calls in one frame do not double-tick.
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(2, [500, 5000], true));
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(2, [510, 5000], true));
+    assert!(!tracker.should_inline(2, [520, 5000], true));
+    tracker.begin_frame(next());
+    assert!(tracker.should_inline(2, [520, 5000], true));
+    assert!(tracker.has_deferred());
+
+    // A kept frame ticks timers down while leaving `has_deferred` armed until `begin_frame`.
+    for _ in 0..RESIZE_COOL_FRAMES {
+        tracker.tick_kept_frame(next());
+        assert!(tracker.has_deferred());
+    }
+    tracker.begin_frame(next());
+    assert!(!tracker.has_deferred());
+    assert!(!tracker.should_inline(2, [520, 5000], true));
+
+    // Kept frames also expire a 1-shot resize window so a later 1-shot resize stays tiled.
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(2, [530, 5000], true));
+    for _ in 0..RESIZE_CHANGE_WINDOW {
+        tracker.tick_kept_frame(next());
+    }
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(2, [540, 5000], true));
+
+    // Empty frame immediately clears `has_deferred` and prunes absent nodes on the next frame.
+    tracker.begin_frame(next());
+    assert!(tracker.should_inline(2, [550, 5000], true));
+    assert!(tracker.has_deferred());
+    tracker.begin_frame(next());
+    assert!(!tracker.has_deferred());
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(2, [560, 5000], true));
+    tracker.begin_frame(next());
+    assert!(!tracker.should_inline(2, [570, 5000], true));
+    tracker.clear();
+    assert!(!tracker.has_deferred());
+}
+
+#[test]
+fn layer_can_inline_on_resize_rejects_every_isolation_requirement() {
+    let base = plain_test_layer(0, 3, None);
+    assert!(layer_can_inline_on_resize(&base, &[base]));
+    let unclipped = Layer { clip: NO_CLIP, ..base };
+    assert!(layer_can_inline_on_resize(&unclipped, &[unclipped]));
+
+    let blocked = [
+        Layer { opacity: 0.75, ..base },
+        Layer { isolated: true, ..base },
+        Layer { blur: 2.0, ..base },
+        Layer { blur_atlas: true, ..base },
+        Layer { shader: Some(0), ..base },
+        Layer { mask: Some(0), ..base },
+        Layer { motion_blur: Some(0), ..base },
+        Layer { scroll_fade_blur: Some(0), ..base },
+        Layer { drop_shadow: Some(0), ..base },
+        Layer { fade: [0, 0, 0, 1], ..base },
+        Layer { fade: [1, 0, 0, 0], ..unclipped },
+        Layer { fade_stops: Some([0.0, 1.0]), ..base },
+        Layer { clip: [0.5, 0.0, 256.0, 256.0], ..base },
+        Layer { hole: [32.0, 32.0, 8.0, 16.0], ..base },
+        Layer { blend: Blend::PlusLighter, ..base },
+        Layer { blend_mode: BlendMode::Multiply, ..base },
+        Layer { turn: Some(LayerTransform::Rotate { angle: 0.1, pivot: [0.0, 0.0] }), ..base },
+        Layer { free: true, ..base },
+    ];
+    for layer in blocked {
+        assert!(!layer_can_inline_on_resize(&layer, &[layer]), "must block {layer:?}");
+    }
+
+    let add_parent = Layer { blend: Blend::PlusLighter, ..base };
+    let child = plain_test_layer(1, 2, Some(0));
+    assert!(!layer_can_inline_on_resize(&child, &[add_parent, child]));
+    assert!(layer_can_inline_on_resize(&child, &[base, child]));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_scene_with_spec(
+    node_id: u64,
+    sig: u64,
+    rect: [f32; 4],
+    clip: [f32; 4],
+    spec: LayerSpec,
+    with_child: bool,
+) -> Vec<Instance> {
+    let mut begin = Instance::begin_layer(rect, clip, spec);
+    begin.params[3] = 1.0;
+    begin.radii = crate::pack_u64_f32(node_id);
+    begin.uv = crate::pack_u64_f32(sig);
+    let mut out = Vec::with_capacity(if with_child { 3 } else { 2 });
+    out.push(begin);
+    if with_child {
+        out.push(Instance {
+            rect: [8.0, 8.0, 120.0, 120.0],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        });
+    }
+    out.push(Instance::end_layer());
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_and_submit(device: &rune_gpu::Device, queue: &rune_gpu::Queue, renderer: &Renderer) {
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc);
+    renderer.submit(queue, enc);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn consecutive_layer_size_changes_auto_inline_tiled_cache_and_promote_after_settling() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_cache_budget(16 * 1024 * 1024);
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (320, 320);
+    let clip = [0.0, 0.0, 256.0, 256.0];
+    let scene_w = |w: f32| cached_scene(101, 1, [0.0, 0.0, w, 5000.0], clip, true);
+
+    // Frame 0 (baseline) and Frame 1 (1-shot resize) stay tiled.
+    for w in [5000.0, 5016.0] {
+        let scene = scene_w(w);
+        renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
+        assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+        encode_and_submit(&device, &queue, &renderer);
+    }
+    renderer.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+    renderer.sync_resident_caches(&mut atlas.resident_caches);
+    assert!(atlas.resident_cache_tiles.contains_key(&101));
+    assert!(atlas.resident_caches.contains_key(&101));
+    let allocs_before_flight = renderer.layer_stats().allocations;
+
+    // Consecutive width changes demote to `Disposition::Inline`, evict stale retained tiles,
+    // and avoid encoding offscreen tile passes or allocating new tile textures.
+    let mut last_scene = Vec::new();
+    for w in [5032.0, 5048.0, 5064.0, 5080.0, 5096.0] {
+        last_scene = scene_w(w);
+        renderer.prepare(&device, &queue, &mut atlas, &last_scene, vp);
+        assert_eq!(renderer.layers_fx().planner.dispositions[0], Disposition::Inline);
+        assert!(renderer.layers_fx().tiled.active.is_empty());
+        assert!(renderer.layers_fx().tiled.retained.is_empty());
+        assert!(renderer.layers_fx().tiled.has_deferred_resize());
+        assert_eq!(renderer.layer_stats().extra_passes, 0);
+        assert_eq!(renderer.layer_stats().allocations, allocs_before_flight);
+        assert!(!atlas.resident_cache_tiles.contains_key(&101));
+        assert!(!atlas.resident_caches.contains_key(&101));
+    }
+
+    // First steady frame stays inline (even with identical instances); second steady frame promotes
+    // cleanly back to `Disposition::Tiled` and reuses parked spare tile textures.
+    for _ in 1..RESIZE_COOL_FRAMES {
+        renderer.prepare(&device, &queue, &mut atlas, &last_scene, vp);
+        assert_eq!(renderer.layers_fx().planner.dispositions[0], Disposition::Inline);
+        assert_eq!(renderer.layer_stats().extra_passes, 0);
+    }
+    renderer.prepare(&device, &queue, &mut atlas, &last_scene, vp);
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+    assert!(!renderer.layers_fx().tiled.has_deferred_resize());
+    assert_eq!(renderer.layers_fx().tiled.active.len(), 1);
+    encode_and_submit(&device, &queue, &renderer);
+    let allocs_after_promote = renderer.layer_stats().allocations;
+
+    // Following steady frame hits the confirmed tile with zero offscreen passes or allocations.
+    renderer.prepare(&device, &queue, &mut atlas, &last_scene, vp);
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
+    assert_eq!(renderer.layer_stats().allocations, allocs_after_promote);
+    assert!(atlas.resident_cache_tiles.contains_key(&101));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn over_budget_tiled_layer_auto_inlines_during_resize_flight_and_promotes_back() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_cache_budget(2 * 1024 * 1024);
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (320, 320);
+    let clip = [0.0, 0.0, 256.0, 256.0];
+    let scene_w = |w: f32| cached_scene(202, 1, [0.0, 0.0, w, 1200.0], clip, true);
+
+    for w in [1000.0, 1016.0] {
+        let scene = scene_w(w);
+        renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
+        assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+        encode_and_submit(&device, &queue, &renderer);
+    }
+    let allocs_before = renderer.layer_stats().allocations;
+
+    let mut settled = Vec::new();
+    for w in [1032.0, 1048.0] {
+        settled = scene_w(w);
+        renderer.prepare(&device, &queue, &mut atlas, &settled, vp);
+        assert_eq!(renderer.layers_fx().planner.dispositions[0], Disposition::Inline);
+        assert!(renderer.layers_fx().tiled.active.is_empty());
+        assert!(renderer.layers_fx().tiled.retained.is_empty());
+        assert_eq!(renderer.layer_stats().extra_passes, 0);
+        assert_eq!(renderer.layer_stats().allocations, allocs_before);
+    }
+
+    for _ in 1..RESIZE_COOL_FRAMES {
+        renderer.prepare(&device, &queue, &mut atlas, &settled, vp);
+        assert_eq!(renderer.layers_fx().planner.dispositions[0], Disposition::Inline);
+    }
+    renderer.prepare(&device, &queue, &mut atlas, &settled, vp);
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn isolated_tiled_layers_stay_tiled_during_consecutive_resizes() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    let vp = (320, 320);
+    let cases = [
+        (301, [0.0, 0.0, 256.0, 256.0], LayerSpec { opacity: 0.75, ..Default::default() }),
+        (302, [0.0, 0.0, 256.0, 256.0], LayerSpec { clip_radius: 12.0, ..Default::default() }),
+        (303, [0.5, 0.0, 256.5, 256.0], LayerSpec::default()),
+    ];
+    for (node, clip, spec) in cases {
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        renderer.set_cache_budget(16 * 1024 * 1024);
+        let mut atlas = rune_text::Atlas::new();
+        for w in [5000.0, 5016.0, 5032.0, 5048.0] {
+            let scene = cached_scene_with_spec(node, 1, [0.0, 0.0, w, 5000.0], clip, spec, true);
+            renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
+            assert!(
+                matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }),
+                "isolated node {node} at width {w} must remain Tiled: {:?}",
+                renderer.layers_fx().planner.dispositions[0],
+            );
+            assert!(!renderer.layers_fx().tiled.has_deferred_resize());
+        }
+    }
+}
+
+#[test]
+fn resize_tracker_expires_after_frame_seq_gap_and_decays_skipped_frames() {
+    let mut tracker = TileResizeTracker::default();
+    let obs = |t: &mut TileResizeTracker, s, w| { t.begin_frame(s); t.should_inline(7, [w, 6000], true) };
+    assert!(!obs(&mut tracker, 1, 600) && !obs(&mut tracker, 2, 610));
+    // 100 skipped frames expire the entry so the next isolated resize stays tiled.
+    assert!(!obs(&mut tracker, 102, 620) && !tracker.has_deferred());
+    assert!(!obs(&mut tracker, 103, 630) && obs(&mut tracker, 104, 640));
+    // 100 skipped frames while deferred also expire the flight even if size changes.
+    assert!(!obs(&mut tracker, 204, 650) && !tracker.has_deferred());
+    // Gap 2 (1 skipped frame) stays in window; gap 3 decays window; gap 4 expires the entry.
+    assert!(!obs(&mut tracker, 205, 660) && obs(&mut tracker, 207, 670));
+    assert!(!obs(&mut tracker, 212, 670) && !obs(&mut tracker, 213, 680));
+    let at_edge = 213 + RESIZE_STALE_GAP;
+    assert!(!obs(&mut tracker, at_edge, 690));
+    let expired = at_edge + RESIZE_STALE_GAP + 1;
+    assert!(!obs(&mut tracker, expired, 700));
+    assert!(!obs(&mut tracker, expired + 1, 710) && obs(&mut tracker, expired + 2, 720));
+    tracker.tick_kept_frame(expired + 102);
+    assert!(tracker.has_deferred() && !obs(&mut tracker, expired + 103, 730));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tiled_inline_backing_transitions_require_full_rect_damage_and_gap_skips_deferral() {
+    use crate::damaged::hazards::{BlurPrefix, FrameRenderMode, RetainedHazards, check_hazards_for_rects};
+    use crate::damaged::{LayerHazards, LayerPartialMode};
+    use crate::KeptDraw;
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_cache_budget(16 * 1024 * 1024);
+    let mut atlas = rune_text::Atlas::new();
+    let (vp, clear, clip) = ((320, 320), [0.06, 0.06, 0.09, 1.0], [0.0, 0.0, 128.0, 128.0]);
+    let target = Offscreen::new(&device, vp.0, vp.1);
+    let scene_w = |w: f32| cached_scene(404, 1, [0.0, 0.0, w, 5000.0], clip, true);
+    let (far, sub, synth) = ([[200u32, 0, 16, 16]], [[0u32, 0, 64, 64]], [[0u32, 0, 1, 1]]);
+    let step = |r: &mut Renderer, a: &mut rune_text::Atlas, scene: &[Instance], rects: &[[u32; 4]], is_synth| {
+        r.arm_damage_culled_with_synthetic(&device, &queue, scene, rects, clear, vp, OFFSCREEN_FORMAT, false, is_synth);
+        r.prepare(&device, &queue, a, scene, vp);
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &target.view, clear);
+        let drawn = r.damage_drawn();
+        r.submit(&queue, enc);
+        drawn
+    };
+    let s0 = scene_w(5000.0);
+    assert_eq!(step(&mut renderer, &mut atlas, &s0, &far, false), Ok(KeptDraw::Whole));
+    assert_eq!(step(&mut renderer, &mut atlas, &s0, &far, false), Ok(KeptDraw::Whole));
+    let tiled_haz = renderer.layers.hazards.entries[0].clone();
+    assert_eq!((tiled_haz.partial_mode, tiled_haz.local_bounds), (LayerPartialMode::Pointwise, [0, 0, 129, 129]));
+    assert_eq!(tiled_haz.content, crate::hash_bits::LayerContentSig::Tiled { node: 404 });
+    // 100 skipped frames via `layers.frame_seq` prevent two isolated resizes from deferring.
+    assert_eq!(step(&mut renderer, &mut atlas, &scene_w(5008.0), &far, false), Ok(KeptDraw::Partial));
+    renderer.layers.frame_seq += 100;
+    assert_eq!(step(&mut renderer, &mut atlas, &scene_w(5016.0), &far, false), Ok(KeptDraw::Partial));
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+    assert_eq!(step(&mut renderer, &mut atlas, &scene_w(5024.0), &far, false), Ok(KeptDraw::Partial));
+    // Tiled -> Inline with uncovered partial sub-rect must abort to a full redraw.
+    assert_eq!(step(&mut renderer, &mut atlas, &scene_w(5032.0), &sub, false), Err("layer"));
+    assert_eq!(renderer.layers_fx().planner.dispositions[0], Disposition::Inline);
+    assert!(renderer.layers.hazards.entries.is_empty());
+    // Re-seed retained while Inline, then promote Inline -> Tiled with identical instances.
+    let settled = scene_w(5048.0);
+    assert_eq!(step(&mut renderer, &mut atlas, &settled, &far, false), Ok(KeptDraw::Whole));
+    for _ in 1..RESIZE_COOL_FRAMES {
+        assert_eq!(step(&mut renderer, &mut atlas, &settled, &far, false), Ok(KeptDraw::Partial));
+    }
+    assert_eq!(step(&mut renderer, &mut atlas, &settled, &synth, true), Err("layer"));
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+    let mode = FrameRenderMode {
+        viewport_matches: true, dst_copy_src: false, srgb_blend: renderer.srgb_blend,
+        fade_stops: [0, 0], allow_layer_redraw: true,
+    };
+    let prev_t = RetainedHazards { layers: vec![tiled_haz.clone()], srgb_blend: mode.srgb_blend, ..Default::default() };
+    let prev_i = RetainedHazards { srgb_blend: mode.srgb_blend, ..Default::default() };
+    let (curr_t, curr_i) = (LayerHazards { entries: vec![tiled_haz], ..Default::default() }, LayerHazards::default());
+    for (p, c) in [(&prev_t, &curr_i), (&prev_i, &curr_t)] {
+        assert_eq!(check_hazards_for_rects(Some(p), &[], c, &[], mode, BlurPrefix::NONE), Err("layer"));
+        assert_eq!(check_hazards_for_rects(Some(p), &[], c, &[[0, 0, 1, 1]], mode, BlurPrefix::NONE), Err("layer"));
+        assert_eq!(check_hazards_for_rects(Some(p), &[], c, &[[0, 0, 129, 129]], mode, BlurPrefix::NONE), Ok(()));
+    }
 }

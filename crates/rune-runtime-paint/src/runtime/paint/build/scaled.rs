@@ -17,8 +17,8 @@ use std::fmt;
 #[doc(hidden)] pub mod walk;
 
 use super::subtree::{
-    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, SavedNodeScratch, WalkOrder, restore_node_scratch,
-    save_node_scratch,
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, SavedNodeScratch, SubtreeCrop, WalkOrder,
+    restore_node_scratch, save_node_scratch,
 };
 use super::*;
 
@@ -47,7 +47,7 @@ fn grayscale_twin(mode: crate::text::FontSmoothing) -> Option<crate::text::FontS
 }
 
 /// Validates a requested target `scale` and computes `ratio = scale / base_scale`.
-fn validate_scale(scale: f32, base_scale: f32) -> Result<f32, String> {
+pub(super) fn validate_scale(scale: f32, base_scale: f32) -> Result<f32, String> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err(format!("scale must be a finite positive number, got {scale}"));
     }
@@ -252,13 +252,13 @@ impl IsolatedScaleMode {
 
 #[doc(hidden)] pub enum WalkScope<'a> {
     Window { origin_px: [f32; 2], size: (u32, u32), cull_pad_px: [u32; 4] },
-    Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pmod: inh::InhMod, root_pcold: InhCold },
+    Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pmod: inh::InhMod, root_pcold: InhCold, crop: Option<SubtreeCrop> },
 }
 
 /// Snapshot guard keeping every live-frame paint output, cache, per-node scratch entry, and font
 /// smoothing setting untouched across an isolated scaled paint pass (including on early return or
 /// unwind).
-struct ScaledGuard<'a> {
+pub(super) struct ScaledGuard<'a> {
     #[doc(hidden)] pub core: &'a mut RuntimeCore,
     #[doc(hidden)] pub instances: Vec<Instance>,
     selection_rect_indices: Vec<usize>,
@@ -267,7 +267,7 @@ struct ScaledGuard<'a> {
     text_quads_swapped: bool,
     inh_scratch_swapped: bool,
     side_lens: (usize, usize, usize, usize),
-    write_drawn: bool,
+    pub(super) write_drawn: bool,
     text_rows: HashMap<NodeId, (f32, f32)>,
     pending_shape_slot: Option<super::super::content::shape_patch::PendingShapeSlot>,
     node_image: paint_keep::NodeImage,
@@ -280,7 +280,7 @@ struct ScaledGuard<'a> {
     isolated_scale_ratio: Option<f32>,
 }
 
-struct ReusableBuffers {
+pub(super) struct ReusableBuffers {
     instances: Vec<Instance>,
     marks: Vec<u32>,
     surfaces: Vec<crate::render::PaintSurfaceDraw>,
@@ -328,7 +328,7 @@ fn store_scaled_paint_parts(dst: &mut ScaledPaint, parts: ScaledPaintParts) {
 }
 
 impl<'a> ScaledGuard<'a> {
-    fn enter(
+    pub(super) fn enter(
         core: &'a mut RuntimeCore,
         order: WalkOrder<'_>,
         is_window_scope: bool,
@@ -544,7 +544,7 @@ impl PaintBuildScaledCoreExt for RuntimeCore {
     /// active `El::backdrop_blur` nodes so outside-crop background contributors survive culling
     /// and blur seamlessly into crop edges.
     fn backdrop_blur_crop_pad(&mut self, origin_px: [f32; 2], size: (u32, u32), scale: f32) -> [u32; 4] {
-        if self.host.system_reduced_transparency {
+        if !self.host.backdrop_blur_allowed() {
             return [0; 4];
         }
         let win_w = self.viewport.0 * scale;
@@ -609,7 +609,7 @@ impl PaintBuildScaledCoreExt for RuntimeCore {
         root_pinh.scale_motion = ScaleMotion::Still;
         (root_pcold.anchor, root_pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
 
-        self.run_scaled_walk(WalkOrder::Subtree(&order), scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold })
+        self.run_scaled_walk(WalkOrder::Subtree(&order), scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold, crop: None })
     }
 
     fn run_scaled_walk(

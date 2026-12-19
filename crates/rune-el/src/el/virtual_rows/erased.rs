@@ -33,6 +33,7 @@ impl El {
 
     #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn set_virtual_grid(mut self, source: RowSource, cell_size: (f32, f32)) -> Self {
+        crate::el::used::mark_virtual_grid();
         let cell_w = if cell_size.0.is_finite() { cell_size.0.max(1.0) } else { 1.0 };
         let cell_h = if cell_size.1.is_finite() { cell_size.1.max(1.0) } else { 1.0 };
         let prev_cols = self.cold.virtual_grid.and_then(|g| g.cols);

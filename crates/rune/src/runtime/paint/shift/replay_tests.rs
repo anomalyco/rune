@@ -828,8 +828,8 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
     fresh.frame(0.0);
 
     // Hold `held-hdr` inside `vp-a` while scrolling `vp-b`.
-    let hdr_path = copy.tree.nodes[node_idx_by_key(&copy, "held-hdr")].path.to_string();
-    let vpa_path = copy.tree.nodes[node_idx_by_key(&copy, "vp-a")].path.to_string();
+    let hdr_path = copy.tree.nodes[node_idx_by_key(&copy, "held-hdr")].path.clone();
+    let vpa_path = copy.tree.nodes[node_idx_by_key(&copy, "vp-a")].path.clone();
     let b_range = subtree_range(&copy, "b-2");
     for rt in [&mut copy, &mut fresh] {
         rt.scroll.requests.step(

@@ -10,8 +10,8 @@ use crate::runtime::{DragHit, DragHitKind};
 
 use super::{
     CaptionDoubleClickGuard, DragHitSync, HitWindow, UnframedAction, adjust_track_height,
-    client_hit, custom_borders, dpi_scaled_outer_size, drag_hit_code, nccalcsize_restored,
-    outer_size, owned_button, suppress_caption_double_click, unframed_action,
+    client_hit, custom_borders, dpi_scaled_outer_size, drag_hit_code, frame_thickness, nccalcsize_restored,
+    outer_size, owned_button, suppress_caption_double_click, top_resize_thickness, unframed_action,
 };
 
 fn caption() -> Caption {
@@ -65,6 +65,27 @@ fn the_client_hit_test_finds_the_top_edge_and_the_buttons() {
     assert_eq!(client_hit(&at(caption(), 400, 18), &[]), HTCLIENT);
     let fixed = HitWindow { resizable: false, ..at(caption(), 775, 2) };
     assert_eq!(client_hit(&fixed, &[]), HTCLOSE, "no top resize edge on a window that doesn't resize");
+}
+
+#[test]
+fn top_resize_thickness_omits_padded_border_so_compact_titlebar_controls_stay_clickable() {
+    for dpi in [96u32, 120, 144, 192] {
+        let top = top_resize_thickness(dpi);
+        let full = frame_thickness(dpi);
+        assert!(top >= 1, "dpi {dpi}: top resize band must remain at least 1 px");
+        assert!(top <= full, "dpi {dpi}: top resize band ({top}) must not exceed full frame thickness ({full})");
+    }
+    let edge = top_resize_thickness(96);
+    assert_eq!(edge, 4, "96 DPI SM_CYFRAME is 4 px");
+    let hits = [
+        DragHit { rect: [20.0, 4.0, 100.0, 32.0], drag: false, double_click: false },
+        DragHit { rect: [0.0, 0.0, 800.0, 36.0], drag: true, double_click: true },
+    ];
+    let with_edge = |x, y| HitWindow { edge, ..at(caption(), x, y) };
+    assert_eq!(client_hit(&with_edge(400, edge - 1), &hits), HTTOP);
+    assert_eq!(client_hit(&with_edge(50, edge), &hits), HTCLIENT, "button top clears SM_CYFRAME");
+    assert_eq!(client_hit(&with_edge(400, edge), &hits), HTCAPTION, "bare titlebar clears SM_CYFRAME");
+    assert_eq!(client_hit(&with_edge(775, edge), &hits), HTCLOSE, "close button clears SM_CYFRAME");
 }
 
 fn standard_96() -> RECT {
@@ -444,6 +465,63 @@ fn window_drag_only_answers_htcaption_and_suppresses_caption_double_click() {
     let hits2 = rt.core().window_drag_hits();
     assert_eq!(crate::runtime::drag_hit_at(&hits2, 200.0, 18.0), DragHitKind::Caption { double_click: true });
     assert!(!suppress_caption_double_click(96, POINT { x: 200, y: 18 }, &hits2));
+}
+
+#[test]
+fn window_drag_thresholded_stays_htclient_and_syncs_with_drag_hit_sync() {
+    use crate::{Cx, El, Env, Runtime, el, row};
+
+    #[derive(Clone, Copy)]
+    enum Mode { Thresholded, Drag, DragOnly }
+    struct S { mode: Mode }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let left = row().key("left").size(300.0, 36.0)
+            .child(el().key("btn").size(60.0, 36.0).on_press(|_: &mut S| {}));
+        let left = match s.mode {
+            Mode::Thresholded => left.window_drag_thresholded(),
+            Mode::Drag => left.window_drag(),
+            Mode::DragOnly => left.window_drag_only(),
+        };
+        el().key("bar").size(600.0, 36.0)
+            .child(
+                row().key("split").size(600.0, 36.0)
+                    .child(left)
+                    .child(el().key("right").size(300.0, 36.0).window_drag()),
+            )
+            .child(el().key("overlay").absolute(350.0, 0.0).size(100.0, 36.0).window_drag_thresholded())
+    }
+
+    let mut rt = Runtime::new(S { mode: Mode::Thresholded }, view, (600.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut sync = DragHitSync::default();
+    let needs = |sync: &mut DragHitSync, rt: &Runtime<S>| {
+        sync.needs_update(rt.core().commit_generation(), rt.core().drag_hit_gen(), rt.core().zoom(), rt.core().env.scale, rt.core().viewport, false)
+    };
+    assert!(needs(&mut sync, &rt));
+    let hits = rt.core().window_drag_hits();
+    assert_eq!(crate::runtime::drag_hit_at(&hits, 200.0, 18.0), DragHitKind::Client);
+    assert_eq!(rt.core().window_drag_hit_at(200.0, 18.0), DragHitKind::Client);
+    assert_eq!(drag_hit_code(96, POINT { x: 200, y: 18 }, &hits), HTCLIENT);
+    assert_eq!(client_hit(&at(caption(), 200, 18), &hits), HTCLIENT, "thresholded bar stays HTCLIENT");
+    assert_eq!(client_hit(&at(caption(), 200, 2), &hits), HTTOP, "top resize edge still beats thresholded bar");
+    assert_eq!(client_hit(&at(caption(), 400, 18), &hits), HTCLIENT, "thresholded overlay shadows window_drag");
+    assert_eq!(rt.core().window_drag_hit_at(400.0, 18.0), DragHitKind::Client);
+    assert_eq!(client_hit(&at(caption(), 520, 18), &hits), HTCAPTION, "uncovered window_drag stays HTCAPTION");
+
+    for (t, mode, expected, code) in [
+        (0.016, Mode::Drag, DragHitKind::Caption { double_click: true }, HTCAPTION),
+        (0.032, Mode::Thresholded, DragHitKind::Client, HTCLIENT),
+        (0.048, Mode::DragOnly, DragHitKind::Caption { double_click: false }, HTCAPTION),
+        (0.064, Mode::Thresholded, DragHitKind::Client, HTCLIENT),
+    ] {
+        rt.update(|s, _| s.mode = mode);
+        rt.frame(t);
+        assert!(needs(&mut sync, &rt), "mode toggle at {t} must refresh DragHitSync");
+        let h = rt.core().window_drag_hits();
+        assert_eq!(crate::runtime::drag_hit_at(&h, 200.0, 18.0), expected);
+        assert_eq!(rt.core().window_drag_hit_at(200.0, 18.0), expected);
+        assert_eq!(drag_hit_code(96, POINT { x: 200, y: 18 }, &h), code);
+    }
 }
 
 #[test]

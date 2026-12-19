@@ -57,6 +57,22 @@ impl Tx {
         });
     }
 
+    /// Like [`Self::launch_rising`] and [`Self::launch_gated`] combined: rises by `clearance`
+    /// points while crossing to `destination`, and holds `gate` at `0.0` until the last launch
+    /// sharing it lands (or misses under Reduce Motion). Non-positive or non-finite clearance
+    /// uses the straight path.
+    pub fn launch_rising_gated(
+        &mut self,
+        source: impl Into<String>,
+        destination: impl Into<String>,
+        clearance: f32,
+        gate: crate::Live<f32>,
+    ) {
+        self.cold_mut().launches.push(LaunchRequest {
+            source: source.into(), target: destination.into(), gate: Some(gate), clearance,
+        });
+    }
+
     /// The `El::matched` flights this change starts draw outside every clip until they land, as
     /// a [`Tx::launch`] does, rather than inside their destinations' clips: for elements that
     /// move between parts of the window that clip them, as tabs moving from a titlebar's strip
@@ -99,8 +115,8 @@ impl TextFlight {
     }
 
     pub fn progress(&self, now: f64, reduced: bool) -> f32 {
-        if reduced { ((now - self.born) / 0.15).clamp(0.0, 1.0) as f32 }
-        else { self.progress.sample(now).clamp(0.0, 1.0) }
+        let raw = if reduced { ((now - self.born) / 0.15) as f32 } else { self.progress.sample(now) };
+        if raw.is_nan() { 0.0 } else { raw.clamp(0.0, 1.0) }
     }
 
     pub fn measure(&mut self, target: Rect, now: f64, reduced: bool) -> bool {
@@ -228,5 +244,63 @@ mod tests {
         assert!(!selects("msg-42", path, Some("body")));
         assert!(!selects("body", "#0/#1", None), "unkeyed nodes never match");
         assert!(!selects("x/msg-42/body", path, Some("body")), "more scope than ancestors");
+    }
+
+    #[test]
+    fn progress_guards_nan_and_non_finite_times() {
+        let target = Rect::new(120.0, 260.0, 400.0, 22.0);
+        let mut f = flight();
+        for reduced in [false, true] {
+            assert_eq!(f.progress(f64::NAN, reduced), 0.0);
+            assert_eq!(f.progress(f64::INFINITY, reduced), 1.0);
+            assert_eq!(f.progress(f64::NEG_INFINITY, reduced), 0.0);
+        }
+        assert_eq!(f.progress(1e308, true), 1.0);
+        assert_eq!(f.progress(-1e308, true), 0.0);
+
+        for reduced in [false, true] {
+            let (sa, ta) = f.alphas(target, f64::NAN, reduced);
+            assert!(sa.is_finite() && (0.0..=1.0).contains(&sa));
+            assert!(ta.is_finite() && (0.0..=1.0).contains(&ta));
+            let _ = f.measure(target, f64::NAN, reduced);
+            assert!(f.presented.x.is_finite() && f.presented.y.is_finite());
+            assert!(f.presented.w.is_finite() && f.presented.h.is_finite());
+        }
+
+        for born in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let nf = TextFlight::new(
+                "source".into(),
+                "target".into(),
+                Rect::new(40.0, 400.0, 500.0, 40.0),
+                [40.0, 400.0, 540.0, 440.0],
+                Vec::new(),
+                2.0,
+                born,
+            );
+            for now in [0.0, 0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for reduced in [false, true] {
+                    let p = nf.progress(now, reduced);
+                    assert!(
+                        p.is_finite() && (0.0..=1.0).contains(&p),
+                        "born={born} now={now} reduced={reduced} -> {p}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launch_rising_gated_records_clearance_and_gate() {
+        let gate = crate::Live::new(1.0_f32);
+        let mut tx = Tx::default();
+        tx.launch_rising_gated("composer", "bubble", 96.0, gate.clone());
+        let queued = tx.take_cold(|c| &mut c.launches);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].source, "composer");
+        assert_eq!(queued[0].target, "bubble");
+        assert_eq!(queued[0].clearance, 96.0);
+        let queued_gate = queued[0].gate.as_ref().expect("gate must be recorded");
+        queued_gate.set(0.0);
+        assert_eq!(gate.get(), 0.0, "queued gate must alias caller's Live handle");
     }
 }

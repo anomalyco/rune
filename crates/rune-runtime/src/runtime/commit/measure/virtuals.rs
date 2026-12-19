@@ -166,7 +166,7 @@ impl Measurement<'_> {
             for (i, key) in w.renamed {
                 el.children[i].key.set_text(key);
             }
-            if let Some((cols, cell_w)) = w.grid_columns {
+            if (cfg!(feature = "hot") || crate::el::used::virtual_grid_used()) && let Some((cols, cell_w)) = w.grid_columns {
                 let v = self.virtuals.get_mut(&path).expect("windowed");
                 v.apply_grid_style(&mut el.style, cols, cell_w, w.pad_start, w.pad_end);
                 let same_grid = (w.same && !v.keys.is_empty() && !v.shown.is_empty())

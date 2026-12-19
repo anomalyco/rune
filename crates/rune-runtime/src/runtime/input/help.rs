@@ -38,8 +38,10 @@ use machine::*;
     #[doc(hidden)] pub native: bool,
     #[doc(hidden)] pub regions: Vec<([f32; 4], String)>,
     /// Instance range `instances_start..instances_end` painted by the last `update_help` pass.
-    instances_start: usize,
-    instances_end: usize,
+    #[doc(hidden)] pub instances_start: usize,
+    #[doc(hidden)] pub instances_end: usize,
+    /// Detached tooltip instances omitted from `instances` while shown in a floating host popup.
+    detached: Vec<Instance>,
     /// True while the open tooltip last painted with `alpha < 1.0` or `scale != 1.0`, so its
     /// final landing frame still runs the overlay-only redraw to settle onto atlas masks.
     fade_in_unsettled: bool,
@@ -290,6 +292,7 @@ impl capture::PointerState {
                 self.help.leaving = self.help.drawn.take().filter(|_| fade_out).map(|d| (d, clock));
             }
         }
+        if self.help.leaving.is_none() && !matches!(self.help.state, Tip::Open { .. }) { self.help.detached.clear(); }
     }
 }
 
@@ -315,13 +318,56 @@ impl RuntimeCore {
 
     /// Whether the currently open tooltip belongs to a secure element or secure container.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[inline]
-    #[doc(hidden)] pub fn help_tooltip_is_secure(&self) -> bool {
-        self.pointer
-            .help
-            .state
-            .target()
-            .is_some_and(|t| self.tree.element_is_secure(&t.path))
+    #[inline] #[doc(hidden)] pub fn help_tooltip_is_secure(&self) -> bool {
+        self.pointer.help.state.target().is_some_and(|t| self.tree.element_is_secure(&t.path))
+    }
+    /// Whether an active or fading-out tooltip currently exists.
+    #[inline] #[doc(hidden)] pub fn has_visible_help(&self) -> bool {
+        self.pointer.help.tip.is_some() || matches!(self.pointer.help.state, Tip::Open { .. }) || self.pointer.help.leaving.is_some()
+    }
+    /// Clamped `[start, end)` tooltip instance range still stored inside `self.instances`.
+    #[inline] #[doc(hidden)] pub fn help_instance_range(&self) -> std::ops::Range<usize> {
+        let (s, e) = self.pointer.help_instance_range();
+        s.min(e.min(self.instances.len()))..e.min(self.instances.len())
+    }
+    /// Active and leaving tooltip instances for this frame (detached popup slice if omitted).
+    #[inline] #[doc(hidden)] pub fn help_instances(&self) -> &[Instance] {
+        if !self.has_visible_help() { return &[]; }
+        if !self.pointer.help.detached.is_empty() { return &self.pointer.help.detached; }
+        let r = self.help_instance_range();
+        if r.is_empty() { &[] } else { &self.instances[r] }
+    }
+    /// Device-pixel bounds `[x0, y0, x1, y1]` (including shadow/arrow bleed) of active/leaving tooltips.
+    #[doc(hidden)] pub fn help_instances_bounds_px(&self) -> Option<[f32; 4]> {
+        self.help_instances().iter().filter_map(Instance::quad_bounds)
+            .filter(|b| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1]).reduce(union_rect)
+    }
+    /// Whether either the open or fading-out tooltip originates from a secure element.
+    #[inline] #[doc(hidden)] pub fn help_instances_are_secure(&self) -> bool {
+        self.help_tooltip_is_secure() || self.pointer.help.leaving.as_ref().is_some_and(|(d, _)| d.secure)
+    }
+    /// Moves the tooltip slice out of `self.instances` while a floating host popup presents it.
+    #[doc(hidden)] pub fn detach_help_instances(&mut self) -> bool {
+        let r = self.help_instance_range();
+        if r.is_empty() { return false; }
+        let start = r.start;
+        self.pointer.help.detached.clear();
+        self.pointer.help.detached.extend(self.instances.drain(r.clone()));
+        if self.track_marks && r.end <= self.marks.len() { self.marks.drain(r); }
+        self.pointer.help.instances_end = start;
+        self.invalidate_upload_prefix();
+        true
+    }
+    /// Restores previously detached tooltip instances into `self.instances` for inline rendering.
+    #[doc(hidden)] pub fn restore_detached_help_instances(&mut self) -> bool {
+        let count = self.pointer.help.detached.len();
+        if count == 0 { return false; }
+        let at = self.pointer.help.instances_start.min(self.instances.len());
+        self.instances.splice(at..at, self.pointer.help.detached.drain(..));
+        if self.track_marks && at <= self.marks.len() { self.marks.splice(at..at, std::iter::repeat_n(0, count)); }
+        (self.pointer.help.instances_start, self.pointer.help.instances_end) = (at, at + count);
+        self.invalidate_upload_prefix();
+        true
     }
 
     /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
@@ -459,10 +505,7 @@ impl RuntimeCore {
     /// A scroll: hide the tooltip at once until the pointer leaves its element. A fading one
     /// would stay where it was while its element scrolls away, so none fades out, and one
     /// still fading from before goes too.
-    #[doc(hidden)] pub fn dismiss_help_on_scroll(&mut self) {
-        self.pointer.help.leaving = None;
-        self.dismiss_help_fading(false);
-    }
+    #[doc(hidden)] pub fn dismiss_help_on_scroll(&mut self) { self.pointer.help.leaving = None; self.dismiss_help_fading(false); }
 
     fn dismiss_help_fading(&mut self, fade: bool) {
         if self.pointer.help.state.target().is_some() {
@@ -471,6 +514,7 @@ impl RuntimeCore {
             let fade_out = fade && look.fade[1] > 0.0 && !self.reduced_motion;
             self.pointer.step_help(Event::Dismiss, delays, self.clock, fade_out);
         }
+        if !fade || !self.has_visible_help() { self.pointer.help.detached.clear(); }
     }
 
     /// The topmost help element under (x, y), and whether the pointer reaches it: not behind a
@@ -628,6 +672,7 @@ impl RuntimeCore {
     /// After `build`'s hits: track the rest, show or hide the tooltip and draw it.
     #[doc(hidden)] pub fn update_help(&mut self) {
         self.pointer.help.instances_start = self.instances.len();
+        self.pointer.help.detached.clear();
         self.pointer.help.fade_in_unsettled = false;
         self.pointer.help.regions.clear();
         self.pointer.help.drawn_surfaces = [None, None];

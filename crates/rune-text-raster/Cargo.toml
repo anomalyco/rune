@@ -11,7 +11,18 @@ description = "Glyph atlas, Windfoil outline storage and filling, SVG icon raste
 doctest = false
 
 [features]
-default = ["icons", "png", "svg", "web-browser"]
+default = ["aat", "autohint", "icons", "png", "svg", "tt-hinting", "web-browser"]
+# Apple Advanced Typography (AAT) layout tables (`rune-font/aat`). Enabled by `default` so
+# standalone `rune-text-raster` builds keep `rune-font`'s default feature set while
+# `default-features = false` builds can opt out.
+aat = ["rune-font/aat"]
+# Light vertical-only autohinting (`rune-font/autohint`) on native and WASI targets; automatically
+# compiled out on browser `wasm32-unknown-unknown`, where Rune's outline policy never selects it.
+# Enabled by `default`; omit under `default-features = false` for scaled unhinted outlines.
+autohint = ["rune-font/autohint"]
+# TrueType v40 bytecode hinting interpreter (`rune-font/tt-hinting`). Enabled by `default`; omit
+# under `default-features = false` to emit scaled unhinted outlines instead.
+tt-hinting = ["rune-font/tt-hinting"]
 # Monochrome analytic-AA and SMIL-animated SVG icon rasterization (`icon.rs` / `icon/**`, plus
 # browser `wasm32` Canvas 2D colour icons when `web-color-icons` is also enabled). Enabled by
 # `default`, `svg`, `web-browser`, and `test-hooks` (as well as `cfg(test)`). Off (for example

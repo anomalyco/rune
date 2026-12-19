@@ -2140,6 +2140,59 @@ test('showMenu keeps its defaults without a style and draws with what a style se
     bridge.destroy(h);
 });
 
+test('showMenu renders non-empty badges via textContent and ignores empty badges', () => {
+    const xss = '<img src=x onerror=alert(1)>';
+    const items = [
+        { id: 'plain', title: 'Plain' },
+        { id: 'empty', title: 'Empty', badge: '' },
+        { id: 'host', title: 'prod-db', badge: 'offline' },
+        { id: 'xss', title: 'Literal', badge: xss },
+    ];
+    const { body, h } = setup();
+    bridge.showMenu(h, JSON.stringify({ items }), 10, 10, 160, false);
+    const menu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.ok(menu, 'popup menu should be mounted');
+    const findBadge = (row) => row.children.find(el => el.getAttribute('data-rune-menu-badge') !== null);
+
+    assert.equal(findBadge(menu.children[0]), undefined);
+    assert.equal(menu.children[0].getAttribute('aria-description'), null);
+    assert.equal(findBadge(menu.children[1]), undefined);
+    assert.equal(menu.children[1].getAttribute('aria-description'), null);
+
+    const hostBadge = findBadge(menu.children[2]);
+    assert.ok(hostBadge, 'non-empty badge mounts a trailing span');
+    assert.equal(hostBadge.tagName, 'SPAN');
+    assert.equal(hostBadge.textContent, 'offline');
+    assert.equal(hostBadge.getAttribute('aria-hidden'), 'true');
+    assert.match(hostBadge.style.cssText, /color:#616161;background:#ebebeb;/);
+    assert.equal(menu.children[2].getAttribute('aria-description'), 'offline');
+
+    const xssBadge = findBadge(menu.children[3]);
+    assert.ok(xssBadge);
+    assert.equal(xssBadge.textContent, xss);
+    assert.equal(xssBadge.innerHTML, undefined);
+    assert.equal(xssBadge.children.length, 0);
+    bridge.hideMenu(h);
+
+    // Dark default badge foreground also meets WCAG AA (>= 4.5:1) on chip fill and menu bg.
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }] }), 10, 10, 160, true);
+    const darkMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(darkMenu.children[0]).style.cssText, /color:#b3b3b3;background:#3d3d3d;/);
+    bridge.hideMenu(h);
+
+    // Explicit validated style.muted is honored; invalid values fall back to the AA default.
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }], style: { muted: '#123456ff' } }), 10, 10, 160, false);
+    const styledMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(styledMenu.children[0]).style.cssText, /color:#123456ff;/);
+    bridge.hideMenu(h);
+
+    bridge.showMenu(h, JSON.stringify({ items: [{ id: 'host', title: 'prod-db', badge: 'offline' }], style: { muted: 'red;x:y' } }), 10, 10, 160, false);
+    const fallbackMenu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.match(findBadge(fallbackMenu.children[0]).style.cssText, /color:#616161;/);
+    bridge.hideMenu(h);
+    bridge.destroy(h);
+});
+
 test('takeTouchTimestamp captures PointerEvent.timeStamp in FIFO order, expands coalesced moves, clamps and bounds to 256', () => {
     const { win, canvas, h } = setup();
     const origPerf = globalThis.performance;
@@ -9507,6 +9560,21 @@ test('syncNativeViews mounts under-layer with isolated stacking context, routes 
             assert.equal(slot.clipEl.style.visibility, 'visible');
             assert.equal(slot.clipEl.style.clipPath ?? '', '');
 
+            // Under-hosted slots apply and clear encoded rounded ancestor clip-paths.
+            const underCp = 'inset(0px 0px 0px 0px round 12px 12px 12px 12px)';
+            const [rcNums, rcClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], cp: underCp, z: 1 },
+            ]);
+            rcNums[12] |= 32; // NV_FLAG_UNDER
+            bridge.syncNativeViews(h, 1, false, rcNums, rcClips, false, '');
+            assert.equal(slot.clipEl.style.clipPath, underCp);
+            const [clrNums, clrClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], cp: '', z: 1 },
+            ]);
+            clrNums[12] |= 32; // NV_FLAG_UNDER
+            bridge.syncNativeViews(h, 1, false, clrNums, clrClips, false, '');
+            assert.equal(slot.clipEl.style.clipPath, '');
+
             // Pointer and wheel events on the shield forward to the canvas.
             const seen = [];
             canvas.addEventListener('pointerdown', e => seen.push(`down:${e.clientX},${e.clientY}`));
@@ -14724,6 +14792,36 @@ test('syncA11yPatch marks masked roots inert and aria-hidden without recreating 
     }
 });
 
+test('syncA11yPatch leaves unmasked modal-exempt siblings interactive while masking background roots', () => {
+    const { h, events } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'button', p: '#0/bg', r: [0, 0, 100, 24], t: 'Background' },
+                { k: 'button', p: '#0/chrome-close', r: [200, 0, 32, 24], t: 'Close' },
+            ],
+            o: { '': ['button:#0/bg', 'button:#0/chrome-close'] },
+        }));
+        const bg = h.a11yNodes.get('button:#0/bg');
+        const close = h.a11yNodes.get('button:#0/chrome-close');
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'div', p: '#0/dlg', r: [10, 40, 200, 100], o: 'dialog', t: 'Confirm', mo: true }],
+            o: { '': ['button:#0/bg', 'button:#0/chrome-close', 'div:#0/dlg'] },
+            m: ['button:#0/bg'],
+        }));
+        assert.equal(bg.inert, true);
+        assert.equal(h.a11yNodes.get('button:#0/chrome-close'), close);
+        assert.equal(close.inert, false);
+        assert.equal(close.getAttribute('aria-hidden'), null);
+        close.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press' && e.path === '#0/chrome-close').length, 1);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('syncA11yPatch nested modals mask outer modal on open and keep page background masked until outer closes', () => {
     const { h, events } = setup();
     try {
@@ -16142,5 +16240,41 @@ test('syncA11y wraps role=separator inside ul/ol in presentational li, unwraps o
         assert.equal(h.a11yNodes.get('div:#0/ord/sep'), undefined);
     } finally {
         bridge.destroy(h);
+    }
+});
+
+test('mount marks [data-rune-a11y] with translate="no" and class="notranslate" without altering host elements (#9860)', () => {
+    for (const [label, embedded, page] of [
+        ['full-window', false, false],
+        ['embedded', true, false],
+        ['document', false, true],
+    ]) {
+        const { doc, body } = installDom();
+        const host = embedded ? doc.createElement('div') : body;
+        if (embedded) body.append(host);
+        const canvas = doc.createElement('canvas');
+        canvas.id = `canvas-${label}`;
+        host.append(canvas);
+        const h = bridge.mount(canvas, () => {}, embedded, false, page);
+        try {
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: [data-rune-a11y] sets translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: [data-rune-a11y] sets class="notranslate"`);
+            assert.equal(doc.documentElement.getAttribute('translate'), null, `${label}: host <html> translate stays untouched`);
+            assert.equal(canvas.getAttribute('translate'), null, `${label}: host <canvas> translate stays untouched`);
+            assert.equal(host.getAttribute('translate'), null, `${label}: host container translate stays untouched`);
+
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: 'rtl', lang: 'ar-EG' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: syncA11y preserves translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: syncA11y preserves class="notranslate"`);
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: '', lang: '' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'no', `${label}: clearing dir/lang preserves translate="no"`);
+            assert.equal(h.a11y.getAttribute('class'), 'notranslate', `${label}: clearing dir/lang preserves class="notranslate"`);
+
+            h.a11y.setAttribute('translate', 'yes');
+            bridge.syncA11y(h, JSON.stringify({ p: 1, dir: 'ltr', lang: 'en' }));
+            assert.equal(h.a11y.getAttribute('translate'), 'yes', `${label}: syncA11y does not overwrite explicit translate override`);
+        } finally {
+            bridge.destroy(h);
+        }
     }
 });

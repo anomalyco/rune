@@ -355,8 +355,8 @@ impl RuntimeCore {
                             opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
                             layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
                             scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
-                            blur: if flight.is_some() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
-                            backdrop_blur: if flight.is_some() || self.host.system_reduced_transparency { 0.0 } else { n.vis.backdrop_blur },
+                            blur: if flight.is_some() || !self.host.blur_allowed() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
+                            backdrop_blur: if flight.is_some() || !self.host.backdrop_blur_allowed() { 0.0 } else { n.vis.backdrop_blur },
                             radius: p.radius.0[0],
                             fill: self.color(n.id, P_FILL, n.vis.fill),
                             effective_fill: self.effective_surface_fill(i),
@@ -503,7 +503,7 @@ impl RuntimeCore {
                     P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
                     P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
                     P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
-                    P::Elements { f } => if let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
                     P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
@@ -603,6 +603,31 @@ impl RuntimeCore {
                     b.is_finite().then_some(b)
                 })?;
             Some((n.path.to_string(), local_b))
+        }).collect()
+    }
+
+    /// Unscaled local laid-out text bounds `[x, y, w, h]` (layout points from the element's
+    /// top-left border edge) for each presented, non-secure, non-empty text node whose bounds are
+    /// finite and non-degenerate, keyed by element path, for `--tree` JSON.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)]
+    pub fn presented_ink_bounds_by_path(&self) -> HashMap<String, [f32; 4]> {
+        let s = self.env.scale;
+        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+            if self.tree.node_is_secure(i) {
+                return None;
+            }
+            self.scene.presented(n.id)?;
+            let spec = n.text_spec()?;
+            if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
+                return None;
+            }
+            let flow = n.text_layout()?.view();
+            let ins = self.tree.tables.node_inset(n);
+            let (rect, _) = commit::text_layout::text_extent(ins, spec, flow, [0.0, 0.0, n.local.w, n.local.h], s);
+            let out = [rect.x, rect.y, rect.w, rect.h];
+            (out.into_iter().all(f32::is_finite) && rect.w > 0.0 && rect.h > 0.0)
+                .then(|| (n.path.to_string(), out))
         }).collect()
     }
 

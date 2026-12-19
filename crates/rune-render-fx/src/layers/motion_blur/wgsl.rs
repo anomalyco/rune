@@ -5,6 +5,7 @@
 /// `MotionBlurUniforms` block. Integrates premultiplied RGBA taps along the local clamped affine
 /// velocity field over the centered shutter `[-0.5, +0.5]`, preserving the premultiplied
 /// invariant (`rgb <= a`) in both sRGB and linear blend modes.
+#[cfg(not(target_arch = "wasm32"))]
 pub const WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -148,6 +149,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return color * mask_a;
 }
 "#;
+/// Motion-blur layer composite shader body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const WGSL: &str = crate::fx_wgsl::MOTION_BLUR;
 
 /// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for shutter motion-blur layer composites.
 pub fn source() -> String {

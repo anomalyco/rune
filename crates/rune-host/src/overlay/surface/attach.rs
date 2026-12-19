@@ -19,14 +19,20 @@ impl OverlayCore {
             None
         } else {
             let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-            wake.and_then(|wake| match &backing {
-                Backing::Window(window) => crate::a11y_host::Adapter::new(window, wake),
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                Backing::Layer(_) => crate::a11y_host::Adapter::windowless(wake),
-                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-                Backing::Xwayland(_) => crate::a11y_host::Adapter::windowless(wake),
+            wake.and_then(|wake| {
+                let wake = self.wrap_a11y_wake(wake);
+                match &backing {
+                    Backing::Window(window) => crate::a11y_host::Adapter::new(window, wake),
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    Backing::Layer(_) => crate::a11y_host::Adapter::windowless(wake),
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+                    Backing::Xwayland(_) => crate::a11y_host::Adapter::windowless(wake),
+                }
             })
         };
+        if a11y.is_none() {
+            self.a11y_woken = None;
+        }
         #[cfg(target_os = "macos")]
         let moved = self.panel.as_ref().map(|p| p.raw_handles());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

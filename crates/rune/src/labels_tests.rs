@@ -43,6 +43,7 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::SmartQuotes), "Smart Quotes");
     assert_eq!(label(Label::SmartDashes), "Smart Dashes");
     assert_eq!(label(Label::TextReplacement), "Text Replacement");
+    assert_eq!(label(Label::Cancel), "Cancel");
 
     set_labels(|l| match l {
         Label::Clear => Some("Leeren".into()),
@@ -71,6 +72,7 @@ fn kit_label_defaults_and_overrides() {
         Label::PasswordInput => Some("Passworteingabe".into()),
         Label::ResizeColumn(col) => Some(format!("Spalte {col} ändern")),
         Label::ResizeColumnHint => Some("Ziehen oder Pfeiltasten verwenden".into()),
+        Label::Cancel => Some("Abbrechen".into()),
         _ => None,
     });
 
@@ -103,6 +105,7 @@ fn kit_label_defaults_and_overrides() {
         label(Label::ResizeColumnHint),
         "Ziehen oder Pfeiltasten verwenden"
     );
+    assert_eq!(label(Label::Cancel), "Abbrechen");
 }
 
 #[test]

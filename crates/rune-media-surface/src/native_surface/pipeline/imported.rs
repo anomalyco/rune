@@ -117,7 +117,9 @@ impl std::fmt::Debug for ImportedSurface {
 
 impl ImportedSurface {
     /// The imported GPU texture plane(s):
-    /// - [`Format::Bgra`]: 1 RGB plane (`Bgra8Unorm` natively or `Rgba8Unorm` with `web-video`).
+    /// - [`Format::Bgra`] / [`Format::Bgrx`]: 1 RGB plane (`Bgra8Unorm` natively or `Rgba8Unorm`
+    ///   with `web-surface`; `Bgrx` forces alpha to `1.0`).
+    /// - [`Format::Rgbx`]: 1 RGB plane (`Rgba8Unorm`, alpha forced to `1.0`).
     /// - [`Format::Rgba16Float`]: 1 half-float RGBA plane (`Rgba16Float`).
     /// - [`Format::Nv12Video`] / [`Format::Nv12Full`]: 2 planes: plane 0 is luma (`R8Unorm`,
     ///   `size()`) and plane 1 is interleaved chroma (`Rg8Unorm`, half width and height).
@@ -126,24 +128,27 @@ impl ImportedSurface {
     ///   and height).
     pub fn planes(&self) -> &[rune_gpu::Texture] {
         match self.imported.frame.format {
-            Format::Bgra | Format::Rgba16Float => &self.imported.textures[..1],
+            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => {
+                &self.imported.textures[..1]
+            }
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
                 &self.imported.textures[..2]
             }
         }
     }
 
-    /// Plane 0: the sole RGB texture for [`Format::Bgra`] / [`Format::Rgba16Float`], the
-    /// `R8Unorm` luma (Y) plane for NV12 formats, or the `R16Unorm` luma plane for P010 formats.
+    /// Plane 0: the sole RGB texture for [`Format::Bgra`] / [`Format::Rgbx`] / [`Format::Bgrx`] /
+    /// [`Format::Rgba16Float`], the `R8Unorm` luma (Y) plane for NV12 formats, or the `R16Unorm`
+    /// luma plane for P010 formats.
     pub fn texture(&self) -> &rune_gpu::Texture {
         &self.imported.textures[0]
     }
 
     /// Plane 1: the interleaved chroma (CbCr) plane (`Rg8Unorm` for NV12, `Rg16Unorm` for P010),
-    /// or `None` for single-plane RGB formats ([`Format::Bgra`], [`Format::Rgba16Float`]).
+    /// or `None` for single-plane RGB formats.
     pub fn chroma(&self) -> Option<&rune_gpu::Texture> {
         match self.imported.frame.format {
-            Format::Bgra | Format::Rgba16Float => None,
+            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => None,
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
                 Some(&self.imported.textures[1])
             }
@@ -280,7 +285,7 @@ impl Imported {
     /// Exact logical mip-chain texel bytes and plane count for this imported frame.
     pub(super) fn logical_plane_bytes(&self) -> (u64, u32) {
         let planes: &[rune_gpu::Texture] = match self.frame.format {
-            Format::Bgra | Format::Rgba16Float => &self.textures[..1],
+            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => &self.textures[..1],
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => &self.textures[..2],
         };
         let mut total = 0u64;

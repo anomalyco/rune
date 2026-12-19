@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
@@ -6,6 +7,9 @@ use rune_motion::{Anim, Transition};
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
 use crate::el::motion::FlightFit;
+use crate::el::visuals::slot::{
+    COLD_POOL_GAUGE, ColdRcPool, clear_cold_rc_pool, park_cold_rc, pop_cold_rc, trim_cold_rc_pool,
+};
 use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::IconSource;
@@ -396,6 +400,23 @@ impl VisualRare {
     }
 }
 
+/// Maximum recycled `Rc<VisualCold>` allocations retained in TLS (`<= 128 B` payload + `16 B` `Rc`
+/// header + `8 B` `Vec` slot = `<= 152 B`, `<= 152 KiB` on 64-bit; drained to `0 B` on idle
+/// `rest()`).
+const MAX_VISUAL_COLD_POOL_LEN: usize = 1_024;
+
+thread_local! {
+    static VISUAL_COLD_POOL: RefCell<ColdRcPool<VisualCold>> =
+        const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+}
+
+fn clear_visual_cold_pool() {
+    clear_cold_rc_pool(&VISUAL_COLD_POOL);
+}
+
+fn trim_visual_cold_pool() {
+    trim_cold_rc_pool(&VISUAL_COLD_POOL);
+}
 impl Empty for VisualCold {
     const EMPTY: &'static Self = &VisualCold {
         rare: Cold::NONE,
@@ -414,6 +435,28 @@ impl Empty for VisualCold {
         hover_alone: false,
         mirror_rtl: false,
     };
+
+    const RECYCLES: bool = true;
+
+    #[inline]
+    fn alloc_cold_rc() -> Rc<Self> {
+        pop_cold_rc(&VISUAL_COLD_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
+    }
+
+    #[inline]
+    fn recycle_cold_rc(mut rc: Rc<Self>) {
+        let Some(slot) = Rc::get_mut(&mut rc) else {
+            return;
+        };
+        *slot = Self::EMPTY.clone();
+        park_cold_rc(
+            &VISUAL_COLD_POOL,
+            rc,
+            MAX_VISUAL_COLD_POOL_LEN,
+            clear_visual_cold_pool,
+            trim_visual_cold_pool,
+        );
+    }
 }
 
 impl Empty for VisualRare {
@@ -529,4 +572,98 @@ impl Empty for VisualRare {
         screen_box: false,
         no_occlude: false,
     };
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::el::visuals::slot::{COLD_POOL_TRIM_KEEP, cold_rc_pool_stats};
+
+    #[test]
+    fn visual_cold_recycles_pointer_and_resets_every_field() {
+        clear_visual_cold_pool();
+
+        let addr = {
+            let mut c: Cold<VisualCold> = Cold::NONE;
+            c.rare.cache_key = Some(42);
+            c.clip = Some([1.0, 2.0, 3.0, 4.0]);
+            c.hover_fill = Some(Color::WHITE);
+            c.press_fill = Some(Color::WHITE);
+            c.group_opacity = Some([0.5, 1.0]);
+            c.clip_radius = Some(8.0);
+            c.clip_axes = ClipAxes::X;
+            c.clip_in_scroll = true;
+            c.clip_fade_while_moving = true;
+            c.clip_to_content = true;
+            c.icon_inked = true;
+            c.icon_one_color = true;
+            c.hover_alone = true;
+            c.mirror_rtl = true;
+            std::ptr::from_ref(c.get().unwrap()).addr()
+        };
+
+        assert_eq!(cold_rc_pool_stats(&VISUAL_COLD_POOL).0, 1);
+
+        let mut reused: Cold<VisualCold> = Cold::NONE;
+        let r = &mut *reused;
+        assert_eq!(std::ptr::from_ref(r).addr(), addr);
+        assert!(r.rare.is_empty());
+        assert!(r.icon.is_none());
+        assert_eq!(r.clip, None);
+        assert_eq!(r.hover_fill, None);
+        assert_eq!(r.press_fill, None);
+        assert_eq!(r.group_opacity, None);
+        assert_eq!(r.clip_radius, None);
+        assert_eq!(r.clip_axes, ClipAxes::Both);
+        assert!(!r.clip_in_scroll);
+        assert!(!r.clip_fade_while_moving);
+        assert!(!r.clip_to_content);
+        assert!(!r.icon_inked);
+        assert!(!r.icon_one_color);
+        assert!(!r.hover_alone);
+        assert!(!r.mirror_rtl);
+
+        drop(reused);
+        clear_visual_cold_pool();
+    }
+
+    #[test]
+    fn visual_cold_skips_shared_enforces_cap_and_drains_on_hooks() {
+        clear_visual_cold_pool();
+
+        let mut shared: Cold<VisualCold> = Cold::NONE;
+        shared.clip_radius = Some(4.0);
+        let clone = shared.clone();
+        drop(shared);
+        assert_eq!(cold_rc_pool_stats(&VISUAL_COLD_POOL).0, 0);
+        assert_eq!(clone.clip_radius, Some(4.0));
+        drop(clone);
+        assert_eq!(cold_rc_pool_stats(&VISUAL_COLD_POOL).0, 1);
+        clear_visual_cold_pool();
+
+        let mut burst: Vec<Cold<VisualCold>> = Vec::with_capacity(MAX_VISUAL_COLD_POOL_LEN + 8);
+        for _ in 0..(MAX_VISUAL_COLD_POOL_LEN + 8) {
+            let mut c: Cold<VisualCold> = Cold::NONE;
+            c.hover_alone = true;
+            burst.push(c);
+        }
+        drop(burst);
+        let (len, retained, lease) = cold_rc_pool_stats(&VISUAL_COLD_POOL);
+        assert_eq!(len, MAX_VISUAL_COLD_POOL_LEN);
+        #[cfg(target_pointer_width = "64")]
+        assert!(retained <= 256 * 1024);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_trim_hooks();
+        let (len, retained, lease) = cold_rc_pool_stats(&VISUAL_COLD_POOL);
+        assert_eq!(len, COLD_POOL_TRIM_KEEP);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        assert_eq!(cold_rc_pool_stats(&VISUAL_COLD_POOL), (0, 0, 0));
+    }
 }

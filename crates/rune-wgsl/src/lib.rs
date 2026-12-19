@@ -126,6 +126,14 @@ pub fn parse_and_validate_with_caps(
     check::validate_module(ast, caps)
 }
 
+impl ValidatedModule {
+    /// Returns `true` when the module contains an `enable f16;` directive.
+    #[inline]
+    pub fn enables_f16(&self) -> bool {
+        self.ast.enables.iter().any(|ext| ext == "f16")
+    }
+}
+
 /// Returns the computed WGSL/std140/std430 [`StructLayout`] for `name` inside `module`.
 #[inline]
 pub fn struct_layout(module: &ValidatedModule, name: &str) -> Option<StructLayout> {

@@ -3,13 +3,15 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::net::Ipv6Addr;
+use std::path::{Path, PathBuf};
 
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::bundle::archive::copy_path_recursive;
 use crate::bundle::config::{
-    CAMERA_USAGE_KEY, MIC_USAGE_KEY, ResolvedBundleConfig, validate_xml_text,
+    CAMERA_USAGE_KEY, MIC_USAGE_KEY, ResolvedBundleConfig, validate_single_line_text,
+    validate_xml_text,
 };
 use crate::bundle::macos::escape_xml;
 use crate::bundle::CommandSpec;
@@ -288,4 +290,210 @@ pub fn stage_msix_dir(
     fs::write(staging.join("AppxManifest.xml"), manifest.as_bytes())
         .map_err(|err| error_fmt(format_args!("failed to write AppxManifest.xml: {err}")))?;
     Ok(())
+}
+
+/// XML namespace for Windows App Installer (`.appinstaller`) feed files (Windows 10 1903+).
+pub const APPINSTALLER_XMLNS: &str = "http://schemas.microsoft.com/appx/appinstaller/2018";
+
+fn validate_appinstaller_port(url: &str, port_str: &str) -> Result<(), CliError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': invalid port '{port_str}'"
+        )));
+    }
+    let port = port_str.parse::<u16>().unwrap_or(0);
+    if port == 0 {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': port '{port_str}' must be between 1 and 65535"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_appinstaller_authority(url: &str, authority: &str) -> Result<(), CliError> {
+    if authority.is_empty() {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': URI must include a host"
+        )));
+    }
+    if authority.contains('@') {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': URI must not contain userinfo (`@`)"
+        )));
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((addr, rest)) = after_open.split_once(']') else {
+            return Err(usage_fmt(format_args!(
+                "invalid `--appinstaller-url` '{url}': unclosed IPv6 host bracket"
+            )));
+        };
+        if addr.parse::<Ipv6Addr>().is_err() {
+            return Err(usage_fmt(format_args!(
+                "invalid `--appinstaller-url` '{url}': invalid IPv6 host '[{addr}]'"
+            )));
+        }
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return Err(usage_fmt(format_args!(
+                    "invalid `--appinstaller-url` '{url}': unexpected characters after IPv6 host"
+                )));
+            };
+            validate_appinstaller_port(url, port_str)?;
+        }
+        return Ok(());
+    }
+    let (host, port_str) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': URI must include a host"
+        )));
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        || host.starts_with('.')
+        || host.contains("..")
+    {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{url}': invalid host '{host}'"
+        )));
+    }
+    if let Some(port_str) = port_str {
+        validate_appinstaller_port(url, port_str)?;
+    }
+    Ok(())
+}
+
+/// Validates an `--appinstaller-url` value and returns its trimmed `http://` or `https://` URI.
+pub fn validate_appinstaller_url(raw: &str) -> Result<&str, CliError> {
+    if let Some(byte) = raw.bytes().find(|&b| b <= 0x1f || b == 0x7f) {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url`: contains disallowed control character 0x{byte:02X}"
+        )));
+    }
+    validate_single_line_text("appinstaller-url", raw)?;
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{trimmed}': must not contain whitespace"
+        )));
+    }
+    let Some(scheme_pos) = trimmed.find("://") else {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{trimmed}': expected an `https://` or `http://` URI"
+        )));
+    };
+    let scheme = &trimmed[..scheme_pos];
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Err(usage_fmt(format_args!(
+            "invalid `--appinstaller-url` '{trimmed}': expected an `https://` or `http://` URI"
+        )));
+    }
+    let after_scheme = &trimmed[scheme_pos + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    validate_appinstaller_authority(trimmed, &after_scheme[..authority_end])?;
+    Ok(trimmed)
+}
+
+/// Returns the planned companion `.appinstaller` path written beside the `.msix` artifact.
+pub fn planned_appinstaller_path(cfg: &ResolvedBundleConfig) -> PathBuf {
+    let stem = cfg.artifact_stem();
+    cfg.out_dir
+        .join(format!("{stem}-windows-{}.appinstaller", cfg.arch))
+}
+
+fn ends_with_named_ascii_ext(segment: &str, ext: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let suffix = ext.as_bytes();
+    bytes.len() > suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn resolve_appinstaller_uris(
+    cfg: &ResolvedBundleConfig,
+    raw_uri: &str,
+) -> Result<(String, String), CliError> {
+    let trimmed = validate_appinstaller_url(raw_uri)?;
+    let stem = cfg.artifact_stem();
+    let msix_name = format!("{stem}-windows-{}.msix", cfg.arch);
+    let installer_name = format!("{stem}-windows-{}.appinstaller", cfg.arch);
+    let (base, suffix) = match trimmed.find(['?', '#']) {
+        Some(pos) => (&trimmed[..pos], &trimmed[pos..]),
+        None => (trimmed, ""),
+    };
+    let authority_start = base.find("://").map_or(0, |pos| pos + 3);
+    if let Some(rel_last_slash) = base[authority_start..].rfind('/') {
+        let last_slash = authority_start + rel_last_slash;
+        let dir = &base[..last_slash];
+        let file = &base[last_slash + 1..];
+        if ends_with_named_ascii_ext(file, ".appinstaller") {
+            return Ok((trimmed.to_string(), format!("{dir}/{msix_name}{suffix}")));
+        }
+        if ends_with_named_ascii_ext(file, ".msix") {
+            return Ok((
+                format!("{dir}/{installer_name}{suffix}"),
+                trimmed.to_string(),
+            ));
+        }
+    }
+    let dir = base.trim_end_matches('/');
+    Ok((
+        format!("{dir}/{installer_name}{suffix}"),
+        format!("{dir}/{msix_name}{suffix}"),
+    ))
+}
+
+/// Renders a strict XML 1.0 Windows App Installer (`.appinstaller`) feed matching
+/// [`render_appx_manifest`]'s `<Identity>` attributes (`Name`, `Publisher`, `Version`,
+/// `ProcessorArchitecture`).
+///
+/// `uri` may be a hosting directory URL, the full `.appinstaller` URI, or the hosted `.msix` URI;
+/// the companion URI is derived in the same directory using the planned artifact filename.
+pub fn render_appinstaller(cfg: &ResolvedBundleConfig, uri: &str) -> Result<String, CliError> {
+    let msix_ver = resolve_msix_version(cfg)?;
+    let identity_name = sanitize_msix_identity_name(&cfg.app_id);
+    validate_xml_text("publisher", &cfg.publisher)?;
+    let (appinstaller_uri, package_uri) = resolve_appinstaller_uris(cfg, uri)?;
+
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    writeln!(
+        out,
+        "<AppInstaller xmlns=\"{APPINSTALLER_XMLNS}\" Version=\"{}\" Uri=\"{}\">",
+        escape_xml(&msix_ver),
+        escape_xml(&appinstaller_uri),
+    )
+    .ok();
+    writeln!(
+        out,
+        "  <MainPackage Name=\"{}\" Publisher=\"{}\" Version=\"{}\" ProcessorArchitecture=\"{}\" Uri=\"{}\" />",
+        escape_xml(&identity_name),
+        escape_xml(&cfg.publisher),
+        escape_xml(&msix_ver),
+        cfg.arch.msix_arch(),
+        escape_xml(&package_uri),
+    )
+    .ok();
+    out.push_str("  <UpdateSettings>\n");
+    out.push_str("    <OnLaunch HoursBetweenUpdateChecks=\"0\" />\n");
+    out.push_str("  </UpdateSettings>\n");
+    out.push_str("</AppInstaller>\n");
+    Ok(out)
+}
+
+/// Renders and writes the companion `.appinstaller` XML file beside the planned `.msix` output.
+pub fn write_appinstaller(cfg: &ResolvedBundleConfig, uri: &str) -> Result<PathBuf, CliError> {
+    let xml = render_appinstaller(cfg, uri)?;
+    let path = planned_appinstaller_path(cfg);
+    fs::write(&path, xml.as_bytes()).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to write appinstaller {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(path)
 }

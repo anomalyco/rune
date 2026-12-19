@@ -2,7 +2,11 @@
 //! or an uninhabited zero-cost enum when OS desktop accessibility is compiled out.
 
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+use rune_runtime::a11y::batch::PreparedBatch;
+#[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use rune_runtime::runtime::semantic::{AccessibilityLink, Actions, Activation, env_a11y_disabled, throttle};
+#[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+use super::worker::{A11yWorkerHandle, QueuedBatch, UrgentA11yOp};
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
 use crate::a11y::Deactivation;
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
@@ -17,6 +21,9 @@ use super::windows;
 /// One surface's platform adapter.
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 #[doc(hidden)] pub struct Adapter {
+    /// Declared first (and shut down explicitly in `Drop`) so the lazy `"rune-a11y"` worker
+    /// thread is joined strictly before `inner` drops.
+    worker: A11yWorkerHandle,
     link: AccessibilityLink,
     throttle: throttle::State,
     last_sync_dur: std::time::Duration,
@@ -29,6 +36,19 @@ use super::windows;
 }
 
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        let joined = self.shutdown_worker();
+        #[cfg(target_os = "windows")]
+        if !joined {
+            self.inner.mark_disconnected_for_shutdown();
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = joined;
+    }
+}
+
+#[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 impl Adapter {
     /// An adapter for `window`, waking its host with `wake`.
     #[allow(unused_variables)]
@@ -37,10 +57,22 @@ impl Adapter {
         let link = AccessibilityLink::with_wake(wake);
         #[cfg(target_os = "windows")]
         return windows::Adapter::new(window, Activation(link.shared.clone()), Actions(link.shared.clone()))
-            .map(|inner| Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner });
+            .map(|inner| Adapter {
+                worker: A11yWorkerHandle::new(),
+                link,
+                throttle: throttle::State::default(),
+                last_sync_dur: std::time::Duration::ZERO,
+                inner,
+            });
         #[cfg(target_os = "macos")]
         return macos::Adapter::new(window, Activation(link.shared.clone()), Actions(link.shared.clone()))
-            .map(|inner| Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner });
+            .map(|inner| Adapter {
+                worker: A11yWorkerHandle::new(),
+                link,
+                throttle: throttle::State::default(),
+                last_sync_dur: std::time::Duration::ZERO,
+                inner,
+            });
         #[cfg(target_os = "linux")]
         return Self::surface(link);
     }
@@ -65,16 +97,106 @@ impl Adapter {
     fn surface(link: AccessibilityLink) -> Option<Self> {
         let shared = &link.shared;
         let inner = unix::Adapter::new(Activation(shared.clone()), Actions(shared.clone()), Deactivation(shared.clone()));
-        Some(Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner })
+        Some(Adapter {
+            worker: A11yWorkerHandle::new(),
+            link,
+            throttle: throttle::State::default(),
+            last_sync_dur: std::time::Duration::ZERO,
+            inner,
+        })
     }
 
+    fn shutdown_worker(&mut self) -> bool {
+        #[cfg(target_os = "windows")]
+        self.inner.detach_worker_mailbox();
+        self.worker.shutdown()
+    }
 
+    #[allow(unused_variables)]
+    fn ensure_worker(&mut self, initial_shared: &rune_a11y::SharedA11yTree) -> bool {
+        if self.worker.is_running() {
+            return true;
+        }
+        let wake = std::sync::Arc::clone(&self.link.shared.wake);
+        #[cfg(target_os = "windows")]
+        {
+            let inner = &self.inner;
+            let worker_wake = std::sync::Arc::clone(&wake);
+            let Some(mailbox) = self.worker.ensure_spawned(|| inner.make_worker_target(worker_wake), wake) else {
+                return false;
+            };
+            self.inner.attach_worker_mailbox(mailbox);
+            true
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.ensure_active();
+            let inner = &self.inner;
+            let worker_wake = std::sync::Arc::clone(&wake);
+            self.worker
+                .ensure_spawned(|| inner.make_worker_target(initial_shared.clone(), worker_wake), wake)
+                .is_some()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let inner = &self.inner;
+            let worker_wake = std::sync::Arc::clone(&wake);
+            self.worker.ensure_spawned(|| inner.make_worker_target(worker_wake), wake).is_some()
+        }
+    }
+
+    #[allow(unused_variables)]
+    fn dispatch_prepared(&mut self, mut prepared: PreparedBatch, rt: &crate::runtime::RuntimeCore) {
+        if !self.ensure_worker(&prepared.shared) {
+            let outcome = prepared.batch.commit_to_target(&mut prepared.shared, &mut self.inner, None);
+            #[cfg(target_os = "windows")]
+            self.inner.notify(outcome.changes, rt.a11y_motion_active(), crate::time::now());
+            if !outcome.committed_deferred_ids.is_empty() {
+                (self.link.shared.wake)();
+            }
+            return;
+        }
+        // Emit Windows host-focus changes separately via the sequenced urgent op so unchanged
+        // standalone `FocusOnly` / `AnnounceOnly` batches keep `host_focus: None` and enter the
+        // bounded urgent queue directly.
+        #[cfg(target_os = "windows")]
+        let motion = {
+            self.inner.sync_changed_focus_to_worker();
+            rt.a11y_motion_active()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let motion = false;
+        let _ = self.worker.submit_batch(QueuedBatch {
+            batch: prepared.batch,
+            host_focus: None,
+            motion,
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    fn flush_win_events(&self, now: crate::time::Instant) {
+        if !self.inner.has_pending_win_events() {
+            return;
+        }
+        if !self.worker.submit_urgent(UrgentA11yOp::FlushWinEvents { now }) {
+            self.inner.flush_pending_events(now);
+        }
+    }
 
     /// The window gained or lost key focus. Windows tracks it from the window's own messages.
     #[allow(unused_variables)]
     #[doc(hidden)] pub fn focus(&mut self, focused: bool) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        self.inner.focus(focused);
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.set_view_focused(focused);
+            if !self.worker.submit_host_focus(focused) {
+                self.inner.focus(focused);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !self.worker.submit_host_focus(focused) {
+            self.inner.focus(focused);
+        }
     }
 
     /// Where the surface is on screen, outer frame and content, in physical pixels: AT-SPI
@@ -82,7 +204,9 @@ impl Adapter {
     #[allow(unused_variables)]
     #[doc(hidden)] pub fn bounds(&mut self, outer: [f64; 4], inner: [f64; 4]) {
         #[cfg(target_os = "linux")]
-        self.inner.bounds(outer, inner);
+        if !self.worker.submit_urgent(UrgentA11yOp::Bounds { outer, inner }) {
+            self.inner.bounds(outer, inner);
+        }
     }
 
     /// Runs what the adapter heard on `rt`, then sends the tree's changes. Returns whether
@@ -103,17 +227,23 @@ impl Adapter {
         queued
     }
 
-    /// Runs what the adapter heard on `rt`: activation, deactivation and actions. True when
-    /// an action was queued for the next frame.
+    /// Runs what the adapter heard on `rt`: activation, deactivation, actions, and (on macOS)
+    /// main-thread draining of `NSAccessibility` notifications queued by the `"rune-a11y"` worker.
     #[doc(hidden)] pub fn receive_core(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        self.inner.drain_pending_events();
         let queued = self.link.receive(rt, name);
         if !rt.a11y_active() {
+            self.shutdown_worker();
             self.throttle.reset();
             self.last_sync_dur = std::time::Duration::ZERO;
             #[cfg(target_os = "windows")]
             self.inner.clear_pending_events();
             #[cfg(target_os = "macos")]
-            self.inner.deactivate();
+            {
+                self.inner.clear_pending_events();
+                self.inner.deactivate();
+            }
         } else {
             #[cfg(target_os = "macos")]
             self.inner.ensure_active();
@@ -125,7 +255,10 @@ impl Adapter {
     /// adapter existed asks again.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn notify_structure(&self) {
-        self.inner.notify(tree::Changes { structure: true, moved: false }, false, crate::time::now());
+        let now = crate::time::now();
+        if !self.worker.submit_urgent(UrgentA11yOp::NotifyStructure { now }) {
+            self.inner.notify(tree::Changes { structure: true, moved: false }, false, now);
+        }
     }
 
     /// Wake deadline for a deferred scroll/drag/poll tree update (or Windows/macOS idle
@@ -155,36 +288,44 @@ impl Adapter {
         self.throttle.is_deferred()
     }
 
-    /// Sends the tree's changes since the last update, deferring geometry-only updates while
-    /// non-streaming motion runs and pacing streaming / background poll commits adaptively.
+    /// Sends the tree's changes since the last update to the lazy `"rune-a11y"` worker, skipping
+    /// non-urgent snapshot extraction while the worker is busy (without advancing
+    /// `A11yTree::stamp`) so the UI thread never blocks on `SharedA11yTree` or OS FFI.
     #[doc(hidden)] pub fn sync_core(&mut self, rt: &mut crate::runtime::RuntimeCore) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let now = crate::time::now();
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if self.inner.try_deactivate_idle(now) {
+            self.shutdown_worker();
             #[cfg(target_os = "windows")]
+            self.inner.clear_pending_events();
+            #[cfg(target_os = "macos")]
             self.inner.clear_pending_events();
             self.throttle.reset();
             self.last_sync_dur = std::time::Duration::ZERO;
             return;
         }
-        let synced = self.link.sync_paced_in_place(
+        if !rt.a11y_active() {
+            #[cfg(target_os = "windows")]
+            self.flush_win_events(now);
+            return;
+        }
+        if !self.worker.try_begin(rt.a11y_urgent()) {
+            return;
+        }
+        if let Some(prepared) = self.link.prepare_batch_paced(
             rt,
             &mut self.throttle,
             &mut self.last_sync_dur,
             crate::time::now,
-            &mut self.inner,
-            |_| {},
-        );
-        if synced {
-            #[cfg(target_os = "windows")]
-            self.inner.notify(rt.a11y_changes(), rt.a11y_motion_active(), crate::time::now());
+        ) {
+            self.dispatch_prepared(prepared, rt);
         } else {
             #[cfg(target_os = "windows")]
             if rt.a11y_motion_active() {
                 self.inner.defer_pending_events_for_motion();
             } else {
-                self.inner.flush_pending_events(now);
+                self.flush_win_events(now);
             }
         }
     }
@@ -194,24 +335,34 @@ impl Adapter {
         let now = crate::time::now();
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if self.inner.try_deactivate_idle(now) {
+            self.shutdown_worker();
             #[cfg(target_os = "windows")]
+            self.inner.clear_pending_events();
+            #[cfg(target_os = "macos")]
             self.inner.clear_pending_events();
             self.throttle.reset();
             self.last_sync_dur = std::time::Duration::ZERO;
             return;
         }
+        if !rt.a11y_active() {
+            #[cfg(target_os = "windows")]
+            self.flush_win_events(now);
+            return;
+        }
+        if !self.worker.try_begin(rt.a11y_urgent()) {
+            return;
+        }
         self.throttle.reset();
         let sync_start = crate::time::now();
-        if self.link.sync_in_place(rt, &mut self.inner) {
-            #[cfg(target_os = "windows")]
-            self.inner.notify(rt.a11y_changes(), rt.a11y_motion_active(), crate::time::now());
+        if let Some(prepared) = self.link.prepare_batch(rt) {
+            self.dispatch_prepared(prepared, rt);
             self.last_sync_dur = crate::time::now().saturating_duration_since(sync_start);
         } else {
             #[cfg(target_os = "windows")]
             if rt.a11y_motion_active() {
                 self.inner.defer_pending_events_for_motion();
             } else {
-                self.inner.flush_pending_events(now);
+                self.flush_win_events(now);
             }
         }
     }

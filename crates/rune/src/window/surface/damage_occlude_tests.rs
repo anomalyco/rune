@@ -322,3 +322,25 @@ fn non_in_place_middle_and_prefix_open_layers_disable_suffix_subtraction() {
         "prefix-open rotated layer must prevent suffix occluder subtraction: {prefix_rects:?}",
     );
 }
+
+#[test]
+fn collect_suffix_occluders_skips_prefix_scan_when_disjoint_from_dirty_bbox() {
+    let size = (1280u32, 1280u32);
+    let mut old = vec![rect(0.0, 0.0, 1280.0, 1280.0, [0.1, 0.1, 0.1, 1.0]); 256];
+    let mut new = old.clone();
+    old.push(rect(10.0, 10.0, 80.0, 80.0, [0.2, 0.3, 0.4, 1.0]));
+    new.push(rect(10.0, 10.0, 80.0, 80.0, [0.8, 0.3, 0.4, 1.0]));
+    let sheet = rect(900.0, 900.0, 300.0, 300.0, [0.05, 0.05, 0.05, 1.0]);
+    old.push(sheet);
+    new.push(sheet);
+    let mut out = Vec::new();
+
+    let _ = occlude::take_prefix_scan_count();
+    occlude::collect_suffix_occluders_in(&old, &new, 256, 1, size, Some([0, 0, 200, 200]), &mut out);
+    assert!(out.is_empty(), "disjoint suffix occluder must be skipped, got {out:?}");
+    assert_eq!(occlude::take_prefix_scan_count(), 0, "disjoint dirty bbox must skip prefix/middle scan");
+
+    occlude::collect_suffix_occluders_in(&old, &new, 256, 1, size, Some([850, 850, 950, 950]), &mut out);
+    assert_eq!(out, vec![[900, 900, 1200, 1200]]);
+    assert_eq!(occlude::take_prefix_scan_count(), 1, "overlapping dirty bbox must validate prefix/middle");
+}

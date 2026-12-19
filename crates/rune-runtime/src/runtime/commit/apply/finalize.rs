@@ -119,6 +119,7 @@ impl RuntimeCore {
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
         let prev_nodes_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
+        let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
         exits::carry_live_bindings(
             &self.tree.node_index,
             &mut self.scene,
@@ -127,8 +128,9 @@ impl RuntimeCore {
             &memo_reused,
             &mut scratch.moved_spans,
             tx,
+            prev_summary_valid.then_some((scratch.prev_summary.node_lists.live.as_slice(), old_present_len)),
+            Some(next_summary.node_lists.live.as_slice()),
         );
-        let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
         if !first
             && self.commit.reuse.scale == self.env.scale
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
@@ -224,6 +226,27 @@ impl RuntimeCore {
         } else {
             crate::runtime::hooks::paint::clear_same_id_topo(&mut self.paint);
         }
+        let clean_prefix = if same_id_topo || kind == relayout::CommitKind::Retained {
+            let mut prefix = 0usize;
+            for span in &memo_reused {
+                if span.same_path && span.old_start == prefix && span.new_start == prefix {
+                    prefix += span.len;
+                } else if span.new_start > prefix {
+                    break;
+                }
+            }
+            prefix
+        } else {
+            0
+        };
+        self.tree.report_gates.note_commit(
+            self.commit.commit_gen,
+            self.tree.nodes_gen(),
+            same_id_topo,
+            kind == relayout::CommitKind::Rebuild,
+            kind == relayout::CommitKind::Retained,
+            clean_prefix,
+        );
         if !any_gone {
             self.tree.exit_slots.clear();
             old_nodes =
@@ -320,7 +343,7 @@ impl RuntimeCore {
         }
         scratch.prev_summary = next_summary;
         scratch.departing_glides.clear();
-        scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
+        scratch.last_apply_scene_gen = Some(self.scene.presence_gen());
         self.commit.apply_scratch = scratch;
         let had_reused = !memo_reused.is_empty();
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
@@ -722,6 +745,7 @@ fn recycle_replaced_inputs(
             .cold
             .extra()
             .is_some_and(|e| e.cold.strong_count() == 1 && e.cold.rare.strong_count() == 1)
+            || !old_inp.is_edit_unique()
         {
             return;
         }

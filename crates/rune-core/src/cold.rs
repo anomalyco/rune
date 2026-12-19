@@ -80,6 +80,19 @@ impl<T: Empty> Cold<T> {
         self.0.as_mut().map(Rc::make_mut)
     }
 
+    /// Returns a mutable reference to the inner value only when present and uniquely owned
+    /// (`strong_count == 1 && weak_count == 0`), without cloning or touching any recycle pool.
+    #[inline(always)]
+    pub fn get_mut_unique(&mut self) -> Option<&mut T> {
+        self.0.as_mut().and_then(Rc::get_mut)
+    }
+
+    /// Drops the inner `Rc<T>` directly without invoking [`Empty::recycle_cold_rc`].
+    #[inline]
+    pub fn discard(&mut self) {
+        drop(self.0.take());
+    }
+
     pub fn from_owned(value: T) -> Self {
         if T::RECYCLES {
             let mut rc = T::alloc_cold_rc();

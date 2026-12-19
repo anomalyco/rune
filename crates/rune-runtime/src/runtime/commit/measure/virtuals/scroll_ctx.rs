@@ -39,7 +39,10 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
         // The model keeps its own flag; `set_focus_entry` writes the cleared one back with it.
         if inert || el.cold.focus.opt_out { input.edit.focused = false; }
         if read_only { input.read_only = true; }
-        if secure { input.secure = true; }
+        if secure {
+            input.secure = true;
+            input.detach_edit();
+        }
         input.local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only || input.local_only);
         inputs.insert(path.clone(), input);
     }

@@ -2,9 +2,10 @@
 
 use super::{
     DeliveredCallback, PROBE_TIMEOUT, Post, classify_dbus_error, fdo_hints, portal_notification,
-    publish_status,
+    publish_interruptions, publish_status,
 };
 use crate::caught;
+use crate::interruptions::{FDO_INHIBITED_PROP, FDO_NOTIFICATIONS_IFACE, from_linux_inhibited};
 use crate::linux_format::{
     BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, ProbeOutcome,
     actions_for, body_for, combine_sandboxed_probe, fdo_expire_timeout, portal_alloc_wire_id,
@@ -13,8 +14,9 @@ use crate::linux_format::{
 use rune_dbus::{Connection, Error, MatchRule, SubscriptionId};
 use std::time::Duration;
 
-pub(super) const FDO_NAME: &str = "org.freedesktop.Notifications";
+pub(super) const FDO_NAME: &str = FDO_NOTIFICATIONS_IFACE;
 const FDO_PATH: &str = "/org/freedesktop/Notifications";
+const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 pub(super) const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const PORTAL_INTERFACE: &str = "org.freedesktop.portal.Notification";
@@ -30,6 +32,7 @@ pub(super) enum ActiveBackend {
     },
     Fdo {
         signals: SubscriptionId,
+        props_signals: Option<SubscriptionId>,
         owner: Option<String>,
         caps: Caps,
         shown: FdoShown,
@@ -53,10 +56,17 @@ impl ActiveBackend {
 }
 
 pub(super) fn clear_backend(conn: &Connection, active: &mut ActiveBackend) {
+    publish_interruptions(None);
     match std::mem::replace(active, ActiveBackend::None) {
         ActiveBackend::None => {}
-        ActiveBackend::Portal { signals, .. } | ActiveBackend::Fdo { signals, .. } => {
+        ActiveBackend::Portal { signals, .. } => {
             conn.unsubscribe(signals);
+        }
+        ActiveBackend::Fdo { signals, props_signals, .. } => {
+            conn.unsubscribe(signals);
+            if let Some(sub) = props_signals {
+                conn.unsubscribe(sub);
+            }
         }
     }
 }
@@ -95,7 +105,21 @@ fn connect_portal(conn: &Connection) -> rune_dbus::Result<(SubscriptionId, Optio
     Ok((signals, owner, version))
 }
 
-fn connect_fdo(conn: &Connection) -> rune_dbus::Result<(SubscriptionId, Option<String>, Caps)> {
+pub(super) fn query_fdo_inhibited(conn: &Connection) -> Option<bool> {
+    conn.get_property::<bool>(FDO_NAME, FDO_PATH, FDO_NAME, FDO_INHIBITED_PROP, PROBE_TIMEOUT)
+        .ok()
+        .and_then(from_linux_inhibited)
+}
+
+struct FdoConnection {
+    signals: SubscriptionId,
+    props_signals: Option<SubscriptionId>,
+    owner: Option<String>,
+    caps: Caps,
+    interruptions: Option<bool>,
+}
+
+fn connect_fdo(conn: &Connection) -> rune_dbus::Result<FdoConnection> {
     // One subscription for every signal, so `ActivationToken` stays ahead of its `ActionInvoked`;
     // only the server's, so no other peer on the bus can fake a click.
     let rule = MatchRule::signal()
@@ -118,7 +142,26 @@ fn connect_fdo(conn: &Connection) -> rune_dbus::Result<(SubscriptionId, Option<S
         }
     };
     let owner = query_name_owner(conn, FDO_NAME);
-    Ok((signals, owner, Caps::from_list(&caps)))
+    // Subscribe before reading `Inhibited` so a toggle during the RPC is never lost. If the
+    // subscription is refused (for example by a strict bus proxy), avoid caching a one-shot value
+    // that could never be updated.
+    let props_rule = MatchRule::signal()
+        .sender(FDO_NAME)
+        .path(FDO_PATH)
+        .interface(DBUS_PROPS_IFACE)
+        .member("PropertiesChanged")
+        .arg(0, FDO_NAME);
+    let (props_signals, interruptions) = match conn.subscribe(props_rule, PROBE_TIMEOUT) {
+        Ok(sub) => (Some(sub), query_fdo_inhibited(conn)),
+        Err(_) => (None, None),
+    };
+    Ok(FdoConnection {
+        signals,
+        props_signals,
+        owner,
+        caps: Caps::from_list(&caps),
+        interruptions,
+    })
 }
 
 pub(super) struct ProbeResult {
@@ -129,11 +172,20 @@ pub(super) struct ProbeResult {
 
 pub(super) fn probe_fdo(conn: &Connection) -> ProbeResult {
     match connect_fdo(conn) {
-        Ok((signals, owner, caps)) => ProbeResult {
-            active: ActiveBackend::Fdo { signals, owner, caps, shown: FdoShown::new() },
-            outcome: ProbeOutcome::Ready,
-            portal_denied: false,
-        },
+        Ok(fdo) => {
+            publish_interruptions(fdo.interruptions);
+            ProbeResult {
+                active: ActiveBackend::Fdo {
+                    signals: fdo.signals,
+                    props_signals: fdo.props_signals,
+                    owner: fdo.owner,
+                    caps: fdo.caps,
+                    shown: FdoShown::new(),
+                },
+                outcome: ProbeOutcome::Ready,
+                portal_denied: false,
+            }
+        }
         Err(Error::TimedOut) => ProbeResult {
             active: ActiveBackend::None,
             outcome: ProbeOutcome::Transient,

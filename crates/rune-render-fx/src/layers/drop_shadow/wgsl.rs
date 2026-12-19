@@ -5,6 +5,7 @@
 //!    shadows underneath the sharp layer texture with full clip/fade/hole/opacity/blend parity.
 
 /// Fullscreen-triangle alpha-only Gaussian blur shader targeting `wgpu::TextureFormat::R8Unorm`.
+#[cfg(not(target_arch = "wasm32"))]
 pub const ALPHA_BLUR_WGSL: &str = r#"
 struct DropShadowBlurUniforms {
     config: vec4<f32>,
@@ -116,12 +117,16 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(acc, 0.0, 0.0, 1.0);
 }
 "#;
+/// Fullscreen-triangle alpha-only Gaussian blur shader (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const ALPHA_BLUR_WGSL: &str = crate::fx_wgsl::DROP_SHADOW_ALPHA_BLUR;
 
 /// Composite quad shader body appended to `clip.wgsl` (`uber_wgsl::CLIP`).
 ///
 /// Shares group 0 (`Renderer::bind_layout`, bound via `Target::composite`) and vertex buffer 0
 /// (`Instance`, 128 bytes) with the uber shader; group 1 binds the dynamic-offset
 /// `DropShadowCompositeUniforms`, linear sampler, and up to 4 `R8Unorm` blurred alpha textures.
+#[cfg(not(target_arch = "wasm32"))]
 pub const COMPOSITE_WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -320,6 +325,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return out_c * mask_a;
 }
 "#;
+/// Drop-shadow composite quad shader body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const COMPOSITE_WGSL: &str = crate::fx_wgsl::DROP_SHADOW_COMPOSITE;
 
 /// Complete WGSL source (`clip.wgsl` + [`COMPOSITE_WGSL`]) compiled for drop-shadow composites.
 pub fn composite_source() -> String {

@@ -3,7 +3,9 @@ use std::rc::Rc;
 use super::pool::{
     self, MAX_CHILDREN_POOL_BYTES, MAX_EXACT_STR_BUF_LEN, MAX_LARGE_CHILDREN_POOL_BYTES,
 };
-use super::{Cursor, El, ElKey, Handlers, TextSpec, TextStr, TxHandler, col, row, text};
+use super::{
+    Cursor, El, ElKey, Handlers, OverlayTarget, TextSpec, TextStr, TxHandler, col, row, text,
+};
 use crate::cold::{Cold, SharedBox};
 use crate::runtime::NodeKey;
 use crate::tooling::test_alloc::{ReleaseCheck, allocs, watch_release};
@@ -697,4 +699,54 @@ fn batched_recycle_scratch_reuses_with_zero_allocs_and_drains_on_trim_and_rest()
     assert_eq!(pool::scratch_heap_bytes(), 0, "rest() must shrink TLS scratch to 0");
     assert_eq!(pool::pool_bytes(), 0);
     assert_eq!(pool::pool_gauge_bytes(), 0);
+}
+
+#[test]
+fn inherited_secure_child_and_portal_owned_text_are_zeroed_and_unpooled() {
+    const POPOVERS: OverlayTarget = OverlayTarget::new("secure-pool-test-popovers");
+    let make_secret_child = |s: &str| {
+        let child = text(String::from(s));
+        let spec = child.text.as_deref().unwrap();
+        assert!(!spec.redacted);
+        assert!(!spec.content.is_inline() && !spec.content.is_static() && !spec.content.is_shared());
+        let (ptr, len) = (spec.content.as_ptr(), spec.content.len());
+        (child, ptr, len)
+    };
+
+    // Direct child of a `.secure()` container dropped before flattening.
+    pool::clear_pool();
+    let (child, ptr, len) = make_secret_child("inherited-secret-child-payload-over-inline");
+    let tree = col().secure().child(child);
+    let (_, check) = watch_release(ptr, len, || drop(tree));
+    assert_eq!(check, ReleaseCheck::Zeroed, "inherited-secure owned text must be zeroed on drop");
+    assert_eq!(pool::exact_str_pool_len(), 0);
+    assert_eq!(pool::text_spec_pool_len(), 0);
+    assert_eq!(pool::children_pool_len(), 0);
+
+    // Nested child inside a secure subtree on the `> 4` batched recycle path.
+    pool::clear_pool();
+    let (child, ptr, len) = make_secret_child("inherited-secret-batched-payload-over-inline");
+    let tree = row()
+        .children((0..5).map(|_| row()))
+        .child(col().secure().child(row().child(child)));
+    let (_, check) = watch_release(ptr, len, || drop(tree));
+    assert_eq!(check, ReleaseCheck::Zeroed, "batched inherited-secure owned text must be zeroed");
+    assert_eq!(pool::exact_str_pool_len(), 0);
+    assert_eq!(pool::text_spec_pool_len(), 0);
+
+    // Portal content attached to a childless secure owner (hits the `<= 4` leaf fast path).
+    pool::clear_pool();
+    let (portal_child, ptr, len) = make_secret_child("inherited-secret-portal-payload-over-inline");
+    let tree = row().child(col().secure().portal(POPOVERS, portal_child));
+    let (_, check) = watch_release(ptr, len, || drop(tree));
+    assert_eq!(check, ReleaseCheck::Zeroed, "portal owned text under secure owner must be zeroed");
+    assert_eq!(pool::exact_str_pool_len(), 0);
+    assert_eq!(pool::text_spec_pool_len(), 0);
+
+    // Positive control: plain non-secure child owned text is parked in the TLS text pools.
+    pool::clear_pool();
+    drop(col().child(text(String::from("plain-non-secure-child-payload-over-inline"))));
+    assert_eq!(pool::exact_str_pool_len(), 1);
+    assert_eq!(pool::text_spec_pool_len(), 1);
+    pool::clear_pool();
 }

@@ -123,13 +123,12 @@ impl TextSystem {
             && !text.is_empty()
             && plain_single
             && no_inline_extras
-            && !pretty
             && spans.is_empty()
             && span_styles.is_empty()
             && style.size > 0.0
             && self.font_state.script_fallbacks.is_empty()
             && let Some(l) = self.try_layout_plain_ascii(
-                spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id,
+                spec, scale, max_width, align, pretty, keep, no_wrap_analysis, stamp_id,
                 allow_keyboard_route, byte_order, base, cache, shape_key, key, g,
             )
         {
@@ -318,8 +317,9 @@ impl TextSystem {
         let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
         let (mut weights, pre_bold) = if system {
             scratch.dirty |= crate::layout::shape_styles::DIRTY_CUTS;
+            let (fonts, sys_ids) = self.font_state.fonts_and_loaded_family_ids();
             predict_windows_weights_and_bold(
-                &self.font_state.fonts, &self.font_state.font_files, text, spans, &weight_map,
+                fonts, sys_ids, text, spans, &weight_map,
                 &scratch.resolved_styles.families, &scratch.resolved_styles.scripts,
                 &scratch.routed, &pua_routed, style, sans, mono, &mut scratch.cuts,
             )

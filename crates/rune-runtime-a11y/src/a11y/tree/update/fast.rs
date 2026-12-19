@@ -1,10 +1,8 @@
-//! Fast-path accessibility update classification (`O(1)` `focus_only`, `O(root children)`
-//! `announce_only`, `scrolled_only`) and pre-build `BoundsMode::DeferInMotion` slot suppression.
+//! Fast-path accessibility update classification (`O(1)` `focus_only`, `announce_only`,
+//! `scrolled_only`) and lock-free pre-build `BoundsMode::DeferInMotion` slot suppression.
 
-use rune_a11y::{
-    A11yTree as CanonicalTree, Affine, DetachMode, Live, Node as AkNode, NodeId as AkId,
-    Rect as AkRect, Role, UpdateKind,
-};
+use rune_a11y::{Affine, UpdateKind};
+use rune_runtime::a11y::batch::{A11yCommitBatch, PreparedBatch, is_collapsed_bounds};
 
 use super::super::super::semantic::SemanticRevision;
 use super::super::super::{roles, text};
@@ -12,13 +10,11 @@ use super::super::cache::{A11yWalkOutcome, WalkCache};
 use super::super::stamp::Stamp;
 use super::super::{
     A11yTree, ANNOUNCER, Changes, ROOT, Slot, TOOLTIP, WalkView, element_id, focus_now,
-    is_transform_container, lines_box_id, link_id, mix, rect, split_id, walk,
+    is_transform_container, link_id, mix, rect, round, walk,
 };
 #[cfg(any(test, feature = "test-helpers"))]
 use super::super::cache::A11yWalkStats;
-#[cfg(any(test, feature = "test-helpers"))]
-use super::super::{CHECK_SENT, accessibility_tree, is_top_sent_id};
-use super::{BoundsMode, TreeCommitTarget};
+use super::BoundsMode;
 use crate::a11y_ext::{SemanticHostA11yExt, SemanticViewA11yExt};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
@@ -28,14 +24,14 @@ thread_local! {
     static LAST_ANNOUNCE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Number of changed slots skipped before `walk::build_with_reuse` on the last committed update.
+/// Number of changed slots skipped before `walk::build_with_deferred` on the last committed update.
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn last_prebuild_deferred() -> usize {
     LAST_PREBUILD_DEFERRED.get()
 }
 
-/// Whether the last committed update took the `O(root children)` `announce_only` fast path.
+/// Whether the last committed update took the `announce_only` fast path.
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn last_announce_only() -> bool {
@@ -63,7 +59,8 @@ pub(super) enum FastOutcome {
     FullOrIncremental,
 }
 
-/// Classifies a turn against `tree`'s last published stamp and geometry generations.
+/// Classifies a turn against `tree`'s last published stamp and geometry generations without
+/// locking `SharedA11yTree`.
 pub(super) fn classify(
     view: SemanticView<'_>,
     tree: &A11yTree,
@@ -174,10 +171,8 @@ pub(super) fn classify(
         };
         if (allow_anim || !prev.animating)
             && expected == *stamp
-            && {
-                let shared = tree.shared.read();
-                shared.contains_node(ROOT) && shared.contains_node(ANNOUNCER)
-            }
+            && tree.contains_sent(ROOT)
+            && tree.contains_sent(ANNOUNCER)
         {
             let deferred_geom = defer_mode
                 && (tree.drawn_gen == 0 || tree.drawn_gen != drawn_gen || !live_geom_clean);
@@ -188,154 +183,125 @@ pub(super) fn classify(
     FastOutcome::FullOrIncremental
 }
 
-/// Applies an `O(1)` focus-only update, keeping `tree.drawn_gen = 0` and preserving the prior
-/// `live_layout` stamp when geometry was deferred under `BoundsMode::DeferInMotion`.
-pub(super) fn apply_focus_only(
+/// Extracts an `O(1)` focus-only [`PreparedBatch`], keeping `tree.drawn_gen = 0` and preserving
+/// the prior `live_layout` stamp when geometry was deferred under `BoundsMode::DeferInMotion`.
+pub(super) fn prepare_focus_only(
     host: &mut SemanticHost<'_>,
     stamp: Stamp,
     prev_live_layout: u64,
     deferred_geom: bool,
-    target: &mut dyn TreeCommitTarget,
     on_revision: &mut dyn FnMut(SemanticRevision),
-) -> Option<(AkId, bool, UpdateKind, SemanticRevision)> {
+) -> Option<PreparedBatch> {
     let (focus, focused_idx, drawn_gen) = {
         let view = host.view();
         (focus_now(view), view.focused_index(), view.drawn_gen())
     };
     let revision = host.next_semantic_revision();
-    on_revision(revision);
-    let mut shared = host.a11y()?.shared.clone();
-    target.commit_delta(&mut shared, &mut |a11y_tree, handler| {
-        a11y_tree.apply_focus_only(focus, handler);
-    });
-    let tree = host.a11y_mut()?;
-    tree.shared = shared;
-    tree.cache.note_focus_only(focused_idx);
-    tree.stamp = Some(if deferred_geom {
-        Stamp {
-            live_layout: prev_live_layout,
-            ..stamp
+    let shared = {
+        let tree = host.a11y_mut()?;
+        tree.cache.note_focus_only(focused_idx);
+        tree.stamp = Some(if deferred_geom {
+            Stamp {
+                live_layout: prev_live_layout,
+                ..stamp
+            }
+        } else {
+            stamp
+        });
+        tree.drawn_gen = if deferred_geom { 0 } else { drawn_gen };
+        tree.changes = Changes::default();
+        tree.revision = revision;
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            tree.last_stats = A11yWalkStats {
+                focus_only: true,
+                ..Default::default()
+            };
         }
-    } else {
-        stamp
-    });
-    tree.drawn_gen = if deferred_geom { 0 } else { drawn_gen };
-    tree.changes = Changes::default();
-    tree.revision = revision;
-    #[cfg(any(test, feature = "test-helpers"))]
-    {
-        tree.last_stats = A11yWalkStats {
-            focus_only: true,
-            ..Default::default()
-        };
-    }
-    Some((focus, false, UpdateKind::FocusOnly, revision))
+        tree.shared.clone()
+    };
+    on_revision(revision);
+    Some(PreparedBatch {
+        batch: A11yCommitBatch::FocusOnly { focus },
+        revision,
+        focus,
+        full: false,
+        kind: UpdateKind::FocusOnly,
+        shared,
+        drawn_gen,
+        had_defer_candidates: false,
+        suppressed_bounds: deferred_geom,
+        check_shrink: false,
+    })
 }
 
-/// Applies an `O(root children)` announcement-only update touching only `ROOT`'s stored print and
-/// `ANNOUNCER`'s node entry, keeping `tree.drawn_gen = 0` when geometry was deferred.
-pub(super) fn apply_announce_only(
+/// Extracts an `O(1)` announcement-only [`PreparedBatch`] updating only `ANNOUNCER`, keeping
+/// `tree.drawn_gen = 0` when geometry was deferred under `BoundsMode::DeferInMotion`.
+pub(super) fn prepare_announce_only(
     host: &mut SemanticHost<'_>,
     stamp: Stamp,
     deferred_geom: bool,
-    target: &mut dyn TreeCommitTarget,
     on_revision: &mut dyn FnMut(SemanticRevision),
-    mut out_delta: Option<&mut Vec<(AkId, AkNode)>>,
-) -> Option<(AkId, bool, UpdateKind, SemanticRevision)> {
-    let (focus, drawn_gen, ann_node, next_root_print, mut shared, pass) = {
+) -> Option<PreparedBatch> {
+    let (focus, drawn_gen, ann_print, announcer) = {
         let view = host.view();
-        let tree = view.a11y()?;
-        let shared_guard = tree.shared.read();
-        let old_root = shared_guard.entry(ROOT)?;
-        let kid_print = old_root
-            .node
-            .children()
-            .iter()
-            .copied()
-            .filter(|&id| id != TOOLTIP && id != ANNOUNCER)
-            .fold(0u64, |h, id| mix(h, id.0));
-        let next_root_print = mix(
-            mix(walk::root_print(view), kid_print),
-            old_root.node.size_of_set().map_or(0, |n| n as u64 + 1),
-        );
-        let mut ann_node = AkNode::new(Role::Status);
-        let (words, how) = view.announcement().words().unwrap_or_default();
-        if !words.is_empty() {
-            ann_node.set_label(words);
-        }
-        ann_node.set_live(if how == crate::LiveRegion::Assertive {
-            Live::Assertive
-        } else {
-            Live::Polite
-        });
-        ann_node.set_bounds(AkRect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 1.0,
-            y1: 1.0,
-        });
-        drop(shared_guard);
         (
             focus_now(view),
             view.drawn_gen(),
-            ann_node,
-            next_root_print,
-            tree.shared.clone(),
-            tree.pass,
+            walk::root_print(view),
+            walk::build_announcer_node(view, false),
         )
     };
     host.announcement_mut().mark_delivered();
     if host.view().announcement().has_queued() {
         host.schedule_immediate_wake();
     }
-    if let Some(out) = out_delta.as_deref_mut() {
-        out.push((ANNOUNCER, ann_node.clone()));
-    }
     let revision = host.next_semantic_revision();
+    let (shared, pass) = {
+        let tree = host.a11y_mut()?;
+        tree.pass = tree.pass.wrapping_add(1);
+        let pass = tree.pass;
+        tree.sent_prints.insert(ANNOUNCER, ann_print);
+        tree.stamp = Some(stamp);
+        tree.drawn_gen = if deferred_geom { 0 } else { drawn_gen };
+        tree.changes = Changes::default();
+        tree.revision = revision;
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            tree.last_stats = A11yWalkStats::default();
+            LAST_ANNOUNCE_ONLY.set(true);
+        }
+        (tree.shared.clone(), pass)
+    };
     on_revision(revision);
-    let mut pending_ann = Some(ann_node);
-    let (mut structure, mut moved) = (false, false);
-    target.commit_delta(&mut shared, &mut |a11y_tree, handler| {
-        let Some(ann) = pending_ann.take() else {
-            return;
-        };
-        a11y_tree.transact(
-            UpdateKind::Incremental,
-            DetachMode::Explicit,
+    Some(PreparedBatch {
+        batch: A11yCommitBatch::AnnounceOnly {
             focus,
-            |tx| {
-                tx.set_print(ROOT, next_root_print);
-                let outcome = tx.upsert(ANNOUNCER, ann, next_root_print, pass, false);
-                structure = outcome.structure_changed;
-                moved = outcome.moved;
-            },
-            handler,
-        );
-    });
-    let tree = host.a11y_mut()?;
-    tree.shared = shared;
-    tree.stamp = Some(stamp);
-    tree.drawn_gen = if deferred_geom { 0 } else { drawn_gen };
-    tree.changes = Changes { structure, moved };
-    tree.revision = revision;
-    #[cfg(any(test, feature = "test-helpers"))]
-    {
-        tree.last_stats = A11yWalkStats::default();
-        LAST_ANNOUNCE_ONLY.set(true);
-    }
-    Some((focus, false, UpdateKind::Incremental, revision))
+            pass,
+            print: ann_print,
+            announcer,
+        },
+        revision,
+        focus,
+        full: false,
+        kind: UpdateKind::Incremental,
+        shared,
+        drawn_gen,
+        had_defer_candidates: false,
+        suppressed_bounds: deferred_geom,
+        check_shrink: false,
+    })
 }
 
-/// Clears `changed[k]` for slots proven strictly bounds/transform-only before
-/// `walk::build_with_reuse` runs so zero `AkNode`s or `TextRun`s are allocated for sliding
-/// subtrees during mid-motion urgent flushes. Returns `true` if any slot was suppressed.
+/// Clears `changed[k]` for slots proven strictly bounds/transform-only against the UI-thread
+/// `sent_slot_meta` mirror before `walk::build_with_deferred` runs so zero `AkNode`s or
+/// `TextRun`s are allocated for sliding subtrees during mid-motion urgent flushes.
 pub(super) fn suppress_bounds_only_slots(
     view: SemanticView<'_>,
     tree: &A11yTree,
     cache: &WalkCache,
     outcome: &A11yWalkOutcome,
     found: WalkView<'_>,
-    shared: &CanonicalTree,
     changed: &mut [bool],
 ) -> bool {
     let mut elem_kids: Vec<(u64, u32)> = Vec::new();
@@ -355,16 +321,7 @@ pub(super) fn suppress_bounds_only_slots(
             }
         }
         let expected_kids = elem_kids.get(k).copied().unwrap_or((0, 0));
-        if can_skip_slot_prebuild(
-            view,
-            tree,
-            cache,
-            outcome,
-            found,
-            shared,
-            s,
-            expected_kids,
-        ) {
+        if can_skip_slot_prebuild(view, tree, cache, outcome, found, s, expected_kids) {
             changed[k] = false;
             any_suppressed = true;
             #[cfg(any(test, feature = "test-helpers"))]
@@ -378,14 +335,12 @@ pub(super) fn suppress_bounds_only_slots(
     any_suppressed
 }
 
-#[allow(clippy::too_many_arguments)]
 fn can_skip_slot_prebuild(
     view: SemanticView<'_>,
     tree: &A11yTree,
     cache: &WalkCache,
     outcome: &A11yWalkOutcome,
     found: WalkView<'_>,
-    shared: &CanonicalTree,
     s: &Slot,
     expected_elem_kids: (u64, u32),
 ) -> bool {
@@ -398,14 +353,14 @@ fn can_skip_slot_prebuild(
     if s.walk.clip.is_some() || !cache.is_bounds_only_element(view, i, outcome) {
         return false;
     }
-    let Some(old) = shared.entry(s.id) else {
+    let Some(old) = tree.sent_slot_meta.get(&s.id.0) else {
         return false;
     };
-    if old.node.role() != s.role || tree.live_sigs.get(&s.id.0).copied() != s.live_sig {
+    if old.role != s.role || tree.live_sigs.get(&s.id.0).copied() != s.live_sig {
         return false;
     }
     if let Some((sz, _)) = s.set_size
-        && old.node.size_of_set() != Some(sz)
+        && old.size_of_set != Some(sz)
     {
         return false;
     }
@@ -416,23 +371,11 @@ fn can_skip_slot_prebuild(
     if n.scroll.is_some() || text::uses_long_field(view, i) {
         return false;
     }
-    let lbox = lines_box_id(n.id);
-    let mut old_kids_print = 0u64;
-    let mut old_kids_count = 0u32;
-    for &c in old.node.children() {
-        if c == lbox {
-            return false;
-        }
-        if split_id(c).1 == 0 {
-            old_kids_print = mix(old_kids_print, c.0);
-            old_kids_count += 1;
-        }
-    }
-    if (old_kids_print, old_kids_count) != expected_elem_kids {
+    if old.has_lbox || (old.elem_kids_print, old.elem_kids_count) != expected_elem_kids {
         return false;
     }
     let d = view.drawn()[i];
-    let (new_shift, new_transform) = if is_transform_container(view, i, s.role, &s.walk) {
+    let (mut new_shift, mut new_transform) = if is_transform_container(view, i, s.role, &s.walk) {
         let ox = f64::from(d[0]) + s.walk.shift[0];
         let oy = f64::from(d[1]) + s.walk.shift[1];
         let tf = (ox != 0.0 || oy != 0.0).then(|| Affine::translate((ox, oy)));
@@ -440,13 +383,20 @@ fn can_skip_slot_prebuild(
     } else {
         (s.walk.shift, None)
     };
+    if s.text_sub_print != 0 && text::line_cache::text_uses_local_origin(view, i, &s.walk, false) {
+        let bx = round(f64::from(d[0]) + s.walk.shift[0]);
+        let by = round(f64::from(d[1]) + s.walk.shift[1]);
+        if bx != 0.0 || by != 0.0 {
+            new_transform = Some(Affine::translate((bx, by)));
+        }
+        new_shift = [-f64::from(d[0]), -f64::from(d[1])];
+    }
     let omit_bounds = n.a11y.more.as_deref().is_some_and(|m| m.proxy.omit_bounds);
     let new_bounds = (!omit_bounds).then(|| rect(d, new_shift));
-    if old.node.bounds() == new_bounds && old.node.transform().copied() == new_transform {
+    if old.bounds == new_bounds && old.transform == new_transform {
         return false;
     }
-    let collapsed = |r: Option<AkRect>| r.is_some_and(|r| r.x1 <= r.x0 || r.y1 <= r.y0);
-    if collapsed(old.node.bounds()) || collapsed(new_bounds) {
+    if is_collapsed_bounds(old.bounds) || is_collapsed_bounds(new_bounds) {
         return false;
     }
     let prev_sub = tree.sub_prints.get(&s.id.0).copied();
@@ -457,40 +407,14 @@ fn can_skip_slot_prebuild(
     }
 }
 
-/// Whether `b` differs from `old_node` strictly in bounds and/or transform while all semantic
-/// attributes, children, role, live-region signature, and sub-nodes remain identical.
-pub(super) fn is_bounds_only_update(
-    old_node: &AkNode,
-    old_live_sig: Option<u64>,
-    b: &walk::BuiltNode,
-) -> bool {
-    if b.id == ROOT || b.id == ANNOUNCER || b.id == TOOLTIP {
-        return false;
-    }
-    if old_node.role() != b.node.role()
-        || old_node.children() != b.node.children()
-        || (old_node.bounds() == b.node.bounds() && old_node.transform() == b.node.transform())
-    {
-        return false;
-    }
-    let collapsed = |r: Option<AkRect>| r.is_some_and(|r| r.x1 <= r.x0 || r.y1 <= r.y0);
-    if collapsed(old_node.bounds()) || collapsed(b.node.bounds()) {
-        return false;
-    }
-    if old_live_sig != b.live_sig || !(b.reused_subs || b.text_sub_print == 0) {
-        return false;
-    }
-    old_node.eq_ignoring_geometry(&b.node)
-}
-
-/// Computes per-node post-build deferral flags for any changed slot not already skipped before
-/// `walk::build_with_reuse` (for example scroll viewports or `El::a11y_clip` subtrees).
-pub(super) fn build_defer_ok(
+/// Computes lock-free post-build `defer_if_bounds_only` candidate flags for changed slots not
+/// already skipped pre-build (for example scroll viewports, `El::a11y_clip` subtrees, or slots
+/// evicted from `sent_slot_meta`).
+pub(super) fn build_defer_candidates(
     view: SemanticView<'_>,
     tree: &A11yTree,
     cache: &WalkCache,
     outcome: &A11yWalkOutcome,
-    shared: &CanonicalTree,
     built: &[walk::BuiltNode],
     defer_bounds: bool,
 ) -> Vec<bool> {
@@ -500,61 +424,23 @@ pub(super) fn build_defer_ok(
     built
         .iter()
         .map(|b| {
-            let Some(i) = b.element else { return false };
-            if !cache.is_bounds_only_element(view, i, outcome) {
+            if b.id == ROOT
+                || b.id == ANNOUNCER
+                || b.id == TOOLTIP
+                || is_collapsed_bounds(b.node.bounds())
+            {
                 return false;
             }
-            let Some(old) = shared.entry(b.id) else {
+            let Some(i) = b.element else { return false };
+            if !tree.sent_prints.contains_key(&b.id)
+                || !cache.is_bounds_only_element(view, i, outcome)
+            {
                 return false;
-            };
-            is_bounds_only_update(&old.node, tree.live_sigs.get(&b.id.0).copied(), b)
+            }
+            let old_live_sig = tree.live_sigs.get(&b.id.0).copied();
+            old_live_sig == b.live_sig
+                && (b.reused_subs
+                    || (b.text_sub_print == 0 && !tree.sub_prints.contains_key(&b.id.0)))
         })
         .collect()
-}
-
-/// Tests: the single canonical shared `A11yTree` matches a full rebuild via exact `Node == Node`.
-#[cfg(any(test, feature = "test-helpers"))]
-pub(super) fn check_sent(view: SemanticView<'_>, suppressed_bounds: bool) {
-    if !CHECK_SENT.get() {
-        return;
-    }
-    let Some(tree) = view.a11y() else { return };
-    let shared = tree.shared.read();
-    assert_eq!(
-        shared.tracked_node_heap_bytes(),
-        shared.exact_node_heap_bytes(),
-        "incremental A11yTree node_heap_bytes diverged"
-    );
-    assert_eq!(
-        tree.top_count,
-        shared.count_nodes_matching(is_top_sent_id),
-        "incremental top_count diverged"
-    );
-    assert_eq!(
-        tree.scroll_rels_heap_bytes,
-        tree.scroll_rels
-            .values()
-            .map(crate::a11y::key_index::ResolvedRels::heap_bytes)
-            .sum::<usize>(),
-        "incremental scroll_rels_heap_bytes diverged"
-    );
-    assert!(
-        tree.cache.spoken_bytes_exact(),
-        "incremental SpokenCache string_bytes diverged"
-    );
-    let whole = accessibility_tree(view);
-    assert_eq!(
-        whole.nodes.len(),
-        shared.node_count(),
-        "the canonical shared tree has the whole tree's nodes"
-    );
-    for (id, node) in &whole.nodes {
-        let live = shared.entry(*id).map(|e| &e.node);
-        assert!(
-            live.is_some_and(|l| {
-                l == node || (suppressed_bounds && l.eq_ignoring_geometry(node))
-            }),
-            "node {id:?} changed without its fingerprint"
-        );
-    }
 }

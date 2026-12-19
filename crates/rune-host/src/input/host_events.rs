@@ -475,6 +475,10 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 #[doc(hidden)] pub fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    let screen_reader = crate::a11y_host::system_screen_reader_active();
+    rt.set_system_screen_reader(screen_reader);
+    #[cfg(all(feature = "accessibility", target_os = "windows"))]
+    rt.set_a11y_expand_static_text_runs(screen_reader);
     rt.set_system_caret_blink(crate::platform::caret_blink::current());
     rt.set_system_double_click_interval(crate::platform::preferences::double_click_interval());
     let contrast = crate::platform::preferences::contrast();

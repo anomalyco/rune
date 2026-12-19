@@ -119,6 +119,7 @@ impl OverlayCore {
             backoff: Default::default(),
             hidden_pace: Default::default(),
             app_woken: None,
+            a11y_woken: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: None,
             #[cfg(target_os = "windows")]

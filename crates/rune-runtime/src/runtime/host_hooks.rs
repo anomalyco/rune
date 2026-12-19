@@ -612,6 +612,7 @@ impl Drop for ScrollBarsScope {
 #[doc(hidden)]
 pub struct ProfileScope {
     token: u8,
+    _watchdog: crate::runtime::watchdog::PhaseGuard,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -1033,9 +1034,11 @@ pub fn read_surface_stats(shared: &Mutex<crate::SurfaceStats>) -> crate::Surface
 #[inline(always)]
 #[doc(hidden)]
 pub fn frame_profile_scope(phase: Phase) -> ProfileScope {
+    let _watchdog = crate::runtime::watchdog::enter_profile_phase(phase);
     let token = (window().frame_profile_enter)(phase);
     ProfileScope {
         token,
+        _watchdog,
         _not_send: PhantomData,
     }
 }

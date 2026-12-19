@@ -954,6 +954,8 @@ pub mod commit {
         pub use rune_runtime::runtime::commit::retained::*;
         #[allow(unused_imports)]
         use std::rc::Rc;
+        #[path = "commit/retained/coalesce_tests.rs"]
+        mod coalesce_tests;
         #[path = "commit/retained/latch_tests.rs"]
         mod latch_tests;
         #[path = "commit/retained/scroll_splice_tests.rs"]
@@ -2689,6 +2691,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::build::subtree::*;
             #[path = "paint/build/subtree_color_filter_tests.rs"]
             mod color_filter_tests;
+            #[path = "paint/build/subtree_options_tests.rs"]
+            mod options_tests;
             #[path = "paint/build/subtree_tests.rs"]
             mod tests;
         }
@@ -2907,6 +2911,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::keep::scan::*;
             #[path = "paint/keep_scan_tests.rs"]
             mod tests;
+            #[path = "paint/keep_scan_clean_spans_tests.rs"]
+            mod clean_spans_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod upload_prefix {
@@ -2929,6 +2935,8 @@ pub mod paint {
                     pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::certify::*;
                     #[path = "paint/build/upload_prefix/certify_tests.rs"]
                     mod tests;
+                    #[path = "paint/build/upload_prefix/certify_retained_tests.rs"]
+                    mod retained_tests;
                 }
             }
         }

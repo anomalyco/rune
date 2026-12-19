@@ -572,6 +572,7 @@ impl PresentBridge {
             PoseFastPathEffect::DrawPose(plan) => {
                 // GPU-only pose draws advance on-screen pixels without updating CPU `instances`.
                 self.saved_composited_valid = false;
+                self.pose_baseline_diverged = true;
                 self.saved_composited_lens = None;
                 self.pose_burst_needs_hover_refresh = true;
                 if self.contents[0].scroll_chrome.is_some() {
@@ -653,6 +654,7 @@ impl PresentBridge {
             PoseFastPathEffect::None => {
                 self.pose_arm_yield = PoseArmYield::Healthy;
                 self.saved_composited_valid = false;
+                self.pose_baseline_diverged = true;
                 self.saved_composited_lens = None;
                 self.last_composited_frame_id = Some(encoded_frame_id);
             }
@@ -678,6 +680,7 @@ impl PresentBridge {
         reason: PoseRejectReason,
     ) {
         self.saved_composited_valid = false;
+        self.pose_baseline_diverged = true;
         self.saved_composited_lens = None;
         let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(

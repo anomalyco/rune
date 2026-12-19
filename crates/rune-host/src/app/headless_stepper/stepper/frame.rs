@@ -187,6 +187,7 @@ impl<S: 'static> HeadlessStepper<S> {
         }
         let update_ms = sanitize_ms(frame_start.elapsed().as_secs_f64() * 1000.0);
 
+        crate::frame::encoded::begin_sampled_surfaces(&self.inner.reports, &mut self.inner.renderer);
         let upload_ms = upload_gpu_resources_core(
             &mut self.inner.renderer,
             &self.inner.gpu,
@@ -335,6 +336,7 @@ impl<S: 'static> HeadlessStepper<S> {
                 time_s,
                 encode_start,
                 upload_ms,
+                merge_sampled_surfaces: !record,
             },
         ) {
             Ok(out) => out,

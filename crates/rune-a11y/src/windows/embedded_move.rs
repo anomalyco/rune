@@ -510,8 +510,7 @@ impl PlatformRange {
                 return Err(element_not_enabled());
             }
             let (target_node, target_tree, data) = f(&tree, root_node, &start, &end)?;
-            drop(tree);
-            context.do_action(ActionRequest {
+            context.submit_action(tree, ActionRequest {
                 action,
                 target_tree,
                 target_node,

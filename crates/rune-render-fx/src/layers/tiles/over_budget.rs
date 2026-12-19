@@ -4,7 +4,8 @@
 use super::super::fx_ext::LayersFxExt as _;
 use super::super::{LayersFxSlotExt as _, MAX_RETAINED_TARGETS};
 use super::super::plan::{Layer, Planned, bucket_of, rect_of};
-use super::gpu::{has_scroll_fade_blur_ancestor, layer_is_plain_tileable};
+use super::gpu::has_scroll_fade_blur_ancestor;
+use super::resize::{layer_can_inline_on_resize, layer_is_plain_tileable};
 use super::{
     RetainedTileInfo, TileAdmission, TileGrid, TileKey, TiledCandidate, TiledFramePlan,
     evaluate_tile_admission, scope_is_tileable,
@@ -31,7 +32,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
     /// oversized and over-budget). Zero allocations on the common path when cumulative `<= max_dim`
     /// cache demand stays within `cache_budget` and no elided scope has resident tiles.
     fn plan_over_budget_tiled_layers(
-        &self,
+        &mut self,
         out: &mut TiledFramePlan,
         isolate: bool,
         max_dim: u32,
@@ -43,13 +44,22 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
         let Some(tile_size) = TileGrid::effective_tile_size(max_dim) else {
             return 0;
         };
-        let Some(fx) = self.layers.fx.layers_ref() else {
+        if self.layers.fx.layers_ref().is_none() {
             return 0;
-        };
+        }
         let oversized_targets = if out.accepted.is_empty() {
             0
         } else {
             self.count_accepted_tile_targets(&out.accepted)
+        };
+        let budget = self.layers.cache_budget;
+        let effects = &self.effects;
+        #[cfg(feature = "media")]
+        let surfaces = self.surfaces.as_deref();
+        #[cfg(not(feature = "media"))]
+        let surfaces = None;
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return 0;
         };
         let reserved_oversized = if oversized_targets == 0 {
             0
@@ -68,7 +78,6 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                 .count();
             oversized_targets.min(MAX_RETAINED_TARGETS.saturating_sub(mono_hits))
         };
-        let budget = self.layers.cache_budget;
         let has_retained_tiles = !fx.tiled.retained.is_empty();
 
         // Fast zero-allocation precheck: skip full planning when every `<= max_dim` cached layer
@@ -245,17 +254,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
             }
             let grid = if layer_is_plain_tileable(l)
                 && !has_scroll_fade_blur_ancestor(l.parent, &fx.plan)
-                && scope_is_tileable(
-                    index,
-                    &fx.plan,
-                    &self.effects,
-                    {
-                        #[cfg(feature = "media")]
-                        { self.surfaces.as_deref() }
-                        #[cfg(not(feature = "media"))]
-                        { None }
-                    },
-                ) {
+                && scope_is_tileable(index, &fx.plan, effects, surfaces) {
                 TileGrid::compute(l.edges, l.vis, tile_size)
             } else {
                 None
@@ -266,6 +265,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                 }
                 continue;
             };
+            let allow_inline = has_contents && layer_can_inline_on_resize(l, &fx.plan);
             match evaluate_tile_admission(
                 node,
                 sig,
@@ -276,6 +276,13 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                 rem_bytes,
                 rem_targets,
             ) {
+                TileAdmission::Admit { .. }
+                    if fx.tiled.resize.should_inline(node, grid.layer_size, allow_inline) =>
+                {
+                    if retained_info.iter().any(|r| r.key.node == node) {
+                        out.rejected_nodes.push(node);
+                    }
+                }
                 TileAdmission::Admit {
                     bytes,
                     target_count,
@@ -309,7 +316,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersTilesOverBudgetFxExt {
-    fn plan_over_budget_tiled_layers(&self, p0: &mut TiledFramePlan, p1: bool, p2: u32, p3: u64) -> usize;
+    fn plan_over_budget_tiled_layers(&mut self, p0: &mut TiledFramePlan, p1: bool, p2: u32, p3: u64) -> usize;
 }
 
 impl LayersTilesOverBudgetPrivFxExt for crate::Renderer {

@@ -52,7 +52,7 @@ use crate::time::Instant;
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub budget_commit_start: fn() -> Option<(Instant, bool)>,
     #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)] pub budget_commit_end: fn((Instant, bool), u16),
+    #[doc(hidden)] pub budget_commit_end: fn((Instant, bool), u16, Option<&str>),
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub process_age: fn() -> Option<Duration>,
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -161,16 +161,16 @@ impl BudgetCommit {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn end(self, why: u16) {
+    #[doc(hidden)] pub fn end(self, why: u16, window: Option<&str>) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(state) = self.state
             && let Some(hooks) = get()
         {
-            (hooks.budget_commit_end)(state, why);
+            (hooks.budget_commit_end)(state, why, window);
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = why;
+            let _ = (why, window);
         }
     }
 }

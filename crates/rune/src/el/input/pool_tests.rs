@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
+use std::mem::size_of;
 use crate::el::InputSpec;
 use crate::tooling::test_alloc::{ReleaseCheck, allocs, peak_delta, watch_release};
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, memo, text, text_input};
@@ -358,7 +359,7 @@ fn large_docs_ping_pong_steady_typing_pastes_and_undo_bursts_with_zero_misses() 
         assert_eq!(InputSpec::pool_len(), 1);
         assert_eq!(
             InputSpec::pool_leased_bytes(),
-            std::mem::size_of::<InputSpec>() + cap_a,
+            size_of::<InputSpec>() + size_of::<TextEdit>() + 2 * size_of::<usize>() + cap_a,
             "size={size}: pool lease must account for parked buffer capacity",
         );
 
@@ -535,7 +536,7 @@ fn two_tier_pool_isolates_large_slot_replaces_single_large_and_bypasses_over_64_
     assert_eq!(InputSpec::pool_len(), 1, "at most 1 large slot may remain pooled");
     assert_eq!(
         InputSpec::pool_leased_bytes(),
-        std::mem::size_of::<InputSpec>() + cap_b0,
+        size_of::<InputSpec>() + size_of::<TextEdit>() + 2 * size_of::<usize>() + cap_b0,
         "leased bytes must reflect only the single surviving large slot",
     );
 
@@ -937,7 +938,7 @@ fn acquire_snapshot_and_into_text_input_reuse_pool_with_zero_misses_and_evict_se
         assert_eq!(InputSpec::pool_len(), 1);
         assert_eq!(
             InputSpec::pool_leased_bytes(),
-            std::mem::size_of::<InputSpec>() + cap_a,
+            size_of::<InputSpec>() + size_of::<TextEdit>() + 2 * size_of::<usize>() + cap_a,
         );
 
         // Steady Key::Text, Ime::Commit, paste, and Cmd+Z undo ping-pong with zero pool misses.

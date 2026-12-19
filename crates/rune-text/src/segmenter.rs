@@ -1,5 +1,6 @@
 //! Platform word segmentation for complex-script dictionaries and double-click / accessibility
-//! word boundaries: `icu.dll` on Windows, `libicucore.A.dylib` on macOS and iOS, `libicu.so` on
+//! word boundaries: `icu.dll` on Windows, public `CoreFoundation` `CFStringTokenizer` on macOS
+//! and iOS (or `libicucore.A.dylib` with `apple-private-apis`), `libicu.so` on
 //! Android, `libicuuc.so` on Linux/BSD, `Intl.Segmenter` on web, and `rune-unicode`'s pure UAX #29
 //! rule-based fallback everywhere else (or when system ICU is unavailable).
 
@@ -28,7 +29,8 @@ pub fn install() {
     win32::install();
 }
 
-/// Installs Apple's system ICU (`libicucore.A.dylib`, macOS and iOS) dictionary segmentation.
+/// Installs Apple's dictionary segmentation (`CFStringTokenizer` by default; `libicucore` with
+/// `apple-private-apis`).
 #[cfg(target_vendor = "apple")]
 #[doc(hidden)]
 pub fn install() {
@@ -135,6 +137,34 @@ pub(crate) fn utf16_to_utf8_offsets(text: &str, units: &[usize]) -> Vec<usize> {
         unit += c.len_utf16();
     }
     out
+}
+
+/// Records the UTF-16 code-unit boundary offsets contributed by one `CFStringTokenizer` token
+/// range `(location, length)` into `units`, keeping offsets strictly ascending and clamped to
+/// `max_unit`. Invalid (`location < 0`, e.g. `kCFNotFound`), empty (`length <= 0`), or
+/// non-advancing ranges are ignored; gaps between `*last` and `location` emit `location` first so
+/// skipped spans stay separated.
+#[cfg(any(test, all(target_vendor = "apple", not(feature = "apple-private-apis"))))]
+pub(crate) fn push_cf_token_boundaries(
+    location: isize,
+    length: isize,
+    max_unit: usize,
+    last: &mut usize,
+    units: &mut Vec<usize>,
+) {
+    if location < 0 || length <= 0 {
+        return;
+    }
+    let start = (location as usize).min(max_unit);
+    if start > *last {
+        units.push(start);
+        *last = start;
+    }
+    let end = start.saturating_add(length as usize).min(max_unit);
+    if end > *last {
+        units.push(end);
+        *last = end;
+    }
 }
 
 /// Whether byte offset `b` is a valid strictly interior dictionary break in `text` under UAX #14

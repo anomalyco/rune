@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::Occluder;
 
-use super::cutout::{ClipCutout, clip_cutouts_from_draw};
+use super::cutout::{ClipCutout, clip_cutouts_from_draw, rounded_clip_from_draw};
 use super::{NativeViewId, NativeViewInner, NativeViewPlacement};
 
 /// One visible [`El::native_view`](crate::El::native_view) element as built this frame, in paint
@@ -67,6 +67,7 @@ pub type NativeViewDraw = rune_el::runtime_pods::native_view::NativeViewDraw<Occ
     #[cfg_attr(not(any(target_os = "ios", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub ignores_invert_colors: bool,
     #[doc(hidden)] pub cutouts: Vec<ClipCutout>,
+    #[doc(hidden)] pub rounded_clip: Option<ClipCutout>,
 }
 
 impl AppliedState {
@@ -76,6 +77,7 @@ impl AppliedState {
         let (rect, clip, radius) = draw.points(scale);
         let (clip_frame, inner_frame) = clip_and_inner_frames(rect, clip);
         let cutouts = clip_cutouts_from_draw(clip_frame, &draw.occluders, scale);
+        let rounded_clip = rounded_clip_from_draw(clip_frame, draw.rounded_clip, scale);
         Self {
             view_id: draw.view_id,
             clip_frame,
@@ -87,6 +89,7 @@ impl AppliedState {
             hit_enabled: !draw.inert,
             ignores_invert_colors: draw.ignores_invert_colors,
             cutouts,
+            rounded_clip,
         }
     }
 }

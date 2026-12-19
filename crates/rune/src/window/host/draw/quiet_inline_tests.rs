@@ -1,5 +1,5 @@
 use super::quiet_app::quiet_gate_runtime_eligible;
-use super::{desktop_quiet_redraw_eligible, quiet_tick_eligible};
+use super::{desktop_quiet_redraw_eligible, quiet_step_passive_shape_mode, quiet_tick_eligible};
 
 #[test]
 fn quiet_tick_declines_active_scroll_coasting_without_scroll_slots_and_re_admits_at_rest() {
@@ -202,5 +202,68 @@ fn virtual_fill_offscreen_batch_matches_presented_visible_digest_without_drawabl
     assert!(
         !presented.as_ref().unwrap().unchanged_tick_surface_with(rt.core(), &cfg, surf, true),
         "visible scroll change must fail unchanged check and acquire drawable",
+    );
+}
+
+#[test]
+fn quiet_step_passive_shape_mode_uses_live_only_when_draw_is_guaranteed() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::el::PassiveShapeMode;
+    use crate::{Color, Env, LiveShape, Runtime, Shape, col, el};
+
+    #[derive(Clone)]
+    struct St {
+        ls: LiveShape,
+        passive_rev: Rc<Cell<u64>>,
+    }
+
+    let ls = LiveShape::new(Shape::new().rect([0.0, 0.0, 12.0, 12.0], Color::WHITE));
+    let passive_rev = Rc::new(Cell::new(0u64));
+    let mut rt = Runtime::new(
+        St { ls: ls.clone(), passive_rev: Rc::clone(&passive_rev) },
+        |s: &St, _| {
+            let rev = Rc::clone(&s.passive_rev);
+            let r = Rc::clone(&rev);
+            col()
+                .size(40.0, 40.0)
+                .child(el().size(40.0, 20.0).live_shape(&s.ls))
+                .child(el().size(40.0, 20.0).shape_with_rev(rev, move |_, _, sh| {
+                    sh.rect([0.0, 0.0, 8.0 + r.get() as f32 * 4.0, 20.0], Color::WHITE)
+                }))
+        },
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), false),
+        PassiveShapeMode::Hold,
+        "resting quiet step must hold passive shapes"
+    );
+
+    // Speculative conditions (dirty passive/active shape, repaint_pending) can still step to an
+    // unchanged frame and must keep `PassiveShapeMode::Hold`.
+    passive_rev.set(1);
+    assert!(ls.update(|sh| sh.rect([0.0, 0.0, 24.0, 12.0], Color::WHITE)));
+    rt.core_mut().paint.repaint_pending = true;
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), false),
+        PassiveShapeMode::Hold,
+        "dirty active/passive shapes and repaint_pending must stay in Hold mode"
+    );
+    rt.core_mut().paint.repaint_pending = false;
+
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), true),
+        PassiveShapeMode::Live,
+        "opaque_due guarantees draw and must step in Live mode"
+    );
+    rt.core_mut().paint.has_compositor_markers = true;
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), false),
+        PassiveShapeMode::Live,
+        "compositor markers guarantee draw and must step in Live mode"
     );
 }

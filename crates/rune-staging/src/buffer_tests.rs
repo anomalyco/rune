@@ -136,6 +136,26 @@ fn unpad_rows_strips_trailing_padding() {
 }
 
 #[test]
+fn try_unpad_rows_handles_padding_short_and_overlapping_rows() {
+    let data = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8, 9, 9, 9, 9];
+    assert_eq!(try_unpad_rows(&data, 4, 2, 8).as_deref(), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+    assert_eq!(try_unpad_rows(&data[..8], 4, 3, 8).as_deref(), Some(&[1, 2, 3, 4][..]));
+    assert_eq!(try_unpad_rows(&data, 0, 3, 8).as_deref(), Some(&[][..]));
+    assert_eq!(try_unpad_rows(&[], 4, 0, 256).as_deref(), Some(&[][..]));
+    assert_eq!(try_unpad_rows(&data[..3], 4, 1, 8).as_deref(), Some(&[][..]));
+    // Overlapping stride (`padded_row < row_bytes`) still reserves exact output capacity.
+    let overlap = [1, 2, 3, 4, 5, 6];
+    assert_eq!(
+        try_unpad_rows(&overlap, 4, 3, 1).as_deref(),
+        Some(&[1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6][..])
+    );
+    assert_eq!(
+        try_unpad_rows(&overlap, 4, 3, 0).as_deref(),
+        Some(&[1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4][..])
+    );
+}
+
+#[test]
 fn shrink_plan_distinguishes_immediate_4x_cooldown_2x_and_floor() {
     let stride = 128usize;
     let min_bytes = 256 * stride as u64; // 32 KiB

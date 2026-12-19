@@ -276,6 +276,7 @@ impl Tx {
         rect: Option<[f32; 4]>,
         on_result: impl FnOnce(&mut S, Result<FramePixels, CaptureError>, &mut Tx) + 'static,
     ) {
+        crate::el::used::mark_frame_capture();
         let f: CaptureFn = Box::new(move |states, result, tx| {
             let typed = result.and_then(|data| match data {
                 CapturedData::Srgb8(px) => Ok(px),
@@ -297,6 +298,7 @@ impl Tx {
         rect: Option<[f32; 4]>,
         on_result: impl FnOnce(&mut S, Result<LinearFramePixels, CaptureError>, &mut Tx) + 'static,
     ) {
+        crate::el::used::mark_frame_capture();
         let f: CaptureFn = Box::new(move |states, result, tx| {
             let typed = result.and_then(|data| match data {
                 CapturedData::LinearF32(px) => Ok(px),

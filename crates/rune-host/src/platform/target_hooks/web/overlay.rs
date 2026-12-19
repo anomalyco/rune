@@ -8,7 +8,8 @@ use crate::overlay::{
     Availability, KeyRequest, OverlayHandle, OverlaySpec, Placement, Shared, Visibility,
     options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer_policy},
 };
-use crate::runtime::{AppDriver, Runtime, RuntimeCore};
+use crate::runtime::shared_state::SplitRuntime;
+use crate::runtime::{AppDriver, RuntimeCore};
 use crate::text::TextSystem;
 use crate::{Env, KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport, PointerButton, Waker};
 
@@ -109,7 +110,11 @@ impl PendingWebOverlay {
         let level = spec.options.level;
         let keys = spec.options.keys;
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
-        let mut rt = Runtime::with_text_hosted(state, spec.view, at.size, Env::default(), text);
+        let mut rt = SplitRuntime::new(
+            RuntimeCore::new(at.size, Env::default(), text),
+            state,
+            spec.view,
+        );
         rt.configure(spec.runtime);
         rt.on_key = spec.on_key;
         rt.poll = spec.poll;
@@ -222,7 +227,7 @@ struct TypedInCanvasOverlay<T: 'static> {
     on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
     on_outside_press: Option<fn(&mut T, PointerButton, &mut Tx)>,
     setup: Option<fn(&mut T, Waker)>,
-    rt: Runtime<T>,
+    rt: SplitRuntime<T>,
     rect: [f32; 4],
     visible: bool,
     available_notified: bool,
@@ -378,7 +383,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         self.rt.set_live_visible(false);
         let _ = self.sync_rect(canvas, pointer, env.scale);
         if let Some(setup) = self.setup.take() {
-            self.rt.in_turn_scope(|rt| setup(&mut rt.state, wake));
+            self.rt.in_turn_scope_state(|state| setup(state, wake));
         }
         if let Some(mut on_created) = self.on_created.take() {
             on_created(OverlayCreated { window_number: None, capabilities: caps });

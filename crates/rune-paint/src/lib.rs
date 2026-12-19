@@ -83,7 +83,10 @@ pub use subtree_capture::{
     premul_to_straight_rgba, straight_alpha, tiled_cache_resident,
 };
 #[doc(hidden)]
-pub use subtree_capture::TILE_GRID_HAS_TEST_FIELDS;
+pub use subtree_capture::{
+    CaptureTile, MAX_CAPTURE_TILES, MAX_SUBTREE_CAPTURE_BYTES, TILE_GRID_HAS_TEST_FIELDS,
+    blit_capture_tile, checked_capture_bytes, plan_capture_tiles, try_alloc_capture_rgba,
+};
 
 const _: () = {
     const fn assert_pod<T: bytemuck::Pod>() {}

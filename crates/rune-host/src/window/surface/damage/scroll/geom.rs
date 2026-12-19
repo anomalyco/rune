@@ -9,7 +9,7 @@ use crate::render::{
     INSTANCE_WORDS, Instance, Kind, corner_extent, f16_bits_to_f32, unpack_clip_radii, word,
 };
 
-use super::super::diff::{area_u64, bounds, clip_bounds, intersect_rect, join};
+use super::super::diff::{area_u64, bounds, clip_bounds, hash_words_masked, intersect_rect, join};
 
 /// Antialiasing safety margin in device pixels.
 #[doc(hidden)] pub const AA_MARGIN: f32 = 1.0;
@@ -275,13 +275,13 @@ fn overlaps_any(r: [u32; 4], regions: &[[u32; 4]]) -> bool {
 }
 
 /// Translation axis mode for 1D voter bucketing (diagonal shifts are rejected).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum Axis {
     Vertical,
     Horizontal,
 }
 
-/// FNV-1a hash of an instance ignoring coordinates moved along `axis` and clip words.
+/// 4-way unrolled Fx hash of an instance ignoring coordinates moved along `axis` and clip words.
 #[inline]
 #[doc(hidden)] pub fn vote_key(i: &Instance, axis: Axis) -> u64 {
     let p = i.points();
@@ -291,31 +291,17 @@ fn overlaps_any(r: [u32; 4], regions: &[[u32; 4]]) -> bool {
         Axis::Vertical => y,
         Axis::Horizontal => x,
     };
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for (k, &w) in words(i).iter().enumerate() {
-        if (skip >> k) & 1 != 0 {
-            continue;
-        }
-        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    hash_words_masked(i, skip)
 }
 
-/// FNV-1a hash of an instance ignoring its four clip words (`CLIP_X0..=CLIP_Y1`).
+/// 4-way unrolled Fx hash of an instance ignoring its four clip words (`CLIP_X0..=CLIP_Y1`).
 #[inline]
 #[doc(hidden)] pub fn hash_noclip(i: &Instance) -> u64 {
     let skip = (1u32 << word::CLIP_X0)
         | (1u32 << word::CLIP_Y0)
         | (1u32 << word::CLIP_X1)
         | (1u32 << word::CLIP_Y1);
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for (k, &w) in words(i).iter().enumerate() {
-        if (skip >> k) & 1 != 0 {
-            continue;
-        }
-        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    hash_words_masked(i, skip)
 }
 
 /// Whether a shifted `Kind::Rect` is strictly opaque (unit fill alpha, zero soft-edge feathering,

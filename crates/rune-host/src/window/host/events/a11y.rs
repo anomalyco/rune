@@ -109,6 +109,8 @@ impl Host {
             let was_screen_reader = self.app.rt().host.system_screen_reader;
             let screen_reader = crate::a11y_host::system_screen_reader_active();
             self.app.rt_mut().set_system_screen_reader(screen_reader);
+            #[cfg(target_os = "windows")]
+            self.app.rt_mut().set_a11y_expand_static_text_runs(screen_reader);
             let queued = adapter.receive_core(self.app.rt_mut(), &self.geometry.title);
             let covered = self.life.shown() && (self.life.covered() || w.minimized());
             let sr_covered_dirty = !was_screen_reader
@@ -116,7 +118,11 @@ impl Host {
                 && covered
                 && self.app.rt().a11y_active()
                 && self.app.rt().needs_commit();
-            if !queued && !sr_covered_dirty { return; }
+            let sr_view_dirty = was_screen_reader != screen_reader
+                && self.life.shown()
+                && !covered
+                && self.app.rt().system_screen_reader_read();
+            if !queued && !sr_covered_dirty && !sr_view_dirty { return; }
             if covered {
                 self.covered_frame();
                 self.shell(event_loop);
@@ -174,17 +180,43 @@ impl Host {
                 && !turn.a11y_wake
                 && !a11y_owed
                 && (deferred_motion_settled || self.app.rt().a11y_urgent());
-            if !turn.should_run(sync_deadline, crate::time::now(), a11y_owed, a11y_urgent) {
+            let now = crate::time::now();
+            if !turn.should_run(sync_deadline, now, a11y_owed, a11y_urgent) {
                 return;
             }
-            let _stages = self
-                .observability
-                .scope_stages(turn.stage_seq(self.frame_reports.last_seq()));
-            let _a11y = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y);
+            let sync_deadline_due = sync_deadline.is_some_and(|due| due <= now);
+            let a11y_active = self.app.rt().a11y_active();
+            // Skip opening a stage scope on no-op drawn turns while accessibility is inactive.
+            let trace_a11y = a11y_active
+                || a11y_owed
+                || turn.a11y_wake
+                || a11y_urgent
+                || sync_deadline_due;
+            // Keep separate bindings so `_a11y` drops before `_stages` (reverse declaration order).
+            let _stages = trace_a11y.then(|| {
+                self.observability
+                    .scope_stages(turn.stage_seq(self.frame_reports.last_seq()))
+            });
+            let _a11y = trace_a11y.then(|| {
+                crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y)
+            });
             #[cfg(target_os = "linux")]
             self.a11y_after_frame();
-            if self.app.rt().a11y_active() || a11y_owed || turn.a11y_wake {
-                self.app.rt_mut().set_system_screen_reader(crate::a11y_host::system_screen_reader_active());
+            if a11y_active || a11y_owed || turn.a11y_wake {
+                let was_screen_reader = self.app.rt().host.system_screen_reader;
+                let screen_reader = crate::a11y_host::system_screen_reader_active();
+                self.app.rt_mut().set_system_screen_reader(screen_reader);
+                #[cfg(target_os = "windows")]
+                self.app.rt_mut().set_a11y_expand_static_text_runs(screen_reader);
+                if was_screen_reader != screen_reader
+                    && self.app.rt().system_screen_reader_read()
+                    && self.life.shown()
+                    && !self.life.covered()
+                    && let Some(w) = self.win.as_mut()
+                    && !w.minimized()
+                {
+                    w.request_redraw();
+                }
             }
             let Some(adapter) = self.win.as_mut().and_then(|w| w.a11y.as_mut()) else { return };
             adapter.sync_core(self.app.rt_mut());

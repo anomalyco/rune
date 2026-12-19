@@ -16,7 +16,7 @@ use crate::types::{
 
 use super::super::Dx12Error;
 use super::super::device::Dx12Device;
-use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError};
+use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError, TryPresentError};
 use super::super::sync::{Dx12Queue, Dx12SyncState};
 use super::command::CommandBuffer;
 use super::resources::{self, Buffer, QueueWriteBufferView, Texture};
@@ -156,31 +156,44 @@ impl SurfaceTexture {
         }
     }
 
-    /// Transitions the acquired backbuffer into `D3D12_RESOURCE_STATE_PRESENT` (flushing any
-    /// staged `queue.write_texture` updates) and presents via `IDXGISwapChain1::Present1`.
+    /// Presents via `IDXGISwapChain1::Present1` directly when the backbuffer is already in
+    /// `D3D12_RESOURCE_STATE_PRESENT` with no pending staged uploads; otherwise submits a fallback
+    /// `"dx12_present"` transition encoder (flushing any staged uploads) before presenting.
     /// Drops the acquired swapchain texture without presenting if transition submission fails
     /// so the waitable frame-latency permit is retained for the next acquire.
     pub fn present(mut self) {
         let Some(st) = self.raw.take() else { return };
-        let transition_res = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor { label: Some("dx12_present") })
-            .and_then(|mut enc| {
-                enc.transition_for_present(&st.texture);
-                enc.finish()
-            })
-            .and_then(|cb| {
-                let queue = Dx12Queue { sync: Arc::clone(&self.device.sync) };
-                queue.submit([cb])
-            });
-        if let Err(err) = transition_res {
-            drop(st);
-            self.report_transition_error(&err);
-            return;
-        }
-        if let Err(err) = st.present() {
+        let present_res = match st.try_present_if_ready() {
+            Ok(()) => return,
+            Err(TryPresentError::Surface(err)) => Err(err),
+            Err(TryPresentError::NeedsTransition(st)) => {
+                let transition_res = self
+                    .device
+                    .create_command_encoder(&CommandEncoderDescriptor {
+                        label: Some("dx12_present"),
+                    })
+                    .and_then(|mut enc| {
+                        enc.transition_for_present(&st.texture);
+                        enc.finish()
+                    })
+                    .and_then(|cb| {
+                        let queue = Dx12Queue { sync: Arc::clone(&self.device.sync) };
+                        queue.submit([cb])
+                    });
+                if let Err(err) = transition_res {
+                    drop(st);
+                    self.report_transition_error(&err);
+                    return;
+                }
+                st.present()
+            }
+        };
+        if let Err(err) = present_res {
             if matches!(err, SurfaceError::Lost) {
-                mark_sync_device_lost(&self.device.sync, format!("In SurfaceTexture::present: {err}"));
+                mark_sync_device_lost(
+                    &self.device.sync,
+                    format!("In SurfaceTexture::present: {err}"),
+                );
             } else {
                 self.device
                     .error_hub

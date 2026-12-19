@@ -13,3 +13,4 @@ mod clipboard_read_requests;
 mod motion_reexports;
 mod process_command;
 mod retained_region_latch;
+mod hosted_native_view;

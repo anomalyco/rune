@@ -365,10 +365,12 @@ impl CyclePaint {
         if delta == 0 { return; }
         let bump = |idx: &mut usize| if *idx >= at { *idx += delta; };
         for s in &mut self.slots { shift_slot_kind(&mut s.kind, at, delta); }
+        for s in &mut self.sequences { shift_slot_kind(&mut s.kind, at, delta); }
         for s in &mut self.dot_cycles { bump(&mut s.first_inst); }
         for r in &mut self.rotations { bump(&mut r.at); }
         for ic in &mut self.icons { bump(&mut ic.at); }
         for ts in &mut self.track_slots { shift_slot_kind(&mut ts.kind, at, delta); }
+        for fs in &mut self.fill_slots { bump(&mut fs.at); }
         for sl in &mut self.slides {
             if sl.instances.start >= at {
                 sl.instances.start += delta;

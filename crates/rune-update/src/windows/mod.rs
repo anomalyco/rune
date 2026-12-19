@@ -8,6 +8,7 @@
 // Workspace lints deny unsafe_code here; narrow Win32 FFI leaf functions opt in locally.
 
 pub mod bundle;
+pub mod detect;
 pub mod handoff_spawn;
 pub mod plain;
 pub mod receipt;
@@ -42,6 +43,7 @@ pub use bundle::{
     StandbyWarmGuard, first_start, flush, verify_version_banner,
     verify_version_banner_with_options, warm_standby_image_pages,
 };
+pub use detect::{is_externally_managed, verify_publisher_policy_supported};
 pub use handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
 pub use supervisor::{run_if_asked, run_if_asked_with};
 
@@ -117,6 +119,10 @@ impl WindowsPlatform {
         opts: WindowsOptions,
     ) -> Option<Arc<Self>> {
         if config.validate().is_err() {
+            return None;
+        }
+        if detect::is_externally_managed() {
+            log("updater: off (MSIX package-managed install)");
             return None;
         }
         #[cfg(feature = "win-install")]
@@ -745,22 +751,6 @@ impl Platform for WindowsPlatform {
     ) -> Result<(), String> {
         self.switch_feed_channel_impl(channel, switch, feed)
     }
-}
-
-/// Fails closed when `policy` requires Windows Authenticode verification but this build was
-/// compiled without the `authenticode` feature.
-pub fn verify_publisher_policy_supported(
-    policy: &crate::trust::WindowsPublisherPolicy,
-) -> Result<(), crate::model::UpdateError> {
-    #[cfg(not(feature = "authenticode"))]
-    if !matches!(policy, crate::trust::WindowsPublisherPolicy::Disabled) {
-        return Err(crate::model::UpdateError::verification(
-            "Windows publisher verification requires the `authenticode` feature",
-        ));
-    }
-    #[cfg(feature = "authenticode")]
-    let _ = policy;
-    Ok(())
 }
 
 /// Resolves an updates directory guaranteed to live strictly outside `root` so the out-of-process

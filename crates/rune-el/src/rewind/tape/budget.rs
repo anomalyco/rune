@@ -22,8 +22,17 @@ fn next_compact_at(live: usize) -> usize {
 
 impl Tape {
     #[doc(hidden)] pub fn maybe_compact_after_frame(&mut self) {
-        if self.names.len() >= self.compact_at {
-            self.compact_with_min_dead(1);
+        let total = self.names.len();
+        if total >= self.compact_at {
+            let min_dead = Self::budget_min_dead(total);
+            let scan_key = (total, self.evicted_nonempty_frames, min_dead);
+            if self.dead_slots_upper_bound() >= min_dead
+                && scan_key != self.last_budget_scan
+                && !self.compact_with_min_dead(min_dead)
+                && self.open.is_none()
+            {
+                self.last_budget_scan = scan_key;
+            }
             self.compact_at = next_compact_at(self.names.len());
             self.shrink_slack();
         }
@@ -90,14 +99,15 @@ impl Tape {
         self.sync_gauge();
     }
 
-    /// Batched minimum-dead threshold under active budget pressure (`dead >= 64` or `dead * 4 >=
-    /// total`), avoiding full ring rewrites on a single dead element.
+    /// Batched minimum-dead threshold under active budget pressure (`256` below `1024` interned
+    /// slots, `25%` of `total` at or above `1024`), avoiding full ring rewrites when only a tiny
+    /// fraction of slots is dead.
     #[inline]
     fn budget_min_dead(total: usize) -> usize {
-        if total == 0 {
-            1
+        if total < 1024 {
+            256
         } else {
-            64usize.min(total.div_ceil(4))
+            (total / 4).max(256)
         }
     }
 
@@ -123,16 +133,27 @@ impl Tape {
         shrink_vec_hysteresis(&mut self.base, 32);
     }
 
+    #[inline]
+    fn ring_dominates_budget(&self) -> bool {
+        self.ring.heap_bytes() > self.max_bytes / 2 && self.frames.len() > 16
+    }
+
     fn reclaim_for_budget(&mut self) {
-        let min_dead = Self::budget_min_dead(self.names.len());
-        if self.dead_slots_upper_bound() >= min_dead && self.compact_with_min_dead(min_dead) {
-            self.compact_at = next_compact_at(self.names.len());
-            #[cfg(any(test, not(target_arch = "wasm32")))]
-            {
-                self.last_trim_scan = (0, 0);
+        self.shrink_for_budget();
+        if self.heap_bytes() <= self.max_bytes {
+            return;
+        }
+        let total = self.names.len();
+        let min_dead = Self::budget_min_dead(total);
+        let scan_key = (total, self.evicted_nonempty_frames, min_dead);
+        if self.dead_slots_upper_bound() >= min_dead && scan_key != self.last_budget_scan {
+            if self.compact_with_min_dead(min_dead) {
+                self.compact_at = next_compact_at(self.names.len());
+                self.shrink_for_budget();
+            } else if self.open.is_none() {
+                self.last_budget_scan = scan_key;
             }
         }
-        self.shrink_for_budget();
     }
 
     /// A window at rest: forgets the elements nothing kept refers to now and gives back the space
@@ -145,6 +166,7 @@ impl Tape {
         self.compact_with_min_dead(1);
         self.compact_at = next_compact_at(self.names.len());
         self.last_trim_scan = (0, 0);
+        self.last_budget_scan = (0, 0, 0);
         self.ids.shrink_to_fit();
         self.ring.shrink_to_fit();
         self.clock.shrink_to_fit();
@@ -186,6 +208,10 @@ impl Tape {
             self.next_present.clear();
             return false;
         }
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            self.ring_live_scans = self.ring_live_scans.saturating_add(1);
+        }
         self.ring.mark_live_ids(&self.frames, &mut keep);
         let actual_dead = keep.iter().filter(|&&k| !k).count();
         if actual_dead < min_dead {
@@ -224,7 +250,25 @@ impl Tape {
         }
         self.next_present.clear();
         self.ring.remap_ids(&mut self.frames, &map);
+        self.last_budget_scan = (0, 0, 0);
+        #[cfg(any(test, not(target_arch = "wasm32")))]
+        {
+            self.last_trim_scan = (0, 0);
+        }
         true
+    }
+
+    #[inline]
+    fn front_is_expired(&self, now: f64) -> bool {
+        let front_t = self.clock.base_t;
+        now.is_finite()
+            && (!front_t.is_finite() || front_t > now + 1e-5 || now - front_t > self.window)
+    }
+
+    fn evict_expired(&mut self, now: f64) {
+        while self.frames.len() > 1 && self.front_is_expired(now) {
+            self.evict_front_frame();
+        }
     }
 
     #[doc(hidden)] pub fn push_frame(&mut self, t: f64, byte_len: u32) {
@@ -235,6 +279,10 @@ impl Tape {
             while !self.frames.is_empty() {
                 self.evict_front_frame();
             }
+        } else if self.frames.len() > 1 && self.frames.len() == self.frames.capacity() {
+            // Reclaim expired front slots before appending so steady-state windows reuse the
+            // deque without doubling `frames`.
+            self.evict_expired(t);
         }
         let dt_us = self.clock.push(t, self.frames.is_empty());
         self.frames.push_back(Mark { dt_us, byte_len });
@@ -246,7 +294,6 @@ impl Tape {
             return 0;
         };
         self.evicted_frames = self.evicted_frames.saturating_add(1);
-        #[cfg(any(test, not(target_arch = "wasm32")))]
         if mark.byte_len > 0 {
             self.evicted_nonempty_frames = self.evicted_nonempty_frames.saturating_add(1);
         }
@@ -261,21 +308,19 @@ impl Tape {
 
     fn evict(&mut self, now: f64) {
         // 1. Drop frames outside the retention time window first.
-        while self.frames.len() > 1 {
-            let front_t = self.clock.base_t;
-            let expired = now.is_finite()
-                && (!front_t.is_finite() || front_t > now + 1e-5 || now - front_t > self.window);
-            if !expired {
-                break;
-            }
-            self.evict_front_frame();
-        }
+        self.evict_expired(now);
         if self.heap_bytes() <= self.max_bytes {
             return;
         }
 
-        // 2. Reclaim batched dead IDs and >2x table slack before discarding in-window frames.
-        self.reclaim_for_budget();
+        // 2. Shrink >2x table slack first. When `ring` dominates the budget and >16 frames remain,
+        //    evict oldest frames before paying for a dead-ID ring scan; otherwise reclaim batched
+        //    dead IDs eagerly before discarding in-window frames.
+        if self.ring_dominates_budget() {
+            self.shrink_for_budget();
+        } else {
+            self.reclaim_for_budget();
+        }
         if self.heap_bytes() <= self.max_bytes {
             return;
         }
@@ -291,7 +336,7 @@ impl Tape {
             disappeared = disappeared.saturating_add(self.evict_front_frame());
             evicted_any = true;
             let compact_batch = Self::budget_min_dead(self.names.len());
-            if disappeared >= compact_batch {
+            if disappeared >= compact_batch && !self.ring_dominates_budget() {
                 disappeared = 0;
                 self.reclaim_for_budget();
                 frames_cap = self.frames.capacity();

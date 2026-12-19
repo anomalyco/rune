@@ -146,18 +146,23 @@ impl El {
         self.handlers.selection_copy = Some(Rc::new(f));
         self
     }
-    /// The HTML copying puts on the clipboard beside [`El::selection_copy`]'s text, for the same
+    /// The HTML copying puts on the clipboard beside the copied plain text, for the same
     /// selection: a document drawn from source copies its tables, lists and headings as rich text
-    /// for a word processor or a spreadsheet. Only read when this element's `selection_copy`
-    /// answers; returning `None` copies its text alone. Unset, the clipboard gets the HTML of the
-    /// text as drawn beside it, as without this.
+    /// for a word processor or a spreadsheet.
+    ///
+    /// Works on its own or paired with [`El::selection_copy`] on the same element. When
+    /// `selection_copy` is unset, the clipboard gets the drawn plain text
+    /// ([`TextSelection::text`](crate::TextSelection::text)) beside `f`'s HTML; when
+    /// `selection_copy` is also set on this element, `f` runs only when `selection_copy` returns
+    /// `Some`. Returning `None` copies plain text alone without HTML. When `selection_copy_html`
+    /// is unset, the clipboard gets the HTML of the text as drawn. The nearest ancestor around
+    /// both ends of the selection carrying either hook answers.
     ///
     /// ```
     /// # use rune::col;
     /// # let _ =
     /// col().selection_group(true)
-    ///     .selection_copy(|sel| Some(sel.text().to_uppercase()))
-    ///     .selection_copy_html(|sel| Some(format!("<p>{}</p>", sel.text().to_uppercase())))
+    ///     .selection_copy_html(|sel| Some(format!("<p>{}</p>", sel.text())))
     /// # ;
     /// ```
     pub fn selection_copy_html(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {

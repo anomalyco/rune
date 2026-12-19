@@ -8,7 +8,7 @@ use crate::wgsl_hooks::{
 };
 use rune_wgsl::{
     HlslOptions, MslBindTarget, MslOptions, SpvOptions, ValidatedModule, WgslCapabilities,
-    WgslStage, compile_to_hlsl, compile_to_spv, msl, parse_and_validate_with_caps,
+    WgslStage, compile_to_hlsl, msl, parse_and_validate_with_caps, spv,
 };
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -104,14 +104,23 @@ fn emit_hlsl_hook(req: &HlslEmitRequest<'_>) -> Result<HlslEmitResponse, String>
 }
 
 fn emit_spv_hook(req: &SpvEmitRequest<'_>) -> Result<SpvEmitResponse, String> {
+    let module = parse_and_validate_with_caps(req.source, WgslCapabilities::all())
+        .map_err(|e| e.to_string())?;
+    if !req.shader_f16 && module.enables_f16() {
+        return Err(
+            "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the device"
+                .to_owned(),
+        );
+    }
     let mut opts = SpvOptions {
         entry_point: req.entry_point.map(str::to_owned),
+        shader_f16: req.shader_f16,
         ..Default::default()
     };
     for &(k, v) in req.constants {
         opts.overrides.insert(k.to_owned(), v);
     }
-    compile_to_spv(req.source, &opts)
+    spv::emit_spv(&module, &opts)
         .map(|words| SpvEmitResponse { words })
         .map_err(|e| e.to_string())
 }
@@ -166,6 +175,7 @@ fn runtime_hooks_register_idempotently() {
         source: DOUBLE_COMPUTE_SHADER,
         constants: &[],
         entry_point: None,
+        shader_f16: false,
     };
     let hook_spv = (table.emit_spv)(&spv_req).expect("hook emit_spv");
     assert_eq!(hook_spv.words[0], SPIRV_MAGIC);
@@ -187,6 +197,7 @@ fn vulkan_custom_hook_compiles_non_builtin_wgsl_with_overrides() {
         source: custom,
         constants: &[("SCALE", 2.0)],
         entry_point: None,
+        shader_f16: false,
     })
     .expect("custom WGSL must compile to SPIR-V");
     assert_eq!(resp.words.first().copied(), Some(SPIRV_MAGIC));

@@ -617,3 +617,103 @@ fn tree_scan_summary_tracks_unkeyed_abs_across_memo_reuse_and_skips_in_release()
     assert_eq!(next_sum.unkeyed_out_of_flow, prev_sum.unkeyed_out_of_flow);
     assert!(super::has_unkeyed_abs(&next_sum, &nodes0, &c0.commit.layout));
 }
+
+#[test]
+fn check_unkeyed_shifts_release_sparse_matches_full_release_scan() {
+    use crate::runtime::commit::apply::scan;
+    use crate::runtime::memo_reuse::ReusedSpan;
+    use crate::runtime::types::Node;
+
+    struct State {
+        prefix_parent: bool,
+        shift_abs: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let reused_abs = crate::memo("reused-abs", 0u32, || {
+            el().key("reused_box")
+                .size(80.0, 60.0)
+                .child(el().absolute(4.0, 4.0).size(12.0, 12.0))
+        });
+        let mut live_abs = el().key("live_abs").size(160.0, 80.0);
+        if s.shift_abs {
+            live_abs = live_abs
+                .child(el().absolute(0.0, 32.0).size(20.0, 20.0))
+                .child(el().absolute(40.0, 32.0).size(20.0, 20.0));
+        } else {
+            live_abs = live_abs.child(el().absolute(0.0, 0.0).size(20.0, 20.0));
+        }
+        let mut root = col().key("root").size(320.0, 240.0).child(reused_abs);
+        if s.prefix_parent {
+            root = root.child(el().key("spacer").size(10.0, 10.0));
+        }
+        root.child(live_abs).child(el().key(format!("t{}", s.tick)).size(8.0, 8.0))
+    }
+
+    let mut rt = Runtime::new(
+        State { prefix_parent: false, shift_abs: false, tick: 0 },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let run_pair = |old: &[Node], rt: &Runtime<State>, reused: &[ReusedSpan]| {
+        let c = rt.core();
+        let mut nodes_copy = c.tree.nodes.clone();
+        let mut sum = scan::TreeScanSummary::default();
+        scan::scan_new_tree(&mut nodes_copy, &c.scene, &[], None, false, &mut sum);
+        let (mut ou_ref, mut nu_ref, mut snap_ref) = (Vec::new(), Vec::new(), Vec::new());
+        super::check_unkeyed_shifts_release(
+            old, &c.tree.nodes, reused, &c.tree.node_index, &c.commit.layout,
+            &mut ou_ref, &mut nu_ref, &mut snap_ref,
+        );
+        let (mut ou_sp, mut nu_sp, mut snap_sp) = (Vec::new(), Vec::new(), Vec::new());
+        super::check_unkeyed_shifts_release_sparse(
+            old, &c.tree.nodes, reused, &c.tree.node_index, &c.commit.layout,
+            &mut ou_sp, &mut nu_sp, &mut snap_sp,
+            &sum.unkeyed_out_of_flow, !sum.flags.has_non_preorder(), true,
+        );
+        (snap_ref, snap_sp, ou_sp, nu_sp)
+    };
+
+    // 1. Both unkeyed absolute parents sit inside `same_path` reused spans: sparse skips entirely.
+    let old0 = rt.core().tree.nodes.clone();
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    let reused_all = [ReusedSpan {
+        new_start: 0,
+        old_start: 0,
+        len: old0.len() - 1,
+        same_path: true,
+        moved: false,
+    }];
+    let (s_ref, s_sp, ou_sp, nu_sp) = run_pair(&old0, &rt, &reused_all);
+    assert!(s_sp.is_empty() && s_ref.is_empty());
+    assert!(ou_sp.is_empty() && nu_sp.is_empty(), "all-reused abs must skip count buffers");
+
+    // 2. Unchanged `live_abs` outside span (in-place parent): empty snap, zero count buffers.
+    let (s_ref, s_sp, ou_sp, nu_sp) = run_pair(&old0, &rt, &[]);
+    assert_eq!(s_sp, s_ref);
+    assert!(s_sp.is_empty() && ou_sp.is_empty() && nu_sp.is_empty());
+
+    // 3. `live_abs` shifts unkeyed count in place: snaps matching full release scan without buffers.
+    let old1 = rt.core().tree.nodes.clone();
+    rt.update(|s, _| s.shift_abs = true);
+    rt.frame(1.0 / 60.0);
+    let (s_ref, s_sp, ou_sp, nu_sp) = run_pair(&old1, &rt, &[]);
+    assert!(s_ref.iter().any(|&v| v));
+    assert_eq!(s_sp, s_ref);
+    assert!(ou_sp.is_empty() && nu_sp.is_empty());
+
+    // 4. `live_abs` parent index shifts while unkeyed count changes: fallback matches full scan.
+    let old2 = rt.core().tree.nodes.clone();
+    rt.update(|s, _| {
+        s.prefix_parent = true;
+        s.shift_abs = false;
+    });
+    rt.frame(1.0 / 60.0);
+    let (s_ref, s_sp, _, _) = run_pair(&old2, &rt, &[]);
+    assert_eq!(s_sp, s_ref);
+}

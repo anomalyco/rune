@@ -5,6 +5,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+    ALIAS_TABLE_LEN,
+    ALIAS_TABLE_OFFSET,
     DISABLED_LANG_IDS,
     ERR_OVER_MEMORY,
     ERR_REJECTED,
@@ -469,6 +471,15 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
 });
 
 test('disableEmbeddedAliases patches only disabled lexer entries and prevents worker stalls', async () => {
+    const rtRs = fs.readFileSync(path.join(HERE, 'rt.rs'), 'utf8');
+    const rsUsize = (name) => {
+        const m = rtRs.match(new RegExp(`const ${name}: usize = ([0-9_]+);`));
+        assert.ok(m, `${name} in rt.rs`);
+        return Number(m[1].replaceAll('_', ''));
+    };
+    assert.equal(ALIAS_TABLE_OFFSET, rsUsize('ALIAS_TABLE_OFFSET'), 'ALIAS_TABLE_OFFSET must match src/rt.rs');
+    assert.equal(ALIAS_TABLE_LEN, rsUsize('ALIAS_TABLE_LEN'), 'ALIAS_TABLE_LEN must match src/rt.rs');
+
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const mod = await WebAssembly.compile(wasmBytes);
     const fueledMod = await WebAssembly.compile(instrumentHighlightsFuel(wasmBytes));
@@ -481,10 +492,10 @@ test('disableEmbeddedAliases patches only disabled lexer entries and prevents wo
     const mem = new Uint8Array(inst.exports.memory.buffer);
     // Tampered tables must return false without mutating a single byte.
     for (const tamper of [
-        (b) => { b[7307] = 'x'.charCodeAt(0); }, // "rst" -> "rsx"
-        (b) => { b[7016] = 9; },                 // extra disabled ID
-        (b) => { b[6976 + 38] ^= 0xff; },        // corrupt header end offset
-        (b) => { b[6976 + 4] = 57; },            // unaligned bucket
+        (b) => { b[7307] = 'x'.charCodeAt(0); },              // "rst" -> "rsx"
+        (b) => { b[7016] = 9; },                              // extra disabled ID
+        (b) => { b[ALIAS_TABLE_OFFSET + 38] ^= 0xff; },       // corrupt header end offset
+        (b) => { b[ALIAS_TABLE_OFFSET + 4] = 57; },           // unaligned bucket
     ]) {
         const copy = new Uint8Array(mem);
         tamper(copy);

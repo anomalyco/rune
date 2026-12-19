@@ -478,6 +478,7 @@ pub struct VulkanAdapter {
     pub(crate) physical_properties: VulkanPhysicalProperties,
     pub(crate) limits: Limits,
     pub(crate) features: Features,
+    pub(crate) shader_f16_support: super::shader_f16::VulkanShaderF16Support,
     pub(crate) supported_extensions: Vec<CString>,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
 }
@@ -626,6 +627,16 @@ impl VulkanAdapter {
         {
             features |= Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         }
+        let shader_f16_support = super::shader_f16::query_support_with(
+            device_api_version,
+            supported_extensions.iter().any(|e| e.as_c_str() == vk::KHR_SHADER_FLOAT16_INT8_NAME),
+            instance.raw.has_props2(),
+            |f2| {
+                // SAFETY: `device_api_version >= 1.1` guarantees core 1.1 `vkGetPhysicalDeviceFeatures2`.
+                unsafe { instance.raw.get_physical_device_features2(physical_device, f2) };
+            },
+        );
+        if shader_f16_support.supports_shader_f16() { features |= Features::SHADER_F16; }
         features |= Features::PIPELINE_CACHE;
 
         Ok(Some(Self {
@@ -644,6 +655,7 @@ impl VulkanAdapter {
             physical_properties,
             limits,
             features,
+            shader_f16_support,
             supported_extensions,
             memory_properties,
         }))

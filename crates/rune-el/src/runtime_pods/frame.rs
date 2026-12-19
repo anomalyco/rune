@@ -28,11 +28,16 @@ impl CaptureQueue {
         let Some((rect, kind, f)) = request.take() else {
             return;
         };
-        self.enqueue_raw(rect, kind, f);
+        self.enqueue_inner(rect, kind, f);
     }
 
     /// Enqueues a type-erased capture callback directly (used by `--inspect-socket`'s `snap`).
     pub fn enqueue_raw(&mut self, rect: Option<[f32; 4]>, kind: CaptureKind, callback: CaptureFn) {
+        crate::el::used::mark_frame_capture();
+        self.enqueue_inner(rect, kind, callback);
+    }
+
+    fn enqueue_inner(&mut self, rect: Option<[f32; 4]>, kind: CaptureKind, callback: CaptureFn) {
         self.next_id += 1;
         let id = self.next_id;
         self.pending.push(PendingCapture { id, rect, kind });

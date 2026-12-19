@@ -46,7 +46,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             paint_state_hash, flying, tree_order, default_ring, mut active_cache,
         } = self.begin_paint_frame(s, retry);
         // One past the subtree the last one copied from the last paint.
-        let has_loops = !self.motion.loops_is_empty();
+        let (has_loops, blur_allowed) = (!self.motion.loops_is_empty(), self.host.blur_allowed());
         let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
         let mut origin_stack = [(0usize, NodeId(0), [0.0f64; 2]); 64];
         let mut origin_len = 0usize;
@@ -88,47 +88,51 @@ impl PaintBuildCoreExt for RuntimeCore {
             let n = &self.tree.nodes[i];
             if n.material.is_some() { self.paint.has_materials = true; }
             if n.vis.has_surface() { self.paint.fast.or_insert().had_any_surface = true; }
-            let presented_opt = if !tree_order {
-                let next_is_child = i + 1 < n_nodes && self.tree.nodes[i + 1].parent() == Some(i);
-                match node_parent {
-                    None => {
-                        origin_len = 0;
-                        match self.scene.presented_resting_with_parent_origin(node_id, [0.0, 0.0]) {
-                            Some((p, origin)) if p.parent.is_none() => {
-                                if next_is_child {
-                                    origin_stack[0] = (i, node_id, origin);
-                                    origin_len = 1;
+            let next_is_child = if tree_order {
+                self.paint
+                    .layer_paint_order
+                    .get(paint_index + 1)
+                    .is_some_and(|&j| self.tree.nodes[j as usize].parent() == Some(i))
+            } else {
+                i + 1 < n_nodes && self.tree.nodes[i + 1].parent() == Some(i)
+            };
+            let presented_opt = match node_parent {
+                None => {
+                    origin_len = 0;
+                    match self.scene.presented_resting_with_parent_origin(node_id, [0.0, 0.0]) {
+                        Some((p, origin)) if p.parent.is_none() => {
+                            if next_is_child {
+                                origin_stack[0] = (i, node_id, origin);
+                                origin_len = 1;
+                            }
+                            Some(p)
+                        }
+                        _ => self.scene.presented(node_id),
+                    }
+                }
+                Some(pr) => {
+                    while origin_len > 0 && origin_stack[origin_len - 1].0 != pr {
+                        origin_len -= 1;
+                    }
+                    if origin_len > 0 {
+                        let (_, pr_id, pr_origin) = origin_stack[origin_len - 1];
+                        match self.scene.presented_resting_with_parent_origin(node_id, pr_origin) {
+                            Some((p, origin)) if p.parent == Some(pr_id) => {
+                                if next_is_child && origin_len < origin_stack.len() {
+                                    origin_stack[origin_len] = (i, node_id, origin);
+                                    origin_len += 1;
                                 }
                                 Some(p)
                             }
                             _ => self.scene.presented(node_id),
                         }
-                    }
-                    Some(pr) => {
-                        while origin_len > 0 && origin_stack[origin_len - 1].0 != pr {
-                            origin_len -= 1;
-                        }
-                        if origin_len > 0 {
-                            let (_, pr_id, pr_origin) = origin_stack[origin_len - 1];
-                            match self.scene.presented_resting_with_parent_origin(node_id, pr_origin) {
-                                Some((p, origin)) if p.parent == Some(pr_id) => {
-                                    if next_is_child && origin_len < origin_stack.len() {
-                                        origin_stack[origin_len] = (i, node_id, origin);
-                                        origin_len += 1;
-                                    }
-                                    Some(p)
-                                }
-                                _ => self.scene.presented(node_id),
-                            }
-                        } else {
-                            self.scene.presented(node_id)
-                        }
+                    } else {
+                        self.scene.presented(node_id)
                     }
                 }
-            } else {
-                self.scene.presented(node_id)
             };
             let Some(mut p) = presented_opt else { continue };
+            if !blur_allowed { p.blur = 0.0; }
             let masked_pose = self.paint.fast.get().and_then(|fast| fast.snapshot.as_deref()).and_then(|rec| rec.masked_pose(i));
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             if let Some(mp) = masked_pose {
@@ -170,6 +174,10 @@ impl PaintBuildCoreExt for RuntimeCore {
                 1.0
             };
             let fallback_baked = self.tree.has_retained_layer.then(|| self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)).flatten();
+            #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+            if tree_order {
+                self.paint.keep.or_insert().cur_paint_index = paint_index;
+            }
             if fallback_baked.is_none()
                 && !(self.tree.has_retained_layer && self.is_lazy_chrome_arm_node(i))
                 && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
@@ -395,7 +403,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
-            let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu();
+            let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu() && blur_allowed;
             let cohort_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
             let (pc_anchor, pc_anchor_to) = {
                 let pc = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));

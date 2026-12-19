@@ -14,9 +14,8 @@ use super::*;
 #[doc(hidden)] pub mod virtuals;
 #[doc(hidden)] pub use virtuals::VirtualSpliceCheckpoint;
 use eligibility::{
-    arr_close, el_splice_blocker, has_interior_scrollport, move_slice_preserving_inputs,
-    node_has_external_layout_dep, node_subtree_spliceable, path_eq_or_under, rect_close,
-    repair_child_keys,
+    arr_close, el_splice_blocker_with_focus, extend_coalesceable_keyed_leaf_run,
+    move_slice_preserving_inputs, path_eq_or_under, rect_close, repair_child_keys,
 };
 use solve::{
     UntouchedScan, has_definite_size, is_independent_subtree_container, mark_plans_dirty_to_root,
@@ -55,7 +54,9 @@ const MAX_CHECKED_SIBLINGS: usize = 256;
     builder: RetainedBuilderFn,
     #[doc(hidden)] pub child: Option<El>,
     region_reads: crate::memo::RetainedRegionReads,
+    prev_keyboard_shift: Option<crate::KeyboardShift>,
     #[doc(hidden)] pub expected_focused_input: Option<String>,
+    expected_focused_control: Option<plan::ExpectedFocusedControl>,
     #[doc(hidden)] pub windowed_virtuals: Vec<String>,
     #[cfg(debug_assertions)]
     snapshot: Vec<String>,
@@ -161,6 +162,7 @@ impl Measurement<'_> {
                 for (plan_idx, plan) in plans.iter_mut().enumerate() {
                     active_plan_idx.set(Some(plan_idx));
                     let mut sub_cx = template_cx.clone();
+                    sub_cx.keyboard_inset_read = std::rc::Rc::new(std::cell::Cell::new(false));
                     sub_cx.a11y_active = base_a11y_active;
                     sub_cx.zoom = base_zoom;
                     sub_cx.reduced_motion = base_reduced_motion;
@@ -186,6 +188,7 @@ impl Measurement<'_> {
                         || child_cx.reduced_motion != base_reduced_motion
                         || child_cx.time_scale.to_bits() != base_time_scale.to_bits()
                         || child_cx.defaults != base_defaults
+                        || region_replayed.keyboard_shift != plan.prev_keyboard_shift
                         || child_cx.titlebar != base_titlebar
                         || child_cx.caption_color.is_some()
                         || child_cx.wm_state_read.get()
@@ -195,9 +198,18 @@ impl Measurement<'_> {
                         fallback = Some(RetainedFallbackReason::WindowSettingsChanged);
                         break;
                     }
-                    if let Some(reason) =
-                        el_splice_blocker(&child, &plan.path, plan.expected_focused_input.as_deref())
-                    {
+                    let blocker = el_splice_blocker_with_focus(
+                        &child,
+                        &plan.path,
+                        plan.expected_focused_input.as_deref(),
+                        plan.expected_focused_control.is_some(),
+                    );
+                    if let Some(reason) = match blocker {
+                        Some(RetainedFallbackReason::UnsupportedSubtree) | None => {
+                            plan.virtual_focus_blocker(&child).or(blocker)
+                        }
+                        Some(_) => blocker,
+                    } {
                         fallback = Some(reason);
                         break;
                     }
@@ -206,8 +218,12 @@ impl Measurement<'_> {
                     plan.region_reads = crate::memo::RetainedRegionReads {
                         window_size: child_cx.window_size_read.get(),
                         window_focused: child_cx.window_focused_read.get(),
+                        system_screen_reader: child_cx.system_screen_reader_read.get(),
                         clock_generation: child_cx.clock_generation_read.get(),
+                        keyboard_inset: child_cx.keyboard_inset_read.get(),
+                        blur_allowed: child_cx.blur_allowed_read.get(),
                         wall_wake: child_cx.wall_wake.get(),
+                        keyboard_shift: None,
                     }
                     .merge(region_replayed);
                     extra_edr_read |= child_cx.edr_headroom_read.get();
@@ -372,6 +388,7 @@ impl Measurement<'_> {
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
+        let mut parked_prev: Vec<(usize, Node)> = Vec::new();
         let mut spine_nodes: Vec<(usize, usize)> = Vec::new();
         let mut spine_siblings: Vec<(usize, usize)> = Vec::new();
         let mut too_many_siblings = false;
@@ -381,6 +398,7 @@ impl Measurement<'_> {
         let mut old_idx = 0usize;
         while old_idx < old_len {
             if plan_cursor < plans.len() && plans[plan_cursor].old_idx == old_idx {
+                let has_more_plans = plan_cursor + 1 < plans.len();
                 let plan = &mut plans[plan_cursor];
                 plan_cursor += 1;
 
@@ -416,13 +434,26 @@ impl Measurement<'_> {
                 );
                 path_buf.clear();
                 path_buf.push_str(&nodes[new_container_idx].path);
+                // Bound reuse strictly to `plan.old_idx + 1..plan.subtree_end`: earlier exterior
+                // nodes already marked their Taffy slots used, earlier dirty plans' unclaimed slots
+                // are parked as `Node::moved_stub` in `parked_prev`, `plan.old_idx` itself is a
+                // `moved_stub` whenever `container_moved` is true, and `plan_old_limit` caps the
+                // upper bound below trailing exterior nodes and later dirty plans.
+                let plan_old_limit = self.memo.present_len.min(plan.subtree_end);
+                let allow_memo_reuse = container_moved && post_flatten_blocker.is_none();
+                #[cfg(debug_assertions)]
+                let reused_before = reused.len();
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
-                    old_present_len: self.memo.present_len,
+                    old_present_len: plan_old_limit,
                     old_node_index: self.node_index,
-                    old_cursor: 0,
+                    old_cursor: (plan.old_idx + 1).min(plan_old_limit),
                     committing: self.committing,
-                    committed: &empty_committed,
+                    committed: if allow_memo_reuse {
+                        &self.memo_reuse.flattened
+                    } else {
+                        &empty_committed
+                    },
                     committed_lists: &empty_committed,
                     committed_siblings: None,
                     parked: None,
@@ -462,6 +493,17 @@ impl Measurement<'_> {
                 };
                 pending = memo_ctx.pending;
                 reused = memo_ctx.reused;
+                #[cfg(debug_assertions)]
+                for span in &reused[reused_before..] {
+                    debug_assert!(
+                        span.old_start > plan.old_idx && span.old_start + span.len <= plan.subtree_end,
+                        "retained splice reused span {}..{} outside dirty plan {}..{}",
+                        span.old_start,
+                        span.old_start + span.len,
+                        plan.old_idx + 1,
+                        plan.subtree_end,
+                    );
+                }
 
                 let child_mark = taffy.begin_children();
                 taffy.push_child(kid_slot);
@@ -477,40 +519,22 @@ impl Measurement<'_> {
                 debug_assert_eq!(synced_slot, container_taffy);
                 plan.dirty = dirty;
                 plan.new_subtree_end = nodes.len();
-                // Re-check newly flattened descendants because `bind_path` callbacks run during
-                // flatten and can inject children (such as virtual lists, inputs, or portals)
-                // that were not visible to `el_splice_blocker` or `window_retained_plans`.
-                for i in (new_container_idx + 1)..plan.new_subtree_end {
-                    let n = &nodes[i];
-                    let unwindowed_virtual = (n.virtual_list() || n.virtual_items())
-                        && !plan.windowed_virtuals.iter().any(|p| p == n.path.as_str());
-                    let missing_scrollport = n.virtual_list()
-                        && !has_interior_scrollport(&nodes, new_container_idx, i);
-                    if !node_subtree_spliceable(n, plan.expected_focused_input.as_deref())
-                        || unwindowed_virtual
-                        || missing_scrollport
-                        || n.text().is_some_and(|t| t.redacted)
-                        || self.retained.path_to_id.contains_key(n.path.as_str())
-                    {
-                        post_flatten_blocker.get_or_insert_with(|| {
-                            if n.input.is_some() || n.ime_cursor() {
-                                RetainedFallbackReason::FocusOrIme
-                            } else if self.retained.path_to_id.contains_key(n.path.as_str()) {
-                                RetainedFallbackReason::NestedRetained
-                            } else {
-                                RetainedFallbackReason::UnsupportedSubtree
-                            }
-                        });
-                        break;
-                    }
-                    if can_subtree
-                        && (node_has_external_layout_dep(n)
-                            || n.text_spec().is_some_and(|t| {
-                                t.cold.trailing_last_line.is_some()
-                                    || inline::has_auto_line_widgets(t)
-                            }))
-                    {
-                        can_subtree = false;
+                if let Some(reason) = plan.verify_flattened(
+                    &nodes,
+                    self.retained,
+                    self.defaults.web_focus,
+                    &mut can_subtree,
+                ) && (reason == RetainedFallbackReason::FocusOrIme
+                    || post_flatten_blocker.is_none())
+                {
+                    post_flatten_blocker = Some(reason);
+                }
+                if has_more_plans && post_flatten_blocker.is_none() {
+                    for k in (plan.old_idx + 1)..plan.subtree_end {
+                        if !self.nodes[k].is_moved_stub() {
+                            let stub = Node::moved_stub(&self.nodes[k]);
+                            parked_prev.push((k, std::mem::replace(&mut self.nodes[k], stub)));
+                        }
                     }
                 }
                 old_idx = plan.subtree_end;
@@ -541,11 +565,41 @@ impl Measurement<'_> {
                 {
                     sub_end += 1;
                 }
-                if self.nodes[old_idx].parent().is_some_and(|p| on_spine[p]) {
+                let old_parent = self.nodes[old_idx].parent();
+                let is_spine_sibling = old_parent.is_some_and(|p| on_spine[p]);
+                if is_spine_sibling {
                     if spine_siblings.len() < MAX_CHECKED_SIBLINGS {
                         spine_siblings.push((old_idx, nodes.len()));
                     } else {
                         too_many_siblings = true;
+                    }
+                }
+                if sub_end == old_idx + 1
+                    && sub_end < old_len
+                    && self.nodes[old_idx].in_flow()
+                    && let Some(old_p) = old_parent
+                {
+                    let limit = plans.get(plan_cursor).map_or(old_len, |p| p.old_idx.min(old_len));
+                    sub_end = extend_coalesceable_keyed_leaf_run(
+                        self.nodes,
+                        &nodes,
+                        &old_to_new,
+                        &on_spine,
+                        &taffy,
+                        old_idx,
+                        old_p,
+                        limit,
+                    );
+                    if is_spine_sibling && !too_many_siblings && sub_end > old_idx + 1 {
+                        let remaining = MAX_CHECKED_SIBLINGS - spine_siblings.len();
+                        let extra = sub_end - old_idx - 1;
+                        let new_base = nodes.len();
+                        for k in 1..=extra.min(remaining) {
+                            spine_siblings.push((old_idx + k, new_base + k));
+                        }
+                        if extra > remaining {
+                            too_many_siblings = true;
+                        }
                     }
                 }
                 let active_scan = if post_flatten_blocker.is_none()
@@ -569,6 +623,9 @@ impl Measurement<'_> {
             }
         }
 
+        for (k, orig) in parked_prev.drain(..) {
+            self.nodes[k] = orig;
+        }
         on_spine.clear();
         self.memo_reuse.remount_spine = on_spine;
         old_to_new.clear();
@@ -598,7 +655,15 @@ impl Measurement<'_> {
             return SpliceOutcome::Fallback;
         }
         let root_id = nodes[0].taffy;
-        let can_subtree = can_subtree && !scan.has_external_dep;
+        let can_subtree = can_subtree
+            && !scan.has_external_dep
+            && (scan.external_dep_nodes.is_empty()
+                || !solve::external_deps_touch_plans(
+                    &scan.external_dep_nodes,
+                    self.nodes,
+                    &nodes,
+                    &plans,
+                ));
         #[cfg(debug_assertions)]
         if can_subtree {
             debug_assert!(
@@ -638,10 +703,13 @@ impl Measurement<'_> {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
 
-        let mut bounds_ok = !too_many_siblings
-            || plans
-                .iter()
-                .all(|p| has_definite_size(layout.style(nodes[p.new_idx].taffy)));
+        let focus_fallback = (!self.focused_controls_survived(&plans, &nodes))
+            .then_some(RetainedFallbackReason::FocusOrIme);
+        let mut bounds_ok = focus_fallback.is_none()
+            && (!too_many_siblings
+                || plans
+                    .iter()
+                    .all(|p| has_definite_size(layout.style(nodes[p.new_idx].taffy))));
         if bounds_ok {
             bounds_ok = plans.iter().all(|p| {
                 rect_close(self.nodes[p.old_idx].local, nodes[p.new_idx].local)
@@ -672,7 +740,9 @@ impl Measurement<'_> {
             }
         }
 
-        if !bounds_ok {
+        if let Some(reason) = focus_fallback
+            .or_else(|| (!bounds_ok).then_some(RetainedFallbackReason::LayoutBoundsChanged))
+        {
             let mut layout = layout;
             if can_subtree {
                 mark_plans_dirty_to_root(&mut layout, &nodes, &plans, true);
@@ -692,8 +762,7 @@ impl Measurement<'_> {
             if let Some(cp) = self.splice_undo.take() {
                 cp.rollback_measurement(&mut self);
             }
-            self.retained
-                .note_fallback(RetainedFallbackReason::LayoutBoundsChanged);
+            self.retained.note_fallback(reason);
             return SpliceOutcome::Fallback;
         }
 
@@ -736,7 +805,9 @@ impl Measurement<'_> {
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
             shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
-            clock_generation_read: None,
+            blur_allowed_read: None,
+            system_screen_reader_read: None,
+            clock_generation_read: None, keyboard_inset_read: None,
             view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,

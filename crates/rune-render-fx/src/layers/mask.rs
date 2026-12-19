@@ -68,6 +68,7 @@ crate::pod::impl_pod_zeroable!(MaskUniforms {
 /// `MaskUniforms` block. Multiplies premultiplied RGBA uniformly by the evaluated gradient mask
 /// alpha so the premultiplied invariant (`rgb <= a`) holds in both `srgb_blend == true` (sRGB
 /// premultiplied) and `srgb_blend == false` (linear premultiplied) modes.
+#[cfg(not(target_arch = "wasm32"))]
 pub const WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -198,6 +199,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return color * alpha;
 }
 "#;
+/// Linear-mask layer composite shader body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const WGSL: &str = crate::fx_wgsl::LAYER_MASK;
 
 /// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for linear-mask layer composites.
 pub fn source() -> String {

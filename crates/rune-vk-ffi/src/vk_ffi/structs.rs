@@ -221,6 +221,16 @@ vk_out_struct!(PhysicalDeviceTimelineSemaphoreFeatures, PHYSICAL_DEVICE_TIMELINE
 vk_out_struct!(PhysicalDeviceSamplerYcbcrConversionFeatures, PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES, {
     sampler_ycbcr_conversion: Bool32,
 });
+vk_out_struct!(PhysicalDevice16BitStorageFeatures, PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, {
+    storage_buffer16_bit_access: Bool32,
+    uniform_and_storage_buffer16_bit_access: Bool32,
+    storage_push_constant16: Bool32,
+    storage_input_output16: Bool32,
+});
+vk_out_struct!(PhysicalDeviceShaderFloat16Int8Features, PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, {
+    shader_float16: Bool32,
+    shader_int8: Bool32,
+});
 vk_out_struct!(PhysicalDeviceDescriptorIndexingFeatures, PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, {
     shader_input_attachment_array_dynamic_indexing: Bool32,
     shader_uniform_texel_buffer_array_dynamic_indexing: Bool32,
@@ -656,6 +666,8 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 520);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 96);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 32);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 24);
 };
 #[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
 const _: () = {
@@ -666,6 +678,8 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 520);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 88);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 24);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 16);
 };
 #[cfg(target_arch = "x86")]
 const _: () = {
@@ -676,4 +690,6 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 456);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 88);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 24);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 16);
 };

@@ -94,6 +94,8 @@ mod t_el_input {
     #[allow(unused_imports)] use rune_core::HashSet;
     #[cfg(test)]
     mod pool_tests;
+    #[cfg(test)]
+    mod share_tests;
 }
 #[cfg(test)]
 #[path = "el/layout"]

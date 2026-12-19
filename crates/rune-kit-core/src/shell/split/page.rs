@@ -55,6 +55,12 @@ impl Page {
     pub fn titlebar(self, on: bool) -> Self {
         Self { split: self.split.titlebar(on), titlebar: on, ..self }
     }
+    /// Controls whether the shell's built-in titlebar and toolbar bands drag the window (default
+    /// `true`), matching [`SplitView::window_drag`]. A pre-built [`Self::toolbar`] that calls
+    /// [`Toolbar::window_drag`] keeps its own setting.
+    pub fn window_drag(self, enabled: bool) -> Self {
+        Self { split: self.split.window_drag(enabled), ..self }
+    }
     /// Overrides the shell's outer background fill (`None` omits the fill), matching
     /// [`SplitView::background`].
     pub fn background(self, color: Option<Color>) -> Self {

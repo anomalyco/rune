@@ -28,8 +28,14 @@ impl RuntimeCore {
     /// Returns whether `sync_modals` or `sync_follows` ran a focus-change callback that dirtied
     /// state (or latched a follow-up focus request), so `commit` can reflect it in the same frame.
     #[doc(hidden)] pub fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
+        // Keep deferred exterior anchor skips alive across a retained splice so a same-frame
+        // follow-up commit (focus, keymap, selection unfreeze, or mount) can still recapture them
+        // against the pre-splice `built_ids` / `paint.drawn` after `finalize_apply` clears `built`.
+        if measured.kind != relayout::CommitKind::Retained || !self.tree.built {
+            self.scroll.clear_scoped_anchor_skips();
+        }
         let _apply_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, shortcuts_inhibit_status_read, clock_generation_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let rebound_press = self.rebound_press_path(&nodes);
         let unfroze_ids = std::mem::take(&mut self.edit.selectable.unfroze_ids);
         self.commit.defaults = defaults;
@@ -44,7 +50,9 @@ impl RuntimeCore {
         if let Some(reads) = shader_status_reads { self.host.shader_status_reads = reads; }
         if let Some(read) = network_status_read { self.host.network_status_read = read; }
         if let Some(read) = shortcuts_inhibit_status_read { self.host.shortcuts_inhibit_status_read = read; }
+        if let Some(read) = blur_allowed_read { self.host.blur_allowed_read = read; } if let Some(read) = system_screen_reader_read { self.host.system_screen_reader_read = read; }
         if let Some(read) = clock_generation_read { self.host.clock_generation_read = read; }
+        if let Some(read) = keyboard_inset_read { self.host.keyboard_inset_read = read; }
         if let Some(wake) = view_wall_wake { self.host.base_view_wall_wake = wake; }
         if let Some(read) = app_drag_read { self.pointer.app_drag.preview.note_view_commit(read.mask, read.drag); }
         let reduced_motion_unchanged = reduced_motion == self.reduced_motion && self.scene.store().reduced_motion() == reduced_motion;
@@ -192,7 +200,7 @@ impl RuntimeCore {
         // mutations through `Runtime::scene`) occurred since then.
         let assume_old_present = prev_summary_valid
             && !culled_any
-            && scratch.last_apply_scene_gen == Some(self.scene.mutation_gen());
+            && scratch.last_apply_scene_gen == Some(self.scene.presence_gen());
         let mut flying_idx = flying::FlyingIndex::new(&self.motion.flying);
         let mut skip_spans = std::mem::take(&mut self.commit.memo_reuse.skip_scratch);
         self.commit.clean_apply_spans_with_summary(
@@ -206,13 +214,12 @@ impl RuntimeCore {
         let unseen = self.unseen_before_and_after(&nodes, &skip_spans, unseen_needed, next_summary.flags.has_non_preorder(), &mut scratch.unseen, &mut scratch.old_finder);
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && !matches!(kind, relayout::CommitKind::Relayout) {
-            let has_unkeyed_abs = cfg!(debug_assertions)
-                || self.commit.key_diagnostics.warnings.is_some()
-                || unkeyed::has_unkeyed_abs(&next_summary, &nodes, &taffy);
-            unkeyed::check_unkeyed_shifts_with_abs(
+            let old_preorder = prev_summary_valid && !scratch.prev_summary.flags.has_non_preorder();
+            unkeyed::check_unkeyed_shifts_with_summary(
                 &self.tree.nodes[..old_present_len], &nodes, &memo_reused, &self.tree.node_index, &taffy,
                 &mut self.commit.key_diagnostics.warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
-                &mut scratch.unkeyed_touched, &mut unkeyed_snap, has_unkeyed_abs,
+                &mut scratch.unkeyed_touched, &mut unkeyed_snap,
+                &next_summary.unkeyed_out_of_flow, !next_summary.flags.has_non_preorder(), old_preorder,
             );
         }
         // `El::matched` elements of this tree: (id, index, newly mounted).
@@ -733,7 +740,7 @@ impl RuntimeCore {
         }
 
         // Scroll viewports: a new sticky viewport opens at the end.
-        scan::sync_scroll_viewports(&mut self.scroll.scrolls, &nodes, &next_summary.scroll, &concealed, self.viewport, tx);
+        scan::sync_scroll_viewports(&mut self.scroll.scrolls, &nodes, &next_summary.scroll, &next_summary.growth, next_summary.flags.has_non_preorder(), &concealed, self.viewport, tx);
         if let Some(ts) = self.pointer.touch_scroll()
             && next_summary.scroll.iter().any(|&si| nodes[si].id == ts.id() && nodes[si].hidden())
         {

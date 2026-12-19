@@ -251,6 +251,18 @@ impl Scene {
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
+    /// Monotonic counter bumped whenever a node is inserted, unmounted/removed, or changes
+    /// presence phase (`Present` / `Entering` / `Exiting`).
+    #[inline]
+    pub fn presence_gen(&self) -> u64 {
+        self.presence_gen
+    }
+
+    #[inline]
+    pub(crate) fn bump_presence_gen(&mut self) {
+        self.presence_gen = self.presence_gen.wrapping_add(1);
+    }
+
     #[inline]
     pub(super) fn alloc_birth(&mut self) -> u64 {
         let birth = self.next_birth;
@@ -337,6 +349,7 @@ impl Scene {
 
     fn remove_now_node(&mut self, i: usize) {
         self.bump_mutation_gen();
+        self.bump_presence_gen();
         if self.nodes[i].has_resting_children() {
             self.remove_resting_children_of_active(i);
         }

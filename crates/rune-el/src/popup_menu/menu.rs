@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use rune_json::{Value, json};
 
@@ -15,11 +17,12 @@ pub struct PopupItem {
     pub key_equivalent: Option<Shortcut>,
     #[doc(hidden)] pub symbol: Option<String>,
     pub access_key: Option<char>,
+    #[doc(hidden)] pub badge: Option<String>,
 }
 
 impl PopupItem {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
-        Self { id: id.into(), title: title.into(), enabled: true, checked: false, destructive: false, key_equivalent: None, symbol: None, access_key: None }
+        Self { id: id.into(), title: title.into(), enabled: true, checked: false, destructive: false, key_equivalent: None, symbol: None, access_key: None, badge: None }
     }
     pub fn enabled(mut self, enabled: bool) -> Self { self.enabled = enabled; self }
     /// A checkmark beside the title, as a picker shows its current value.
@@ -32,6 +35,19 @@ impl PopupItem {
     /// An SF Symbol shown before the title on macOS 11 and later, e.g. `"moon"`. Windows shows
     /// no symbol.
     pub fn symbol(mut self, name: impl Into<String>) -> Self { self.symbol = Some(name.into()); self }
+    /// A short status badge shown beside the title, such as `"offline"` or `"New"`. Empty strings
+    /// are treated as unset (`None`) so platforms that fall back to appending `" (badge)"` never
+    /// render `"title ()"`.
+    ///
+    /// Shown as a muted trailing chip in `Menu::from_popup_menu` and web pop-up menus, via
+    /// `NSMenuItemBadge` on macOS 14 and later, via `UIAction.subtitle` on iOS 15+ context menus,
+    /// and appended as `"title (badge)"` on Windows, macOS < 14, iOS < 15 context menus, and iOS
+    /// text-edit menus.
+    pub fn badge(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.badge = (!text.is_empty()).then_some(text);
+        self
+    }
     /// Explicit mnemonic access key for this item on Windows (and in-window fallback menus).
     /// Keeps literal `&` characters in `title` intact (such as `"Save & Close"`). Control
     /// characters, whitespace, and `&` are ignored. Ignored on macOS.
@@ -69,6 +85,28 @@ impl PopupItem {
     /// assert_eq!(PopupItem::new("plain", "Plain").symbol_name(), None);
     /// ```
     pub fn symbol_name(&self) -> Option<&str> { self.symbol.as_deref() }
+
+    /// The short badge text set with [`PopupItem::badge`], if any.
+    ///
+    /// ```
+    /// # use rune::PopupItem;
+    /// let item = PopupItem::new("host", "prod-db").badge("offline");
+    /// assert_eq!(item.badge_text(), Some("offline"));
+    /// assert_eq!(PopupItem::new("empty", "Empty").badge("").badge_text(), None);
+    /// assert_eq!(PopupItem::new("plain", "Plain").badge_text(), None);
+    /// ```
+    pub fn badge_text(&self) -> Option<&str> { self.badge.as_deref().filter(|b| !b.is_empty()) }
+}
+
+/// Formats a pop-up item title with a plain-text fallback badge (`"title (badge)"`) for platforms
+/// without native menu badges (Windows `HMENU`, macOS < 14, iOS < 15 context menus, and iOS
+/// text-edit menus). Returns `title` unchanged without allocating when `badge` is `None` or empty.
+#[doc(hidden)]
+pub fn format_title_with_badge<'a>(title: &'a str, badge: Option<&str>) -> Cow<'a, str> {
+    match badge.filter(|b| !b.is_empty()) {
+        Some(badge) => Cow::Owned(format!("{title} ({badge})")),
+        None => Cow::Borrowed(title),
+    }
 }
 
 /// One entry in a [`PopupMenu`]: an item, a separator, or a nested submenu.
@@ -246,6 +284,7 @@ impl PopupMenu {
                 if let Some(shortcut) = &item.key_equivalent { v["keyEquivalent"] = shortcut.to_string().into(); }
                 if let Some(symbol) = &item.symbol { v["symbol"] = symbol.clone().into(); }
                 if let Some(key) = item.access_key { v["accessKey"] = key.to_string().into(); }
+                if let Some(badge) = item.badge_text() { v["badge"] = badge.to_owned().into(); }
                 v
             }
             PopupEntry::Separator => json!({ "separator": true }),

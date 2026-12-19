@@ -266,10 +266,6 @@ impl<'a> Sheet<'a> {
     /// Mounts the overlay into `layer` while open and returns the anchored trigger element.
     /// Required when presenting as a desktop [`SheetDesktopPresentation::Popover`].
     pub fn build_with_trigger<S: 'static>(self, k: &Kit, cx: &Cx<S>, layer: &mut Vec<El>) -> El {
-        let metrics = SheetMetrics::new(cx.window_size(), cx.safe_area(), cx.keyboard_inset());
-        let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
-        let cfg = self.effective_config();
-        let presentation = self.resolved_presentation(metrics.viewport_width);
         let slot = live_slot(&self.key);
         let trig_key = trigger_key(&self.key);
 
@@ -282,8 +278,14 @@ impl<'a> Sheet<'a> {
             };
         }
 
+        let viewport = cx.window_size();
+        let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
+        let cfg = self.effective_config();
+        let presentation = self.resolved_presentation(viewport.0);
+
         match presentation {
             SheetPresentation::Sheet => {
+                let metrics = SheetMetrics::new(viewport, cx.safe_area(), cx.keyboard_inset());
                 let mut this = self;
                 let has_trigger = this.trigger.is_some();
                 let returned = match this.trigger.take() {

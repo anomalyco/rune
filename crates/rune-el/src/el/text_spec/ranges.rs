@@ -142,7 +142,7 @@ impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
             self.content.wipe();
-            if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+            if let Some(rare) = self.cold.get_mut_unique().and_then(|c| c.rare.get_mut_unique()) {
                 if let Some(src) = &mut rare.source {
                     wipe_string(&mut src.text);
                 }

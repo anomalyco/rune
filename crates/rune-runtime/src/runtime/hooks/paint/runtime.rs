@@ -47,6 +47,7 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn headless_shown_pixels_current(&self) -> bool { super::headless_shown_pixels_current(self) }
     #[inline(always)] #[doc(hidden)] pub fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool { super::step_headless(self, app, dt) }
     #[inline(always)] #[doc(hidden)] pub fn prepare_subtree_capture(&mut self, key: &str) -> Result<SubtreeCapture, String> { super::prepare_subtree_capture(self, key) }
+    #[inline(always)] #[doc(hidden)] pub fn prepare_subtree_capture_with(&mut self, key: &str, options: crate::el::SubtreeCaptureOptions) -> Result<SubtreeCapture, String> { super::prepare_subtree_capture_with(self, key, options) }
     #[inline(always)] #[doc(hidden)] pub fn sync_quiet_idle_upload_prefix(&mut self, patched: &[u32], pre: (u64, usize)) { super::sync_quiet_idle_upload_prefix(self, patched, pre) }
     #[inline(always)] #[doc(hidden)] pub fn upload_prefix_proof(&self, looped: bool) -> Option<UploadPrefixProof> { super::upload_prefix_proof(self, looped) }
     #[inline(always)] #[doc(hidden)] pub fn has_dirty_active_shape(&self) -> bool { super::has_dirty_active_shape(self) }

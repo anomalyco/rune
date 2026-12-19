@@ -197,53 +197,84 @@ impl super::MemoCache {
     /// `rune.runtime.memo.cold`, while `Rc`s shared solely with non-memo owners (such as
     /// `FrozenMap`, `ParkedKey::List`, or sibling clones) remain accurately counted once.
     #[doc(hidden)] pub fn seed_owned_rc_addrs(&self, seen: &mut rune_core::HashSet<usize>) {
-        fn visit_el(el: &crate::El, seen: &mut rune_core::HashSet<usize>) {
-            if let Some(k) = el.key.shared_str() {
-                seen.insert(std::ptr::from_ref(k).cast::<u8>().addr());
-            }
-            if let Some(h) = el.handlers.get() {
-                h.seed_rc_addrs(seen);
-            }
-            if let Some(ex) = el.vis.cold.extra_get()
-                && seen.insert(std::ptr::from_ref(ex).addr())
-                && let Some(vc) = ex.cold.get()
-                && seen.insert(std::ptr::from_ref(vc).addr())
-                && let Some(vr) = vc.rare.get()
-            {
-                seen.insert(std::ptr::from_ref(vr).addr());
-            }
-            if let Some(spec) = el.text.as_deref()
-                && seen.insert(std::ptr::from_ref(spec).addr())
-            {
-                let _ = spec.retained_bytes(seen);
-            }
-            if let Some(c) = el.cold.get()
-                && let Some(f) = c.focus.get()
-            {
-                seen.insert(std::ptr::from_ref(f).addr());
-            }
-            if let Some(shared) = el.memo_children()
-                && seen.insert(std::ptr::from_ref(shared.as_ref()).addr())
-            {
-                for child in &shared.children {
-                    visit_el(child, seen);
+        for e in self.entries.values().chain(self.digest_entries.values()) {
+            seed_entry_rc_addrs(e, seen);
+        }
+    }
+
+    /// Seeds `seen` with every shared `Rc` address already accounted inside the `MemoCache`
+    /// entries whose `Built::id` is in `built_ids` (`entries` and `digest_entries`, live and
+    /// cold).
+    ///
+    /// Unmatched entries are skipped without traversing their `El` trees, keeping parked-subtree
+    /// byte accounting strictly conservative for unrelated memos while stopping early once every
+    /// requested unique `Built::id` has been visited.
+    #[doc(hidden)] pub fn seed_built_rc_addrs(
+        &self,
+        built_ids: &rune_core::HashSet<u64>,
+        seen: &mut rune_core::HashSet<usize>,
+    ) {
+        let mut remaining = built_ids.len();
+        if remaining == 0 || self.is_empty() {
+            return;
+        }
+        for e in self.entries.values().chain(self.digest_entries.values()) {
+            if built_ids.contains(&e.built.id) {
+                seed_entry_rc_addrs(e, seen);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
                 }
             }
-            for child in &el.children {
+        }
+    }
+}
+
+fn seed_entry_rc_addrs(e: &super::Entry, seen: &mut rune_core::HashSet<usize>) {
+    fn visit_el(el: &crate::El, seen: &mut rune_core::HashSet<usize>) {
+        if let Some(k) = el.key.shared_str() {
+            seen.insert(std::ptr::from_ref(k).cast::<u8>().addr());
+        }
+        if let Some(h) = el.handlers.get() {
+            h.seed_rc_addrs(seen);
+        }
+        if let Some(ex) = el.vis.cold.extra_get()
+            && seen.insert(std::ptr::from_ref(ex).addr())
+            && let Some(vc) = ex.cold.get()
+            && seen.insert(std::ptr::from_ref(vc).addr())
+            && let Some(vr) = vc.rare.get()
+        {
+            seen.insert(std::ptr::from_ref(vr).addr());
+        }
+        if let Some(spec) = el.text.as_deref()
+            && seen.insert(std::ptr::from_ref(spec).addr())
+        {
+            let _ = spec.retained_bytes(seen);
+        }
+        if let Some(c) = el.cold.get()
+            && let Some(f) = c.focus.get()
+        {
+            seen.insert(std::ptr::from_ref(f).addr());
+        }
+        if let Some(shared) = el.memo_children()
+            && seen.insert(std::ptr::from_ref(shared.as_ref()).addr())
+        {
+            for child in &shared.children {
                 visit_el(child, seen);
             }
         }
+        for child in &el.children {
+            visit_el(child, seen);
+        }
+    }
 
-        for e in self.entries.values().chain(self.digest_entries.values()) {
-            if let Some(k) = e.key.as_ref() {
-                seen.insert(std::ptr::from_ref(k.as_ref()).cast::<u8>().addr());
-            }
-            visit_el(&e.built.root, seen);
-            if seen.insert(std::ptr::from_ref(e.built.children.as_ref()).addr()) {
-                for child in &e.built.children.children {
-                    visit_el(child, seen);
-                }
-            }
+    if let Some(k) = e.key.as_ref() {
+        seen.insert(std::ptr::from_ref(k.as_ref()).cast::<u8>().addr());
+    }
+    visit_el(&e.built.root, seen);
+    if seen.insert(std::ptr::from_ref(e.built.children.as_ref()).addr()) {
+        for child in &e.built.children.children {
+            visit_el(child, seen);
         }
     }
 }

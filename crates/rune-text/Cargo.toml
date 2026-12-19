@@ -6,7 +6,7 @@ license.workspace = true
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 
 [features]
-default = ["text-full", "embedded-fonts", "icons", "png", "svg", "web-browser", "rune-image/default"]
+default = ["text-full", "embedded-fonts", "icons", "png", "svg", "web-browser", "aat", "autohint", "tt-hinting", "rune-image/default"]
 # Full deterministic cross-platform text stack (`rune-font`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery). Enabled by default so Rune
 # and downstream apps preserve existing rendering behaviour unchanged.
@@ -84,11 +84,32 @@ embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
 embedded-mono = ["text-full", "rune-text-fonts/embedded-mono"]
+# Apple Advanced Typography (AAT) layout tables (`morx`, `kerx`, `trak`, `feat`, `ankr`) in
+# `rune-font/aat`. Enabled by `default` only (not implied by `text-full` or `web-browser`); omit
+# under `default-features = false` to fall back to OpenType `GSUB`/`GPOS` and legacy `kern`.
+aat = ["text-full", "rune-font?/aat"]
+# Light vertical-only autohinting (`rune-font/autohint`) on native and WASI targets; automatically
+# compiled out on browser `wasm32-unknown-unknown`, where Rune's outline policy never selects it.
+# Enabled by `default` only (not implied by `text-full` or `web-browser`).
+autohint = ["text-full", "rune-font?/autohint"]
+# TrueType v40 bytecode hinting interpreter (`rune-font/tt-hinting`). Enabled by `default` only
+# (not implied by `text-full` or `web-browser`); omit under `default-features = false` to emit
+# scaled unhinted outlines instead.
+tt-hinting = ["text-full", "rune-font?/tt-hinting"]
 # Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
 # (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
-# OS system ICU delegation (`icu.dll` on Windows, `libicucore.A.dylib` on Apple, `libicu.so` on
-# Android, `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
+# OS system delegation (`icu.dll` on Windows, public `CoreFoundation` `CFStringTokenizer` on Apple
+# by default or `libicucore.A.dylib` with `apple-private-apis`, `libicu.so` on Android,
+# `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
 segmenter-dictionaries = []
+# macOS/iOS: opt-in `libicucore.A.dylib` `ubrk_*` break-iterator delegation for complex-script
+# word and line segmentation (matching Chromium / `cjdict` on Japanese compounds such as `日本語`).
+# Apple's public SDK headers omit `ubrk.h`, so App Store review may reject an app built with it.
+# Off by default: no `libicucore` or `ubrk_*` symbol names are compiled in on Apple targets, and
+# `rune-text` uses public `CoreFoundation` `CFStringTokenizer` (whose Japanese tokenizer uses
+# Apple's MeCab splitter, splitting compounds such as `日本語` into `日本` + `語`) with
+# `rune-unicode`'s rule-based UAX #29 fallback.
+apple-private-apis = []
 # Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
 png = ["text-full", "rune-image/png", "rune-text-raster/png"]
@@ -101,14 +122,14 @@ icons = ["text-full", "rune-text-raster?/icons"]
 # restricted colour SVG icons synchronously via native Canvas 2D (`Path2D` + 2D context) driven by
 # `rune-svg`.
 svg = ["text-full", "icons", "rune-image/svg", "rune-svg/svg", "rune-text-raster/svg"]
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli`.
-# Off by default on native targets so minimal windows omit `rune-brotli` (and its
-# 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
-# enables WOFF2 decoding for fetched web fonts.
+# Opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` across all targets (native,
+# WASI, and browser `wasm32`). Off by default so minimal native and web builds omit `rune-brotli`
+# (and its 122,784-byte static RFC 7932 dictionary) and WOFF2 table reconstruction.
 woff2 = ["text-full", "rune-text-fonts/woff2"]
-# No-op compatibility feature alias retained after migrating from `skrifa` to `rune-font` (DEP-6).
-# `text-full` provides TrueType v40 hinting (`SmoothLcd`/`Vertical`) and light vertical
-# autohinting (`AutoLight`) directly via `rune-font`.
+# Compatibility feature alias retained after migrating from `skrifa` to `rune-font` (DEP-6).
+# Implies `text-full` only; enable `tt-hinting` and/or `autohint` (both included in `default`)
+# under `default-features = false` if TrueType v40 bytecode hinting or light vertical autohinting
+# is desired.
 autohint-shaping = ["text-full"]
 
 [dependencies]

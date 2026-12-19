@@ -1,7 +1,11 @@
 use std::cell::Cell;
 
 use rune::el::InputSpec;
-use rune::{Cx, El, Env, Ime, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, col, el, memo, text};
+use rune::text::ParagraphLayout;
+use rune::{
+    Cx, El, Env, Ime, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, Tracked, col, el,
+    memo, region, text,
+};
 
 use super::{TextArea, TextField, TextInput};
 #[cfg(feature = "code-editor")]
@@ -136,7 +140,10 @@ fn verify_control_ping_pong(kind: ControlKind, size: usize) {
     assert_eq!(InputSpec::pool_len(), 1, "{kind:?} size={size}: one warm slot must be parked");
     assert_eq!(
         InputSpec::pool_leased_bytes(),
-        std::mem::size_of::<InputSpec>() + cap_a,
+        std::mem::size_of::<InputSpec>()
+            + std::mem::size_of::<TextEdit>()
+            + 2 * std::mem::size_of::<usize>()
+            + cap_a,
         "{kind:?} size={size}: pool lease must match parked buffer A",
     );
 
@@ -645,5 +652,147 @@ fn kit_pool_releases_parked_capacity_on_rest_trim_hook_and_drop() {
             (0, 0),
             "drop(rt) must release parked kit snapshot capacity",
         );
+    });
+}
+
+#[test]
+fn changed_memo_and_region_textarea_preserves_edit_hint_and_reuses_snapshot_buffer() {
+    on_fresh_thread(|| {
+        fn check(use_memo: bool) {
+            struct CachedAreaState {
+                doc: Tracked<TextEdit>,
+                tick: u32,
+                use_memo: bool,
+                builds: Cell<usize>,
+                probe: SnapshotProbe,
+            }
+
+            fn view(s: &CachedAreaState, _: &mut Cx<CachedAreaState>) -> El {
+                let k = Kit::neutral(true);
+                let build = || {
+                    s.builds.set(s.builds.get() + 1);
+                    let ctl = TextArea::new(&s.doc)
+                        .rows(14)
+                        .on_edit(|s: &mut CachedAreaState| &mut *s.doc);
+                    s.probe.record(&ctl.spec);
+                    ctl.build(&k)
+                };
+                let editor = if s.use_memo {
+                    memo("doc", &*s.doc, build)
+                } else {
+                    region("doc", build)
+                };
+                col()
+                    .size(680.0, 470.0)
+                    .child(text(format!("tick {}", s.tick)).key("tick"))
+                    .child(editor)
+            }
+
+            let tag = if use_memo { "memo" } else { "region" };
+            InputSpec::clear_pool();
+            let mut doc = TextEdit::new(make_ascii_doc(SMALL_DOC_BYTES));
+            doc.focused = true;
+            doc.anchor = 2;
+            doc.focus = 2;
+
+            let mut rt = Runtime::new(
+                CachedAreaState {
+                    doc: Tracked::new(doc),
+                    tick: 0,
+                    use_memo,
+                    builds: Cell::new(0),
+                    probe: SnapshotProbe::default(),
+                },
+                view,
+                (680.0, 470.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+
+            let assert_preserved = |rt: &Runtime<CachedAreaState>, label: &str| -> (usize, usize) {
+                let (probe_ptr, probe_cap, probe_len) = rt.state.probe.get();
+                assert_eq!(probe_len, rt.state.doc.text.len(), "{label}: len mismatch");
+                assert_eq!(
+                    rt.input_snapshot_buffer("doc"),
+                    Some((probe_ptr, probe_cap)),
+                    "{label}: mounted TextArea must share snapshot buffer without cloning",
+                );
+                let focused = rt.core().focused_input().expect("focused TextArea input");
+                assert_eq!(focused.edit.text.as_ptr().addr(), probe_ptr);
+                assert!(
+                    focused.edit.text == rt.state.doc.text,
+                    "{label}: mounted snapshot text must match live model",
+                );
+                let want_hash = TextEdit::hash_bytes(rt.state.doc.text.as_bytes());
+                assert_eq!(focused.edit.certified_text_hash(), Some(want_hash));
+                assert_eq!(
+                    ParagraphLayout::hint_content_hash(focused.edit.text.as_str()),
+                    Some(want_hash),
+                    "{label}: edit hint must survive borrowed flatten",
+                );
+                (probe_ptr, probe_cap)
+            };
+
+            let mut ptr_a = 0;
+            let mut ptr_b = 0;
+            for step in 1..=8usize {
+                let before = rt.state.doc.text.len();
+                rt.ime(Ime::Commit("Q".into()));
+                rt.frame(step as f64 / 60.0);
+                assert_eq!(rt.state.doc.text.len(), before + 1);
+                assert_eq!(rt.state.doc.focus, 2 + step);
+                let (ptr, cap) = assert_preserved(&rt, &format!("{tag}/edit-{step}"));
+                assert!(cap <= before + 1 + MAX_BOUNDED_SLACK);
+                assert_eq!(InputSpec::pool_len(), 1);
+                if step == 3 {
+                    ptr_a = ptr;
+                } else if step == 4 {
+                    ptr_b = ptr;
+                    assert_ne!(ptr_a, ptr_b);
+                } else if step >= 5 {
+                    let expected = if step % 2 == 1 { ptr_a } else { ptr_b };
+                    assert_eq!(ptr, expected, "{tag}/edit-{step}: must ping-pong pooled buffers");
+                }
+            }
+
+            // Blur, refocus, and edit again without corrupting or cloning the shared snapshot.
+            rt.update(|s, tx| {
+                s.doc.focused = false;
+                tx.blur();
+            });
+            rt.frame(9.0 / 60.0);
+            assert!(rt.core().focused_input().is_none());
+            rt.update(|s, _| s.doc.focused = true);
+            rt.frame(10.0 / 60.0);
+            assert!(rt.core().focused_input().is_some());
+
+            let before = rt.state.doc.text.len();
+            rt.ime(Ime::Commit("Q".into()));
+            rt.frame(11.0 / 60.0);
+            assert_eq!(rt.state.doc.text.len(), before + 1);
+            let steady_buf = assert_preserved(&rt, &format!("{tag}/after-refocus"));
+
+            // Sibling-only tick hits cache without rebuilding or changing the snapshot buffer.
+            let builds_before = rt.state.builds.get();
+            rt.update(|s, _| s.tick += 1);
+            rt.frame(12.0 / 60.0);
+            assert_eq!(rt.state.builds.get(), builds_before);
+            assert_eq!(rt.input_snapshot_buffer("doc"), Some(steady_buf));
+
+            // Direct same-length replacement refreshes the certified hash and edit hint live.
+            let before_hash = TextEdit::hash_bytes(rt.state.doc.text.as_bytes());
+            let before_builds = rt.state.builds.get();
+            rt.update(|s, _| s.doc.text.replace_range(0..1, "Z"));
+            rt.frame(13.0 / 60.0);
+            assert_ne!(TextEdit::hash_bytes(rt.state.doc.text.as_bytes()), before_hash);
+            assert_eq!(rt.state.builds.get(), before_builds + 1);
+            let _ = assert_preserved(&rt, &format!("{tag}/same-len"));
+
+            drop(rt);
+            assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+        }
+
+        check(false);
+        check(true);
     });
 }

@@ -386,3 +386,41 @@ fn a_launch_fill_does_not_paint_a_transparent_layout_wrapper() {
     }
     panic!("launch never landed");
 }
+
+#[test]
+fn launch_rising_gated_holds_and_releases_gate_and_handles_reduce_or_miss() {
+    let goal = Color::srgb(0x235cb0).alpha(0.4);
+    for clearance in [48.0_f32, 0.0, f32::NAN] {
+        let mut rt = preview(Some(Color::WHITE), goal);
+        let gate = Live::new(1.0_f32);
+        rt.update(|s, tx| {
+            s.sent = true;
+            tx.launch_rising_gated("preview", "bubble", clearance, gate.clone());
+        });
+        for k in 0..600 {
+            let moving = rt.frame(1.0 / 120.0);
+            let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("bubble")).unwrap();
+            if k == 0 {
+                assert_eq!(gate.get(), 0.0, "gate held at takeoff (clearance={clearance})");
+            }
+            if !moving {
+                assert_eq!(bubble.rect, bubble.target);
+                assert_eq!(gate.get(), 1.0, "gate released on land (clearance={clearance})");
+                break;
+            }
+            assert!(k < 599, "rising gated launch never landed (clearance={clearance})");
+        }
+    }
+
+    for (reduced, target) in [(true, "bubble"), (false, "missing")] {
+        let mut rt = preview(Some(Color::WHITE), Color::BLACK);
+        rt.set_system_reduced_motion(reduced);
+        let gate = Live::new(1.0_f32);
+        rt.update(|s, tx| {
+            s.sent = true;
+            tx.launch_rising_gated("preview", target, 48.0, gate.clone());
+        });
+        rt.frame(1.0 / 120.0);
+        assert_eq!(gate.get(), 1.0);
+    }
+}

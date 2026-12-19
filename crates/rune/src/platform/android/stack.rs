@@ -39,8 +39,19 @@ use super::surface::AndroidSurface;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 pub(crate) mod inspect;
 mod lifecycle;
+pub(crate) mod render_error;
 mod saved_state;
 mod shutdown;
+
+#[cfg(target_os = "android")]
+pub(crate) type DrawnTopFrame = (EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync));
+
+#[cfg(target_os = "android")]
+pub(crate) enum DrawTopOutcome {
+    Ready(DrawnTopFrame),
+    None,
+    Error { window_key: Option<String>, message: String },
+}
 
 /// Outcome of handling an Android system Back press on the top page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +84,7 @@ pub(crate) struct PageStack {
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
     pending_presence_owner: Option<(u64, usize)>,
+    pub(crate) render_fallback: render_error::RenderFallbackState,
 }
 
 impl PageStack {
@@ -92,6 +104,7 @@ impl PageStack {
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
             pending_presence_owner: None,
+            render_fallback: render_error::RenderFallbackState::default(),
         }
     }
 
@@ -573,6 +586,30 @@ impl PageStack {
         received
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn finish_draw_top(
+        &mut self,
+        top_slot: usize,
+        mut frame: EmbedFrame,
+        haptics: Vec<Haptic>,
+        pick_step: PickStep,
+        presence_step: PresenceStep,
+    ) -> DrawTopOutcome {
+        if let PickStep::Start(ref req) = pick_step {
+            self.pending_pick_owner = Some((req.id, top_slot));
+        }
+        if let PresenceStep::Start(ref req) = presence_step {
+            self.pending_presence_owner = Some((req.id, top_slot));
+        }
+        if self.pump() {
+            frame.animating = true;
+        }
+        let editor = self
+            .top_page_mut()
+            .map_or((EditorSnapshot::default(), WindowSync::NONE), |p| p.sample_editor());
+        DrawTopOutcome::Ready((frame, haptics, pick_step, presence_step, editor))
+    }
+
     /// Draws the current top visible page onto the shared `AndroidSurface`, then pumps any
     /// windows or close requests queued during the frame. Callers must pump pending opens and
     /// sync `exclude_from_capture` before calling so a newly visible secure page is never drawn
@@ -582,49 +619,32 @@ impl PageStack {
         &mut self,
         surface: &mut AndroidSurface,
         target: Option<crate::time::Instant>,
-    ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
-        let top_slot = *self.visible_stack.last()?;
+    ) -> DrawTopOutcome {
+        if self.render_fallback.is_failed() {
+            return DrawTopOutcome::None;
+        }
+        let Some(&top_slot) = self.visible_stack.last() else {
+            return DrawTopOutcome::None;
+        };
         surface.note_active_page(top_slot);
         let env = self.env.clone();
         let wake = self.waker.clone();
         let refresh_hz = self.refresh_hz;
-        let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-            Some(page) => (page.draw(surface, env, &wake, target, refresh_hz), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
-            None => return None,
+        let Some(page) = self.slots.get_mut(top_slot).and_then(Option::as_mut) else {
+            return DrawTopOutcome::None;
         };
-        if let PickStep::Start(ref req) = pick_step {
-            self.pending_pick_owner = Some((req.id, top_slot));
-        }
-        if let PresenceStep::Start(ref req) = presence_step {
-            self.pending_presence_owner = Some((req.id, top_slot));
-        }
-        let mut frame = match result {
+        let frame = match page.draw(surface, env, &wake, target, refresh_hz) {
             Ok(frame) => frame,
-            Err(err) => {
-                let window_key = self
-                    .slots
-                    .get(top_slot)
-                    .and_then(Option::as_deref)
-                    .map(AndroidPage::key);
-                let msg = format!("android page draw failed: {err}");
-                eprintln!("rune: {msg}");
-                rune_core::diagnostic::emit(
-                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                    rune_core::diagnostic::DiagnosticSeverity::Error,
-                    rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
-                    window_key,
-                    &msg,
-                );
-                return None;
+            Err(message) => {
+                return DrawTopOutcome::Error {
+                    window_key: Some(page.key().to_owned()),
+                    message,
+                };
             }
         };
-        if self.pump() {
-            frame.animating = true;
-        }
-        let editor = self
-            .top_page_mut()
-            .map_or((EditorSnapshot::default(), WindowSync::NONE), |p| p.sample_editor());
-        Some((frame, haptics, pick_step, presence_step, editor))
+        let (haptics, pick_step, presence_step) =
+            (page.take_haptics(), page.take_file_pick(), page.take_user_presence());
+        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step)
     }
 
     #[cfg(target_os = "android")]

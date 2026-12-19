@@ -4,9 +4,10 @@ use rune_alloc::SmallBuf;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferTransition, BufferUses, Color, DeviceDescriptor, ErrorFilter, Extent3d, IndexFormat,
-    InstanceDescriptor, LoadOp, Operations, RequestAdapterOptions, StoreOp, TextureDimension,
-    TextureFormat, TextureTransition, TextureUsages, TextureUses, TextureViewDescriptor,
+    BufferDescriptor, BufferTransition, BufferUsages, BufferUses, Color, DeviceDescriptor,
+    ErrorFilter, Extent3d, IndexFormat, InstanceDescriptor, LoadOp, Operations,
+    RequestAdapterOptions, StoreOp, TextureDimension, TextureFormat, TextureTransition,
+    TextureUsages, TextureUses, TextureViewDescriptor,
 };
 
 use super::super::{CommandEncoderDescriptor, Instance, TextureDescriptor};
@@ -144,6 +145,18 @@ fn dx12_with_raw_pass_borrows_hub_without_cloning_and_reports_errors() {
 
     let tex = device.create_texture(&sample_tex_desc());
     let view = tex.create_view(&TextureViewDescriptor::default());
+    let good_vb = device.create_buffer(&BufferDescriptor {
+        label: Some("dx12_good_vb"),
+        size: 16,
+        usage: BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
+    let non_vb = device.create_buffer(&BufferDescriptor {
+        label: Some("dx12_non_vb"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
     {
         let mut rp = enc.begin_render_pass(&RenderPassDescriptor {
@@ -174,6 +187,12 @@ fn dx12_with_raw_pass_borrows_hub_without_cloning_and_reports_errors() {
         let scope = device.push_error_scope(ErrorFilter::Validation);
         rp.set_bind_group(99, None::<&BindGroup>, &[]);
         assert!(rune_core::task::block_on(scope.pop()).is_some());
+        let ok_scope = device.push_error_scope(ErrorFilter::Validation);
+        rp.set_vertex_buffer(0, good_vb.slice(..));
+        assert!(rune_core::task::block_on(ok_scope.pop()).is_none());
+        let bad_scope = device.push_error_scope(ErrorFilter::Validation);
+        rp.set_vertex_buffer(0, non_vb.slice(..));
+        assert!(rune_core::task::block_on(bad_scope.pop()).is_some());
     }
     {
         let mut cp = enc.begin_compute_pass(&ComputePassDescriptor::default());

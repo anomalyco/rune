@@ -292,7 +292,10 @@ impl DriverBridge for dyn WindowApp + '_ {
 impl dyn WindowApp + '_ {
     #[doc(hidden)] pub fn covered_wake(&mut self) {
         self.driver(|rt, app| {
-            rt.set_system_screen_reader(crate::a11y_host::system_screen_reader_active());
+            let screen_reader = crate::a11y_host::system_screen_reader_active();
+            rt.set_system_screen_reader(screen_reader);
+            #[cfg(all(feature = "accessibility", target_os = "windows"))]
+            rt.set_a11y_expand_static_text_runs(screen_reader);
             rt.covered_wake(app);
         });
     }

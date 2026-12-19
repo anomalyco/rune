@@ -1,9 +1,9 @@
-//! Embedded FX WGSL shader sources and precompiled DX12 pass metadata (`5` FX `.wgsl` files and
-//! `33` FX `.dxbc` stage files across `14` standalone, paired, and inline passes).
+//! Embedded FX WGSL shader sources and precompiled DX12 pass metadata (`5` FX `.wgsl` files,
+//! `10` pre-minified `wasm32` inline FX WGSL constants across `7` modules, and `33` FX `.dxbc`
+//! stage files across `14` standalone, paired, and inline passes).
 //!
-//! Mounted from `uber_wgsl` (`super`) until `rune-render-fx` splits into its own crate. When
-//! `uber-shaders` (or `test`) is enabled, constants come directly from `fx_wgsl_gen.rs.inc`
-//! (verified byte-for-byte by `uber_wgsl_gen_tests`); when disabled, the local `flat_core_stub`
+//! When `uber-shaders` (or `test`) is enabled, constants come directly from `fx_wgsl_gen.rs.inc`
+//! (verified byte-for-byte by `fx_wgsl_gen_tests`); when disabled, the local `flat_core_stub`
 //! supplies matching empty constants so `Uber::FlatCore` builds skip `fx_wgsl_gen.rs.inc`
 //! completely.
 
@@ -42,6 +42,20 @@ mod flat_core_stub {
         BLUR_ATLAS,
         BLUR_ATLAS_COMPOSITE,
         LAYER_BLUR,
+    );
+
+    #[cfg(target_arch = "wasm32")]
+    empty_strs!(
+        AFFINE,
+        BACKDROP_FILTER_COMPOSITE,
+        CUTOUT,
+        DROP_SHADOW_ALPHA_BLUR,
+        DROP_SHADOW_COMPOSITE,
+        LAYER_MASK,
+        MOTION_BLUR,
+        SCROLL_FADE_BLUR_COMPOSITE_BODY,
+        SCROLL_FADE_BLUR_PASS1_BODY,
+        SCROLL_FADE_BLUR_PROGRESSIVE_GAUSSIAN,
     );
 
     #[cfg(target_os = "windows")]

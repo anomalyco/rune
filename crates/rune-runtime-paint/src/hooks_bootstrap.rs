@@ -15,17 +15,20 @@ use rune_runtime::runtime::RuntimeCore;
 use rune_runtime::runtime::hooks::edit::{
     DEFAULT_EDIT_PAINT_HOOKS, EditPaintHooks, register_edit_paint, register_edit_paint_bootstrap,
 };
+#[cfg(any(feature = "terminal-grid", test, feature = "test-helpers"))]
 use rune_runtime::runtime::hooks::grid::{
     DEFAULT_GRID_PAINT_HOOKS, GridPaintHooks, register_grid_paint, register_grid_paint_bootstrap,
 };
+#[cfg(any(feature = "icons", test, feature = "test-helpers"))]
+use rune_runtime::runtime::hooks::paint::{DEFAULT_ICON_PAINT_HOOKS, IconPaintHooks};
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 use rune_runtime::runtime::hooks::paint::{DEFAULT_SELECTION_PAINT_HOOKS, SelectionPaintHooks};
 #[cfg(feature = "media")]
 use rune_runtime::runtime::hooks::paint::{DEFAULT_VIDEO_PAINT_HOOKS, VideoPaintHooks};
 use rune_runtime::runtime::hooks::paint::{
-    self as hp, DEFAULT_ICON_PAINT_HOOKS, DEFAULT_NATIVE_VIEW_CONTROL, DEFAULT_PAINT_HOOKS,
-    DEFAULT_RETAINED_PRESENT_HOOKS, DEFAULT_VECTOR_PAINT_HOOKS, IconPaintHooks,
-    NativeViewPaintControl, PaintHooks, RetainedPresentHooks, VectorPaintHooks,
+    self as hp, DEFAULT_NATIVE_VIEW_CONTROL, DEFAULT_PAINT_HOOKS, DEFAULT_RETAINED_PRESENT_HOOKS,
+    DEFAULT_VECTOR_PAINT_HOOKS, NativeViewPaintControl, PaintHooks, RetainedPresentHooks,
+    VectorPaintHooks,
 };
 use rune_runtime::runtime::paint::state::PaintState;
 
@@ -46,6 +49,7 @@ fn record_moved_slice(ps: &mut PaintState, ids: &[NodeId]) {
 
 #[allow(clippy::needless_update)]
 static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
+    #[cfg(debug_assertions)]
     raster_check_on: paint_mod::raster_check::on,
     build: <RuntimeCore as paint_mod::build::PaintBuildCoreExt>::build,
     sticky_pinned_base_y: <RuntimeCore as paint_mod::build::cold::sticky::PaintBuildColdStickyCoreExt>::sticky_pinned_base_y,
@@ -133,25 +137,56 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     loop_step: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_step,
     #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
     loop_step: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_step,
-    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "retained-paint", test, feature = "test-helpers"),
+        not(all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(debug_assertions),
+            not(test),
+            not(feature = "test-helpers"),
+        )),
+    ))]
     loop_step_checked: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_step_checked,
-    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    #[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
     loop_step_checked: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_step_checked,
-    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "retained-paint", test, feature = "test-helpers"),
+        not(all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(debug_assertions),
+            not(test),
+            not(feature = "test-helpers"),
+        )),
+    ))]
     loop_check_on: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_check_on,
-    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    #[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
     loop_check_on: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_check_on,
-    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "retained-paint", test, feature = "test-helpers"),
+        not(all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(debug_assertions),
+            not(test),
+            not(feature = "test-helpers"),
+        )),
+    ))]
     loop_checked: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_checked,
-    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    #[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
     loop_checked: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_checked,
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     paints: <RuntimeCore as crate::runtime::paint_probe::PaintProbeCoreExt>::paints,
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     rich_scroll_samples: <RuntimeCore as crate::runtime::paint_probe::PaintProbeCoreExt>::rich_scroll_samples,
+    #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
     app_drag_window_pointer: <RuntimeCore as paint_mod::build::drag_preview::PaintBuildDragPreviewCoreExt>::app_drag_window_pointer,
+    #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
     app_drag_view_dirty: <RuntimeCore as paint_mod::build::drag_preview::PaintBuildDragPreviewCoreExt>::app_drag_view_dirty,
+    #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
     init_app_drag_preview: <RuntimeCore as paint_mod::build::drag_preview::PaintBuildDragPreviewCoreExt>::init_app_drag_preview,
+    #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
     sync_app_drag_preview: <RuntimeCore as paint_mod::build::drag_preview::PaintBuildDragPreviewCoreExt>::sync_app_drag_preview,
     paint_at_scale: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_at_scale,
     paint_at_scale_into: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_at_scale_into,
@@ -159,6 +194,8 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     paint_rect_at_scale_into: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_rect_at_scale_into,
     paint_subtree_at_scale: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_subtree_at_scale,
     prepare_subtree_capture: <RuntimeCore as paint_mod::build::subtree::PaintBuildSubtreeCoreExt>::prepare_subtree_capture,
+    prepare_subtree_capture_with: <RuntimeCore as paint_mod::build::subtree::PaintBuildSubtreeCoreExt>::prepare_subtree_capture_with,
+    #[cfg(debug_assertions)]
     check_resting_raster: <RuntimeCore as paint_mod::raster_check::PaintRasterCheckCoreExt>::check_resting_raster,
     evict_offscreen_text: <RuntimeCore as crate::runtime::text_fill::PaintTextFillCoreExt>::evict_offscreen_text,
     fill_text: <RuntimeCore as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text,
@@ -319,21 +356,26 @@ static IN_CRATE_VIDEO_PAINT_HOOKS: VideoPaintHooks = VideoPaintHooks {
     ..DEFAULT_VIDEO_PAINT_HOOKS
 };
 
+#[cfg(any(feature = "icons", test, feature = "test-helpers"))]
 #[allow(clippy::needless_update)]
 static IN_CRATE_ICON_PAINT_HOOKS: IconPaintHooks = IconPaintHooks {
     paint_leaf_icon: <RuntimeCore as paint_mod::content::icon::PaintContentIconCoreExt>::paint_leaf_icon,
-    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "animated-icons", test, feature = "test-helpers"),
+        any(feature = "retained-paint", test, feature = "test-helpers"),
+    ))]
     icon_slots_ready: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::icon_slots_ready_impl,
-    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
-    icon_slots_ready: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::icon_slots_ready_impl,
-    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "animated-icons", test, feature = "test-helpers"),
+        any(feature = "retained-paint", test, feature = "test-helpers"),
+    ))]
     predict_icon_slots: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::predict_icon_slots_impl,
-    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
-    predict_icon_slots: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::predict_icon_slots_impl,
-    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "animated-icons", test, feature = "test-helpers"),
+        any(feature = "retained-paint", test, feature = "test-helpers"),
+    ))]
     sample_icon_slots: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::sample_icon_slots_impl,
-    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
-    sample_icon_slots: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::sample_icon_slots_impl,
+    #[cfg(any(feature = "animated-icons", test, feature = "test-helpers"))]
     node_has_live_animated_icon: <RuntimeCore as paint_mod::cache_layer::PaintCacheLayerCoreExt>::node_has_live_animated_icon_impl,
     ..DEFAULT_ICON_PAINT_HOOKS
 };
@@ -360,6 +402,7 @@ static IN_CRATE_EDIT_PAINT_HOOKS: EditPaintHooks = EditPaintHooks {
     ..DEFAULT_EDIT_PAINT_HOOKS
 };
 
+#[cfg(any(feature = "terminal-grid", test, feature = "test-helpers"))]
 #[allow(clippy::needless_update)]
 static IN_CRATE_GRID_PAINT_HOOKS: GridPaintHooks = GridPaintHooks {
     paint_grid: <PaintState as paint_mod::grid::PaintStateGridExt>::paint_grid,
@@ -373,6 +416,7 @@ fn install_edit_paint_hooks() {
     register_edit_paint(IN_CRATE_EDIT_PAINT_HOOKS);
 }
 
+#[cfg(any(feature = "terminal-grid", test, feature = "test-helpers"))]
 #[cold]
 #[inline(never)]
 fn install_grid_paint_hooks() {
@@ -399,6 +443,7 @@ fn install_video_paint_hooks() {
     hp::register_video_paint(IN_CRATE_VIDEO_PAINT_HOOKS);
 }
 
+#[cfg(any(feature = "icons", test, feature = "test-helpers"))]
 #[cold]
 #[inline(never)]
 fn install_icon_paint_hooks() {
@@ -420,12 +465,14 @@ fn install_retained_present_hooks() {
 fn register_companion_bootstraps() {
     #[cfg(feature = "text-edit")]
     register_edit_paint_bootstrap(install_edit_paint_hooks);
+    #[cfg(any(feature = "terminal-grid", test, feature = "test-helpers"))]
     register_grid_paint_bootstrap(install_grid_paint_hooks);
     #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
     hp::register_selection_bootstrap(install_selection_paint_hooks);
     hp::register_vector_bootstrap(install_vector_paint_hooks);
     #[cfg(feature = "media")]
     hp::register_video_bootstrap(install_video_paint_hooks);
+    #[cfg(any(feature = "icons", test, feature = "test-helpers"))]
     hp::register_icon_bootstrap(install_icon_paint_hooks);
     hp::register_native_view_bootstrap(install_native_view_control);
     hp::register_retained_present_bootstrap(install_retained_present_hooks);

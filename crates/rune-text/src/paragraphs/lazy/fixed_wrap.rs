@@ -9,7 +9,7 @@
 use std::num::NonZeroU8;
 use std::ops::ControlFlow;
 
-use super::super::{Alignment, Family, TextInput};
+use super::super::{Alignment, Family, Flow, TextInput};
 use super::{AsciiLine, AsciiPairCache, Lazy, advance_waiting_y, printable_or_tab, tab_advance};
 
 /// Maximum source-paragraph byte length deferred via proportional `AsciiShapeTable` wrapping.
@@ -101,7 +101,9 @@ pub(super) const fn is_soft_wrap_before(bytes: &[u8], i: usize) -> bool {
 
 impl FixedWrapCfg {
     /// Whether `spec` qualifies at the input/layout level for fixed-pitch wrapped waiting deferral.
-    /// Scoped to editable inputs so read-only `by_line` layouts keep single-line-only waiting runs.
+    /// Editable inputs retain full eligibility; read-only `by_line` blocks qualify strictly for
+    /// start-aligned LTR monospace with `wrap_anywhere`, greedy wrapping, no letter spacing, and
+    /// no redaction (line-clamp and ellipsis are already excluded by `TextSpec::by_paragraph_for`).
     #[inline]
     pub(in crate::paragraphs) fn input_eligible(
         input: bool,
@@ -109,7 +111,16 @@ impl FixedWrapCfg {
         align: Alignment,
         can_defer: bool,
     ) -> bool {
-        input
+        let mode_ok = input
+            || (spec.by_line
+                && matches!(spec.style.family, Family::Mono | Family::SystemMono)
+                && align == Alignment::Start
+                && spec.paragraphs_flow().unwrap_or(spec.plaintext_flow()) == Flow::Ltr
+                && spec.wrap_anywhere
+                && !spec.pretty
+                && !spec.redacted
+                && spec.style.tracking == 0.0);
+        mode_ok
             && can_defer
             && spec.hanging_indent.is_none()
             && !spec.total_fit

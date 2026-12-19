@@ -1,10 +1,13 @@
 //! Unit tests for collision-resistant stable path-hash `Tape` keying across remounts/tab switches,
 //! historical `.runecap` capture ID stability, and physical `heap_bytes()` budget enforcement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::capture::{CaptureIdTable, CaptureOptions, CaptureRecorder, prepare_from_runtime};
-use super::tape::{REWIND_GAUGE, StableKey, Tape, quantize};
+use super::tape::ring::CHUNK_SIZE;
+use super::tape::{
+    DeltaRing, FIELDS, FrameClock, MASK_BITS, Mark, REWIND_GAUGE, StableKey, Tape, quantize,
+};
 use super::*;
 use crate::{Color, Cx, El, Env, Runtime, col, el};
 
@@ -316,9 +319,9 @@ fn runtime_tab_switches_preserve_historical_runecap_ids_across_remounts() {
 #[test]
 fn physical_heap_eviction_bounds_equal_size_churn_preserves_history_and_never_loops() {
     // 1. Equal-size ephemeral churn (150 elements replaced by 150 brand-new elements every frame,
-    //    so `live_base_count` stays flat at 170) under a 160 KiB physical cap. Actual disappearance
-    //    counting must trigger batched compaction and keep > 1 frame in history.
-    let max_bytes = 160 * 1024usize;
+    //    so `live_base_count` stays flat at 170) under a 256 KiB physical cap (sized for the raised
+    //    256-slot compaction batch so 2+ frames survive without draining to a single frame).
+    let max_bytes = 256 * 1024usize;
     let mut t = Tape::new(Rewind::DEFAULT_WINDOW_SECS, max_bytes);
     let mut expected_steady: BTreeMap<StableKey, Q> = BTreeMap::new();
 
@@ -432,5 +435,420 @@ fn physical_heap_eviction_bounds_equal_size_churn_preserves_history_and_never_lo
         }
         assert!(zero_cap.record_unchanged(1, 0.5, (320.0, 200.0)));
         assert_eq!(zero_cap.frames.len(), 1);
+    }
+}
+
+#[test]
+fn shrink_deque_hysteresis_keeps_headroom_and_push_frame_reuses_expired_slots() {
+    let q = quantize([10.0, 20.0, 60.0, 20.0], 1.0);
+    let mark_bytes = std::mem::size_of::<Mark>();
+
+    // 1. `Tape::frames` shrinks only past 2x `max(len, 16)` and keeps 1.25x growth headroom, so
+    //    subsequent pushes stay on the same backing buffer without frame-by-frame sawtooth.
+    let mut t = Tape::new(30.0, 1 << 20);
+    t.begin(0.0, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("steady"), || unreachable!());
+    t.end_for(1);
+    for step in 1..200u32 {
+        assert!(t.record_unchanged(1, f64::from(step) * 0.01, (400.0, 300.0)));
+    }
+    t.frames.reserve(600);
+    let inflated_cap = t.frames.capacity();
+    assert!(inflated_cap >= 800);
+    let non_frames = t.heap_bytes() - inflated_cap * mark_bytes;
+    t.max_bytes = non_frames + 300 * mark_bytes;
+
+    assert!(t.record_unchanged(1, 2.00, (400.0, 300.0)));
+    assert_eq!(t.frames.len(), 201);
+    let shrunk_cap = t.frames.capacity();
+    assert!(
+        shrunk_cap >= 201 + 201 / 4,
+        "frames shrink must preserve 1.25x headroom, got {shrunk_cap}"
+    );
+    assert!(
+        shrunk_cap < inflated_cap && shrunk_cap <= 300,
+        "frames shrink must release >2x slack ({inflated_cap} -> {shrunk_cap})"
+    );
+    assert!(t.heap_bytes() <= t.max_bytes);
+    for step in 201..241u32 {
+        assert!(t.record_unchanged(1, f64::from(step) * 0.01, (400.0, 300.0)));
+        assert_eq!(
+            t.frames.capacity(),
+            shrunk_cap,
+            "step {step}: growth within 1.25x headroom must not reallocate frames"
+        );
+    }
+
+    // 2. `FrameClock::shrink_hysteresis` keeps 1.25x headroom (floor 4).
+    let anchor_bytes = std::mem::size_of::<(u64, f64)>();
+    let mut clock = FrameClock::default();
+    let mut marks = VecDeque::new();
+    for k in 0..51u64 {
+        let dt_us = clock.push((k as f64) * 5_000.0, marks.is_empty());
+        marks.push_back(Mark { dt_us, byte_len: 0 });
+    }
+    assert_eq!(clock.anchor_count(), 50);
+    let peak_anchor_cap = clock.heap_bytes() / anchor_bytes;
+    for _ in 0..40 {
+        assert!(marks.pop_front().is_some());
+        clock.on_pop_front(marks.front_mut());
+    }
+    assert_eq!(clock.anchor_count(), 10);
+    clock.shrink_hysteresis();
+    let shrunk_anchor_cap = clock.heap_bytes() / anchor_bytes;
+    assert!(
+        shrunk_anchor_cap >= 10 + 10 / 4,
+        "clock shrink must keep 1.25x headroom, got {shrunk_anchor_cap}"
+    );
+    assert!(
+        shrunk_anchor_cap < peak_anchor_cap,
+        "clock shrink must reduce capacity ({peak_anchor_cap} -> {shrunk_anchor_cap})"
+    );
+
+    // 3. `DeltaRing::shrink_chunk_table_hysteresis` keeps 1.25x headroom across 25% growth.
+    let mut ring = DeltaRing::new();
+    for _ in 0..(33 * CHUNK_SIZE) {
+        ring.push_entry(0, 0, &[0; FIELDS]);
+    }
+    ring.drain_decode_prefix(25 * CHUNK_SIZE, |_, _, _| {});
+    assert_eq!(ring.chunk_count(), 8);
+    let table_before = ring.heap_bytes() - 8 * CHUNK_SIZE;
+    ring.shrink_chunk_table_hysteresis();
+    let table_after = ring.heap_bytes() - 8 * CHUNK_SIZE;
+    assert!(
+        table_after < table_before,
+        "chunk table shrink must drop >2x slack ({table_before} -> {table_after})"
+    );
+    for _ in 0..(2 * CHUNK_SIZE) {
+        ring.push_entry(0, 0, &[0; FIELDS]);
+    }
+    assert_eq!(ring.chunk_count(), 10);
+    assert_eq!(
+        ring.heap_bytes() - 10 * CHUNK_SIZE,
+        table_after,
+        "growing 8 -> 10 chunks (1.25x) must reuse the retained chunk table"
+    );
+
+    // 4. `push_frame` pre-evicts expired front frames before appending when `frames` is full,
+    //    so a steady-state window does not double `frames`.
+    let mut win = Tape::new(10.0, 1 << 20);
+    win.frames = VecDeque::with_capacity(64);
+    let cap = win.frames.capacity();
+    assert!(cap >= 64);
+    win.window = (cap as f64 - 0.5) * 0.01;
+    win.begin(0.0, (400.0, 300.0));
+    win.sample_tagged(1, q, false, Some("win"), || unreachable!());
+    win.end_for(1);
+    for step in 1..cap {
+        assert!(win.record_unchanged(1, (step as f64) * 0.01, (400.0, 300.0)));
+    }
+    assert_eq!(win.frames.len(), cap);
+    assert_eq!(win.frames.capacity(), cap);
+    for step in cap..(cap + 120) {
+        assert!(win.record_unchanged(1, (step as f64) * 0.01, (400.0, 300.0)));
+        assert_eq!(win.frames.len(), cap);
+        assert_eq!(
+            win.frames.capacity(),
+            cap,
+            "step {step}: steady-state window push must reuse expired front slot"
+        );
+    }
+}
+
+#[test]
+fn reclaim_for_budget_memoizes_noop_ring_scans_until_nonempty_eviction() {
+    let q = quantize([12.0, 24.0, 80.0, 20.0], 1.0);
+    let mark_bytes = std::mem::size_of::<Mark>();
+
+    // Expire frame 0 (which contains the initial sample) so the front of `frames` holds strictly
+    // empty (`byte_len == 0`) frames ahead of the 400 in-ring appear/disappear frames.
+    let mut t = Tape::new(1.5, 1 << 20);
+    t.begin(0.0, (400.0, 300.0));
+    t.sample_tagged(999, q, false, Some("steady"), || unreachable!());
+    t.end_for(1);
+    for step in 1..=200u32 {
+        assert!(t.record_unchanged(1, f64::from(step) * 0.01, (400.0, 300.0)));
+    }
+    t.window = 100.0;
+    t.begin(2.01, (400.0, 300.0));
+    t.sample_tagged(999, q, false, Some("steady"), || unreachable!());
+    for i in 1..=400u64 {
+        t.sample_tagged(i, q, false, Some("in_ring"), || unreachable!());
+    }
+    t.end_for(1);
+    t.begin(2.02, (400.0, 300.0));
+    t.sample_tagged(999, q, false, Some("steady"), || unreachable!());
+    t.end_for(1);
+    // Clear transient `present` / `next_present` slack from the 401-element frame while 400 < 512
+    // so `trim_unused` does not scan or compact `ring`, leaving `non_frames` strictly steady.
+    t.trim_unused();
+    assert_eq!(t.ring_live_scans(), 0);
+
+    let mut now = 2.02;
+    while t.frames.len() < t.frames.capacity() {
+        now += 0.01;
+        assert!(t.record_unchanged(1, now, (400.0, 300.0)));
+    }
+    let cap1 = t.frames.capacity();
+    let non_frames = t.heap_bytes() - cap1 * mark_bytes;
+    t.max_bytes = non_frames + (cap1 + cap1 / 2) * mark_bytes;
+    assert!(
+        t.ring.heap_bytes() <= t.max_bytes / 2,
+        "test requires table-dominated budget so reclaim_for_budget runs eagerly"
+    );
+    assert_eq!(t.ring_live_scans(), 0);
+
+    // First over-budget growth scans the ring once, finds 0 actual dead slots (all 400 remain in
+    // `ring`), memoizes the no-op scan, and drops only empty front frames to shrink `frames`.
+    now += 0.01;
+    assert!(t.record_unchanged(1, now, (400.0, 300.0)));
+    assert_eq!(t.names.len(), 401);
+    assert_eq!(t.ring_live_scans(), 1);
+    assert!(t.heap_bytes() <= t.max_bytes);
+    let evicted_after_first = t.evicted_frames;
+
+    // Grow again until the next doubling; neither `names.len()` nor `evicted_nonempty_frames`
+    // changed, so `reclaim_for_budget` must skip the redundant ring scan.
+    while t.frames.len() < t.frames.capacity() {
+        now += 0.01;
+        assert!(t.record_unchanged(1, now, (400.0, 300.0)));
+    }
+    let cap2 = t.frames.capacity();
+    t.max_bytes = non_frames + (cap2 + cap2 / 2) * mark_bytes;
+    now += 0.01;
+    assert!(t.record_unchanged(1, now, (400.0, 300.0)));
+    assert!(t.evicted_frames > evicted_after_first);
+    assert_eq!(t.names.len(), 401);
+    assert_eq!(
+        t.ring_live_scans(),
+        1,
+        "unchanged (names.len(), evicted_nonempty_frames) must skip redundant ring scans"
+    );
+    assert!(t.heap_bytes() <= t.max_bytes);
+
+    // Once a non-empty frame is evicted (dropping the 400 appear/disappear frames), the memo key
+    // advances and compaction reclaims all 400 dead slots.
+    t.max_bytes = 1024;
+    now += 0.01;
+    assert!(t.record_unchanged(1, now, (400.0, 300.0)));
+    assert_eq!(t.names.len(), 1);
+    assert!(t.ring_live_scans() >= 2);
+}
+
+#[test]
+fn remap_ids_recycles_chunks_and_preserves_clip_output() {
+    let mut t = Tape::new(0.2, 8 << 20);
+    // Intern 600 ephemeral nodes first so the 20 steady nodes occupy high IDs (600..620) and later
+    // remap down to 0..20.
+    for frame in 0..26u32 {
+        let now = f64::from(frame) * 0.01;
+        t.begin(now, (800.0, 600.0));
+        if frame == 0 {
+            for e in 10_000..10_600u64 {
+                t.sample_tagged(
+                    e,
+                    [e as i32, -(e as i32), 100, 100, 1000],
+                    false,
+                    Some("eph"),
+                    || unreachable!(),
+                );
+            }
+        }
+        for n in 1..=20u64 {
+            let q: Q = [
+                (frame as i32) * 37 + (n as i32) * 19,
+                -((frame as i32) * 13 + (n as i32) * 29),
+                4000 + ((frame + n as u32) % 7) as i32 * 50,
+                2000 + (frame % 5) as i32 * 40,
+                ((frame * 17 + n as u32 * 31) % 1001) as i32,
+            ];
+            t.sample_tagged(n, q, false, None, || format!("steady-{n}"));
+        }
+        t.end_for(1);
+    }
+    assert!(t.evicted_frames > 0);
+
+    // Keep all subsequent frames so the ring spans many `16 KiB` chunks with a partially drained
+    // front chunk and mixed disappear/reappear plus extreme `i32` wraps.
+    t.window = 100.0;
+    for frame in 26..480u32 {
+        let now = f64::from(frame) * 0.01;
+        t.begin(now, (800.0, 600.0));
+        for n in 1..=20u64 {
+            if n <= 4 && (frame % 31 == 0) {
+                continue;
+            }
+            let q: Q = if n == 1 && frame % 97 == 0 {
+                [i32::MIN, i32::MAX, -1, 1, 1000]
+            } else if n == 1 && frame % 97 == 1 {
+                [i32::MAX, i32::MIN, 500, -500, 0]
+            } else {
+                [
+                    (frame as i32) * 101 - (n as i32) * 53,
+                    (frame as i32) * -47 + (n as i32) * 89,
+                    5000 + ((frame + n as u32) % 11) as i32 * 73,
+                    2400 + ((frame * 3 + n as u32) % 9) as i32 * 61,
+                    ((frame * 23 + n as u32 * 41) % 1001) as i32,
+                ]
+            };
+            t.sample_tagged(n, q, false, None, || unreachable!());
+        }
+        t.end_for(1);
+    }
+
+    let chunks_before = t.ring.chunk_count();
+    assert!(
+        chunks_before >= 6,
+        "expected >= 6 chunks, got {chunks_before}"
+    );
+
+    let snapshot_clip = |clip: &Clip| -> (Vec<f64>, BTreeMap<u64, Q>, Vec<BTreeMap<u64, Q>>) {
+        let mut state: BTreeMap<u32, Q> = clip.initial_quantized().iter().copied().collect();
+        let init: BTreeMap<u64, Q> = state
+            .iter()
+            .map(|(&cid, &q)| (clip.node_id(cid).unwrap(), q))
+            .collect();
+        let mut frames = Vec::with_capacity(clip.len());
+        for k in 0..clip.len() {
+            Tape::decode(clip.frame_words(k), |id, mask, values| {
+                let bits = mask & ((1 << MASK_BITS) - 1);
+                if bits == 0 {
+                    state.remove(&id);
+                } else {
+                    let entry = state.entry(id).or_insert([0; FIELDS]);
+                    for f in 0..FIELDS {
+                        if bits & (1 << f) != 0 {
+                            entry[f] = values[f];
+                        }
+                    }
+                }
+            });
+            frames.push(
+                state
+                    .iter()
+                    .map(|(&cid, &q)| (clip.node_id(cid).unwrap(), q))
+                    .collect(),
+            );
+        }
+        (clip.raw_times().to_vec(), init, frames)
+    };
+
+    let before = snapshot_clip(&Clip::from_tape(&t));
+    let bytes_before = t.ring.len();
+    t.trim_unused();
+    assert_eq!(t.names.len(), 20);
+    assert!(t.ring.len() < bytes_before);
+    assert!(t.ring.chunk_count() >= 5);
+    assert!(
+        t.ring.chunk_allocs() <= 1,
+        "remap_ids must recycle drained chunks across {chunks_before} chunks, allocated {}",
+        t.ring.chunk_allocs()
+    );
+
+    let after = snapshot_clip(&Clip::from_tape(&t));
+    assert_eq!(after.0, before.0, "timestamps must match after remap_ids");
+    assert_eq!(
+        after.1, before.1,
+        "initial state must match after remap_ids"
+    );
+    assert_eq!(
+        after.2, before.2,
+        "every frame must match bit-identically after remap_ids"
+    );
+
+    // Empty ring remap performs zero allocations.
+    let mut empty = DeltaRing::new();
+    let mut empty_marks = VecDeque::new();
+    empty.remap_ids(&mut empty_marks, &[]);
+    assert_eq!(empty.chunk_allocs(), 0);
+}
+
+#[test]
+fn ring_dominated_eviction_and_frame_end_compaction_skip_small_dead_batches() {
+    let q = quantize([8.0, 16.0, 64.0, 20.0], 1.0);
+
+    // 1. When `ring.heap_bytes() > max_bytes / 2` and `frames.len() > 16`, `evict()` drops oldest
+    //    frames to stay within budget instead of scanning `ring` for dead IDs.
+    let max_bytes = 160 * 1024usize;
+    let mut t = Tape::new(100.0, max_bytes);
+    t.begin(0.0, (800.0, 600.0));
+    for i in 1..=380u64 {
+        t.sample_tagged(i, q, false, Some("dead_cand"), || unreachable!());
+    }
+    for i in 1000..1040u64 {
+        t.sample_tagged(i, q, false, Some("mover"), || unreachable!());
+    }
+    t.end_for(1);
+
+    let mut reached_ring_dom = false;
+    let mut scans_at_dom = 0u64;
+    for frame in 1..340u32 {
+        t.begin(f64::from(frame) * 0.01, (800.0, 600.0));
+        for i in 1000..1040u64 {
+            let x = (frame as f32) * 3.0 + ((i - 1000) as f32) * 12.0;
+            let y = ((frame * 5 + (i - 1000) as u32) % 97) as f32 * 4.0;
+            t.sample_tagged(
+                i,
+                quantize(
+                    [x, y, 60.0 + (frame % 7) as f32, 20.0],
+                    0.5 + (frame % 5) as f32 * 0.1,
+                ),
+                false,
+                Some("mover"),
+                || unreachable!(),
+            );
+        }
+        t.end_for(1);
+        assert!(
+            t.heap_bytes() <= max_bytes,
+            "frame {frame}: heap_bytes {} > max_bytes {max_bytes}",
+            t.heap_bytes()
+        );
+        if !reached_ring_dom && t.ring.heap_bytes() > max_bytes / 2 && t.frames.len() > 16 {
+            reached_ring_dom = true;
+            scans_at_dom = t.ring_live_scans();
+        }
+    }
+    assert!(reached_ring_dom, "expected ring to dominate budget");
+    assert!(t.evicted_frames > 0);
+    assert!(t.frames.len() > 16);
+    assert_eq!(
+        t.ring_live_scans(),
+        scans_at_dom,
+        "ring-dominated eviction must not scan the ring on hot frames"
+    );
+
+    // 2. `maybe_compact_after_frame` respects `budget_min_dead` instead of compacting on 1 dead
+    //    slot, and still advances `compact_at` so it does not re-trigger on every frame.
+    let mut mc = Tape::new(0.2, 8 << 20);
+    mc.begin(0.0, (400.0, 300.0));
+    for i in 1..=2047u64 {
+        mc.sample_tagged(i, q, false, Some("slot"), || unreachable!());
+    }
+    mc.end_for(1);
+    mc.begin(0.05, (400.0, 300.0));
+    for i in 11..=2047u64 {
+        mc.sample_tagged(i, q, false, Some("slot"), || unreachable!());
+    }
+    mc.end_for(1);
+    mc.begin(0.50, (400.0, 300.0));
+    for i in 11..=2048u64 {
+        mc.sample_tagged(i, q, false, Some("slot"), || unreachable!());
+    }
+    mc.end_for(1);
+    assert_eq!(
+        mc.names.len(),
+        2048,
+        "10 dead slots must not trigger hot-frame compaction at 2048 names"
+    );
+    assert_eq!(mc.compact_at(), 3072);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        mc.rest();
+        assert_eq!(
+            mc.names.len(),
+            2038,
+            "idle rest() still compacts with min_dead = 1"
+        );
     }
 }

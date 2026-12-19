@@ -57,6 +57,7 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.transition_opacity_motion.is_some()
         || r.enter_in_instant
         || r.mount_whole
+        || r.modal_exempt
         || r.matched.is_some()
         || r.matched_motion.is_some()
         || r.above.is_some()
@@ -110,6 +111,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             transition_opacity_motion: None,
             enter_in_instant: false,
             mount_whole: false,
+            modal_exempt: false,
             matched: None,
             matched_motion: None,
             above: None,
@@ -228,6 +230,7 @@ macro_rules! node_cold_from {
                 transition_opacity_motion: take_field!($mode, r.transition_opacity_motion),
                 enter_in_instant: r.enter_in_instant,
                 mount_whole: r.mount_whole,
+                modal_exempt: r.modal_exempt,
                 matched,
                 matched_motion: take_field!($mode, r.matched_motion),
                 above,
@@ -291,10 +294,30 @@ macro_rules! node_cold_from {
 #[cold]
 #[inline(never)]
 #[doc(hidden)] pub fn pack_cold_owned(cold: crate::el::ElColdSlot, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
-    let Some(c_ref) = cold.get() else { return crate::cold::Cold::from_owned(node_cold_meta_only(meta)); };
+    pack_cold_owned_with(cold, meta, true)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn pack_cold_owned_with(
+    mut cold: crate::el::ElColdSlot,
+    meta: ColdMeta,
+    allow_recycle: bool,
+) -> crate::cold::Cold<NodeCold> {
+    let Some(c_ref) = cold.get() else {
+        if !allow_recycle {
+            cold.discard();
+        }
+        return crate::cold::Cold::from_owned(node_cold_meta_only(meta));
+    };
     let rare = needs_node_rare(c_ref, &meta);
-    if !rare && !needs_node_cold_core(c_ref, &meta) { return crate::cold::Cold::default(); }
-    let c = cold.into_owned();
+    if !rare && !needs_node_cold_core(c_ref, &meta) {
+        if !allow_recycle {
+            cold.discard();
+        }
+        return crate::cold::Cold::default();
+    }
+    let c = if allow_recycle { cold.into_owned() } else { cold.into_owned_unpooled() };
     crate::cold::Cold::from_owned(node_cold_from!(move, c, meta, rare))
 }
 

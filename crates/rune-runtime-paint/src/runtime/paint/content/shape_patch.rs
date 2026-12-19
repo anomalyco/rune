@@ -92,6 +92,10 @@ use super::*;
     /// `PaintKeep` recording so two windows sharing one `Rc<ShapeBuilder>` remain isolated even
     /// after non-recording or non-spliceable passes.
     #[doc(hidden)] pub painted_revs: HashMap<NodeId, (u32, u64)>,
+    /// Uniquely owned, cleared `Rc<Shape>` spare buffers keyed by `NodeId` for double-buffered
+    /// staged shape splices in `loop_step` (keeps `VersionedShapeSlot` `Copy` and leaves
+    /// `ShapeBuilder::cached` untouched until commit).
+    #[doc(hidden)] pub staged_shape_spares: HashMap<NodeId, std::rc::Rc<crate::Shape>>,
     #[doc(hidden)] pub pending_shape_slot: Option<PendingShapeSlot>,
     #[doc(hidden)] pub node_unshiftable_shape: bool,
     #[doc(hidden)] pub retained_unshiftable_shape: bool,
@@ -246,6 +250,8 @@ impl PaintFastState {
         self.pending_shape_slot = None;
         self.shape_slots.retain(|id, _| tree.node_index.contains_key(id));
         self.painted_revs.retain(|id, _| tree.node_index.contains_key(id));
+        self.staged_shape_spares.clear();
+        crate::runtime::rest::shrink_map(&mut self.staged_shape_spares, 0);
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
         if self.idle_stamp.is_some() && self.headless_geom_only {
             crate::runtime::rest::shrink_vec(&mut self.headless_pixels, 16);
@@ -262,6 +268,7 @@ impl PaintFastState {
         self.pending_shape_slot = None;
         self.shape_slots = HashMap::default();
         self.painted_revs = HashMap::default();
+        self.staged_shape_spares = HashMap::default();
         self.splice_scratch = Vec::new();
         self.headless_pixels = Vec::new();
         self.headless_shape_revs = Vec::new();
@@ -269,8 +276,16 @@ impl PaintFastState {
 
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let spare_shapes = self.staged_shape_spares.values().fold(0usize, |acc, rc| {
+            acc.saturating_add(rc_hdr)
+                .saturating_add(std::mem::size_of::<crate::Shape>())
+                .saturating_add(rc.retained_bytes())
+        });
         self.shape_slots.capacity().saturating_mul(std::mem::size_of::<(NodeId, VersionedShapeSlot)>() + 1)
             .saturating_add(self.painted_revs.capacity().saturating_mul(std::mem::size_of::<(NodeId, (u32, u64))>() + 1))
+            .saturating_add(self.staged_shape_spares.capacity().saturating_mul(std::mem::size_of::<(NodeId, std::rc::Rc<crate::Shape>)>() + 1))
+            .saturating_add(spare_shapes)
             .saturating_add(self.splice_scratch.capacity().saturating_mul(std::mem::size_of::<Instance>()))
     }
 
@@ -309,6 +324,31 @@ impl PaintFastState {
     #[inline]
     #[doc(hidden)] pub fn has_shape_slot(&self, id: NodeId) -> bool {
         self.shape_slots.contains_key(&id)
+    }
+}
+
+/// Maximum `Shape::ops` capacity retained per node in `PaintFastState::staged_shape_spares`
+/// (~768 KiB at `size_of::<Op>() == 48`) so oversized one-off paths do not stay pinned.
+const MAX_STAGED_SHAPE_SPARE_OPS: usize = 16_384;
+
+/// Clears `rc` and returns it only when uniquely owned (no other strong or weak references)
+/// with a non-empty, bounded `ops` buffer worth recycling on the next staged resolve.
+#[inline]
+fn take_recyclable_shape_spare(mut rc: std::rc::Rc<crate::Shape>) -> Option<std::rc::Rc<crate::Shape>> {
+    let sh = std::rc::Rc::get_mut(&mut rc)?;
+    sh.clear();
+    let cap = sh.ops.capacity();
+    (cap > 0 && cap <= MAX_STAGED_SHAPE_SPARE_OPS).then_some(rc)
+}
+
+#[inline]
+fn recycle_staged_shape(
+    spares: &mut HashMap<NodeId, std::rc::Rc<crate::Shape>>,
+    node_id: NodeId,
+    shape: Option<std::rc::Rc<crate::Shape>>,
+) {
+    if let Some(rc) = shape.and_then(take_recyclable_shape_spare) {
+        spares.insert(node_id, rc);
     }
 }
 
@@ -528,7 +568,13 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
     /// end of paint in O(N) time.
     #[inline]
     fn prune_versioned_shape_slots(&mut self) {
-        if self.paint.fast.get().is_none_or(|fast| fast.shape_slots.is_empty() && fast.painted_revs.is_empty()) { return; }
+        if self.paint.fast.get().is_none_or(|fast| {
+            fast.shape_slots.is_empty()
+                && fast.painted_revs.is_empty()
+                && fast.staged_shape_spares.is_empty()
+        }) {
+            return;
+        }
         self.prune_versioned_shape_slots_cold();
     }
     #[cold]
@@ -538,6 +584,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             if let Some(fast) = self.paint.fast.get_mut() {
                 fast.shape_slots.clear();
                 fast.painted_revs.clear();
+                fast.staged_shape_spares.clear();
             }
             return;
         }
@@ -554,6 +601,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         if let Some(fast) = self.paint.fast.get_mut() {
             fast.shape_slots.retain(|id, _| is_mounted_versioned(id));
             fast.painted_revs.retain(|id, _| is_mounted_versioned(id));
+            fast.staged_shape_spares.retain(|id, _| is_mounted_versioned(id));
         }
     }
 
@@ -628,7 +676,13 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         let scale_bits = s.to_bits();
         let srgb = self.paint.srgb_blend;
         let inst_len = self.instances.len();
-        let mut scratch = self.paint.fast.get_mut().map_or_else(Vec::new, |fast| std::mem::take(&mut fast.splice_scratch));
+        let (mut scratch, mut spares) = match self.paint.fast.get_mut() {
+            Some(fast) => (
+                std::mem::take(&mut fast.splice_scratch),
+                std::mem::take(&mut fast.staged_shape_spares),
+            ),
+            None => (Vec::new(), HashMap::default()),
+        };
         scratch.clear();
         let mut patches = Vec::with_capacity(self.tree.versioned_shape_nodes.len());
         let mut ok = true;
@@ -713,8 +767,10 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             if wrapped_single_in_layer {
                 ok = false; break;
             }
-            let (spliced_rev, new_shape) = sb.resolve_staged(slot.emit.shape_size, s, mode);
+            let spare = spares.remove(&n.id);
+            let (spliced_rev, new_shape) = sb.resolve_staged_into(slot.emit.shape_size, s, mode, spare);
             if new_shape.as_deref().is_some_and(shape_uses_outlines) {
+                recycle_staged_shape(&mut spares, n.id, new_shape);
                 ok = false; break;
             }
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
@@ -727,6 +783,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
                 .iter()
                 .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0);
             if has_outline_glyph || scratch_end - scratch_start != old_len {
+                recycle_staged_shape(&mut spares, n.id, new_shape);
                 ok = false; break;
             }
             apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
@@ -734,6 +791,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
                 &scratch[scratch_start..scratch_end],
                 self.paint.host_dot_cycles(),
             ) {
+                recycle_staged_shape(&mut spares, n.id, new_shape);
                 ok = false; break;
             }
             patches.push(LoopShapePatch {
@@ -745,24 +803,36 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
 
         self.clear_versioned_shape_frame_revs();
         if !ok {
+            for p in patches {
+                recycle_staged_shape(&mut spares, p.node_id, p.staged_shape);
+            }
             scratch.clear();
-            if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
+            if scratch.capacity() > 0 || spares.capacity() > 0 {
+                let fast = self.paint.fast.or_insert();
+                if scratch.capacity() > 0 { fast.splice_scratch = scratch; }
+                if spares.capacity() > 0 { fast.staged_shape_spares = spares; }
+            }
             return Err("versioned shape changed");
         }
+        if spares.capacity() > 0 { self.paint.fast.or_insert().staged_shape_spares = spares; }
         Ok(LoopShapePlan { patches, scratch })
     }
 
     /// Writes planned same-length shape splices into `predicted` for `RUNE_LOOP_CHECK=1` and
-    /// restores the reusable scratch buffer without mutating runtime state or builder caches.
+    /// restores the reusable scratch buffer and staged shape spares without mutating runtime state
+    /// or builder caches.
     fn predict_loop_shape_splices_impl(
         &mut self,
         mut plan: LoopShapePlan,
         predicted: &mut [Instance],
     ) {
-        for p in &plan.patches {
+        for p in plan.patches {
             let new_slice = &plan.scratch[p.scratch_start..p.scratch_end];
             if !new_slice.is_empty() {
                 predicted[p.abs_start..p.abs_end].copy_from_slice(new_slice);
+            }
+            if let Some(rc) = p.staged_shape.and_then(take_recyclable_shape_spare) {
+                self.paint.fast.or_insert().staged_shape_spares.insert(p.node_id, rc);
             }
         }
         plan.scratch.clear();
@@ -796,11 +866,17 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             }
             self.paint.fast.or_insert().record_painted_rev(p.node_id, p.node_epoch, p.rev);
             self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
-            if let Some(sb) = self.tree.nodes.get(p.node_idx)
+            let staged = p.staged_shape.take();
+            let evicted = if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {
-                sb.commit_staged(p.shape_size, s, p.rev, p.staged_shape.take());
+                sb.commit_staged_returning(p.shape_size, s, p.rev, staged)
+            } else {
+                staged
+            };
+            if let Some(rc) = evicted.and_then(take_recyclable_shape_spare) {
+                self.paint.fast.or_insert().staged_shape_spares.insert(p.node_id, rc);
             }
         }
         if !plan.patches.is_empty() {

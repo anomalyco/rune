@@ -3,6 +3,11 @@
 #[allow(unused_imports)]
 pub(crate) use crate::platform::target_hooks::web::islands::*;
 
+pub(crate) mod js_bridge;
+
+#[cfg(test)]
+#[path = "islands/js_bridge_tests.rs"]
+mod js_bridge_tests;
 #[cfg(test)]
 #[path = "islands_tests.rs"]
 mod tests;

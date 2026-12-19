@@ -16,56 +16,93 @@ pub(super) enum UploadPlan<'a> {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native_surface::pipeline) struct BytePlaneLayout {
+    pub(in crate::native_surface::pipeline) formats: [rune_gpu::TextureFormat; 2],
+    pub(in crate::native_surface::pipeline) biplanar: bool,
+    pub(in crate::native_surface::pipeline) transform: rune_staging::RowTransform,
+}
+
 #[inline]
-pub(in crate::native_surface::pipeline) fn byte_plane_formats(
-    format: Format,
-) -> ([rune_gpu::TextureFormat; 2], bool, bool) {
+pub(in crate::native_surface::pipeline) fn byte_plane_formats(format: Format) -> BytePlaneLayout {
     match format {
         Format::Bgra => {
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-surface"))]
             {
-                (
-                    [
+                BytePlaneLayout {
+                    formats: [
                         rune_gpu::TextureFormat::Rgba8Unorm,
                         rune_gpu::TextureFormat::Rgba8Unorm,
                     ],
-                    false,
-                    true,
-                )
+                    biplanar: false,
+                    transform: rune_staging::RowTransform::SwapRb,
+                }
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-surface")))]
             {
-                (
-                    [
+                BytePlaneLayout {
+                    formats: [
                         rune_gpu::TextureFormat::Bgra8Unorm,
                         rune_gpu::TextureFormat::Bgra8Unorm,
                     ],
-                    false,
-                    false,
-                )
+                    biplanar: false,
+                    transform: rune_staging::RowTransform::Copy,
+                }
             }
         }
-        Format::Rgba16Float => (
-            [
+        Format::Rgbx => BytePlaneLayout {
+            formats: [
+                rune_gpu::TextureFormat::Rgba8Unorm,
+                rune_gpu::TextureFormat::Rgba8Unorm,
+            ],
+            biplanar: false,
+            transform: rune_staging::RowTransform::ForceOpaqueAlpha,
+        },
+        Format::Bgrx => {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-surface"))]
+            {
+                BytePlaneLayout {
+                    formats: [
+                        rune_gpu::TextureFormat::Rgba8Unorm,
+                        rune_gpu::TextureFormat::Rgba8Unorm,
+                    ],
+                    biplanar: false,
+                    transform: rune_staging::RowTransform::SwapRbForceOpaqueAlpha,
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-surface")))]
+            {
+                BytePlaneLayout {
+                    formats: [
+                        rune_gpu::TextureFormat::Bgra8Unorm,
+                        rune_gpu::TextureFormat::Bgra8Unorm,
+                    ],
+                    biplanar: false,
+                    transform: rune_staging::RowTransform::ForceOpaqueAlpha,
+                }
+            }
+        }
+        Format::Rgba16Float => BytePlaneLayout {
+            formats: [
                 rune_gpu::TextureFormat::Rgba16Float,
                 rune_gpu::TextureFormat::Rgba16Float,
             ],
-            false,
-            false,
-        ),
-        Format::Nv12Video | Format::Nv12Full => (
-            [rune_gpu::TextureFormat::R8Unorm, rune_gpu::TextureFormat::Rg8Unorm],
-            true,
-            false,
-        ),
-        Format::P010Video | Format::P010Full => (
-            [
+            biplanar: false,
+            transform: rune_staging::RowTransform::Copy,
+        },
+        Format::Nv12Video | Format::Nv12Full => BytePlaneLayout {
+            formats: [rune_gpu::TextureFormat::R8Unorm, rune_gpu::TextureFormat::Rg8Unorm],
+            biplanar: true,
+            transform: rune_staging::RowTransform::Copy,
+        },
+        Format::P010Video | Format::P010Full => BytePlaneLayout {
+            formats: [
                 rune_gpu::TextureFormat::R16Unorm,
                 rune_gpu::TextureFormat::Rg16Unorm,
             ],
-            true,
-            false,
-        ),
+            biplanar: true,
+            transform: rune_staging::RowTransform::Copy,
+        },
     }
 }
 
@@ -110,21 +147,39 @@ pub(in crate::native_surface::pipeline) fn clamp_dirty_rect(
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
-fn pack_sub_rows(
-    scratch: &mut Vec<u8>,
-    plane: &[u8],
-    full_row: usize,
-    sub_row: usize,
-    x_byte: usize,
-    y0: usize,
-    h: usize,
-) {
-    scratch.clear();
-    scratch.reserve(sub_row * h);
-    for row in 0..h {
-        let start = (y0 + row) * full_row + x_byte;
-        scratch.extend_from_slice(&plane[start..start + sub_row]);
+/// Conservative row-pitch ceiling (in texels) for the unstaged `Queue::write_texture`
+/// direct-pitch fast path.
+///
+/// Matches [`crate::frame::MAX_FRAME_DIMENSION`] (16,384 texels — `65_536` bytes for 4-byte
+/// formats) and Metal's reported `max_texture_dimension_2d`, keeping `sourceBytesPerRow` bounded
+/// on Metal's blit path and avoiding oversized padded upload allocations on Metal and Vulkan
+/// (DX12 always repacks rows inside `Queue::write_texture`, and WebGPU accepts any `u32`
+/// `bytes_per_row >= width * bpp`). Wider or unaligned strides pack tightly into `scratch`.
+const MAX_DIRECT_PITCH_TEXELS: usize = crate::frame::MAX_FRAME_DIMENSION as usize;
+
+/// Returns `true` when an unstaged `Queue::write_texture` can read `src_stride` directly without
+/// packing rows into `scratch`.
+#[inline]
+pub(in crate::native_surface::pipeline) fn can_use_direct_pitch(
+    transform: rune_staging::RowTransform,
+    height: usize,
+    src_stride: usize,
+    bpp: usize,
+) -> bool {
+    if transform != rune_staging::RowTransform::Copy || bpp == 0 {
+        return false;
     }
+    if height == 1 {
+        return true;
+    }
+    let Some(max_pitch) = MAX_DIRECT_PITCH_TEXELS.checked_mul(bpp) else {
+        return false;
+    };
+    height > 1
+        && src_stride >= bpp
+        && src_stride <= max_pitch
+        && src_stride.is_multiple_of(bpp)
+        && u32::try_from(src_stride).is_ok()
 }
 
 fn queue_write_rect(
@@ -163,78 +218,95 @@ fn write_plane_rect(
     scratch: &mut Vec<u8>,
     texture: &rune_gpu::Texture,
     plane: &[u8],
-    plane_width: u32,
+    src_stride: usize,
     bpp: usize,
-    swizzle_bgra: bool,
+    transform: rune_staging::RowTransform,
     rect: [u32; 4],
 ) {
     let [x0, y0, w, h] = rect;
     if w == 0 || h == 0 {
         return;
     }
-    let (full_row, sub_row) = ((plane_width as usize) * bpp, (w as usize) * bpp);
-    let total_bytes = sub_row * (h as usize);
-    if swizzle_bgra {
-        pack_sub_rows(
-            scratch,
-            plane,
-            full_row,
-            sub_row,
-            (x0 as usize) * bpp,
-            y0 as usize,
-            h as usize,
-        );
-        for px in scratch.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-        match staging {
-            Some(s) => s.write_texture_rect(texture, x0, y0, w, h, &scratch[..total_bytes]),
-            None => {
-                queue_write_rect(
-                    queue,
-                    texture,
-                    rect,
-                    &scratch[..total_bytes],
-                    0,
-                    sub_row as u32,
-                );
-            }
-        }
-        return;
-    }
-    if x0 == 0 && w == plane_width {
-        let start = (y0 as usize) * full_row;
-        let slice = &plane[start..start + total_bytes];
-        match staging {
-            Some(s) => s.write_texture_rect(texture, 0, y0, w, h, slice),
-            None => queue_write_rect(queue, texture, rect, slice, 0, full_row as u32),
-        }
-        return;
-    }
+    let sub_row = (w as usize) * bpp;
+    let h_usize = h as usize;
+    let start = (y0 as usize) * src_stride + (x0 as usize) * bpp;
+    let needed = (h_usize - 1) * src_stride + sub_row;
+    let src_slice = &plane[start..start + needed];
     if let Some(s) = staging {
-        pack_sub_rows(
-            scratch,
-            plane,
-            full_row,
-            sub_row,
-            (x0 as usize) * bpp,
-            y0 as usize,
-            h as usize,
-        );
-        s.write_texture_rect(texture, x0, y0, w, h, &scratch[..total_bytes]);
-    } else {
-        let offset = ((y0 as usize) * full_row + (x0 as usize) * bpp) as u64;
-        queue_write_rect(queue, texture, rect, plane, offset, full_row as u32);
+        if transform == rune_staging::RowTransform::Copy && src_stride == sub_row {
+            s.write_texture_rect(texture, x0, y0, w, h, src_slice);
+        } else if rune_gpu::direct::try_direct_texture_rect().is_some() {
+            // Stream bounded strips through the caller's retained scratch buffer (<= 256 KiB) so
+            // Apple Silicon shared textures stay on `replaceRegion` without a blit encoder or
+            // full-frame scratch allocation.
+            const DIRECT_STRIP_BYTES: usize = 256 * 1024;
+            let strip_rows = (DIRECT_STRIP_BYTES / sub_row).max(1);
+            let mut row_off = 0usize;
+            while row_off < h_usize {
+                let chunk_h = (h_usize - row_off).min(strip_rows);
+                rune_staging::pack_rows_transformed(
+                    scratch,
+                    &src_slice[row_off * src_stride..],
+                    src_stride,
+                    sub_row,
+                    chunk_h,
+                    transform,
+                );
+                s.write_texture_rect(
+                    texture,
+                    x0,
+                    y0 + row_off as u32,
+                    w,
+                    chunk_h as u32,
+                    &scratch[..chunk_h * sub_row],
+                );
+                row_off += chunk_h;
+            }
+        } else if cfg!(target_arch = "wasm32") && transform != rune_staging::RowTransform::Copy {
+            let total_bytes = sub_row * h_usize;
+            rune_staging::pack_rows_transformed(
+                scratch, src_slice, src_stride, sub_row, h_usize, transform,
+            );
+            s.write_texture_rect(texture, x0, y0, w, h, &scratch[..total_bytes]);
+        } else {
+            s.write_texture_rect_strided(
+                texture, x0, y0, w, h, src_stride, src_slice, transform,
+            );
+        }
+        return;
     }
+    if can_use_direct_pitch(transform, h_usize, src_stride, bpp) {
+        let bpr = if h_usize == 1 {
+            sub_row as u32
+        } else {
+            src_stride as u32
+        };
+        queue_write_rect(queue, texture, rect, src_slice, 0, bpr);
+        return;
+    }
+    let total_bytes = sub_row * h_usize;
+    rune_staging::pack_rows_transformed(
+        scratch, src_slice, src_stride, sub_row, h_usize, transform,
+    );
+    queue_write_rect(
+        queue,
+        texture,
+        rect,
+        &scratch[..total_bytes],
+        0,
+        sub_row as u32,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
     queue: &rune_gpu::Queue,
     staging: Option<&rune_staging::Staging>,
     scratch: &mut Vec<u8>,
     textures: &[rune_gpu::Texture; 2],
     b: &ByteFrame,
-    swizzle_bgra: bool,
+    plane0_stride: Option<usize>,
+    transform: rune_staging::RowTransform,
     rect: [u32; 4],
 ) -> u64 {
     let biplanar = b.format.biplanar_bpc().is_some();
@@ -242,15 +314,16 @@ pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
         return 0;
     };
     if let Some(bpp) = b.format.packed_bpp() {
+        let src_stride = plane0_stride.unwrap_or_else(|| (b.width as usize) * bpp);
         write_plane_rect(
             queue,
             staging,
             scratch,
             &textures[0],
             &b.planes[0],
-            b.width,
+            src_stride,
             bpp,
-            swizzle_bgra,
+            transform,
             [x0, y0, w, h],
         );
     } else if let Some(bpc) = b.format.biplanar_bpc() {
@@ -260,9 +333,9 @@ pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
             scratch,
             &textures[0],
             &b.planes[0],
-            b.width,
+            (b.width as usize) * bpc,
             bpc,
-            false,
+            rune_staging::RowTransform::Copy,
             [x0, y0, w, h],
         );
         let (cw, ch) = (b.width / 2, b.height / 2);
@@ -278,9 +351,9 @@ pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
                 scratch,
                 &textures[1],
                 &b.planes[1],
-                cw,
+                (cw as usize) * (bpc * 2),
                 bpc * 2,
-                false,
+                rune_staging::RowTransform::Copy,
                 [cx0, cy0, cx1 - cx0, cy1 - cy0],
             );
         }

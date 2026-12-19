@@ -529,6 +529,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
         self.paint.present = Some(bridge);
         match res {
             Ok(plan) => {
+                if let Some(fast) = self.paint.fast.get_mut() { fast.invalidate_upload_prefix(); }
                 self.cancel_timer_frame();
                 self.motion.mark_rewind_needs_resync();
                 if let Some(ws) = wheel_step {

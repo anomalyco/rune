@@ -108,6 +108,7 @@ impl Host {
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
+                w.native.tooltip.destroy();
                 {
                     let native = &mut w.native;
                     native.native_views.clear_under_visuals(native.mode.handover());
@@ -226,6 +227,7 @@ impl Host {
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
+                w.native.tooltip.destroy();
                 {
                     let native = &mut w.native;
                     native.native_views.clear_under_visuals(native.mode.handover());
@@ -466,6 +468,8 @@ impl Host {
             self.clear_native_handle();
             self.clear_backdrop_runtime_state();
         } else if let Some(w) = self.win.as_mut() {
+            #[cfg(target_os = "windows")]
+            w.native.tooltip.hide();
             w.stop_pacing();
             #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);

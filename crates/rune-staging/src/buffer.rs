@@ -421,16 +421,32 @@ pub const fn padded_row_bytes(width: u32, bytes_per_pixel: u32) -> u32 {
     if padded > max { max as u32 } else { padded as u32 }
 }
 
-/// Copies `height` tightly packed rows of `row_bytes` bytes each out of a buffer whose rows are
-/// `padded_row` bytes apart. Stops at the first row `data` doesn't hold whole.
-pub fn unpad_rows(data: &[u8], row_bytes: usize, height: u32, padded_row: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(row_bytes.saturating_mul(height as usize).min(data.len()));
-    for y in 0..height as usize {
+/// Fallible [`unpad_rows`]: reserves the tightly packed output with [`Vec::try_reserve_exact`]
+/// and returns `None` instead of aborting when the byte count overflows `usize` or allocation fails.
+pub fn try_unpad_rows(data: &[u8], row_bytes: usize, height: u32, padded_row: u32) -> Option<Vec<u8>> {
+    let rows = if row_bytes == 0 || height == 0 || data.len() < row_bytes {
+        0
+    } else if padded_row == 0 {
+        height as usize
+    } else {
+        ((data.len() - row_bytes) / padded_row as usize).saturating_add(1).min(height as usize)
+    };
+    let cap = rows.checked_mul(row_bytes)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap).ok()?;
+    for y in 0..rows {
         let Some(start) = y.checked_mul(padded_row as usize) else { break };
         let Some(row) = start.checked_add(row_bytes).and_then(|end| data.get(start..end)) else { break };
         out.extend_from_slice(row);
     }
-    out
+    Some(out)
+}
+
+/// Copies `height` tightly packed rows of `row_bytes` bytes each out of a buffer whose rows are
+/// `padded_row` bytes apart. Stops at the first row `data` doesn't hold whole.
+pub fn unpad_rows(data: &[u8], row_bytes: usize, height: u32, padded_row: u32) -> Vec<u8> {
+    try_unpad_rows(data, row_bytes, height, padded_row)
+        .expect("failed to allocate unpadded row buffer")
 }
 
 /// A reusable `COPY_DST | MAP_READ` buffer sized to read back a 2D texture.
@@ -506,15 +522,25 @@ impl Readback {
         );
     }
 
-    /// Unpads pixels out of an already-mapped buffer and unmaps it, returning `None` if the
-    /// buffer is not mapped.
-    pub fn try_take_mapped(&self) -> Option<Vec<u8>> {
+    /// Unpads pixels out of an already-mapped buffer using fallible allocation and unmaps it,
+    /// returning an error if the buffer is not mapped or allocation fails.
+    pub fn try_take_mapped_fallible(&self) -> Result<Vec<u8>, &'static str> {
         let out = {
-            let data = self.buffer.slice(..).get_mapped_range().ok()?;
-            unpad_rows(&data, self.row_bytes(), self.height, self.padded_row)
+            let data = self
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|_| "GPU readback buffer was not mapped")?;
+            try_unpad_rows(&data, self.row_bytes(), self.height, self.padded_row)
         };
         self.buffer.unmap();
-        Some(out)
+        out.ok_or("failed to allocate GPU readback pixel buffer")
+    }
+
+    /// Unpads pixels out of an already-mapped buffer and unmaps it, returning `None` if the
+    /// buffer is not mapped or allocation fails.
+    pub fn try_take_mapped(&self) -> Option<Vec<u8>> {
+        self.try_take_mapped_fallible().ok()
     }
 
     /// Unpads pixels out of an already-mapped buffer and unmaps it.

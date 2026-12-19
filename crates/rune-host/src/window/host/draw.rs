@@ -129,6 +129,9 @@ impl Host {
             self.sync_macos_launch_activity();
             return;
         }
+        if let Some((_, renderer)) = self.gpu.as_mut() {
+            renderer.core.layers.frame_seq = renderer.core.layers.frame_seq.saturating_add(1);
+        }
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
         let saved_attempt = frame_scope.saved_attempt();
         let mut frame = WindowFrame {

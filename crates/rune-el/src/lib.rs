@@ -87,7 +87,7 @@ pub mod platform {
 pub mod render {
     pub use rune_core::Blend;
     pub use rune_core::gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
-    pub use rune_core::renderer_kind::{RenderTier, RendererKind};
+    pub use rune_core::renderer_kind::{BlurPolicy, RenderTier, RendererKind};
     pub use rune_paint::{Instance, Kind, invert_affine_2x3, pack_fade};
     pub mod layer_blur {
         pub const MAX_SIGMA: f32 = rune_paint::MAX_LAYER_BLUR_SIGMA;
@@ -96,6 +96,8 @@ pub mod render {
 #[doc(hidden)]
 pub mod tooling {
     pub mod perf_warn {
+        #[cfg(debug_assertions)]
+        pub use crate::hooks::text_align_ignored;
         pub use crate::hooks::{
             live_text_ignored, reveal_selected_on_virtual_rows, text_wrap_ignored,
             memo_id_reused, memo_key_replaced, virtual_rows_append_broken,
@@ -145,7 +147,7 @@ pub mod live {
     pub use rune_shape::LiveShape;
 }
 pub use rune_core::{
-    BackGestureEvent, BackSwipeEdge, BlendMode, Color, ColorMatrix, DateFieldFormat, DateOrder,
+    BackGestureEvent, BackSwipeEdge, BlendMode, BlurPolicy, Color, ColorMatrix, DateFieldFormat, DateOrder,
     DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
     DiagnosticSubsystem, GpuResourceUsage, Gradient, HourCycle, NetworkKind, NetworkStatus,
     RenderTier, RendererKind, Selector, SelectorInvalidator, Waker, Weekday, back_gesture,
@@ -222,7 +224,7 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AppHideRequest, AutoComplete, Autocapitalize, Autofill,
+    AlignContent, Anchor, AnyPressHandler, AppHideRequest, AsHostedNativeView, AutoComplete, Autocapitalize, Autofill,
     BackGestureHandler, BackdropBlur, BoolHandler, ButtonHandler, CaretStyle, Current, Cursor,
     CursorImage, Cycle, Direction, DotCycle, DotCycleDot, Drag, DragAutoScroll, DragEndHandler,
     DragHandler, DragPayloadHandler, DragPreviewHandler, DropDescription, DropDescriptionKind,
@@ -243,11 +245,12 @@ pub use el::{
     ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop, ScrollSnapType, ScrollSpec,
     SecretEditLens, SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler,
     SelectionStyle, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
-    SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
+    DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SpellcheckLanguagesHandler, StepHandler,
+    SubtreeCaptureOptions, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
     TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
-    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
-    anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
+    VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelForward, WheelHandler,
+    anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
     icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
     rule, secret_edit_access, secret_edit_access_opt, secret_input, spacer, text, text_input,
@@ -303,7 +306,7 @@ pub use runtime::{
     Cx, DEFAULT_STATIC_HTML_MAX_BYTES, DisplayFeature, DisplayFeatureKind,
     DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, EdrHeadroom,
     ElementInfo, Env, HelpLook, HighlightAnchor, HighlightLayout, HighlightLayoutBatch,
-    HighlightLayoutQuery, ImageMenu, KeyboardCurve, LayoutNode, Pick, Picked, Provided, RawPointerInput,
+    HighlightLayoutQuery, ImageMenu, KeyboardCurve, KeyboardShift, LayoutNode, Pick, Picked, Provided, RawPointerInput,
     ResolvedTextStyle, SelectedText, SelectionChange, StaticHtmlError, StaticHtmlOptions,
     StaticHtmlSnapshot, TextHit, TextLine, TextMark, TextSelection, TouchHandleAnchor, TouchPhase,
     TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot, VirtualDocumentCopyRange,

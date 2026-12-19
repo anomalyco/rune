@@ -231,6 +231,7 @@ mod a11y_bootstrap {
             changes: crate::a11y::tree::changes,
             update_with_revision: crate::a11y::tree::update_with_revision,
             sync_in_place: crate::a11y::tree::sync_in_place,
+            prepare_batch: crate::a11y::tree::prepare_batch,
             paced_bounds_mode: crate::a11y::paced_bounds_mode,
             log_enabled: crate::a11y::config::log,
             accessibility_tree: crate::a11y::tree::accessibility_tree,

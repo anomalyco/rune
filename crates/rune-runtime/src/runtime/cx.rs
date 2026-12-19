@@ -8,6 +8,7 @@ pub use rune_el::runtime::cx::{
     DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation,
     DisplayFeatureState, capture_provided,
 };
+#[doc(hidden)] pub mod blur_policy;
 #[doc(hidden)] pub mod clock;
 #[doc(hidden)] pub mod edr_headroom;
 #[doc(hidden)] pub mod keyboard_inset;

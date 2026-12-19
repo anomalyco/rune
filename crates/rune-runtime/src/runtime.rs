@@ -153,6 +153,7 @@ use virtual_list::items_stub as virtual_items;
 #[path = "runtime/virtual_list/stub.rs"]
 #[doc(hidden)] pub mod virtual_list;
 #[doc(hidden)] pub mod visible;
+#[doc(hidden)] pub mod watchdog;
 #[doc(hidden)] pub mod web;
 #[doc(hidden)] pub mod window_requests;
 #[doc(hidden)] pub mod zoom;
@@ -284,7 +285,7 @@ use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_liv
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;
-pub use cx::keyboard_inset::KeyboardCurve;
+pub use cx::keyboard_inset::{KeyboardCurve, KeyboardShift};
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use cx::keyboard_inset::sanitize_duration as sanitize_keyboard_anim_duration;
 pub use cx::provided::{Provided, provided};

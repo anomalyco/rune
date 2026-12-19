@@ -4,7 +4,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
-use super::super::subtree::WalkOrder;
+use super::super::subtree::{SubtreeCrop, WalkOrder, validate_bounded_subtree_dims};
 use super::{IsolatedScaleMode, WalkScope};
 use super::super::*;
 
@@ -57,6 +57,7 @@ struct CaptureTarget {
     origin_px: [f32; 2],
     size: (u32, u32),
     viewport: [f32; 4],
+    crop: Option<SubtreeCrop>,
 }
 
 impl CaptureTarget {
@@ -71,17 +72,76 @@ impl CaptureTarget {
                     origin_px[0] + size.0 as f32 + cull_pad_px[2] as f32,
                     origin_px[1] + size.1 as f32 + cull_pad_px[3] as f32,
                 ],
+                crop: None,
             },
-            WalkScope::Subtree { .. } => Self { origin_px: [0.0; 2], size: (0, 0), viewport: NO_CLIP },
+            WalkScope::Subtree { crop, .. } => Self { origin_px: [0.0; 2], size: (0, 0), viewport: NO_CLIP, crop },
         }
     }
 
-    fn fit_subtree(&mut self, mode: IsolatedScaleMode, key: &str, screen_r: [f32; 4]) -> Result<(), String> {
+    fn fit_subtree(&mut self, mode: IsolatedScaleMode, key: &str, screen_r: [f32; 4], eff_scale: f32) -> Result<(), String> {
         let (x0, y0, x1, y1) = (screen_r[0].floor(), screen_r[1].floor(), screen_r[2].ceil(), screen_r[3].ceil());
-        let (w_px, h_px) = mode.validate_subtree_dims((x1 - x0).max(0.0), (y1 - y0).max(0.0), key)?;
-        self.origin_px = [x0, y0];
+        let Some(crop) = self.crop else {
+            let (w_px, h_px) = mode.validate_subtree_dims((x1 - x0).max(0.0), (y1 - y0).max(0.0), key)?;
+            self.origin_px = [x0, y0];
+            self.size = (w_px, h_px);
+            self.viewport = [x0, y0, x0 + w_px as f32, y0 + h_px as f32];
+            return Ok(());
+        };
+        if !screen_r.iter().all(|v| v.is_finite()) {
+            return Err(invalid(format_args!("element {key:?} exceeds finite pixel bounds")));
+        }
+        let (elem_w, elem_h) = ((x1 - x0).max(0.0), (y1 - y0).max(0.0));
+        if !elem_w.is_finite() || !elem_h.is_finite() {
+            return Err(invalid(format_args!("element {key:?} exceeds finite pixel bounds")));
+        }
+        if elem_w < 1.0 || elem_h < 1.0 {
+            return Err(invalid(format_args!("element {key:?} has zero size")));
+        }
+        let (ox, oy, w_px, h_px) = match crop.rect {
+            Some([rx, ry, rw, rh]) => {
+                if !eff_scale.is_finite() || eff_scale <= 0.0 {
+                    return Err(invalid(format_args!("element {key:?} has invalid capture scale {eff_scale}")));
+                }
+                if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() {
+                    return Err(invalid(format_args!("element {key:?} capture rect must have finite coordinates")));
+                }
+                if rw <= 0.0 || rh <= 0.0 {
+                    return Err(invalid(format_args!("element {key:?} capture rect must have positive width and height")));
+                }
+                let (elem_w_f, elem_h_f, scale_f) = (f64::from(elem_w), f64::from(elem_h), f64::from(eff_scale));
+                let lx0 = (f64::from(rx) * scale_f).round().clamp(0.0, elem_w_f);
+                let ly0 = (f64::from(ry) * scale_f).round().clamp(0.0, elem_h_f);
+                let lx1 = ((f64::from(rx) + f64::from(rw)) * scale_f).round().clamp(0.0, elem_w_f);
+                let ly1 = ((f64::from(ry) + f64::from(rh)) * scale_f).round().clamp(0.0, elem_h_f);
+                if lx1 <= lx0 || ly1 <= ly0 {
+                    return Err(invalid(format_args!("element {key:?} capture rect does not intersect element bounds")));
+                }
+                let (w_px, h_px) = validate_bounded_subtree_dims(
+                    (lx1 - lx0) as f32,
+                    (ly1 - ly0) as f32,
+                    crop.max_dim,
+                    crop.max_bytes,
+                    key,
+                )?;
+                let ox = if lx0 == 0.0 { x0 } else { x0 + lx0 as f32 };
+                let oy = if ly0 == 0.0 { y0 } else { y0 + ly0 as f32 };
+                if !ox.is_finite()
+                    || !oy.is_finite()
+                    || !(ox + w_px as f32).is_finite()
+                    || !(oy + h_px as f32).is_finite()
+                {
+                    return Err(invalid(format_args!("element {key:?} capture rect exceeds finite pixel bounds")));
+                }
+                (ox, oy, w_px, h_px)
+            }
+            None => {
+                let (w_px, h_px) = validate_bounded_subtree_dims(elem_w, elem_h, crop.max_dim, crop.max_bytes, key)?;
+                (x0, y0, w_px, h_px)
+            }
+        };
+        self.origin_px = [ox, oy];
         self.size = (w_px, h_px);
-        self.viewport = [x0, y0, x0 + w_px as f32, y0 + h_px as f32];
+        self.viewport = [ox, oy, ox + w_px as f32, oy + h_px as f32];
         Ok(())
     }
 
@@ -216,7 +276,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
         let mut target = CaptureTarget::new(&scope);
         let (subtree_root, subtree_key, subtree_inh) = match scope {
             WalkScope::Window { .. } => (None, "", None),
-            WalkScope::Subtree { key, root_idx, mut root_pinh, root_pmod, root_pcold } => {
+            WalkScope::Subtree { key, root_idx, mut root_pinh, root_pmod, root_pcold, .. } => {
                 root_pinh.mod_id = self.paint.store_inh_mod(0, root_pmod);
                 (Some(root_idx), key, Some((root_pinh, root_pcold)))
             }
@@ -224,7 +284,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
 
         let mut pcold_buf: Option<InhCold>;
         let mut pos = 0usize;
-        let order_len = order.len();
+        let (order_len, blur_allowed) = (order.len(), self.host.blur_allowed());
         while pos < order_len {
             let i = order.at(pos, &self.paint.layer_paint_order);
             let is_sub_root = subtree_root == Some(i);
@@ -301,6 +361,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                 pos += 1;
                 continue;
             };
+            if !blur_allowed { p.blur = 0.0; }
             let presented_y = p.rect.y;
             let mut pinh;
             (pinh, pcold_buf) = if let (true, Some((r_inh, r_cold))) = (is_sub_root, subtree_inh) {

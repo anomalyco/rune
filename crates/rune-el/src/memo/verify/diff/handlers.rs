@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::el::{ElCold, FocusSpec, Handlers, InputSpec};
+use crate::el::{FocusSpec, Handlers, InputSpec};
 
-use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
+use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32_eq, snippet};
 
 #[doc(hidden)] pub fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
     let FocusSpec {
@@ -190,6 +190,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection
         || ia.accepts_text_drop != ib.accepts_text_drop
+        || ia.indent_with_tab != ib.indent_with_tab
         || ia.coalesce_edits != ib.coalesce_edits
         || ia.multi_caret_click != ib.multi_caret_click
         || ia.read_only != ib.read_only
@@ -207,186 +208,12 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
     None
 }
 
-#[doc(hidden)] pub fn same_el_cold_other(a: &ElCold, b: &ElCold) -> bool {
-    let ElCold {
-        rare,
-        focus: _,
-        memo: _,
-        input: _,
-        a11y: _,
-        label: _,
-        help: _,
-        trace_name,
-        trace_namespace,
-        time_scale,
-        scroll,
-        scroll_axes,
-        help_cut: _,
-        help_open: _,
-        help_side: _,
-        selection_enabled,
-        trailing_space_on_double_click,
-        freeze_while_selected,
-    } = b;
-    a.trace_name == *trace_name
-        && a.trace_namespace == *trace_namespace
-        && a.scroll == *scroll
-        && a.scroll_axes == *scroll_axes
-        && f32_eq(a.time_scale, *time_scale)
-        && a.selection_enabled == *selection_enabled
-        && a.trailing_space_on_double_click == *trailing_space_on_double_click
-        && a.freeze_while_selected == *freeze_while_selected
-        && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_el_rare_other(&a.rare, rare))
-}
-
-fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
-    let crate::el::ElRare {
-        looping,
-        loop_times,
-        transition,
-        motion,
-        ride_bottom,
-        role: _,
-        live: _,
-        above,
-        above_boundary,
-        portal: _,
-        span_y_of,
-        frame_motion,
-        opacity_motion,
-        lead,
-        animated_changes,
-        unmirrored,
-        lang,
-        width_leads,
-        instant_entrances,
-        mount_whole,
-        option_as_alt,
-        ime_purpose,
-        window_drag_cold,
-        transition_motion,
-        transition_opacity_motion,
-        enter_in_instant,
-        matched,
-        matched_motion,
-        sticky,
-        scroll_edges,
-        growth,
-        virtual_estimate,
-        virtual_axis,
-        virtual_grid,
-        virtual_grid_full_rows,
-        virtual_rows: _,
-        virtual_rows_version,
-        virtual_rows_prefix_version,
-        virtual_rows_append_only,
-        virtual_selection_skip_eager,
-        virtual_overscan,
-        virtual_keep_mounted_up_to,
-        virtual_fill,
-        virtual_row_heights,
-        virtual_row_heights_version,
-        virtual_row_estimates,
-        virtual_row_estimates_version,
-        virtual_row_set_pos,
-        virtual_row_labels,
-        virtual_sticky_headers,
-        virtual_visible_inset,
-        virtual_items,
-        retained,
-        retained_layer,
-        glide,
-        help_icons: _,
-        help_cut_target: _,
-        help_cut_rest: _,
-        help_delay: _,
-        help_anchor: _,
-        large_content,
-        material,
-        native_view,
-        aspect_fit,
-        list_disc,
-        wheel_scrolls,
-        stick_bottom_stop,
-        scroll_snap,
-        on_path,
-        data,
-        expanded_memo: _,
-        memo_identity: _,
-        virtual_flat: _,
-        scroll_source: _,
-        virtual_source: _,
-        virtual_append_source: _,
-        virtual_items_source: _,
-    } = b;
-    opt_box_eq(&a.looping, looping)
-        && a.loop_times == *loop_times
-        && opt_box_eq(&a.transition, transition)
-        && a.motion == *motion
-        && a.ride_bottom == *ride_bottom
-        && a.above == *above
-        && a.above_boundary == *above_boundary
-        && a.span_y_of == *span_y_of
-        && opt_box_eq(&a.frame_motion, frame_motion)
-        && opt_box_eq(&a.opacity_motion, opacity_motion)
-        && a.lead == *lead
-        && a.animated_changes == *animated_changes
-        && a.unmirrored == *unmirrored
-        && a.lang == *lang
-        && a.width_leads == *width_leads
-        && a.instant_entrances == *instant_entrances
-        && a.mount_whole == *mount_whole
-        && a.option_as_alt == *option_as_alt
-        && a.ime_purpose == *ime_purpose
-        && a.window_drag_cold == *window_drag_cold
-        && opt_box_eq(&a.transition_motion, transition_motion)
-        && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
-        && a.enter_in_instant == *enter_in_instant
-        && a.matched == *matched
-        && opt_box_eq(&a.matched_motion, matched_motion)
-        && opt_box_eq(&a.sticky, sticky)
-        && a.scroll_edges == *scroll_edges
-        && opt_box_eq(&a.growth, growth)
-        && opt_f32_eq(a.virtual_estimate, *virtual_estimate)
-        && a.virtual_axis == *virtual_axis
-        && a.virtual_grid == *virtual_grid
-        && a.virtual_grid_full_rows == *virtual_grid_full_rows
-        && a.virtual_rows_version == *virtual_rows_version
-        && a.virtual_rows_prefix_version == *virtual_rows_prefix_version
-        && a.virtual_rows_append_only == *virtual_rows_append_only
-        && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
-        && a.virtual_overscan == *virtual_overscan
-        && a.virtual_keep_mounted_up_to == *virtual_keep_mounted_up_to
-        && a.virtual_fill == *virtual_fill
-        && a.virtual_row_heights.is_some() == virtual_row_heights.is_some()
-        && a.virtual_row_heights_version == *virtual_row_heights_version
-        && a.virtual_row_estimates.is_some() == virtual_row_estimates.is_some()
-        && a.virtual_row_estimates_version == *virtual_row_estimates_version
-        && a.virtual_row_set_pos.is_some() == virtual_row_set_pos.is_some()
-        && a.virtual_row_labels.is_some() == virtual_row_labels.is_some()
-        && a.virtual_sticky_headers == *virtual_sticky_headers
-        && a.virtual_visible_inset == *virtual_visible_inset
-        && a.virtual_items.is_some() == virtual_items.is_some()
-        && a.retained.is_some() == retained.is_some()
-        && match (&a.retained_layer, retained_layer) {
-            (Some(x), Some(y)) => x.same_bits(y),
-            (None, None) => true,
-            _ => false,
-        }
-        && a.glide == *glide
-        && opt_box_eq(&a.large_content, large_content)
-        && a.material == *material
-        && a.native_view == *native_view
-        && f32_eq(a.aspect_fit, *aspect_fit)
-        && a.list_disc == *list_disc
-        && a.wheel_scrolls == *wheel_scrolls
-        && a.stick_bottom_stop == *stick_bottom_stop
-        && a.scroll_snap == *scroll_snap
-        && a.on_path.is_some() == on_path.is_some()
-        && crate::el::data::same_internal_el_data(&a.data, data)
-}
-
-#[doc(hidden)] pub fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
+#[doc(hidden)] pub fn diff_handlers(
+    a: &Handlers,
+    b: &Handlers,
+    secure: bool,
+    path: &str,
+) -> Option<MemoDiff> {
     let Handlers {
         mid,
         on_press,
@@ -406,13 +233,19 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
             Some(format!("{:?} -> {:?}", a.cursor, cursor)),
         ));
     }
-    let hot_options = a.no_disabled_cursor == *no_disabled_cursor
-        && [a.press_scale[0].to_bits(), a.press_scale[1].to_bits()]
-            == [press_scale[0].to_bits(), press_scale[1].to_bits()]
-        && a.press_offset == *press_offset
-        && a.press_on_down == *press_on_down;
-    if !hot_options {
-        return Some(diff(path, "handler options", None));
+    let hot_diff = (|| -> Option<String> {
+        cmp_eq!(a.no_disabled_cursor, no_disabled_cursor, "no_disabled_cursor");
+        if [a.press_scale[0].to_bits(), a.press_scale[1].to_bits()]
+            != [press_scale[0].to_bits(), press_scale[1].to_bits()]
+        {
+            return Some(field_dbg("press_scale", &a.press_scale, press_scale));
+        }
+        cmp_opt_eq!(a.press_offset, press_offset, "press_offset");
+        cmp_eq!(a.press_on_down, press_on_down, "press_on_down");
+        None
+    })();
+    if let Some(detail) = hot_diff {
+        return Some(diff(path, "handler options", Some(detail)));
     }
     let hot_presence = a.on_press.is_some() == on_press.is_some()
         && a.on_secondary_press.is_some() == on_secondary_press.is_some()
@@ -424,12 +257,13 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
     if crate::cold::Cold::ptr_eq(&a.mid, mid) {
         return None;
     }
-    diff_handlers_mid(&a.mid, mid, path)
+    diff_handlers_mid(&a.mid, mid, secure, path)
 }
 
 fn diff_handlers_mid(
     a: &crate::el::HandlersMid,
     b: &crate::el::HandlersMid,
+    secure: bool,
     path: &str,
 ) -> Option<MemoDiff> {
     let crate::el::HandlersMid {
@@ -448,12 +282,15 @@ fn diff_handlers_mid(
         wheel_passes_below,
         on_layout_exact,
     } = b;
-    let same_mid_options = a.hover_delay == *hover_delay
-        && a.hover_tracks_bounds == *hover_tracks_bounds
-        && a.wheel_passes_below == *wheel_passes_below
-        && a.on_layout_exact == *on_layout_exact;
-    if !same_mid_options {
-        return Some(diff(path, "handler options", None));
+    let mid_diff = (|| -> Option<String> {
+        cmp_eq!(a.hover_delay, hover_delay, "hover_delay");
+        cmp_eq!(a.hover_tracks_bounds, hover_tracks_bounds, "hover_tracks_bounds");
+        cmp_eq!(a.wheel_passes_below, wheel_passes_below, "wheel_passes_below");
+        cmp_eq!(a.on_layout_exact, on_layout_exact, "on_layout_exact");
+        None
+    })();
+    if let Some(detail) = mid_diff {
+        return Some(diff(path, "handler options", Some(detail)));
     }
     let same_mid_presence = a.on_double_press.is_some() == on_double_press.is_some()
         && a.on_middle_press.is_some() == on_middle_press.is_some()
@@ -470,12 +307,13 @@ fn diff_handlers_mid(
     if crate::cold::Cold::ptr_eq(&a.rare, rare) {
         return None;
     }
-    diff_handlers_rare(&a.rare, rare, path)
+    diff_handlers_rare(&a.rare, rare, secure, path)
 }
 
 fn diff_handlers_rare(
     a: &crate::el::HandlersRare,
     b: &crate::el::HandlersRare,
+    secure: bool,
     path: &str,
 ) -> Option<MemoDiff> {
     let crate::el::HandlersRare {
@@ -542,84 +380,189 @@ fn diff_handlers_rare(
         local_only,
         sites: _,
     } = b;
-    let same_options = a.local_only == *local_only
-        && a.secondary_repost == *secondary_repost
-        && a.drag_threshold == *drag_threshold
-        && opt_f32_eq(a.click_slop, *click_slop)
-        && a.touch_at_once == *touch_at_once
-        && a.touch_drag_axis == *touch_drag_axis
-        && a.claims_drag_axis == *claims_drag_axis
-        && a.control_click_presses == *control_click_presses
-        && match (&a.modal, modal) {
-            (None, None) => true,
+    let rare_diff = (|| -> Option<String> {
+        cmp_opt_eq!(a.local_only, local_only, "local_only");
+        cmp_eq!(a.secondary_repost, secondary_repost, "secondary_repost");
+        cmp_opt_eq!(a.drag_threshold, drag_threshold, "drag_threshold");
+        cmp_opt_f32!(a.click_slop, click_slop, "click_slop");
+        cmp_eq!(a.touch_at_once, touch_at_once, "touch_at_once");
+        cmp_opt_eq!(a.touch_drag_axis, touch_drag_axis, "touch_drag_axis");
+        cmp_opt_eq!(a.claims_drag_axis, claims_drag_axis, "claims_drag_axis");
+        cmp_eq!(a.control_click_presses, control_click_presses, "control_click_presses");
+        match (&a.modal, modal) {
+            (None, None) => {}
             (Some(ma), Some(mb)) => {
-                ma.dismiss.is_some() == mb.dismiss.is_some()
-                    && ma.outside == mb.outside
-                    && ma.wheel_outside == mb.wheel_outside
-                    && ma.secondary_repost == mb.secondary_repost
-                    && ma.scope == mb.scope
+                if ma.dismiss.is_some() != mb.dismiss.is_some() {
+                    return Some(field_opt_changed(
+                        "modal.dismiss",
+                        ma.dismiss.is_some(),
+                        mb.dismiss.is_some(),
+                    ));
+                }
+                cmp_eq!(ma.outside, &mb.outside, "modal.outside");
+                cmp_eq!(ma.wheel_outside, &mb.wheel_outside, "modal.wheel_outside");
+                cmp_opt_eq!(ma.secondary_repost, &mb.secondary_repost, "modal.secondary_repost");
+                cmp_opt_str!(ma.scope, &mb.scope, "modal.scope", secure);
             }
-            _ => false,
+            _ => return Some(field_opt_changed("modal", a.modal.is_some(), modal.is_some())),
         }
-        && match (&a.custom_a11y_actions, custom_a11y_actions) {
-            (None, None) => true,
+        match (&a.custom_a11y_actions, custom_a11y_actions) {
+            (None, None) => {}
             (Some(xa), Some(xb)) => {
-                xa.len() == xb.len()
-                    && xa
-                        .iter()
-                        .zip(xb.iter())
-                        .all(|(x, y)| x.id == y.id && x.label == y.label)
+                if xa.len() != xb.len() {
+                    return Some(format!(
+                        "custom_a11y_actions {} -> {} entries",
+                        xa.len(),
+                        xb.len()
+                    ));
+                }
+                for (i, (x, y)) in xa.iter().zip(xb.iter()).enumerate() {
+                    if x.id != y.id {
+                        return Some(if secure {
+                            format!("custom_a11y_actions[{i}].id [redacted] -> [redacted]")
+                        } else {
+                            format!(
+                                "custom_a11y_actions[{i}].id {} -> {}",
+                                snippet(&x.id),
+                                snippet(&y.id)
+                            )
+                        });
+                    }
+                    if x.label != y.label {
+                        return Some(if secure {
+                            format!("custom_a11y_actions[{i}].label [redacted] -> [redacted]")
+                        } else {
+                            format!(
+                                "custom_a11y_actions[{i}].label {} -> {}",
+                                snippet(&x.label),
+                                snippet(&y.label)
+                            )
+                        });
+                    }
+                }
             }
-            _ => false,
+            _ => {
+                return Some(field_opt_changed(
+                    "custom_a11y_actions",
+                    a.custom_a11y_actions.is_some(),
+                    custom_a11y_actions.is_some(),
+                ));
+            }
         }
-        && match (&a.modified_presses, modified_presses) {
-            (None, None) => true,
+        match (&a.modified_presses, modified_presses) {
+            (None, None) => {}
             (Some(ma), Some(mb)) => {
-                ma.len() == mb.len() && ma.iter().zip(mb.iter()).all(|(x, y)| x.mods == y.mods)
+                if ma.len() != mb.len() {
+                    return Some(format!("modified_presses {} -> {} entries", ma.len(), mb.len()));
+                }
+                for (i, (x, y)) in ma.iter().zip(mb.iter()).enumerate() {
+                    if x.mods != y.mods {
+                        return Some(field_dbg(
+                            &format!("modified_presses[{i}].mods"),
+                            &x.mods,
+                            &y.mods,
+                        ));
+                    }
+                }
             }
-            _ => false,
+            _ => {
+                return Some(field_opt_changed(
+                    "modified_presses",
+                    a.modified_presses.is_some(),
+                    modified_presses.is_some(),
+                ));
+            }
         }
-        && a.on_paste.as_ref().map(|p| p.rich) == on_paste.as_ref().map(|p| p.rich)
-        && a.on_spellcheck.as_ref().map(|(on, _)| *on) == on_spellcheck.as_ref().map(|(on, _)| *on)
-        && a.on_far_from_bottom.as_ref().map(|(d, bas, _)| (d, bas))
-            == on_far_from_bottom.as_ref().map(|(d, bas, _)| (d, bas))
-        && opt_f32_eq(
+        let (pa, pb) = (a.on_paste.as_ref().map(|p| p.rich), on_paste.as_ref().map(|p| p.rich));
+        cmp_opt_eq!(pa, &pb, "on_paste.rich");
+        let (sa, sb) = (
+            a.on_spellcheck.as_ref().map(|(on, _)| *on),
+            on_spellcheck.as_ref().map(|(on, _)| *on),
+        );
+        cmp_opt_eq!(sa, &sb, "on_spellcheck");
+        let (fa, fb) = (
+            a.on_far_from_bottom.as_ref().map(|(d, bas, _)| (d, bas)),
+            on_far_from_bottom.as_ref().map(|(d, bas, _)| (d, bas)),
+        );
+        cmp_opt_eq!(fa, &fb, "on_far_from_bottom", secure);
+        let (na, nb) = (
             a.on_near_top.as_ref().map(|(d, _)| *d),
             on_near_top.as_ref().map(|(d, _)| *d),
-        )
-        && a.virtual_document_copy.as_ref().map(|v| v.revision)
-            == virtual_document_copy.as_ref().map(|v| v.revision)
-        && match (&a.drawn_rect, drawn_rect) {
+        );
+        cmp_opt_f32!(na, &nb, "on_near_top");
+        let (va, vb) = (
+            a.virtual_document_copy.as_ref().map(|v| v.revision),
+            virtual_document_copy.as_ref().map(|v| v.revision),
+        );
+        cmp_opt_eq!(va, &vb, "virtual_document_copy.revision");
+        let same_drawn = match (&a.drawn_rect, drawn_rect) {
             (None, None) => true,
             (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
+        };
+        if !same_drawn {
+            return Some(field_opt_changed(
+                "drawn_rect",
+                a.drawn_rect.is_some(),
+                drawn_rect.is_some(),
+            ));
         }
-        && match (&a.drawn_layout_width, drawn_layout_width) {
+        let same_width = match (&a.drawn_layout_width, drawn_layout_width) {
             (None, None) => true,
             (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
+        };
+        if !same_width {
+            return Some(field_opt_changed(
+                "drawn_layout_width",
+                a.drawn_layout_width.is_some(),
+                drawn_layout_width.is_some(),
+            ));
         }
-        && match (&a.reveal_caret, reveal_caret) {
+        let same_caret = match (&a.reveal_caret, reveal_caret) {
             (None, None) => true,
             (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
+        };
+        if !same_caret {
+            return Some(field_opt_changed(
+                "reveal_caret",
+                a.reveal_caret.is_some(),
+                reveal_caret.is_some(),
+            ));
         }
-        && a.gestures.as_ref().map(|g| &g.buttons) == gestures.as_ref().map(|g| &g.buttons)
-        && a.app_drag.as_ref().map(|d| &d.preview) == app_drag.as_ref().map(|d| &d.preview)
-        && match (&a.long_press, long_press) {
-            (Some(la), Some(lb)) => {
-                la.delay.map(f64::to_bits) == lb.delay.map(f64::to_bits)
-                    && la.pointer_kinds == lb.pointer_kinds
+        if a.gestures.as_ref().map(|g| &g.buttons) != gestures.as_ref().map(|g| &g.buttons) {
+            return Some(field_opt_changed(
+                "gestures.buttons",
+                a.gestures.is_some(),
+                gestures.is_some(),
+            ));
+        }
+        if a.app_drag.as_ref().map(|d| &d.preview) != app_drag.as_ref().map(|d| &d.preview) {
+            return Some(field_opt_changed(
+                "app_drag.preview",
+                a.app_drag.is_some(),
+                app_drag.is_some(),
+            ));
+        }
+        if let (Some(la), Some(lb)) = (&a.long_press, long_press) {
+            if la.delay.map(f64::to_bits) != lb.delay.map(f64::to_bits) {
+                return Some(field_opt_dbg("long_press.delay", &la.delay, &lb.delay));
             }
-            _ => true,
+            cmp_eq!(la.pointer_kinds, &lb.pointer_kinds, "long_press.pointer_kinds");
         }
-        && match (&a.app_drop, app_drop) {
+        let same_drop = match (&a.app_drop, app_drop) {
             (None, None) => true,
             (Some(da), Some(db)) => da.drops.same_shape(&db.drops),
             _ => false,
         };
-    if !same_options {
-        return Some(diff(path, "handler options", None));
+        if !same_drop {
+            return Some(field_opt_changed("app_drop", a.app_drop.is_some(), app_drop.is_some()));
+        }
+        None
+    })();
+    if let Some(detail) = rare_diff {
+        return Some(diff(path, "handler options", Some(detail)));
     }
     let same_presence = a.on_a11y_action.is_some() == on_a11y_action.is_some()
         && a.on_magic_tap.is_some() == on_magic_tap.is_some()

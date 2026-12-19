@@ -122,16 +122,7 @@ pub(super) struct ConstEnv<'a> {
 }
 
 impl ConstEnv<'_> {
-    pub(super) fn check(
-        &self,
-        expr: &Expr,
-        hint: Option<&TypeExpr>,
-        depth: u32,
-    ) -> Result<Option<ConstValue>, WgslError> {
-        self.check_with_f16(expr, hint, None, depth).map(|r| r.map(|(v, _)| v))
-    }
-
-    fn check_with_f16(
+    pub(super) fn check_with_f16(
         &self,
         expr: &Expr,
         hint: Option<&TypeExpr>,
@@ -354,11 +345,71 @@ fn eval_scalar_zero(callee: &str) -> ConstValue {
 
 const F16_MAX: f64 = 65_504.0;
 
+/// Converts `v` directly to IEEE-754 binary16 bits (round-to-nearest, ties-to-even), avoiding
+/// double rounding through `f32` and preserving the sign bit of `-0.0` (`0x8000`).
+pub(crate) fn f64_to_f16_bits(v: f64) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 48) as u16) & 0x8000;
+    let exp = ((b >> 52) & 0x7ff) as i32;
+    let mant = b & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        return sign | if mant == 0 { 0x7c00 } else { 0x7e00 };
+    }
+    let rne = |sig: u64, sh: u32| -> u32 {
+        let q = (sig >> sh) as u32;
+        let r = sig & ((1u64 << sh) - 1);
+        let half = 1u64 << (sh - 1);
+        q + u32::from(r > half || (r == half && (q & 1) != 0))
+    };
+    let e = exp - 1008; // rebias binary64 (1023) to binary16 (15)
+    let (h_exp, h_mant) = if e >= 31 {
+        (31u32, 0u32)
+    } else if e > 0 {
+        let m = rne(mant, 42);
+        (e as u32 + (m >> 10), m & 0x3ff)
+    } else if e >= -10 {
+        let m = rne(mant | (1u64 << 52), (43 - e) as u32);
+        (m >> 10, m & 0x3ff)
+    } else {
+        (0u32, 0u32)
+    };
+    if h_exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((h_exp as u16) << 10) | (h_mant as u16)
+    }
+}
+
+/// Losslessly widens an IEEE-754 binary16 bit pattern to `f32`.
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let h_exp = u32::from((bits >> 10) & 0x1f);
+    let h_mant = u32::from(bits & 0x3ff);
+    f32::from_bits(if h_exp == 31 {
+        sign | if h_mant == 0 { 0x7f80_0000 } else { 0x7fc0_0000 }
+    } else if h_exp == 0 && h_mant == 0 {
+        sign
+    } else if h_exp == 0 {
+        let sh = h_mant.leading_zeros() - 21;
+        sign | ((113 - sh) << 23) | (((h_mant << sh) & 0x3ff) << 13)
+    } else {
+        sign | ((h_exp + 112) << 23) | (h_mant << 13)
+    })
+}
+
+/// Rounds `v` directly to IEEE-754 binary16 (round-to-nearest, ties-to-even) and widens to `f32`.
+#[inline]
+pub(crate) fn round_to_f16(v: f64) -> f32 {
+    f16_bits_to_f32(f64_to_f16_bits(v))
+}
+
 fn checked_const_float(v: f64, ty: &str, span: Span) -> Result<ConstValue, WgslError> {
     if !v.is_finite() || !(v as f32).is_finite() || (ty == "f16" && v.abs() > F16_MAX) {
         return Err(WgslError::at(span, format!("const {ty} value out of range or non-finite")));
     }
-    Ok(ConstValue::F32(v as f32))
+    // Round f16 once directly from f64 -> binary16 and widen losslessly to f32 so downstream
+    // emitters never double-round through f32.
+    Ok(ConstValue::F32(if ty == "f16" { round_to_f16(v) } else { v as f32 }))
 }
 
 fn eval_scalar_cast(callee: &str, v: ConstValue, span: Span) -> Result<ConstValue, WgslError> {
@@ -558,11 +609,10 @@ fn eval_bin_const(
             _ => return Err(WgslError::at(span, "unsupported float const binary op")),
         };
         if matches!(l, ConstValue::F32(_)) || matches!(r, ConstValue::F32(_)) {
-            let f = out as f32;
-            if !out.is_finite() || !f.is_finite() || (is_f16 && out.abs() > F16_MAX) {
+            if !out.is_finite() || !(out as f32).is_finite() || (is_f16 && out.abs() > F16_MAX) {
                 return Err(WgslError::at(span, "floating-point const arithmetic overflow or NaN"));
             }
-            return Ok(ConstValue::F32(f));
+            return Ok(ConstValue::F32(if is_f16 { round_to_f16(out) } else { out as f32 }));
         }
         if !out.is_finite() {
             return Err(WgslError::at(span, "floating-point const arithmetic overflow or NaN"));

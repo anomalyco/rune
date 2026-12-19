@@ -544,7 +544,7 @@ impl RuntimeCore {
     /// Drops `keep_on_screen` and pending reveal requests only on scroll viewports enclosing the
     /// focused editor or caret-browse target, preserving holds on sibling viewports.
     #[doc(hidden)] pub fn drop_caret_scroll_holds(&mut self) {
-        if self.scroll.requests.is_empty() {
+        if self.scroll.requests.is_empty() && !self.scroll.scoped_anchors_skipped {
             return;
         }
         let target_idx = self
@@ -557,9 +557,7 @@ impl RuntimeCore {
             while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
                 cur = Some(v);
                 if self.tree.nodes[v].scroll.is_some() {
-                    self.scroll.requests.step(requests::Event::CancelViewport {
-                        viewport: &self.tree.nodes[v].path,
-                    });
+                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.nodes[v].path, Some(self.tree.nodes[v].id));
                 }
             }
             return;
@@ -567,9 +565,8 @@ impl RuntimeCore {
         if let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p)) {
             for (vl_path, v) in &self.commit.virtuals {
                 if element_path::in_scope(&path, Some(vl_path)) {
-                    self.scroll.requests.step(requests::Event::CancelViewport {
-                        viewport: &v.scroll_path,
-                    });
+                    let id = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
+                    self.scroll.cancel_viewport(&self.tree.built_ids, &v.scroll_path, id);
                 }
             }
         }

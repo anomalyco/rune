@@ -365,6 +365,7 @@ impl core::hash::Hash for Device {
 
 impl Device {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.shared.key }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn error_hub(&self) -> Arc<crate::error_hub::ErrorHub> { Arc::clone(&self.0.shared.error_hub) }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.shared.is_lost() || self.0.shared.error_hub.is_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 {
         self.0.shared.error_gen.load(Ordering::Acquire).saturating_add(self.0.shared.error_hub.error_gen())

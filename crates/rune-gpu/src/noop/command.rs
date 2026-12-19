@@ -412,7 +412,7 @@ impl NoopCommandEncoder {
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
 
-    pub fn begin_render_pass<'a>(&'a mut self, _desc: &RenderPassDescriptor<'_>) -> NoopRenderPass<'a> {
+    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> NoopRenderPass<'a> {
         let acquired = self
             .active_pass
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -422,8 +422,30 @@ impl NoopCommandEncoder {
                 "CommandEncoder::begin_render_pass: another pass is already active on this encoder",
             );
         }
+        let bundle_target = acquired.then(|| {
+            (
+                self.device.key,
+                crate::bundle::PassContext::from_attachments(
+                    desc.color_attachments.len(),
+                    desc.color_attachments.iter().map(|a| {
+                        a.as_ref().map(|c| (c.view.format(), c.view.texture().sample_count()))
+                    }),
+                    desc.depth_stencil_attachment.as_ref().map(|d| {
+                        (
+                            d.view.format(),
+                            d.view.texture().sample_count(),
+                            d.depth_ops.is_some(),
+                            d.stencil_ops.is_some(),
+                        )
+                    }),
+                    desc.multiview_mask,
+                ),
+            )
+        });
         NoopRenderPass {
             active_pass: acquired.then(|| Arc::clone(&self.active_pass)),
+            hub: Arc::clone(&self.device.hub),
+            bundle_target,
             _marker: core::marker::PhantomData,
         }
     }
@@ -457,6 +479,10 @@ impl NoopCommandEncoder {
 
 pub struct NoopRenderPass<'a> {
     active_pass: Option<Arc<AtomicBool>>,
+    #[allow(dead_code)]
+    hub: Arc<crate::error_hub::ErrorHub>,
+    #[allow(dead_code)]
+    bundle_target: Option<(crate::types::DeviceKey, crate::bundle::PassContext)>,
     _marker: core::marker::PhantomData<&'a mut NoopCommandEncoder>,
 }
 
@@ -473,8 +499,18 @@ impl NoopRenderPass<'_> {
     pub fn forget_lifetime(mut self) -> NoopRenderPass<'static> {
         NoopRenderPass {
             active_pass: self.active_pass.take(),
+            hub: Arc::clone(&self.hub),
+            bundle_target: self.bundle_target.take(),
             _marker: core::marker::PhantomData,
         }
+    }
+    #[allow(dead_code)]
+    pub(crate) fn bundle_target(&self) -> Option<(crate::types::DeviceKey, crate::bundle::PassContext)> {
+        self.bundle_target
+    }
+    #[allow(dead_code)]
+    pub(crate) fn report_bundle_error(&self, msg: String) {
+        self.hub.report_validation(msg);
     }
     pub fn set_pipeline(&mut self, _pipeline: &NoopRenderPipeline) {}
     pub fn set_bind_group<'b>(&mut self, _index: u32, _bind_group: impl Into<Option<&'b NoopBindGroup>>, _offsets: &[DynamicOffset]) {}

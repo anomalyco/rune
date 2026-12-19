@@ -326,11 +326,10 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         }
         let now_clock = self.now_clock();
         let mut exempt_anim = AnimSource::SCROLL | TRANSIENT_POSE_ANIM_SOURCES;
-        if self.all_loops_ca_offloaded()
+        if self.paced_loops_exempt_for_pose_frame(now_clock)
             || (!self.motion.loops_active()
                 && !self.paint.animated_icons()
-                && (self.ambient.is_some()
-                    || self.motion.loop_wake().is_none_or(|w| w.0 > now_clock)))
+                && self.ambient.is_some())
         {
             exempt_anim |= PACED_LOOP_ANIM_SOURCES;
         }

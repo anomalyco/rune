@@ -1,4 +1,4 @@
-//! Bit-exact parity tests for the plain-ASCII single-line cold-shaping fast path.
+//! Bit-exact parity tests for the plain-ASCII single-paragraph cold-shaping fast path.
 
 use super::ascii::take_plain_ascii_fast_hits;
 use crate::{Color, GlyphQuad, BrokenParagraph, Span, TextStyle, TextSystem};
@@ -736,4 +736,254 @@ fn captured_family_stack_primary_len_survives_later_symbol_registry_growth() {
     );
     assert_eq!(resolved_sans.explicit_len(), 1);
     assert_eq!(resolved_named.explicit_len(), 2);
+}
+
+#[test]
+fn plain_ascii_pretty_wrap_matches_full_path_and_skips_incremental_slot() {
+    use crate::{Alignment, Keep, TextInput};
+
+    let make_ts = || {
+        TextSystem::with_config(
+            crate::FontConfig::new()
+                .families("Inter", "IBM Plex Mono")
+                .system_fonts(false),
+        )
+    };
+    let style = TextStyle::new(14.0, 400.0);
+    let prose = "A short prose paragraph designed to end with a single orphan word.";
+    let noop = [Span::new(0, prose.len())];
+
+    let mut probe_greedy = make_ts();
+    let mut probe_pretty = make_ts();
+    let full_w = probe_greedy
+        .layout_input(
+            &TextInput::plain(prose, &noop, style),
+            1.0,
+            None,
+            Alignment::Start,
+            Keep::Cached,
+        )
+        .full_width();
+    let mut no_orphan_w = None;
+    let mut orphan_w = None;
+    let start_w = (full_w * 0.45).floor() as i32;
+    let end_w = (full_w + 4.0).ceil() as i32;
+    for wi in (start_w..=end_w).step_by(2) {
+        let w = Some(wi as f32);
+        let mut g_in = TextInput::plain(prose, &noop, style);
+        g_in.pretty = false;
+        let g = probe_greedy.layout_input(&g_in, 1.0, w, Alignment::Start, Keep::Cached);
+        let mut p_in = TextInput::plain(prose, &noop, style);
+        p_in.pretty = true;
+        let p = probe_pretty.layout_input(&p_in, 1.0, w, Alignment::Start, Keep::Cached);
+        if p.len() >= 2 {
+            let same = layout_sig(&g) == layout_sig(&p);
+            if same && no_orphan_w.is_none() {
+                no_orphan_w = w;
+            } else if !same && orphan_w.is_none() {
+                orphan_w = w;
+            }
+        }
+        if no_orphan_w.is_some() && orphan_w.is_some() {
+            break;
+        }
+    }
+    let no_orphan_w = no_orphan_w.expect("expected a multi-line width with no orphan");
+    let orphan_w = orphan_w.expect("expected a multi-line width where pretty shifts an orphan");
+
+    let cases: &[(&str, &str, Option<f32>, bool)] = &[
+        (
+            "single-line",
+            "Short pretty ASCII heading",
+            Some(full_w + 200.0),
+            false,
+        ),
+        ("multi-line-no-orphan", prose, Some(no_orphan_w), true),
+        ("multi-line-orphan", prose, Some(orphan_w), true),
+    ];
+    for &(label, text, max_width, expect_multiline) in cases {
+        let mut ts_fast = make_ts();
+        let mut ts_full = make_ts();
+        let mut fast_in = TextInput::plain(text, &[], style);
+        fast_in.pretty = true;
+        let span = [Span::new(0, text.len())];
+        let mut full_in = TextInput::plain(text, &span, style);
+        full_in.pretty = true;
+
+        take_plain_ascii_fast_hits();
+        let fast = ts_fast.layout_input(&fast_in, 1.0, max_width, Alignment::Start, Keep::Cached);
+        assert_eq!(
+            take_plain_ascii_fast_hits(),
+            1,
+            "pretty case {label} must take try_layout_plain_ascii",
+        );
+        if expect_multiline {
+            assert!(fast.len() >= 2, "pretty case {label} must wrap");
+        } else {
+            assert_eq!(fast.len(), 1, "pretty case {label} must stay single-line");
+        }
+
+        let full = ts_full.layout_input(&full_in, 1.0, max_width, Alignment::Start, Keep::Cached);
+        assert_eq!(take_plain_ascii_fast_hits(), 0);
+        assert_eq!(
+            layout_sig(&fast),
+            layout_sig(&full),
+            "pretty case {label} must match full cold path bit-for-bit",
+        );
+    }
+
+    // Pretty layouts must never populate the incremental edit slot; greedy ones still do.
+    let long = "amber lantern orchard quiet harbor "
+        .repeat(super::super::incremental::MIN_INCR_TEXT_BYTES / 35 + 2);
+    let mut ts_owned = make_ts();
+    let mut owned_in = TextInput::plain(&long, &[], style);
+    owned_in.pretty = true;
+    take_plain_ascii_fast_hits();
+    let _pretty_owned =
+        ts_owned.layout_input(&owned_in, 1.0, Some(220.0), Alignment::Start, Keep::Owned);
+    assert_eq!(take_plain_ascii_fast_hits(), 1);
+    assert!(
+        ts_owned.incremental_edit.slots.iter().all(Option::is_none),
+        "pretty-wrapped layout must not populate incremental edit slot",
+    );
+
+    owned_in.pretty = false;
+    let _greedy_owned =
+        ts_owned.layout_input(&owned_in, 1.0, Some(220.0), Alignment::Start, Keep::Owned);
+    assert!(
+        ts_owned.incremental_edit.slots.iter().any(Option::is_some),
+        "non-pretty owned layout must populate incremental edit slot",
+    );
+}
+
+#[test]
+fn plain_ascii_windows_per_family_eligibility() {
+    use std::path::PathBuf;
+
+    use crate::Family;
+    use crate::fonts::blob::FontBlob;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+
+    let mut fvar = Vec::with_capacity(36);
+    for x in [1u16, 0, 16, 2, 1, 20, 0, 8] {
+        fvar.extend_from_slice(&x.to_be_bytes());
+    }
+    fvar.extend_from_slice(b"wght");
+    for x in [100u32, 400, 900] {
+        fvar.extend_from_slice(&(x << 16).to_be_bytes());
+    }
+    for x in [0u16, 256] {
+        fvar.extend_from_slice(&x.to_be_bytes());
+    }
+
+    let ascii_chars: Vec<char> = (' '..='~').collect();
+    let partial_bytes = make_test_font("MockPartialBundled", &['A', 'B'], false);
+    let sys_sym = FontBlob::from_vec(make_test_font("MockSysSym", &['\u{2605}'], false));
+    let sys_static = FontBlob::from_vec(make_test_font("MockSysStatic", &ascii_chars, false));
+    let sys_var = FontBlob::from_vec(inject_sfnt_tables(
+        &make_test_font("MockSysVar", &ascii_chars, false),
+        &[(*b"fvar", fvar)],
+    ));
+
+    let make_ts = || {
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new()
+                .families("Inter", "IBM Plex Mono")
+                .bundled_fonts(true)
+                .system_fonts(false)
+                .with_font(partial_bytes.clone()),
+        );
+        let _ = ts.font_state.load_preloaded_fonts([
+            (PathBuf::from("mock-sys-sym.ttf"), sys_sym.clone()),
+            (PathBuf::from("mock-sys-static.ttf"), sys_static.clone()),
+            (PathBuf::from("mock-sys-var.ttf"), sys_var.clone()),
+        ]);
+        ts
+    };
+
+    let mut ts = make_ts();
+    let mut reference = make_ts();
+    assert_eq!(ts.font_state.font_files.len(), 3);
+
+    {
+        let (fonts, sys_ids) = ts.font_state.fonts_and_loaded_family_ids();
+        let inter_id = fonts.family_id("Inter").expect("bundled Inter");
+        let partial_id = fonts.family_id("MockPartialBundled").expect("bundled partial");
+        let static_id = fonts.family_id("MockSysStatic").expect("static system");
+        let var_id = fonts.family_id("MockSysVar").expect("variable system");
+        assert!(fonts.family(var_id).unwrap().fonts().iter().any(|f| f.has_weight_axis()));
+        assert!(!super::ascii::is_non_variable_system_family(fonts, sys_ids, inter_id));
+        assert!(!super::ascii::is_non_variable_system_family(fonts, sys_ids, partial_id));
+        assert!(super::ascii::is_non_variable_system_family(fonts, sys_ids, static_id));
+        assert!(!super::ascii::is_non_variable_system_family(fonts, sys_ids, var_id));
+    }
+
+    let normalize_blob = |mut sig: LayoutSig| {
+        for run in &mut sig.runs {
+            run.0 = 0;
+        }
+        sig
+    };
+
+    // Bundled Inter and variable system fonts stay eligible even with system font files loaded.
+    let inter_style = TextStyle::new(14.0, 400.0);
+    take_plain_ascii_fast_hits();
+    let inter_fast = ts.layout_rich("Bundled Inter stays fast", &[], inter_style, 1.0, None);
+    assert_eq!(take_plain_ascii_fast_hits(), 1);
+    let inter_ref = reference.layout_rich(
+        "Bundled Inter stays fast",
+        &[Span::new(0, 24)],
+        inter_style,
+        1.0,
+        None,
+    );
+    assert_eq!(normalize_blob(layout_sig(&inter_fast)), normalize_blob(layout_sig(&inter_ref)));
+
+    let var_style = TextStyle {
+        family: Family::Named("MockSysVar"),
+        ..TextStyle::new(14.0, 700.0)
+    };
+    take_plain_ascii_fast_hits();
+    let var_fast = ts.layout_rich("Variable sys font fast", &[], var_style, 1.0, None);
+    assert_eq!(take_plain_ascii_fast_hits(), 1);
+    let var_ref = reference.layout_rich("Variable sys font fast", &[Span::new(0, 22)], var_style, 1.0, None);
+    assert_eq!(normalize_blob(layout_sig(&var_fast)), normalize_blob(layout_sig(&var_ref)));
+
+    // Non-variable system font is Ineligible on Windows (cached) and matches DirectWrite path.
+    let static_style = TextStyle {
+        family: Family::Named("MockSysStatic"),
+        ..TextStyle::new(14.0, 700.0)
+    };
+    let expected_static_hits = usize::from(!cfg!(target_os = "windows"));
+    let builds0 = ts.family_stacks.plain_ascii_plan.builds;
+    let hits0 = ts.family_stacks.plain_ascii_plan.hits;
+    take_plain_ascii_fast_hits();
+    let s1 = ts.layout_rich("Static sys bold one", &[], static_style, 1.0, None);
+    assert_eq!(take_plain_ascii_fast_hits(), expected_static_hits);
+    assert_eq!(ts.family_stacks.plain_ascii_plan.builds, builds0 + 1);
+    assert_eq!(ts.family_stacks.plain_ascii_plan.hits, hits0);
+
+    let s2 = ts.layout_rich("Static sys bold two", &[], static_style, 1.0, None);
+    assert_eq!(take_plain_ascii_fast_hits(), expected_static_hits);
+    assert_eq!(ts.family_stacks.plain_ascii_plan.builds, builds0 + 1);
+    assert_eq!(ts.family_stacks.plain_ascii_plan.hits, hits0 + 1);
+
+    let r1 = reference.layout_rich("Static sys bold one", &[Span::new(0, 19)], static_style, 1.0, None);
+    let r2 = reference.layout_rich("Static sys bold two", &[Span::new(0, 19)], static_style, 1.0, None);
+    assert_eq!(normalize_blob(layout_sig(&s1)), normalize_blob(layout_sig(&r1)));
+    assert_eq!(normalize_blob(layout_sig(&s2)), normalize_blob(layout_sig(&r2)));
+
+    // Partial primary falling back to a non-variable system font also stays bit-identical.
+    let fallback_style = TextStyle {
+        family: Family::Named("MockPartialBundled, MockSysStatic"),
+        ..TextStyle::new(14.0, 700.0)
+    };
+    take_plain_ascii_fast_hits();
+    let fb_fast = ts.layout_rich("hello", &[], fallback_style, 1.0, None);
+    let fb_hits = take_plain_ascii_fast_hits();
+    if cfg!(target_os = "windows") {
+        assert_eq!(fb_hits, 0);
+    }
+    let fb_ref = reference.layout_rich("hello", &[Span::new(0, 5)], fallback_style, 1.0, None);
+    assert_eq!(normalize_blob(layout_sig(&fb_fast)), normalize_blob(layout_sig(&fb_ref)));
 }

@@ -205,6 +205,8 @@ pub(crate) struct PipelineRaw {
     pub(super) pass_context: super::pass::PassContext,
     pub(super) writes_depth: bool,
     pub(super) writes_stencil: bool,
+    /// Bit `i` is set when vertex buffer slot `i` is declared on this pipeline.
+    pub(super) required_vertex_slots: u32,
     /// Per stage, the `(binding, array_index)` entries whose lengths its sizes buffer holds.
     pub(super) sized: [Vec<(ResourceBinding, u32)>; 2],
     pub(super) _live: Option<Live>,

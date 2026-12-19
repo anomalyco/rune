@@ -462,6 +462,7 @@ fn dispose_terminates_live_worker_aborts_fetch_and_fails_pending_jobs() {
         WasmWorkerError::WorkerCrashed,
         WasmWorkerError::GuestFailed,
         WasmWorkerError::Wire(WireError::BadMagic),
+        WasmWorkerError::Unsupported,
         WasmWorkerError::Disposed,
     ] {
         assert!(!err.to_string().is_empty());

@@ -195,6 +195,39 @@ impl<S: 'static> App<S> {
         self.runtime.core.on_window_pointer = Some(std::rc::Rc::new(std::cell::RefCell::new(f)) as crate::frame::stage::SharedWindowPointer);
         self
     }
+
+    /// Sets a process-wide programmatic commit duration threshold (`Duration::ZERO` disables it).
+    ///
+    /// When an outer commit exceeds `budget` (rate-limited to at most once per second), Rune emits
+    /// [`DiagnosticCode::CommitOverBudget`](crate::DiagnosticCode::CommitOverBudget) under
+    /// [`DiagnosticSubsystem::Runtime`](crate::DiagnosticSubsystem::Runtime) with phase timings
+    /// (`view`, `layout`, `text`, `apply`), commit cause, and window key without writing to
+    /// `stderr`. Setting the `RUNE_COMMIT_BUDGET_MS` environment variable to a positive value
+    /// overrides this threshold and continues printing the summary line to `stderr` as well.
+    /// No-op on `wasm32`.
+    pub fn commit_budget(self, budget: std::time::Duration) -> Self {
+        rune_runtime::runtime::watchdog::set_commit_budget(budget);
+        self
+    }
+
+    /// Enables an opt-in native UI-thread stall watchdog for this app's desktop event loop
+    /// (`Duration::ZERO` disables it).
+    ///
+    /// When omitted or zero, no helper thread is spawned. When set to a positive duration on
+    /// macOS, Windows, or Linux, a single `"rune-stall-watchdog"` thread parks on a condition
+    /// variable while the UI thread is idle between frames (zero polling wakeups) and watches an
+    /// atomic phase slot (`view`, `poll`, `handler`, `update`, `layout`, `paint`, `present`) while
+    /// a turn is running. If a single turn runs past `threshold`, it emits
+    /// [`DiagnosticCode::UiStalled`](crate::DiagnosticCode::UiStalled) once from the watchdog
+    /// thread while the UI thread is still blocked (naming the phase, window, elapsed
+    /// milliseconds, and UI thread ID), and emits
+    /// [`DiagnosticCode::UiResumed`](crate::DiagnosticCode::UiResumed) with the total elapsed
+    /// duration once that turn completes. The thread shuts down and joins cleanly when the event
+    /// loop exits. No-op on `wasm32`, iOS, Android, and headless runs.
+    pub fn stall_watchdog(mut self, threshold: std::time::Duration) -> Self {
+        self.stall_watchdog = (!threshold.is_zero()).then_some(threshold);
+        self
+    }
 }
 
 impl<S: 'static> crate::WindowSpec<S> {

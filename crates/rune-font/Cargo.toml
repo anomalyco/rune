@@ -5,6 +5,22 @@ edition.workspace = true
 license.workspace = true
 description = "Zero-external-dependency, pure-Rust SFNT/TTC/TrueType/CFF/CFF2 reader, OpenType GDEF/GSUB/GPOS shaper, COLR/CPAL reader, and ASCII/Latin flat kerning fast path."
 
+[features]
+default = ["autohint", "tt-hinting", "aat"]
+# Light vertical-only blue-zone and stem autohinting (`HintMode::AutoLight`,
+# `HintMode::AutoFallback`, `HintMode::AutoFallbackLcd`, and `autohint_points`). Automatically
+# compiled out on browser `wasm32-unknown-unknown`, where Rune's outline policy never selects
+# autohinting, falling back to unhinted scaled outlines.
+autohint = []
+# TrueType v40 bytecode hinting interpreter (`fpgm`, `prep`, `cvt `, `cvar`, and glyph programs).
+# Off, `HintInstance` and `outline_glyph_hinted` retain their public API and emit scaled unhinted
+# outlines (or light autohinting when active and requested).
+tt-hinting = []
+# Apple Advanced Typography (AAT) layout tables (`morx`, `feat`, `kerx`, `ankr`, `trak`). Off,
+# `ShapePlan` and `ShaperData` skip AAT tables and fall back to OpenType `GSUB`/`GPOS` and
+# legacy `kern`.
+aat = []
+
 [dependencies]
 rune-alloc = { workspace = true }
 rune-unicode = { workspace = true, default-features = false }

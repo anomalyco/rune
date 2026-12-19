@@ -139,3 +139,83 @@ fn lite_atlas_defers_overflow_reset_until_unpinned_frame() {
     assert_eq!(atlas.glyph_entries(), 0);
     assert!(atlas.insert_glyph(overflow_key, &big).is_some());
 }
+
+#[test]
+fn lite_inline_box_baseline_clamps_negative_and_non_finite() {
+    for raw in [-4.0_f32, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let got = InlineBox::new(20.0, 12.0).baseline(raw).baseline_offset().unwrap();
+        assert_eq!(got.to_bits(), 0.0_f32.to_bits(), "baseline({raw:?}) should clamp to +0.0");
+    }
+    assert_eq!(InlineBox::new(20.0, 12.0).baseline(6.0).baseline_offset(), Some(6.0));
+}
+
+#[test]
+fn lite_text_flow_extent_reports_horizontal_span() {
+    use super::engine::{BreakReason, BrokenParagraph, LineExtra, LineRecord};
+    use super::flow::TextFlow;
+    use super::measurer::{CustomTextLayout, LineEnd, MeasuredLine, MeasuredText, VisualCluster};
+
+    let mut bp = BrokenParagraph::empty();
+    bp.height = 40.0;
+    assert_eq!(TextFlow::Single(&bp).extent(), None);
+
+    bp.lines.push(LineRecord::new(0, 0, BreakReason::None, 0.0, 14.0, 20.0, 60.0));
+    bp.lines.push(LineRecord::new(0, 0, BreakReason::None, 20.0, 34.0, 40.0, 120.0));
+    bp.line_extras.push(LineExtra {
+        line_index: 0,
+        offset: 70.0,
+        inline_min_coord: 70.0,
+        inline_max_coord: 130.0,
+        ..LineExtra::default()
+    });
+    bp.line_extras.push(LineExtra {
+        line_index: 1,
+        offset: 40.0,
+        inline_min_coord: 40.0,
+        inline_max_coord: 160.0,
+        ..LineExtra::default()
+    });
+    bp.width = 120.0;
+    bp.full_width = 120.0;
+    bp.height = 400.0;
+    assert_eq!(TextFlow::Single(&bp).extent(), Some((40.0, 160.0)));
+
+    let empty_custom = CustomTextLayout::new(MeasuredText::default(), 2.0);
+    assert_eq!(TextFlow::Custom(&empty_custom).extent(), None);
+
+    let shifted_custom = CustomTextLayout::new(
+        MeasuredText {
+            lines: vec![MeasuredLine {
+                bytes: 0..2,
+                end: LineEnd::EndOfText,
+                top: 0.0,
+                height: 300.0,
+                baseline: 14.0,
+                advance: 50.0,
+                full_advance: 50.0,
+                clusters: vec![VisualCluster { bytes: 0..2, x: 25.0..75.0 }],
+                carets: Vec::new(),
+            }],
+        },
+        2.0,
+    );
+    assert_eq!(TextFlow::Custom(&shifted_custom).extent(), Some((50.0, 150.0)));
+
+    let advance_custom = CustomTextLayout::new(
+        MeasuredText {
+            lines: vec![MeasuredLine {
+                bytes: 0..3,
+                end: LineEnd::EndOfText,
+                top: 0.0,
+                height: 300.0,
+                baseline: 14.0,
+                advance: 35.0,
+                full_advance: 35.0,
+                clusters: Vec::new(),
+                carets: Vec::new(),
+            }],
+        },
+        2.0,
+    );
+    assert_eq!(TextFlow::Custom(&advance_custom).extent(), Some((0.0, 70.0)));
+}

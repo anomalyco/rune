@@ -144,6 +144,7 @@ impl ElementShaderDraw {
 
 /// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
 /// `(0, 0)` in a `size` (device pixels) transparent target.
+#[derive(Clone)]
 #[doc(hidden)]
 pub struct SubtreeCapture<S = ()> {
     pub instances: Vec<Instance>,
@@ -159,6 +160,189 @@ pub struct SubtreeCapture<S = ()> {
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
     pub effect_backdrops: Vec<EffectBackdropDraw>,
+}
+
+/// Hard ceiling (256 MiB) on raw straight-alpha RGBA8 bytes for a single subtree capture or
+/// band-tiled export.
+#[doc(hidden)]
+pub const MAX_SUBTREE_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of GPU readback tiles produced for a single band-tiled subtree capture.
+#[doc(hidden)]
+pub const MAX_CAPTURE_TILES: usize = 256;
+
+/// One device-pixel sub-rectangle inside a tiled subtree capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct CaptureTile {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl<S: Clone> SubtreeCapture<S> {
+    /// Returns a cloned capture shifted so device-pixel sub-rectangle `(x, y, width, height)`
+    /// maps to `(0, 0, width, height)`, translating attached layer-effect draws and refreshing
+    /// their packed opening-layer `state_hash` markers.
+    #[doc(hidden)]
+    pub fn shifted_tile(&self, x: u32, y: u32, width: u32, height: u32) -> Self {
+        let mut out = self.clone();
+        out.size = (width, height);
+        if x == 0 && y == 0 {
+            return out;
+        }
+        let (dx, dy) = (-(x as f32), -(y as f32));
+        for inst in &mut out.instances {
+            inst.translate(dx, dy);
+        }
+        macro_rules! shift_draws {
+            ($draws:expr) => {
+                for d in &mut $draws {
+                    d.translate(dx, dy);
+                    if let Some(inst) = out.instances.get_mut(d.layer_instance as usize) {
+                        inst.uv = crate::pack_u64_f32(d.state_hash);
+                    }
+                }
+            };
+        }
+        shift_draws!(out.element_shaders);
+        shift_draws!(out.layer_masks);
+        shift_draws!(out.layer_motion_blurs);
+        shift_draws!(out.layer_scroll_fade_blurs);
+        shift_draws!(out.layer_drop_shadows);
+        for d in &mut out.effect_backdrops {
+            d.translate(dx, dy);
+        }
+        out
+    }
+}
+
+/// Computes `width * height * 4` without overflow, returning `None` when zero, overflowing
+/// `u64` or `usize`, or exceeding `max_bytes`.
+#[inline]
+#[doc(hidden)]
+pub fn checked_capture_bytes(width: u32, height: u32, max_bytes: u64) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    if bytes > max_bytes {
+        return None;
+    }
+    usize::try_from(bytes).ok()
+}
+
+/// Fallibly allocates a zero-initialized `byte_len`-byte RGBA buffer, returning `Err` instead of
+/// aborting on allocation failure.
+#[doc(hidden)]
+pub fn try_alloc_capture_rgba(byte_len: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(byte_len)
+        .map_err(|_| format!("failed to allocate {byte_len} bytes for subtree capture"))?;
+    buf.resize(byte_len, 0);
+    Ok(buf)
+}
+
+/// Splits a `(width, height)` device-pixel target into row-major non-overlapping tiles whose
+/// edges each fit in `1..=max_dim`, rejecting zero sizes, byte counts exceeding
+/// `max_bytes.min(MAX_SUBTREE_CAPTURE_BYTES)`, `usize` overflow, or plans needing more than
+/// [`MAX_CAPTURE_TILES`] tiles.
+#[doc(hidden)]
+pub fn plan_capture_tiles(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+    max_bytes: u64,
+) -> Result<(Vec<CaptureTile>, usize), String> {
+    if width == 0 || height == 0 {
+        return Err("subtree capture has zero size".into());
+    }
+    let tile_dim = max_dim.max(1);
+    let cap = max_bytes.min(MAX_SUBTREE_CAPTURE_BYTES);
+    let Some(total_bytes) = checked_capture_bytes(width, height, cap) else {
+        return Err(format!(
+            "subtree capture ({width}x{height}) exceeds capture byte limit {cap}"
+        ));
+    };
+    let cols = width.div_ceil(tile_dim) as usize;
+    let rows = height.div_ceil(tile_dim) as usize;
+    let Some(count) = cols.checked_mul(rows).filter(|&n| n <= MAX_CAPTURE_TILES) else {
+        return Err(format!(
+            "subtree capture ({width}x{height}) requires too many tiles for GPU max texture size {tile_dim}"
+        ));
+    };
+    let mut tiles = Vec::with_capacity(count);
+    let mut y = 0u32;
+    while y < height {
+        let th = (height - y).min(tile_dim);
+        let mut x = 0u32;
+        while x < width {
+            let tw = (width - x).min(tile_dim);
+            tiles.push(CaptureTile {
+                x,
+                y,
+                width: tw,
+                height: th,
+            });
+            x += tw;
+        }
+        y += th;
+    }
+    Ok((tiles, total_bytes))
+}
+
+/// Copies one tightly packed RGBA8 tile into its destination rectangle inside a full
+/// `(full_width, full_height)` RGBA8 buffer, returning `false` on any out-of-bounds or
+/// length-mismatched input without panicking.
+#[doc(hidden)]
+pub fn blit_capture_tile(
+    dst: &mut [u8],
+    full_width: u32,
+    full_height: u32,
+    tile: CaptureTile,
+    src: &[u8],
+) -> bool {
+    let Some(x_end) = tile.x.checked_add(tile.width) else {
+        return false;
+    };
+    let Some(y_end) = tile.y.checked_add(tile.height) else {
+        return false;
+    };
+    if x_end > full_width || y_end > full_height {
+        return false;
+    }
+    let Some(dst_stride) = (full_width as usize).checked_mul(4) else {
+        return false;
+    };
+    let Some(dst_need) = dst_stride.checked_mul(full_height as usize) else {
+        return false;
+    };
+    if tile.width == 0 || tile.height == 0 {
+        return dst.len() == dst_need && src.is_empty();
+    }
+    let Some(src_row) = (tile.width as usize).checked_mul(4) else {
+        return false;
+    };
+    let Some(src_need) = src_row.checked_mul(tile.height as usize) else {
+        return false;
+    };
+    if dst.len() != dst_need || src.len() != src_need {
+        return false;
+    }
+    if tile.x == 0 && tile.width == full_width {
+        let dst_start = (tile.y as usize) * dst_stride;
+        dst[dst_start..dst_start + src_need].copy_from_slice(src);
+        return true;
+    }
+    let dst_x_off = (tile.x as usize) * 4;
+    for row in 0..tile.height as usize {
+        let src_start = row * src_row;
+        let dst_start = (tile.y as usize + row) * dst_stride + dst_x_off;
+        dst[dst_start..dst_start + src_row].copy_from_slice(&src[src_start..src_start + src_row]);
+    }
+    true
 }
 
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.

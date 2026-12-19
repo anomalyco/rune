@@ -120,6 +120,21 @@ impl crate::Tx {
         Ok(())
     }
 
+    /// [`Self::open_url_then`] delivering the active state via [`StateAccess`](crate::StateAccess)
+    /// so non-generic handlers can observe URL open outcomes without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`](crate::StateAccess::cast) inside `on_result` to skip cleanly if
+    /// a playground stage was dropped.
+    pub fn open_url_then_erased(
+        &mut self,
+        url: &str,
+        on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static,
+    ) -> Result<(), OpenUrlError> {
+        let url = check(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: false, opened: Some(opened_erased(on_result)) });
+        Ok(())
+    }
+
     /// [`Tx::open_url`](crate::Tx::open_url) for sensitive URLs (such as OAuth sign-in flows or
     /// magic links): omits the URL completely (including scheme and host) from failure logs and
     /// debug output. Headless runs and tests still record the validated URL in
@@ -158,12 +173,44 @@ impl crate::Tx {
         Ok(())
     }
 
+    /// [`Self::open_url_redacted_then`] delivering the active state via
+    /// [`StateAccess`](crate::StateAccess) so non-generic handlers can observe redacted URL open
+    /// outcomes without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`](crate::StateAccess::cast) inside `on_result` to skip cleanly if
+    /// a playground stage was dropped.
+    pub fn open_url_redacted_then_erased(
+        &mut self,
+        url: &str,
+        on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static,
+    ) -> Result<(), OpenUrlError> {
+        let url = check(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: true, opened: Some(opened_erased(on_result)) });
+        Ok(())
+    }
+
     /// [`Tx::open_url_same_tab`](crate::Tx::open_url_same_tab) with
     /// [`Tx::open_url_then`](crate::Tx::open_url_then)'s result. On web a link the app's
     /// `same_tab_router` handles, or one the browser loads, reports `Ok(())`.
     pub fn open_url_same_tab_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
         self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: false, opened: Some(opened(on_result)) });
+        Ok(())
+    }
+
+    /// [`Self::open_url_same_tab_then`] delivering the active state via
+    /// [`StateAccess`](crate::StateAccess) so non-generic handlers can observe same-tab URL open
+    /// outcomes without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`](crate::StateAccess::cast) inside `on_result` to skip cleanly if
+    /// a playground stage was dropped.
+    pub fn open_url_same_tab_then_erased(
+        &mut self,
+        url: &str,
+        on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static,
+    ) -> Result<(), OpenUrlError> {
+        let url = check_same_tab(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: false, opened: Some(opened_erased(on_result)) });
         Ok(())
     }
 
@@ -185,12 +232,35 @@ impl crate::Tx {
         self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: Some(opened(on_result)) });
         Ok(())
     }
+
+    /// [`Self::open_url_same_tab_redacted_then`] delivering the active state via
+    /// [`StateAccess`](crate::StateAccess) so non-generic handlers can observe redacted same-tab
+    /// URL open outcomes without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`](crate::StateAccess::cast) inside `on_result` to skip cleanly if
+    /// a playground stage was dropped.
+    pub fn open_url_same_tab_redacted_then_erased(
+        &mut self,
+        url: &str,
+        on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static,
+    ) -> Result<(), OpenUrlError> {
+        let url = check_same_tab(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: Some(opened_erased(on_result)) });
+        Ok(())
+    }
 }
 
 #[doc(hidden)] pub fn opened<S: 'static>(on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Opened {
     let f: OpenedFn = Box::new(move |s, result, tx| {
         // None once the playground has dropped the stage that asked.
         if let Some(s) = s.cast::<S>() { on_result(s, result, tx); }
+    });
+    Opened(std::rc::Rc::new(std::cell::Cell::new(Some(f))))
+}
+
+fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Opened {
+    let f: OpenedFn = Box::new(move |s, result, tx| {
+        on_result(crate::states::StateAccess::new(s), result, tx);
     });
     Opened(std::rc::Rc::new(std::cell::Cell::new(Some(f))))
 }

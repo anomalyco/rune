@@ -3,6 +3,7 @@
 
 /// Shared progressive 1D paired-bilinear Gaussian WGSL helper (expects module-scope
 /// `sample_clamped(p: vec2<f32>, vb: vec4<f32>) -> vec4<f32>`).
+#[cfg(not(target_arch = "wasm32"))]
 const PROGRESSIVE_GAUSSIAN_WGSL: &str = r#"
 fn progressive_gaussian_1d(p: vec2<f32>, axis: vec2<f32>, sigma: f32, vb: vec4<f32>) -> vec4<f32> {
     if (sigma <= 0.05) {
@@ -33,8 +34,12 @@ fn progressive_gaussian_1d(p: vec2<f32>, axis: vec2<f32>, sigma: f32, vb: vec4<f
     return acc / wsum;
 }
 "#;
+/// Shared progressive 1D paired-bilinear Gaussian helper (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+const PROGRESSIVE_GAUSSIAN_WGSL: &str = crate::fx_wgsl::SCROLL_FADE_BLUR_PROGRESSIVE_GAUSSIAN;
 
 /// Pass 1 fullscreen-triangle WGSL shader: 1D progressive Gaussian along the fade axis (`src` -> `tmp`).
+#[cfg(not(target_arch = "wasm32"))]
 const BLUR_PASS_BODY_WGSL: &str = r#"
 struct ScrollFadeBlurUniforms {
     edge_dir: vec4<f32>,
@@ -68,9 +73,13 @@ fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     return progressive_gaussian_1d(src_p, u.pass_axis.zw, sigma, u.valid_bounds);
 }
 "#;
+/// Pass 1 fullscreen-triangle progressive Gaussian blur body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+const BLUR_PASS_BODY_WGSL: &str = crate::fx_wgsl::SCROLL_FADE_BLUR_PASS1_BODY;
 
 /// Pass 2 composite quad WGSL shader body (appended to `clip.wgsl`): 1D progressive Gaussian along
 /// the cross axis fused with `clip_alpha_stops` (applied AFTER blur).
+#[cfg(not(target_arch = "wasm32"))]
 const COMPOSITE_BODY_WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -145,6 +154,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return blurred * mask_a;
 }
 "#;
+/// Pass 2 composite quad progressive Gaussian blur body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+const COMPOSITE_BODY_WGSL: &str = crate::fx_wgsl::SCROLL_FADE_BLUR_COMPOSITE_BODY;
 
 /// Complete WGSL source for Pass 1 (1D fade-axis blur).
 pub fn pass1_source() -> String {

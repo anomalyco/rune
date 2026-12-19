@@ -85,6 +85,7 @@ impl PresentBridge {
         {
             *dst = inst;
             self.invalidate_base_fingerprint();
+            self.pose_baseline_diverged = true;
         }
         if chrome.spec.thumb_only && !self.contents.is_empty() {
             let old_rect = prev_eval

@@ -19,8 +19,8 @@ use rune_core::fx::FxHashMap;
 /// | [`Cursor::ResizeW`] | `w-resize` | `+[NSCursor resizeLeftCursor]` | `IDC_SIZEWE` (two-way; no one-way system cursor, matching Chrome) | `w-resize` (alt `left_side`) | `Shape::WResize` (`w-resize` / `left_side` theme fallback) |
 /// | [`Cursor::Alias`] | `alias` | `+[NSCursor dragLinkCursor]` | Chromium's `aliasb.cur` bitmap (no system cursor; winit falls back to `IDC_ARROW`) | `alias` (alt `link`) | `Shape::Alias` (`alias` / `link` theme fallback) |
 /// | [`Cursor::Copy`] | `copy` | `+[NSCursor dragCopyCursor]` | Chromium's `copy.cur` bitmap (no system cursor; winit falls back to `IDC_ARROW`) | `copy` | `Shape::Copy` (`copy` theme fallback) |
-/// | [`Cursor::AllScroll`] | `all-scroll` | WebKit `move` cursor (matching Chrome, Safari, and winit) | `IDC_SIZEALL` (matching Chrome and winit) | `all-scroll` (alt `fleur` / `size_all`) | `Shape::AllScroll` (`all-scroll` theme fallback) |
-/// | [`Cursor::Wait`] | `wait` | `busyButClickableCursor` (matching Chrome, Safari, and winit; arrow fallback) | `IDC_WAIT` | `wait` (alt `watch`) | `Shape::Wait` (`wait` / `watch` theme fallback) |
+/// | [`Cursor::AllScroll`] | `all-scroll` | `+[NSCursor openHandCursor]` by default; HIServices `move` cursor with `apple-private-apis` | `IDC_SIZEALL` (matching Chrome and winit) | `all-scroll` (alt `fleur` / `size_all`) | `Shape::AllScroll` (`all-scroll` theme fallback) |
+/// | [`Cursor::Wait`] | `wait` | `+[NSCursor arrowCursor]` by default; `busyButClickableCursor` with `apple-private-apis` | `IDC_WAIT` | `wait` (alt `watch`) | `Shape::Wait` (`wait` / `watch` theme fallback) |
 ///
 /// A macOS overlay is rarely the key window, so it sets its cursor directly while the pointer
 /// is over its hit area. macOS honours that only while the overlay's app is frontmost, unless
@@ -180,7 +180,8 @@ pub enum Cursor {
     Progress,
     /// A blocking busy cursor (CSS `wait`), showing that the app or region is busy and not taking
     /// input. Windows shows `IDC_WAIT`, Linux Wayland/X11 and the web use `wait` (`watch`), and
-    /// macOS uses AppKit's `busyButClickableCursor` (matching Chrome, Safari, and winit).
+    /// macOS uses `+[NSCursor arrowCursor]` by default, or AppKit's private
+    /// `busyButClickableCursor` when the opt-in `apple-private-apis` feature is enabled.
     ///
     /// ```
     /// # use rune::{Cursor, el};

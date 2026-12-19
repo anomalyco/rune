@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
+default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -95,6 +95,18 @@ embedded-sans = ["text-full", "rune-text/embedded-sans"]
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular on browser `wasm32` without bundling Inter.
 embedded-mono = ["text-full", "rune-text/embedded-mono"]
+# Apple Advanced Typography (AAT) layout shaping (`morx`, `kerx`, `trak`, `feat`, `ankr`) in
+# `rune-font/aat`. Enabled by `default` only (not implied by `text-full` or `web-browser`); omit
+# under `default-features = false` so lean builds fall back to OpenType `GSUB`/`GPOS` and `kern`.
+aat = ["text-full", "rune-text/aat"]
+# Light vertical-only autohinting (`rune-font/autohint`) on native and WASI targets; automatically
+# compiled out on browser `wasm32-unknown-unknown`, where Rune's outline policy never selects it.
+# Enabled by `default` only (not implied by `text-full` or `web-browser`).
+autohint = ["text-full", "rune-text/autohint"]
+# TrueType v40 bytecode hinting interpreter (`rune-font/tt-hinting`). Enabled by `default` only
+# (not implied by `text-full` or `web-browser`); omit under `default-features = false` (for
+# example on lean HiDPI web builds) to emit scaled unhinted outlines instead.
+tt-hinting = ["text-full", "rune-text/tt-hinting"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
 # `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
 # `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with
@@ -126,9 +138,9 @@ webgl = []
 # Disable with `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) so
 # lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
 # backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
-headless = ["full-runtime", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless", "rune-runtime-paint/headless", "rune-host/headless", "rune-devtools/headless"]
+headless = ["full-runtime", "uber-shaders", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless", "rune-runtime-paint/headless", "rune-host/headless", "rune-devtools/headless"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools", "rune-runtime-a11y/devtools", "rune-runtime-paint/devtools", "rune-host/devtools", "rune-shell/devtools", "rune-devtools/devtools"]
-tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling", "rune-runtime-paint/tooling", "rune-host/tooling", "rune-shell/tooling", "rune-devtools/tooling"]
+tooling = ["devtools", "headless", "uber-shaders", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling", "rune-runtime-paint/tooling", "rune-host/tooling", "rune-shell/tooling", "rune-devtools/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
@@ -149,7 +161,7 @@ alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-ren
 # sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
 # `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
 # instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
-desktop-shell = ["full-runtime", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
+desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
 hot = ["devtools", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot", "rune-shell/hot", "rune-devtools/hot"]
@@ -165,6 +177,17 @@ macos-background-cursor = ["desktop-shell", "rune-host/macos-background-cursor"]
 # built with it. Off by default: no private QuartzCore class or selector names are compiled in, and
 # `SystemMaterial::Backdrop` falls back cleanly to `SystemMaterial::Popover`.
 macos-backdrop = ["desktop-shell", "rune-shell/macos-backdrop"]
+# macOS/iOS: opt-in non-public Apple APIs in `rune-window` and `rune-text` (private `NSCursor`
+# selectors and `HIServices.framework` cursor assets, `CGSMainConnectionID` /
+# `CGSSetWindowBackgroundBlurRadius` for `Window::set_blur`, `-[NSView _wantsKeyDownForEvent:]`,
+# and `libicucore.A.dylib` `ubrk_*` break iterators for Chromium/`cjdict`-compatible Japanese
+# compound segmentation such as `日本語`). Private API: App Store review may reject an app built
+# with it. Off by default so default Apple builds are App Store clean: `rune-window` uses public
+# `NSCursor` APIs (macOS 15+ `frameResizeCursorFromPosition:inDirections:` with public fallbacks
+# on older macOS), a no-op `Window::set_blur`, and standard public `NSResponder` keyboard
+# delivery; `rune-text` uses public `CoreFoundation` `CFStringTokenizer` (note: Apple's MeCab
+# splitter splits Japanese compounds such as `日本語` into `日本` + `語`).
+apple-private-apis = ["rune-text/apple-private-apis", "rune-window/apple-private-apis"]
 # Windows 11 Build 22000+: opt-in per-element behind-window blur for `El::system_material` on
 # transparent DirectComposition windows and overlays using documented `DWMWA_USE_HOSTBACKDROPBRUSH`
 # and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live
@@ -214,17 +237,17 @@ windows-media = ["media", "rune-media-av?/windows-media"]
 # so minimal builds avoid compiling `rune-audio`; those clips fail at once with
 # a clear message until enabled.
 ogg-audio = ["macos-media", "rune-media-av?/ogg-audio"]
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in
-# `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
-# native targets so minimal windows omit `rune-brotli` (and its 122 KB static dictionary);
-# browser `wasm32` always enables WOFF2 decoding for fetched web fonts.
+# Opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in `AppSpec::fonts`,
+# `FontConfig`, and `rune::text::{add_font, decode_woff2}` across all targets (native, WASI, and
+# browser `wasm32`). Off by default so minimal native and web builds omit `rune-brotli` (and its
+# 122,784-byte static RFC 7932 dictionary).
 woff2 = ["text-full", "rune-text/woff2"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings in `rune-image` (`from_url.js`) and
 # `rune-text` (`platform_text.js`, `fonts/collate/web.js`, `raster/browser_platform.js`,
 # `segmenter/web.js`, and Canvas 2D color SVG icons). Off (for example with
 # `default-features = false`), those companion crates emit no `wasm-bindgen` JS snippets. No
 # effect on native or WASI targets.
-web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text/web-browser"]
+web-browser = ["text-full", "icons", "uber-shaders", "rune-image/web-browser", "rune-text/web-browser"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
 # elements and capture live PCM microphone input (`AudioInputStream::open_async`,
 # `list_audio_input_devices_async`) via `AudioWorkletNode` without enabling `rune-media-surface/web-video` (browser `<video>` and DOM external-image bindings),
@@ -289,7 +312,31 @@ pdf-preview = ["rune-image?/pdf-preview"]
 # `rune-text-raster/icons`). Enabled by `default`, `svg`, and `web-browser`; omit under
 # `default-features = false` (for example `text-full` alone) so icon-free builds compile the inert
 # `icon/stub.rs` counterpart instead of the icon rasterizer.
-icons = ["text-full", "rune-text/icons"]
+icons = ["text-full", "rune-text/icons", "rune-runtime-paint/icons"]
+# SMIL-animated SVG icon paint hooks and sampling in `rune-runtime-paint` (`icon_slots_ready`,
+# `predict_icon_slots`, `sample_icon_slots`, `node_has_live_animated_icon`, and
+# `IconPaint::animated`). Enabled by `default` and `desktop-shell`; omit under
+# `default-features = false` (even when `icons` or `web-browser` is on) to fall back to static
+# icon painting without pinning the animated-icon paint hooks.
+animated-icons = ["icons", "rune-runtime-paint/animated-icons"]
+# In-app drag preview paint hooks and rendering (`app_drag_window_pointer`, `app_drag_view_dirty`,
+# `init_app_drag_preview`, `sync_app_drag_preview`, and `paint_app_drag_preview`). Enabled by
+# `default` and `desktop-shell`; omit under `default-features = false` to drop drag-preview
+# painting while keeping public `DragPayload` and `El::drag_preview*` APIs intact.
+app-drag = ["full-runtime", "rune-runtime-paint/app-drag"]
+# CSS Grid layout solver forwarded to `rune-layout/css-grid`. Enabled by `default` and
+# `desktop-shell`; omit under `default-features = false` so Flex-only builds compile out the Grid
+# solver while keeping public `GridTrack`, `GridPlacement`, and `Display::Grid` APIs intact.
+css-grid = ["full-runtime", "rune-layout/css-grid"]
+# Terminal cell-grid paint hook registration (`grid()` / `paint_grid`). Enabled by `default` and
+# `desktop-shell`; omit under `default-features = false` to skip registering
+# `GRID_PAINT_HOOK` while keeping public `Grid` / `GridRow` types intact.
+terminal-grid = ["full-runtime", "rune-runtime-paint/terminal-grid"]
+# Web (`wasm32`) live island/primary memory inspection registry and `AppHandle::memory` /
+# `IslandHandle::memory` sampling backing (`RuntimeCore::memory_estimate`). Enabled by `default`
+# and `desktop-shell`; omit under `default-features = false` so lean web builds keep GPU residency
+# tracking while omitting the memory-inspection registry and returning `None`.
+memory-inspect = ["full-runtime"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by pure-Rust `rune-svg`. Off, those images resolve to `Image::error`.
 svg = ["text-full", "icons", "rune-image/svg", "rune-text/svg"]
@@ -537,6 +584,7 @@ rune-wgsl = { workspace = true }
 rune-a11y = { workspace = true }
 rune-cpu-boot = { workspace = true, features = ["test-hooks"] }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
+rune-layout = { workspace = true, features = ["css-grid"] }
 rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection", "virtual-list"] }
 rune-runtime-a11y = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-runtime-paint = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection"] }

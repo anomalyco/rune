@@ -9,7 +9,10 @@
 #![cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
 
 use super::super::focus::FocusDir;
-use super::super::{NativeViewDraw, NativeViewId, NativeViewPlacement, dedup_last_indices};
+use super::super::cutout::normalize_radii;
+use super::super::{
+    NativeViewDraw, NativeViewId, NativeViewPlacement, NativeViewRoundedClip, dedup_last_indices,
+};
 
 /// Safe coordinate clamp in physical pixels (`±1,000,000 px`), well above any virtual desktop
 /// while preventing `f32 -> i32` saturation or subtraction overflow in Win32 `RECT` arithmetic.
@@ -139,12 +142,81 @@ fn edge_rounded_rect(r: [f32; 4]) -> PhysicalRect {
     #[doc(hidden)] pub ellipse: i32,
 }
 
-/// Target `SetWindowRgn` cutout specification for `clip_hwnd` in physical pixels, or `None` when
-/// unoccluded (restoring the full rectangular window region).
+/// Nearest enclosing rounded ancestor clip translated into `clip_hwnd`-local physical pixels.
+///
+/// `left`/`top`/`right`/`bottom` use exclusive bottom-right edges (matching `CreateRectRgn`);
+/// GDI `CreateRoundRectRgn` adds `+1` to `right`/`bottom` when constructing corner regions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct WinRoundedClip {
+    #[doc(hidden)] pub left: i32,
+    #[doc(hidden)] pub top: i32,
+    #[doc(hidden)] pub right: i32,
+    #[doc(hidden)] pub bottom: i32,
+    /// Per-corner ellipse diameters `[tl, tr, br, bl]` in physical pixels (`2 * radius`),
+    /// normalized so adjacent radii never exceed their shared edge.
+    #[doc(hidden)] pub ellipses: [i32; 4],
+}
+
+/// Converts a physical-pixel [`NativeViewRoundedClip`] into `clip_hwnd`-local coordinates,
+/// returning `None` when absent, degenerate, non-finite, or when no positive corner ellipse
+/// overlaps `[0, 0, clip_rect.w, clip_rect.h]`.
+#[doc(hidden)] pub fn win_rounded_clip_from_draw(
+    clip_rect: PhysicalRect,
+    rounded_clip: Option<NativeViewRoundedClip>,
+) -> Option<WinRoundedClip> {
+    if clip_rect.is_empty() {
+        return None;
+    }
+    let rc = rounded_clip?;
+    if !rc.rect.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let r = edge_rounded_rect(rc.rect);
+    if r.is_empty() {
+        return None;
+    }
+    let left = r.x.saturating_sub(clip_rect.x);
+    let top = r.y.saturating_sub(clip_rect.y);
+    let right = left.saturating_add(r.w);
+    let bottom = top.saturating_add(r.h);
+    if right <= 0 || bottom <= 0 || left >= clip_rect.w || top >= clip_rect.h {
+        return None;
+    }
+    let raw_r = rc.radii.map(|v| if v.is_finite() && v > 0.0 { f64::from(v) } else { 0.0 });
+    let norm = normalize_radii(raw_r, f64::from(r.w), f64::from(r.h));
+    let short_side = f64::from(r.w.min(r.h));
+    let ellipses = norm.map(|v| (v * 2.0).round().clamp(0.0, short_side) as i32);
+    if ellipses == [0; 4] {
+        return None;
+    }
+    let cw = clip_rect.w;
+    let ch = clip_rect.h;
+    let touches = [
+        (ellipses[0], left, top, true, true),
+        (ellipses[1], right, top, false, true),
+        (ellipses[2], right, bottom, false, false),
+        (ellipses[3], left, bottom, true, false),
+    ]
+    .into_iter()
+    .any(|(e, cx, cy, is_left, is_top)| {
+        if e <= 0 {
+            return false;
+        }
+        let rad = (e as u32).div_ceil(2) as i32;
+        let (x0, x1) = if is_left { (cx, cx.saturating_add(rad)) } else { (cx.saturating_sub(rad), cx) };
+        let (y0, y1) = if is_top { (cy, cy.saturating_add(rad)) } else { (cy.saturating_sub(rad), cy) };
+        x0 < cw && x1 > 0 && y0 < ch && y1 > 0
+    });
+    touches.then_some(WinRoundedClip { left, top, right, bottom, ellipses })
+}
+
+/// Target `SetWindowRgn` specification for `clip_hwnd` in physical pixels, or `None` when neither
+/// occluded nor rounded by an enclosing ancestor (restoring the full rectangular window region).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct WinClipRegion {
     #[doc(hidden)] pub width: i32,
     #[doc(hidden)] pub height: i32,
+    #[doc(hidden)] pub rounded: Option<WinRoundedClip>,
     #[doc(hidden)] pub cutouts: Vec<WinCutout>,
 }
 
@@ -215,10 +287,12 @@ impl WinAppliedState {
             return None;
         }
         let region = round_region_spec(inner_rect.w, inner_rect.h, draw.radius);
+        let rounded = win_rounded_clip_from_draw(clip_rect, draw.rounded_clip);
         let cutouts = win_cutouts_from_draw(clip_rect, &draw.occluders);
-        let clip_region = (!cutouts.is_empty()).then_some(WinClipRegion {
+        let clip_region = (!cutouts.is_empty() || rounded.is_some()).then_some(WinClipRegion {
             width: clip_rect.w,
             height: clip_rect.h,
+            rounded,
             cutouts,
         });
         Some(Self {
@@ -408,6 +482,56 @@ impl SlotDiff {
     Some(FocusDir::from_back(shift))
 }
 
+/// Nearest enclosing rounded ancestor clip translated into `clip_visual`-local physical pixels
+/// for [`DcompUnderState`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub struct DcompRoundedClip {
+    #[doc(hidden)] pub left: f32,
+    #[doc(hidden)] pub top: f32,
+    #[doc(hidden)] pub right: f32,
+    #[doc(hidden)] pub bottom: f32,
+    /// Normalized per-corner radii `[tl, tr, br, bl]` in physical pixels.
+    #[doc(hidden)] pub radii: [f32; 4],
+}
+
+fn dcomp_rounded_clip_from_draw(
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    rounded_clip: Option<NativeViewRoundedClip>,
+) -> Option<DcompRoundedClip> {
+    let rc = rounded_clip?;
+    if !rc.rect.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let rx = sanitize_px(rc.rect[0]);
+    let ry = sanitize_px(rc.rect[1]);
+    let rw = sanitize_px(rc.rect[2]).max(0.0);
+    let rh = sanitize_px(rc.rect[3]).max(0.0);
+    if rw <= 0.0 || rh <= 0.0 {
+        return None;
+    }
+    let left = rx - cx;
+    let top = ry - cy;
+    let right = left + rw;
+    let bottom = top + rh;
+    if right <= 0.0 || bottom <= 0.0 || left >= cw || top >= ch {
+        return None;
+    }
+    let raw_r = rc.radii.map(|v| if v.is_finite() && v > 0.0 { f64::from(v) } else { 0.0 });
+    let radii = normalize_radii(raw_r, f64::from(rw), f64::from(rh)).map(|v| v as f32);
+    if radii == [0.0; 4] {
+        return None;
+    }
+    let [tl, tr, br, bl] = radii;
+    let touches_corner = (tl > 0.0 && left < cw && top < ch && left + tl > 0.0 && top + tl > 0.0)
+        || (tr > 0.0 && right > 0.0 && top < ch && right - tr < cw && top + tr > 0.0)
+        || (br > 0.0 && right > 0.0 && bottom > 0.0 && right - br < cw && bottom - br < ch)
+        || (bl > 0.0 && left < cw && bottom > 0.0 && left + bl > 0.0 && bottom - bl < ch);
+    touches_corner.then_some(DcompRoundedClip { left, top, right, bottom, radii })
+}
+
 /// Target DirectComposition visual geometry and styling for one visible
 /// [`NativeViewPlacement::Under`] slot, in window physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -417,6 +541,8 @@ impl SlotDiff {
     #[doc(hidden)] pub clip_origin: [f32; 2],
     /// Outer clipping rectangle size `[w, h]` in physical pixels.
     #[doc(hidden)] pub clip_size: [f32; 2],
+    /// Optional enclosing rounded ancestor clip intersecting the outer clipping visual's corners.
+    #[doc(hidden)] pub rounded_clip: Option<DcompRoundedClip>,
     /// Inner container visual offset `[rect.x - clip.x, rect.y - clip.y]` relative to the outer
     /// clipping visual so scroll/ancestor clips never resize or shift hosted content.
     #[doc(hidden)] pub inner_offset: [f32; 2],
@@ -474,10 +600,12 @@ impl DcompUnderState {
         } else {
             0.0
         };
+        let rounded_clip = dcomp_rounded_clip_from_draw(cx, cy, cw, ch, draw.rounded_clip);
         Some(Self {
             view_id: draw.view_id,
             clip_origin: [cx, cy],
             clip_size: [cw, ch],
+            rounded_clip,
             inner_offset: [rx - cx, ry - cy],
             inner_size: [rw, rh],
             radius,

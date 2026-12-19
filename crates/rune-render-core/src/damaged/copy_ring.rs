@@ -14,7 +14,7 @@
 //! - Any surface reconfigure (`generation` change), buffer-count change, resize, whole redraw,
 //!   empty clamped rect list, or external reset clears prior history so all `N` back buffers are
 //!   fully seeded before sub-rectangle copies resume.
-//! - If the coalesced union of the last `N` frames covers `>= 60%` of the viewport area, the
+//! - If the coalesced union of the last `N` frames covers `> 60%` of the viewport area, the
 //!   planner collapses cleanly to a single [`CopyPlan::Whole`] copy.
 
 #![forbid(unsafe_code)]
@@ -31,10 +31,10 @@ pub const MAX_INDEXED_IMAGES: usize = 8;
 /// Maximum number of prior partial-frame damage lists retained for indexed buffer-age catch-up.
 pub const MAX_RING_HISTORY: usize = 8;
 
-/// Numerator of the strict sub-rect copy area threshold (`< 3 / 5` = `< 60%` of viewport area).
+/// Numerator of the inclusive sub-rect copy area threshold (`<= 3 / 5` = `<= 60%` of viewport area).
 pub const SUBRECT_AREA_LIMIT_NUM: u64 = 3;
 
-/// Denominator of the strict sub-rect copy area threshold (`< 3 / 5` = `< 60%` of viewport area).
+/// Denominator of the inclusive sub-rect copy area threshold (`<= 3 / 5` = `<= 60%` of viewport area).
 pub const SUBRECT_AREA_LIMIT_DEN: u64 = 5;
 
 const MAX_COMBINED_RECTS: usize = MAX_RING_BUFFERS * MAX_RECTS;
@@ -83,7 +83,7 @@ pub enum CopyPlan {
     /// Copy the entire `(width, height)` frame in one `copy_texture_to_texture` call.
     Whole,
     /// Copy only these clamped, non-empty, pairwise-disjoint `[x, y, width, height]` rectangles
-    /// covering strictly `< 60%` of the viewport area.
+    /// covering at most `60%` (`<= 3 / 5`) of the viewport area.
     SubRects(RectList<[u32; 4]>),
 }
 
@@ -505,7 +505,7 @@ fn clamp_rect_list(rects: &[[u32; 4]], size: (u32, u32)) -> RectList<[u32; 4]> {
 /// Coalesces up to `CAP` clamped rectangles (`32` sequential, `72` indexed) into at most
 /// `MAX_RECTS` pairwise-disjoint rectangles via minimum-waste merging, falling back to
 /// [`CopyPlan::Whole`] if a `(CAP + 1)`-th rectangle arrives (`> CAP`), the result is empty, or
-/// the merged area reaches `>= 60%` of the viewport.
+/// the merged area exceeds `60%` of the viewport.
 fn coalesce_frames<'a, const CAP: usize>(
     frames: impl IntoIterator<Item = &'a RectList<[u32; 4]>>,
     size: (u32, u32),
@@ -537,7 +537,7 @@ fn coalesce_frames<'a, const CAP: usize>(
     if viewport == 0
         || covered == 0
         || covered * u128::from(SUBRECT_AREA_LIMIT_DEN)
-            >= viewport * u128::from(SUBRECT_AREA_LIMIT_NUM)
+            > viewport * u128::from(SUBRECT_AREA_LIMIT_NUM)
     {
         return CopyPlan::Whole;
     }
@@ -712,12 +712,16 @@ mod indexed_tests {
         }
         assert_eq!(hist.plan_copy(indexed(1, 0, true), size, true, &[cur]), CopyPlan::Whole);
 
-        // `>= 60%` viewport area collapses to `Whole` for affected images.
+        // `> 60%` viewport area collapses to `Whole` for affected images (`<= 60%` stays `SubRects`).
         let mut area = CopyRing::default();
         assert_eq!(area.plan_copy(indexed(1, 0, false), (100, 100), true, &[r0]), CopyPlan::Whole);
         assert_eq!(area.plan_copy(indexed(1, 1, false), (100, 100), true, &[r0]), CopyPlan::Whole);
         assert_eq!(
-            area.plan_copy(indexed(1, 0, true), (100, 100), true, &[[0, 0, 100, 60]]),
+            rects_of(area.plan_copy(indexed(1, 0, true), (100, 100), true, &[[0, 0, 100, 60]])),
+            vec![[0, 0, 100, 60]],
+        );
+        assert_eq!(
+            area.plan_copy(indexed(1, 0, true), (100, 100), true, &[[0, 0, 100, 61]]),
             CopyPlan::Whole,
         );
         assert_eq!(area.plan_copy(indexed(1, 1, true), (100, 100), true, &[r0]), CopyPlan::Whole);

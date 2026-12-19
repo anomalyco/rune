@@ -38,6 +38,7 @@ mod ime;
 mod insets;
 mod inspect;
 mod jni;
+mod render_error;
 mod saved_state;
 mod selection;
 
@@ -84,6 +85,7 @@ pub(super) struct ViewBridge {
     pub(super) set_color_scheme: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
     pub(super) on_first_frame_presented: jmethodID,
+    pub(super) on_render_error_reported: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
@@ -153,6 +155,7 @@ impl ViewBridge {
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
             let on_first_frame_presented = first_frame::lookup_method(env, cls);
+            let on_render_error_reported = render_error::lookup_method(env, cls);
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
             if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -191,6 +194,7 @@ impl ViewBridge {
                 set_color_scheme,
                 target_refresh_hz,
                 on_first_frame_presented,
+                on_render_error_reported,
             })
         }
     }
@@ -202,7 +206,9 @@ pub(super) struct Host {
     started_at: std::time::Instant,
     pub(super) stack: PageStack,
     pub(super) has_initial: bool,
-    surface: Option<AndroidSurface>,
+    pub(super) surface: Option<AndroidSurface>,
+    #[cfg(feature = "cpu-boot")]
+    pub(super) cpu_surface: Option<super::surface::cpu::CpuSurface>,
     perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
     exclude_from_capture: bool,
@@ -210,7 +216,7 @@ pub(super) struct Host {
     back_gesture_intercept: bool,
     color_scheme: Option<i32>,
     pub(super) first_frame: first_frame::FirstFrameLatch,
-    native_window: *mut rune_core::android_ffi::ANativeWindow,
+    pub(super) native_window: *mut rune_core::android_ffi::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
@@ -232,7 +238,8 @@ impl Host {
         let bridge = Arc::new(Mutex::new(Some(bridge)));
         let wake_bridge = Arc::clone(&bridge);
         let waker: Waker = Arc::new(move || post_wake_from_any_thread(&wake_bridge));
-        let stack = PageStack::new(waker.clone());
+        let mut stack = PageStack::new(waker.clone());
+        stack.render_fallback.set_mode(render_error::default_render_mode());
         #[cfg(feature = "accessibility")]
         let a11y = crate::a11y::android::Adapter::new(waker.clone());
         Self {
@@ -242,6 +249,8 @@ impl Host {
             stack,
             has_initial: false,
             surface: None,
+            #[cfg(feature = "cpu-boot")]
+            cpu_surface: None,
             perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
             exclude_from_capture: false,
@@ -262,6 +271,9 @@ impl Host {
     }
 
     pub(super) fn install_specs(&mut self, specs: Vec<AnyWindowSpec>) {
+        if let Some(mode) = PENDING_RENDER_MODE.with(|pending| pending.borrow_mut().take()) {
+            self.stack.render_fallback.set_mode(mode);
+        }
         let bundle = crate::app::saved_state::take_pending_bundle();
         self.stack.set_initial_with_saved_state(specs, bundle);
         self.has_initial = true;
@@ -278,9 +290,10 @@ impl Host {
         }
     }
 
-    /// Whether the host currently holds an attached `ANativeWindow` / GPU surface.
+    /// Whether the host currently holds an attached `ANativeWindow` GPU or CPU fallback surface.
     pub(super) fn has_attached_surface(&self) -> bool {
-        matches!(self.state.surface, Surface::Attached { .. }) && self.surface.is_some()
+        matches!(self.state.surface, Surface::Attached { .. })
+            && (self.surface.is_some() || self.has_cpu_surface())
     }
 
     /// Returns `true` when `view_obj` is null (synthetic internal wake) or refers to the exact
@@ -421,6 +434,7 @@ impl Host {
         self.back_gesture_intercept = false;
         self.color_scheme = None;
         self.first_frame.reset();
+        self.stack.render_fallback.reset_view_notification();
     }
 
     /// Returns a pending `RuneView.setExcludeFromCapture(boolean)` call when the combined capture
@@ -473,6 +487,7 @@ impl Host {
     }
 
     fn release_native_window(&mut self) {
+        self.detach_cpu_surface();
         self.perf_hint.clear_native_window();
         if !self.native_window.is_null() {
             let win = self.native_window;
@@ -530,6 +545,7 @@ pub(super) unsafe fn clear_bound_targets(env: *mut JNIEnv) {
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     static PENDING_SPECS: RefCell<Option<Vec<AnyWindowSpec>>> = const { RefCell::new(None) };
+    static PENDING_RENDER_MODE: RefCell<Option<super::stack::render_error::AndroidRenderMode>> = const { RefCell::new(None) };
 }
 
 /// Invokes a `(Z)V` `RuneView` toggle outside the `HOST` borrow when present.
@@ -627,15 +643,17 @@ pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
     })
 }
 
-fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
+fn install_initial_specs(specs: Vec<AnyWindowSpec>, mode: super::stack::render_error::AndroidRenderMode) {
     NOTIFY_OPENED.set(notify_opened_impl).ok();
     let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.install_specs(specs);
+            host.stack.render_fallback.set_mode(mode);
             let _ = host.stack.pump();
             inspect::maybe_bind_host(host);
             true
         } else {
+            PENDING_RENDER_MODE.with(|pending| *pending.borrow_mut() = Some(mode));
             PENDING_SPECS.with(|pending| *pending.borrow_mut() = Some(specs));
             false
         }
@@ -645,7 +663,7 @@ fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
     }
 }
 
-fn cached_cpu_first_env() -> Option<&'static str> {
+pub(super) fn cached_cpu_first_env() -> Option<&'static str> {
     static VALUE: OnceLock<Option<Box<str>>> = OnceLock::new();
     VALUE
         .get_or_init(|| crate::env::var("RUNE_CPU_FIRST").map(String::into_boxed_str))
@@ -669,7 +687,11 @@ pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     }
     inspect::set_explicit_endpoint(inspect_endpoint);
     let key = app.primary_window_key().to_owned();
-    install_initial_specs(vec![WindowSpec::from_app(key, app).into()]);
+    let (specs, render_mode) = render_error::resolve_render_mode_for_initial_specs(
+        vec![WindowSpec::from_app(key, app).into()],
+        None,
+    );
+    install_initial_specs(specs, render_mode);
     Ok(())
 }
 
@@ -683,6 +705,7 @@ pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
 pub(crate) fn run_windows(
     factory: Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
     inspect_endpoint: Option<String>,
+    render_policy: Option<crate::platform::target_hooks::AndroidRenderPolicy>,
 ) -> Result<(), String> {
     let display = Display {
         id: None,
@@ -696,11 +719,13 @@ pub(crate) fn run_windows(
     if specs.is_empty() {
         return Err("the app created no windows".into());
     }
+    let (specs, render_mode) =
+        render_error::resolve_render_mode_for_initial_specs(specs, render_policy);
     if super::prewarm::should_auto_prewarm_specs(&specs, cached_cpu_first_env()) {
         crate::platform::embed::prewarm();
     }
     inspect::set_explicit_endpoint(inspect_endpoint);
-    install_initial_specs(specs);
+    install_initial_specs(specs, render_mode);
     Ok(())
 }
 

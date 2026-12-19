@@ -417,9 +417,16 @@ tx_cold_fields! {
             /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
             /// consumed immediately after the `on_wheel` handler returns.
             wheel_route: Option<crate::input::canvas_input::WheelRoute>,
-            /// `Tx::forward_wheel_event_to`: optional transformed `WheelEvent` paired with
-            /// `wheel_route`, consumed immediately after the `on_wheel` handler returns.
+            /// `Tx::forward_wheel_event_to` / `Tx::forward_wheel_with`: optional transformed
+            /// `WheelEvent` paired with `wheel_route`, consumed immediately after the `on_wheel`
+            /// handler returns.
             wheel_forward_event: Option<Box<crate::input::canvas_input::WheelEvent>>,
+            /// `Tx::forward_wheel_with`: optional per-gesture `WheelCurve` override paired with
+            /// `wheel_route`, consumed immediately after the `on_wheel` handler returns.
+            wheel_forward_curve: Option<crate::WheelCurve>,
+            /// `Tx::forward_wheel_event_to` / `Tx::forward_wheel_with`: retain the calling
+            /// `on_wheel` handler across subsequent deltas of the gesture.
+            wheel_forward_keep_handler: bool,
             /// `Tx::link_rect`.
             link_rect: Option<[f32; 4]>,
             /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
@@ -441,6 +448,29 @@ tx_cold_fields! {
     }
 
     follow [unclipped_flights, live_growth, tail_rooms, text_flights, launches]
+}
+
+fn scroll_selector_targets(path: &str, selector: &str) -> bool {
+    use crate::el::virtual_list::VirtualList;
+    use crate::runtime::element_path;
+
+    if path.is_empty() || selector.is_empty() {
+        return true;
+    }
+    if VirtualList::path_matches_selector(path, selector)
+        || selector
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return true;
+    }
+    // Also match keyed descendant selectors (such as `"scroll-0/row-5"`) when `path` ends with a
+    // keyed segment; skip unkeyed `#n` tails so `"root/#0"` does not match sibling `"root/sidebar"`.
+    let tail = path.rsplit_once('/').map_or(path, |(_, seg)| seg);
+    element_path::decode_key_segment(tail).is_some()
+        && selector
+            .rmatch_indices('/')
+            .any(|(at, _)| VirtualList::path_matches_selector(path, &selector[..at]))
 }
 
 impl TxCold {
@@ -562,6 +592,31 @@ impl TxCold {
         self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty()
     }
 
+    /// Whether any queued scroll request may affect `scroll_path` (fail-closed).
+    ///
+    /// Viewport-targeted requests use `VirtualList::path_matches_selector` (plus paths under
+    /// `scroll_path`), reveals return `true` when their optional ancestor `scope` is absent or
+    /// encloses `scroll_path`, and keyed-anchor offset requests (`ScrollKeyAnchor != None`) return
+    /// `true` because their target viewport cannot be proven disjoint without inspecting the tree.
+    #[doc(hidden)] pub fn scroll_affects_path(&self, scroll_path: &str) -> bool {
+        use crate::runtime::{ScrollKeyAnchor, element_path};
+        if !self.scrolls() {
+            return false;
+        }
+        if scroll_path.is_empty() {
+            return true;
+        }
+        self.scroll_to.iter().any(|r| element_path::in_scope(scroll_path, r.scope.as_deref()))
+            || self.scroll_bottom.iter().any(|(k, _)| scroll_selector_targets(scroll_path, k))
+            || self.scroll_pages.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
+            || self.scroll_offsets.iter().any(|r| {
+                r.anchor != ScrollKeyAnchor::None || scroll_selector_targets(scroll_path, &r.key)
+            })
+            || self.scroll_flings.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
+            || self.scroll_stops.iter().any(|k| scroll_selector_targets(scroll_path, k))
+            || self.scroll_releases.iter().any(|k| scroll_selector_targets(scroll_path, k))
+    }
+
     /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
     /// can stay zero-commit while still committing any other queued frame work.
     #[doc(hidden)] pub fn non_reveal_frame_work(&self) -> bool {
@@ -626,7 +681,7 @@ impl TxCold {
     fn local_clean(local: TxColdLocalRef<'_>) -> bool {
         let TxColdLocalRef {
             drop_op_set, drop_desc_set, drag_repeat_after, defer_hover_enter, wheel_route,
-            wheel_forward_event,
+            wheel_forward_event, wheel_forward_curve, wheel_forward_keep_handler,
             link_rect, shortcut_activation_token,
             // Read-only context snapshots populated by dispatch / transaction construction.
             app_drag_pointer: _, input_visual: _, virtual_selection: _, keymap_snapshot: _,
@@ -638,6 +693,8 @@ impl TxCold {
             && defer_hover_enter.is_none()
             && wheel_route.is_none()
             && wheel_forward_event.is_none()
+            && wheel_forward_curve.is_none()
+            && !*wheel_forward_keep_handler
             && link_rect.is_none()
             && shortcut_activation_token.is_none()
             && !*retained_only

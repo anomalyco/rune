@@ -446,6 +446,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     }
 
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let _wd = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
         if let Some(slot) = &self.hooks.hot_slot
             && slot.has_on_key()
@@ -470,6 +471,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(f) = self.hooks.on_key_capture else { return false };
+        let _wd = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
             None => Some(&mut *self.state),
@@ -483,6 +485,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_key_up_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(f) = self.hooks.on_key_up_capture else { return false };
+        let _wd = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
             None => Some(&mut *self.state),
@@ -496,6 +499,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_focus(&mut self, focused: bool, tx: &mut Tx) {
         if let Some(f) = self.hooks.on_focus {
+            let _wd = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
             app_call!(f, self.state, focused, tx);
         }
     }
@@ -516,6 +520,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_mods(&mut self, mods: crate::Mods, tx: &mut Tx) -> bool {
         let Some(f) = self.hooks.on_mods else { return false };
+        let _wd = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
             None => Some(&mut *self.state),
@@ -531,6 +536,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx) {
         if let Some(f) = self.hooks.on_visibility {
+            let _wd = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
             app_call!(f, self.state, visible, tx);
         }
     }
@@ -601,6 +607,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_ime(&mut self, ev: &Ime, tx: &mut Tx) -> bool {
         let Some(f) = self.hooks.on_ime else { return false };
+        let _wd = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         let state = match &mut self.hooks.playground {
             Some(playground) if !playground.stage_hears(self.state) => None,
             Some(playground) => playground.key_state(self.state),

@@ -100,6 +100,7 @@ pub struct VulkanDeviceShared {
     pub has_descriptor_binding_partially_bound: bool,
     pub has_extended_usage: bool,
     pub has_image_format_list: bool,
+    pub has_storage_push_constant_16: bool,
 
     hardware_lost: AtomicBool,
     error_gen: AtomicU64,
@@ -193,9 +194,14 @@ pub struct VulkanDevice {
 impl VulkanDevice {
     pub(crate) fn open(
         adapter: &VulkanAdapter,
-        _desc: &DeviceDescriptor<Label<'_>>,
+        desc: &DeviceDescriptor<Label<'_>>,
     ) -> Result<(Self, VulkanQueue), VulkanError> {
-        let enabled_extensions = collect_device_extensions(adapter);
+        let enable_shader_f16 = super::shader_f16::resolve_requested(adapter.features(), desc.required_features)
+            .map_err(VulkanError::Unsupported)?;
+        let mut enabled_extensions = collect_device_extensions(adapter);
+        if let Some(ext) = super::shader_f16::required_device_extension(enable_shader_f16, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
+            enabled_extensions.push(ext);
+        }
         let dev_ver = adapter.device_api_version;
         let inst_ver = adapter.instance.api_version;
 
@@ -272,11 +278,18 @@ impl VulkanDevice {
             p_enabled_features: &enabled_v10,
             ..Default::default()
         };
-        // SAFETY: chained feature structs have Vulkan headers and stay live across `vkCreateDevice`.
+        let (mut en_f16, mut en_16bit) = super::shader_f16::enable_feature_structs(adapter.shader_f16_support);
+        // SAFETY: all chained feature structs (including `en_f16` and `en_16bit` when
+        // `enable_shader_f16` is true) start with `(s_type, p_next)` and remain live and pinned
+        // on this stack frame through `vkCreateDevice` below.
         unsafe {
             if has_ycbcr { vk::push_next(&mut create_info, &mut en_ycbcr); }
             if has_timeline { vk::push_next(&mut create_info, &mut en_timeline); }
             if has_indexing { vk::push_next(&mut create_info, &mut en_indexing); }
+            if enable_shader_f16 {
+                vk::push_next(&mut create_info, &mut en_f16);
+                vk::push_next(&mut create_info, &mut en_16bit);
+            }
         }
 
         let dev_exts = vk::DeviceExtensions::from_enabled(&enabled_extensions);
@@ -331,6 +344,7 @@ impl VulkanDevice {
             has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
             has_image_format_list: dev_ver >= vk::API_VERSION_1_2
                 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
+            has_storage_push_constant_16: enable_shader_f16 && adapter.shader_f16_support.storage_push_constant_16,
             features: {
                 let mut f = adapter.features();
                 if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
@@ -338,6 +352,7 @@ impl VulkanDevice {
                 {
                     f.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
                 }
+                if !enable_shader_f16 { f.remove(Features::SHADER_F16); }
                 f
             },
             enabled_extensions,
@@ -644,6 +659,12 @@ impl VulkanDevice {
         wgsl: &str,
         constants: &[(&str, f64)],
     ) -> Result<VulkanShaderModule, VulkanError> {
+        let shader_f16 = self.shared.features.contains(Features::SHADER_F16);
+        if !shader_f16 && super::shader_f16::wgsl_enables_f16(wgsl) {
+            return Err(VulkanError::Unsupported(
+                "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the Vulkan device",
+            ));
+        }
         if let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants) {
             return Ok(VulkanShaderModule::from_spv(&self.shared, words)?);
         }
@@ -654,7 +675,7 @@ impl VulkanDevice {
                     "WGSL source not found in precompiled builtin_spv archive (enable `wgsl-compiler` and call `register_wgsl_compiler()` for runtime compilation)",
                 ));
             };
-            let req = crate::wgsl_hooks::SpvEmitRequest { source: wgsl, constants, entry_point: None };
+            let req = crate::wgsl_hooks::SpvEmitRequest { source: wgsl, constants, entry_point: None, shader_f16 };
             match (table.emit_spv)(&req) {
                 Ok(resp) => Ok(VulkanShaderModule::from_spv(&self.shared, &resp.words)?),
                 Err(err) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),

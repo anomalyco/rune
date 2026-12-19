@@ -10,6 +10,104 @@ pub use rune_gpu::direct::{
 
 use crate::{Dst, Inner, Pending, ROW_ALIGN, Staging, TEX_OFFSET_ALIGN};
 
+/// Pixel transform applied per row while staging a 4-byte-per-pixel uncompressed texture rect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowTransform {
+    /// Copy each row's bytes verbatim.
+    #[default]
+    Copy,
+    /// Swap bytes 0 and 2 of each 4-byte pixel (`BGRA` <-> `RGBA`).
+    SwapRb,
+    /// Force byte 3 of each 4-byte pixel to `0xFF` (`RGBX` -> `RGBA`, `BGRX` -> `BGRA`).
+    ForceOpaqueAlpha,
+    /// Swap bytes 0 and 2 and force byte 3 to `0xFF` (`BGRX` -> `RGBA`).
+    SwapRbForceOpaqueAlpha,
+}
+
+/// L1-cache-resident stack chunk used when transforming rows into write-combined staging memory
+/// without allocating or reading back mapped GPU bytes. Always a multiple of 4 bytes.
+const TRANSFORM_CHUNK_BYTES: usize = 4096;
+
+#[inline]
+fn transform_bytes(src: &[u8], dst: &mut [u8], transform: RowTransform) {
+    debug_assert_eq!(src.len(), dst.len());
+    match transform {
+        RowTransform::Copy => dst.copy_from_slice(src),
+        RowTransform::SwapRb => {
+            for (d, &[b, g, r, a]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                *d = [r, g, b, a];
+            }
+        }
+        RowTransform::ForceOpaqueAlpha => {
+            for (d, &[c0, c1, c2, _]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                *d = [c0, c1, c2, 255];
+            }
+        }
+        RowTransform::SwapRbForceOpaqueAlpha => {
+            for (d, &[b, g, r, _]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                *d = [r, g, b, 255];
+            }
+        }
+    }
+}
+
+/// Copies `rows` rows of `row_bytes` separated by `src_stride_bytes` from `data` into `out`
+/// (clearing `out` first), applying `transform` in one pass without reading padding bytes.
+///
+/// Callers must ensure `src_stride_bytes >= row_bytes`,
+/// `rows == 0 || (rows - 1) * src_stride_bytes + row_bytes <= data.len()`, and
+/// `row_bytes % 4 == 0` whenever `transform != RowTransform::Copy`.
+pub fn pack_rows_transformed(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    src_stride_bytes: usize,
+    row_bytes: usize,
+    rows: usize,
+    transform: RowTransform,
+) {
+    out.clear();
+    if rows == 0 || row_bytes == 0 {
+        return;
+    }
+    let total = row_bytes.checked_mul(rows).expect("packed row byte length overflow");
+    out.reserve(total);
+    if transform == RowTransform::Copy {
+        for r in 0..rows {
+            let start = r * src_stride_bytes;
+            out.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        return;
+    }
+    let mut buf = [0u8; TRANSFORM_CHUNK_BYTES];
+    for r in 0..rows {
+        let src_row = &data[r * src_stride_bytes..r * src_stride_bytes + row_bytes];
+        let mut off = 0;
+        while off < row_bytes {
+            let n = (row_bytes - off).min(TRANSFORM_CHUNK_BYTES);
+            transform_bytes(&src_row[off..off + n], &mut buf[..n], transform);
+            out.extend_from_slice(&buf[..n]);
+            off += n;
+        }
+    }
+}
+
+#[inline]
+fn write_row_to_view(
+    view: &mut rune_gpu::WriteOnly<'_, [u8]>,
+    dst_start: usize,
+    src_row: &[u8],
+    transform: RowTransform,
+    buf: &mut [u8; TRANSFORM_CHUNK_BYTES],
+) {
+    let mut off = 0;
+    while off < src_row.len() {
+        let n = (src_row.len() - off).min(TRANSFORM_CHUNK_BYTES);
+        transform_bytes(&src_row[off..off + n], &mut buf[..n], transform);
+        view.slice(dst_start + off..dst_start + off + n).copy_from_slice(&buf[..n]);
+        off += n;
+    }
+}
+
 /// Validated byte geometry for staging a 2D texture rectangle (uncompressed or block-compressed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TextureWriteLayout {
@@ -245,6 +343,204 @@ impl Staging {
                 for (r, line) in data.chunks_exact(row).take(layout.block_rows as usize).enumerate() {
                     let start = r * padded;
                     view.slice(start..start + line.len()).copy_from_slice(line);
+                }
+            });
+            s.pending.push(Pending::Write {
+                src,
+                offset: at,
+                size: layout.staged_size,
+                dst: Dst::Rect {
+                    texture: texture.clone(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    bytes_per_row: layout.padded_bytes_per_row,
+                },
+            });
+        });
+    }
+
+    /// Stages a `width × height` rectangle at `(x, y)` from `data` whose rows are separated by
+    /// `src_stride_bytes` (`>= row_bytes`), applying `transform` directly into staging memory
+    /// without reading inter-row padding or allocating a full-frame scratch buffer.
+    ///
+    /// Writes nothing when the rectangle, alignment, `src_stride_bytes`, buffer length
+    /// (`(block_rows - 1) * src_stride_bytes + row_bytes`), or `transform` format precondition
+    /// (4-byte uncompressed 1×1 texels when `transform != RowTransform::Copy`) fails validation.
+    pub fn write_texture_rect_strided(
+        &self,
+        texture: &rune_gpu::Texture,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        src_stride_bytes: usize,
+        data: &[u8],
+        transform: RowTransform,
+    ) {
+        let Some(layout) = checked_texture_write_layout(
+            texture.format(),
+            texture.width(),
+            texture.height(),
+            x,
+            y,
+            width,
+            height,
+        ) else {
+            return;
+        };
+        let row = layout.row_bytes as usize;
+        let rows = layout.block_rows as usize;
+        if src_stride_bytes < row {
+            return;
+        }
+        let Some(needed) = rows
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(src_stride_bytes))
+            .and_then(|v| v.checked_add(row))
+        else {
+            return;
+        };
+        if data.len() < needed {
+            return;
+        }
+        let (block_w, block_h) = texture.format().block_dimensions();
+        if transform != RowTransform::Copy
+            && (texture.format().block_copy_size(None) != Some(4) || (block_w, block_h) != (1, 1))
+        {
+            return;
+        }
+        if transform == RowTransform::Copy && src_stride_bytes == row {
+            return self.write_texture_rect(texture, x, y, width, height, &data[..layout.byte_len]);
+        }
+        if let Some(direct) = rune_gpu::direct::try_direct_texture_rect() {
+            let has_pending = self.busy() && self.lock().has_pending_texture(texture);
+            if !has_pending {
+                let strip_rows = (64 * 1024 / row).max(1).min(rows);
+                let mut strip = Vec::with_capacity(strip_rows * row);
+                let mut written_rows = 0usize;
+                let mut ok = true;
+                while written_rows < rows {
+                    let chunk_h = (rows - written_rows).min(strip_rows);
+                    pack_rows_transformed(
+                        &mut strip,
+                        &data[written_rows * src_stride_bytes..needed],
+                        src_stride_bytes,
+                        row,
+                        chunk_h,
+                        transform,
+                    );
+                    if !direct(
+                        texture,
+                        x,
+                        y + (written_rows as u32) * block_h,
+                        width,
+                        (chunk_h as u32) * block_h,
+                        &strip,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    written_rows += chunk_h;
+                }
+                if written_rows > 0 {
+                    self.lock().stats.record_direct((written_rows * row) as u64);
+                }
+                if ok {
+                    return;
+                }
+                let rem_rows = rows - written_rows;
+                let rem_y = y + (written_rows as u32) * block_h;
+                let rem_h = (rem_rows as u32) * block_h;
+                let rem_data = &data[written_rows * src_stride_bytes..needed];
+                let Some(rem_layout) = checked_texture_write_layout(
+                    texture.format(),
+                    texture.width(),
+                    texture.height(),
+                    x,
+                    rem_y,
+                    width,
+                    rem_h,
+                ) else {
+                    return;
+                };
+                return self.stage_texture_rect_strided(
+                    texture,
+                    x,
+                    rem_y,
+                    width,
+                    rem_h,
+                    rem_layout,
+                    src_stride_bytes,
+                    rem_data,
+                    transform,
+                );
+            }
+        }
+        self.stage_texture_rect_strided(
+            texture,
+            x,
+            y,
+            width,
+            height,
+            layout,
+            src_stride_bytes,
+            &data[..needed],
+            transform,
+        );
+    }
+
+    fn stage_texture_rect_strided(
+        &self,
+        texture: &rune_gpu::Texture,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        layout: TextureWriteLayout,
+        src_stride_bytes: usize,
+        data: &[u8],
+        transform: RowTransform,
+    ) {
+        let row = layout.row_bytes as usize;
+        let padded = layout.padded_bytes_per_row as usize;
+        let rows = layout.block_rows as usize;
+        if cfg!(target_arch = "wasm32") {
+            if transform == RowTransform::Copy {
+                let bpr = if rows == 1 {
+                    layout.row_bytes
+                } else {
+                    let Ok(v) = u32::try_from(src_stride_bytes) else {
+                        return;
+                    };
+                    v
+                };
+                let needed = (rows - 1) * src_stride_bytes + row;
+                return self.write_texture_wasm(texture, x, y, width, height, bpr, &data[..needed]);
+            }
+            let mut packed = Vec::with_capacity(layout.byte_len);
+            pack_rows_transformed(&mut packed, data, src_stride_bytes, row, rows, transform);
+            return self.write_texture_wasm(texture, x, y, width, height, layout.row_bytes, &packed);
+        }
+        self.with_stage_lock(layout.staged_size, |s, atomics, returned, retired| {
+            let (src, at) = s.stage(layout.staged_size, TEX_OFFSET_ALIGN, atomics, returned, retired, |view| {
+                if transform == RowTransform::Copy {
+                    if src_stride_bytes == row && padded == row {
+                        return view.copy_from_slice(&data[..layout.byte_len]);
+                    }
+                    for r in 0..rows {
+                        let src_start = r * src_stride_bytes;
+                        let dst_start = r * padded;
+                        view.slice(dst_start..dst_start + row).copy_from_slice(&data[src_start..src_start + row]);
+                    }
+                    return;
+                }
+                let mut buf = [0u8; TRANSFORM_CHUNK_BYTES];
+                for r in 0..rows {
+                    let src_start = r * src_stride_bytes;
+                    let dst_start = r * padded;
+                    write_row_to_view(view, dst_start, &data[src_start..src_start + row], transform, &mut buf);
                 }
             });
             s.pending.push(Pending::Write {

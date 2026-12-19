@@ -316,7 +316,7 @@ impl Place {
     type Children;
 
     fn as_el(&self) -> &El;
-    fn new_scratch(&mut self) -> (Self::Scratch, Option<Box<InputSpec>>);
+    fn new_scratch(&mut self, in_secure: bool) -> (Self::Scratch, Option<Box<InputSpec>>);
     fn style<'a>(&'a self, s: &'a Self::Scratch) -> &'a CompactStyle;
     fn style_mut<'a>(&'a mut self, s: &'a mut Self::Scratch) -> &'a mut CompactStyle;
     fn replace_style(&mut self, s: &mut Self::Scratch, style: CompactStyle) -> CompactStyle;
@@ -327,7 +327,7 @@ impl Place {
     fn style_mut_and_vis<'a>(&'a mut self, s: &'a mut Self::Scratch) -> (&'a mut CompactStyle, &'a Visual);
     fn finish(self, s: Self::Scratch) -> FinishedWork<Self::Style, Self::Cold, Self::Children>;
     fn cold_is_empty(cold: &Self::Cold) -> bool;
-    fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold>;
+    fn pack_cold(cold: Self::Cold, meta: ColdMeta, allow_recycle: bool) -> crate::cold::Cold<NodeCold>;
     fn children_is_empty(children: &Self::Children) -> bool;
     fn recycle_empty_children(children: Self::Children);
     #[cfg(any(test, feature = "test-helpers"))]
@@ -420,9 +420,13 @@ impl FlattenEl for El {
     type Children = (Option<crate::memo::BuiltRc>, Vec<El>);
 
     #[inline(always)] fn as_el(&self) -> &El { self }
-    #[inline(always)] fn new_scratch(&mut self) -> ((), Option<Box<InputSpec>>) {
+    #[inline(always)] fn new_scratch(&mut self, in_secure: bool) -> ((), Option<Box<InputSpec>>) {
         // Only a text field's element has to own its cold fields here; a memo placeholder shares them.
-        let input = if self.cold.input.is_some() { take_cold_input(&mut self.cold) } else { None };
+        let mut input = if self.cold.input.is_some() { take_cold_input(&mut self.cold) } else { None };
+        if in_secure && let Some(inp) = input.as_deref_mut() {
+            inp.secure = true;
+            inp.detach_edit();
+        }
         ((), input)
     }
     #[inline(always)] fn style<'a>(&'a self, _: &'a ()) -> &'a CompactStyle { &self.style }
@@ -445,7 +449,7 @@ impl FlattenEl for El {
         (key, handlers, text, vis, cold, style, (memo, children))
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_empty() }
-    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_owned(cold, meta) }
+    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta, allow_recycle: bool) -> crate::cold::Cold<NodeCold> { pack_cold_owned_with(cold, meta, allow_recycle) }
 
     #[inline(always)]
     fn children_is_empty((memo, children): &Self::Children) -> bool {
@@ -476,8 +480,10 @@ impl<'e> FlattenEl for &'e El {
     type Children = &'e El;
 
     #[inline(always)] fn as_el(&self) -> &El { self }
-    #[inline(always)] fn new_scratch(&mut self) -> (RefScratch<'e>, Option<Box<InputSpec>>) {
-        let input = self.cold.input.clone();
+    #[inline(always)] fn new_scratch(&mut self, in_secure: bool) -> (RefScratch<'e>, Option<Box<InputSpec>>) {
+        // Share the detached `TextEdit` snapshot for non-secure inputs so `edit.text`'s address,
+        // certified hash, and paragraph edit hint survive borrowed `memo`/`region` flattening.
+        let input = self.cold.input.as_deref().map(|inp| Box::new(inp.clone_for_flatten(in_secure)));
         (RefScratch { style: Cow::Borrowed(&self.style), vis: self.vis.clone(), text: self.text.clone() }, input)
     }
     #[inline(always)] fn style<'a>(&'a self, s: &'a RefScratch<'e>) -> &'a CompactStyle { &s.style }
@@ -494,7 +500,7 @@ impl<'e> FlattenEl for &'e El {
         (self.key.to_node_key(), self.handlers.clone(), s.text, s.vis, self.cold.get(), s.style, self)
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_none() }
-    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }
+    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta, _allow_recycle: bool) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }
 
     #[inline(always)]
     fn children_is_empty(el: &Self::Children) -> bool {

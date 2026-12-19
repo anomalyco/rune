@@ -92,10 +92,37 @@ const BOUNDS_EPS: f32 = 1e-4;
     true
 }
 
+/// Whether `el` (or any memoized or portaled descendant) introduces a modal focus trap.
+fn el_has_modal(el: &El) -> bool {
+    if el.handlers.get().is_some_and(|h| h.modal.is_some()) {
+        return true;
+    }
+    if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref())
+        && p.portals.iter().any(|entry| el_has_modal(&entry.content))
+    {
+        return true;
+    }
+    if let Some(shared) = el.memo_children()
+        && shared.children.iter().any(el_has_modal)
+    {
+        return true;
+    }
+    el.children.iter().any(el_has_modal)
+}
+
 #[doc(hidden)] pub fn el_splice_blocker(
     el: &El,
     region_path: &str,
     expected_focused_input: Option<&str>,
+) -> Option<RetainedFallbackReason> {
+    el_splice_blocker_with_focus(el, region_path, expected_focused_input, false)
+}
+
+pub(super) fn el_splice_blocker_with_focus(
+    el: &El,
+    region_path: &str,
+    expected_focused_input: Option<&str>,
+    has_focused_control: bool,
 ) -> Option<RetainedFallbackReason> {
     let mut path_buf = if expected_focused_input.is_some() {
         region_path.to_owned()
@@ -103,6 +130,7 @@ const BOUNDS_EPS: f32 = 1e-4;
         String::new()
     };
     let mut matched_expected = false;
+    let mut unsupported = false;
     if let Some(reason) = el_splice_blocker_inner(
         el,
         0,
@@ -110,14 +138,16 @@ const BOUNDS_EPS: f32 = 1e-4;
         false,
         &mut path_buf,
         expected_focused_input,
+        has_focused_control,
         &mut matched_expected,
+        &mut unsupported,
     ) {
         return Some(reason);
     }
     if expected_focused_input.is_some() && !matched_expected {
         return Some(RetainedFallbackReason::FocusOrIme);
     }
-    None
+    unsupported.then_some(RetainedFallbackReason::UnsupportedSubtree)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,12 +158,15 @@ fn el_splice_blocker_inner(
     ancestor_input_blocked: bool,
     path_buf: &mut String,
     expected_focused_input: Option<&str>,
+    has_focused_control: bool,
     matched_expected: &mut bool,
+    unsupported: &mut bool,
 ) -> Option<RetainedFallbackReason> {
     let prev_len = path_buf.len();
     if expected_focused_input.is_some() {
         super::super::path::push_segment(path_buf, el.key.as_deref(), child_idx);
     }
+    let focus_in_region = expected_focused_input.is_some() || has_focused_control;
     let result = (|| {
         let mut own_scroll = false;
         let mut self_input_blocked =
@@ -158,33 +191,50 @@ fn el_splice_blocker_inner(
                 }
                 *matched_expected = true;
             }
+            let is_virtual = c.virtual_estimate.is_some()
+                || c.virtual_rows.is_some()
+                || c.virtual_items.is_some();
+            if focus_in_region
+                && (is_virtual
+                    || (has_focused_control && c.focus.return_to.is_some())
+                    || c.portal.as_deref().is_some_and(|p| {
+                        p.portals.iter().any(|entry| el_has_modal(&entry.content))
+                    }))
+            {
+                return Some(RetainedFallbackReason::FocusOrIme);
+            }
             if c.a11y.secure
                 || c.above.is_some()
                 || c.portal.is_some()
                 || c.aspect_fit > 0.0
                 || c.matched.is_some()
+                || ((c.virtual_estimate.is_some() || c.virtual_rows.is_some())
+                    && !has_interior_scroll)
             {
-                return Some(RetainedFallbackReason::UnsupportedSubtree);
-            }
-            if (c.virtual_estimate.is_some() || c.virtual_rows.is_some()) && !has_interior_scroll {
-                return Some(RetainedFallbackReason::UnsupportedSubtree);
-            }
-            if expected_focused_input.is_some()
-                && (c.virtual_estimate.is_some()
-                    || c.virtual_rows.is_some()
-                    || c.virtual_items.is_some())
-            {
-                return Some(RetainedFallbackReason::FocusOrIme);
+                if focus_in_region {
+                    *unsupported = true;
+                } else {
+                    return Some(RetainedFallbackReason::UnsupportedSubtree);
+                }
             }
             own_scroll = c.scroll.is_some();
         }
         if el.flags.has(ElFlags::IME_CURSOR) {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
-        if el.text.as_ref().is_some_and(|t| t.redacted)
-            || el.handlers.get().is_some_and(|h| h.modal.is_some())
-        {
-            return Some(RetainedFallbackReason::UnsupportedSubtree);
+        if el.handlers.get().is_some_and(|h| h.modal.is_some()) {
+            return Some(if focus_in_region {
+                RetainedFallbackReason::FocusOrIme
+            } else {
+                RetainedFallbackReason::UnsupportedSubtree
+            });
+        }
+        if el.text.as_ref().is_some_and(|t| t.redacted) {
+            if focus_in_region {
+                *unsupported = true;
+            } else {
+                return Some(RetainedFallbackReason::UnsupportedSubtree);
+            }
         }
         let child_scroll = has_interior_scroll || own_scroll;
         let mut shared_len = 0usize;
@@ -196,7 +246,11 @@ fn el_splice_blocker_inner(
                 return Some(RetainedFallbackReason::FocusOrIme);
             }
             if shared.has_portal || shared.has_overlay_target {
-                return Some(RetainedFallbackReason::UnsupportedSubtree);
+                if focus_in_region {
+                    *unsupported = true;
+                } else {
+                    return Some(RetainedFallbackReason::UnsupportedSubtree);
+                }
             }
             shared_len = shared.children.len();
             for (idx, child) in shared.children.iter().enumerate() {
@@ -207,7 +261,9 @@ fn el_splice_blocker_inner(
                     self_input_blocked,
                     path_buf,
                     expected_focused_input,
+                    has_focused_control,
                     matched_expected,
+                    unsupported,
                 ) {
                     return Some(reason);
                 }
@@ -221,7 +277,9 @@ fn el_splice_blocker_inner(
                 self_input_blocked,
                 path_buf,
                 expected_focused_input,
+                has_focused_control,
                 matched_expected,
+                unsupported,
             ) {
                 return Some(reason);
             }
@@ -242,6 +300,97 @@ fn el_splice_blocker_inner(
     }
     let duplicates = crate::input::key_diagnostics::repair_at(child, parent_path);
     key_diagnostics.record_duplicates(duplicates);
+}
+
+/// Whether `n` is a plain, in-flow, keyed leaf candidate whose adjacent siblings may be moved
+/// together as one `same_path`, `moved` [`memo_reuse::ReusedSpan`] during an isolated retained
+/// splice (matching `plain_reuse`'s grouping invariants).
+#[inline]
+fn is_coalesceable_keyed_leaf(n: &Node) -> bool {
+    n.in_flow()
+        && !n.is_moved_stub()
+        && !n.has_table_overflow()
+        && n.id != NodeId(0)
+        && n.key.is_some()
+        && n.cold.get().is_none()
+        && n.text().is_none()
+        && n.handlers.is_empty()
+        && n.vis.cold.is_empty()
+        && n.flow() == crate::el::Flow::Ltr
+        && n.in_row() == RowLayout::Free
+        && !n.virtual_list()
+        && !n.virtual_items()
+        && !n.virtual_mount()
+        && !n.hidden()
+        && !n.in_secure()
+        && !n.deferred_offscreen()
+        && !n.ime_cursor()
+        && !n.directed()
+        && !n.streaming()
+        && !n.whole()
+        && n.pin() == crate::el::Pin::Flowing
+        && !n.collapsing()
+        && !n.width_leads()
+        && !n.animated_changes()
+        && !n.selection_group()
+        && n.vis_flags == crate::el::VisualFlags::default()
+}
+
+/// Extends a single-node leaf at `old_idx` (whose parent is `old_parent`) into a maximal
+/// contiguous run of plain, in-flow, keyed leaf siblings strictly before `limit` that share
+/// `old_parent`, stopping at spine ancestors, unkeyed or out-of-flow nodes, handlers, text, cold
+/// metadata, cold visuals, nested subtrees, and unsupported parents via `plain_reuse`'s parent
+/// predicates.
+///
+/// Callers should check `old_nodes[old_idx].in_flow()` before calling so out-of-flow sibling runs
+/// skip the helper. Caller guarantees `old_idx < limit <= old_nodes.len()`, `!on_spine[old_idx]`,
+/// `old_nodes[old_idx]` is a leaf with `parent() == Some(old_parent)`, and no dirty `SplicePlan`
+/// lies in `old_idx..limit`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn extend_coalesceable_keyed_leaf_run(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    old_to_new: &[u32],
+    on_spine: &[bool],
+    taffy: &LayoutEngine,
+    old_idx: usize,
+    old_parent: usize,
+    limit: usize,
+) -> usize {
+    let mut end = old_idx + 1;
+    if end >= limit || old_parent >= old_idx {
+        return end;
+    }
+    let Some(&new_parent) = old_to_new.get(old_parent) else {
+        return end;
+    };
+    if new_parent == u32::MAX {
+        return end;
+    }
+    let Some(parent_node) = nodes.get(new_parent as usize) else {
+        return end;
+    };
+    if !flatten::plain_reuse::is_plain_reuse_parent(parent_node)
+        || !flatten::plain_reuse::can_coalesce_keyed_parent(parent_node, taffy)
+        || !is_coalesceable_keyed_leaf(&old_nodes[old_idx])
+    {
+        return end;
+    }
+    let old_len = old_nodes.len();
+    while end < limit {
+        if on_spine[end] {
+            break;
+        }
+        let cand = &old_nodes[end];
+        if cand.parent() != Some(old_parent) || !is_coalesceable_keyed_leaf(cand) {
+            break;
+        }
+        if end + 1 < old_len && old_nodes[end + 1].parent().is_some_and(|p| p >= end) {
+            break;
+        }
+        end += 1;
+    }
+    end
 }
 
 /// Moves `range` out of `old_nodes` into `nodes`, cloning only `input.is_some()` slots so

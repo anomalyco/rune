@@ -15,7 +15,7 @@ pub mod provided;
 pub mod shortcuts_inhibit;
 #[doc(hidden)] pub mod viewport;
 #[doc(hidden)] pub mod window;
-pub use display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState}; pub use edr_headroom::EdrHeadroom; pub use keyboard_inset::KeyboardCurve; pub use provided::{Provided, provided};
+pub use display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState}; pub use edr_headroom::EdrHeadroom; pub use keyboard_inset::{KeyboardCurve, KeyboardShift}; pub use provided::{Provided, provided};
 #[doc(hidden)] pub use {provided::{ScopeNode, capture_provided, with_provided}, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics, window::WindowSizeRead};
 
 #[derive(Clone, Copy, Debug)]
@@ -48,7 +48,7 @@ impl Default for Env {
     #[doc(hidden)] pub focus_into_popovers: bool,
     pub option_tab: bool,
     #[doc(hidden)] pub no_focus_rescue: bool,
-    pub keyboard_focus_only: bool,
+    pub keyboard_focus_only: bool, pub keyboard_shift: KeyboardShift,
     #[doc(hidden)] pub force_focus_rings: bool,
     pub marks: Rc<[super::TextMark]>,
 }
@@ -99,6 +99,7 @@ impl PrimaryPointer {
     pub current_url: Option<Rc<str>>,
     #[doc(hidden)] pub a11y_active: bool,
     pub a11y_read: std::cell::Cell<bool>,
+    #[doc(hidden)] pub system_screen_reader: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub system_screen_reader_read: std::cell::Cell<bool>,
     #[doc(hidden)] pub titlebar_inset: f32,
     pub chrome: crate::ChromeInsets,
     #[doc(hidden)] pub maximized: bool,
@@ -164,7 +165,7 @@ impl PrimaryPointer {
     pub shader_status_reads: std::cell::RefCell<Vec<u64>>,
     #[doc(hidden)] pub network_status: Rc<std::cell::Cell<crate::NetworkStatus>>, #[doc(hidden)] pub network_status_read: std::cell::Cell<bool>,
     pub clock_generation: Rc<std::cell::Cell<u64>>, pub clock_generation_read: std::cell::Cell<bool>,
-    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub shortcuts_inhibit_status_read: std::cell::Cell<bool>,
+    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub shortcuts_inhibit_status_read: std::cell::Cell<bool>, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: std::cell::Cell<bool>,
     pub wall_now_ns: Rc<std::cell::Cell<i128>>,
     #[doc(hidden)] pub wall_wake: std::cell::Cell<Option<i128>>,
     pub display_features: Option<Rc<[display_features::DisplayFeature]>>,
@@ -240,12 +241,12 @@ impl CxCore {
         self.defaults = other.defaults;
         self.note_window_read(other.window_size_read.get());
         for (dst, src) in [
-            (&self.a11y_read, &other.a11y_read),
+            (&self.a11y_read, &other.a11y_read), (&self.system_screen_reader_read, &other.system_screen_reader_read),
             (&self.caret_read, &other.caret_read),
             (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read),
+            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read), (&self.blur_allowed_read, &other.blur_allowed_read), (&*self.keyboard_inset_read, &*other.keyboard_inset_read),
         ] {
             dst.set(dst.get() || src.get());
         }
@@ -403,8 +404,8 @@ impl<S> Cx<S> {
     pub fn absorb<T>(&mut self, other: Cx<T>) { self.core.absorb(other.core); }
 
     /// Whether accessibility is active (native adapter attached, or always `true` on `wasm32`,
-    /// matching `Tx::assistive_technology`). Check before building accessibility-only proxy
-    /// elements. Reads are tracked inside `memo`, and the view rebuilds when the state changes.
+    /// matching [`Tx::assistive_technology`](crate::Tx::assistive_technology)). Gate proxies on
+    /// this (tracked in `memo`, rebuilds on change); use [`Self::system_screen_reader`] for screen readers.
     #[inline(always)]
     pub fn a11y_active(&self) -> bool { self.core.a11y_active() }
 

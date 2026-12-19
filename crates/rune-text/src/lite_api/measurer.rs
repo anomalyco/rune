@@ -155,7 +155,28 @@ impl CustomTextLayout {
     pub fn range_boxes(&self, _a: usize, _b: usize) -> Vec<(BoundingBox, f32)> { Vec::new() }
     pub fn range_boxes_with_lines(&self, _a: usize, _b: usize) -> Vec<(BoundingBox, f32, usize)> { Vec::new() }
     pub fn inline_range_boxes(&self, _a: usize, _b: usize) -> Vec<BoundingBox> { Vec::new() }
-    pub fn extent(&self) -> Option<(f32, f32)> { Some((0.0, self.height)) }
+    /// Horizontal span `(min_x, max_x)` in device px across all lines, or `None` when empty.
+    pub fn extent(&self) -> Option<(f32, f32)> {
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let (lo, hi) = self.measured.lines.iter().fold((f32::MAX, f32::NEG_INFINITY), |(lo, hi), l| {
+            let (x0, x1) = if !l.clusters.is_empty() {
+                l.clusters.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), c| {
+                    let (cs, ce) = (finite(c.x.start), finite(c.x.end));
+                    (a.min(cs.min(ce)), b.max(cs.max(ce)))
+                })
+            } else if !l.carets.is_empty() {
+                let (a, b) = l.carets.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), c| {
+                    let x = finite(c.x);
+                    (a.min(x), b.max(x))
+                });
+                (a, b.max(a + finite(l.advance).max(0.0)))
+            } else {
+                (0.0, finite(l.advance).max(0.0))
+            };
+            (lo.min(x0), hi.max(x1))
+        });
+        (lo <= hi).then_some((lo * self.scale, hi * self.scale))
+    }
     pub fn line_span(&self, _start: usize, _end: usize, _line_px: f32) -> Option<(f32, f32)> { Some((0.0, self.height)) }
     pub fn block_lines(&self, _line_px: f32) -> Vec<BlockLine> { Vec::new() }
     pub fn visible_byte_range(&self, _top: f32, _bottom: f32) -> Option<(usize, usize)> { None }

@@ -18,20 +18,21 @@ use super::{
 };
 
 const SCOPE_TAG_RETAINED: u64 = 0x7265_7461_696e_6564;
-const SCOPE_TAG_NAMED: u64 = 0x6e61_6d65_645f_6d65;
-const SCOPE_TAG_DIGEST: u64 = 0x6469_6765_7374_5f6d;
+pub(super) const SCOPE_TAG_NAMED: u64 = 0x6e61_6d65_645f_6d65;
+pub(super) const SCOPE_TAG_DIGEST: u64 = 0x6469_6765_7374_5f6d;
 
 mod vrow;
 
 #[cfg(any(test, feature = "test-helpers"))]
 use vrow::LAZY_VROW_HASHES;
-use vrow::current_virtual_row;
+pub(super) use vrow::current_virtual_row;
 #[doc(hidden)] pub use vrow::{in_virtual_row_lazy, virtual_list_seed};
 pub use vrow::{
     VirtualRowResetGuard, VirtualRowScope, in_virtual_row_eager, restore_active_virtual_row,
 };
 
 /// Active enclosing memo/cached frame on `Scope::path`.
+#[cfg_attr(debug_assertions, derive(Clone))]
 #[doc(hidden)] pub enum ScopeFrame {
     Named {
         id: Rc<str>,
@@ -72,6 +73,7 @@ fn public_memo_id(id: &Rc<str>) -> Rc<str> {
 fn record_hit_on_entry(
     e: &mut Entry,
     gauges: &mut retention::MemoGauges,
+    retained_index: &mut rune_core::HashMap<u64, rune_core::HashSet<EntryKey>>,
     replayed: &mut Replayed,
     reads: &mut [Reads],
     nested_stack: &mut [Vec<EntryKey>],
@@ -88,7 +90,16 @@ fn record_hit_on_entry(
     }
     retention::revive_entry(gauges, e);
     e.virtual_row = virtual_row;
-    e.set_retained_region(retained_region);
+    let prev_region = e.cold.retained_region;
+    if prev_region != retained_region {
+        if prev_region != 0 {
+            retention::remove_retained_key(retained_index, prev_region, &e.id);
+        }
+        if retained_region != 0 {
+            retained_index.entry(retained_region).or_default().insert(e.id.clone());
+        }
+        e.set_retained_region(retained_region);
+    }
     if let Some(r) = e.reads.get() {
         r.replay_cx(replayed);
         note_reads(reads, &r.cx, &r.states, &r.deps, &r.deferred);
@@ -139,6 +150,7 @@ fn finish_entry_reuse(
     let out = record_hit_on_entry(
         e,
         &mut s.cache.gauges,
+        &mut s.cache.retained_index,
         &mut s.replayed,
         &mut s.reads,
         &mut s.nested,
@@ -185,7 +197,7 @@ pub fn current_memo_site_id() -> Option<u64> {
 }
 
 #[inline]
-fn current_scope_hash(path: &[ScopeFrame], retained_region: u64) -> u64 {
+pub(super) fn current_scope_hash(path: &[ScopeFrame], retained_region: u64) -> u64 {
     if let Some(frame) = path.last() {
         let (base, frame_retained) = match frame {
             ScopeFrame::Named { scope_hash, retained_region, .. }
@@ -203,7 +215,7 @@ fn current_scope_hash(path: &[ScopeFrame], retained_region: u64) -> u64 {
 }
 
 #[inline]
-fn current_owner_path(path: &[ScopeFrame]) -> Option<Rc<str>> {
+pub(super) fn current_owner_path(path: &[ScopeFrame]) -> Option<Rc<str>> {
     match path.last()? {
         ScopeFrame::Named { id, .. } => Some(id.clone()),
         ScopeFrame::Digest { owner_path, .. } => owner_path.clone(),
@@ -297,7 +309,7 @@ fn ensure_digest_prefix(path: &mut [ScopeFrame], buf: &mut String) -> Rc<str> {
 /// Writes the active nesting prefix (`<parent>/`, `\0r<region>/`, and/or `\0v<row>/`) into
 /// `scratch`; returns `true` when a prefix was written. `public_memo_id` strips `\0`-prefixed
 /// segments.
-fn write_scope_prefix(
+pub(super) fn write_scope_prefix(
     scratch: &mut String,
     path: &mut [ScopeFrame],
     retained_region: u64,
@@ -407,6 +419,7 @@ fn write_scope_prefix(
                             reused = Some(record_hit_on_entry(
                                 e,
                                 &mut s.cache.gauges,
+                                &mut s.cache.retained_index,
                                 &mut s.replayed,
                                 &mut s.reads,
                                 &mut s.nested,
@@ -629,10 +642,13 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::WindowWidth(_) => "window_width".into(),
             Read::WindowHeight(_) => "window_height".into(),
             Read::VisibleViewport(_) => "visible_viewport".into(),
+            Read::KeyboardInset => "keyboard_inset".into(),
+            Read::KeyboardShift(_) => "keyboard_shift".into(),
             Read::UnoccludedViewportSize(_) => "unoccluded_viewport_size".into(),
             Read::KeyboardResizesViewport(_) => "keyboard_resizes_viewport".into(),
             Read::WindowFocused(_) => "window_focused".into(),
             Read::A11yActive(_) => "a11y_active".into(),
+            Read::SystemScreenReader(..) => "system_screen_reader".into(),
             Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
             Read::EdrHeadroom(..) => "edr_headroom".into(),
             Read::ShaderStatus(_, hash, _) => format!("shader_status {hash:#x}"),
@@ -642,6 +658,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::WallWake(..) => "wall_wake".into(),
             Read::SystemChrome(..) => "system_chrome".into(),
             Read::ShortcutsInhibitStatus(..) => "shortcuts_inhibit_status".into(),
+            Read::BlurAllowed(..) => "blur_allowed".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }
@@ -759,7 +776,11 @@ pub fn cached(digest: (u64, u64), build: impl FnOnce() -> El) -> El {
 fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
     let (id, version) = match prepare_step(StepKey::Digest { h1, h2 }) {
         PrepStep::Reuse(built, key) => return built.placeholder(key),
-        PrepStep::Plain => return build(),
+        PrepStep::Plain => {
+            #[cfg(debug_assertions)]
+            let _frame = super::verify::push_digest_frame(h1, h2);
+            return build();
+        }
         PrepStep::Build { id, version, .. } => (id, version),
     };
     let el = {

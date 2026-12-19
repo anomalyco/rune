@@ -35,7 +35,7 @@ mod window;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use appearance::PreparedRequest;
 pub use app_hide::AppHideRequest;
-pub use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
+pub use capture::{DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCaptureOptions, SubtreeCaptureRequest};
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;
 #[doc(hidden)] pub use cold::{TraceCalls, TxCold};
@@ -51,7 +51,7 @@ pub use keymap::{KeymapSnapshot, KeymapTxOp};
 pub use keys::InputCause;
 #[doc(hidden)] pub use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
-pub use scroll::{ScrollFling, ScrollGlide};
+pub use scroll::{ScrollFling, ScrollGlide, WheelForward};
 pub use wake::WakeKey;
 #[doc(hidden)] pub use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub use window::FullScreenRequest;
@@ -93,13 +93,13 @@ pub struct Tx {
     #[doc(hidden)] pub input_cause: Option<InputCause>,
     #[doc(hidden)] pub physical_key: Option<crate::PhysicalKeyCode>,
     #[doc(hidden)] pub key_base: Option<char>,
-    #[doc(hidden)] pub focused: Option<Box<str>>,
+    #[doc(hidden)] pub focused: Option<Rc<str>>,
     /// `Tx::text_focused`.
     #[doc(hidden)] pub text_focused: bool,
     /// Full tree path of the focused element, for [`Tx::focused_path`] and [`Tx::focus_within`].
-    #[doc(hidden)] pub focused_path: Option<Box<str>>,
+    #[doc(hidden)] pub focused_path: Option<Rc<str>>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
-    #[doc(hidden)] pub focused_link: Option<Box<str>>,
+    #[doc(hidden)] pub focused_link: Option<Rc<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     #[doc(hidden)] pub hover: Option<Rc<HoverSnapshot>>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).
@@ -163,6 +163,8 @@ pub struct Tx {
     #[doc(hidden)] pub keyboard_cues_latched: bool,
     /// `Tx::assistive_technology`.
     #[doc(hidden)] pub assistive: bool,
+    /// `Tx::system_screen_reader`.
+    #[doc(hidden)] pub system_screen_reader: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     #[doc(hidden)] pub window_hidden: bool,
     /// True when the owning runtime dispatches OS URL/path actions natively (false in headless runs).
@@ -265,7 +267,7 @@ impl Tx {
             drag_operations: _, drop_operation: _, button: _, pressing: _, touch_tap: _,
             press_activation: _, press_point: _, mods: _, key_modifier_state: _,
             key_platform: _, focus_visible: _, keyboard_focus_only: _,
-            keyboard_cues_latched: _, assistive: _, window_hidden: _, open_urls_natively: _, window_key: _,
+            keyboard_cues_latched: _, assistive: _, system_screen_reader: _, window_hidden: _, open_urls_natively: _, window_key: _,
             window_maximized: _, pointer_mode: _, raw_pointer: _, by_keys: _, selection: _,
             local_only: _, frame_id: _, clock: _, wall_time_ns: _, t: _, scale: _,
             press_clicks: _, double_click_interval: _,

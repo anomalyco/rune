@@ -171,12 +171,18 @@
         {
           "children": [
             {
-              "name": "fn main() {}",
-              "role": "label"
+              "children": [
+                {
+                  "name": "fn main() {}",
+                  "role": "label"
+                }
+              ],
+              "role": "code"
             }
           ],
           "key": "b6",
-          "role": "code"
+          "name": "rust",
+          "role": "group"
         },
         {
           "children": [
@@ -200,6 +206,7 @@
                       "role": "label"
                     }
                   ],
+                  "columnIndex": 1,
                   "key": "c0",
                   "name": "Name",
                   "role": "column-header"
@@ -211,6 +218,7 @@
                       "role": "label"
                     }
                   ],
+                  "columnIndex": 2,
                   "key": "c1",
                   "name": "Size",
                   "role": "column-header"
@@ -218,7 +226,8 @@
               ],
               "key": "th",
               "name": "Name Size",
-              "role": "row"
+              "role": "row",
+              "rowIndex": 1
             },
             {
               "children": [
@@ -229,6 +238,7 @@
                       "role": "label"
                     }
                   ],
+                  "columnIndex": 1,
                   "key": "c0",
                   "name": "app",
                   "role": "cell"
@@ -240,6 +250,7 @@
                       "role": "label"
                     }
                   ],
+                  "columnIndex": 2,
                   "key": "c1",
                   "name": "4 MB",
                   "role": "cell"
@@ -247,11 +258,14 @@
               ],
               "key": "r0",
               "name": "app 4 MB",
-              "role": "row"
+              "role": "row",
+              "rowIndex": 2
             }
           ],
+          "columnCount": 2,
           "key": "b8",
-          "role": "table"
+          "role": "table",
+          "rowCount": 2
         }
       ],
       "key": "doc",

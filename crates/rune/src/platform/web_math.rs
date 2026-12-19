@@ -27,7 +27,6 @@ pub(crate) mod runtime_start;
 pub(crate) mod startup;
 pub(crate) mod touch_selection;
 pub(crate) mod viewport_keyboard;
-pub(crate) mod wasm_worker;
 
 #[allow(unused_imports)]
 pub(crate) use runtime_start::*;
