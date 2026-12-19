@@ -337,6 +337,7 @@ pub(super) fn prepare_scroll_batch(
         {
             tree.last_scroll_built_key_index = built_key_index;
         }
+        tree.cache.note_scrolled();
         tree.stamp = Some(stamp);
         tree.revision = revision;
     }

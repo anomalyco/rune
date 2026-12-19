@@ -675,6 +675,7 @@ use crate::runtime::semantic::SemanticView;
     cache.prev_modal_active = modal_active;
     cache.prev_has_exiting = has_any_exiting;
     cache.prev_has_non_contiguous = has_non_contiguous;
+    cache.scrolled_since_walk = false;
     cache.prev_focused = focused.and_then(NodeIx::from_usize);
     let prev = &cache.prev;
     let step1_flags = &cache.step1_flags;

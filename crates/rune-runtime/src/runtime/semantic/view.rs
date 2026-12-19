@@ -111,6 +111,26 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn live_paint_text_gen(self) -> u64 {
+        self.core.frame.live_paint_text_gen
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn live_range_hash_delta(self) -> u64 {
+        self.core.frame.live.range_hash_delta()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn dirty_range_nodes(self) -> &'a [NodeId] {
+        self.core.frame.live.dirty_ranges()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_dirty_range_overflow(self) -> bool {
+        self.core.frame.live.dirty_range_overflow()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn live_layout_gen(self) -> u64 {
         self.core.frame.live_layout_gen
     }

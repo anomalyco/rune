@@ -50,6 +50,7 @@ impl timer_wake::FrameState {
         clock: f64,
         pending: bool,
         delay_lead: f64,
+        a11y_active: bool,
     ) -> bool {
         self.last_latch_mutated = false;
         self.last_latch_only_direct_fills = false;
@@ -485,8 +486,11 @@ impl timer_wake::FrameState {
                         if let Some(r) = cold.a11y.more.as_deref_mut().and_then(|m| m.range.as_mut())
                             && r.value != v
                         {
+                            let old_v = r.value;
                             r.value = v;
-                            text_changed |= scene.contains(node.id);
+                            let in_scene = scene.contains(node.id);
+                            text_changed |= in_scene;
+                            self.live.record_range_change(node.id, old_v, v, in_scene, a11y_active);
                         }
                     }
                     Property::Width | Property::Height => {
