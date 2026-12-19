@@ -13,8 +13,9 @@ use rune_present::{
 };
 
 #[doc(hidden)] pub mod fade;
+mod splice;
 
-use crate::present::{CapturedLayer, FallbackReason, LayerTraits, ScrollChromeDriver};
+use crate::present::{CapturedLayer, ScrollChromeDriver};
 use crate::runtime::{AnimSource, RuntimeCore};
 use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 
@@ -30,98 +31,14 @@ use crate::runtime::scroll_mode::{self, Event as ModeEvent};
     thumb_idx: usize,
     strip_idx: Option<usize>,
     hover_strip_idx: Option<usize>,
+    pub(super) lazy_transparent: bool,
 }
 
 impl PaintRetainedChromeCoreExt for RuntimeCore {
-    /// Pre-commit check run inside `take_retained_fallback_retry` (after all nodes and sibling
-    /// scrollbars have painted on the first pass): if any stationary idle scrollport fails
-    /// post-paint scroll-chrome certification, requests a clean same-frame ordinary paint retry
-    /// rather than splicing instances back with stale auxiliary indices.
+    /// Splices a sole stationary uncertified scrollport back in place when safe, otherwise
+    /// requests a clean same-frame ordinary paint retry (`keep_reset_retry`).
     fn request_retry_for_uncertified_scroll_chrome(&mut self) {
-        if self.paint.is_snapshot() {
-            return;
-        }
-        let n_captures = self
-            .paint
-            .present
-            .as_deref()
-            .map_or(0, |p| p.frame_captures.len());
-        let mut retry_entries = Vec::new();
-        for idx in 0..n_captures {
-            let Some((layer_id, root_node, base_scroll, half_span)) =
-                self.paint.present.as_deref().and_then(|p| {
-                    match p.frame_captures.get(idx)? {
-                        CapturedLayer::Eligible { spec, content }
-                            if content.painted_coverage.fixed_viewport_box
-                                && spec.scroll.is_some()
-                                && spec.scroll_impulse.is_none()
-                                && !p.fallback_pose_for(spec).has_active_motion =>
-                        {
-                            Some((
-                                spec.id,
-                                content.root_node,
-                                [content.base_scroll_offset.x, content.base_scroll_offset.y],
-                                [
-                                    content.base_bounds.w.max(1.0),
-                                    content.base_bounds.h.max(1.0),
-                                ],
-                            ))
-                        }
-                        _ => None,
-                    }
-                })
-            else {
-                continue;
-            };
-            let Some(&vp_idx) = self.tree.node_index.get(&root_node) else {
-                continue;
-            };
-            let Some(driver) = self.tree.nodes[vp_idx]
-                .cold
-                .get()
-                .and_then(|c| c.rare.get())
-                .and_then(|r| r.scroll_chrome.clone())
-            else {
-                continue;
-            };
-            let certified = self.paint.present.as_deref().and_then(|bridge| {
-                match bridge.frame_captures.get(idx)? {
-                    CapturedLayer::Eligible { content, .. } => self.try_build_armed_scroll_chrome(
-                        vp_idx,
-                        driver.as_ref(),
-                        content,
-                        &bridge.chrome_paint_spans,
-                    ),
-                    CapturedLayer::Fallback { .. } => None,
-                }
-            });
-            if certified.is_none() {
-                let memo_key = self.scroll_chrome_memo_key(vp_idx);
-                retry_entries.push((layer_id, base_scroll, half_span, memo_key));
-            }
-        }
-        if !retry_entries.is_empty() {
-            for &(id, base_scroll, half_span, memo_key) in &retry_entries {
-                self.record_close_ineligible_memo(
-                    id,
-                    base_scroll,
-                    half_span,
-                    LayerTraits::SUPPORTED_2D,
-                    FallbackReason::StickyOverlap,
-                );
-                self.record_chrome_memo_key(id, memo_key);
-            }
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                for (id, _, _, _) in retry_entries {
-                    if !bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == id) {
-                        bridge
-                            .fallback_fresh_ids
-                            .push((id, FallbackReason::StickyOverlap));
-                    }
-                }
-                bridge.retry_fallback_build = true;
-            }
-        }
+        splice::request_retry_for_uncertified_scroll_chrome(self);
     }
 
     /// Certifies or rejects fail-closed every eligible captured retained layer that owns a
@@ -223,6 +140,15 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             return None;
         }
         let snap = driver.snapshot_vertical_native(self.now_clock())?;
+        if !fade::precheck_matches_scroll_state(
+            self,
+            vp_idx,
+            [st.x.offset, st.offset],
+            [st.x.max, st.max],
+            &snap.spec,
+        ) {
+            return None;
+        }
         let s = if self.env.scale.is_finite() && self.env.scale > 0.0 {
             self.env.scale
         } else {
@@ -286,13 +212,19 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             }
         }
         let track_idx = track_idx?;
-        if snap.visible && snap.overlay {
+        let shows = fade::chrome_spec_shows(&snap.spec);
+        let mut lazy_transparent = false;
+        if snap.overlay {
             let track_opacity = self
                 .scene
                 .get(self.tree.nodes[track_idx].id, rune_motion::prop::OPACITY)
                 .unwrap_or(1.0);
             if track_opacity <= 0.001 {
-                return None;
+                if shows && outer_inh.opacity > 0.001 && self.wants_lazy_pose_arm_for(vp_idx) {
+                    lazy_transparent = true;
+                } else if snap.visible {
+                    return None;
+                }
             }
         }
         let mut track_end = track_idx + 1;
@@ -308,6 +240,11 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             let node = &self.tree.nodes[j];
             if self.subtree_exiting(j)
                 || self.chrome_node_has_blocking_anim(j == track_idx, node, snap.overlay)
+                || self
+                    .paint
+                    .pixel_snap
+                    .get()
+                    .is_some_and(|ps| ps.node_gliding(node.id))
             {
                 return None;
             }
@@ -340,6 +277,16 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
                 _ => {}
             }
         }
+        let thumb_idx = thumb_idx?;
+        if (snap.visible || lazy_transparent)
+            && (track_idx..track_end).any(|j| {
+                j != thumb_idx
+                    && !self.tree.nodes[j].hidden()
+                    && fade::chrome_node_emits_visible_box(self, &self.tree.nodes[j])
+            })
+        {
+            return None;
+        }
         Some((
             snap,
             ScrollChromePrecheck {
@@ -349,9 +296,10 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
                 track_idx,
                 track_end,
                 slot_idx: slot_idx?,
-                thumb_idx: thumb_idx?,
+                thumb_idx,
                 strip_idx,
                 hover_strip_idx,
+                lazy_transparent,
             },
         ))
     }
@@ -375,6 +323,7 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
                 thumb_idx,
                 strip_idx,
                 hover_strip_idx,
+                lazy_transparent,
             },
         ) = self.precheck_scroll_chrome_open(vp_idx, driver)?;
         let hit_start = content.hit_slot.min(self.hit.hits.len());
@@ -443,7 +392,8 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             (total, one)
         };
 
-        let (base_thumb_slot, thumb_template) = if !snap.visible {
+        let expect_thumb = snap.visible || lazy_transparent;
+        let (base_thumb_slot, thumb_template) = if !expect_thumb {
             if track_inst_count != 0 {
                 return None;
             }
@@ -459,6 +409,11 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             }
             let inst = self.instances[slot_usize];
             if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] {
+                return None;
+            }
+            if lazy_transparent
+                && (inst.fill != [0.0; 4] || inst.border != [0.0; 4] || inst.params[3] != 0.0)
+            {
                 return None;
             }
             (Some(base_slot), Some(inst))
@@ -492,7 +447,7 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
         // Self-certifying arm proof: our pure fast evaluator must reproduce the arm frame's
         // actual 128-byte thumb `Instance` and suffix `HitState::hits` rectangle bit-for-bit!
         let eval = armed.evaluate(arm_logical_scroll_y)?;
-        if snap.visible {
+        if expect_thumb {
             let eval_inst = eval.thumb_instance?;
             let actual_inst = thumb_template?;
             if bytemuck::bytes_of(&eval_inst) != bytemuck::bytes_of(&actual_inst) {
@@ -506,6 +461,7 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
                 .find(|&&(id, _)| id == press_id)
                 .map(|&(_, r)| r);
             match actual_hit {
+                Some(_) if lazy_transparent => return None,
                 Some(actual) => {
                     if !(0..4).all(|k| (actual[k] - eval.press_hit_rect_pt[k]).abs() <= 1e-2) {
                         return None;

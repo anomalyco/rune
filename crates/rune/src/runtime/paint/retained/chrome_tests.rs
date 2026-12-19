@@ -134,10 +134,19 @@ impl ScrollChromeDriver for TestDriver {
 }
 
 fn attach_test_bar(viewport: El, bar: Rc<TestNativeBar>) -> El {
-    let (_area, key, outer, viewport) = viewport.wrap_scroll_area(("chrome_tests", 1, 1));
-    let bar_vp = bar.clone();
+    attach_test_bar_with(viewport, bar.clone(), Rc::new(TestDriver(bar)), ("chrome_tests", 1, 1), None)
+}
+
+fn attach_test_bar_with(
+    viewport: El,
+    bar: Rc<TestNativeBar>,
+    driver: Rc<dyn ScrollChromeDriver>,
+    site: (&'static str, u32, u32),
+    track_fill: Option<Color>,
+) -> El {
+    let (_area, key, outer, viewport) = viewport.wrap_scroll_area(site);
     let viewport = viewport.bind_path(move |_, patch| {
-        patch.native_scroll_chrome(Rc::new(TestDriver(bar_vp.clone())));
+        patch.native_scroll_chrome(driver.clone());
     });
     outer
         .bind_path(move |area_path, patch| {
@@ -174,7 +183,7 @@ fn attach_test_bar(viewport: El, bar: Rc<TestNativeBar>) -> El {
                     }
                 })
                 .child(slot);
-            patch.child(track);
+            patch.child(match track_fill { Some(c) => track.fill(c), None => track });
         })
         .child(viewport)
 }
@@ -549,7 +558,22 @@ fn uncertifiable_scroll_chrome_routes_directly_to_passthrough_without_retry() {
 
 #[test]
 fn uncertified_scroll_chrome_memoizes_fallback_with_zero_repeated_retries() {
-    fn extra_quad_bar_view(bar: &Rc<TestNativeBar>, _: &mut Cx<Rc<TestNativeBar>>) -> El {
+    struct SkewedThumbDriver(Rc<TestNativeBar>);
+    impl ScrollChromeDriver for SkewedThumbDriver {
+        fn on_normal_scroll(&self, at: ScrollPos, scrolled: bool, instant: bool, now: f64) {
+            TestDriver(self.0.clone()).on_normal_scroll(at, scrolled, instant, now);
+        }
+        fn snapshot_vertical_native(&self, now: f64) -> Option<VerticalNativeBarSnapshot> {
+            let mut snap = TestDriver(self.0.clone()).snapshot_vertical_native(now)?;
+            // Shift `edge_gap` by 1 pt so open precheck passes and close byte-parity fails.
+            snap.spec.edge_gap = 3.0;
+            Some(snap)
+        }
+        fn commit_pose_scroll(&self, at: ScrollPos, slot: [f32; 4], thumb: [f32; 4], overlay: bool, now: f64) {
+            TestDriver(self.0.clone()).commit_pose_scroll(at, slot, thumb, overlay, now);
+        }
+    }
+    fn skewed_bar_view(bar: &Rc<TestNativeBar>, _: &mut Cx<Rc<TestNativeBar>>) -> El {
         let vp = col()
             .key("vp")
             .absolute(16.0, 20.0)
@@ -560,53 +584,35 @@ fn uncertified_scroll_chrome_memoizes_fallback_with_zero_repeated_retries() {
                 el().key(format!("r-{i}"))
                     .w_full()
                     .h(24.0)
+                    .fill(BOX_BG)
+                    .on_drag_any(|_: &mut Drag, tx: &mut Tx| tx.live_only())
                     .child(text(format!("Line {i:02}")).color(Color::WHITE))
             }))
             .retained_layer(RetainedLayerSpec::new(RetainedLayerId(11)).with_scroll(
                 ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0),
             ));
-        let (_area, key, outer, viewport) = vp.wrap_scroll_area(("chrome_tests", 99, 1));
-        let bar_vp = bar.clone();
-        let viewport = viewport.bind_path(move |_, patch| {
-            patch.native_scroll_chrome(Rc::new(TestDriver(bar_vp.clone())));
-        });
-        let bar_track = bar.clone();
-        let area = outer
-            .bind_path(move |area_path, patch| {
-                let target = crate::child_path(area_path, &key);
-                let slot = el()
-                    .key("thumb-slot")
-                    .absolute(0.0, 0.0)
-                    .live_rect(bar_track.slot.smooth(Spring::NONE))
-                    .child(
-                        el().key("thumb")
-                            .absolute(0.0, 0.0)
-                            .live_rect(bar_track.thumb.smooth(Spring::NONE))
-                            .radius(2.0)
-                            .live_fill(bar_track.fill.smooth(Spring::NONE)),
-                    );
-                // Extra painted sibling inside `"scroll-bar"` makes `track_inst_count == 2 != 1`,
-                // passing open precheck and failing close certification to exercise retry memoization.
-                let track = el()
-                    .key("scroll-bar")
-                    .absolute(0.0, 0.0)
-                    .live_rect(&bar_track.track)
-                    .fill(BOX_BG)
-                    .wheel_scrolls(target)
-                    .child(slot);
-                patch.child(track);
-            })
-            .child(viewport);
-        el().w_full().h_full().fill(BG).child(area)
+        let drv = Rc::new(SkewedThumbDriver(bar.clone()));
+        el().w_full().h_full().fill(BG).child(attach_test_bar_with(vp, bar.clone(), drv, ("chrome_tests", 99, 1), None))
     }
 
     let bar = TestNativeBar::new();
-    let mut rt = Runtime::new(bar, extra_quad_bar_view, (260.0, 190.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(bar, skewed_bar_view, (260.0, 190.0), Env::new(true, 1.0));
     let _ = rt.frame(0.0);
     assert!(
         rt.present_layer_content(RetainedLayerId(11)).is_none(),
-        "uncertified scroll chrome must fall back to passthrough"
+        "uncertified scroll chrome must splice back to fallback"
     );
+    assert_eq!(rt.core().paint.keep.or_init().stats.retained_retry_frames, 0, "stationary splice must avoid RetainedRetry");
+    let row_id = |k: &str| rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    let (r0, r5, r20) = (row_id("r-0"), row_id("r-5"), row_id("r-20"));
+    assert!(rt.core().hit.hits.iter().any(|&(id, _)| id == r0));
+    let r5_hit = rt.core().hit.hits.iter().find(|&&(id, _)| id == r5).map(|&(_, r)| r).expect("r-5 hit");
+    assert!(r5_hit[3] <= 160.0 + 1e-3, "straddling row hit must clip to viewport bottom: {r5_hit:?}");
+    assert!(!rt.core().hit.hits.iter().any(|&(id, _)| id == r20), "overscan row hit must be clipped out");
+    let spliced_rows: Vec<_> = rt.core().instances.iter()
+        .filter(|q| q.kind() == Some(rune_paint::Kind::Rect) && (q.rect[0] - 16.0).abs() < 0.5 && (q.rect[2] - 200.0).abs() < 0.5 && (q.rect[3] - 24.0).abs() < 0.5)
+        .collect();
+    assert!(spliced_rows.len() >= 6 && spliced_rows.iter().all(|q| q.clip[0] >= 16.0 && q.clip[1] >= 20.0 && q.clip[2] <= 216.0 && q.clip[3] <= 160.0));
     assert!(
         rt.core()
             .paint
@@ -851,4 +857,120 @@ fn glide_suppression_is_scoped_strictly_to_the_gesturing_scrollport() {
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(drv_a.last_suppress.get(), Some(true), "gesturing Pane A must suppress length glide");
     assert_eq!(drv_b.last_suppress.get(), Some(false), "unrelated Pane B must preserve idle growth glide");
+}
+
+#[test]
+fn stale_bar_pos_and_visible_track_rejected_in_precheck_without_retry() {
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(HarnessState { bar: bar.clone(), retained: true }, harness_view, (260.0, 190.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    assert!(rt.present_layer_content(RetainedLayerId(1)).is_some());
+    let vp_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).expect("vp");
+
+    // Stale `Bar::pos` `max_scroll[1]` mismatch blocks at open precheck with zero retry or memo.
+    let orig = bar.pos.get();
+    let key_before = rt.core().scroll_chrome_memo_key(vp_idx);
+    let mut stale = orig;
+    stale.max[1] += 200.0;
+    bar.pos.set(stale);
+    assert_eq!(rt.core().scroll_chrome_memo_key(vp_idx), key_before, "max_scroll[1] drift with unchanged visibility must not churn memo key");
+    assert!(rt.core().scroll_chrome_blocks_open(vp_idx), "stale max_scroll[1] must reject in precheck");
+    let retries0 = rt.core().paint.keep.or_init().stats.retained_retry_frames;
+    rt.core_mut().build();
+    assert!(rt.present_layer_content(RetainedLayerId(1)).is_none());
+    let bridge = rt.core().paint.present.as_deref().expect("bridge");
+    assert!(!bridge.retry_fallback_build && bridge.fallback_fresh_ids.is_empty());
+    assert_eq!(rt.core().paint.keep.or_init().stats.retained_retry_frames, retries0);
+    assert!(!rt.core().paint.keep.or_init().retained.close_ineligible.iter().flatten().any(|m| m.id == RetainedLayerId(1)));
+
+    // Stale viewport height also rejects before capture; restoring admits.
+    let mut bad_vp = orig;
+    bad_vp.viewport[1] += 40.0;
+    bar.pos.set(bad_vp);
+    assert!(rt.core().scroll_chrome_blocks_open(vp_idx));
+    bar.pos.set(orig);
+    assert!(!rt.core().scroll_chrome_blocks_open(vp_idx));
+    rt.core_mut().build();
+    assert!(rt.present_layer_content(RetainedLayerId(1)).is_some());
+
+    // Non-thumb visible fill inside `"scroll-bar"` also rejects in open precheck without retry/memo.
+    let fbar = TestNativeBar::new();
+    let mut frt = Runtime::new(fbar, |b, _| {
+        let vp = col().key("fvp").absolute(16.0, 20.0).size(200.0, 140.0).fill(BOX_BG)
+            .scroll(ScrollSpec { stick_bottom: false }).child(el().w_full().h(600.0))
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(12)).with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0)));
+        el().w_full().h_full().fill(BG).child(attach_test_bar_with(vp, b.clone(), Rc::new(TestDriver(b.clone())), ("chrome_tests", 12, 1), Some(BOX_BG)))
+    }, (260.0, 190.0), Env::new(true, 1.0));
+    let _ = frt.frame(0.0);
+    assert!(frt.present_layer_content(RetainedLayerId(12)).is_none());
+    assert_eq!(frt.core().paint.keep.or_init().stats.retained_retry_frames, 0);
+    assert!(!frt.core().paint.keep.or_init().retained.close_ineligible.iter().flatten().any(|m| m.id == RetainedLayerId(12)));
+}
+
+#[test]
+fn lazy_pose_arm_admits_hidden_and_pulsing_t0_overlay_scrollbar_with_zero_hit() {
+    struct OverlayDriver {
+        bar: Rc<TestNativeBar>,
+        visible: Rc<Cell<bool>>,
+    }
+    impl ScrollChromeDriver for OverlayDriver {
+        fn on_normal_scroll(&self, at: ScrollPos, _scrolled: bool, _instant: bool, _now: f64) {
+            self.bar.sync_rects(at);
+        }
+        fn snapshot_vertical_native(&self, now: f64) -> Option<VerticalNativeBarSnapshot> {
+            let mut snap = TestDriver(self.bar.clone()).snapshot_vertical_native(now)?;
+            snap.overlay = true;
+            snap.visible = self.visible.get();
+            Some(snap)
+        }
+        fn commit_pose_scroll(&self, at: ScrollPos, slot: [f32; 4], thumb: [f32; 4], overlay: bool, now: f64) {
+            TestDriver(self.bar.clone()).commit_pose_scroll(at, slot, thumb, overlay, now);
+        }
+    }
+    #[derive(Clone)]
+    struct OverlayState { bar: Rc<TestNativeBar>, visible: Rc<Cell<bool>> }
+    fn overlay_view(s: &OverlayState, _: &mut Cx<OverlayState>) -> El {
+        let vp = col().key("ov-vp").absolute(16.0, 20.0).size(200.0, 140.0).fill(BOX_BG)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24usize).map(|i| el().key(format!("ov-r-{i}")).w_full().h(24.0).child(text(format!("Row {i}")).color(Color::WHITE))))
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(31)).with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0)));
+        let drv = Rc::new(OverlayDriver { bar: s.bar.clone(), visible: s.visible.clone() });
+        el().w_full().h_full().fill(BG).child(attach_test_bar_with(vp, s.bar.clone(), drv, ("chrome_tests", 31, 1), None))
+    }
+
+    let bar = TestNativeBar::new();
+    bar.opacity.snap(0.0);
+    let visible = Rc::new(Cell::new(false));
+    let mut rt = Runtime::new(
+        OverlayState { bar: bar.clone(), visible: visible.clone() },
+        overlay_view,
+        (260.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let vp_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("ov-vp")).unwrap();
+    let track_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll-bar")).unwrap().id;
+    assert_eq!(rt.present_arm_pose_headless([260, 190]), Err(PoseRejectReason::UnsupportedSubtree));
+    assert!(rt.present_layer_content(RetainedLayerId(31)).is_none());
+
+    // Frame 1 lazy arm for `Phase::Hidden` (visible = false, opacity = 0) and `t = 0` `Phase::Pulsing`.
+    for is_pulsing in [false, true] {
+        visible.set(is_pulsing);
+        if is_pulsing {
+            rt.core_mut().paint.present.as_deref_mut().unwrap().clear_lazy_pose_arm();
+            rt.core_mut().scene.animate(track_id, rune_motion::prop::OPACITY, 1.0, Anim::new(rune_motion::Curve::linear(0.2)));
+            assert!(rt.core().scroll_chrome_blocks_open(vp_idx), "t=0 pulsing without lazy arm must stay blocked");
+        }
+        rt.core_mut().paint.present.as_deref_mut().unwrap().request_lazy_pose_arm();
+        let retries0 = rt.core().paint.keep.or_init().stats.retained_retry_frames;
+        rt.core_mut().build();
+        assert_eq!(rt.core().paint.keep.or_init().stats.retained_retry_frames, retries0);
+        let plan = rt.present_arm_pose_headless([260, 190]).expect("lazy arm accepts hidden/t=0 overlay");
+        assert_eq!(plan.chrome_count, 1);
+        assert_eq!(plan.chrome[0].instance.kind(), Some(rune_paint::Kind::Rect));
+        assert_eq!(plan.chrome[0].instance.fill, [0.0; 4]);
+        assert_eq!(plan.chrome[0].instance.params[3], 0.0);
+        assert!(!rt.core().hit.hits.iter().any(|&(id, _)| id == track_id));
+        assert!(!rt.core().armed_chrome_hit_target_missing());
+    }
 }

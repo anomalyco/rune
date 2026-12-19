@@ -38,7 +38,7 @@ const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)] pub struct CloseIneligibleMemo {
     #[doc(hidden)] pub id: RetainedLayerId,
-    #[doc(hidden)] pub commit_gen: u64,
+    #[doc(hidden)] pub viewport_bits: [u32; 2],
     #[doc(hidden)] pub nodes_gen: u64,
     #[doc(hidden)] pub scroll_offset: [f32; 2],
     #[doc(hidden)] pub half_span: [f32; 2],

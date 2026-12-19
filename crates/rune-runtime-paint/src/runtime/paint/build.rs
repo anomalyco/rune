@@ -171,6 +171,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             };
             let fallback_baked = self.tree.has_retained_layer.then(|| self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)).flatten();
             if fallback_baked.is_none()
+                && !(self.tree.has_retained_layer && self.is_lazy_chrome_arm_node(i))
                 && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
                     .or_else(|| self.try_skip_offscreen_subtree(i, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, vp, s, tree_order))
             {
@@ -727,6 +728,12 @@ impl PaintBuildCoreExt for RuntimeCore {
                     video_clock, sel_ranges: &sel_ranges, mark_ranges: &mark_ranges, video_signature: &mut video_signature, glyph_count: &mut glyph_count,
                 })
             } else {
+                if self.tree.has_retained_layer && !self.paint.is_masked_snapshot_pass()
+                    && !skip_paint && paint_visible && !in_cache && node_turn.is_none()
+                    && !isolate && !raised && layers.is_empty() && w > 0.0 && h > 0.0
+                {
+                    self.maybe_emit_lazy_chrome_thumb_cold(i, r, w, h, radii, clip, fade, rounded.is_some(), blur, sc);
+                }
                 (None, None, [0.0; 4])
             };
             self.finish_node_paint(finish::NodeFinish {

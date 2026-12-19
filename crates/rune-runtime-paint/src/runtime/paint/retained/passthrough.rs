@@ -88,16 +88,11 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         else {
             return false;
         };
-        let Some((snap, _)) = self.precheck_scroll_chrome_open(vp_idx, driver.as_ref()) else {
+        let Some((snap, pre)) = self.precheck_scroll_chrome_open(vp_idx, driver.as_ref()) else {
             return true;
         };
-        if !snap.visible {
-            let sp = &snap.spec;
-            let len = sp.viewport_size[1] - sp.top_offset - 2.0 * sp.inset;
-            let shows = sp.max_scroll[1].max(0.0) > 0.5 && len >= sp.min_thumb;
-            if shows {
-                return true;
-            }
+        if !snap.visible && !pre.lazy_transparent && super::chrome::fade::chrome_spec_shows(&snap.spec) {
+            return true;
         }
         false
     }
@@ -126,7 +121,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     }
 
     /// Returns the cached close-time fallback `(traits, reason)` if `id` previously fell back at
-    /// close for a structural/inner-layer reason on the exact current `(commit_gen, nodes_gen)`
+    /// close for a structural/inner-layer reason on the exact current `(nodes_gen, viewport_bits)`
     /// and `baked_offset` remains within the memoized viewport span (automatically expiring once
     /// the user scrolls a full viewport past an offending row so `PoseOnly` can re-admit).
     #[inline]
@@ -136,7 +131,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         baked_offset: Vec2,
         node_index: usize,
     ) -> Option<(LayerTraits, FallbackReason)> {
-        let commit_gen = self.commit.commit_gen();
+        let viewport_bits = [self.viewport.0.to_bits(), self.viewport.1.to_bits()];
         let nodes_gen = self.tree.nodes_gen();
         let hit = self
             .paint
@@ -147,7 +142,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             .flatten()
             .find(|m| {
                 m.id == id
-                    && m.commit_gen == commit_gen
+                    && m.viewport_bits == viewport_bits
                     && m.nodes_gen == nodes_gen
                     && (baked_offset.x - m.scroll_offset[0]).abs() < m.half_span[0]
                     && (baked_offset.y - m.scroll_offset[1]).abs() < m.half_span[1]
@@ -168,7 +163,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     }
 
     /// Memoizes a close-time structural/inner-layer fallback for `id` bounded to
-    /// `(commit_gen, nodes_gen)` and `(scroll_offset, half_span)` so subsequent frames in the
+    /// `(nodes_gen, viewport_bits)` and `(scroll_offset, half_span)` so subsequent frames in the
     /// same viewport span route directly to open-time zero-overscan pass-through
     /// (`BASE_CAPTURE_SLOT = 0`), while scrolling a full viewport away re-probes `PoseOnly`.
     fn record_close_ineligible_memo(
@@ -179,11 +174,11 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         traits: LayerTraits,
         reason: FallbackReason,
     ) {
-        let commit_gen = self.commit.commit_gen();
+        let viewport_bits = [self.viewport.0.to_bits(), self.viewport.1.to_bits()];
         let nodes_gen = self.tree.nodes_gen();
         let entry = Some(CloseIneligibleMemo {
             id,
-            commit_gen,
+            viewport_bits,
             nodes_gen,
             scroll_offset,
             half_span,
@@ -195,9 +190,9 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             *slot = entry;
             return;
         }
-        if let Some(slot) = slots
-            .iter_mut()
-            .find(|s| s.is_none_or(|e| e.commit_gen != commit_gen || e.nodes_gen != nodes_gen))
+        if let Some(slot) = slots.iter_mut().find(|s| {
+            s.is_none_or(|e| e.viewport_bits != viewport_bits || e.nodes_gen != nodes_gen)
+        })
         {
             *slot = entry;
             return;
@@ -824,5 +819,6 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     #[doc(hidden)] pub auto_pose_set_tree_flag: bool,
     #[doc(hidden)] pub auto_pose_commit_gen: u64,
     #[doc(hidden)] pub auto_pose_nodes_gen: u64,
+    #[doc(hidden)] pub lazy_arm_chrome: Option<(u32, u32, u32)>,
     chrome_memo_keys: [Option<(RetainedLayerId, u64)>; 4],
 }

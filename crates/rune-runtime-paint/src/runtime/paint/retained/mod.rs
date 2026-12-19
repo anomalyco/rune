@@ -99,6 +99,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
         if !PresentBridge::ENABLED {
             return;
         }
+        self.clear_lazy_chrome_arm_slot();
         self.paint.keep.or_insert().retained.clear_drawn_rects();
         self.record_retained_upload_prefix_baseline();
         self.sync_auto_pose_scrollport_for_paint();
@@ -576,6 +577,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
         if !instances.is_empty() {
             bridge.drained_z_slots.push(inst_start);
         }
+        let arm_lazy_chrome = cap.fixed_viewport_box && cap.spec.scroll.is_some();
+        let cap_node_index = cap.node_index;
         let layer_id = cap.spec.id;
         bridge.frame_captures.push(CapturedLayer::Eligible {
             spec: Box::new(cap.spec),
@@ -609,6 +612,9 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 content_hash,
             }),
         });
+        if arm_lazy_chrome {
+            self.arm_lazy_chrome_thumb_slot(cap_node_index);
+        }
     }
 }
 
