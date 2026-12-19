@@ -25,6 +25,8 @@ pub enum FaceKind {
 
 /// Rest ppem up to which CJK faces draw their TrueType-hinted outlines.
 const CJK_HINT_MAX: f32 = 24.0;
+/// 100% DPI (11-16 ppem) keeps `Mono` for #9281; 125%/150% HiDPI (16.5-24 ppem) uses ClearType `SmoothLcd` vertical hinting because `msyh.ttc` drops into 1-bit bi-level GDI `DELTAP` / 1 px stem mode without `GETINFO` ClearType flags.
+const CJK_MONO_HINT_MAX: f32 = 16.0;
 /// The text weight of hinted CJK: half CoreText's dilation. Hinted strokes sit on whole pixels,
 /// and a full dilation spills each one into the next pixel, which greys dense ideographs.
 const CJK_WEIGHT: f64 = 0.5;
@@ -113,9 +115,9 @@ impl RasterState {
     }
 
     /// `glyph`'s outline record at `ppem`, building it the first time. A CJK face at small sizes
-    /// takes its TrueType-hinted outline (`SmoothLcd` in subpixel modes, `Mono` in grayscale modes
-    /// so vertical stems snap alongside horizontal bars): dense ideographs blur without it. A mode
-    /// that autohints takes the light-autohinted outline at `ppem` for every face.
+    /// takes its TrueType-hinted outline (`SmoothLcd` in subpixel modes or above
+    /// `CJK_MONO_HINT_MAX`, `Mono` at smaller grayscale sizes): dense ideographs blur without it.
+    /// A mode that autohints takes the light-autohinted outline at `ppem` for every face.
     fn find_outline(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
@@ -874,10 +876,8 @@ fn rebuild_outline_for_face(
 }
 
 /// Selects the outline hinting policy for a non-colour face under `smoothing` at `ppem`.
-///
-/// Small CJK faces (`ppem <= CJK_HINT_MAX`) use TrueType bytecode hinting: `SmoothLcd`
-/// ([`outline::Hinting::TrueType`]) when horizontal subpixels are available, and full X+Y
-/// [`outline::Hinting::Mono`] in grayscale modes so vertical stems snap alongside horizontal bars.
+/// Small CJK faces (`ppem <= CJK_HINT_MAX`) use `SmoothLcd` ([`outline::Hinting::TrueType`]) in
+/// LCD modes or above `CJK_MONO_HINT_MAX`, and full X+Y [`outline::Hinting::Mono`] otherwise.
 fn outline_hinting(
     smoothing: FontSmoothing,
     kind: FaceKind,
@@ -888,7 +888,7 @@ fn outline_hinting(
     if look == Some(coretext_match::OutlineHint::Auto) {
         outline::Hinting::Auto(ppem)
     } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
-        if smoothing.lcd() {
+        if smoothing.lcd() || ppem > CJK_MONO_HINT_MAX {
             outline::Hinting::TrueType(ppem)
         } else {
             outline::Hinting::Mono(ppem)
