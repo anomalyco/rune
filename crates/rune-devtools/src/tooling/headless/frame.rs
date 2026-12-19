@@ -231,6 +231,16 @@ impl HeadlessGpu {
             (wp, hp),
         ))
     }
+
+    /// Publishes this GPU adapter's renderer kind, settled [`crate::RenderTier`], and adapter
+    /// identity to `rt` so `Cx::render_tier`, `Cx::gpu_adapter_info`, and `BlurPolicy::Auto`
+    /// classify software-GPU and GL adapters consistently with windowed hosts.
+    #[doc(hidden)] pub fn publish_runtime_adapter(&self, rt: &mut RuntimeCore) {
+        let info = self.gpu.adapter.get_info();
+        rt.set_renderer_kind(crate::RendererKind::Gpu);
+        rt.set_render_tier(Some(crate::render::render_tier_for_adapter(&info)));
+        rt.set_gpu_adapter_info(Some(Arc::new(info)));
+    }
 }
 
 #[doc(hidden)] pub struct PreparedGpuFrame {
@@ -344,7 +354,7 @@ impl HeadlessLoop<'_> {
         self.wp = wp;
         self.hp = hp;
         let rt = app.rt_mut();
-        rt.set_renderer_kind(crate::RendererKind::Gpu);
+        g.publish_runtime_adapter(rt);
         rt.set_srgb_blend(srgb_blend);
         g.renderer.attach_text(&mut rt.text.atlas);
         self.init_ms += t0.elapsed().as_secs_f64() * 1000.0;

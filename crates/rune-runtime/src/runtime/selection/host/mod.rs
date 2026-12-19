@@ -558,10 +558,7 @@ impl RuntimeCore {
             (Some(virtual_selection::EndRef::Mounted(i0)), Some(virtual_selection::EndRef::Mounted(i1))) => {
                 std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent())
                     .take_while(|&p| p != list_node)
-                    .any(|p| {
-                        self.tree.nodes[p].handlers.selection_copy.is_some()
-                            && self.tree.is_descendant(i1, p)
-                    })
+                    .any(|p| self.tree.has_selection_copy_hook(p) && self.tree.is_descendant(i1, p))
             }
             _ => false,
         };

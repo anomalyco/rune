@@ -454,6 +454,9 @@ impl<S: 'static> App<S> {
         if !scene_setup.is_empty() {
             self.runtime.scene_setup = Some(scene_setup);
         }
+        if let Some(policy) = self.window_options.blur_policy_override() {
+            self.runtime.blur_policy = policy;
+        }
         Ok((self.spec, state, self.shared, self.runtime))
     }
 }
@@ -466,10 +469,12 @@ fn web_try_run<S: 'static>(app: App<S>) -> Result<(), String> {
 #[cfg(target_os = "android")]
 fn android_try_run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     let inspect = app.inspect_socket.take();
+    let render_policy = crate::platform::target_hooks::AndroidRenderPolicy::from_app(&app);
     let key = app.primary_window_key().to_owned();
     crate::platform::target_hooks::android_run_windows(
         Box::new(move |_| vec![crate::WindowSpec::from_app(key, app).into()]),
         inspect,
+        Some(render_policy),
     )
 }
 

@@ -46,9 +46,10 @@ use crate::runtime::semantic::SemanticView;
 ) -> A11yWalkOutcome {
     let nodes = view.nodes();
     let n_nodes = nodes.len();
-    let (scale_bits, web_focus, modal_active) = (
+    let (scale_bits, web_focus, expand_static, modal_active) = (
         view.scale().to_bits(),
         view.web_focus(),
+        view.a11y_expand_static_text_runs(),
         modal_mask.is_some(),
     );
     let (has_sticky, has_virtuals, has_exiting, nodes_gen) = (
@@ -61,7 +62,8 @@ use crate::runtime::semantic::SemanticView;
     let can_use_prev = !full
         && !cache.prev.nodes.is_empty()
         && cache.scale_bits == scale_bits
-        && cache.web_focus == web_focus;
+        && cache.web_focus == web_focus
+        && cache.prev.expand_static_text_runs == expand_static;
     let commits = view.commits();
     let live_text_gen = view.live_text_gen();
     let tree_changed = commits != cache.prev_commits || nodes_gen != cache.prev_nodes_gen;
@@ -651,6 +653,7 @@ use crate::runtime::semantic::SemanticView;
     let same_commits = can_use_prev && commits == cache.prev_commits;
     let modal_changed = !can_use_prev || modal_active != cache.prev_modal_active;
     std::mem::swap(&mut cache.prev, &mut cache.next);
+    cache.prev.expand_static_text_runs = expand_static;
     cache.focus = proxy_focus.unwrap_or(focus).0;
     cache.proxy_focus = proxy_focus;
     cache.scale_bits = scale_bits;

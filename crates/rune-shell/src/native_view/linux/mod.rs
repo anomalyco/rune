@@ -62,6 +62,7 @@
 
 #[doc(hidden)] pub mod events;
 #[doc(hidden)] pub mod plan;
+#[doc(hidden)] pub mod rounded_clip;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub mod backend;

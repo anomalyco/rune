@@ -27,13 +27,31 @@ fn last_line_is_rtl(layout: &BrokenParagraph, line: &crate::text::LineView<'_>, 
     saw_run && all_rtl
 }
 
+struct LastLineMetrics {
+    text_h: f32,
+    top: f32,
+    bottom: f32,
+    width: f32,
+    rtl: bool,
+    measured: bool,
+}
+
+fn line_end_px(m: crate::text::LineMetrics) -> f32 {
+    let ink_w = (m.advance - m.hanging_advance).max(0.0);
+    if ink_w > 0.0 {
+        (m.inline_min_coord + m.indent + ink_w).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 fn engine_last_line_metrics(
     layout: &BrokenParagraph,
     spec: &TextSpec,
     node_flow: Flow,
     content: Option<&str>,
     scale: f32,
-) -> (f32, f32, f32, f32, bool) {
+) -> LastLineMetrics {
     let text_h = clamped_height(layout, spec, scale) / scale;
     let shown_lines = if spec.max_lines > 0 {
         layout.len().min(spec.max_lines as usize)
@@ -41,23 +59,77 @@ fn engine_last_line_metrics(
         layout.len()
     };
     let last_line = shown_lines.checked_sub(1).and_then(|idx| layout.get(idx));
-    let (last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match last_line {
+    match last_line {
         Some(line) => {
             let m = line.metrics();
             let top = m.block_min_coord / scale;
-            let bot = m.block_max_coord / scale;
-            let ink_w = (m.advance - m.hanging_advance).max(0.0);
-            let end_px = if ink_w > 0.0 {
-                (m.inline_min_coord + m.indent + ink_w).max(0.0)
-            } else {
-                0.0
-            };
+            let bottom = m.block_max_coord / scale;
+            let width = line_end_px(m) / scale;
             let rtl = last_line_is_rtl(layout, &line, content) || node_flow == Flow::Rtl;
-            (top, bot, end_px / scale, rtl)
+            LastLineMetrics { text_h, top, bottom, width, rtl, measured: true }
         }
-        None => (0.0, text_h, 0.0, layout.is_rtl() || node_flow == Flow::Rtl),
+        None => LastLineMetrics {
+            text_h,
+            top: 0.0,
+            bottom: text_h,
+            width: 0.0,
+            rtl: layout.is_rtl() || node_flow == Flow::Rtl,
+            measured: true,
+        },
+    }
+}
+
+fn paragraphs_last_line_metrics(
+    pl: &crate::text::ParagraphLayout,
+    spec: &TextSpec,
+    node_flow: Flow,
+    content: Option<&str>,
+    scale: f32,
+) -> LastLineMetrics {
+    let text_h = text_layout::text_height(spec, TextFlow::Paragraphs(pl), scale) / scale;
+    let Some(last_idx) = pl.paragraphs.len().checked_sub(1) else {
+        return LastLineMetrics {
+            text_h,
+            top: 0.0,
+            bottom: text_h,
+            width: 0.0,
+            rtl: node_flow == Flow::Rtl,
+            measured: true,
+        };
     };
-    (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl)
+    let piece = pl.piece_of(last_idx);
+    let p_top = piece.y / scale;
+    let p_bot = (piece.y + piece.height) / scale;
+    let base_rtl = piece.flow == Flow::Rtl || node_flow == Flow::Rtl;
+    if piece.is_blank() {
+        return LastLineMetrics { text_h, top: p_top, bottom: p_bot, width: 0.0, rtl: base_rtl, measured: true };
+    }
+    if !piece.shaped {
+        return LastLineMetrics { text_h, top: p_top, bottom: p_bot, width: 0.0, rtl: base_rtl, measured: false };
+    }
+    let range = piece.line_range();
+    let last_line = range
+        .end
+        .checked_sub(1)
+        .filter(|&idx| idx >= range.start)
+        .and_then(|idx| piece.layout.get(idx));
+    match last_line {
+        Some(line) => {
+            let m = line.metrics();
+            let top = (piece.y + m.block_min_coord) / scale;
+            let bottom = (piece.y + m.block_max_coord) / scale;
+            let end_px = line_end_px(m);
+            let width = if end_px > 0.0 { (piece.x + end_px).max(0.0) / scale } else { 0.0 };
+            let lr = line.text_range();
+            let rtl = base_rtl
+                || content
+                    .and_then(|text| text.get(piece.content(lr.start)..piece.content(lr.end)))
+                    .is_some_and(|slice| crate::Direction::of(slice) == Some(crate::Direction::Rtl))
+                || last_line_is_rtl(piece.layout, &line, None);
+            LastLineMetrics { text_h, top, bottom, width, rtl, measured: true }
+        }
+        None => LastLineMetrics { text_h, top: p_top, bottom: p_bot, width: 0.0, rtl: base_rtl, measured: true },
+    }
 }
 
 fn custom_last_line_metrics(
@@ -66,7 +138,7 @@ fn custom_last_line_metrics(
     node_flow: Flow,
     content: Option<&str>,
     scale: f32,
-) -> (f32, f32, f32, f32, bool) {
+) -> LastLineMetrics {
     let text_h = custom.clamped_height(
         spec.max_lines as usize,
         spec.style,
@@ -80,21 +152,20 @@ fn custom_last_line_metrics(
         custom.measured.lines.len()
     };
     let last_line = shown_lines.checked_sub(1).and_then(|idx| custom.measured.lines.get(idx));
-    let (last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match last_line {
+    match last_line {
         Some(line) => {
             let top = if line.top.is_finite() { line.top } else { 0.0 };
             let h = if line.height.is_finite() { line.height.max(0.0) } else { 0.0 };
-            let bot = top + h;
-            let ink_w = if line.advance.is_finite() { line.advance.max(0.0) } else { 0.0 };
+            let bottom = top + h;
+            let width = if line.advance.is_finite() { line.advance.max(0.0) } else { 0.0 };
             let rtl = node_flow == Flow::Rtl
                 || content
                     .and_then(|text| text.get(line.bytes.clone()))
                     .is_some_and(|slice| crate::Direction::of(slice) == Some(crate::Direction::Rtl));
-            (top, bot, ink_w, rtl)
+            LastLineMetrics { text_h, top, bottom, width, rtl, measured: true }
         }
-        None => (0.0, text_h, 0.0, node_flow == Flow::Rtl),
-    };
-    (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl)
+        None => LastLineMetrics { text_h, top: 0.0, bottom: text_h, width: 0.0, rtl: node_flow == Flow::Rtl, measured: true },
+    }
 }
 
 /// Computes whether a trailing child of size `(child_w, child_h)` fits on the last visible line
@@ -112,19 +183,23 @@ fn custom_last_line_metrics(
     container_w: Option<f32>,
     scale: f32,
 ) -> TrailingPlacement {
-    let (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match flow {
+    let LastLineMetrics {
+        text_h,
+        top: last_line_top,
+        bottom: last_line_bottom,
+        width: last_line_w,
+        rtl: last_line_rtl,
+        measured,
+    } = match flow {
         TextFlow::Single(layout) => engine_last_line_metrics(layout, spec, node_flow, content, scale),
         TextFlow::Columns(cols) => engine_last_line_metrics(&cols.layout, spec, node_flow, content, scale),
         TextFlow::Custom(custom) => custom_last_line_metrics(custom, spec, node_flow, content, scale),
-        TextFlow::Paragraphs(_) => {
-            let text_h = text_layout::text_height(spec, flow, scale) / scale;
-            (text_h, 0.0, text_h, 0.0, flow.flow() == Flow::Rtl || node_flow == Flow::Rtl)
-        }
+        TextFlow::Paragraphs(pl) => paragraphs_last_line_metrics(pl, spec, node_flow, content, scale),
     };
 
     let slack = text_layout::FIT_SLACK / scale + 1e-3;
     let need_for_start = if last_line_w > 0.0 { last_line_w + gap + child_w } else { child_w };
-    let on_last_line = if last_line_rtl || spec.align == crate::el::Align::End {
+    let on_last_line = if !measured || last_line_rtl || spec.align == crate::el::Align::End {
         false
     } else {
         match container_w {

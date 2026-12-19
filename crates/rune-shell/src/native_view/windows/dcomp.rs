@@ -1,13 +1,17 @@
 //! DirectComposition under-visual hosting for Windows [`El::native_view_under`](crate::El::native_view_under).
 //!
 //! Each visible [`NativeViewPlacement::Under`](super::super::NativeViewPlacement::Under) slot
-//! owns a lightweight four-object DirectComposition subtree on the window's active
+//! owns a lightweight DirectComposition subtree on the window's active
 //! [`Handover`](crate::platform::win32::dcomp_handover::Handover) device:
 //! - `clip_visual` (attached to `Handover`'s root strictly beneath the UI swap-chain visual),
 //!   positioned at `clip_origin` with rectangular `outer_clip` (`[0, 0, clip_w, clip_h]`),
 //!   `DCOMPOSITION_BORDER_MODE_SOFT`, and an optional lazy `IDCompositionEffectGroup` when
 //!   `opacity < 0.999`;
-//! - `container_visual` (child of `clip_visual`), positioned at `inner_offset = rect.xy - clip.xy`
+//! - `round_visual` (child of `clip_visual` at offset `(0, 0)`), holding a lazy rounded
+//!   `IDCompositionRectangleClip` (`round_clip`) when an enclosing rounded ancestor clip cuts into
+//!   the slot's corners (intersecting cleanly with both `outer_clip` and `inner_clip` without
+//!   reparenting `container_visual`);
+//! - `container_visual` (child of `round_visual`), positioned at `inner_offset = rect.xy - clip.xy`
 //!   with rounded `inner_clip` (`[0, 0, inner_w, inner_h]`, clamped `radius`) and
 //!   `DCOMPOSITION_BORDER_MODE_SOFT`, exposed to embedders via
 //!   [`NativeView::dcomp_visual`](super::super::NativeView::dcomp_visual).
@@ -48,6 +52,8 @@ struct UnderSlot {
     bound_gen: u64,
     clip_visual: IDCompositionVisual,
     outer_clip: IDCompositionRectangleClip,
+    round_visual: IDCompositionVisual,
+    round_clip: Option<IDCompositionRectangleClip>,
     container_visual: IDCompositionVisual,
     inner_clip: IDCompositionRectangleClip,
     effect: Option<IDCompositionEffectGroup>,
@@ -87,8 +93,10 @@ impl UnderVisualHost {
                 h.remove(&slot.clip_visual);
                 removed_any = true;
             }
-            // SAFETY: COM call on our own `clip_visual` before dropping it.
+            // SAFETY: COM calls on our own visuals before dropping them; `DxWrapper` releases
+            // every attached clip/visual COM reference on drop.
             unsafe {
+                slot.round_visual.RemoveAllVisuals().ok();
                 slot.clip_visual.RemoveAllVisuals().ok();
             }
             if let Some(inner) = slot.weak.upgrade() {
@@ -255,8 +263,10 @@ impl UnderVisualHost {
                     self.shown_order.retain(|id| *id != dead.id);
                     removed = true;
                 }
-                // SAFETY: COM call on our own `clip_visual` before dropping it.
+                // SAFETY: COM calls on our own visuals before dropping them; `DxWrapper` releases
+                // every attached clip/visual COM reference on drop.
                 unsafe {
+                    dead.round_visual.RemoveAllVisuals().ok();
                     dead.clip_visual.RemoveAllVisuals().ok();
                 }
             } else {
@@ -311,19 +321,24 @@ fn create_slot(
     unsafe {
         let clip_visual = device.CreateVisual()?;
         let outer_clip = device.CreateRectangleClip()?;
+        let round_visual = device.CreateVisual()?;
         let container_visual = device.CreateVisual()?;
         let inner_clip = device.CreateRectangleClip()?;
         clip_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
+        round_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
         container_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
         clip_visual.SetClip(&outer_clip)?;
         container_visual.SetClip(&inner_clip)?;
-        clip_visual.AddVisual(&container_visual, true, None)?;
+        round_visual.AddVisual(&container_visual, true, None)?;
+        clip_visual.AddVisual(&round_visual, true, None)?;
         Ok(UnderSlot {
             id,
             weak,
             bound_gen: next_dcomp_gen(),
             clip_visual,
             outer_clip,
+            round_visual,
+            round_clip: None,
             container_visual,
             inner_clip,
             effect: None,
@@ -347,6 +362,32 @@ fn apply_slot_state(
         slot.outer_clip.SetTop2(0.0)?;
         slot.outer_clip.SetRight2(state.clip_size[0])?;
         slot.outer_clip.SetBottom2(state.clip_size[1])?;
+
+        if let Some(rc) = state.rounded_clip {
+            if slot.round_clip.is_none() {
+                let created = device.CreateRectangleClip()?;
+                slot.round_visual.SetClip(&created)?;
+                slot.round_clip = Some(created);
+            }
+            if let Some(clip) = slot.round_clip.as_ref() {
+                let [tl, tr, br, bl] = rc.radii;
+                clip.SetLeft2(rc.left)?;
+                clip.SetTop2(rc.top)?;
+                clip.SetRight2(rc.right)?;
+                clip.SetBottom2(rc.bottom)?;
+                clip.SetTopLeftRadiusX2(tl)?;
+                clip.SetTopLeftRadiusY2(tl)?;
+                clip.SetTopRightRadiusX2(tr)?;
+                clip.SetTopRightRadiusY2(tr)?;
+                clip.SetBottomRightRadiusX2(br)?;
+                clip.SetBottomRightRadiusY2(br)?;
+                clip.SetBottomLeftRadiusX2(bl)?;
+                clip.SetBottomLeftRadiusY2(bl)?;
+            }
+        } else if slot.round_clip.is_some() {
+            slot.round_visual.SetClip(None::<&IDCompositionRectangleClip>)?;
+            slot.round_clip = None;
+        }
 
         slot.container_visual.SetOffsetX2(state.inner_offset[0])?;
         slot.container_visual.SetOffsetY2(state.inner_offset[1])?;

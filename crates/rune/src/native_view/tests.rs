@@ -680,3 +680,151 @@ fn presented_detects_native_view_changes_without_retaining_slot() {
     assert_eq!(weak.strong_count(), 0, "Presented must not keep a dropped NativeView alive");
     assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
 }
+
+#[test]
+fn rounded_ancestor_clip_propagates_scales_nests_insets_and_clears() {
+    use super::cutout::{ClipCutout, ClipMask};
+    use crate::NativeViewRoundedClip;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        None,
+        Zero,
+        ZeroCorners,
+        CardBottomFlush,
+        CardInsetClear,
+        CardWithBorder,
+        NestedInnerWins,
+        NestedInnerClearFallsThrough,
+    }
+
+    struct State {
+        slot: NativeView,
+        mode: Mode,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let content = match s.mode {
+            Mode::None => el().key("nv").absolute(10.0, 60.0).size(120.0, 60.0).native_view(&s.slot),
+            Mode::Zero => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).clip_rounded(0.0).child(
+                el().key("nv").absolute(0.0, 40.0).size(120.0, 60.0).native_view(&s.slot),
+            ),
+            Mode::ZeroCorners => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).clip_corners([0.0; 4]).child(
+                el().key("nv").absolute(0.0, 40.0).size(120.0, 60.0).native_view(&s.slot),
+            ),
+            Mode::CardBottomFlush => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).radius(12.0).clip_rounded(12.0).child(
+                el().key("nv").absolute(0.0, 40.0).size(120.0, 60.0).native_view(&s.slot),
+            ),
+            Mode::CardInsetClear => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).clip_rounded(12.0).child(
+                el().key("nv").absolute(20.0, 20.0).size(80.0, 60.0).native_view(&s.slot),
+            ),
+            Mode::CardWithBorder => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).border(2.0, Color::WHITE).clip_rounded(12.0).child(
+                el().key("nv").absolute(0.0, 0.0).size(120.0, 100.0).native_view(&s.slot),
+            ),
+            Mode::NestedInnerWins => el().key("outer").absolute(10.0, 20.0).size(120.0, 100.0).clip_rounded(24.0).child(
+                el().key("inner").absolute(0.0, 0.0).size(120.0, 100.0).clip_corners([4.0, 8.0, 12.0, 6.0]).child(
+                    el().key("nv").absolute(0.0, 40.0).size(120.0, 60.0).native_view(&s.slot),
+                ),
+            ),
+            Mode::NestedInnerClearFallsThrough => el().key("outer").absolute(10.0, 20.0).size(120.0, 100.0).clip_rounded(24.0).child(
+                el().key("inner").absolute(0.0, 0.0).size(120.0, 100.0).clip_corners([0.0, 0.0, 10.0, 10.0]).child(
+                    el().key("nv").absolute(0.0, 0.0).size(120.0, 30.0).native_view(&s.slot),
+                ),
+            ),
+        };
+        el().size(300.0, 200.0).instant_changes().child(content)
+    }
+
+    let mut rt = Runtime::new(State { slot: NativeView::new(), mode: Mode::None }, view, (300.0, 200.0), test_env(2.0));
+    let mut now = 0.0_f64;
+    let mut step = |rt: &mut Runtime<State>, mode: Mode| {
+        rt.update(|s, tx| {
+            s.mode = mode;
+            tx.instant();
+        });
+        rt.frame(now);
+        now += 0.016;
+        assert_eq!(rt.native_views().len(), 1);
+        rt.native_views()[0].clone()
+    };
+
+    assert_eq!(step(&mut rt, Mode::None).rounded_clip, None);
+    assert_eq!(step(&mut rt, Mode::Zero).rounded_clip, None);
+    assert_eq!(step(&mut rt, Mode::ZeroCorners).rounded_clip, None);
+
+    // Bottom-flush child inside 2x-scaled card at (10, 20, 120, 100), r = 12pt -> 24px.
+    let card = step(&mut rt, Mode::CardBottomFlush);
+    assert_eq!(card.rounded_clip, Some(NativeViewRoundedClip { rect: [20.0, 40.0, 240.0, 200.0], radii: [24.0; 4] }));
+    assert_eq!(card.rounded_clip_points(2.0), Some(([10.0, 20.0, 120.0, 100.0], [12.0; 4])));
+
+    // AppliedState translates into ClipView-local window points ([0, 0, 120, 60] -> card at y = -40).
+    let applied = AppliedState::from_draw(&card, 2.0);
+    assert_eq!(applied.rounded_clip, Some(ClipCutout { rect: [0.0, -40.0, 120.0, 100.0], radii: [12.0; 4] }));
+    let mask = ClipMask::new(applied.clip_frame[2], applied.clip_frame[3], Vec::new()).with_rounded_clip(applied.rounded_clip);
+    assert!(mask.occludes_point(1.0, 59.0), "bottom-left corner spandrel must pass through hit tests");
+    assert!(mask.occludes_point(119.0, 59.0), "bottom-right corner spandrel must pass through hit tests");
+    assert!(!mask.occludes_point(1.0, 1.0), "top-left corner is clear of card's top curve");
+    assert!(!mask.occludes_point(60.0, 30.0), "interior must remain interactive");
+    let shown = vec![applied];
+    assert!(shown_matches_draws(&shown, rt.native_views(), 2.0));
+
+    // Padded child clear of all four corner zones stays None.
+    assert_eq!(step(&mut rt, Mode::CardInsetClear).rounded_clip, None);
+
+    // 2pt border insets card rect by 2pt (4px) and reduces radii to 10pt (20px).
+    let bordered = step(&mut rt, Mode::CardWithBorder);
+    assert_eq!(bordered.rounded_clip, Some(NativeViewRoundedClip { rect: [24.0, 44.0, 232.0, 192.0], radii: [20.0; 4] }));
+
+    // Nested rounded clips: nearest touching ancestor wins; non-touching inner falls through.
+    let nested = step(&mut rt, Mode::NestedInnerWins);
+    assert_eq!(nested.rounded_clip, Some(NativeViewRoundedClip { rect: [20.0, 40.0, 240.0, 200.0], radii: [8.0, 16.0, 24.0, 12.0] }));
+    let through = step(&mut rt, Mode::NestedInnerClearFallsThrough);
+    assert_eq!(through.rounded_clip, Some(NativeViewRoundedClip { rect: [20.0, 40.0, 240.0, 200.0], radii: [48.0; 4] }));
+
+    // Removing the rounded clip clears back to None and invalidates `shown_matches_draws`.
+    let cleared = step(&mut rt, Mode::None);
+    assert_eq!(cleared.rounded_clip, None);
+    assert!(!shown_matches_draws(&shown, rt.native_views(), 2.0));
+    assert!(ClipMask::default().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn presented_detects_rounded_ancestor_clip_changes() {
+    use crate::window::Presented;
+
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        width: 200,
+        height: 120,
+        present_mode: rune_gpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
+        view_formats: Vec::new(),
+        color_space: Default::default(),
+    };
+    struct State {
+        slot: NativeView,
+        radius: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(200.0, 120.0).child(
+            el().key("card").absolute(0.0, 0.0).size(200.0, 120.0).clip_rounded(s.radius).child(
+                el().key("nv").absolute(0.0, 20.0).size(200.0, 100.0).native_view(&s.slot),
+            ),
+        )
+    }
+
+    let mut rt = Runtime::new(State { slot: NativeView::new(), radius: 12.0 }, view, (200.0, 120.0), test_env(1.0));
+    rt.frame(0.0);
+    let mut presented = None;
+    Presented::record(&mut presented, &rt, &cfg, false);
+    assert!(presented.as_ref().is_some_and(|p| p.unchanged(&rt, &cfg, false, None)));
+
+    rt.state.radius = 0.0;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(rt.native_views()[0].rounded_clip, None);
+    assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
+}

@@ -59,6 +59,14 @@ pub use host_bridge::*;
     core: &'a RuntimeCore,
 }
 
+impl<'a> SemanticView<'a> {
+    /// Whether non-editable static selectable text emits child `Role::TextRun` nodes.
+    #[inline(always)]
+    #[doc(hidden)] pub fn a11y_expand_static_text_runs(self) -> bool {
+        self.core.host.a11y_expand_static_text_runs
+    }
+}
+
 /// Narrow mutable boundary over [`RuntimeCore`] for accessibility lifecycle, tree-cache updates,
 /// announcement delivery, system-preference refreshes, and action queueing/execution.
 #[doc(hidden)] pub struct SemanticHost<'a> {

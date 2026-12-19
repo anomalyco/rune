@@ -5,6 +5,7 @@ use crate::el::{col, el};
 mod a11y_visual_traits;
 mod amend_text;
 mod app_ime;
+mod blur_policy;
 mod child_exit_motion;
 mod click_key;
 mod context_menu_key;

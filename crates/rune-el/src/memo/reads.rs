@@ -15,7 +15,7 @@ mod api;
 mod dep_scratch;
 
 #[doc(hidden)] pub use api::{
-    read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    read_a11y_active, read_anchor_placement, read_blur_allowed, read_caret, read_clock_generation, read_edr_headroom,
     read_external_generation,
     read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, record_keyboard_shift, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status,
@@ -88,7 +88,7 @@ pub use api::{
     /// A `Cx::system_chrome` read: its live shared cell and the preferences it returned.
     SystemChrome(Rc<Cell<crate::SystemChrome>>, crate::SystemChrome),
     /// A `Cx::shortcuts_inhibit_status` read: its live shared cell and the status it returned.
-    ShortcutsInhibitStatus(Rc<Cell<crate::ShortcutsInhibitStatus>>, crate::ShortcutsInhibitStatus),
+    ShortcutsInhibitStatus(Rc<Cell<crate::ShortcutsInhibitStatus>>, crate::ShortcutsInhibitStatus), BlurAllowed(Rc<Cell<bool>>, bool),
 }
 
 impl PartialEq for Read {
@@ -119,7 +119,7 @@ impl PartialEq for Read {
             (Read::ExternalGeneration(a, x), Read::ExternalGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
-            (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y, (Read::BlurAllowed(a, x), Read::BlurAllowed(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -164,7 +164,7 @@ impl Seen {
             Read::ExternalGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
             Read::SystemChrome(cell, value) => cell.get() == *value,
-            Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value,
+            Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value, Read::BlurAllowed(cell, value) => cell.get() == *value,
         }
     }
 }
@@ -213,7 +213,7 @@ impl Seen {
                 });
             }
             Read::SystemChrome(..) => {}
-            Read::ShortcutsInhibitStatus(..) => replayed.shortcuts_inhibit_status = true,
+            Read::ShortcutsInhibitStatus(..) => replayed.shortcuts_inhibit_status = true, Read::BlurAllowed(..) => replayed.blur_allowed = true,
         }
     }
 }
@@ -269,7 +269,7 @@ impl Seen {
     #[doc(hidden)] pub edr_headroom: bool,
     pub shader_statuses: Vec<u64>,
     #[doc(hidden)] pub network_status: bool,
-    pub shortcuts_inhibit_status: bool,
+    pub shortcuts_inhibit_status: bool, pub blur_allowed: bool,
     #[doc(hidden)] pub clock_generation: bool, #[doc(hidden)] pub keyboard_inset: bool,
     pub wall_wake: Option<i128>, #[doc(hidden)] pub keyboard_shift: Option<crate::KeyboardShift>,
     #[doc(hidden)] pub retained_seen: bool,
@@ -668,7 +668,7 @@ fn end_recording(
 #[doc(hidden)] pub struct RetainedRegionReads {
     pub window_size: crate::runtime::WindowSizeRead,
     #[doc(hidden)] pub window_focused: bool, #[doc(hidden)] pub system_screen_reader: bool,
-    pub clock_generation: bool, #[doc(hidden)] pub keyboard_inset: bool,
+    pub clock_generation: bool, #[doc(hidden)] pub keyboard_inset: bool, #[doc(hidden)] pub blur_allowed: bool,
     #[doc(hidden)] pub wall_wake: Option<i128>, #[doc(hidden)] pub keyboard_shift: Option<crate::KeyboardShift>,
 }
 
@@ -676,7 +676,7 @@ impl RetainedRegionReads {
     #[doc(hidden)] pub const NONE: Self = Self {
         window_size: crate::runtime::WindowSizeRead::NONE,
         window_focused: false, system_screen_reader: false,
-        clock_generation: false, keyboard_inset: false,
+        clock_generation: false, keyboard_inset: false, blur_allowed: false,
         wall_wake: None, keyboard_shift: None,
     };
 
@@ -685,7 +685,7 @@ impl RetainedRegionReads {
         Self {
             window_size: self.window_size.merge(other.window_size),
             window_focused: self.window_focused || other.window_focused, system_screen_reader: self.system_screen_reader || other.system_screen_reader,
-            clock_generation: self.clock_generation || other.clock_generation, keyboard_inset: self.keyboard_inset || other.keyboard_inset, keyboard_shift: other.keyboard_shift.or(self.keyboard_shift),
+            clock_generation: self.clock_generation || other.clock_generation, keyboard_inset: self.keyboard_inset || other.keyboard_inset, blur_allowed: self.blur_allowed || other.blur_allowed, keyboard_shift: other.keyboard_shift.or(self.keyboard_shift),
             wall_wake: match (self.wall_wake, other.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -697,7 +697,7 @@ impl RetainedRegionReads {
     #[doc(hidden)] pub fn is_empty(self) -> bool {
         self.window_size == crate::runtime::WindowSizeRead::NONE
             && !self.window_focused && !self.system_screen_reader
-            && !self.clock_generation && !self.keyboard_inset && self.keyboard_shift.is_none()
+            && !self.clock_generation && !self.keyboard_inset && !self.blur_allowed && self.keyboard_shift.is_none()
             && self.wall_wake.is_none()
     }
 }
@@ -717,7 +717,7 @@ impl RetainedRegionReads {
                     if let Some(s) = scopes.last_mut() {
                         s.replayed.window_size = prev.window_size;
                         s.replayed.window_focused = prev.window_focused; s.replayed.system_screen_reader = prev.system_screen_reader;
-                        s.replayed.clock_generation = prev.clock_generation; s.replayed.keyboard_inset = prev.keyboard_inset;
+                        s.replayed.clock_generation = prev.clock_generation; s.replayed.keyboard_inset = prev.keyboard_inset; s.replayed.blur_allowed = prev.blur_allowed;
                         s.replayed.wall_wake = prev.wall_wake; s.replayed.keyboard_shift = prev.keyboard_shift;
                     }
                 });
@@ -731,7 +731,7 @@ impl RetainedRegionReads {
                 crate::runtime::WindowSizeRead::NONE,
             ),
             window_focused: std::mem::replace(&mut s.replayed.window_focused, false), system_screen_reader: std::mem::replace(&mut s.replayed.system_screen_reader, false),
-            clock_generation: std::mem::replace(&mut s.replayed.clock_generation, false), keyboard_inset: std::mem::replace(&mut s.replayed.keyboard_inset, false),
+            clock_generation: std::mem::replace(&mut s.replayed.clock_generation, false), keyboard_inset: std::mem::replace(&mut s.replayed.keyboard_inset, false), blur_allowed: std::mem::replace(&mut s.replayed.blur_allowed, false),
             wall_wake: s.replayed.wall_wake.take(), keyboard_shift: s.replayed.keyboard_shift.take(),
         })
     });
@@ -746,7 +746,7 @@ impl RetainedRegionReads {
                 clock_generation: std::mem::replace(
                     &mut s.replayed.clock_generation,
                     prev.clock_generation,
-                ), keyboard_inset: std::mem::replace(&mut s.replayed.keyboard_inset, prev.keyboard_inset),
+                ), keyboard_inset: std::mem::replace(&mut s.replayed.keyboard_inset, prev.keyboard_inset), blur_allowed: std::mem::replace(&mut s.replayed.blur_allowed, prev.blur_allowed),
                 wall_wake: std::mem::replace(&mut s.replayed.wall_wake, prev.wall_wake), keyboard_shift: std::mem::replace(&mut s.replayed.keyboard_shift, prev.keyboard_shift),
             }
         } else {

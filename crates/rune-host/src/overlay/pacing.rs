@@ -149,6 +149,8 @@ impl OverlayCore {
         let was_sr = rt.host.system_screen_reader;
         let sr = probe();
         rt.set_system_screen_reader(sr);
+        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        rt.set_a11y_expand_static_text_runs(sr);
         was_sr != sr && rt.system_screen_reader_read()
     }
 

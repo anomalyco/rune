@@ -224,7 +224,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
 
         let mut pcold_buf: Option<InhCold>;
         let mut pos = 0usize;
-        let order_len = order.len();
+        let (order_len, blur_allowed) = (order.len(), self.host.blur_allowed());
         while pos < order_len {
             let i = order.at(pos, &self.paint.layer_paint_order);
             let is_sub_root = subtree_root == Some(i);
@@ -301,6 +301,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                 pos += 1;
                 continue;
             };
+            if !blur_allowed { p.blur = 0.0; }
             let presented_y = p.rect.y;
             let mut pinh;
             (pinh, pcold_buf) = if let (true, Some((r_inh, r_cold))) = (is_sub_root, subtree_inh) {

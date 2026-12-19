@@ -89,14 +89,15 @@ impl SelectionCopyResult {
     /// Plain text to place on the clipboard (from an enclosing `El::selection_copy` hook or
     /// `El::virtual_document_copy` provider when one answered, else `self.selection().text()`).
     pub fn text(&self) -> &str { &self.text }
-    /// Optional `text/html` from `El::selection_copy_html` when an enclosing `El::selection_copy`
-    /// hook answered, else drawn selection HTML (`None` across unmounted rows unless
-    /// `El::selection_copy_html` supplied it).
+    /// Optional `text/html` from an enclosing `El::selection_copy_html` hook (alone, or paired
+    /// with an `El::selection_copy` hook that answered), else drawn selection HTML (`None` across
+    /// unmounted rows unless `El::selection_copy_html` supplied it).
     pub fn html(&self) -> Option<&str> { self.html.as_deref() }
     /// Consumes this result and returns `(text, html)`.
     pub fn into_parts(self) -> (String, Option<String>) { (self.text, self.html) }
     /// Underlying [`TextSelection`] assembled with `CopyJoin` and `truncated()`. Paths are
-    /// relative to the enclosing `El::selection_copy` provider when present, else full tree paths.
+    /// relative to the enclosing `El::selection_copy` / `El::selection_copy_html` provider when
+    /// present, else full tree paths.
     pub fn selection(&self) -> &TextSelection { &self.selection }
     /// `true` when collection stopped early due to either the unbuilt-row cap or byte cap.
     pub fn truncated(&self) -> bool { self.selection.truncated() }

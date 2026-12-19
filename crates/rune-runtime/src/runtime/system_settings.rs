@@ -106,12 +106,10 @@ impl window_requests::HostState {
         set_has_native_menubar(bool) => has_native_menubar;
         set_window_backdrop(crate::WindowBackdrop) => window_backdrop;
         set_window_backdrop_supported_mask(u8) => window_backdrop_supported;
-        set_renderer_kind(crate::RendererKind) => renderer_kind;
         set_backdrop_opaque_fallback(bool) => backdrop_opaque_fallback;
         set_system_accent(crate::SystemAccent) => system_accent;
         set_system_contrast(Option<crate::SystemContrast>) => system_contrast;
         set_system_increased_contrast(bool) => system_increased_contrast;
-        set_system_reduced_transparency(bool) => system_reduced_transparency;
         set_system_reduced_motion(bool) => system_reduced_motion;
         set_system_caret_blink(Option<crate::platform::caret_blink::CaretBlinkTiming>) => system_caret_blink;
         set_system_scroll_bars_state(rune_core::system_prefs::SystemScrollBars) => scroll_bars.state;
@@ -120,7 +118,6 @@ impl window_requests::HostState {
 
     host_settings! { @set_gen
         set_primary_pointer(cx::PrimaryPointer) => primary_pointer;
-        set_render_tier(Option<crate::RenderTier>) => render_tier;
         set_bold_text(bool) => system_bold_text;
         set_button_shapes(bool) => system_button_shapes;
         set_differentiate_without_color(bool) => system_differentiate_without_color;

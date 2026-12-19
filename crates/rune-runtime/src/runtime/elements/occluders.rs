@@ -725,7 +725,7 @@ impl RuntimeCore {
             ));
         }
 
-        let has_backdrop_blur = n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency;
+        let has_backdrop_blur = n.vis.backdrop_blur > 0.0 && self.host.backdrop_blur_allowed();
         if is_native_material || has_backdrop_blur {
             return Some((o, None, false, resolved_radii));
         }

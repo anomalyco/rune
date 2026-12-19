@@ -366,6 +366,9 @@ impl Host {
             {
                 l.request_redraw();
             }
+            if let Some(l) = self.win.as_mut() {
+                l.native.tooltip.reposition(&l.window);
+            }
         }
         self.note_edr_screen_change();
     }
@@ -437,6 +440,8 @@ impl Host {
             app.rt_mut().settle_reveal();
         }
         if size.width == 0 || size.height == 0 {
+            #[cfg(target_os = "windows")]
+            l.native.tooltip.hide();
             self.secure_input.set(false);
             #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
             l.clear_pending_surface_resize();
@@ -459,8 +464,11 @@ impl Host {
             return;
         }
         #[cfg(target_os = "windows")]
-        if let Some(dm) = l.native.direct_manipulation.as_ref() {
-            dm.resize(size.width, size.height);
+        {
+            if let Some(dm) = l.native.direct_manipulation.as_ref() {
+                dm.resize(size.width, size.height);
+            }
+            l.native.tooltip.reposition(&l.window);
         }
         let origin_moved = sync_screen_origin_core(app.rt_mut(), &l.window);
         self.on_shortcuts_inhibit_minimized(minimized);
@@ -582,6 +590,8 @@ impl Host {
         let (chrome, titlebar) = (self.chrome, self.titlebar);
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.redraw(); }
+        #[cfg(target_os = "windows")]
+        l.native.tooltip.invalidate_full();
         let scale = scale_factor as f32;
         let size = l.window.inner_size();
         // Still the old scale's size for a normal window: Windows resizes it after this
