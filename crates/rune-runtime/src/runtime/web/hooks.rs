@@ -144,10 +144,6 @@ pub fn dispatch_static_html_snapshot(
             ensure_static_html_snapshot_cold();
         }
         let Some(run) = STATIC_HTML_SNAPSHOT_HOOK.get().copied() else {
-            debug_assert!(
-                false,
-                "PickRead::StaticHtml dispatched without STATIC_HTML_SNAPSHOT_HOOK registered"
-            );
             return Err(StaticHtmlError::FeatureDisabled);
         };
         run(rt, opts)

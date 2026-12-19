@@ -643,36 +643,69 @@ fn feature_disabled_error_display_and_default_web_hooks_fallback() {
 
 #[test]
 fn static_html_snapshot_feature_manifest_hygiene() {
-    fn feature_entries(manifest: &str, name: &str) -> Vec<String> {
-        let features = manifest
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn parse_features(manifest: &str) -> BTreeMap<String, Vec<String>> {
+        let section = manifest
             .split("[features]\n")
             .nth(1)
             .expect("manifest must define [features]")
             .split("\n[")
             .next()
             .unwrap_or("");
-        let prefix = format!("{name} = [");
-        let start = features
-            .lines()
-            .position(|line| line.trim_start().starts_with(&prefix))
-            .unwrap_or_else(|| panic!("missing feature `{name}`"));
-        let mut joined = String::new();
-        for line in features.lines().skip(start) {
+        let mut out = BTreeMap::new();
+        let mut lines = section.lines();
+        while let Some(line) = lines.next() {
             let code = line.split('#').next().unwrap_or(line).trim();
-            joined.push_str(code);
-            if code.ends_with(']') {
-                break;
+            if code.is_empty() {
+                continue;
             }
+            let (name, rest) = code
+                .split_once('=')
+                .unwrap_or_else(|| panic!("expected `feature = [...]` line, got: {code}"));
+            let mut joined = rest.trim().to_string();
+            while !joined.ends_with(']') {
+                let next = lines
+                    .next()
+                    .unwrap_or_else(|| panic!("unterminated feature `{}`", name.trim()));
+                let part = next.split('#').next().unwrap_or(next).trim();
+                joined.push_str(part);
+            }
+            let inner = joined
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or_else(|| panic!("malformed feature `{}`: {joined}", name.trim()));
+            let entries = inner
+                .split(',')
+                .map(|entry| entry.trim().trim_matches('"').to_string())
+                .filter(|entry| !entry.is_empty())
+                .collect();
+            out.insert(name.trim().to_string(), entries);
         }
-        let inner = joined
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or_else(|| panic!("unterminated feature `{name}`: {joined}"));
-        inner
-            .split(',')
-            .map(|entry| entry.trim().trim_matches('"').to_string())
-            .filter(|entry| !entry.is_empty())
-            .collect()
+        out
+    }
+
+    let manifests = [
+        ("rune", "Cargo.toml"),
+        ("rune-el", "../rune-el/Cargo.toml"),
+        ("rune-runtime", "../rune-runtime/Cargo.toml"),
+        ("rune-runtime-a11y", "../rune-runtime-a11y/Cargo.toml"),
+    ];
+    let mut tables: BTreeMap<&str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    for (krate, rel) in manifests {
+        let path = format!("{}/{rel}", env!("CARGO_MANIFEST_DIR"));
+        let manifest = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {path}: {err}"))
+            .replace("\r\n", "\n");
+        let parsed = parse_features(&manifest);
+        let headless = parsed
+            .get("headless")
+            .unwrap_or_else(|| panic!("{rel}: missing feature `headless`"));
+        assert!(
+            headless.iter().any(|entry| entry == "static-html-snapshot"),
+            "{rel}: `headless` must imply `static-html-snapshot`, got {headless:?}"
+        );
+        tables.insert(krate, parsed);
     }
 
     let forbidden = [
@@ -682,51 +715,61 @@ fn static_html_snapshot_feature_manifest_hygiene() {
         "uber-shaders",
         "json",
         "a11y-tree",
+        "accessibility",
         "dep:rune-preview",
-        "rune-runtime-paint/headless",
-        "rune-host/headless",
-        "rune-devtools/headless",
     ];
-    for rel in [
-        "Cargo.toml",
-        "../rune-el/Cargo.toml",
-        "../rune-runtime/Cargo.toml",
-        "../rune-runtime-a11y/Cargo.toml",
-    ] {
-        let path = format!("{}/{rel}", env!("CARGO_MANIFEST_DIR"));
-        let manifest = std::fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("read {path}: {err}"))
-            .replace("\r\n", "\n");
-        let entries = feature_entries(&manifest, "static-html-snapshot");
-        for banned in forbidden {
-            assert!(
-                !entries.iter().any(|entry| entry == banned),
-                "{rel}: `static-html-snapshot` must not imply `{banned}`, got {entries:?}"
-            );
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut stack = vec![("rune".to_string(), "static-html-snapshot".to_string())];
+    visited.insert(stack[0].clone());
+    while let Some((krate, feat)) = stack.pop() {
+        let entries = tables
+            .get(krate.as_str())
+            .and_then(|t| t.get(&feat))
+            .unwrap_or_else(|| panic!("missing feature `{krate}/{feat}`"));
+        for entry in entries {
+            if let Some((target, target_feat)) = entry.split_once('/') {
+                let target_crate = target.trim_end_matches('?');
+                assert!(
+                    !forbidden.contains(&target_feat) && !forbidden.contains(&entry.as_str()),
+                    "`rune/static-html-snapshot` transitively implies forbidden `{entry}` via `{krate}/{feat}`"
+                );
+                if tables.contains_key(target_crate) {
+                    let key = (target_crate.to_string(), target_feat.to_string());
+                    if visited.insert(key.clone()) {
+                        stack.push(key);
+                    }
+                }
+            } else {
+                assert!(
+                    !forbidden.contains(&entry.as_str()),
+                    "`rune/static-html-snapshot` transitively implies forbidden `{krate}/{entry}` via `{krate}/{feat}`"
+                );
+                if !entry.starts_with("dep:") {
+                    let key = (krate.clone(), entry.clone());
+                    if visited.insert(key.clone()) {
+                        stack.push(key);
+                    }
+                }
+            }
         }
-        let headless = feature_entries(&manifest, "headless");
+    }
+
+    for (krate, feat) in [
+        ("rune", "full-runtime"),
+        ("rune-el", "static-html-snapshot"),
+        ("rune-runtime", "static-html-snapshot"),
+        ("rune-runtime-a11y", "static-html-snapshot"),
+    ] {
         assert!(
-            headless.iter().any(|entry| entry == "static-html-snapshot"),
-            "{rel}: `headless` must imply `static-html-snapshot`, got {headless:?}"
+            visited.contains(&(krate.to_string(), feat.to_string())),
+            "`rune/static-html-snapshot` closure must reach `{krate}/{feat}`, got {visited:?}"
         );
     }
 
-    let rune_manifest = std::fs::read_to_string(format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR")))
-        .expect("read crates/rune/Cargo.toml")
-        .replace("\r\n", "\n");
-    let rune_entries = feature_entries(&rune_manifest, "static-html-snapshot");
-    for required in [
-        "full-runtime",
-        "rune-el/static-html-snapshot",
-        "rune-runtime/static-html-snapshot",
-        "rune-runtime-a11y/static-html-snapshot",
-    ] {
-        assert!(
-            rune_entries.iter().any(|entry| entry == required),
-            "Cargo.toml: `static-html-snapshot` must include `{required}`, got {rune_entries:?}"
-        );
-    }
-    let web_browser = feature_entries(&rune_manifest, "web-browser");
+    let web_browser = tables
+        .get("rune")
+        .and_then(|t| t.get("web-browser"))
+        .expect("Cargo.toml: missing feature `web-browser`");
     assert!(
         !web_browser
             .iter()

@@ -75,6 +75,7 @@ pub trait WebExportCoreExt {
         max_bytes: Option<usize>,
         base_bytes: usize,
     ) -> Result<(Vec<ExportNode>, usize), usize>;
+    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     fn export_stage_nodes(&self) -> Vec<ExportNode>;
 }
 
@@ -134,6 +135,7 @@ impl WebExportCoreExt for RuntimeCore {
 
     /// The staged playground story's subtree as `ExportNode`s (omitting playground chrome),
     /// matching the root styling of [`Self::export_nodes`].
+    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn export_stage_nodes(&self) -> Vec<ExportNode> {
         self.export_subtree_with_options(self.app_root(), true, None, 0)
