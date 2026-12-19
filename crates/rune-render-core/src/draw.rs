@@ -37,6 +37,24 @@ pub use runs::{
     is_opaque_flat_rect, pipeline_runs,
 };
 
+/// Selects the bounding-box source for draw-time disjoint run hoisting, preferring compact
+/// precomputed [`runs::RunBound`]s whenever valid for `kinds_len` (including under
+/// `Baseline::Shadow`) and falling back to exact shadow `Instance`s otherwise.
+#[inline]
+pub(crate) fn select_hoist_bounds<'a>(
+    uploads: &'a upload::Uploads,
+    kinds_len: usize,
+    shadow_all: Option<&'a [Instance]>,
+) -> runs::BoundsSource<'a> {
+    if uploads.run_bounds_valid_for(kinds_len) {
+        runs::BoundsSource::RunBounds(&uploads.run_bounds)
+    } else if let Some(insts) = shadow_all {
+        runs::BoundsSource::Instances(insts)
+    } else {
+        runs::BoundsSource::Unavailable
+    }
+}
+
 impl Renderer {
     /// Draws uploaded instances `range` into a pass whose target has `format` (the renderer's
     /// own, or one added with `add_format`). Call `encode_layers` before opening the pass.
@@ -336,13 +354,7 @@ impl Renderer {
             && self.layer_blend(target) != Blend::PlusLighter
             && !self.layer_has_shader(target)
         {
-            if let Some(insts) = shadow_all {
-                runs::BoundsSource::Instances(insts)
-            } else if self.uploads.run_bounds_valid_for(self.kinds.len()) {
-                runs::BoundsSource::RunBounds(&self.uploads.run_bounds)
-            } else {
-                runs::BoundsSource::Unavailable
-            }
+            select_hoist_bounds(&self.uploads, self.kinds.len(), shadow_all)
         } else {
             runs::BoundsSource::Unavailable
         };

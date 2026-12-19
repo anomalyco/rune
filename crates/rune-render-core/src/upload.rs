@@ -59,6 +59,8 @@ pub(crate) use write::{ZERO_PROJECTION, globals_fallback_offset};
 #[cfg(test)]
 mod prefix_tests;
 #[cfg(test)]
+mod run_bounds_tests;
+#[cfg(test)]
 mod streaming_tests;
 
 /// Whether `device_type` is a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. Windows WARP
@@ -130,6 +132,37 @@ pub(crate) fn for_each_excluding_coalesced(
     });
     if let Some(prev) = open {
         emit(prev);
+    }
+}
+
+/// Keeps `uploads.run_bounds` synchronized with `(kinds, instances)` across both `Baseline::Shadow`
+/// and `Baseline::Hashes` so draw-time hoisting reads compact `24 B` precomputed boxes instead of
+/// rescanning `128 B` shadow `Instance` slices per draw run. Reuses the unchanged `[0..fc)` prefix
+/// when `uploads.run_bounds` was valid and `first_changed` bounds the earliest differing slot.
+pub(crate) fn sync_run_bounds(
+    uploads: &mut Uploads,
+    kinds: &[draw::RunKind],
+    instances: &[Instance],
+    was_batched: bool,
+    uploaded_any: bool,
+    first_changed: Option<usize>,
+) {
+    if !was_batched || uploaded_any || !uploads.run_bounds_valid_for(instances.len()) {
+        if uploads.run_bounds_valid
+            && let Some(fc) = first_changed
+        {
+            draw::runs::hoist::build_run_bounds_from(
+                kinds,
+                instances,
+                fc,
+                uploads.run_bounds_len,
+                &mut uploads.run_bounds,
+            );
+        } else {
+            draw::runs::build_run_bounds(kinds, instances, &mut uploads.run_bounds);
+        }
+        uploads.run_bounds_len = instances.len();
+        uploads.run_bounds_valid = true;
     }
 }
 
@@ -677,18 +710,15 @@ impl Renderer {
                     *effect = instances[*at as usize];
                 }
             }
-            if self.uploads.shadow_instances().is_some() {
-                if self.uploads.run_bounds_valid || !self.uploads.run_bounds.is_empty() {
-                    self.uploads.invalidate_run_bounds();
-                }
-            } else if !was_batched
-                || write_out.uploaded_any
-                || !self.uploads.run_bounds_valid_for(instances.len())
-            {
-                draw::runs::build_run_bounds(&self.kinds, instances, &mut self.uploads.run_bounds);
-                self.uploads.run_bounds_len = instances.len();
-                self.uploads.run_bounds_valid = true;
-            }
+            let rb_cap_before = self.uploads.run_bounds.capacity();
+            sync_run_bounds(
+                &mut self.uploads,
+                &self.kinds,
+                instances,
+                was_batched,
+                write_out.uploaded_any,
+                write_out.first_changed,
+            );
             let occ_before = self.uploads.occlusion.heap_bytes();
             #[cfg(feature = "media")]
             self.uploads
@@ -696,7 +726,9 @@ impl Renderer {
                 .ensure(instances, self.surfaces.as_deref());
             #[cfg(not(feature = "media"))]
             self.uploads.occlusion.ensure(instances);
-            if self.uploads.occlusion.heap_bytes() != occ_before {
+            if self.uploads.occlusion.heap_bytes() != occ_before
+                || self.uploads.run_bounds.capacity() != rb_cap_before
+            {
                 self.uploads.sync_gauge();
             }
         }
