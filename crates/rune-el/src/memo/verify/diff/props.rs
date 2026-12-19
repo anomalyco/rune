@@ -34,7 +34,7 @@ pub(super) fn diff_el_cold_other(a: &ElCold, b: &ElCold, is_secure: bool) -> Opt
         trailing_space_on_double_click,
         freeze_while_selected,
     } = b;
-    cmp_opt_str!(a.trace_name, trace_name, "trace_name", false);
+    cmp_opt_str!(a.trace_name, trace_name, "trace_name", is_secure);
     cmp_opt_eq!(a.trace_namespace, trace_namespace, "trace_namespace");
     cmp_opt_eq!(a.scroll, scroll, "scroll");
     cmp_eq!(a.scroll_axes, scroll_axes, "scroll_axes");
@@ -145,8 +145,8 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         ));
     }
     cmp_opt_eq!(a.above, above, "above");
-    cmp_opt_str!(a.above_boundary, above_boundary, "above_boundary", false);
-    cmp_opt_str!(a.span_y_of, span_y_of, "span_y_of", false);
+    cmp_opt_str!(a.above_boundary, above_boundary, "above_boundary", is_secure);
+    cmp_opt_str!(a.span_y_of, span_y_of, "span_y_of", is_secure);
     cmp_opt_box!(a.frame_motion, frame_motion, "frame_motion");
     cmp_opt_box!(a.opacity_motion, opacity_motion, "opacity_motion");
     cmp_opt_eq!(a.lead, lead, "lead");
@@ -166,7 +166,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         "transition_opacity_motion"
     );
     cmp_eq!(a.enter_in_instant, enter_in_instant, "enter_in_instant");
-    cmp_opt_str!(a.matched, matched, "matched", false);
+    cmp_opt_str!(a.matched, matched, "matched", is_secure);
     cmp_opt_box!(a.matched_motion, matched_motion, "matched_motion");
     cmp_opt_box!(a.sticky, sticky, "sticky");
     cmp_eq!(a.scroll_edges, scroll_edges, "scroll_edges");
@@ -242,7 +242,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     }
     cmp_f32!(a.aspect_fit, aspect_fit, "aspect_fit");
     cmp_opt_eq!(a.list_disc, list_disc, "list_disc");
-    cmp_opt_str!(a.wheel_scrolls, wheel_scrolls, "wheel_scrolls", false);
+    cmp_opt_str!(a.wheel_scrolls, wheel_scrolls, "wheel_scrolls", is_secure);
     cmp_opt_eq!(a.stick_bottom_stop, stick_bottom_stop, "stick_bottom_stop");
     cmp_opt_box!(a.scroll_snap, scroll_snap, "scroll_snap");
     cmp_opt_presence!(a.on_path, on_path, "on_path");

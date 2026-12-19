@@ -207,7 +207,12 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
     None
 }
 
-#[doc(hidden)] pub fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
+#[doc(hidden)] pub fn diff_handlers(
+    a: &Handlers,
+    b: &Handlers,
+    secure: bool,
+    path: &str,
+) -> Option<MemoDiff> {
     let Handlers {
         mid,
         on_press,
@@ -251,12 +256,13 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
     if crate::cold::Cold::ptr_eq(&a.mid, mid) {
         return None;
     }
-    diff_handlers_mid(&a.mid, mid, path)
+    diff_handlers_mid(&a.mid, mid, secure, path)
 }
 
 fn diff_handlers_mid(
     a: &crate::el::HandlersMid,
     b: &crate::el::HandlersMid,
+    secure: bool,
     path: &str,
 ) -> Option<MemoDiff> {
     let crate::el::HandlersMid {
@@ -300,12 +306,13 @@ fn diff_handlers_mid(
     if crate::cold::Cold::ptr_eq(&a.rare, rare) {
         return None;
     }
-    diff_handlers_rare(&a.rare, rare, path)
+    diff_handlers_rare(&a.rare, rare, secure, path)
 }
 
 fn diff_handlers_rare(
     a: &crate::el::HandlersRare,
     b: &crate::el::HandlersRare,
+    secure: bool,
     path: &str,
 ) -> Option<MemoDiff> {
     let crate::el::HandlersRare {
@@ -394,7 +401,7 @@ fn diff_handlers_rare(
                 cmp_eq!(ma.outside, &mb.outside, "modal.outside");
                 cmp_eq!(ma.wheel_outside, &mb.wheel_outside, "modal.wheel_outside");
                 cmp_opt_eq!(ma.secondary_repost, &mb.secondary_repost, "modal.secondary_repost");
-                cmp_opt_str!(ma.scope, &mb.scope, "modal.scope", false);
+                cmp_opt_str!(ma.scope, &mb.scope, "modal.scope", secure);
             }
             _ => return Some(field_opt_changed("modal", a.modal.is_some(), modal.is_some())),
         }
@@ -410,18 +417,26 @@ fn diff_handlers_rare(
                 }
                 for (i, (x, y)) in xa.iter().zip(xb.iter()).enumerate() {
                     if x.id != y.id {
-                        return Some(format!(
-                            "custom_a11y_actions[{i}].id {} -> {}",
-                            snippet(&x.id),
-                            snippet(&y.id)
-                        ));
+                        return Some(if secure {
+                            format!("custom_a11y_actions[{i}].id [redacted] -> [redacted]")
+                        } else {
+                            format!(
+                                "custom_a11y_actions[{i}].id {} -> {}",
+                                snippet(&x.id),
+                                snippet(&y.id)
+                            )
+                        });
                     }
                     if x.label != y.label {
-                        return Some(format!(
-                            "custom_a11y_actions[{i}].label {} -> {}",
-                            snippet(&x.label),
-                            snippet(&y.label)
-                        ));
+                        return Some(if secure {
+                            format!("custom_a11y_actions[{i}].label [redacted] -> [redacted]")
+                        } else {
+                            format!(
+                                "custom_a11y_actions[{i}].label {} -> {}",
+                                snippet(&x.label),
+                                snippet(&y.label)
+                            )
+                        });
                     }
                 }
             }

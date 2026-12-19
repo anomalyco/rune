@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::El;
 use crate::cold::{Cold, SharedBox};
 use crate::el::{
-    ElColdSlot, ElFlags, ElPortalCold, TextFlags, TextSpec, Visual, VisualColdSlot,
+    ElCold, ElColdSlot, ElFlags, ElPortalCold, TextFlags, TextSpec, Visual, VisualColdSlot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,10 +123,10 @@ fn diff(path: &str, kind: &'static str, detail: Option<String>) -> MemoDiff {
         Some(k) => ["/", k].concat(),
         None => "/#0".to_owned(),
     };
-    diff_el_at(reused, fresh, &root_path)
+    diff_el_at(reused, fresh, &root_path, false)
 }
 
-fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
+fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<MemoDiff> {
     if a.key.as_deref() != b.key.as_deref() {
         return Some(diff(
             path,
@@ -161,19 +161,20 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
     if a.style != b.style {
         return Some(diff(path, "style", None));
     }
-    if let Some(d) = diff_visual(&a.vis, &b.vis, path) {
+    let secure = inherited_secure || is_secure_el(a, b);
+    if let Some(d) = diff_visual(&a.vis, &b.vis, secure, path) {
         return Some(d);
     }
-    if let Some(d) = diff_text(a, b, path) {
+    if let Some(d) = diff_text(a, b, secure, path) {
         return Some(d);
     }
     if !ElColdSlot::cold_ptr_eq(&a.cold, &b.cold)
-        && let Some(d) = diff_el_cold(a, b, path)
+        && let Some(d) = diff_el_cold(&a.cold, &b.cold, secure, path)
     {
         return Some(d);
     }
     if !Cold::ptr_eq(&a.handlers, &b.handlers)
-        && let Some(d) = diff_handlers(&a.handlers, &b.handlers, path)
+        && let Some(d) = diff_handlers(&a.handlers, &b.handlers, secure, path)
     {
         return Some(d);
     }
@@ -189,7 +190,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
                     Some(k) => [path, "/", k].concat(),
                     None => format!("{path}/#{idx}"),
                 };
-                if let Some(d) = diff_el_at(ea, eb, &child_path) {
+                if let Some(d) = diff_el_at(ea, eb, &child_path, secure) {
                     return Some(d);
                 }
                 idx += 1;
@@ -222,7 +223,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
     }
 }
 
-fn diff_visual(a: &Visual, b: &Visual, path: &str) -> Option<MemoDiff> {
+fn diff_visual(a: &Visual, b: &Visual, secure: bool, path: &str) -> Option<MemoDiff> {
     if a.fill != b.fill {
         return Some(diff(path, "fill", None));
     }
@@ -245,7 +246,7 @@ fn diff_visual(a: &Visual, b: &Visual, path: &str) -> Option<MemoDiff> {
             return Some(diff(path, "box paint", None));
         }
         if !VisualColdSlot::cold_ptr_eq(&a.cold, &b.cold)
-            && let Some(detail) = diff_visual_cold(&a.cold, &b.cold)
+            && let Some(detail) = diff_visual_cold(&a.cold, &b.cold, secure)
         {
             return Some(diff(path, "visuals", Some(detail)));
         }
@@ -262,7 +263,7 @@ fn is_secure_el(a: &El, b: &El) -> bool {
         || b.cold.input.as_ref().is_some_and(|i| i.secure || i.edit.is_secure())
 }
 
-fn diff_text(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
+fn diff_text(a: &El, b: &El, secure: bool, path: &str) -> Option<MemoDiff> {
     let (ta, tb) = match (&a.text, &b.text) {
         (None, None) => return None,
         (Some(_), None) => return Some(diff(path, "text", Some("present -> none".to_owned()))),
@@ -286,7 +287,7 @@ fn diff_text(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
         let ca = ta.display_str(a.cold.input.as_deref());
         let cb = tb.display_str(b.cold.input.as_deref());
         if ca != cb {
-            let detail = if is_secure_el(a, b) {
+            let detail = if secure {
                 Some("[redacted] -> [redacted]".to_owned())
             } else {
                 Some(format!("{} -> {}", snippet(ca), snippet(cb)))
@@ -415,18 +416,14 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.grid_cell_extras == rb.grid_cell_extras
 }
 
-fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
-    let (a, b) = (&*el_a.cold, &*el_b.cold);
+fn diff_el_cold(a: &ElCold, b: &ElCold, secure: bool, path: &str) -> Option<MemoDiff> {
     if a.label != b.label {
-        return Some(diff(
-            path,
-            "label",
-            Some(format!(
-                "{:?} -> {:?}",
-                a.label.as_deref(),
-                b.label.as_deref()
-            )),
-        ));
+        let detail = if secure {
+            Some("[redacted] -> [redacted]".to_owned())
+        } else {
+            Some(format!("{:?} -> {:?}", a.label.as_deref(), b.label.as_deref()))
+        };
+        return Some(diff(path, "label", detail));
     }
     if a.focus.disabled != b.focus.disabled {
         return Some(diff(
@@ -435,7 +432,6 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
             Some(format!("{} -> {}", a.focus.disabled, b.focus.disabled)),
         ));
     }
-    let secure = is_secure_el(el_a, el_b);
     if a.a11y != b.a11y {
         return Some(diff(path, "a11y", diff_a11y(&a.a11y, &b.a11y, secure)));
     }
@@ -468,7 +464,7 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
             Some(format!("{vr_a:?} -> {vr_b:?}")),
         ));
     }
-    if let Some(d) = diff_portal(&a.portal, &b.portal, path) {
+    if let Some(d) = diff_portal(&a.portal, &b.portal, secure, path) {
         return Some(d);
     }
     if a.live.len() != b.live.len()
@@ -489,6 +485,7 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
 fn diff_portal(
     a: &Option<Box<ElPortalCold>>,
     b: &Option<Box<ElPortalCold>>,
+    secure: bool,
     path: &str,
 ) -> Option<MemoDiff> {
     match (a, b) {
@@ -512,7 +509,8 @@ fn diff_portal(
                 if ea.target != eb.target {
                     return Some(diff(path, "portal target", None));
                 }
-                if let Some(d) = diff_el_at(&ea.content, &eb.content, &format!("{path}/portal#{i}"))
+                if let Some(d) =
+                    diff_el_at(&ea.content, &eb.content, &format!("{path}/portal#{i}"), secure)
                 {
                     return Some(d);
                 }

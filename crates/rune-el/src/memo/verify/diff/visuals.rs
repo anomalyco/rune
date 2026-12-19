@@ -21,7 +21,11 @@ macro_rules! cmp_opt_rc_eq {
     }};
 }
 
-pub(super) fn diff_visual_cold(a: &VisualCold, b: &VisualCold) -> Option<String> {
+pub(super) fn diff_visual_cold(
+    a: &VisualCold,
+    b: &VisualCold,
+    is_secure: bool,
+) -> Option<String> {
     let VisualCold {
         rare,
         icon,
@@ -63,11 +67,11 @@ pub(super) fn diff_visual_cold(a: &VisualCold, b: &VisualCold) -> Option<String>
     if Cold::ptr_eq(&a.rare, rare) {
         None
     } else {
-        diff_visual_rare(&a.rare, rare)
+        diff_visual_rare(&a.rare, rare, is_secure)
     }
 }
 
-fn diff_visual_rare(a: &VisualRare, b: &VisualRare) -> Option<String> {
+fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<String> {
     let VisualRare {
         #[cfg(feature = "media")]
         surface,
@@ -237,7 +241,13 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare) -> Option<String> {
     cmp_opt_eq!(a.pixels_fit, pixels_fit, "pixels_fit");
     cmp_opt_eq!(a.pixels_wrap, pixels_wrap, "pixels_wrap");
     cmp_opt_eq!(a.pixels_tint, pixels_tint, "pixels_tint");
-    cmp_opt_eq!(a.web_image, web_image, "web_image");
+    if a.web_image != *web_image {
+        return Some(if is_secure {
+            "web_image [redacted] -> [redacted]".to_owned()
+        } else {
+            field_opt_dbg("web_image", &a.web_image, web_image)
+        });
+    }
     cmp_eq!(a.image_filter, image_filter, "image_filter");
     if a.image_menu.is_some() != image_menu.is_some() {
         return Some(field_opt_changed("image_menu", a.image_menu.is_some(), image_menu.is_some()));

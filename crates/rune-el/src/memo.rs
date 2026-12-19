@@ -704,7 +704,15 @@ fn memo_inner_impl(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, ve
             }
             return built.placeholder(cached_key);
         }
-        PrepStep::Plain => return keyed(build(), key.take_rc()),
+        PrepStep::Plain => {
+            #[cfg(debug_assertions)]
+            let _guard = match verify::named_step(key.as_str(), raw_version, verify) {
+                verify::NamedStep::Reuse(built, cached_key) => return built.placeholder(cached_key),
+                verify::NamedStep::Run(guard) => Some(guard),
+                verify::NamedStep::Plain => None,
+            };
+            return keyed(build(), key.take_rc());
+        }
         PrepStep::Build { id, root_key, version, store } => (id, root_key, version, store),
     };
     #[cfg(debug_assertions)]
