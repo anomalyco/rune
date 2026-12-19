@@ -4,12 +4,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 #[cfg(debug_assertions)]
-use crate::{TextEdit, TextStyle, el, text_input};
+use crate::{Icon, TextEdit, TextStyle, el, icon, text_input};
 use crate::{Cx, El, Env, Runtime, col, memo, text};
 
+#[cfg(debug_assertions)]
+use super::derived_tests::scope;
 use super::{MemoVerifyMode, cached, digest, memo_unverified};
 #[cfg(debug_assertions)]
-use super::{clear_stale_memo_reuses, region, region_warnings};
+use super::{MemoCache, clear_stale_memo_reuses, region, region_warnings};
 
 #[cfg(debug_assertions)]
 #[test]
@@ -354,6 +356,286 @@ fn nested_memo_unverified_version_change_and_region_opt_out() {
         !region_warnings().iter().any(|w| w.contains("\"reg-unverified-outer\"")),
         "unexpected region warning: {:?}",
         region_warnings(),
+    );
+    clear_stale_memo_reuses();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn secure_diffs_redact_keys_and_remaining_string_fields() {
+    static ICON_OLD: Icon = Icon { name: "tok-old-secret", view: 16.0, body: "" };
+    static ICON_NEW: Icon = Icon { name: "tok-new-secret", view: 16.0, body: "" };
+    struct KeyState {
+        step: u8,
+        changed: bool,
+    }
+    fn view(s: &KeyState, _: &mut Cx<KeyState>) -> El {
+        let (step, changed) = (s.step, s.changed);
+        let val = if changed { "tok-new-secret" } else { "tok-old-secret" };
+        let pub_val = if changed { "pub-b" } else { "pub-a" };
+        memo("row", 0, || match step {
+            0 => el().secure().hover_group_shared(val),
+            1 => el().secure().group_focus_within(val),
+            2 => el().secure().joined_row_face(val),
+            3 => icon(if changed { &ICON_NEW } else { &ICON_OLD }, 16.0).secure(),
+            4 => el().secure().cache_key(if changed { 987_654 } else { 123_456 }),
+            5 => el().secure().trace_namespace(val, "host"),
+            6 => el().secure().above(val, 4.0),
+            7 => el().secure().above("tok-old-secret", if changed { 8.0 } else { 4.0 }),
+            8 => el().secure().lang(if changed { "fr" } else { "en" }),
+            9 => el().secure().stick_bottom_stop_at(val, 8.0),
+            10 => {
+                el().secure().stick_bottom_stop_at("tok-old-secret", if changed { 16.0 } else { 8.0 })
+            }
+            11 => el().secure().on_far_from_bottom_under(16.0, val, |_: &mut KeyState, _| {}),
+            12 => el().secure().label(val),
+            13 => col().child(el().secure().key(val)),
+            14 => col().child(if changed {
+                el().key("tok-new-secret")
+            } else {
+                el().secure().key("tok-old-secret")
+            }),
+            15 => col().child(if changed {
+                el().secure().key("tok-new-secret")
+            } else {
+                el().key("tok-old-secret")
+            }),
+            16 => col().secure().child(el().key(val)),
+            17 => col().child(
+                el().secure()
+                    .key("tok-old-secret")
+                    .opacity(if changed { 0.5 } else { 1.0 }),
+            ),
+            18 => {
+                if changed {
+                    col()
+                } else {
+                    col().child(el().secure().key("tok-old-secret"))
+                }
+            }
+            19 => {
+                if changed {
+                    col().child(el().secure().key("tok-new-secret"))
+                } else {
+                    col()
+                }
+            }
+            20 => {
+                if changed {
+                    col().secure()
+                } else {
+                    col().secure().child(el().key("tok-old-secret"))
+                }
+            }
+            21 => {
+                if changed {
+                    col().secure().child(el().key("tok-new-secret"))
+                } else {
+                    col().secure()
+                }
+            }
+            22 => el().hover_group_shared(pub_val),
+            23 => col().child(el().key(pub_val)),
+            24 => {
+                if changed {
+                    col().child(el().key("pub-add"))
+                } else {
+                    col()
+                }
+            }
+            _ => {
+                if changed {
+                    col()
+                } else {
+                    col().child(el().key("pub-rem"))
+                }
+            }
+        })
+    }
+
+    let check = |step: u8| -> String {
+        let mut rt = Runtime::new(
+            KeyState { step, changed: false },
+            view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.verify_memos(MemoVerifyMode::WARN);
+        rt.frame(0.0);
+        rt.update(|s, _| s.changed = true);
+        rt.frame(1.0 / 60.0);
+        let warnings = rt.stale_memo_reuses();
+        assert_eq!(warnings.len(), 1, "step {step}: {warnings:?}");
+        warnings[0].clone()
+    };
+
+    let redacted_cases = [
+        (0, "(visuals: hover_share [redacted] -> [redacted])"),
+        (1, "(visuals: group_focus [redacted] -> [redacted])"),
+        (2, "(visuals: row_face [redacted] -> [redacted])"),
+        (3, "(visuals: icon [redacted] -> [redacted])"),
+        (4, "(visuals: cache_key [redacted] -> [redacted])"),
+        (5, "(element properties: trace_namespace [redacted] -> [redacted])"),
+        (6, "(element properties: above [redacted] -> [redacted])"),
+        (7, "(element properties: above [redacted] -> [redacted])"),
+        (8, "(element properties: lang [redacted] -> [redacted])"),
+        (9, "(element properties: stick_bottom_stop [redacted] -> [redacted])"),
+        (10, "(element properties: stick_bottom_stop [redacted] -> [redacted])"),
+        (11, "(handler options: on_far_from_bottom [redacted] -> [redacted])"),
+        (12, "reused at /[redacted] (label: [redacted] -> [redacted])"),
+        (13, "reused at /row/[redacted] (key: [redacted] -> [redacted])"),
+        (14, "reused at /row/[redacted] (key: [redacted] -> [redacted])"),
+        (15, "reused at /row/[redacted] (key: [redacted] -> [redacted])"),
+        (16, "reused at /[redacted]/[redacted] (key: [redacted] -> [redacted])"),
+        (17, "reused at /row/[redacted] (opacity: 1.000 -> 0.500)"),
+        (18, "reused at /row (children: 1 -> 0 (removed [redacted]))"),
+        (19, "reused at /row (children: 0 -> 1 (added [redacted]))"),
+        (20, "reused at /[redacted] (children: 1 -> 0 (removed [redacted]))"),
+        (21, "reused at /[redacted] (children: 0 -> 1 (added [redacted]))"),
+    ];
+    for (step, expected) in redacted_cases {
+        let w = check(step);
+        assert!(w.contains(expected), "step {step}: expected {expected} in {w}");
+        assert!(
+            !w.contains("tok-old")
+                && !w.contains("tok-new")
+                && !w.contains("123456")
+                && !w.contains("987654")
+                && !w.contains("\"en\"")
+                && !w.contains("\"fr\""),
+            "step {step}: secret leaked in {w}",
+        );
+    }
+
+    let public_cases = [
+        (22, "reused at /row (visuals: hover_share \"pub-a\" -> \"pub-b\")"),
+        (23, "reused at /row/pub-a (key: Some(\"pub-a\") -> Some(\"pub-b\"))"),
+        (24, "reused at /row (children: 0 -> 1 (added pub-add))"),
+        (25, "reused at /row (children: 1 -> 0 (removed pub-rem))"),
+    ];
+    for (step, expected) in public_cases {
+        let w = check(step);
+        assert!(w.contains(expected), "step {step}: expected {expected} in {w}");
+    }
+    clear_stale_memo_reuses();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn panic_inside_verification_closure_restores_verify_and_probe_state() {
+    clear_stale_memo_reuses();
+    let inner_calls = Rc::new(Cell::new(0));
+    let mut cache = MemoCache::default();
+    cache.set_verify_mode(MemoVerifyMode::WARN);
+
+    let guard = scope(cache);
+    drop(memo("panic-outer", 0, || {
+        col().children([
+            text("stable"),
+            memo("mid", 0, || {
+                cached(digest("wrap"), || {
+                    memo_unverified("inner", 0, || {
+                        inner_calls.set(inner_calls.get() + 1);
+                        text("v0")
+                    })
+                })
+            }),
+        ])
+    }));
+    drop(memo("panic-sibling", 0, || text("sib-0")));
+    drop(region("panic-region", || {
+        col().children([text("reg-0"), memo_unverified("reg-inner", 0, || text("ri-0"))])
+    }));
+    let (cache, _) = guard.finish();
+    assert_eq!(inner_calls.get(), 1);
+    assert!(!super::is_verifying());
+    assert!(!super::verify::has_verify_probe());
+
+    let guard = scope(cache);
+    let saw_verifying = Rc::new(Cell::new(false));
+    let saw_probe = Rc::new(Cell::new(false));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(memo("panic-outer", 0, || {
+            col().child(memo("mid", 0, || {
+                cached(digest("wrap"), || {
+                    saw_verifying.set(super::is_verifying());
+                    saw_probe.set(super::verify::has_verify_probe());
+                    drop(memo_unverified("inner", 0, || {
+                        inner_calls.set(inner_calls.get() + 1);
+                        text("v1")
+                    }));
+                    panic!("verification probe boom")
+                })
+            }))
+        }));
+    }));
+    assert_eq!(
+        res.expect_err("expected panic inside memo verification closure").downcast_ref::<&str>(),
+        Some(&"verification probe boom"),
+    );
+    assert!(saw_verifying.get() && saw_probe.get(), "panic must run inside active probe");
+    assert!(!super::is_verifying(), "memo scope stuck in verify mode after panic");
+    assert!(!super::verify::has_verify_probe(), "verify probe leaked after panic");
+    assert_eq!(inner_calls.get(), 1, "nested memo_unverified must not run before probe panic");
+
+    let reg_saw_verifying = Rc::new(Cell::new(false));
+    let reg_saw_probe = Rc::new(Cell::new(false));
+    let reg_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(region("panic-region", || {
+            reg_saw_verifying.set(super::is_verifying());
+            reg_saw_probe.set(super::verify::has_verify_probe());
+            panic!("region probe boom")
+        }));
+    }));
+    assert_eq!(
+        reg_res
+            .expect_err("expected panic inside region verification closure")
+            .downcast_ref::<&str>(),
+        Some(&"region probe boom"),
+    );
+    assert!(reg_saw_verifying.get() && reg_saw_probe.get());
+    assert!(!super::is_verifying(), "memo scope stuck in verify mode after region panic");
+    assert!(!super::verify::has_verify_probe(), "verify probe leaked after region panic");
+
+    drop(memo("panic-sibling", 0, || text("sib-1")));
+    assert!(!super::is_verifying());
+    assert!(!super::verify::has_verify_probe());
+    let (cache, _) = guard.finish();
+    assert_eq!(cache.stale_reuses().len(), 1, "{:?}", cache.stale_reuses());
+    assert!(
+        cache
+            .stale_reuses()
+            .iter()
+            .any(|w| w.contains("\"panic-sibling\"") && w.contains("sib-1")),
+        "subsequent sibling verification did not fire after panic: {:?}",
+        cache.stale_reuses(),
+    );
+
+    let guard = scope(cache);
+    drop(memo("panic-outer", 0, || {
+        col().children([
+            text("stale-after-panic"),
+            memo("mid", 0, || {
+                cached(digest("wrap"), || {
+                    memo_unverified("inner", 0, || {
+                        inner_calls.set(inner_calls.get() + 1);
+                        text("v2")
+                    })
+                })
+            }),
+        ])
+    }));
+    assert!(!super::is_verifying());
+    assert!(!super::verify::has_verify_probe());
+    let (cache, _) = guard.finish();
+    assert_eq!(inner_calls.get(), 1, "nested memo_unverified must stay skipped after recovery");
+    assert!(
+        cache
+            .stale_reuses()
+            .iter()
+            .any(|w| w.contains("\"panic-outer\"") && w.contains("stale-after-panic")),
+        "subsequent outer verification did not fire after panic: {:?}",
+        cache.stale_reuses(),
     );
     clear_stale_memo_reuses();
 }

@@ -105,6 +105,12 @@ thread_local! {
     static VERIFY_PROBE: RefCell<Option<VerifyProbe>> = const { RefCell::new(None) };
 }
 
+/// Whether a debug verification probe is currently active on this thread.
+#[cfg(all(debug_assertions, any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub fn has_verify_probe() -> bool {
+    VERIFY_PROBE.with_borrow(Option::is_some)
+}
+
 #[cfg(debug_assertions)]
 #[must_use]
 pub(super) struct ProbeGuard {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::cold::Cold;
 use crate::el::{VisualCold, VisualRare};
 
-use super::{field_opt_changed, field_opt_dbg, opt_rc_eq};
+use super::{field_opt_changed, field_opt_dbg, field_opt_dbg_redacted, opt_rc_eq};
 
 macro_rules! cmp_opt_rc_eq {
     ($a:expr, $b:expr, $name:literal) => {{
@@ -55,7 +55,7 @@ pub(super) fn diff_visual_cold(
         _ => false,
     };
     if !same_icon {
-        return Some(field_opt_dbg("icon", &a.icon, icon));
+        return Some(field_opt_dbg_redacted("icon", &a.icon, icon, is_secure));
     }
     cmp_eq!(a.icon_inked, icon_inked, "icon_inked");
     cmp_eq!(a.icon_one_color, icon_one_color, "icon_one_color");
@@ -265,12 +265,12 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_opt_eq!(a.group_color, group_color, "group_color");
     cmp_opt_eq!(a.group_fill, group_fill, "group_fill");
     cmp_opt_eq!(a.group_border, group_border, "group_border");
-    cmp_opt_eq!(a.hover_share, hover_share, "hover_share");
+    cmp_opt_str!(a.hover_share, hover_share, "hover_share", is_secure);
     cmp_eq!(a.hover_pointer_only, hover_pointer_only, "hover_pointer_only");
-    cmp_opt_eq!(a.group_focus, group_focus, "group_focus");
+    cmp_opt_str!(a.group_focus, group_focus, "group_focus", is_secure);
     cmp_opt_rc_eq!(a.group_motion, group_motion, "group_motion");
     cmp_f32!(a.icon_turn, icon_turn, "icon_turn");
-    cmp_opt_eq!(a.cache_key, cache_key, "cache_key");
+    cmp_opt_eq!(a.cache_key, cache_key, "cache_key", is_secure);
     cmp_opt_box!(a.offset_motion, offset_motion, "offset_motion");
     cmp_opt_box!(a.scale_motion, scale_motion, "scale_motion");
     cmp_opt_eq!(a.origin, origin, "origin");
@@ -292,7 +292,7 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_eq!(a.flight_in_place, flight_in_place, "flight_in_place");
     cmp_opt_eq!(a.launch_fill, launch_fill, "launch_fill");
     cmp_eq!(a.hold_landing, hold_landing, "hold_landing");
-    cmp_opt_eq!(a.row_face, row_face, "row_face");
+    cmp_opt_str!(a.row_face, row_face, "row_face", is_secure);
     cmp_opt_f32!(a.adaptive_stream, adaptive_stream, "adaptive_stream");
     cmp_opt_eq!(a.press_color, press_color, "press_color");
     cmp_opt_eq!(a.hover_border, hover_border, "hover_border");

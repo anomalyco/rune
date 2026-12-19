@@ -85,6 +85,19 @@ fn field_opt_dbg<T: std::fmt::Debug>(name: &str, a: &Option<T>, b: &Option<T>) -
     }
 }
 
+fn field_opt_dbg_redacted<T: std::fmt::Debug>(
+    name: &str,
+    a: &Option<T>,
+    b: &Option<T>,
+    redacted: bool,
+) -> String {
+    if redacted {
+        format!("{name} [redacted] -> [redacted]")
+    } else {
+        field_opt_dbg(name, a, b)
+    }
+}
+
 fn field_opt_str<S: AsRef<str>>(
     name: &str,
     a: &Option<S>,
@@ -119,20 +132,24 @@ fn diff(path: &str, kind: &'static str, detail: Option<String>) -> MemoDiff {
 }
 
 #[doc(hidden)] pub fn diff_el(reused: &El, fresh: &El) -> Option<MemoDiff> {
+    let secure = is_secure_el(reused, fresh);
     let root_path = match reused.key.as_deref().or_else(|| fresh.key.as_deref()) {
+        Some(_) if secure => "/[redacted]".to_owned(),
         Some(k) => ["/", k].concat(),
         None => "/#0".to_owned(),
     };
-    diff_el_at(reused, fresh, &root_path, false)
+    diff_el_at(reused, fresh, &root_path, secure)
 }
 
 fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<MemoDiff> {
+    let secure = inherited_secure || is_secure_el(a, b);
     if a.key.as_deref() != b.key.as_deref() {
-        return Some(diff(
-            path,
-            "key",
-            Some(format!("{:?} -> {:?}", a.key.as_deref(), b.key.as_deref())),
-        ));
+        let detail = if secure {
+            Some("[redacted] -> [redacted]".to_owned())
+        } else {
+            Some(format!("{:?} -> {:?}", a.key.as_deref(), b.key.as_deref()))
+        };
+        return Some(diff(path, "key", detail));
     }
     if a.role_name() != b.role_name() || a.explicit_group() != b.explicit_group() {
         return Some(diff(
@@ -161,7 +178,6 @@ fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<Memo
     if a.style != b.style {
         return Some(diff(path, "style", None));
     }
-    let secure = inherited_secure || is_secure_el(a, b);
     if let Some(d) = diff_visual(&a.vis, &b.vis, secure, path) {
         return Some(d);
     }
@@ -186,21 +202,20 @@ fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<Memo
         match (ca.next(), cb.next()) {
             (None, None) => return None,
             (Some(ea), Some(eb)) => {
+                let child_secure = secure || is_secure_el(ea, eb);
                 let child_path = match ea.key.as_deref().or_else(|| eb.key.as_deref()) {
+                    Some(_) if child_secure => [path, "/[redacted]"].concat(),
                     Some(k) => [path, "/", k].concat(),
                     None => format!("{path}/#{idx}"),
                 };
-                if let Some(d) = diff_el_at(ea, eb, &child_path, secure) {
+                if let Some(d) = diff_el_at(ea, eb, &child_path, child_secure) {
                     return Some(d);
                 }
                 idx += 1;
             }
             (Some(ea), None) => {
                 let a_len = idx + 1 + ca.count();
-                let extra = ea
-                    .key
-                    .as_deref()
-                    .map_or_else(|| format!("#{idx}"), str::to_owned);
+                let extra = child_key_label(ea, idx, secure);
                 return Some(diff(
                     path,
                     "children",
@@ -209,10 +224,7 @@ fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<Memo
             }
             (None, Some(eb)) => {
                 let b_len = idx + 1 + cb.count();
-                let extra = eb
-                    .key
-                    .as_deref()
-                    .map_or_else(|| format!("#{idx}"), str::to_owned);
+                let extra = child_key_label(eb, idx, secure);
                 return Some(diff(
                     path,
                     "children",
@@ -254,13 +266,22 @@ fn diff_visual(a: &Visual, b: &Visual, secure: bool, path: &str) -> Option<MemoD
     None
 }
 
+fn is_secure_node(el: &El) -> bool {
+    el.cold.a11y.secure
+        || el.text.as_ref().is_some_and(|t| t.redacted)
+        || el.cold.input.as_ref().is_some_and(|i| i.secure || i.edit.is_secure())
+}
+
 fn is_secure_el(a: &El, b: &El) -> bool {
-    a.cold.a11y.secure
-        || b.cold.a11y.secure
-        || a.text.as_ref().is_some_and(|t| t.redacted)
-        || b.text.as_ref().is_some_and(|t| t.redacted)
-        || a.cold.input.as_ref().is_some_and(|i| i.secure || i.edit.is_secure())
-        || b.cold.input.as_ref().is_some_and(|i| i.secure || i.edit.is_secure())
+    is_secure_node(a) || is_secure_node(b)
+}
+
+fn child_key_label(el: &El, idx: usize, parent_secure: bool) -> String {
+    match el.key.as_deref() {
+        Some(_) if parent_secure || is_secure_node(el) => "[redacted]".to_owned(),
+        Some(k) => k.to_owned(),
+        None => format!("#{idx}"),
+    }
 }
 
 fn diff_text(a: &El, b: &El, secure: bool, path: &str) -> Option<MemoDiff> {
@@ -535,6 +556,12 @@ macro_rules! cmp_opt_eq {
         let (lhs, rhs) = (&$a, $b);
         if lhs != rhs {
             return Some(super::field_opt_dbg($name, lhs, rhs));
+        }
+    }};
+    ($a:expr, $b:expr, $name:literal, $redacted:expr) => {{
+        let (lhs, rhs) = (&$a, $b);
+        if lhs != rhs {
+            return Some(super::field_opt_dbg_redacted($name, lhs, rhs, $redacted));
         }
     }};
 }

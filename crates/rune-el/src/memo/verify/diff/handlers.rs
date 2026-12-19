@@ -483,7 +483,7 @@ fn diff_handlers_rare(
             a.on_far_from_bottom.as_ref().map(|(d, bas, _)| (d, bas)),
             on_far_from_bottom.as_ref().map(|(d, bas, _)| (d, bas)),
         );
-        cmp_opt_eq!(fa, &fb, "on_far_from_bottom");
+        cmp_opt_eq!(fa, &fb, "on_far_from_bottom", secure);
         let (na, nb) = (
             a.on_near_top.as_ref().map(|(d, _)| *d),
             on_near_top.as_ref().map(|(d, _)| *d),
