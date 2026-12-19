@@ -313,9 +313,12 @@ fn run<F>(
             }
             Ok(Command::Cancel(reply)) => {
                 stream.stop();
-                // Close the file handle before unlinking (required on Windows).
+                let staged = sink.is_staged();
+                // Close the file handle before unlinking (required on Windows). For staged private
+                // outputs, dropping `sink` unlinks only its temporary sibling file so any existing
+                // file at `path` remains untouched.
                 drop(sink);
-                if let Some(ref file_path) = path {
+                if !staged && let Some(ref file_path) = path {
                     std::fs::remove_file(file_path).ok();
                 }
                 reply.send(()).ok();

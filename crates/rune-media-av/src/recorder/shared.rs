@@ -2,8 +2,8 @@
 //! must happen with the control unlocked, and settles the app's waker.
 
 use super::control::{
-    self, Control, Effect, Event, FakeSession, InterruptedDevice, Phase, Source, StopOutcome,
-    StoppedDevice,
+    self, Control, Effect, Event, FakeOutput, FakeSession, InterruptedDevice, Phase, Source,
+    StopOutcome, StoppedDevice,
 };
 use super::{FakeMicrophone, Level, MicPermission, RecorderError, Recording, Shared, backend, fake};
 use crate::lock::lock;
@@ -142,11 +142,21 @@ impl Shared {
             Unlocked::OpenFake { attempt, mic, path, private_file, max_duration } => {
                 let opened = mic.open().and_then(|input| {
                     let max_frames = max_duration.map(|d| super::format::max_frames_for(d, input.rate));
-                    if let Some(ref file_path) = path {
-                        // The file exists from the start, as a device recording's does.
-                        fake::write_wav(file_path, &input, 0, private_file)?;
-                    }
-                    Ok(FakeSession::new(input, path, private_file, max_frames, mic.unplug))
+                    let output = match path {
+                        Some(file_path) if private_file => {
+                            // Stage into a unique sibling file and defer atomic replacement of
+                            // `file_path` until finalization so cancelling leaves it untouched.
+                            let file = fake::stage_wav(&file_path)?;
+                            FakeOutput::Staged { path: file_path, file }
+                        }
+                        Some(file_path) => {
+                            // The file exists from the start, as a device recording's does.
+                            fake::write_wav(&file_path, &input, 0, false)?;
+                            FakeOutput::Direct(file_path)
+                        }
+                        None => FakeOutput::Memory,
+                    };
+                    Ok(FakeSession::new(input, output, max_frames, mic.unplug))
                 });
                 Some(Event::FakeOpened { attempt, opened: opened.map_err(Box::new) })
             }

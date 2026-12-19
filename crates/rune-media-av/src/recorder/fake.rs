@@ -193,13 +193,24 @@ fn encode_wav_into<W: Write>(mut out: W, input: &Input, frames: u64, data_bytes:
     out.flush()
 }
 
-/// Writes the first `frames` samples of `input` to a 16-bit mono WAV file. When `private_file`
-/// is `true`, stages into a unique sibling file (`create_new(true)`, mode `0o600` on Unix) and
-/// atomically renames it into place once flushed.
-pub(super) fn write_wav(path: &Path, input: &Input, frames: u64, private_file: bool) -> Result<(), RecorderError> {
+/// Opens a uniquely named staged sibling file (`create_new(true)`, mode `0o600` on Unix) for
+/// `path`, deferring atomic replacement of `path` until [`write_wav_file`] completes.
+pub(super) fn stage_wav(path: &Path) -> Result<super::container::OutputFile, RecorderError> {
+    super::container::OutputFile::create(path, true)
+        .map_err(|e| RecorderError::Io(format!("couldn't write {}: {e}", path.display())))
+}
+
+/// Writes the first `frames` samples of `input` into an already-opened
+/// [`OutputFile`](super::container::OutputFile) for `path`, finalizing (and atomically renaming
+/// into place if staged) once flushed.
+pub(super) fn write_wav_file(
+    path: &Path,
+    file: super::container::OutputFile,
+    input: &Input,
+    frames: u64,
+) -> Result<(), RecorderError> {
     let fail = |e: std::io::Error| RecorderError::Io(format!("couldn't write {}: {e}", path.display()));
     let data_bytes = wav_data_bytes(frames)?;
-    let file = super::container::OutputFile::create(path, private_file).map_err(fail)?;
     let mut writer = BufWriter::new(file);
     encode_wav_into(&mut writer, input, frames, data_bytes).map_err(fail)?;
     writer
@@ -207,6 +218,16 @@ pub(super) fn write_wav(path: &Path, input: &Input, frames: u64, private_file: b
         .map_err(std::io::IntoInnerError::into_error)
         .and_then(super::container::OutputFile::finish)
         .map_err(fail)
+}
+
+/// Writes the first `frames` samples of `input` to a 16-bit mono WAV file. When `private_file`
+/// is `true`, stages into a unique sibling file (`create_new(true)`, mode `0o600` on Unix) and
+/// atomically renames it into place once flushed.
+pub(super) fn write_wav(path: &Path, input: &Input, frames: u64, private_file: bool) -> Result<(), RecorderError> {
+    wav_data_bytes(frames)?;
+    let file = super::container::OutputFile::create(path, private_file)
+        .map_err(|e| RecorderError::Io(format!("couldn't write {}: {e}", path.display())))?;
+    write_wav_file(path, file, input, frames)
 }
 
 /// Encodes the first `frames` samples of `input` into an in-memory 16-bit mono WAV container.

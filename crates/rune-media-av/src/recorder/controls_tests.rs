@@ -2,7 +2,7 @@
 use super::container::{
     AudioSink, OPUS_DEFAULT_PRE_SKIP, OPUS_SAMPLE_RATE, WavFileWriter, WebmFileWriter,
 };
-use super::control::{Control, Effect, Event, FakeSession, Phase, Source, StoppedDevice};
+use super::control::{Control, Effect, Event, FakeOutput, FakeSession, Phase, Source, StoppedDevice};
 #[cfg(not(target_arch = "wasm32"))]
 use super::fake;
 use super::format::max_frames_for;
@@ -91,8 +91,7 @@ fn wait_stopped(rec: &Recorder) {
 fn dummy_fake_source() -> Source {
     Source::Fake(FakeSession::new(
         FakeMicrophone::silence().open().unwrap(),
-        None,
-        false,
+        FakeOutput::Memory,
         None,
         None,
     ))
@@ -451,6 +450,7 @@ fn private_file_enforces_0o600_on_unix_without_truncating_or_following_symlinks(
     )
     .unwrap();
     assert!(!webm_path.exists());
+    assert!(webm.is_staged());
     let staged = entries_in(&webm_dir.0);
     assert_eq!(staged.len(), 1);
     assert_eq!(mode_of(&staged[0]), 0o600);
@@ -472,12 +472,20 @@ fn private_file_enforces_0o600_on_unix_without_truncating_or_following_symlinks(
         .fake(FakeMicrophone::sine(440.0, 0.5))
         .private_file(true);
     rec.start();
-    assert_eq!(mode_of(&existing), 0o600);
-    assert_ne!(std::fs::symlink_metadata(&existing).unwrap().ino(), old_ino);
+    // Atomic replacement is deferred until finalize; only the 0o600 staged sibling is created.
+    assert_eq!(mode_of(&existing), 0o644);
+    assert_eq!(std::fs::symlink_metadata(&existing).unwrap().ino(), old_ino);
+    let staged: Vec<_> = entries_in(&dir.0)
+        .into_iter()
+        .filter(|p| p != &existing)
+        .collect();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(mode_of(&staged[0]), 0o600);
     rt.frame(0.05);
     rec.stop().unwrap();
     assert_eq!(mode_of(&existing), 0o600);
     assert_ne!(std::fs::symlink_metadata(&existing).unwrap().ino(), old_ino);
+    assert_eq!(entries_in(&dir.0), vec![existing.clone()]);
     let mut old_bytes = Vec::new();
     old_reader.read_to_end(&mut old_bytes).unwrap();
     assert_eq!(old_bytes, b"old");
@@ -499,6 +507,75 @@ fn private_file_enforces_0o600_on_unix_without_truncating_or_following_symlinks(
     assert_eq!(link_meta.permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
     assert_eq!(mode_of(&victim), 0o644);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelling_private_recording_preserves_existing_destination() {
+    let sentinel = b"existing-destination-bytes-9261";
+    let entries_in = |d: &std::path::Path| -> Vec<PathBuf> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
+    };
+
+    // 1. Private fake recording: neither start nor cancel (recording or paused) touches `dest`.
+    let fake_dir = Scratch::new("cancel-private-fake");
+    let fake_dest = fake_dir.join("keep.wav");
+    std::fs::write(&fake_dest, sentinel).unwrap();
+    let mut rt = HeadlessClock::new();
+    let rec = Recorder::to_file(&fake_dest)
+        .fake(FakeMicrophone::sine(440.0, 0.5))
+        .private_file(true);
+    rec.start();
+    assert_eq!(rec.state(), RecorderState::Recording);
+    assert_eq!(std::fs::read(&fake_dest).unwrap(), sentinel);
+    assert_eq!(entries_in(&fake_dir.0).len(), 2);
+    rt.frame(0.05);
+    rec.cancel();
+    assert_eq!(rec.state(), RecorderState::Idle);
+    assert_eq!(std::fs::read(&fake_dest).unwrap(), sentinel);
+    assert_eq!(entries_in(&fake_dir.0), vec![fake_dest.clone()]);
+
+    rec.start();
+    rt.frame(0.05);
+    rec.pause();
+    assert_eq!(rec.state(), RecorderState::Paused);
+    rec.cancel();
+    assert_eq!(rec.state(), RecorderState::Idle);
+    assert_eq!(std::fs::read(&fake_dest).unwrap(), sentinel);
+    assert_eq!(entries_in(&fake_dir.0), vec![fake_dest]);
+
+    // 2. Private PCM recording: cancel unlinks only the staged sibling file and keeps `dest`.
+    let pcm_dir = Scratch::new("cancel-private-pcm");
+    let pcm_dest = pcm_dir.join("keep-pcm.wav");
+    std::fs::write(&pcm_dest, sentinel).unwrap();
+    let pcm_rec = Recorder::to_file(&pcm_dest);
+    let attempt = pcm_rec.shared.ctl.lock().unwrap().seq.next();
+    let (stream, feeder) =
+        AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
+    let stream_obs = stream.clone();
+    let sink = WavFileWriter::create_with_privacy(&pcm_dest, 16_000, 1, true).unwrap();
+    assert!(sink.is_staged());
+    let session = pcm::start_with(
+        &pcm_rec.shared,
+        attempt,
+        Some(pcm_dest.clone()),
+        None,
+        move || {
+            let sink: Box<dyn AudioSink> = Box::new(sink);
+            Ok((stream, sink))
+        },
+    )
+    .unwrap();
+    feeder.push_samples(&[0.5f32; 800]);
+    wait_drained(&stream_obs);
+    assert_eq!(std::fs::read(&pcm_dest).unwrap(), sentinel);
+    assert_eq!(entries_in(&pcm_dir.0).len(), 2);
+    pcm::cancel(session);
+    assert_eq!(std::fs::read(&pcm_dest).unwrap(), sentinel);
+    assert_eq!(entries_in(&pcm_dir.0), vec![pcm_dest]);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

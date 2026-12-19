@@ -402,8 +402,7 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
             attempt: attempt4,
             source: super::control::Source::Fake(super::control::FakeSession::new(
                 super::FakeMicrophone::silence().open().unwrap(),
-                Some(lost_path.clone()),
-                false,
+                super::control::FakeOutput::Direct(lost_path.clone()),
                 None,
                 None,
             )),

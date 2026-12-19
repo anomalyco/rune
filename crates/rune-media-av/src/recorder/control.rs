@@ -4,11 +4,21 @@
 //! An answer from the device or a permission prompt carries the [`Attempt`] that asked for it,
 //! so one for an attempt the phase no longer holds changes nothing.
 
+use super::container::OutputFile;
 use super::fake::{self, Input};
 use super::meter::{Level, Meter};
 use super::{RecorderError, RecorderState, Recording, backend};
 use rune_core::machine::{Attempt, Effects, Seq};
 use std::path::PathBuf;
+
+/// Destination for a [`FakeSession`]: in memory, written directly to a path created at start, or
+/// staged in a private sibling file that only replaces `path` on finalization (and unlinks only
+/// the sibling file on drop).
+pub(super) enum FakeOutput {
+    Memory,
+    Direct(PathBuf),
+    Staged { path: PathBuf, file: OutputFile },
+}
 
 /// A recording from a [`FakeMicrophone`](super::FakeMicrophone), boxed so [`Event`] and
 /// [`Phase`] stay compact on the common `Tick` / `Metered` / `Pause` / `Resume` / `Stop` path.
@@ -16,8 +26,7 @@ pub(super) struct FakeSession(Box<FakeSessionInner>);
 
 struct FakeSessionInner {
     input: Input,
-    path: Option<PathBuf>,
-    private_file: bool,
+    output: FakeOutput,
     max_frames: Option<u64>,
     meter: Meter,
     /// Samples folded into the meter.
@@ -192,15 +201,13 @@ pub(super) fn frames_at(seconds: f64, rate: u32) -> u64 {
 impl FakeSession {
     pub(super) fn new(
         input: Input,
-        path: Option<PathBuf>,
-        private_file: bool,
+        output: FakeOutput,
         max_frames: Option<u64>,
         unplug: Option<f64>,
     ) -> Self {
         Self(Box::new(FakeSessionInner {
             input,
-            path,
-            private_file,
+            output,
             max_frames,
             meter: Meter::default(),
             metered: 0,
@@ -209,7 +216,7 @@ impl FakeSession {
     }
 
     pub(super) fn is_file(&self) -> bool {
-        self.0.path.is_some()
+        !matches!(self.0.output, FakeOutput::Memory)
     }
 
     /// When the input goes away, if `elapsed` has reached it.
@@ -221,12 +228,16 @@ impl FakeSession {
     pub(super) fn write_frames(self, frames: u64) -> Result<Recording, RecorderError> {
         let inner = *self.0;
         let duration = frames as f64 / f64::from(inner.input.rate.max(1));
-        match inner.path {
-            Some(path) => {
-                fake::write_wav(&path, &inner.input, frames, inner.private_file)?;
+        match inner.output {
+            FakeOutput::Direct(path) => {
+                fake::write_wav(&path, &inner.input, frames, false)?;
                 Ok(Recording { path, duration, bytes: None })
             }
-            None => {
+            FakeOutput::Staged { path, file } => {
+                fake::write_wav_file(&path, file, &inner.input, frames)?;
+                Ok(Recording { path, duration, bytes: None })
+            }
+            FakeOutput::Memory => {
                 let bytes = fake::write_wav_bytes(&inner.input, frames)?;
                 Ok(Recording { path: PathBuf::new(), duration, bytes: Some(bytes) })
             }
@@ -499,9 +510,11 @@ impl Control {
                 (Phase::Idle, Effects::two(Silence, CancelDevice(session)))
             }
             (Phase::Recording { source: Source::Fake(fake), .. } | Phase::Paused { source: Source::Fake(fake), .. }, Event::Cancel) => {
-                let effects = match fake.0.path {
-                    Some(path) => Effects::two(Silence, RemoveFile(path)),
-                    None => Effects::one(Silence),
+                let effects = match fake.0.output {
+                    FakeOutput::Direct(path) => Effects::two(Silence, RemoveFile(path)),
+                    // Dropping `FakeOutput::Staged` closes and unlinks only the temporary sibling
+                    // file, leaving any pre-existing file at `path` untouched.
+                    FakeOutput::Staged { .. } | FakeOutput::Memory => Effects::one(Silence),
                 };
                 (Phase::Idle, effects)
             }

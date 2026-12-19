@@ -55,6 +55,12 @@ impl OutputFile {
         Ok(Self { file, staged: Some((TempGuard(Some(tmp)), path.to_path_buf())) })
     }
 
+    /// Returns `true` when this output writes to a staged sibling file that is unlinked on drop and
+    /// only replaces the destination path in [`finish`](Self::finish).
+    pub(crate) const fn is_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
     /// Closes the file handle and, for staged private outputs, atomically renames the sibling file
     /// over the destination path (removing the sibling file if the rename fails). Callers wrapping
     /// `OutputFile` in a [`BufWriter`] must flush and unwrap it via [`BufWriter::into_inner`] first.
@@ -142,6 +148,13 @@ enum SinkWriter {
 }
 
 impl SinkWriter {
+    fn is_staged(&self) -> bool {
+        match self {
+            Self::File(w) => w.get_ref().is_staged(),
+            Self::Memory(_) => false,
+        }
+    }
+
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match self {
             Self::File(w) => w.write_all(buf),
@@ -194,6 +207,11 @@ const EBML_UNKNOWN_SIZE_8: [u8; 8] = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 
 /// Streaming audio encoder/muxer sink driven by the cross-platform PCM recorder loop.
 #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 pub(crate) trait AudioSink {
+    /// Returns `true` when the sink writes to a staged sibling file that is unlinked on drop and
+    /// only replaces the destination path in [`finish`](Self::finish).
+    fn is_staged(&self) -> bool {
+        false
+    }
     /// Accepts a chunk of interleaved `f32` samples in `-1.0..=1.0`.
     fn write_pcm(&mut self, samples: &[f32]) -> Result<(), RecorderError>;
     /// Flushes remaining buffered audio and finalizes container headers/indices, returning
@@ -299,6 +317,10 @@ impl WavFileWriter {
 
 #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 impl AudioSink for WavFileWriter {
+    fn is_staged(&self) -> bool {
+        self.writer.is_staged()
+    }
+
     fn write_pcm(&mut self, samples: &[f32]) -> Result<(), RecorderError> {
         if samples.is_empty() {
             return Ok(());
@@ -596,6 +618,13 @@ impl WebmFileWriter {
         self.writer.write_all(&encode_vint_fixed_8(cluster_bytes)).map_err(fail)?;
         self.writer.seek(SeekFrom::Start(self.bytes_written)).map_err(fail)?;
         Ok(())
+    }
+
+    /// Returns `true` when this writer stages into a private sibling file until
+    /// [`finalize`](Self::finalize).
+    #[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"))), allow(dead_code))]
+    pub(crate) fn is_staged(&self) -> bool {
+        self.writer.is_staged()
     }
 
     /// Closes the active cluster and patches the WebM `Duration` and `Segment` byte length.

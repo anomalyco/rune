@@ -186,7 +186,7 @@ fn frames_at_meter_to_advance_and_transition_guard_non_finite_and_extreme_values
     assert_eq!(frames_at(4e14, 48_000), u64::MAX);
 
     let input = fake::FakeMicrophone::samples(48_000, vec![0.5]).open().unwrap();
-    let mut session = FakeSession::new(input, Some(PathBuf::from("unused.wav")), false, None, None);
+    let mut session = FakeSession::new(input, FakeOutput::Direct(PathBuf::from("unused.wav")), None, None);
     let level = session.meter_to(4e14);
     assert!(level.peak_db().is_finite() && level.rms_db().is_finite());
     assert!(u64::MAX - session.0.metered < 480);
@@ -220,8 +220,7 @@ fn frames_at_meter_to_advance_and_transition_guard_non_finite_and_extreme_values
     c.step(Event::Permission { attempt, granted: Ok(()) }, Some(f64::NAN));
     let fake = FakeSession::new(
         fake::FakeMicrophone::silence().open().unwrap(),
-        Some(PathBuf::from("unused.wav")),
-        false,
+        FakeOutput::Direct(PathBuf::from("unused.wav")),
         None,
         None,
     );

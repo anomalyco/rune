@@ -254,6 +254,10 @@ impl LinuxOpusWebmSink {
 }
 
 impl AudioSink for LinuxOpusWebmSink {
+    fn is_staged(&self) -> bool {
+        self.webm.as_ref().is_some_and(WebmFileWriter::is_staged)
+    }
+
     fn write_pcm(&mut self, samples: &[f32]) -> Result<(), RecorderError> {
         self.pending.extend_from_slice(samples);
         let frame_samples = OPUS_FRAME_SAMPLES * usize::from(self.channels);
