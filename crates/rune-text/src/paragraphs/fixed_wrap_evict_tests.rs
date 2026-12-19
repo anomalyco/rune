@@ -509,3 +509,208 @@ fn waiting_wrap_running_f64_cursor_matches_drained_across_500_wrapped_lines() {
         assert_eq!(wf.visual_line(at, Affinity::Downstream), df.visual_line(at, Affinity::Downstream), "row {idx}");
     }
 }
+
+#[test]
+fn fixed_wrap_bounded_midword_defer_matches_drained_and_fails_closed() {
+    let style = TextStyle::new(13.0, 400.0).lh(17.5);
+    let make_code_doc = |count: usize, pad: bool| {
+        let mut doc = String::new();
+        let mut ranges = Vec::with_capacity(count);
+        for i in 0..count {
+            if i > 0 {
+                doc.push('\n');
+            }
+            let s = doc.len();
+            let mut row = format!("let row_{i:06} = buffer.get(index).map(|x| x + 1);");
+            if pad {
+                while row.len() < 63 {
+                    row.push(' ');
+                }
+            }
+            doc.push_str(&row);
+            ranges.push((s, doc.len()));
+        }
+        (doc, ranges)
+    };
+    let (padded_doc, padded_ranges) = make_code_doc(160, true);
+    let (unpadded_doc, unpadded_ranges) = make_code_doc(160, false);
+
+    // 1. Differential parity across #9973 window widths (both inner width minus 16 pt TextArea
+    //    padding and raw pt widths) and scales 1.0 / 1.25 / 1.333, asserting deferral at 128 and
+    //    160 pt (1.333x) where `buffer.get(index).map(|x|` breaks mid-word.
+    let mut deferred_128 = false;
+    let mut deferred_160 = false;
+    for (label_doc, doc, ranges) in [
+        ("pad", &padded_doc, &padded_ranges),
+        ("raw", &unpadded_doc, &unpadded_ranges),
+    ] {
+        for &scale in &[1.0_f32, 1.25, 1.333] {
+            for &win_pt in &[128.0_f32, 156.0, 160.0, 175.0, 1100.0] {
+                for &pad_pt in &[0.0_f32, 16.0] {
+                    let mw = (win_pt - pad_pt) * scale;
+                    let spec = editor_input(doc, style, 4, true);
+                    let mut ts = local_text_system();
+                    let pl = unwrap_pl(ts.layout_text(&spec, true, scale, Some(mw), Alignment::Start, None));
+                    let (ms, me) = ranges[80];
+                    let is_def = !pl.piece_at(ms).shaped;
+                    if label_doc == "pad" && scale == 1.333 && pad_pt == 16.0 {
+                        if win_pt == 128.0 {
+                            deferred_128 |= is_def;
+                        }
+                        if win_pt == 160.0 {
+                            deferred_160 |= is_def;
+                        }
+                    }
+                    let drained = drain_clone(&pl);
+                    let tag = format!("{label_doc} s={scale} w={win_pt}-{pad_pt}");
+                    assert_eq!(pl.total_visual_lines(), drained.total_visual_lines(), "{tag}: lines");
+                    assert_eq!(pl.height.to_bits(), drained.height.to_bits(), "{tag}: height");
+                    assert!(
+                        pl.width >= drained.width,
+                        "{tag}: provisional width {} < drained {}",
+                        pl.width,
+                        drained.width
+                    );
+                    if is_def {
+                        let mut fill_pl = Rc::clone(&pl);
+                        let mut fill_ts = local_text_system();
+                        assert_ne!(
+                            fill_ts.fill_paragraphs_in_place(&mut fill_pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY),
+                            Some(true),
+                            "{tag}: fill must not move certified height"
+                        );
+                    }
+                    if is_def {
+                        let (wf, df) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
+                        for at in ms..=me {
+                            for side in [Affinity::Upstream, Affinity::Downstream] {
+                                assert_eq!(wf.visual_line(at, side), df.visual_line(at, side), "{tag} at={at} {side:?}");
+                                let (wc, dc) = (wf.caret(at, side, 1.5), df.caret(at, side, 1.5));
+                                assert!((wc.x0 - dc.x0).abs() <= 1e-4, "{tag} at={at} {side:?}: {} vs {}", wc.x0, dc.x0);
+                                assert_eq!(wc.y0.to_bits(), dc.y0.to_bits(), "{tag} at={at} {side:?}: y0");
+                            }
+                        }
+                        let mut seen_vl = Vec::new();
+                        for at in ms..=me {
+                            let vl = df.visual_line(at, Affinity::Downstream);
+                            if seen_vl.contains(&vl) {
+                                continue;
+                            }
+                            seen_vl.push(vl);
+                            let (y0, y1) = wf.line_bounds(at, Affinity::Downstream);
+                            let ym = 0.5 * (y0 + y1);
+                            let mut x = 0.0_f32;
+                            while x <= mw + 16.0 {
+                                let (wh, dh) = (wf.hit(x, ym), df.hit(x, ym));
+                                assert_eq!((wh.index, wh.side), (dh.index, dh.side), "{tag} vl={vl:?} hit x={x}");
+                                x += 4.0;
+                            }
+                        }
+                        let (wb, db) = (wf.range_boxes(ms + 2, me - 2, false), df.range_boxes(ms + 2, me - 2, false));
+                        assert_eq!(wb.len(), db.len(), "{tag} range len");
+                        for (w, d) in wb.iter().zip(&db) {
+                            assert!((w.0.x0 - d.0.x0).abs() <= 1e-4 && (w.0.x1 - d.0.x1).abs() <= 1e-4, "{tag}: {:?} vs {:?}", w.0, d.0);
+                            assert_eq!((w.0.y0.to_bits(), w.0.y1.to_bits()), (d.0.y0.to_bits(), d.0.y1.to_bits()));
+                        }
+                        let piece = pl.piece_at(ms);
+                        let mut a11y_lines = Vec::new();
+                        let handled = pl.for_each_waiting_a11y_line_with_advances(&piece, |ls, le, _, _, _, _, _, _, _| {
+                            if ls >= ms && le <= me {
+                                a11y_lines.push((ls, le));
+                            }
+                            true
+                        });
+                        let expect_fw = pl.is_piece_fixed_wrap(piece.index);
+                        assert_eq!(handled, expect_fw, "{tag}: a11y handled matches is_fixed_wrap");
+                        if expect_fw {
+                            assert_eq!(a11y_lines.first().map(|r| r.0), Some(ms), "{tag}: a11y start");
+                            assert_eq!(a11y_lines.last().map(|r| r.1), Some(me), "{tag}: a11y end");
+                            let drained_piece = drained.piece_at(ms);
+                            assert_eq!(a11y_lines.len(), drained.paragraphs[drained_piece.index].visual_lines(), "{tag}: a11y line count");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(deferred_128, "128 pt (inner 112 pt) at 1.333x must defer offscreen code rows");
+    assert!(deferred_160, "160 pt (inner 144 pt) at 1.333x must defer offscreen code rows");
+
+    // 2. Alignments (Start/Center/Right) and exact-width caller (`measure_bounded_line_exact_width`).
+    let mut ts = local_text_system();
+    let (ms, me) = padded_ranges[80];
+    let mw_160 = (160.0 - 16.0) * 1.333;
+    for align in [Alignment::Start, Alignment::Center, Alignment::Right] {
+        let pl = unwrap_pl(ts.layout_text(&editor_input(&padded_doc, style, 4, true), true, 1.333, Some(mw_160), align, None));
+        assert!(!pl.piece_at(ms).shaped, "{align:?}: row 80 must defer");
+        let drained = drain_clone(&pl);
+        assert_eq!(pl.total_visual_lines(), drained.total_visual_lines(), "{align:?}: lines");
+        assert_eq!(pl.height.to_bits(), drained.height.to_bits(), "{align:?}: height");
+        let (wf, df) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
+        for at in ms..=me {
+            let (wc, dc) = (wf.caret(at, Affinity::Downstream, 1.5), df.caret(at, Affinity::Downstream, 1.5));
+            assert!((wc.x0 - dc.x0).abs() <= 1e-4, "{align:?} at={at}: {} vs {}", wc.x0, dc.x0);
+            assert_eq!(wc.y0.to_bits(), dc.y0.to_bits(), "{align:?} at={at}: y0");
+        }
+    }
+    // Fine width sweep verifying `measure_bounded_line` and `measure_bounded_line_exact_width`
+    // always agree with cold shaping (including kerning tokens `AVToWa`, ligature `->`, and
+    // exact-width 0-ULP `widths` whenever `measure_bounded_line_exact_width` returns `Some`).
+    let ascii = ts.ascii_line_with(style, 1.333, true, &[]).expect("inter ascii");
+    let samples = [
+        "let row_000045 = buffer.get(index).map(|x| x + 1);             ",
+        "AVToWa.get(index).map(|x| x + 1);",
+        "alpha->beta->gamma->delta + 1);",
+        "W",
+    ];
+    let mut gbuf = Vec::new();
+    let mut msums = lazy::MonoCellSums::default();
+    let mut saw_midword_defer = false;
+    let mut saw_midword_reject = false;
+    for &row in &samples {
+        for w_int in (80..=220).step_by(3) {
+            let mw = w_int as f32;
+            let cfg = lazy::FixedWrapCfg::from_ascii(&ascii, style.family, 1.333, Some(mw), NonZeroU8::new(4).unwrap(), true).expect("cfg");
+            let cold_in = TextInput { wrap_anywhere: true, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain(row, &[], style) };
+            let TextLayout::Single(cold) = ts.layout_text(&cold_in, false, 1.333, Some(mw), Alignment::Start, None) else {
+                panic!("expected Single layout");
+            };
+            if let Some(m) = cfg.measure_bounded_line(&ascii, row, None) {
+                saw_midword_defer = true;
+                assert_eq!(m.lines as usize, cold.len(), "row={row:?} w={mw}: lines");
+                assert!(m.widths[0] >= cold.width() && m.widths[1] >= cold.full_width(), "row={row:?} w={mw}: upper bound");
+                if !cfg.can_defer_printable(&ascii, row.as_bytes())
+                    && let Some((_, has_g, exact)) = cfg.measure_for_keying(&ascii, row, true, true, false, None, None, &mut gbuf, &mut msums)
+                {
+                    assert!(!has_g && !exact, "bounded !can_shape row must stay uncached (exact=false)");
+                }
+            } else if row.starts_with("let row_") && cold.len() >= 2 {
+                saw_midword_reject = true;
+            }
+            if let Some(me_w) = cfg.measure_bounded_line_exact_width(&ascii, row, None) {
+                assert_eq!(me_w.lines as usize, cold.len(), "exact row={row:?} w={mw}: lines");
+                assert_eq!(me_w.widths[0].to_bits(), cold.width().to_bits(), "exact row={row:?} w={mw}: width 0-ULP");
+                assert_eq!(me_w.widths[1].to_bits(), cold.full_width().to_bits(), "exact row={row:?} w={mw}: full_width 0-ULP");
+            }
+        }
+    }
+    assert!(saw_midword_defer && saw_midword_reject, "sweep must exercise both certified defer and fail-closed rejection");
+
+    // 3. Non-ASCII and RTL rows fail closed; `wrap_anywhere = false` on overflowing first word fails closed.
+    let cfg_narrow = lazy::FixedWrapCfg::from_ascii(&ascii, style.family, 1.333, Some(100.0), NonZeroU8::new(4).unwrap(), true).expect("cfg");
+    assert!(cfg_narrow.measure_bounded_line(&ascii, "café_unbreakable_token + 1)", None).is_none());
+    assert!(cfg_narrow.measure_bounded_line(&ascii, "שלום_unbreakable_token + 1)", None).is_none());
+    let ascii_nowa = ts.ascii_line_with(style, 1.333, false, &[]).expect("inter ascii nowa");
+    let cfg_nowa = lazy::FixedWrapCfg::from_ascii(&ascii_nowa, style.family, 1.333, Some(100.0), NonZeroU8::new(4).unwrap(), false).expect("cfg");
+    if let Some(m) = cfg_nowa.measure_bounded_line(&ascii_nowa, "let row_000045 = buffer.get(index).map(|x| x + 1);", None) {
+        let cold_in = TextInput { wrap_anywhere: false, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain("let row_000045 = buffer.get(index).map(|x| x + 1);", &[], style) };
+        let TextLayout::Single(cold) = ts.layout_text(&cold_in, false, 1.333, Some(100.0), Alignment::Start, None) else {
+            panic!("expected Single layout");
+        };
+        assert_eq!(m.lines as usize, cold.len(), "wrap_anywhere=false must still match cold lines");
+    }
+    // Single-char overflow at tiny width fails closed.
+    let cfg_tiny = lazy::FixedWrapCfg::from_ascii(&ascii, style.family, 1.333, Some(2.0), NonZeroU8::new(4).unwrap(), true).expect("cfg");
+    assert!(cfg_tiny.measure_bounded_line(&ascii, "W", None).is_none());
+    assert!(cfg_tiny.measure_bounded_line(&ascii, "W ", None).is_none());
+}

@@ -71,6 +71,16 @@ fn valid_bound_pair(lo: i32, hi: i32) -> bool {
     (0..UNBOUNDED_ADVANCE).contains(&lo) && (0..UNBOUNDED_ADVANCE).contains(&hi) && lo <= hi
 }
 
+/// Certified mid-word emergency break for an overflowing first word under `wrap_anywhere`.
+#[derive(Clone, Copy)]
+struct MidBreak {
+    idx: usize,
+    lo: f32,
+    hi: f32,
+    exact_x: f32,
+    clean: bool,
+}
+
 impl FixedWrapCfg {
     fn bounded_context<'a>(
         self,
@@ -118,8 +128,11 @@ impl FixedWrapCfg {
     /// Clean bytes (outside all `plan_segments` dirty spans, or outside `gsub_mutable_mask` along
     /// with their right neighbor) use exact `plan.char_advance`; dirty mutable bytes use the
     /// audited run-length-scoped `[min, max]` bounds with directed `f32` rounding slack. Any word
-    /// whose width interval straddles `max_width`, any overflowing ligature run with an interior
-    /// soft-break opportunity, or any overflowing first word under `wrap_anywhere` fails closed.
+    /// whose width interval straddles `max_width` or any overflowing ligature run with an interior
+    /// soft-break opportunity fails closed. An overflowing first word under `wrap_anywhere` breaks
+    /// mid-word only when every byte from `line_start` through the overflowing byte `brk` is a
+    /// non-space single-byte cluster (`rl == 1`), `prefix_hi[..brk] <= max_width` (for
+    /// `brk > line_start + 1`), and `prefix_lo[..=brk] > max_width`; otherwise it fails closed.
     /// Returns an empty break-validity interval so callers never cache `!can_shape` rows.
     pub(in crate::paragraphs) fn measure_bounded_line(
         self,
@@ -190,6 +203,8 @@ impl FixedWrapCfg {
             let (mut cur_exact_x, mut cur_exact_ws_start, mut cur_clean) =
                 (exact_x, exact_ws_start, line_clean);
             let (mut has_nonws, mut has_amb) = (false, false);
+            let mut mid_ok = w_start == line_start && self.wrap_anywhere;
+            let mut mid_break: Option<MidBreak> = None;
             let mut j = i;
             while j < bytes.len() {
                 if j > w_start && is_soft_wrap_before(bytes, j) {
@@ -202,6 +217,11 @@ impl FixedWrapCfg {
                     }
                 }
                 let rl = r - j;
+                if mid_ok && (rl != 1 || bytes[j] == b' ') {
+                    mid_ok = false;
+                }
+                let (prev_lo, prev_hi, prev_exact_x, prev_clean) =
+                    (cur_lo, cur_hi, cur_exact_x, cur_clean);
                 if rl >= 2 && ((j + 1)..r).any(|k| is_soft_wrap_before(bytes, k)) {
                     has_amb = true;
                 }
@@ -272,12 +292,44 @@ impl FixedWrapCfg {
                     nonws_lo = cur_lo;
                     nonws_hi = cur_hi;
                 }
+                if mid_ok && j > line_start && cur_hi > avail {
+                    if cur_lo <= avail {
+                        return None;
+                    }
+                    mid_break = Some(MidBreak {
+                        idx: j,
+                        lo: prev_lo,
+                        hi: prev_hi,
+                        exact_x: prev_exact_x,
+                        clean: prev_clean,
+                    });
+                    break;
+                }
                 j = r;
             }
-            if w_start == line_start || !has_nonws || nonws_hi <= avail {
-                if w_start == line_start && nonws_hi > avail && (has_amb || self.wrap_anywhere) {
+            if w_start == line_start && nonws_hi > avail {
+                if let Some(mb) = mid_break {
+                    if mb.clean {
+                        clean_w = clean_w.max(mb.exact_x);
+                        clean_fw = clean_fw.max(mb.exact_x);
+                    } else {
+                        dirty_w_lo = dirty_w_lo.max(mb.lo);
+                        dirty_w_hi = dirty_w_hi.max(mb.hi);
+                        dirty_fw_lo = dirty_fw_lo.max(mb.lo);
+                        dirty_fw_hi = dirty_fw_hi.max(mb.hi);
+                    }
+                    lines = lines.saturating_add(1);
+                    line_start = mb.idx;
+                    i = mb.idx;
+                    (lox, hix, line_nonws_lo, line_nonws_hi) = (0.0, 0.0, 0.0, 0.0);
+                    (exact_x, exact_ws_start, line_clean) = (0.0, mb.idx, true);
+                    continue;
+                }
+                if has_amb || self.wrap_anywhere {
                     return None;
                 }
+            }
+            if w_start == line_start || !has_nonws || nonws_hi <= avail {
                 lox = cur_lo;
                 hix = cur_hi;
                 exact_x = cur_exact_x;
