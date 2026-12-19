@@ -59,6 +59,7 @@ fn atlas_smoothing_snaps_scroll_pose_while_windfoil_keeps_subpixel_outlines() {
             }))
     }
 
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let _default_env = ScopedScrollPixelSnap::set(None);
     let mut atlas_rt = Runtime::new((), view, (280.0, 220.0), Env::new(true, 1.5));
     atlas_rt.set_system_reduced_motion(false);

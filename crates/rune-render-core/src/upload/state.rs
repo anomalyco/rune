@@ -357,6 +357,9 @@ impl Uploads {
         {
             self.spatial_write_bytes += bytes;
         }
+        if let Some(sp) = self.spatial.as_deref_mut() {
+            sp.bytes_uploaded = sp.bytes_uploaded.saturating_add(bytes);
+        }
         if let Some(arena) = self.chunks.as_deref_mut() {
             arena.spatial_bytes_uploaded = arena.spatial_bytes_uploaded.saturating_add(bytes);
         }
@@ -384,6 +387,9 @@ impl Uploads {
         self.next = None;
         self.next_patched.clear();
         self.next_prefix = None;
+        if let Some(a) = self.chunks.as_deref_mut() {
+            a.held_paint = None;
+        }
         self.shadow_stamp = None;
         self.reset_shadow_hysteresis();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);

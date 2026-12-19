@@ -28,6 +28,7 @@ pub use rune_present::timing::fast_paths::PaintKeepMissReason;
 pub use rune_present::timing::fast_paths::PoseFastPathSnapshot;
 pub use rune_present::timing::fast_paths::RemountBlockerCounts;
 pub use rune_present::timing::fast_paths::RemountFastPathSnapshot;
+pub use rune_present::timing::fast_paths::SpatialFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadRejectCounts;
 pub use rune_present::timing::gpu::{

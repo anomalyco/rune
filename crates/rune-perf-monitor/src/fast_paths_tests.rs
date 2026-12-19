@@ -909,3 +909,70 @@ fn pacing_watchdog_phase_shift_and_signed_lead_round_trip_in_perf_json() {
     let after_reset = mon.snapshot(t(base, 2_000)).fast_paths().unwrap().pacing.unwrap();
     assert_eq!(after_reset.interval_resets, 1);
 }
+
+#[test]
+fn spatial_fast_path_deltas_resets_and_json_round_trip() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+    let rem = mk_remount(1, 1, 0, 0);
+
+    let mut s0 = SpatialFastPathSnapshot::new().with_producer(77_001);
+    s0.spatial_nodes_active = 4;
+    s0.spatial_upload_bytes = 96;
+    s0.chunk_hits = 10;
+    s0.chunk_misses = 2;
+    let fp0 = FrameFastPaths::new(1, 0, rem, None).with_spatial(Some(s0));
+    mon.observe(FrameObservation::FastPaths(&fp0));
+
+    // Gauge drop (`spatial_nodes_active` 4 -> 2) preserves the active interval.
+    let mut s1 = s0;
+    s1.spatial_nodes_active = 2;
+    s1.spatial_upload_bytes = 144;
+    s1.chunk_hits = 13;
+    s1.chunk_misses = 3;
+    let fp1 = FrameFastPaths::new(1, 1, rem, None).with_spatial(Some(s1));
+    mon.observe(FrameObservation::FastPaths(&fp1));
+
+    let rep = mon.snapshot(t(base, 1_000)).fast_paths().unwrap().spatial.unwrap();
+    assert_eq!(rep.observed_samples, 2);
+    assert_eq!(rep.interval_resets, 0);
+    assert_eq!(rep.spatial_nodes_active, 2);
+    assert_eq!(rep.spatial_upload_bytes, 48);
+    assert_eq!(rep.chunk_hits, 3);
+    assert_eq!(rep.chunk_misses, 1);
+
+    let raw = mon
+        .capture_export_at(t(base, 1_000), ExportMeta::default(), None, "active")
+        .to_json_string();
+    assert!(!raw.contains("77001"));
+    let sp = parse_json(&raw);
+    let obj = sp.get("fastPaths").get("spatial");
+    assert_eq!(obj.get("observedSamples").as_f64(), 2.0);
+    assert_eq!(obj.get("intervalResets").as_f64(), 0.0);
+    assert_eq!(obj.get("spatialNodesActive").as_f64(), 2.0);
+    assert_eq!(obj.get("spatialUploadBytes").as_f64(), 48.0);
+    assert_eq!(obj.get("chunkHits").as_f64(), 3.0);
+    assert_eq!(obj.get("chunkMisses").as_f64(), 1.0);
+
+    // Decreasing a cumulative counter (e.g. chunk arena dropped on give_back) resets the interval.
+    let mut s2 = s1;
+    s2.spatial_nodes_active = 1;
+    s2.chunk_hits = 0;
+    let fp2 = FrameFastPaths::new(1, 2, rem, None).with_spatial(Some(s2));
+    mon.observe(FrameObservation::FastPaths(&fp2));
+    let after = mon.snapshot(t(base, 2_000)).fast_paths().unwrap().spatial.unwrap();
+    assert_eq!(after.interval_resets, 1);
+    assert_eq!(after.observed_samples, 1);
+    assert_eq!(after.spatial_nodes_active, 1);
+    assert_eq!(after.spatial_upload_bytes, 0);
+    assert_eq!(after.chunk_hits, 0);
+    assert_eq!(after.chunk_misses, 0);
+
+    // Switching producer ID also resets the interval.
+    let s3 = s2.with_producer(77_002);
+    let fp3 = FrameFastPaths::new(1, 3, rem, None).with_spatial(Some(s3));
+    mon.observe(FrameObservation::FastPaths(&fp3));
+    let switched = mon.snapshot(t(base, 3_000)).fast_paths().unwrap().spatial.unwrap();
+    assert_eq!(switched.interval_resets, 2);
+}

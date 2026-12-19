@@ -10,6 +10,7 @@ mod diagnostics;
 
 pub use diagnostics::{
     PacingFastPathSnapshot, PaintKeepFastPathSnapshot, PaintKeepMissReason, PoseFastPathSnapshot,
+    SpatialFastPathSnapshot,
 };
 
 /// First cross-boundary dependency that prevented a bounded remount, by category.
@@ -405,6 +406,7 @@ pub struct FrameFastPaths {
     paint_keep: Option<PaintKeepFastPathSnapshot>,
     pose: Option<PoseFastPathSnapshot>,
     pacing: Option<PacingFastPathSnapshot>,
+    spatial: Option<SpatialFastPathSnapshot>,
 }
 
 impl FrameFastPaths {
@@ -425,6 +427,7 @@ impl FrameFastPaths {
             paint_keep: None,
             pose: None,
             pacing: None,
+            spatial: None,
         }
     }
 
@@ -453,6 +456,13 @@ impl FrameFastPaths {
     #[inline]
     pub const fn with_pacing(mut self, pacing: Option<PacingFastPathSnapshot>) -> Self {
         self.pacing = pacing;
+        self
+    }
+
+    /// Attaches active spatial-node count and cumulative chunk-arena upload totals for this window.
+    #[inline]
+    pub const fn with_spatial(mut self, spatial: Option<SpatialFastPathSnapshot>) -> Self {
+        self.spatial = spatial;
         self
     }
 
@@ -505,6 +515,12 @@ impl FrameFastPaths {
     #[inline]
     pub const fn pacing(&self) -> Option<&PacingFastPathSnapshot> {
         self.pacing.as_ref()
+    }
+
+    /// Active spatial-node count and cumulative chunk-arena upload totals when supplied by the host.
+    #[inline]
+    pub const fn spatial(&self) -> Option<&SpatialFastPathSnapshot> {
+        self.spatial.as_ref()
     }
 }
 #[cfg(test)]

@@ -356,7 +356,8 @@ fn run_drag_frame_inner<S: DragSeam>(
         )
         .with_damage(damage_snap)
         .with_paint_keep(Some(rt.fast_path_paint_keep_snapshot()))
-        .with_pose(Some(rt.fast_path_pose_snapshot()));
+        .with_pose(Some(rt.fast_path_pose_snapshot()))
+        .with_spatial(Some(renderer.fast_path_spatial_snapshot(rt.spatial_nodes().len())));
         consumers.frame_reports.deliver_fast_paths(&snapshot);
     }
     let _ = consumers.frame_reports.drawn_with_present(

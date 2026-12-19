@@ -118,7 +118,7 @@ pub struct ChunkArena {
     frame: u64,
     active: bool,
     pub(crate) active_chunks: Vec<ActiveChunk>,
-    held_paint: Option<(u64, usize)>,
+    pub(crate) held_paint: Option<(u64, usize)>,
     pub chunk_hits: u64,
     pub chunk_misses: u64,
     pub chunk_bytes_uploaded: u64,
