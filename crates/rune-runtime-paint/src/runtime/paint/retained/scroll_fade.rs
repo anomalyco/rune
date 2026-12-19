@@ -431,12 +431,14 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
             raw_bottom * s
         };
         let expected_top_px = (base_bounds.y * s).round();
+        let eff_top_px = outer_clip_px[1].max(expected_top_px);
         if !bottom.is_finite()
             || !expected_top_px.is_finite()
             || !outer_clip_px[1].is_finite()
             || (bottom - bottom.round()).abs() > OVERLAP_EPS_PX
+            || (eff_top_px - eff_top_px.round()).abs() > OVERLAP_EPS_PX
             || bottom < expected_top_px - OVERLAP_EPS_PX
-            || outer_clip_px[1] > expected_top_px + OVERLAP_EPS_PX
+            || outer_clip_px[1] > bottom + OVERLAP_EPS_PX
         {
             return ScrollFadeCapture::INVALID;
         }
@@ -483,17 +485,27 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
         }
         let expected_top_px = (cap.base_bounds.y * s).round();
         let expected_bottom_px = (cap.base_bounds.bottom() * s).round();
+        let header_inset_px = if sf_cap.has_below_sticky_header
+            && sf_cap.top_inset_px.is_finite()
+            && sf_cap.top_inset_px > 0.0
+        {
+            sf_cap.top_inset_px.round()
+        } else {
+            0.0
+        };
+        let rows_origin_px = expected_top_px + header_inset_px;
         if !all_finite(cap.outer_clip_px)
             || !expected_top_px.is_finite()
             || !expected_bottom_px.is_finite()
-            || cap.outer_clip_px[1] > expected_top_px + OVERLAP_EPS_PX
+            || !rows_origin_px.is_finite()
+            || cap.outer_clip_px[1] > rows_origin_px + OVERLAP_EPS_PX
             || cap.outer_clip_px[3] < expected_bottom_px - OVERLAP_EPS_PX
         {
             return Err((FallbackReason::NonRectangularClip, false));
         }
         let vp_clip_px = [
             cap.outer_clip_px[0].max((cap.base_bounds.x * s).round()),
-            expected_top_px,
+            cap.outer_clip_px[1].max(expected_top_px),
             cap.outer_clip_px[2].min((cap.base_bounds.right() * s).round()),
             expected_bottom_px,
         ];
@@ -503,12 +515,11 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
         {
             return Err((FallbackReason::NonRectangularClip, false));
         }
-        let top_inset_px = if sf_cap.top_inset_px.is_finite() && sf_cap.top_inset_px > 0.0 {
-            sf_cap.top_inset_px.round()
-        } else {
-            0.0
-        };
-        let rows_y0 = (vp_clip_px[1] + top_inset_px).min(vp_clip_px[3]);
+        let eff_top_px = vp_clip_px[1].round();
+        let rows_y0 = rows_origin_px.max(eff_top_px).min(vp_clip_px[3]);
+        // Inset relative to the visible outer clip (`scissor_px[1]`) so `rows_scissor_top_px`
+        // and CPU composition do not double-count the header slice already clipped by ancestors.
+        let top_inset_px = (rows_y0 - eff_top_px).max(0.0).round();
         let edges = node.scroll_edges;
         let style = edges.fade_style;
         let top_enabled = (!style.end_only || sf_cap.has_below_sticky_header) && edges.fade > 0.0;
@@ -569,7 +580,7 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                     if bot_w_px > 0.0 && hdr_bot_px > vp_clip_px[3] - bot_w_px {
                         return Err((FallbackReason::NonRectangularClip, false));
                     }
-                    if top_inset_px > 0.0
+                    if header_inset_px > 0.0
                         && self.tree.nodes.get(node_idx).and_then(|n| n.parent())
                             != Some(cap.node_index)
                         && hdr_top_px < rows_y0 - 0.5
@@ -579,7 +590,9 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                 }
             }
             if top_w_px > 0.0 {
-                let top_inset_pt = f64::from(top_inset_px) / f64::from(s);
+                // `sticky_top_phase_for_node` measures `y_stick`/`y_push` from the scrollport's
+                // unclipped top edge (`expected_top_px`), so keep the full header inset here.
+                let top_inset_pt = f64::from(header_inset_px) / f64::from(s);
                 let top_w_pt = f64::from(top_w_px) / f64::from(s);
                 let drawn_y = (!matches!(st.drawn, crate::runtime::PixelHold::Unseen))
                     .then(|| st.drawn.y());

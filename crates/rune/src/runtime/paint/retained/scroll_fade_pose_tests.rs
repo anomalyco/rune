@@ -476,12 +476,110 @@ fn timeline_sticky_header_spacer_and_clamped_trigger_admit_pose_only() {
 }
 
 #[test]
+fn timeline_below_sticky_outer_clip_at_header_bottom_admits_without_double_inset() {
+    const STAGE_Y: f32 = 12.0;
+    const HEADER_H: f32 = 40.0;
+    const BOTTOM: f32 = STAGE_Y + HEADER_H;
+    fn view(clip_extra: &f32, _: &mut Cx<f32>) -> El {
+        let clip_top = HEADER_H + *clip_extra;
+        let spec = RetainedLayerSpec::new(RetainedLayerId(61)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 1200.0),
+            0.0,
+        ));
+        col()
+            .w_full()
+            .h_full()
+            .fill(BG)
+            .child(el().key("top-pad").size(240.0, STAGE_Y))
+            .child(
+                col()
+                    .key("timeline-stage")
+                    .mt(clip_top)
+                    .size(240.0, 220.0 - clip_top)
+                    .clip_y()
+                    .child(
+                        col()
+                            .key("scroll-1")
+                            .mt(-clip_top)
+                            .size(240.0, 220.0)
+                            .scroll(ScrollSpec { stick_bottom: false })
+                            .scroll_fade(
+                                ScrollFade::strength(16.0)
+                                    .linear()
+                                    .full_at(0.01)
+                                    .below_sticky()
+                                    .with_end(ScrollFade::strength(0.0)),
+                            )
+                            .child(el().key("header-spacer").size(240.0, HEADER_H).sticky_top(0.0))
+                            .child(
+                                col()
+                                    .key("turn-wrap")
+                                    .size(240.0, 800.0)
+                                    .child(el().key("pad").size(240.0, 20.0).fill(CARD_A))
+                                    .child(
+                                        el().key("trigger")
+                                            .size(240.0, 28.0)
+                                            .fill(HEADER_BG)
+                                            .sticky_top(HEADER_H),
+                                    )
+                                    .child(el().key("rows").size(240.0, 752.0).fill(CARD_B)),
+                            )
+                            .retained_layer(spec),
+                    ),
+            )
+    }
+
+    // Flush-to-header (`extra = 0`) and partial-header (`extra = -16`) ancestor clips stay clear
+    // of the fade band at `BOTTOM = 52` and must not double-add `HEADER_H` to `scissor_px[1]`.
+    for (clip_extra, expected_scissor_y, expected_inset) in [(0.0_f32, 52u32, 0.0_f32), (-16.0, 36, 16.0)] {
+        let mut rt = Runtime::new(clip_extra, view, (260.0, 260.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        // At scroll_y = 0, unstuck `trigger` (t0=60) reaches `[52, 68]` at `y = 4`, proving
+        // `threshold_bounds` still subtracts the full `HEADER_H` rather than clipped `top_inset_px`.
+        let c0 = rt
+            .present_layer_content(RetainedLayerId(61))
+            .expect("flush/partial below_sticky clip must certify at scroll_y = 0");
+        assert!(!c0.painted_coverage.threshold_bounds.admits(5.0));
+
+        wheel_y(&mut rt, -120.0, GesturePhase::Began);
+        settle(&mut rt);
+        let content = rt
+            .present_layer_content(RetainedLayerId(61))
+            .expect("clipped below_sticky timeline with clamped trigger must certify");
+        assert_eq!(content.base_bounds.y, STAGE_Y);
+        let sf = content.scroll_fade.expect("scroll_fade must be certified");
+        assert_eq!(sf.top_inset_px, expected_inset);
+        assert_eq!(content.stationary_span_count, 1, "clamped trigger must stay stationary");
+        let plan0 = rt.present_arm_pose_headless([260, 260]).expect("must arm PoseOnly");
+        assert_eq!(plan0.fade_count, 2);
+        assert_eq!(plan0.scissor_px[1], expected_scissor_y);
+        assert_eq!(plan0.rows_scissor_top_px, BOTTOM as u32);
+        assert_eq!(plan0.fade_quads[0].rect[1], BOTTOM);
+        assert_eq!(plan0.fade_quads[0].clip[1], BOTTOM);
+        assert_eq!(plan0.fade_quads[0].clip[3], BOTTOM + 16.0);
+
+        wheel_y(&mut rt, -24.0, GesturePhase::Moved);
+        let plan1 = rt.present_step_pose_headless([260, 260]).expect("must step PoseOnly");
+        assert_eq!(plan1.rows_scissor_top_px, BOTTOM as u32);
+        assert_eq!(plan1.fade_quads[0].clip[1], BOTTOM);
+    }
+
+    // Clipping 4 px past `BOTTOM` truncates the top fade ramp and must still fail closed.
+    let mut deep = Runtime::new(4.0_f32, view, (260.0, 260.0), Env::new(true, 1.0));
+    settle(&mut deep);
+    wheel_y(&mut deep, -120.0, GesturePhase::Began);
+    settle(&mut deep);
+    assert!(deep.present_layer_content(RetainedLayerId(61)).is_none());
+}
+
+#[test]
 fn vertically_truncated_scrollport_fails_closed() {
     #[derive(Clone, Copy)]
     enum ClipCase {
         Top,
         Bottom,
         TopBelowSticky,
+        TopAboveBelowSticky,
         Unclipped,
     }
     fn view(case: &ClipCase, _: &mut Cx<ClipCase>) -> El {
@@ -492,7 +590,8 @@ fn vertically_truncated_scrollport_fails_closed() {
         let (clip_y, clip_h, vp_y, below_sticky) = match *case {
             ClipCase::Top => (30.0, 160.0, -30.0, false),
             ClipCase::Bottom => (0.0, 100.0, 0.0, false),
-            ClipCase::TopBelowSticky => (20.0, 180.0, -20.0, true),
+            ClipCase::TopBelowSticky => (44.0, 160.0, -44.0, true),
+            ClipCase::TopAboveBelowSticky => (20.0, 180.0, -20.0, true),
             ClipCase::Unclipped => (0.0, 200.0, 0.0, false),
         };
         let fade = if below_sticky {
@@ -524,6 +623,13 @@ fn vertically_truncated_scrollport_fails_closed() {
         let _ = rt.frame(0.0);
         assert!(rt.present_layer_content(RetainedLayerId(65)).is_none(), "truncated scrollport must fail closed");
     }
+    let mut above = Runtime::new(ClipCase::TopAboveBelowSticky, view, (240.0, 220.0), Env::new(true, 1.0));
+    settle(&mut above);
+    let sf = above
+        .present_layer_content(RetainedLayerId(65))
+        .and_then(|c| c.scroll_fade)
+        .expect("clip above below_sticky header bottom must certify");
+    assert_eq!(sf.top_inset_px, 20.0);
     let mut ok = Runtime::new(ClipCase::Unclipped, view, (240.0, 220.0), Env::new(true, 1.0));
     let _ = ok.frame(0.0);
     assert!(ok.present_layer_content(RetainedLayerId(65)).and_then(|c| c.scroll_fade).is_some());
