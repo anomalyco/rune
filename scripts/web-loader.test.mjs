@@ -1826,3 +1826,212 @@ test('bootRune speculatively fetches non-split wasm without speculatively import
     assert.equal(misFetched[0].signal.aborted, true);
     assert.deepEqual(misImported, ['https://example.test/app/app-webgl.js']);
 });
+
+test('bootRune uses splitLoaderOptions.fetch for speculative and subsequent split fetches without touching globalThis.fetch', async () => {
+    const defer = () => {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+    };
+    const chunkLoaderMod = await import('./web-chunk-loader.mjs');
+    const encodeU32 = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+        return out;
+    };
+    const encodeStr = (s) => { const b = [...new TextEncoder().encode(s)]; return [...encodeU32(b.length), ...b]; };
+    const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+    const encodeCustom = (name, text) => encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+    const buildId = '1122334455667788';
+    const mainBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(7, [1, ...encodeStr('memory'), 0x02, 0]),
+        ...encodeCustom('rune_build_id', buildId),
+    ]);
+    const routeBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('val'), 0x00, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, 77, 0x0b]),
+    ]);
+    const manifest = {
+        build_id: buildId,
+        main: { file: 'app_bg.wasm', raw_bytes: mainBytes.length },
+        shared: null,
+        chunks: [{ name: 'route', file: 'route.aaaaaaaaaaaa.wasm', raw_bytes: routeBytes.length, imports: ['main'], split_points: [] }],
+    };
+    const splitVersions = {
+        chunkLoader: 'cl9',
+        webgpu: { js: 'gj', wasm: 'gw', manifest: 'gm' },
+        webgl: { js: 'lj', wasm: 'lw', manifest: 'lm' },
+    };
+
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+    Object.defineProperty(globalThis, 'fetch', {
+        configurable: true,
+        value: () => { throw new Error('globalThis.fetch must not be called when splitLoaderOptions.fetch is supplied'); },
+    });
+    try {
+        const adapterCalled = defer();
+        const adapterGate = defer();
+        const customCalls = [];
+        const customFetch = async (url) => {
+            const s = String(url);
+            customCalls.push(s);
+            const clean = s.split('?')[0];
+            if (clean.endsWith('/split-manifest.json')) return { ok: true, status: 200, json: async () => manifest };
+            if (clean.endsWith('/app_bg.wasm')) return { ok: true, status: 200, arrayBuffer: async () => mainBytes.buffer.slice(0) };
+            if (clean.endsWith('/route.aaaaaaaaaaaa.wasm')) return { ok: true, status: 200, arrayBuffer: async () => routeBytes.buffer.slice(0) };
+            return { ok: false, status: 404 };
+        };
+
+        const bootPromise = bootRune({
+            navigator: { gpu: { requestAdapter() { adapterCalled.resolve(); return adapterGate.promise; } } },
+            search: '',
+            baseUrl: 'https://example.test/app',
+            storage: makeMemoryStorage(),
+            localStorage: makeMemoryStorage(),
+            eventTarget: makeEventTarget(),
+            global: {},
+            versions: splitVersions,
+            splitLoaderOptions: { fetch: customFetch },
+            importModule: async (spec) => (spec.includes('chunk-loader.js')
+                ? chunkLoaderMod
+                : { default: async ({ module_or_path }) => (await WebAssembly.instantiate(module_or_path)).exports }),
+        });
+
+        await adapterCalled.promise;
+        assert.deepEqual(customCalls, [
+            'https://example.test/app/app_bg.wasm?v=gw',
+            'https://example.test/app/split-manifest.json?v=gm',
+        ]);
+
+        adapterGate.resolve({});
+        const res = await bootPromise;
+        assert.equal(res.variant, 'webgpu');
+        const route = await res.splitLoader.load('route');
+        assert.equal(route.exports.val(), 77);
+        assert.deepEqual(customCalls, [
+            'https://example.test/app/app_bg.wasm?v=gw',
+            'https://example.test/app/split-manifest.json?v=gm',
+            'https://example.test/app/route.aaaaaaaaaaaa.wasm',
+        ]);
+        res.splitLoader.destroy();
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origWindowDesc) Object.defineProperty(globalThis, 'window', origWindowDesc);
+        else delete globalThis.window;
+    }
+});
+
+test('bootRune forwards top-level prefetchChunks to createSplitLoader unless splitLoaderOptions.prefetchChunks is set', async () => {
+    const chunkLoaderMod = await import('./web-chunk-loader.mjs');
+    const defer = () => {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+    };
+    const encodeU32 = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+        return out;
+    };
+    const encodeStr = (s) => { const b = [...new TextEncoder().encode(s)]; return [...encodeU32(b.length), ...b]; };
+    const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+    const encodeCustom = (name, text) => encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+    const buildId = 'aabbccddeeff0011';
+    const mainBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(7, [1, ...encodeStr('memory'), 0x02, 0]),
+        ...encodeCustom('rune_build_id', buildId),
+    ]);
+    const routeBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('val'), 0x00, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, 9, 0x0b]),
+    ]);
+    const manifest = {
+        build_id: buildId,
+        main: { file: 'app_bg.wasm', raw_bytes: mainBytes.length },
+        shared: null,
+        chunks: [
+            { name: 'route', file: 'route.111111111111.wasm', raw_bytes: routeBytes.length, imports: ['main'], split_points: [] },
+            { name: 'other', file: 'other.222222222222.wasm', raw_bytes: routeBytes.length, imports: ['main'], split_points: [] },
+        ],
+    };
+    const splitVersions = {
+        chunkLoader: 'cl10',
+        webgpu: { js: 'gj', wasm: 'gw', manifest: 'gm' },
+        webgl: { js: 'lj', wasm: 'lw', manifest: 'lm' },
+    };
+
+    const routeFetched = defer();
+    const calls = [];
+    const res = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        global: {},
+        versions: splitVersions,
+        prefetchChunks: ['route'],
+        fetch: async (url) => {
+            const clean = String(url).split('?')[0];
+            calls.push(clean);
+            if (clean.endsWith('/split-manifest.json')) return { ok: true, status: 200, json: async () => manifest };
+            if (clean.endsWith('/app_bg.wasm')) return { ok: true, status: 200, arrayBuffer: async () => mainBytes.buffer.slice(0) };
+            if (clean.endsWith('/route.111111111111.wasm')) {
+                routeFetched.resolve();
+                return { ok: true, status: 200, arrayBuffer: async () => routeBytes.buffer.slice(0) };
+            }
+            return { ok: false, status: 404 };
+        },
+        importModule: async (spec) => (spec.includes('chunk-loader.js')
+            ? chunkLoaderMod
+            : { default: async ({ module_or_path }) => (await WebAssembly.instantiate(module_or_path)).exports }),
+    });
+    await routeFetched.promise;
+    const loaded = await res.splitLoader.load('route');
+    assert.equal(loaded.exports.val(), 9);
+    assert.equal(calls.filter((u) => u.endsWith('/route.111111111111.wasm')).length, 1);
+    res.splitLoader.destroy();
+
+    // Explicit splitLoaderOptions.prefetchChunks takes precedence over top-level prefetchChunks.
+    let seenPrefetch = null;
+    const overrideRes = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        versions: splitVersions,
+        prefetchChunks: ['route'],
+        splitLoaderOptions: { prefetchChunks: ['other'] },
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+        importModule: async (spec) => (spec.includes('chunk-loader.js')
+            ? {
+                createSplitLoader(opts) {
+                    seenPrefetch = opts.prefetchChunks;
+                    return { compileMain: async () => ({}), getManifest: async () => ({}), bindMain() {}, destroy() {} };
+                },
+            }
+            : { default: async () => ({}) }),
+    });
+    assert.deepEqual(seenPrefetch, ['other']);
+    assert.equal(overrideRes.variant, 'webgpu');
+});

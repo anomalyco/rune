@@ -274,7 +274,36 @@ file_sha256_16() {
     printf '%s\n' "${hash%$'\r'}"
 }
 
+collect_inline_wasm_probes() {
+    local loader_src=$1 wasm_features_json=${2:-$DEFAULT_WASM_FEATURES_JSON} out_val
+    out_val=$(python3 - "$loader_src" "$wasm_features_json" <<'PY'
+import json, pathlib, re, sys
+
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+features = json.loads(sys.argv[2])
+if not isinstance(features, list):
+    print("null")
+    sys.exit(0)
+block = re.search(r"export const WASM_FEATURE_PROBES = Object\.freeze\(\{([\s\S]*?)\}\);", src)
+if not block:
+    sys.exit(f"missing WASM_FEATURE_PROBES in {sys.argv[1]}")
+probes = {}
+for m in re.finditer(r"'([^']+)':\s*wasmModule\(([\s\S]*?)\)", block.group(1)):
+    probes[m.group(1)] = [int(tok, 0) for tok in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(2))]
+selected = []
+for feat in features:
+    if not isinstance(feat, str) or feat not in probes:
+        print("null")
+        sys.exit(0)
+    selected.append(probes[feat])
+print(json.dumps(selected, separators=(",", ":")))
+PY
+) || return 1
+    printf '%s\n' "${out_val%$'\r'}"
+}
+
 write_html() {
+    local wasm_features_json=${1:-${build_wasm_features:-$DEFAULT_WASM_FEATURES_JSON}}
     local reload='' import='' load='' preload=''
     if $dual_gpu; then
         if $watch; then
@@ -300,7 +329,9 @@ write_html() {
             else
                 preload_map="{webgpu:{js:'./app.js?v=${gpu_js_hash}',wasm:'./app_bg.wasm?v=${gpu_wasm_hash}'},webgl:{js:'./app-webgl.js?v=${gl_js_hash}',wasm:'./app-webgl_bg.wasm?v=${gl_wasm_hash}'}}"
             fi
-            preload_script="<script>(()=>{if(typeof WebAssembly!=='object'||typeof WebAssembly.validate!=='function')return;let v='';try{const r=(new URLSearchParams(location.search).get('renderer')||'').trim().toLowerCase();if(r==='webgl'||r==='webgl2')v='webgl';else if(r==='webgpu')v='webgpu';}catch{}if(!v){try{if(sessionStorage.getItem('rune:gpu-fallback-webgl')==='1')v='webgl';}catch{}}if(!v){let g;try{g=navigator&&navigator.gpu;}catch{}if(!g||typeof g.requestAdapter!=='function')v='webgl';else{try{const l=localStorage.getItem('rune:last-gpu-variant');if(l==='webgl'||l==='webgpu')v=l;}catch{}if(!v)v='webgpu';}}const m=(${preload_map})[v];const h=document.head||document.documentElement;if(!m||!h)return;const add=(r,href,a)=>{const e=document.createElement('link');e.rel=r;e.href=href;if(a){e.as=a;e.crossOrigin='anonymous';}h.appendChild(e);};add('modulepreload',m.js);add('preload',m.wasm,'fetch');if(m.manifest)add('preload',m.manifest,'fetch');})();</script>"
+            local wasm_probes_js
+            wasm_probes_js=$(collect_inline_wasm_probes "$script_dir/web-loader.mjs" "$wasm_features_json") || return 1
+            preload_script="<script>(()=>{try{const w=typeof WebAssembly==='object'?WebAssembly:null;if(!w||typeof w.validate!=='function'||typeof w.compile!=='function'||typeof w.instantiate!=='function'||typeof w.Module!=='function')return;const h=[0,97,115,109,1,0,0,0],u=new Uint8Array(h);if(w.validate(u)!==true)return;new w.Module(u);const ps=${wasm_probes_js};if(!Array.isArray(ps))return;for(const p of ps){if(w.validate(new Uint8Array(h.concat(p)))!==true)return;}}catch{return;}let v='';try{const r=(new URLSearchParams(location.search).get('renderer')||'').trim().toLowerCase();if(r==='webgl'||r==='webgl2')v='webgl';else if(r==='webgpu')v='webgpu';}catch{}if(!v){try{if(sessionStorage.getItem('rune:gpu-fallback-webgl')==='1')v='webgl';}catch{}}if(!v){let g;try{g=navigator&&navigator.gpu;}catch{}if(!g||typeof g.requestAdapter!=='function')v='webgl';else{try{const l=localStorage.getItem('rune:last-gpu-variant');if(l==='webgl'||l==='webgpu')v=l;}catch{}if(!v)v='webgpu';}}const m=(${preload_map})[v];const d=document.head||document.documentElement;if(!m||!d)return;const add=(r,href,a)=>{const e=document.createElement('link');e.rel=r;e.href=href;if(a){e.as=a;e.crossOrigin='anonymous';}d.appendChild(e);};add('modulepreload',m.js);add('preload',m.wasm,'fetch');if(m.manifest)add('preload',m.manifest,'fetch');})();</script>"
             preload="${preload_links}
 ${preload_script}"
             import="import { bootRune } from './loader.js?v=${loader_hash}';"
@@ -2986,7 +3017,7 @@ build_once() {
     publish_staged_output "$next" "$out" "$split" "$keep_chunks" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $html; then
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then
-            write_html || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+            write_html "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         else
             if [[ $report_format == json ]]; then
                 echo "Kept $out/index.html: it has no generated-by marker." >&2

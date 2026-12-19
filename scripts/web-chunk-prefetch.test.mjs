@@ -828,3 +828,221 @@ test('createSplitLoader supports options.prefetchChunks before bindMain, fails c
         raceLoader.destroy();
     }
 });
+
+test('reset() while load() is suspended in getManifest or before WebAssembly.compile rejects as STALE without polluting the new compiled cache', async () => {
+    const defer = () => {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+    };
+    const wasmResponse = (bytes) => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        async arrayBuffer() {
+            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        },
+    });
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: mainWasm.length, brotli_bytes: null },
+        shared: null,
+        chunks: [
+            {
+                name: 'charts',
+                file: 'charts.bbbbbbbbbbbb.wasm',
+                hash: 'b'.repeat(64),
+                sha256: sha256Hex(chartsWasm),
+                raw_bytes: chartsWasm.length,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+        ],
+    };
+
+    // 1. reset() while suspended in getManifest(): stale load rejects STALE with 0 chunk fetches;
+    //    subsequent load fetches fresh bytes (proving compiled cache was not populated).
+    const manifestStarted = defer();
+    const manifestGate = defer();
+    let chartFetches = 0;
+    const loader = createSplitLoader({
+        global: {},
+        manifestUrl: 'https://example.test/app/split-manifest.json',
+        baseUrl: 'https://example.test/app',
+        fetch: (url) => {
+            if (url.endsWith('split-manifest.json')) {
+                manifestStarted.resolve();
+                return manifestGate.promise;
+            }
+            if (url.endsWith('charts.bbbbbbbbbbbb.wasm')) {
+                chartFetches += 1;
+                return Promise.resolve(wasmResponse(chartsWasm));
+            }
+            return Promise.resolve({ ok: false, status: 404 });
+        },
+    });
+    try {
+        const staleLoad = loader.load('charts');
+        staleLoad.catch(() => {});
+        await manifestStarted.promise;
+
+        loader.reset();
+        manifestGate.resolve({ ok: true, status: 200, json: async () => manifest });
+
+        await assert.rejects(
+            () => staleLoad,
+            (err) => err instanceof SplitLoadError && err.code === 'STALE',
+        );
+        assert.equal(chartFetches, 0, 'stale load after reset in getManifest must not fetch or compile chunk');
+
+        const mainModule = await WebAssembly.compile(mainWasm);
+        const mainInst = await WebAssembly.instantiate(mainModule);
+        loader.bindMain(mainInst.exports, { mainModule });
+
+        const fresh = await loader.load('charts');
+        assert.equal(fresh.exports.__rune_split_impl_charts_render(2), 9);
+        assert.equal(chartFetches, 1);
+    } finally {
+        loader.destroy();
+    }
+
+    // 2. reset() while suspended in verifyChunk (after fetch, before WebAssembly.compile):
+    //    does not call WebAssembly.compile or populate compiled cache.
+    const verifyStarted = defer();
+    const verifyGate = defer();
+    let verifyCalls = 0;
+    let chunkFetches2 = 0;
+    const origCompile = WebAssembly.compile;
+    let compileCalls = 0;
+    WebAssembly.compile = async function (bytes) {
+        compileCalls += 1;
+        return origCompile.call(this, bytes);
+    };
+    const loader2 = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        verifyChunk: async () => {
+            verifyCalls += 1;
+            if (verifyCalls === 1) {
+                verifyStarted.resolve();
+                await verifyGate.promise;
+            }
+        },
+        fetch: async () => {
+            chunkFetches2 += 1;
+            return wasmResponse(chartsWasm);
+        },
+    });
+    try {
+        const staleLoad = loader2.load('charts');
+        staleLoad.catch(() => {});
+        await verifyStarted.promise;
+
+        loader2.reset();
+        verifyGate.resolve();
+
+        await assert.rejects(
+            () => staleLoad,
+            (err) => err instanceof SplitLoadError && err.code === 'STALE',
+        );
+        assert.equal(compileCalls, 0, 'reset before compile must skip WebAssembly.compile');
+
+        const mainModule = await origCompile.call(WebAssembly, mainWasm);
+        const mainInst = await WebAssembly.instantiate(mainModule);
+        loader2.bindMain(mainInst.exports, { mainModule });
+
+        const fresh = await loader2.load('charts');
+        assert.equal(fresh.exports.__rune_split_impl_charts_render(3), 10);
+        assert.equal(chunkFetches2, 2);
+        assert.equal(compileCalls, 1);
+    } finally {
+        WebAssembly.compile = origCompile;
+        loader2.destroy();
+    }
+});
+
+test('destroy() aborts in-flight fetches and rejects stalled header/body loads promptly', async () => {
+    const defer = () => {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+    };
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: 8, brotli_bytes: null },
+        shared: null,
+        chunks: [
+            {
+                name: 'charts',
+                file: 'charts.bbbbbbbbbbbb.wasm',
+                hash: 'b'.repeat(64),
+                raw_bytes: chartsWasm.length,
+                brotli_bytes: null,
+                imports: ['main'],
+                split_points: [],
+            },
+        ],
+    };
+
+    // 1. Permanently stalled fetch (ignoring AbortSignal) with timeoutMs: 0.
+    const started = defer();
+    let capturedSignal = null;
+    const loader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        timeoutMs: 0,
+        fetch: (_url, init) => {
+            capturedSignal = init?.signal;
+            started.resolve();
+            return new Promise(() => {});
+        },
+    });
+    const loadPromise = loader.load('charts');
+    await started.promise;
+    assert.ok(capturedSignal);
+    assert.equal(capturedSignal.aborted, false);
+
+    loader.destroy();
+    assert.equal(capturedSignal.aborted, true);
+    await assert.rejects(
+        () => loadPromise,
+        (err) => err instanceof SplitLoadError && err.code === 'FETCH',
+    );
+
+    // 2. Permanently stalled response.arrayBuffer() with default timeout.
+    const bodyStarted = defer();
+    let bodySignal = null;
+    const bodyLoader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: async (_url, init) => {
+            bodySignal = init?.signal;
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'application/wasm' }),
+                arrayBuffer() {
+                    bodyStarted.resolve();
+                    return new Promise(() => {});
+                },
+            };
+        },
+    });
+    const bodyPromise = bodyLoader.load('charts');
+    await bodyStarted.promise;
+    assert.equal(bodySignal.aborted, false);
+
+    bodyLoader.destroy();
+    assert.equal(bodySignal.aborted, true);
+    await assert.rejects(
+        () => bodyPromise,
+        (err) => err instanceof SplitLoadError && err.code === 'FETCH',
+    );
+});

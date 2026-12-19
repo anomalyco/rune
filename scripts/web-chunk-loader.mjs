@@ -181,32 +181,46 @@ function findChunkEntry(manifest, chunkName) {
 function createDeadline(timeoutMs, label) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     let timer = null;
-    let timedOut = false;
-    let timeoutError = null;
-    const promise = timeoutMs > 0
-        ? new Promise((_, reject) => {
-            timer = setTimeout(() => {
-                timedOut = true;
-                timeoutError = new SplitLoadError('TIMEOUT', `Timed out ${label} after ${timeoutMs}ms`);
-                try {
-                    controller?.abort(timeoutError);
-                } catch {
-                    // Ignore abort errors on custom fetch mocks.
-                }
-                reject(timeoutError);
-            }, timeoutMs);
-        })
-        : null;
-    promise?.catch(() => {});
+    let settled = false;
+    let settledError = null;
+    let rejectDeadline = null;
+    const promise = new Promise((_, reject) => {
+        rejectDeadline = reject;
+    });
+    promise.catch(() => {});
+
+    const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        settledError = err;
+        if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+        }
+        try {
+            controller?.abort(err);
+        } catch {
+            // Ignore abort errors on custom fetch mocks.
+        }
+        rejectDeadline(err);
+    };
+
+    if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+            fail(new SplitLoadError('TIMEOUT', `Timed out ${label} after ${timeoutMs}ms`));
+        }, timeoutMs);
+    }
 
     return {
         signal: controller?.signal,
-        isTimedOut: () => timedOut,
-        error: () => timeoutError,
+        isTimedOut: () => settled,
+        error: () => settledError,
         race(workPromise) {
-            if (!promise) return workPromise;
-            if (timedOut) return Promise.reject(timeoutError);
+            if (settled) return Promise.reject(settledError);
             return Promise.race([workPromise, promise]);
+        },
+        cancel(err) {
+            fail(err);
         },
         clear() {
             if (timer !== null) {
@@ -467,6 +481,7 @@ export function createSplitLoader(options = {}) {
                     manifestPromise = null;
                     throw err;
                 });
+                manifestPromise.catch(() => {});
             }
             const resolved = await deadline.race(manifestPromise);
             maybePublishVerifiedBuildId();
@@ -573,20 +588,31 @@ export function createSplitLoader(options = {}) {
         return deadline;
     }
 
-    function compileChunk(manifest, entry, canonicalName, deadline) {
+    function ensureActive(expectedEpoch, chunkName) {
+        if (destroyed) {
+            throw new SplitLoadError('FETCH', `Split loader was destroyed while loading chunk ${String(chunkName)}`);
+        }
+        if (epoch !== expectedEpoch) {
+            throw new SplitLoadError('STALE', `Split loader was reset while loading chunk ${String(chunkName)}`);
+        }
+    }
+
+    function compileChunk(manifest, entry, canonicalName, deadline, loadEpoch) {
+        if (destroyed) {
+            return Promise.reject(new SplitLoadError('FETCH', `Split loader was destroyed while loading chunk ${canonicalName}`));
+        }
+        if (epoch !== loadEpoch) {
+            return Promise.reject(new SplitLoadError('STALE', `Split loader was reset while loading chunk ${canonicalName}`));
+        }
         if (compiled.has(canonicalName)) {
             return Promise.resolve(compiled.get(canonicalName));
         }
         if (compiling.has(canonicalName)) {
             return deadline.race(compiling.get(canonicalName));
         }
-        if (destroyed) {
-            return Promise.reject(new SplitLoadError('FETCH', `Split loader was destroyed while loading chunk ${canonicalName}`));
-        }
         if (typeof fetchImpl !== 'function') {
             return Promise.reject(new SplitLoadError('FETCH', `No fetch implementation available to load chunk ${canonicalName}`));
         }
-        const compileEpoch = epoch;
         const compileTask = (async () => {
             const url = resolveAssetUrl(entry.file, options);
             const response = await fetchWithDeadline(fetchImpl, url, deadline);
@@ -603,6 +629,7 @@ export function createSplitLoader(options = {}) {
             }
             const bytes = await readResponseBytes(response, url, deadline);
             await verifyChunkBytes(entry, bytes, deadline);
+            ensureActive(loadEpoch, canonicalName);
 
             let wasmModule;
             try {
@@ -627,9 +654,8 @@ export function createSplitLoader(options = {}) {
                 );
             }
 
-            if (!destroyed && epoch === compileEpoch) {
-                compiled.set(canonicalName, wasmModule);
-            }
+            ensureActive(loadEpoch, canonicalName);
+            compiled.set(canonicalName, wasmModule);
             return wasmModule;
         })();
         compileTask.catch(() => {});
@@ -646,15 +672,15 @@ export function createSplitLoader(options = {}) {
     }
 
     async function load(chunkName, loadOptions = {}) {
+        const loadEpoch = epoch;
         const timeoutMs = loadOptions.timeoutMs ?? defaultTimeoutMs;
         const ownDeadline = !loadOptions._deadline;
         const deadline = loadOptions._deadline ?? trackDeadline(timeoutMs, `loading split chunk ${String(chunkName)}`);
 
         try {
+            ensureActive(loadEpoch, chunkName);
             const manifest = manifestValue || await getManifest(deadline);
-            if (destroyed) {
-                throw new SplitLoadError('FETCH', `Split loader was destroyed while loading chunk ${String(chunkName)}`);
-            }
+            ensureActive(loadEpoch, chunkName);
             const entry = findChunkEntry(manifest, chunkName);
             if (!entry) {
                 throw new SplitLoadError('UNKNOWN_CHUNK', `Unknown split chunk: ${String(chunkName)}`);
@@ -667,7 +693,6 @@ export function createSplitLoader(options = {}) {
                 return await deadline.race(inflight.get(canonicalName));
             }
 
-            const loadEpoch = epoch;
             const task = (async () => {
                 const mainKnown = mainImportObj !== null
                     || mainBuildIdKnown !== undefined
@@ -675,6 +700,7 @@ export function createSplitLoader(options = {}) {
                     || mainBytesRef !== null;
                 if (mainKnown) {
                     await verifyMainBuildId(manifest, deadline);
+                    ensureActive(loadEpoch, canonicalName);
                 }
 
                 const declaredShared = canonicalName !== 'shared'
@@ -689,7 +715,7 @@ export function createSplitLoader(options = {}) {
                     sharedTask.catch(() => {});
                 }
 
-                const wasmModule = await compileChunk(manifest, entry, canonicalName, deadline);
+                const wasmModule = await compileChunk(manifest, entry, canonicalName, deadline, loadEpoch);
 
                 const modImports = typeof WebAssembly.Module.imports === 'function'
                     ? WebAssembly.Module.imports(wasmModule)
@@ -707,10 +733,12 @@ export function createSplitLoader(options = {}) {
                 }
 
                 const mainNs = mainImportObj ?? await deadline.race(mainReady);
-                if (destroyed || !mainNs) {
+                ensureActive(loadEpoch, canonicalName);
+                if (!mainNs) {
                     throw new SplitLoadError('FETCH', `Split loader was destroyed while loading chunk ${canonicalName}`);
                 }
                 await verifyMainBuildId(manifest, deadline);
+                ensureActive(loadEpoch, canonicalName);
 
                 const importObject = Object.create(null);
                 if (options.extraImports && typeof options.extraImports === 'object') {
@@ -721,6 +749,7 @@ export function createSplitLoader(options = {}) {
                 importObject[MAIN_IMPORT_MODULE] = mainNs;
                 if (needsShared) {
                     const sharedLoaded = await deadline.race(sharedTask);
+                    ensureActive(loadEpoch, canonicalName);
                     importObject[SHARED_IMPORT_MODULE] = sharedLoaded.exports;
                 }
 
@@ -736,10 +765,9 @@ export function createSplitLoader(options = {}) {
                         { cause: error },
                     );
                 }
+                ensureActive(loadEpoch, canonicalName);
                 const result = { exports: instance.exports, buildId: manifest.build_id };
-                if (!destroyed && epoch === loadEpoch) {
-                    loaded.set(canonicalName, result);
-                }
+                loaded.set(canonicalName, result);
                 return result;
             })();
 
@@ -829,7 +857,9 @@ export function createSplitLoader(options = {}) {
     function destroy() {
         destroyed = true;
         reset();
+        const destroyError = new SplitLoadError('FETCH', 'Split loader was destroyed');
         for (const deadline of [...activeDeadlines]) {
+            deadline.cancel(destroyError);
             deadline.clear();
         }
         if (mainImportObj === null) {

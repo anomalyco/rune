@@ -2724,9 +2724,10 @@ PY
             );
             return links;
         };
+        const validSplitWasm = { validate: () => true, compile: async () => ({}), instantiate: async () => ({}), Module: class {} };
         assert.deepEqual(runInline({ WebAssembly: undefined }), []);
         assert.deepEqual(
-            runInline({ WebAssembly: { validate: () => true }, navigator: { gpu: { requestAdapter: () => {} } } }),
+            runInline({ WebAssembly: validSplitWasm, navigator: { gpu: { requestAdapter: () => {} } } }),
             [
                 { rel: 'modulepreload', href: `./app.js?v=${stamped.webgpu.js}` },
                 { rel: 'preload', href: `./app_bg.wasm?v=${stamped.webgpu.wasm}`, as: 'fetch', crossOrigin: 'anonymous' },
@@ -2735,7 +2736,7 @@ PY
         );
         assert.deepEqual(
             runInline({
-                WebAssembly: { validate: () => true },
+                WebAssembly: validSplitWasm,
                 navigator: { gpu: { requestAdapter: () => {} } },
                 localStorage: { getItem: (k) => (k === 'rune:last-gpu-variant' ? 'webgl' : null) },
             }),
@@ -4199,12 +4200,62 @@ test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and 
             return links;
         };
 
-        // Guarded by WebAssembly.validate: no links emitted and no storage touched when absent.
-        let touched = 0;
-        const spyStore = { getItem() { touched += 1; return null; } };
-        assert.deepEqual(execInline({ WebAssembly: undefined, sessionStorage: spyStore, localStorage: spyStore }), []);
-        assert.deepEqual(execInline({ WebAssembly: {}, sessionStorage: spyStore, localStorage: spyStore }), []);
-        assert.equal(touched, 0);
+        // Guarded by WebAssembly APIs, minimal-module compile (CSP), and exact feature probes:
+        // no links emitted and zero reads of location.search, sessionStorage, localStorage, or navigator.gpu.
+        const { WASM_FEATURE_PROBES } = await import('./web-loader.mjs');
+        const makeValidWasm = (overrides = {}) => ({
+            validate: () => true,
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+            Module: class MockModule {},
+            ...overrides,
+        });
+        const sameBytes = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
+        const runBlocked = (wasmObj) => {
+            let touches = 0;
+            const spyStore = { getItem() { touches += 1; return null; } };
+            const spyLocation = { get search() { touches += 1; return '?renderer=webgpu'; } };
+            const spyNav = { get gpu() { touches += 1; return { requestAdapter: () => {} }; } };
+            const links = [];
+            const fn = new Function('WebAssembly', 'location', 'navigator', 'sessionStorage', 'localStorage', 'document', 'URLSearchParams', inlineMatch[1]);
+            fn(
+                wasmObj,
+                spyLocation,
+                spyNav,
+                spyStore,
+                spyStore,
+                {
+                    head: { appendChild(el) { links.push(el); } },
+                    createElement() { return {}; },
+                },
+                URLSearchParams,
+            );
+            return { links, touches };
+        };
+        const cspError = new WebAssembly.CompileError("Refused to compile or instantiate WebAssembly module because 'wasm-unsafe-eval' is not an allowed source");
+        for (const blockedWasm of [
+            undefined,
+            null,
+            {},
+            { validate: () => true },
+            makeValidWasm({ compile: undefined }),
+            makeValidWasm({ instantiate: undefined }),
+            makeValidWasm({ Module: undefined }),
+            makeValidWasm({ validate: () => false }),
+            makeValidWasm({ validate: () => { throw new Error('validate boom'); } }),
+            makeValidWasm({ validate: (bytes) => !sameBytes(bytes, WASM_FEATURE_PROBES['bulk-memory']) }),
+            makeValidWasm({ Module: class { constructor() { throw cspError; } } }),
+        ]) {
+            assert.deepEqual(runBlocked(blockedWasm), { links: [], touches: 0 });
+        }
+        // Real host WebAssembly object passes all default baseline probes and minimal-module compile.
+        assert.deepEqual(
+            execInline({ WebAssembly: globalThis.WebAssembly, navigator: { gpu: { requestAdapter: () => {} } } }),
+            [
+                { rel: 'modulepreload', href: `./app.js?v=${gpuJs}` },
+                { rel: 'preload', href: `./app_bg.wasm?v=${gpuWasm}`, as: 'fetch', crossOrigin: 'anonymous' },
+            ],
+        );
 
         const mkStore = (entries = {}) => {
             const map = new Map(Object.entries(entries));
@@ -4239,7 +4290,7 @@ test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and 
                 localStorage: ls,
             });
             const links = execInline({
-                WebAssembly: { validate: () => true },
+                WebAssembly: makeValidWasm(),
                 search: c.search,
                 navigator: c.navigator,
                 sessionStorage: ss,
@@ -4259,6 +4310,44 @@ test('--help marks --dual-gpu flags deprecated, --dual-gpu warns on stderr, and 
                 assert.equal(ss.snapshot()[FALLBACK_STORAGE_KEY], '1', 'inline preload must not consume fallback marker');
             }
         }
+
+        // Optional scanned target_features (e.g. +simd128) are also probed in the inline --dual-gpu script.
+        const simdWasm = makeWasmWithTargetFeatures([['+', 'simd128']]);
+        const simdPath = join(ws.dir, 'simd.wasm');
+        writeFileSync(simdPath, simdWasm);
+        const origCargo = readFileSync(join(ws.dir, 'bin', 'cargo'), 'utf8');
+        const patchedCargo = origCargo.replace(
+            "printf '\\0asm\\1\\0\\0\\0' > \"$artifact_dir/demo.wasm\"",
+            `cp "${toPosix(simdPath)}" "$artifact_dir/demo.wasm"`,
+        );
+        assert.notEqual(patchedCargo, origCargo, 'expected cargo stub to contain demo.wasm write');
+        writeFileSync(join(ws.dir, 'bin', 'cargo'), patchedCargo);
+        chmodSync(join(ws.dir, 'bin', 'cargo'), 0o755);
+        const simdOut = join(ws.dir, 'out-simd');
+        const simdRes = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', simdOut], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.equal(simdRes.status, 0, simdRes.stderr);
+        const simdHtml = readFileSync(join(simdOut, 'index.html'), 'utf8');
+        const simdInline = simdHtml.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(simdInline);
+        let simdTouches = 0;
+        const simdLinks = [];
+        new Function('WebAssembly', 'location', 'navigator', 'sessionStorage', 'localStorage', 'document', 'URLSearchParams', simdInline[1])(
+            makeValidWasm({ validate: (bytes) => !sameBytes(bytes, WASM_FEATURE_PROBES.simd128) }),
+            { get search() { simdTouches += 1; return ''; } },
+            { get gpu() { simdTouches += 1; return { requestAdapter: () => {} }; } },
+            { getItem() { simdTouches += 1; return null; } },
+            { getItem() { simdTouches += 1; return null; } },
+            { head: { appendChild(el) { simdLinks.push(el); } }, createElement() { return {}; } },
+            URLSearchParams,
+        );
+        assert.deepEqual(simdLinks, []);
+        assert.equal(simdTouches, 0);
+        writeFileSync(join(ws.dir, 'bin', 'cargo'), origCargo);
+        chmodSync(join(ws.dir, 'bin', 'cargo'), 0o755);
 
         // --report-json stdout stays pure JSON even with the deprecation note on stderr.
         const jsonRes = spawnSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--report-json', '--no-html', '--out', ws.out], {

@@ -115,7 +115,7 @@ When enabled, it still emits `app.js` + `app_bg.wasm`, `app-webgl.js` + `app-web
 `--webgl-feature`), and `loader.js` with stamped 16-hex SHA-256 `?v=` hashes for both variants
 (composable with `--split`). On non-watch builds, the generated `index.html` emits static
 `<link rel="modulepreload">` tags for `loader.js` (and `chunk-loader.js` under `--split`) plus a
-compact synchronous inline script guarded by `WebAssembly.validate` that preloads the predicted
+compact synchronous inline script guarded by the same WebAssembly API, minimal-module compile, and required feature-probe checks that preloads the predicted
 variant's JS, Wasm, and (under `--split`) manifest. `bootRune()` runs `checkWasmSupport()` first,
 then starts the predicted variant's fetch (and `chunk-loader.js` import under `--split`) in parallel
 with `navigator.gpu.requestAdapter()`, aborting and discarding speculative fetches on misprediction.

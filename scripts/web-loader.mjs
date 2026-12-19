@@ -526,9 +526,12 @@ async function loadVariant(variant, options, internal = {}) {
         if (typeof createSplitLoader !== 'function') {
             throw new Error(`Rune split loader ${paths.chunkLoader} did not export createSplitLoader`);
         }
+        const resolvedSplitFetch = internal.splitFetch !== undefined
+            ? internal.splitFetch
+            : (options.splitLoaderOptions?.fetch !== undefined ? options.splitLoaderOptions.fetch : options.fetch);
         const splitOpts = {
             ...(options.splitLoaderOptions ?? {}),
-            ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+            ...(resolvedSplitFetch !== undefined ? { fetch: resolvedSplitFetch } : {}),
             ...(options.crypto !== undefined ? { crypto: options.crypto } : {}),
             ...(options.global !== undefined ? { global: options.global } : {}),
             ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
@@ -539,6 +542,9 @@ async function loadVariant(variant, options, internal = {}) {
             ...(options.verifyChunk !== undefined ? { verifyChunk: options.verifyChunk } : {}),
             manifestUrl: resolveWasmUrl(paths.manifest),
         };
+        if (Array.isArray(options.prefetchChunks) && splitOpts.prefetchChunks === undefined) {
+            splitOpts.prefetchChunks = options.prefetchChunks;
+        }
         const splitLoader = createSplitLoader(splitOpts);
         try {
             const [mod, mainModule] = await Promise.all([
@@ -618,11 +624,21 @@ export async function bootRune(options = {}) {
     const importModule = options.importModule ?? ((specifier) => import(specifier));
     const predicted = predictGpuVariant(options);
     const predictedPaths = variantPaths(predicted, options);
-    const fetchImpl = typeof options.fetch === 'function'
-        ? options.fetch
-        : (options.fetch !== null && typeof globalThis.window !== 'undefined' && typeof globalThis.fetch === 'function'
+    const isPredictedSplit = Boolean(predictedPaths.manifest && predictedPaths.chunkLoader);
+    const getBrowserFetch = () => (
+        typeof globalThis.window !== 'undefined' && typeof globalThis.fetch === 'function'
             ? globalThis.fetch.bind(globalThis)
-            : null);
+            : null
+    );
+    const rawSplitFetch = options.splitLoaderOptions?.fetch !== undefined
+        ? options.splitLoaderOptions.fetch
+        : (options.fetch !== undefined ? options.fetch : getBrowserFetch());
+    const baseSplitFetch = typeof rawSplitFetch === 'function' ? rawSplitFetch : null;
+    let fetchImpl = baseSplitFetch;
+    if (!isPredictedSplit) {
+        const rawDirectFetch = options.fetch !== undefined ? options.fetch : getBrowserFetch();
+        fetchImpl = typeof rawDirectFetch === 'function' ? rawDirectFetch : null;
+    }
 
     let chunkLoaderPromise = null;
     if (predictedPaths.manifest && predictedPaths.chunkLoader) {
@@ -713,13 +729,14 @@ export async function bootRune(options = {}) {
         abortSpeculative();
     }
     const hasSpeculative = matchedPrediction && speculative.size > 0;
-    const loadOptions = hasSpeculative && isSplit
-        ? { ...options, fetch: (input, init) => takeSpeculative(input, init) ?? fetchImpl(input, init) }
-        : options;
+    const wrappedSplitFetch = hasSpeculative && isSplit && baseSplitFetch
+        ? (input, init) => takeSpeculative(input, init) ?? baseSplitFetch(input, init)
+        : undefined;
     const loadInternal = {
         chunkLoaderPromise,
         chunkLoaderPath: predictedPaths.chunkLoader ?? null,
         takeSpeculative: hasSpeculative && !isSplit ? takeSpeculative : null,
+        splitFetch: wrappedSplitFetch,
     };
 
     let detachFallback = null;
@@ -757,7 +774,7 @@ export async function bootRune(options = {}) {
     }
 
     try {
-        const loaded = await loadVariant(selection.variant, loadOptions, loadInternal);
+        const loaded = await loadVariant(selection.variant, options, loadInternal);
         abortSpeculative();
         activeSplitLoader = loaded.splitLoader;
         return loaded.splitLoader
