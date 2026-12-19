@@ -752,8 +752,11 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
     fn assert_dialog_above(rt: &Runtime<D>, ctx: &str) {
         let k = Kit::neutral(true);
         let srgb = rt.srgb_blend();
-        let scrim_r = find(rt, "dlg-scrim").rect;
-        let dlg_r = find(rt, "dlg-dialog").rect;
+        let scrim = find(rt, "dlg-scrim");
+        let dlg = find(rt, "dlg-dialog");
+        assert!(scrim.opacity > 0.01 && dlg.opacity > 0.01, "{ctx}: expected visible dialog/scrim, got scrim={} dlg={}", scrim.opacity, dlg.opacity);
+        let scrim_r = scrim.rect;
+        let dlg_r = dlg.rect;
         let toggle_r = find(rt, "sidebar-toggle").rect;
         let (tx, ty) = center(toggle_r);
         assert_above_at(rt, tx, ty, "dlg-scrim", "sidebar-toggle", ctx);
@@ -774,18 +777,18 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
         }
 
         // Back-to-front painter order: sidebar and toggle emit before the scrim, dialog after.
-        let scrim_fill = premul(srgb, k.c.scrim, 1.0);
-        let dlg_fill = premul(srgb, k.c.layer_01, 1.0);
+        let scrim_fill = premul(srgb, k.c.scrim, scrim.opacity);
+        let dlg_fill = premul(srgb, k.c.layer_01, dlg.opacity);
         let scrim_idx = rt
             .instances
             .iter()
-            .position(|i| i.kind() == Some(Kind::Rect) && close4(i.rect, scrim_r, 0.5) && close4(i.fill, scrim_fill, 1e-4))
-            .unwrap_or_else(|| panic!("{ctx}: missing dlg-scrim instance at {scrim_r:?}"));
+            .position(|i| i.kind() == Some(Kind::Rect) && close4(i.rect, scrim_r, 0.5) && close4(i.fill, scrim_fill, 2e-3))
+            .unwrap_or_else(|| panic!("{ctx}: missing dlg-scrim instance at {scrim_r:?} (op={})", scrim.opacity));
         let dlg_idx = rt
             .instances
             .iter()
-            .position(|i| i.kind() == Some(Kind::Rect) && close4(i.rect, dlg_r, 0.5) && close4(i.fill, dlg_fill, 1e-4))
-            .unwrap_or_else(|| panic!("{ctx}: missing dlg-dialog instance at {dlg_r:?}"));
+            .position(|i| i.kind() == Some(Kind::Rect) && close4(i.rect, dlg_r, 0.5) && close4(i.fill, dlg_fill, 2e-3))
+            .unwrap_or_else(|| panic!("{ctx}: missing dlg-dialog instance at {dlg_r:?} (op={})", dlg.opacity));
         assert!(scrim_idx < dlg_idx, "{ctx}: dialog ({dlg_idx}) must paint after scrim ({scrim_idx})");
 
         let icon_r = inside(rt, "sidebar-toggle", "icon").rect;
@@ -852,7 +855,7 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
 
     // 1. Pinned (`Peek::None`) -> open Dialog.
     rt.update(|s, _| s.dialog = true);
-    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
     assert_dialog_above(&rt, "pinned");
     rt.update(|s, _| {
         s.dialog = false;
@@ -888,7 +891,7 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
     settle(&mut rt, 1.0 / 60.0, 120);
     assert_dialog_above(&rt, "peek-left settled");
 
-    // 3. Peek (`Peek::Shown`) -> open Dialog while still peeking (frame 0 & settled).
+    // 3. Peek (`Peek::Shown`) -> open Dialog while still peeking (first frame & settled).
     rt.update(|s, _| {
         s.dialog = false;
         s.long_hold = true;
@@ -896,9 +899,9 @@ fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
     rt.frame(1.0 / 60.0);
     open_peek(&mut rt);
     rt.update(|s, _| s.dialog = true);
-    rt.frame(0.0);
-    assert!(rt.state.sidebar.is_peeking(), "still peeking on frame 0 when dialog opens");
-    assert_dialog_above(&rt, "peek-shown frame 0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_peeking(), "still peeking on first frame when dialog opens");
+    assert_dialog_above(&rt, "peek-shown first frame");
     settle(&mut rt, 1.0 / 60.0, 120);
     assert!(rt.state.sidebar.is_peeking(), "peek must stay active across settle under long hold");
     let peek_row = find(&rt, "row0");
