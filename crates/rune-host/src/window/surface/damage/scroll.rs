@@ -17,7 +17,7 @@ use crate::render::{INSTANCE_WORDS, Instance, Kind, ScrollBlit, word};
 use super::diff::flat_rect::{finalize_with_holes_inline, push_hole, push_rect_diff};
 use super::diff::{add_inline, area_u64, bounds, clip_bounds, intersect_rect, join};
 use super::trim::trim_common_edges;
-use super::{InlineArea, RectList, SCRATCH_SHRINK_FRAMES};
+use super::{InlineArea, RectList};
 
 mod flat;
 mod geom;
@@ -29,7 +29,7 @@ use flat::{scroll_shared_opaque_interior, scroll_shared_shifted_opaque_interior}
 use geom::{
     Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, disjoint_hazards_clear, is_opaque_shifted_rect,
     is_stationary_enclosing_scroll_layer, moved_by, safe_clip_rect, shift_rect_clamped,
-    validate_stream, visit_layer_scope_bounds, vote_key, words,
+    visit_layer_scope_bounds, vote_key, words,
 };
 #[cfg(not(any(test, feature = "test-hooks")))]
 use geom::stationary_invariant;
@@ -38,8 +38,9 @@ use geom::stationary_invariant;
 pub use geom::stationary_invariant;
 use occlude::{collect_stationary_occluders, subtract_later_occluders};
 #[doc(hidden)] pub use hint::{
-    HintedScrollOutcome, ScrollPlanContext, detect_fast_scroll_delta, prefer_scroll_over_area,
-    should_fast_accept_scroll, worth_trying_scroll,
+    FastScrollDelta, HintedScrollOutcome, ScrollPlanContext, detect_fast_scroll_delta,
+    detect_fast_scroll_delta_probe, prefer_scroll_over_area, should_fast_accept_scroll,
+    worth_trying_scroll,
 };
 use hint::{append_matching_edge_voters, collect_hinted_vote_rect};
 use match_order::{
@@ -96,7 +97,7 @@ const MIN_BLIT_PCT_DEN: u64 = 6;
 }
 
 /// Reusable scratch buffers for [`plan_scroll`], released back to zero capacity after
-/// [`SCRATCH_SHRINK_FRAMES`] consecutive non-scroll frames.
+/// `SCROLL_SCRATCH_SHRINK_FRAMES` consecutive non-scroll frames.
 #[derive(Default)]
 #[doc(hidden)] pub struct ScrollScratch {
     by_key: Vec<(u64, u32)>,
@@ -118,7 +119,7 @@ const MIN_BLIT_PCT_DEN: u64 = 6;
     clip_stack: Vec<[u32; 4]>,
     dirty: Vec<[u32; 4]>,
     holes: Vec<[u32; 4]>,
-    idle_frames: u8,
+    idle_frames: u16,
     #[cfg(any(test, feature = "test-hooks"))]
     force_sorted_match: bool,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -127,16 +128,20 @@ const MIN_BLIT_PCT_DEN: u64 = 6;
     #[doc(hidden)] pub delta_plan_calls: usize,
 }
 
+/// Consecutive non-scroll frames before releasing [`ScrollScratch`] (`~3.6 s` at 165 Hz), avoiding
+/// realloc churn across short pauses while scrolling.
+const SCROLL_SCRATCH_SHRINK_FRAMES: u16 = 600;
+
 impl ScrollScratch {
     /// Notes a frame that did not invoke [`plan_scroll`]; releases scratch capacities after
-    /// [`SCRATCH_SHRINK_FRAMES`] consecutive idle frames so non-scrolling windows hold zero bytes.
+    /// `SCROLL_SCRATCH_SHRINK_FRAMES` consecutive idle frames so non-scrolling windows hold zero bytes.
     #[doc(hidden)] pub fn note_unused(&mut self) {
         if self.by_key.capacity() == 0 && self.by_exact.capacity() == 0 && self.old_tags.capacity() == 0 {
             self.idle_frames = 0;
             return;
         }
         self.idle_frames = self.idle_frames.saturating_add(1);
-        if self.idle_frames >= SCRATCH_SHRINK_FRAMES {
+        if self.idle_frames >= SCROLL_SCRATCH_SHRINK_FRAMES {
             *self = Self::default();
         }
     }
@@ -272,6 +277,15 @@ fn vote_axis(
     old: &[Instance], new: &[Instance], prefix: usize, suffix: usize, dx: i32, dy: i32,
     size: (u32, u32), extra_dirty: &[[u32; 4]], s: &mut ScrollScratch,
 ) -> HintedScrollOutcome {
+    let mut ctx = ScrollPlanContext::default();
+    plan_scroll_hinted_with_context(old, new, prefix, suffix, dx, dy, size, extra_dirty, &mut ctx, s)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_scroll_hinted_with_context(
+    old: &[Instance], new: &[Instance], prefix: usize, suffix: usize, dx: i32, dy: i32,
+    size: (u32, u32), extra_dirty: &[[u32; 4]], ctx: &mut ScrollPlanContext, s: &mut ScrollScratch,
+) -> HintedScrollOutcome {
     s.idle_frames = 0;
     if size.0 < 64 || size.1 < 64 || old.len() < MIN_SCROLL_VOTES as usize
         || new.len() < MIN_SCROLL_VOTES as usize || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
@@ -281,7 +295,10 @@ fn vote_axis(
     let Some(vote_rect) = collect_hinted_vote_rect(old, new, prefix, suffix, dx, dy, size) else {
         return HintedScrollOutcome::NoCandidate;
     };
-    let (Some((ol, oh)), Some((nl, nh))) = (validate_stream(old, size), validate_stream(new, size)) else {
+    let Some((ol, oh)) = ctx.validate_old(old, size) else {
+        return HintedScrollOutcome::NoCandidate;
+    };
+    let Some((nl, nh)) = ctx.validate_new(new, size) else {
         return HintedScrollOutcome::NoCandidate;
     };
     let (has_layers, has_hazards) = (ol || nl, oh || nh);
@@ -311,14 +328,14 @@ fn vote_axis(
     skip_prefix: usize, hint: Option<(i32, i32)>, ctx: ScrollPlanContext, s: &mut ScrollScratch,
 ) -> Option<ScrollPlan> {
     let edges = trim_common_edges(old, new, skip_prefix);
-    plan_scroll_with_context_and_edges(old, new, size, extra_dirty, edges, hint, ctx, s)
+    plan_scroll_with_context_and_edges_tracked(old, new, size, extra_dirty, edges, hint, ctx, s).0
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn plan_scroll_with_context_and_edges(
+pub(super) fn plan_scroll_with_context_and_edges_tracked(
     old: &[Instance], new: &[Instance], size: (u32, u32), extra_dirty: &[[u32; 4]],
     edges: (usize, usize), hint: Option<(i32, i32)>, mut ctx: ScrollPlanContext, s: &mut ScrollScratch,
-) -> Option<ScrollPlan> {
+) -> (Option<ScrollPlan>, bool) {
     s.idle_frames = 0;
     let (prefix, suffix) = edges;
     let shared = old.len().min(new.len());
@@ -326,9 +343,9 @@ pub(super) fn plan_scroll_with_context_and_edges(
         || old.len() < MIN_SCROLL_VOTES as usize
         || new.len() - prefix - suffix < MIN_SCROLL_VOTES as usize
         || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
-    { return None; }
-    let (ol, oh) = validate_stream(old, size)?;
-    let (nl, nh) = validate_stream(new, size)?;
+    { return (None, false); }
+    let Some((ol, oh)) = ctx.validate_old(old, size) else { return (None, false); };
+    let Some((nl, nh)) = ctx.validate_new(new, size) else { return (None, false); };
     let (has_layers, has_hazards) = (ol || nl, oh || nh);
     let mut layers_mapped = false;
     if let Some((hdx, hdy)) = hint
@@ -337,20 +354,23 @@ pub(super) fn plan_scroll_with_context_and_edges(
     {
         if has_layers && !layers_mapped { map_all_layer_ends(old, new, s); layers_mapped = true; }
         if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, hdx, hdy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
-            return Some(plan);
+            return (Some(plan), false);
         }
         ctx.record_tested((hdx, hdy), vote_rect);
     }
+    let mut voted = false;
     for axis in [Axis::Vertical, Axis::Horizontal] {
+        if !ctx.should_vote_axis(axis) { continue; }
+        voted = true;
         let Some((dx, dy, vote_rect)) = vote_axis(old, new, prefix, suffix, size, s, axis) else { continue };
         if ctx.was_tested((dx, dy), vote_rect) { continue; }
         if has_layers && !layers_mapped { map_all_layer_ends(old, new, s); layers_mapped = true; }
         if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
-            return Some(plan);
+            return (Some(plan), true);
         }
         ctx.record_tested((dx, dy), vote_rect);
     }
-    None
+    (None, voted)
 }
 
 #[allow(clippy::too_many_arguments)]

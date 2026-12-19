@@ -9,7 +9,7 @@
 
 use crate::render::{Instance, Kind, occluder_opaque_box_max_area};
 
-use super::diff::{area_u64, join, layer_is_in_place};
+use super::diff::{area_u64, intersect_rect, join, layer_is_in_place};
 use super::RECTS;
 
 /// Maximum distinct suffix opaque occluders tracked per frame.
@@ -90,6 +90,18 @@ fn push_occluder(out: &mut Vec<[u32; 4]>, rect: [u32; 4]) {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+std::thread_local! {
+    static PREFIX_SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns and resets the number of times [`collect_suffix_occluders_in`] entered the prefix and
+/// middle layer-depth validation pass on the calling thread.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn take_prefix_scan_count() -> usize {
+    PREFIX_SCAN_COUNT.with(|c| c.replace(0))
+}
+
 /// Collects conservative integer opaque boxes (`[x0, y0, x1, y1]`) from the byte-identical suffix
 /// `new_full[new_full.len() - end..]` that unconditionally overwrite pixels drawn by earlier
 /// differing instances.
@@ -106,8 +118,27 @@ fn push_occluder(out: &mut Vec<[u32; 4]>, rect: [u32; 4]) {
     size: (u32, u32),
     out: &mut Vec<[u32; 4]>,
 ) {
+    collect_suffix_occluders_in(old_full, new_full, start, end, size, None, out);
+}
+
+/// Like [`collect_suffix_occluders`], keeping only suffix occluders intersecting `dirty_bbox` when
+/// provided and returning before scanning `old_full[..start]` or either middle slice whenever none
+/// intersect.
+#[doc(hidden)] pub fn collect_suffix_occluders_in(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    start: usize,
+    end: usize,
+    size: (u32, u32),
+    dirty_bbox: Option<[u32; 4]>,
+    out: &mut Vec<[u32; 4]>,
+) {
     out.clear();
-    if end == 0 || size.0 == 0 || size.1 == 0 {
+    if end == 0
+        || size.0 == 0
+        || size.1 == 0
+        || dirty_bbox.is_some_and(|b| b[2] <= b[0] || b[3] <= b[1])
+    {
         return;
     }
     let suffix = &new_full[new_full.len() - end..];
@@ -139,7 +170,10 @@ fn push_occluder(out: &mut Vec<[u32; 4]>, rect: [u32; 4]) {
                     let x1 = opaque[2].floor().max(0.0).min(size.0 as f32) as u32;
                     let y1 = opaque[3].floor().max(0.0).min(size.1 as f32) as u32;
                     if x1 > x0 && y1 > y0 {
-                        push_occluder(out, [x0, y0, x1, y1]);
+                        let rect = [x0, y0, x1, y1];
+                        if dirty_bbox.is_none_or(|b| intersect_rect(rect, b).is_some()) {
+                            push_occluder(out, rect);
+                        }
                     }
                 }
             }
@@ -150,6 +184,8 @@ fn push_occluder(out: &mut Vec<[u32; 4]>, rect: [u32; 4]) {
         out.clear();
         return;
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    PREFIX_SCAN_COUNT.with(|c| c.set(c.get() + 1));
     let Some(prefix_depth) = prefix_layer_depth(&old_full[..start]) else {
         out.clear();
         return;

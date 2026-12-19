@@ -8,7 +8,7 @@
 use crate::render::{Instance, Kind};
 
 use super::super::diff::{area_u64, bounds, intersect_rect, join};
-use super::geom::{Axis, clamp_blit_dst, moved_by, safe_clip_rect, vote_key};
+use super::geom::{Axis, clamp_blit_dst, moved_by, safe_clip_rect, validate_stream, vote_key};
 use super::super::MANY;
 use super::{MAX_SCROLL_INSTANCES, MIN_SCROLL_VOTES, ScrollPlan, is_scroll_voter};
 
@@ -53,6 +53,37 @@ fn axis_delta_if_moved(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> 
     moved_by(n, o, idx, idy).then_some((idx, idy))
 }
 
+#[inline]
+fn is_fractional_axis_shift(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> bool {
+    let (dx, dy) = (n.rect[0] - o.rect[0], n.rect[1] - o.rect[1]);
+    if !dx.is_finite()
+        || !dy.is_finite()
+        || (dx == 0.0) == (dy == 0.0)
+        || (dx.fract() == 0.0 && dy.fract() == 0.0)
+        || dx.abs() >= max_dx
+        || dy.abs() >= max_dy
+    {
+        return false;
+    }
+    o.rect[2] == n.rect[2]
+        && o.rect[3] == n.rect[3]
+        && o.params == n.params
+        && o.uv == n.uv
+        && o.fill == n.fill
+}
+
+/// Outcome of the `O(1)` stratified [`detect_fast_scroll_delta_probe`] scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum FastScrollDelta {
+    /// No dominant axis-aligned rigid translation was detected.
+    None,
+    /// Dominant axis-aligned translation carries a fractional pixel shift (`dx.fract() != 0.0 ||
+    /// dy.fract() != 0.0`), which cannot match `ScrollBlit`'s integer-pixel `vote_axis` pass.
+    FractionalShift,
+    /// Dominant integer axis-aligned rigid translation `(dx, dy)`.
+    Integer(i32, i32),
+}
+
 /// Result of [`super::plan_scroll_hinted`], distinguishing a `(delta, vote_rect)` pair that was
 /// actually evaluated and rejected by `plan_scroll_for_delta` from a pre-check or hinted
 /// vote-rect collection that produced no candidate without running `plan_scroll_for_delta`.
@@ -64,13 +95,17 @@ fn axis_delta_if_moved(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> 
     NoCandidate,
 }
 
-/// Fixed-size set of `(delta, vote_rect)` pairs already evaluated and rejected by
-/// `plan_scroll_for_delta` within the current frame so post-diff planning skips exact duplicate
-/// evaluations without suppressing a wider full-scan `vote_rect` for the same delta.
+/// Per-frame scroll-planning context shared between pre-diff and post-diff planning:
+/// - deduplicates `(delta, vote_rect)` pairs already rejected by `plan_scroll_for_delta`,
+/// - caches `validate_stream(old, size)` and `validate_stream(new, size)` across both passes, and
+/// - optionally restricts `vote_axis` to a single axis when continuity pins the scroll direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub struct ScrollPlanContext {
     tested_deltas: [((i32, i32), [u32; 4]); 4],
     tested_len: u8,
+    old_valid: Option<Option<(bool, bool)>>,
+    new_valid: Option<Option<(bool, bool)>>,
+    only_axis: Option<Axis>,
 }
 
 impl ScrollPlanContext {
@@ -94,6 +129,35 @@ impl ScrollPlanContext {
             self.tested_len += 1;
         }
     }
+
+    #[inline]
+    pub(super) fn validate_old(&mut self, old: &[Instance], size: (u32, u32)) -> Option<(bool, bool)> {
+        *self.old_valid.get_or_insert_with(|| validate_stream(old, size))
+    }
+
+    #[inline]
+    pub(super) fn validate_new(&mut self, new: &[Instance], size: (u32, u32)) -> Option<(bool, bool)> {
+        *self.new_valid.get_or_insert_with(|| validate_stream(new, size))
+    }
+
+    #[inline]
+    pub(in super::super) fn is_invalid(&self) -> bool {
+        self.old_valid == Some(None) || self.new_valid == Some(None)
+    }
+
+    #[inline]
+    pub(in super::super) fn set_only_axis_from_delta(&mut self, dx: i32, dy: i32) {
+        self.only_axis = match (dx != 0, dy != 0) {
+            (false, true) => Some(Axis::Vertical),
+            (true, false) => Some(Axis::Horizontal),
+            _ => None,
+        };
+    }
+
+    #[inline]
+    pub(super) fn should_vote_axis(&self, axis: Axis) -> bool {
+        self.only_axis.is_none_or(|only| only == axis)
+    }
 }
 
 /// O(1) bounded-sample probe detecting a dominant axis-aligned integer scroll delta `(dx, dy)`
@@ -106,16 +170,31 @@ impl ScrollPlanContext {
     suffix: usize,
     size: (u32, u32),
 ) -> Option<(i32, i32)> {
+    match detect_fast_scroll_delta_probe(old, new, prefix, suffix, size) {
+        FastScrollDelta::Integer(dx, dy) => Some((dx, dy)),
+        FastScrollDelta::None | FastScrollDelta::FractionalShift => None,
+    }
+}
+
+/// Like [`detect_fast_scroll_delta`], returning [`FastScrollDelta::FractionalShift`] when sampled
+/// voters translate rigidly by a non-integer pixel delta so callers can skip `vote_axis`.
+#[doc(hidden)] pub fn detect_fast_scroll_delta_probe(
+    old: &[Instance],
+    new: &[Instance],
+    prefix: usize,
+    suffix: usize,
+    size: (u32, u32),
+) -> FastScrollDelta {
     if size.0 < 64
         || size.1 < 64
         || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     {
-        return None;
+        return FastScrollDelta::None;
     }
     let (old_mid, new_mid) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
     let min_len = old_mid.len().min(new_mid.len());
     if min_len < MIN_SCROLL_VOTES as usize {
-        return None;
+        return FastScrollDelta::None;
     }
     let (max_dx, max_dy) = (
         (size.0 as f32).min(i32::MAX as f32),
@@ -139,6 +218,7 @@ impl ScrollPlanContext {
         }
     };
     let mut tally = [(0i32, 0i32, 0u32); 4];
+    let mut fractional_hits = 0u32;
     let samples = min_len.min(32);
     for k in 0..samples {
         let idx = stratified_probe_index(k, min_len, samples);
@@ -147,6 +227,9 @@ impl ScrollPlanContext {
             continue;
         }
         let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
+            if is_fractional_axis_shift(o, n, max_dx, max_dy) {
+                fractional_hits += 1;
+            }
             continue;
         };
         for slot in &mut tally {
@@ -161,12 +244,21 @@ impl ScrollPlanContext {
     for &(dx, dy, count) in &tally {
         consider(&mut best, count, dx, dy);
     }
-    if best.is_some_and(|(hits, _, _, _)| hits.saturating_mul(8) >= (samples as u32).saturating_mul(7)) {
-        return best.map(|(_, _, dx, dy)| (dx, dy));
+    if let Some((hits, _, dx, dy)) = best
+        && hits.saturating_mul(8) >= (samples as u32).saturating_mul(7)
+    {
+        return FastScrollDelta::Integer(dx, dy);
+    }
+    if best.is_none()
+        && fractional_hits >= MIN_SCROLL_VOTES
+        && fractional_hits.saturating_mul(8) >= (samples as u32).saturating_mul(7)
+    {
+        return FastScrollDelta::FractionalShift;
     }
     let probes = new_mid.len().min(32);
     let mut tested = [(0isize, 0i32, 0i32); 24];
     let mut tested_len = 0usize;
+    let mut fractional_anchors_checked = 0usize;
     let last_new = new_mid.len() - 1;
     // Offset the three anchor bases by `+0, +1, +2` so periodic row strides dividing `len / 4`
     // (such as 32 rows × 5 instances = 160) still sample interior glyphs rather than only row rects.
@@ -207,6 +299,33 @@ impl ScrollPlanContext {
                     continue;
                 }
                 let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
+                    if best.is_none()
+                        && fractional_hits < MIN_SCROLL_VOTES
+                        && fractional_anchors_checked < 2
+                        && is_fractional_axis_shift(o, n, max_dx, max_dy)
+                    {
+                        fractional_anchors_checked += 1;
+                        let (fdx, fdy) = (n.rect[0] - o.rect[0], n.rect[1] - o.rect[1]);
+                        let shift = oi as isize - nj as isize;
+                        let mut fhits = 0u32;
+                        for pk in 0..probes {
+                            let pj = stratified_probe_index(pk, new_mid.len(), probes);
+                            let pi = pj as isize + shift;
+                            if pi < 0 || pi as usize >= old_mid.len() {
+                                continue;
+                            }
+                            let (po, pn) = (&old_mid[pi as usize], &new_mid[pj]);
+                            if is_scroll_voter(pn)
+                                && is_scroll_voter(po)
+                                && is_fractional_axis_shift(po, pn, max_dx, max_dy)
+                                && (pn.rect[0] - po.rect[0] - fdx).abs() <= 1e-3
+                                && (pn.rect[1] - po.rect[1] - fdy).abs() <= 1e-3
+                            {
+                                fhits += 1;
+                            }
+                        }
+                        fractional_hits = fractional_hits.max(fhits);
+                    }
                     continue;
                 };
                 let shift = oi as isize - nj as isize;
@@ -230,15 +349,21 @@ impl ScrollPlanContext {
                     }
                 }
                 consider(&mut best, hits, dx, dy);
-                if best.is_some_and(|(h, _, _, _)| {
-                    h.saturating_mul(8) >= (probes as u32).saturating_mul(7)
-                }) {
-                    return best.map(|(_, _, bdx, bdy)| (bdx, bdy));
+                if let Some((h, _, bdx, bdy)) = best
+                    && h.saturating_mul(8) >= (probes as u32).saturating_mul(7)
+                {
+                    return FastScrollDelta::Integer(bdx, bdy);
                 }
             }
         }
     }
-    best.map(|(_, _, dx, dy)| (dx, dy))
+    if let Some((_, _, dx, dy)) = best {
+        FastScrollDelta::Integer(dx, dy)
+    } else if fractional_hits >= MIN_SCROLL_VOTES {
+        FastScrollDelta::FractionalShift
+    } else {
+        FastScrollDelta::None
+    }
 }
 
 /// Computes the exact `vote_rect` for a hinted integer scroll delta `(dx, dy)` in one linear

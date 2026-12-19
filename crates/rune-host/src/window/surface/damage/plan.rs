@@ -636,7 +636,12 @@ impl Damage {
             match now {
                 // Whole-frame redraws (tab/content switch, whole-image invalidation, full reset)
                 // invalidate prior scroll continuity immediately.
-                InlineArea::All | InlineArea::Many => self.scroll_continuity.clear(),
+                InlineArea::All | InlineArea::Many => match why {
+                    "most of it changed" | "many changed" | "reordered" => {
+                        self.scroll_continuity.clear_hint();
+                    }
+                    _ => self.scroll_continuity.clear(),
+                },
                 // Settled stationary frame with no active scroll hint clears continuity immediately.
                 InlineArea::Rects(r) if r.is_empty() && !scrolling_hint => {
                     self.scroll_continuity.clear();

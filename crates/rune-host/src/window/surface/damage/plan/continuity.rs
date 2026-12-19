@@ -16,9 +16,8 @@ const CONTINUITY_TTL: u8 = 3;
     #[doc(hidden)] pub last_delta: Option<(i32, i32)>,
 }
 
-/// Explicit per-[`Damage`] scroll-hint continuity state machine stored directly on `Damage`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[doc(hidden)] pub enum ScrollContinuity {
+enum ContinuityHint {
     #[default]
     Idle,
     Active {
@@ -29,12 +28,30 @@ const CONTINUITY_TTL: u8 = 3;
     },
 }
 
+/// Exponential cooldown for post-diff `vote_axis` after consecutive failed votes without a
+/// `ScrollBlit`: after 2 consecutive failures skip `4`, then `8`, then `16` frames while the
+/// `O(1)` preplan probe stays active every frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum VoteBackoff {
+    #[default]
+    Ready,
+    Failed { failures: u8 },
+    Cooling { failures: u8, skip_remaining: u8 },
+}
+
+/// Explicit per-[`Damage`] scroll-hint continuity and `vote_axis` backoff state machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct ScrollContinuity {
+    hint: ContinuityHint,
+    backoff: VoteBackoff,
+}
+
 impl ScrollContinuity {
     /// Returns active scroll continuity for `(swap, size)`, if still live.
     #[inline]
     #[doc(hidden)] pub fn peek(self, swap: u64, size: (u32, u32)) -> Option<ActiveScrollHint> {
-        match self {
-            Self::Active {
+        match self.hint {
+            ContinuityHint::Active {
                 swap: s,
                 size: sz,
                 last_delta,
@@ -46,14 +63,18 @@ impl ScrollContinuity {
         }
     }
 
-    /// Records an active scroll frame (`ScrollBlit` or `scrolling_hint == true`).
+    /// Records an active scroll frame (`ScrollBlit` when `delta != (0, 0)`, which also resets
+    /// `vote_axis` backoff, or `scrolling_hint == true` when `delta == (0, 0)`).
     #[inline]
     #[doc(hidden)] pub fn note_scroll(&mut self, swap: u64, size: (u32, u32), delta: (i32, i32)) {
+        if delta != (0, 0) {
+            self.backoff = VoteBackoff::Ready;
+        }
         let next_delta = if delta != (0, 0) {
             delta
         } else {
-            match *self {
-                Self::Active {
+            match self.hint {
+                ContinuityHint::Active {
                     swap: s,
                     size: sz,
                     last_delta,
@@ -62,7 +83,7 @@ impl ScrollContinuity {
                 _ => (0, 0),
             }
         };
-        *self = Self::Active {
+        self.hint = ContinuityHint::Active {
             swap,
             size,
             last_delta: next_delta,
@@ -73,8 +94,8 @@ impl ScrollContinuity {
     /// Decays scroll continuity after a localized non-scroll partial frame without `scrolling_hint`.
     #[inline]
     #[doc(hidden)] pub fn note_non_scroll(&mut self, swap: u64, size: (u32, u32)) {
-        match self {
-            Self::Active {
+        match &mut self.hint {
+            ContinuityHint::Active {
                 swap: s,
                 size: sz,
                 remaining,
@@ -82,14 +103,58 @@ impl ScrollContinuity {
             } if *s == swap && *sz == size && *remaining > 1 => {
                 *remaining -= 1;
             }
-            _ => *self = Self::Idle,
+            _ => self.hint = ContinuityHint::Idle,
         }
     }
 
-    /// Immediately clears scroll continuity (reset, whole-frame redraw/content switch, or settled scroll).
+    /// Clears the active scroll hint after a whole-frame diff result (`All`/`Many`) while keeping
+    /// `vote_axis` backoff intact across consecutive non-scrollable diff frames.
+    #[inline]
+    pub(super) fn clear_hint(&mut self) {
+        self.hint = ContinuityHint::Idle;
+    }
+
+    /// Returns `true` when post-diff `vote_axis` is allowed on this frame, otherwise consumes one
+    /// skipped cooldown frame.
+    #[inline]
+    fn try_begin_vote(&mut self) -> bool {
+        match &mut self.backoff {
+            VoteBackoff::Ready | VoteBackoff::Failed { .. } => true,
+            VoteBackoff::Cooling { failures, skip_remaining } => {
+                if *skip_remaining > 1 {
+                    *skip_remaining -= 1;
+                } else {
+                    let f = *failures;
+                    self.backoff = VoteBackoff::Failed { failures: f };
+                }
+                false
+            }
+        }
+    }
+
+    /// Records a post-diff `vote_axis` run that did not produce a winning `ScrollBlit`.
+    #[inline]
+    fn note_vote_failed(&mut self) {
+        let next = match self.backoff {
+            VoteBackoff::Ready => 1,
+            VoteBackoff::Failed { failures } | VoteBackoff::Cooling { failures, .. } => {
+                failures.saturating_add(1).min(4)
+            }
+        };
+        self.backoff = match next {
+            1 => VoteBackoff::Failed { failures: 1 },
+            2 => VoteBackoff::Cooling { failures: 2, skip_remaining: 4 },
+            3 => VoteBackoff::Cooling { failures: 3, skip_remaining: 8 },
+            _ => VoteBackoff::Cooling { failures: 4, skip_remaining: 16 },
+        };
+    }
+
+    /// Immediately clears scroll continuity and resets `vote_axis` backoff (reset, `note_whole`,
+    /// surface/content switch, or settled scroll).
     #[inline]
     #[doc(hidden)] pub fn clear(&mut self) {
-        *self = Self::Idle;
+        self.hint = ContinuityHint::Idle;
+        self.backoff = VoteBackoff::Ready;
     }
 }
 
@@ -123,8 +188,10 @@ fn scroll_beats_area(
 /// any `(dx, dy)` already evaluated and rejected in pre-diff planning.
 #[doc(hidden)] pub struct PreplanState {
     prev_delta: Option<(i32, i32)>,
+    detected_delta: Option<(i32, i32)>,
     effective_scrolling_hint: bool,
     hint_detected: bool,
+    fractional_shift: bool,
     deferred: Option<(scroll::ScrollPlan, Option<usize>)>,
     ctx: scroll::ScrollPlanContext,
 }
@@ -133,8 +200,10 @@ fn scroll_beats_area(
 #[doc(hidden)] pub enum PreplanScroll {
     /// No preplanned scroll; the `bool` is `true` when a candidate delta was detected and probed
     /// (`NoCandidate` or `RejectedAfterDelta`) so post-diff `vote_axis` may still widen it.
-    None(scroll::ScrollPlanContext, bool),
-    /// Provably cheaper than partial damage with zero suffix occluders: return immediately.
+    None(scroll::ScrollPlanContext, bool, Option<(i32, i32)>),
+    /// Dominant sampled motion was a fractional pixel shift; skip post-diff `vote_axis`.
+    FractionalShift(scroll::ScrollPlanContext),
+    /// Provably cheaper than partial damage with no suffix occluder hitting `dst`: return at once.
     FastAccept(scroll::ScrollPlan, Option<usize>),
     /// Valid scroll plan saved to compare against `classify_changed_from_inline` if needed.
     Deferred(scroll::ScrollPlan, Option<usize>),
@@ -172,13 +241,19 @@ fn try_preplan_scroll(
     let mut ctx = scroll::ScrollPlanContext::default();
     let (start, end) = edges;
     if last.len() - start - end < 64 || instances.len() - start - end < 64 {
-        return PreplanScroll::None(ctx, false);
+        return PreplanScroll::None(ctx, false, None);
     }
-    let Some((hdx, hdy)) =
-        scroll::detect_fast_scroll_delta(last, instances, start, end, size).or(prev_delta)
-    else {
-        return PreplanScroll::None(ctx, false);
-    };
+    let (detected_delta, (hdx, hdy)) =
+        match scroll::detect_fast_scroll_delta_probe(last, instances, start, end, size) {
+            scroll::FastScrollDelta::Integer(dx, dy) => (Some((dx, dy)), (dx, dy)),
+            scroll::FastScrollDelta::FractionalShift => {
+                return PreplanScroll::FractionalShift(ctx);
+            }
+            scroll::FastScrollDelta::None => match prev_delta {
+                Some(d) => (None, d),
+                None => return PreplanScroll::None(ctx, false, None),
+            },
+        };
     let dmg = super::cached_image_damage(
         image_damage_cache,
         instances,
@@ -187,9 +262,9 @@ fn try_preplan_scroll(
         clip_stack,
     );
     let Some((extra_dirty, img_first_idx)) = scroll_image_damage_slice(dmg) else {
-        return PreplanScroll::None(ctx, false);
+        return PreplanScroll::None(ctx, false, detected_delta);
     };
-    let sp = match scroll::plan_scroll_hinted(
+    let sp = match scroll::plan_scroll_hinted_with_context(
         last,
         instances,
         start,
@@ -198,19 +273,34 @@ fn try_preplan_scroll(
         hdy,
         size,
         extra_dirty,
+        &mut ctx,
         scroll_scratch,
     ) {
         scroll::HintedScrollOutcome::Planned(sp) => sp,
         scroll::HintedScrollOutcome::RejectedAfterDelta(vote_rect) => {
             ctx.record_tested((hdx, hdy), vote_rect);
-            return PreplanScroll::None(ctx, true);
+            return PreplanScroll::None(ctx, true, detected_delta);
         }
         scroll::HintedScrollOutcome::NoCandidate => {
-            return PreplanScroll::None(ctx, true);
+            return PreplanScroll::None(ctx, true, detected_delta);
         }
     };
     let suffix_occluded = if end > 0 {
-        occlude::collect_suffix_occluders(last, instances, start, end, size, suffix_occluders);
+        let dst = [
+            sp.blit.dst_x,
+            sp.blit.dst_y,
+            sp.blit.dst_x + sp.blit.width,
+            sp.blit.dst_y + sp.blit.height,
+        ];
+        occlude::collect_suffix_occluders_in(
+            last,
+            instances,
+            start,
+            end,
+            size,
+            Some(dst),
+            suffix_occluders,
+        );
         !suffix_occluders.is_empty()
     } else {
         false
@@ -232,7 +322,8 @@ fn try_preplan_scroll(
 }
 
 /// Evaluates post-diff scroll planning (reusing `preplanned` or forwarding `ctx` into
-/// `scroll::plan_scroll_with_context` so already-rejected deltas never re-run `plan_scroll_for_delta`).
+/// `scroll::plan_scroll_with_context_and_edges_tracked` so already-rejected deltas and cached
+/// stream validations are never recomputed).
 #[allow(clippy::too_many_arguments)]
 fn try_postplan_scroll(
     preplanned: Option<(scroll::ScrollPlan, Option<usize>)>,
@@ -244,9 +335,12 @@ fn try_postplan_scroll(
     size: (u32, u32),
     edges: (usize, usize),
     prev_delta: Option<(i32, i32)>,
+    detected_delta: Option<(i32, i32)>,
     effective_scrolling_hint: bool,
     hint_detected: bool,
+    fractional_shift: bool,
     diff_escalated: bool,
+    continuity: &mut ScrollContinuity,
     image_damage_cache: &mut Option<images::ImageDamage>,
     clip_stack: &mut Vec<[u32; 4]>,
     scroll_scratch: &mut scroll::ScrollScratch,
@@ -254,20 +348,27 @@ fn try_postplan_scroll(
     if let Some((sp, img_first_idx)) = preplanned {
         return scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx));
     }
+    if fractional_shift {
+        return None;
+    }
     if !effective_scrolling_hint && !hint_detected && !diff_escalated && matches!(now, InlineArea::Rects(_)) {
         let (start, end) = edges;
-        // `try_preplan_scroll` already probed `detect_fast_scroll_delta` whenever both differing
-        // middles had `>= 64` instances; skip unhinted two-axis `vote_axis` on exact `<= MANY`
-        // bounded partial damage frames when no scroll delta was detected. For smaller middles,
-        // run the O(1) fast-delta probe first and fall through only if a candidate delta is found.
+        // `try_preplan_scroll` already probed `detect_fast_scroll_delta_probe` whenever both
+        // differing middles had `>= 64` instances; skip unhinted two-axis `vote_axis` on exact
+        // `<= MANY` bounded partial damage frames when no scroll delta was detected. For smaller
+        // middles, run the O(1) probe first and fall through only on an integer candidate delta.
         if last.len() - start - end >= 64 && instances.len() - start - end >= 64 {
             return None;
         }
-        let (hdx, hdy) = scroll::detect_fast_scroll_delta(last, instances, start, end, size)?;
+        let scroll::FastScrollDelta::Integer(hdx, hdy) =
+            scroll::detect_fast_scroll_delta_probe(last, instances, start, end, size)
+        else {
+            return None;
+        };
         let dmg = super::cached_image_damage(image_damage_cache, instances, dirty_images, size, clip_stack);
         let (extra_dirty, img_first_idx) = scroll_image_damage_slice(dmg)?;
-        match scroll::plan_scroll_hinted(
-            last, instances, start, end, hdx, hdy, size, extra_dirty, scroll_scratch,
+        match scroll::plan_scroll_hinted_with_context(
+            last, instances, start, end, hdx, hdy, size, extra_dirty, &mut ctx, scroll_scratch,
         ) {
             scroll::HintedScrollOutcome::Planned(sp) => {
                 return scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx));
@@ -278,6 +379,9 @@ fn try_postplan_scroll(
             scroll::HintedScrollOutcome::NoCandidate => {}
         }
     }
+    if ctx.is_invalid() {
+        return None;
+    }
     let dmg = super::cached_image_damage(
         image_damage_cache,
         instances,
@@ -286,7 +390,15 @@ fn try_postplan_scroll(
         clip_stack,
     );
     let (extra_dirty, img_first_idx) = scroll_image_damage_slice(dmg)?;
-    let sp = scroll::plan_scroll_with_context_and_edges(
+    if !continuity.try_begin_vote() {
+        return None;
+    }
+    if let Some((pdx, pdy)) = prev_delta
+        && detected_delta.is_none_or(|(dx, dy)| (dx != 0) == (pdx != 0) && (dy != 0) == (pdy != 0))
+    {
+        ctx.set_only_axis_from_delta(pdx, pdy);
+    }
+    let (sp, voted) = scroll::plan_scroll_with_context_and_edges_tracked(
         last,
         instances,
         size,
@@ -295,8 +407,16 @@ fn try_postplan_scroll(
         prev_delta,
         ctx,
         scroll_scratch,
-    )?;
-    scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx))
+    );
+    if let Some(sp) = sp
+        && scroll_beats_area(now, &sp, size)
+    {
+        return Some((sp, img_first_idx));
+    }
+    if voted {
+        continuity.note_vote_failed();
+    }
+    None
 }
 
 /// Runs pre-diff hinted scroll coordination for `Damage::plan_inline_inner`, returning either an
@@ -324,8 +444,10 @@ fn try_postplan_scroll(
     let prev_delta = active_scroll.and_then(|h| h.last_delta);
     let mut state = PreplanState {
         prev_delta,
+        detected_delta: None,
         effective_scrolling_hint,
         hint_detected: false,
+        fractional_shift: false,
         deferred: None,
         ctx: scroll::ScrollPlanContext::default(),
     };
@@ -371,9 +493,15 @@ fn try_postplan_scroll(
             state.deferred = Some((sp, img_first_idx));
             Err(state)
         }
-        PreplanScroll::None(ctx, hint_detected) => {
+        PreplanScroll::None(ctx, hint_detected, detected_delta) => {
             state.ctx = ctx;
             state.hint_detected = hint_detected;
+            state.detected_delta = detected_delta;
+            Err(state)
+        }
+        PreplanScroll::FractionalShift(ctx) => {
+            state.ctx = ctx;
+            state.fractional_shift = true;
             Err(state)
         }
     }
@@ -417,9 +545,12 @@ fn try_postplan_scroll(
             size,
             edges,
             state.prev_delta,
+            state.detected_delta,
             state.effective_scrolling_hint,
             state.hint_detected,
+            state.fractional_shift,
             dmg.scratch.diff_escalated,
+            &mut dmg.scroll_continuity,
             image_damage_cache,
             &mut dmg.scratch.clip_stack,
             &mut dmg.scroll,

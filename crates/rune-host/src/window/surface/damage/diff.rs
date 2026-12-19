@@ -67,11 +67,49 @@ impl Hasher for Hashed {
     }
 }
 
-/// FNV-1a over an instance's 32 words: a few ns, against SipHash's ~100.
+const _: () = assert!(INSTANCE_WORDS == 32);
+
+/// 4-way unrolled Fx-style 64-bit hash over an instance's 32-bit words, zeroing any word whose bit
+/// is set in `skip_mask`. Reads `[u32; INSTANCE_WORDS]` (matching `align_of::<Instance>() == 4`)
+/// and packs adjacent pairs into 16 `u64` lanes across 4 independent accumulators, breaking
+/// FNV-1a's 32-multiply serial dependency chain while keeping every single-bit flip distinct.
+#[inline]
+pub(super) fn hash_words_masked(i: &Instance, skip_mask: u32) -> u64 {
+    const K0: u64 = 0x517c_c1b7_2722_0a95;
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
+    let w = bytemuck::cast_ref::<Instance, [u32; INSTANCE_WORDS]>(i);
+    let lane = |pair: usize| -> u64 {
+        let lo_idx = pair * 2;
+        let hi_idx = lo_idx + 1;
+        let lo = if (skip_mask >> lo_idx) & 1 != 0 { 0 } else { w[lo_idx] };
+        let hi = if (skip_mask >> hi_idx) & 1 != 0 { 0 } else { w[hi_idx] };
+        u64::from(lo) | (u64::from(hi) << 32)
+    };
+    let mut h0 = 0x243f_6a88_85a3_08d3u64;
+    let mut h1 = 0x1319_8a2e_0370_7344u64;
+    let mut h2 = 0xa409_3822_299f_31d0u64;
+    let mut h3 = 0x082e_fa98_ec4e_6c89u64;
+    let mut p = 0;
+    while p < INSTANCE_WORDS / 2 {
+        h0 = (h0.rotate_left(5) ^ lane(p)).wrapping_mul(K0);
+        h1 = (h1.rotate_left(5) ^ lane(p + 1)).wrapping_mul(K1);
+        h2 = (h2.rotate_left(5) ^ lane(p + 2)).wrapping_mul(K2);
+        h3 = (h3.rotate_left(5) ^ lane(p + 3)).wrapping_mul(K3);
+        p += 4;
+    }
+    let mut h = (h0 ^ h1.rotate_left(17)).wrapping_mul(K0)
+        ^ (h2.rotate_left(31) ^ h3.rotate_left(47)).wrapping_mul(K1);
+    h = (h ^ (h >> 30)).wrapping_mul(K2);
+    h = (h ^ (h >> 27)).wrapping_mul(K3);
+    h ^ (h >> 31)
+}
+
+/// Fast 4-way unrolled 64-bit hash over all 128 bytes of an instance.
+#[inline]
 #[doc(hidden)] pub fn hash(i: &Instance) -> u64 {
-    bytemuck::cast_ref::<Instance, [u32; INSTANCE_WORDS]>(i)
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3))
+    hash_words_masked(i, 0)
 }
 
 /// Reusable scratch buffers kept by `Damage` and `PresentDamage` across frames.
@@ -307,7 +345,16 @@ fn narrow_with_suffix_inline(
     if end == 0 || rects.is_empty() {
         return InlineArea::Rects(rects);
     }
-    super::occlude::collect_suffix_occluders(old_full, new_full, start, end, size, &mut s.suffix_occluders);
+    let dirty_bbox = rects.iter().copied().reduce(join);
+    super::occlude::collect_suffix_occluders_in(
+        old_full,
+        new_full,
+        start,
+        end,
+        size,
+        dirty_bbox,
+        &mut s.suffix_occluders,
+    );
     if s.suffix_occluders.is_empty() {
         return InlineArea::Rects(rects);
     }

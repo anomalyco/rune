@@ -14,6 +14,54 @@ impl Renderer {
         lock(&self.damage).retained.is_suppressed_unfocused()
     }
 
+    /// Whether `"last frame"` is currently allocated in [`RetainedState::Behind`] and matches
+    /// `spec` (never `Cold`, `Priming`, `Primed`, `TbdrGate`, or `Current`).
+    #[inline]
+    pub fn is_damage_behind_for(&self, spec: RetainedSpec) -> bool {
+        lock(&self.damage).retained.is_behind_for(spec)
+    }
+
+    /// Arms a whole-frame catch-up draw against a matching focused [`RetainedState::Behind`]
+    /// texture without running `cull_instances` (since `draw_armed` discards culled runs when
+    /// `!retained.is_current()`), returning `false` without mutating state when a policy cap,
+    /// small-area TBDR gate, or unfocused state applies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_damage_behind_catchup(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        instances: &[Instance],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: rune_gpu::TextureFormat,
+        copy_dst: bool,
+    ) -> bool {
+        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 {
+            return false;
+        }
+        let spec = RetainedSpec { size, format, view_format: self.format, needs_blit: !copy_dst };
+        let ready = {
+            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+            d.retained.is_behind_for(spec)
+                && d.retained.unfocused_since().is_none()
+                && !d.policy.exceeds_cap_for(size, format)
+                && !d.policy.gates_small_area_for(size, format)
+        };
+        if !ready {
+            return false;
+        }
+        let whole = [[0, 0, size.0, size.1]];
+        let target = DamageTarget { clear, size, format, copy_dst };
+        self.arm_damage_target(device, queue, &whole, target, None, ArmKind::Normal);
+        let mut d = lock(&self.damage);
+        if d.armed.is_empty() {
+            return false;
+        }
+        d.record_armed_prefix(instances);
+        d.sync_gauge();
+        true
+    }
+
     /// Static policy rejection reason when `(size, format)` exceeds the active retained-damage
     /// size cap (`"apple tbdr size"` / `"mobile tbdr size"`), or `None` when within cap.
     #[inline]
@@ -307,9 +355,14 @@ impl Renderer {
     ) {
         let scroll_blit = kind == ArmKind::ScrollBlit;
         let target = DamageTarget { clear, size, format, copy_dst };
-        let (policy, suppressed_unfocused, has_allocated) = {
+        let (policy, suppressed_unfocused, has_allocated, is_current) = {
             let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-            (d.policy, d.retained.is_suppressed_unfocused(), d.retained.as_allocated().is_some())
+            (
+                d.policy,
+                d.retained.is_suppressed_unfocused(),
+                d.retained.as_allocated().is_some(),
+                d.retained.is_current(),
+            )
         };
         let gate_cap = policy.exceeds_cap_for(size, format);
         let gate_pixels = (!scroll_blit && !gate_cap && policy.gates_small_area_for(size, format))
@@ -323,20 +376,24 @@ impl Renderer {
             self.arm_damage_target(device, queue, rects, target, gate_pixels, kind);
             return;
         }
-        let rect_count = rects.len().min(MAX_RECTS);
-        let (mut i32_rects, mut draw) = ([[0i32; 4]; MAX_RECTS], [[0u32; 4]; MAX_RECTS]);
-        for (k, &rect) in rects.iter().take(rect_count).enumerate() {
-            let r = u32_rect_to_i32(rect);
-            (i32_rects[k], draw[k]) = (r, rect_to_u32(&r));
-        }
-        let culled = {
-            let mut guard = lock(&self.damage);
-            let d = &mut *guard;
-            d.scratch
-                .cull_instances(&mut d.runs, instances, size, &i32_rects[..rect_count])
-        };
+        let (mut draw, mut armed_count) = ([[0u32; 4]; MAX_RECTS], 0usize);
+        let culled = is_current
+            .then(|| {
+                let rect_count = rects.len().min(MAX_RECTS);
+                let mut i32_rects = [[0i32; 4]; MAX_RECTS];
+                for (k, &rect) in rects.iter().take(rect_count).enumerate() {
+                    let r = u32_rect_to_i32(rect);
+                    (i32_rects[k], draw[k]) = (r, rect_to_u32(&r));
+                }
+                armed_count = rect_count;
+                let mut guard = lock(&self.damage);
+                let d = &mut *guard;
+                d.scratch
+                    .cull_instances(&mut d.runs, instances, size, &i32_rects[..rect_count])
+            })
+            .flatten();
         let armed_rects = if culled.is_some() {
-            &draw[..rect_count]
+            &draw[..armed_count]
         } else {
             rects
         };

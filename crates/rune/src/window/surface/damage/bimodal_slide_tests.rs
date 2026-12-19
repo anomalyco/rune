@@ -695,26 +695,27 @@ fn trimmed_vote_axis_early_filter_postplan_gate_and_suffix_occluder_veto() {
     let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(Some(&r0), &r1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true);
     assert!(dmg.scroll.vote_axis_calls > 0, "hinted bounded Rects frame must still probe vote_axis");
 
-    // 4. Stationary opaque suffix occluders retain the pre-diff `FastAccept` veto so
-    //    `classify_changed` runs before post-diff still emits `ScrollBlit` when it wins.
-    let mut f0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
-    let mut f1 = f0.clone();
+    // 4. Disjoint opaque suffix occluders (e.g. a footer below `sp.blit.dst`) fast-accept without
+    //    running `classify_changed`, while an interior suffix occluder intersecting `sp.blit.dst`
+    //    still vetoes `FastAccept` and emits `ScrollBlit` post-diff when it wins.
+    let mut base0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    let mut base1 = base0.clone();
     let full_clip = [0.0, 0.0, 1280.0, 640.0];
     for row in 0..20usize {
         for col in 0..6usize {
             let x = 20.0 + col as f32 * 200.0;
             let y0 = 24.0 + row as f32 * 30.0;
-            f0.push(mk_rect(x, y0, 180.0, 24.0, [0.2 + (row as f32) * 0.02, 0.3, 0.5, 1.0], full_clip));
-            f1.push(mk_rect(x, y0 - 24.0, 180.0, 24.0, [0.2 + (row as f32) * 0.02, 0.3, 0.5, 1.0], full_clip));
+            base0.push(mk_rect(x, y0, 180.0, 24.0, [0.2 + (row as f32) * 0.02, 0.3, 0.5, 1.0], full_clip));
+            base1.push(mk_rect(x, y0 - 24.0, 180.0, 24.0, [0.2 + (row as f32) * 0.02, 0.3, 0.5, 1.0], full_clip));
         }
     }
     let footer = mk_rect(0.0, 640.0, 1280.0, 80.0, [0.1, 0.1, 0.1, 1.0], NO_CLIP);
+    let (mut f0, mut f1) = (base0.clone(), base1.clone());
     f0.push(footer);
     f1.push(footer);
     let mut sf = scroll::ScrollScratch::default();
     let sp = scroll::plan_scroll(&f0, &f1, size, &[], 0, Some((0, -24)), &mut sf).expect("footer scroll");
-    let mid = &f1[1..f1.len() - 1];
-    assert!(scroll::should_fast_accept_scroll(&sp, mid, 0, -24, size, true));
+    assert!(scroll::should_fast_accept_scroll(&sp, &f1[1..f1.len() - 1], 0, -24, size, true));
     let mut dmg_f = Damage::default();
     let _ = dmg_f.plan_with_images_surfaces_and_scroll_hint_inline(
         None, &f0, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
@@ -723,11 +724,33 @@ fn trimmed_vote_axis_early_filter_postplan_gate_and_suffix_occluder_veto() {
         Some(&f0), &f1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
     );
     assert!(
-        !dmg_f.scratch.suffix_occluders.is_empty()
-            && (!dmg_f.scratch.diffs.is_empty() || dmg_f.scratch.counts_len() > 0),
-        "suffix occluder must veto pre-diff FastAccept and run classify_changed",
+        dmg_f.scratch.suffix_occluders.is_empty()
+            && dmg_f.scratch.diffs.is_empty()
+            && dmg_f.scratch.counts_len() == 0,
+        "disjoint footer occluder must fast-accept without running classify_changed",
     );
-    assert!(matches!(pf.plan, InlinePlan::ScrollBlit { .. }), "footer occluder scroll must still emit ScrollBlit post-diff, got {:?}", pf.plan);
+    assert!(matches!(pf.plan, InlinePlan::ScrollBlit { .. }), "disjoint footer scroll must emit ScrollBlit, got {:?}", pf.plan);
+
+    let badge = mk_rect(560.0, 260.0, 160.0, 120.0, [0.1, 0.1, 0.1, 1.0], NO_CLIP);
+    let (mut b0, mut b1) = (base0, base1);
+    b0.push(badge);
+    b1.push(badge);
+    let mut sb = scroll::ScrollScratch::default();
+    let sp_b = scroll::plan_scroll(&b0, &b1, size, &[], 0, Some((0, -24)), &mut sb).expect("badge scroll");
+    assert!(scroll::should_fast_accept_scroll(&sp_b, &b1[1..b1.len() - 1], 0, -24, size, true));
+    let mut dmg_b = Damage::default();
+    let _ = dmg_b.plan_with_images_surfaces_and_scroll_hint_inline(
+        None, &b0, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    let pb = dmg_b.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&b0), &b1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+    assert!(
+        !dmg_b.scratch.suffix_occluders.is_empty()
+            && (!dmg_b.scratch.diffs.is_empty() || dmg_b.scratch.counts_len() > 0),
+        "overlapping interior suffix occluder must veto pre-diff FastAccept and run classify_changed",
+    );
+    assert!(matches!(pb.plan, InlinePlan::ScrollBlit { .. }), "badge occluder scroll must still emit ScrollBlit post-diff, got {:?}", pb.plan);
 }
 
 #[test]
@@ -797,4 +820,91 @@ fn trimmed_vote_axis_accepts_old_mid_below_min_with_matching_prefix_voter() {
         .expect("full-scan reference must also accept 7 + 1 votes");
     assert_eq!(plan.blit.delta(), (0, 40));
     assert_eq!((plan.blit, plan.draw, plan.present), (ref_plan.blit, ref_plan.draw, ref_plan.present));
+}
+
+#[test]
+fn fractional_shift_skips_vote_axis_and_backoff_resets_on_scroll_blit() {
+    let size = (1280u32, 720u32);
+    let atlas = GlyphAtlas::default();
+    let vp_clip = [0.0, 0.0, 1280.0, 720.0];
+
+    let mut frac0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    let mut frac1 = frac0.clone();
+    for k in 0..120usize {
+        let (x, y) = (20.0 + (k % 10) as f32 * 100.0, 40.0 + (k / 10) as f32 * 40.0);
+        frac0.push(mk_glyph(x, y, 1_000.0 + k as f32, vp_clip));
+        frac1.push(mk_glyph(x, y - 12.25, 1_000.0 + k as f32, vp_clip));
+    }
+    assert_eq!(
+        scroll::detect_fast_scroll_delta_probe(&frac0, &frac1, 1, 0, size),
+        scroll::FastScrollDelta::FractionalShift,
+    );
+    assert_eq!(scroll::detect_fast_scroll_delta(&frac0, &frac1, 1, 0, size), None);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        None, &frac0, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    dmg.scroll.vote_axis_calls = 0;
+    let pf = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&frac0), &frac1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+    assert!(!matches!(pf.plan, InlinePlan::ScrollBlit { .. }));
+    assert_eq!(dmg.scroll.vote_axis_calls, 0, "fractional shift must skip vote_axis");
+
+    // Non-scroll bounded `~28%` frames with `scrolling_hint = true` probe twice, then back off 4, 8, 16.
+    let mut r0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    let mut r1 = r0.clone();
+    let box_clip = [0.0, 0.0, 640.0, 400.0];
+    for k in 0..80usize {
+        let (x, y) = (10.0 + (k % 10) as f32 * 60.0, 10.0 + (k / 10) as f32 * 45.0);
+        r0.push(mk_rect(x, y, 50.0, 35.0, [0.2, 0.3, 0.4, 1.0], box_clip));
+        r1.push(mk_rect(x, y, 50.0, 35.0, [0.5, 0.3, 0.4, 1.0], box_clip));
+    }
+    let step_fail = |dmg: &mut Damage, flip: bool| -> usize {
+        let before = dmg.scroll.vote_axis_calls;
+        let (prev, next) = if flip { (&r1, &r0) } else { (&r0, &r1) };
+        let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+            Some(prev), next, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+        );
+        dmg.scroll.vote_axis_calls - before
+    };
+    assert_eq!(step_fail(&mut dmg, false), 2);
+    assert_eq!(step_fail(&mut dmg, true), 2);
+    for (idx, skip) in [(2usize, 4usize), (6, 8), (14, 16)] {
+        for k in 0..skip {
+            assert_eq!(step_fail(&mut dmg, (idx + k) % 2 == 1), 0, "cooldown skip {skip} step {k}");
+        }
+        assert_eq!(step_fail(&mut dmg, (idx + skip) % 2 == 1), 2, "probe after skip {skip}");
+    }
+
+    // A clean integer vertical ScrollBlit still succeeds mid-cooldown via O(1) preplan, resets
+    // backoff, and pins `vote_axis` to the vertical axis (1 call) on the next hinted non-scroll.
+    let mut s0 = vec![mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP)];
+    let mut s1 = s0.clone();
+    let scroll_clip = [0.0, 0.0, 1280.0, 640.0];
+    for row in 0..20usize {
+        for col in 0..6usize {
+            let (x, y) = (20.0 + col as f32 * 200.0, 24.0 + row as f32 * 30.0);
+            s0.push(mk_rect(x, y, 180.0, 24.0, [0.2 + (row as f32) * 0.02, 0.3, 0.5, 1.0], scroll_clip));
+            s1.push(mk_rect(x, y - 24.0, 180.0, 24.0, [0.2 + (row as f32) * 0.02, 0.3, 0.5, 1.0], scroll_clip));
+        }
+    }
+    let ps = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&s0), &s1, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+    assert!(matches!(ps.plan, InlinePlan::ScrollBlit { blit, .. } if blit.delta() == (0, -24)));
+    assert_eq!(step_fail(&mut dmg, false), 1, "backoff must reset and vertical prev_delta must vote 1 axis");
+    assert_eq!(step_fail(&mut dmg, true), 1);
+    assert_eq!(step_fail(&mut dmg, false), 0);
+
+    // `note_whole` and `reset` both clear backoff and pinned axis.
+    dmg.note_whole(size, CLEAR, 1, atlas, [0.0; 2]);
+    assert_eq!(step_fail(&mut dmg, false), 2);
+    assert_eq!(step_fail(&mut dmg, true), 2);
+    assert_eq!(step_fail(&mut dmg, false), 0);
+    dmg.reset();
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        None, &r0, size, CLEAR, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    assert_eq!(step_fail(&mut dmg, false), 2);
 }
