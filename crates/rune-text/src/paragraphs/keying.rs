@@ -8,6 +8,8 @@ use super::*;
 
 #[cfg(test)]
 mod group_first_tests;
+#[cfg(test)]
+mod overflow_rebreak_tests;
 pub(crate) mod hints;
 #[cfg(test)]
 mod row_bound_tests;
@@ -178,6 +180,8 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                 && r.ascii.shape_plan.as_ref().is_some_and(|sp| sp.has_kern && sp.letter_spacing == 0.0 && sp.word_spacing == 0.0)
                 && r.fixed_wrap.is_some_and(|fw| fw.proportional && !fw.wrap_anywhere && r.max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits()))
         });
+    let overflow_first_ok = !is_narrow && group_plan.is_none()
+        && runs.as_ref().is_some_and(|r| lazy::WrapCacheLookup::can_overflow_first(r.edit, r.ascii, r.fixed_wrap, r.max_width));
     let mut row_bound = (z.saturating_sub(a) >= lazy::ROW_BOUND_MIN_SCAN_BYTES
         && allow_bounded && !require_exact_width && !is_narrow && wrap_lookup.is_none()
         && !spec.redacted && !spec.by_line && layout_spans.is_empty() && spec.spans.is_empty() && spec.span_styles.is_empty())
@@ -292,6 +296,12 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                 && lazy::AsciiRowBound::try_skip_slot(&mut row_bound, words.as_bytes(), g.3, r.max_width)
             {
                 Some((r.ascii.height, [g.3[0], g.3[0]], 1u32, false))
+            } else if overflow_first_ok && printable != Some(false) && flow == Flow::Ltr
+                && let Some(fw) = r.fixed_wrap
+                && let Some((res, staged)) = lazy::WrapCacheLookup::measure_overflow_for_keying(fw, r.ascii, words.as_bytes(), floor, active_pairs)
+            {
+                if let (Some(m), Some(ws)) = (staged, wrap_stage.as_deref_mut()) { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
+                Some(res)
             } else if printable != Some(false) && let Some((h, w)) = if require_exact_width { r.ascii.one_line_with_pairs_exact(words, r.max_width, floor, printable == Some(true), active_pairs) } else { r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) } {
                 if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
