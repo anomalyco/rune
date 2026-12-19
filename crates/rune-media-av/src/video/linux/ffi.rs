@@ -9,7 +9,7 @@
 mod dmabuf;
 mod element;
 
-pub(super) use element::GstElementRef;
+pub(crate) use element::GstElementRef;
 
 use super::abi::{
     GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED, GST_MESSAGE_EOS,
@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 /// High-level bus event parsed from a popped `GstMessage`.
 #[derive(Debug)]
-pub(super) enum BusEvent {
+pub(crate) enum BusEvent {
     Eos,
     Error(String),
     AsyncDone,
@@ -41,7 +41,7 @@ pub(super) enum BusEvent {
 }
 
 /// Owned reference to a `GstBus`.
-pub(super) struct GstBusRef {
+pub(crate) struct GstBusRef {
     api: GstApi,
     ptr: *mut c_void,
 }
@@ -60,14 +60,14 @@ impl Drop for GstBusRef {
 }
 
 impl GstBusRef {
-    pub(super) fn set_flushing(&self, flushing: bool) {
+    pub(crate) fn set_flushing(&self, flushing: bool) {
         if let Some(set_flushing) = self.api.gst_bus_set_flushing {
             // SAFETY: `self.ptr` is a live `GstBus*`.
             unsafe { set_flushing(self.ptr, c_int::from(flushing)) };
         }
     }
 
-    pub(super) fn pop(&self) -> Option<BusEvent> {
+    pub(crate) fn pop(&self) -> Option<BusEvent> {
         // SAFETY: `self.ptr` is a live `GstBus*`; returned message (if non-null) is transfer-full.
         let msg = unsafe { (self.api.gst_bus_pop)(self.ptr) };
         (!msg.is_null()).then(|| self.parse_and_unref(msg))
@@ -163,7 +163,7 @@ impl GstBusRef {
 }
 
 /// Owned reference to a `GstCaps`.
-pub(super) struct GstCapsRef {
+pub(crate) struct GstCapsRef {
     api: GstApi,
     ptr: *mut c_void,
 }
@@ -179,7 +179,7 @@ impl Drop for GstCapsRef {
 }
 
 impl GstCapsRef {
-    pub(super) fn from_str(api: GstApi, caps: &CStr) -> Result<Self, String> {
+    pub(crate) fn from_str(api: GstApi, caps: &CStr) -> Result<Self, String> {
         // SAFETY: `caps` is NUL-terminated; returned pointer (if non-null) is owned.
         let ptr = unsafe { (api.gst_caps_from_string)(caps.as_ptr()) };
         if ptr.is_null() {
@@ -190,7 +190,7 @@ impl GstCapsRef {
 }
 
 /// Owned reference to a `GstSample` pulled from `appsink`.
-pub(super) struct GstSampleRef {
+pub(crate) struct GstSampleRef {
     api: GstApi,
     ptr: *mut c_void,
 }
@@ -211,7 +211,7 @@ impl Drop for GstSampleRef {
 }
 
 /// Result of unpacking a live `appsink` `GstSampleRef`.
-pub(super) enum SampleUnpack {
+pub(crate) enum SampleUnpack {
     /// Successfully unpacked a zero-copy `Dmabuf` or CPU `ByteFrame`.
     Frame { frame: DecodedFrame, caps: NegotiatedCaps, pts: Option<f64> },
     /// The sample carried invalid/unsupported `DMA_DRM` caps or a non-linear (tiled/compressed)
@@ -239,7 +239,7 @@ impl GstSampleRef {
     ///
     /// Never maps tiled/compressed dmabufs linearly on CPU and never fails fatally on invalid or
     /// unsupported `DMA_DRM` caps: both return [`SampleUnpack::DowngradeDmabufAndSkip`].
-    pub(super) fn unpack_frame(
+    pub(crate) fn unpack_frame(
         self,
         allowed_formats: &[(u32, u64)],
         lifecycle: &Arc<DmabufLifecycle<Self>>,

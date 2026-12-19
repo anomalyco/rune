@@ -51,7 +51,7 @@ struct QuarantineInner<T> {
 /// - Retains every incomplete GPU-read sample in `quarantine` until [`Self::mark_pipeline_stopped`]
 ///   runs strictly after `GST_STATE_NULL`, never prematurely dropping/evicting an in-flight dmabuf
 ///   while the hardware decoder may still be active.
-pub(super) struct DmabufLifecycle<T> {
+pub(crate) struct DmabufLifecycle<T> {
     downgrade_requested: AtomicBool,
     quarantine: Mutex<QuarantineInner<T>>,
 }
@@ -63,23 +63,23 @@ impl<T> Default for DmabufLifecycle<T> {
 }
 
 impl<T> DmabufLifecycle<T> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             downgrade_requested: AtomicBool::new(false),
             quarantine: Mutex::new(QuarantineInner { stopped: false, samples: Vec::new() }),
         }
     }
 
-    pub(super) fn request_downgrade(&self) {
+    pub(crate) fn request_downgrade(&self) {
         self.downgrade_requested.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_downgrade_requested(&self) -> bool {
+    pub(crate) fn is_downgrade_requested(&self) -> bool {
         self.downgrade_requested.load(Ordering::Acquire)
     }
 
     /// Processes a completed, failed, or timed-out `Dmabuf::on_read` callback for `sample`.
-    pub(super) fn handle_read_result(&self, sample: T, result: &Result<(), String>) {
+    pub(crate) fn handle_read_result(&self, sample: T, result: &Result<(), String>) {
         match classify_read_result(result) {
             ReadCompletionKind::Completed => drop(sample),
             ReadCompletionKind::ImportFailed => {
@@ -104,7 +104,7 @@ impl<T> DmabufLifecycle<T> {
 
     /// Called strictly AFTER the GStreamer pipeline has transitioned to `GST_STATE_NULL` so
     /// quarantined samples release only once the hardware decoder is stopped.
-    pub(super) fn mark_pipeline_stopped(&self) {
+    pub(crate) fn mark_pipeline_stopped(&self) {
         let drained = {
             let mut q = crate::lock::lock(&self.quarantine);
             q.stopped = true;
@@ -116,12 +116,12 @@ impl<T> DmabufLifecycle<T> {
     /// Permanently retains quarantined samples (and any late incomplete-read callbacks) when
     /// teardown could not confirm `GST_STATE_NULL`, so DMA-BUFs are never returned to a
     /// potentially still-running hardware decoder.
-    pub(super) fn retain_unstopped(self: Arc<Self>) {
+    pub(crate) fn retain_unstopped(self: Arc<Self>) {
         std::mem::forget(self);
     }
 
     #[cfg(test)]
-    pub(super) fn quarantined_len(&self) -> usize {
+    pub(crate) fn quarantined_len(&self) -> usize {
         crate::lock::lock(&self.quarantine).samples.len()
     }
 }

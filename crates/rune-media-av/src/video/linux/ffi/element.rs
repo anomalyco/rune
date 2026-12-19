@@ -23,7 +23,7 @@ const APPSRC_DEFAULT_CHUNK: usize = 64 * 1024;
 const APPSRC_MAX_CHUNK: usize = 256 * 1024;
 
 /// Owned, sunk reference to a `GstElement` (always released with `gst_object_unref` on `Drop`).
-pub(in crate::video::linux) struct GstElementRef {
+pub(crate) struct GstElementRef {
     api: GstApi,
     ptr: *mut c_void,
 }
@@ -43,8 +43,61 @@ impl Drop for GstElementRef {
 }
 
 impl GstElementRef {
+    /// Returns `true` if a GStreamer element factory named `factory` is registered.
+    pub(crate) fn factory_exists(api: GstApi, factory: &CStr) -> bool {
+        let Some(find) = api.gst_element_factory_find else {
+            return false;
+        };
+        // SAFETY: `factory` is NUL-terminated; the returned `GstElementFactory*` (if non-null) is
+        // transfer-full and released immediately via `gst_object_unref`.
+        unsafe {
+            let ptr = find(factory.as_ptr());
+            if ptr.is_null() {
+                false
+            } else {
+                (api.gst_object_unref)(ptr);
+                true
+            }
+        }
+    }
+
+    /// Creates a new `GstPipeline` element and immediately sinks its floating reference.
+    pub(crate) fn make_pipeline(api: GstApi, name: &CStr) -> Result<Self, String> {
+        let Some(new_pipeline) = api.gst_pipeline_new else {
+            return Err("GStreamer symbol 'gst_pipeline_new' is unavailable".into());
+        };
+        // SAFETY: `name` is NUL-terminated; `gst_pipeline_new` returns a floating `GstElement*`
+        // (or NULL on failure).
+        let raw = unsafe { new_pipeline(name.as_ptr()) };
+        if raw.is_null() {
+            return Err("failed to create GStreamer pipeline".into());
+        }
+        // SAFETY: `raw` is a freshly created `GstPipeline`; sinking gives one strong reference.
+        let sunk = unsafe { (api.gst_object_ref_sink)(raw) };
+        Ok(Self { api, ptr: sunk })
+    }
+
+    /// Adds `child` to this `GstBin`/`GstPipeline`, leaving `child`'s own strong reference intact.
+    pub(crate) fn bin_add(&self, child: &GstElementRef) -> bool {
+        let Some(bin_add) = self.api.gst_bin_add else {
+            return false;
+        };
+        // SAFETY: `self.ptr` is a live `GstBin*` and `child.ptr` is a live, already-sunk
+        // `GstElement*`; `gst_bin_add` acquires its own ref via `gst_object_ref_sink` on success.
+        unsafe { bin_add(self.ptr, child.ptr) != 0 }
+    }
+
+    /// Links `self`'s source pad to `downstream`'s sink pad inside the same bin.
+    pub(crate) fn link(&self, downstream: &GstElementRef) -> bool {
+        let Some(link) = self.api.gst_element_link else {
+            return false;
+        };
+        // SAFETY: both pointers are live `GstElement*`s; `gst_element_link` borrows both refs.
+        unsafe { link(self.ptr, downstream.ptr) != 0 }
+    }
+
     /// Creates an element by factory name and immediately sinks its floating reference.
-    pub(in crate::video::linux) fn make(api: GstApi, factory: &CStr) -> Result<Self, String> {
+    pub(crate) fn make(api: GstApi, factory: &CStr) -> Result<Self, String> {
         // SAFETY: `factory` is NUL-terminated; `name` NULL asks GStreamer to pick a unique name.
         let raw = unsafe { (api.gst_element_factory_make)(factory.as_ptr(), ptr::null()) };
         if raw.is_null() {
@@ -56,7 +109,7 @@ impl GstElementRef {
         Ok(Self { api, ptr: sunk })
     }
 
-    pub(in crate::video::linux) fn set_state(&self, state: GstState) -> GstStateChange {
+    pub(crate) fn set_state(&self, state: GstState) -> GstStateChange {
         // SAFETY: `self.ptr` is a live `GstElement*`.
         let ret = unsafe { (self.api.gst_element_set_state)(self.ptr, state as c_int) };
         GstStateChange::from_raw(ret)
@@ -64,7 +117,7 @@ impl GstElementRef {
 
     /// Transitions this element to `GST_STATE_NULL` and returns `true` only when `GST_STATE_NULL`
     /// is confirmed (`Success` / `NoPreroll`, or settled via `gst_element_get_state` if `Async`).
-    pub(in crate::video::linux) fn set_null(&self) -> bool {
+    pub(crate) fn set_null(&self) -> bool {
         match self.set_state(GstState::Null) {
             GstStateChange::Success | GstStateChange::NoPreroll => true,
             GstStateChange::Async => {
@@ -88,7 +141,7 @@ impl GstElementRef {
 
     /// Sends `GST_EVENT_FLUSH_START` to unblock streaming threads waiting downstream.
     /// `gst_element_send_event` takes ownership of the event even when returning `0`.
-    pub(in crate::video::linux) fn send_flush_start(&self) {
+    pub(crate) fn send_flush_start(&self) {
         let (Some(new_flush), Some(send_event)) =
             (self.api.gst_event_new_flush_start, self.api.gst_element_send_event)
         else {
@@ -255,12 +308,23 @@ impl GstElementRef {
         all_stopped
     }
 
-    pub(in crate::video::linux) fn set_bool_prop(&self, name: &CStr, value: bool) {
+    pub(crate) fn set_bool_prop(&self, name: &CStr, value: bool) {
         let mut gval = GValue::zeroed();
         // SAFETY: `gval` is initialized as `G_TYPE_BOOLEAN` and unset after `g_object_set_property`.
         unsafe {
             (self.api.g_value_init)(&mut gval, G_TYPE_BOOLEAN);
             (self.api.g_value_set_boolean)(&mut gval, c_int::from(value));
+            (self.api.g_object_set_property)(self.ptr, name.as_ptr(), &gval);
+            (self.api.g_value_unset)(&mut gval);
+        }
+    }
+
+    pub(crate) fn set_int_prop(&self, name: &CStr, value: i32) {
+        let mut gval = GValue::zeroed();
+        // SAFETY: `gval` is initialized as `G_TYPE_INT` and unset after `g_object_set_property`.
+        unsafe {
+            (self.api.g_value_init)(&mut gval, G_TYPE_INT);
+            (self.api.g_value_set_int)(&mut gval, value);
             (self.api.g_object_set_property)(self.ptr, name.as_ptr(), &gval);
             (self.api.g_value_unset)(&mut gval);
         }
@@ -277,11 +341,11 @@ impl GstElementRef {
         }
     }
 
-    pub(in crate::video::linux) fn has_property(&self, name: &CStr) -> bool {
+    pub(crate) fn has_property(&self, name: &CStr) -> bool {
         has_property(self.api, self.ptr, name)
     }
 
-    pub(in crate::video::linux) fn set_string_prop(&self, name: &CStr, value: &CStr) {
+    pub(crate) fn set_string_prop(&self, name: &CStr, value: &CStr) {
         let mut gval = GValue::zeroed();
         // SAFETY: `gval` is initialized as `G_TYPE_STRING`, copies `value`, and is unset afterward.
         unsafe {
@@ -359,13 +423,13 @@ impl GstElementRef {
         (ok != 0 && pos >= 0).then_some(pos)
     }
 
-    pub(in crate::video::linux) fn bus(&self) -> Option<GstBusRef> {
+    pub(crate) fn bus(&self) -> Option<GstBusRef> {
         // SAFETY: `gst_element_get_bus` returns a new strong reference to the pipeline's bus.
         let ptr = unsafe { (self.api.gst_element_get_bus)(self.ptr) };
         (!ptr.is_null()).then_some(GstBusRef { api: self.api, ptr })
     }
 
-    pub(in crate::video::linux) fn appsink_configure(&self, caps: &GstCapsRef, sync: bool, drop: bool, max_buffers: u32) {
+    pub(crate) fn appsink_configure(&self, caps: &GstCapsRef, sync: bool, drop: bool, max_buffers: u32) {
         // SAFETY: `self.ptr` is a live `GstAppSink` element and `caps.ptr` is a live `GstCaps`.
         unsafe {
             (self.api.gst_app_sink_set_caps)(self.ptr, caps.ptr.cast_const());
@@ -376,7 +440,34 @@ impl GstElementRef {
         self.set_bool_prop(c"sync", sync);
     }
 
-    pub(in crate::video::linux) fn appsink_try_pull_sample(&self, timeout_ns: u64) -> Option<GstSampleRef> {
+    /// Replaces this `appsink`'s caps and pushes `GST_EVENT_RECONFIGURE` upstream on `"sink"`.
+    pub(crate) fn appsink_set_caps_and_reconfigure(&self, caps: &GstCapsRef) {
+        // SAFETY: `self.ptr` is a live `GstAppSink*` and `caps.ptr` is a live `GstCaps*`.
+        unsafe { (self.api.gst_app_sink_set_caps)(self.ptr, caps.ptr.cast_const()) };
+        let (Some(get_static_pad), Some(new_reconfigure), Some(push_event)) = (
+            self.api.gst_element_get_static_pad,
+            self.api.gst_event_new_reconfigure,
+            self.api.gst_pad_push_event,
+        ) else {
+            return;
+        };
+        // SAFETY: `self.ptr` is a live `GstAppSink*`; `"sink"` is its static sink pad (transfer-full).
+        let pad = unsafe { get_static_pad(self.ptr, c"sink".as_ptr()) };
+        if pad.is_null() {
+            return;
+        }
+        // SAFETY: `gst_event_new_reconfigure` returns a transfer-full `GstEvent*`, which
+        // `gst_pad_push_event` consumes unconditionally when pushing upstream.
+        unsafe {
+            let ev = new_reconfigure();
+            if !ev.is_null() {
+                let _pushed = push_event(pad, ev);
+            }
+            (self.api.gst_object_unref)(pad);
+        }
+    }
+
+    pub(crate) fn appsink_try_pull_sample(&self, timeout_ns: u64) -> Option<GstSampleRef> {
         // SAFETY: `self.ptr` is a live `GstAppSink`; returned sample (if non-null) is transfer-full.
         let ptr = unsafe { (self.api.gst_app_sink_try_pull_sample)(self.ptr, timeout_ns) };
         (!ptr.is_null()).then_some(GstSampleRef { api: self.api, ptr })
