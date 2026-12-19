@@ -891,7 +891,7 @@ fn kept_subtree_extras_span(sub_recs: &[PaintRec], root: PaintRec, prev_extras_l
     let lo = root.extra_base() as usize;
     let last = sub_recs.iter().rev().find(|p| p.range_mask != 0)?;
     let hi = last.extra_base() as usize + last.range_mask.count_ones() as usize;
-    (hi >= lo && hi <= prev_extras_len).then_some((lo, hi))
+    (hi > lo && hi <= prev_extras_len).then_some((lo, hi))
 }
 
 #[inline(always)]
@@ -1012,3 +1012,14 @@ fn note_zero_delta_copy(with_extras: bool) { ZERO_DELTA_COPY.with(|c| { let (a, 
 #[doc(hidden)] pub fn reset_zero_delta_copy_stats() { ZERO_DELTA_COPY.with(|c| c.set((0, 0))); }
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn zero_delta_copy_stats() -> (usize, usize) { ZERO_DELTA_COPY.with(std::cell::Cell::get) }
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn check_kept_subtree_extras_span(sub_recs: &[PaintRec], root: PaintRec, prev_extras_len: usize) -> Option<(usize, usize)> {
+    kept_subtree_extras_span(sub_recs, root, prev_extras_len)
+}
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn check_copy_zero_delta_recs(prev_recs: &[PaintRec], dst_recs: &mut [PaintRec], prev_extras: &[[u32; 2]], cur_extras: &mut Vec<[u32; 2]>, any_range_mask: u8, all_kept_copy: bool) -> bool {
+    let span = (all_kept_copy && any_range_mask != 0)
+        .then(|| prev_recs.first().and_then(|&r| kept_subtree_extras_span(prev_recs, r, prev_extras.len())))
+        .flatten();
+    copy_zero_delta_recs(prev_recs, dst_recs, prev_extras, cur_extras, any_range_mask, all_kept_copy, span, None)
+}

@@ -568,14 +568,17 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                             rec.shift_inst(&mut k.rec_extras, delta);
                         }
                     }
+                    let mut relocated = false;
                     let mut cur = Some(p.node_idx);
                     while let Some(idx) = cur {
-                        if let Some(rec) = k.recs.get_mut(idx)
-                            && rec.capture_slot() == 0
-                            && rec.inst_end(&k.rec_extras) >= be
-                        {
-                            let new_end = shift_u32(rec.inst_end(&k.rec_extras), delta);
-                            rec.set_inst_end(&mut k.rec_extras, new_end);
+                        if let Some(rec) = k.recs.get_mut(idx) {
+                            if rec.capture_slot() == 0 && rec.inst_end(&k.rec_extras) >= be {
+                                let new_end = shift_u32(rec.inst_end(&k.rec_extras), delta);
+                                relocated |= rec.set_inst_end(&mut k.rec_extras, new_end);
+                            }
+                            if relocated {
+                                rec.set_kept_copy(false);
+                            }
                         }
                         cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
                     }

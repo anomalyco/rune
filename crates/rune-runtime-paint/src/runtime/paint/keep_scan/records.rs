@@ -247,19 +247,29 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
         let new_own = own_key_with(self, self.tree.has_dissolve, self.active_modal().is_some(), self.tree.has_versioned_shapes(), self.paint.passive_shape_mode, Some(spliced_rev), i);
         let k = self.paint.keep.or_insert();
         if delta != 0 {
+            let mut deepest_relocated = None;
             for (r_idx, rec) in k.recs.iter_mut().enumerate() {
                 if rec.capture_slot() != 0 { continue; }
                 if r_idx < i {
                     if rec.end as usize > i {
                         let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
-                        rec.set_inst_end(&mut k.rec_extras, new_end);
+                        if rec.set_inst_end(&mut k.rec_extras, new_end) {
+                            rec.set_kept_copy(false);
+                            deepest_relocated = Some(r_idx);
+                        }
                     }
                 } else if r_idx == i {
                     let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
-                    rec.set_inst_end(&mut k.rec_extras, new_end);
+                    if rec.set_inst_end(&mut k.rec_extras, new_end) {
+                        rec.set_kept_copy(false);
+                        deepest_relocated = Some(r_idx);
+                    }
                 } else {
                     rec.shift_inst(&mut k.rec_extras, delta);
                 }
+            }
+            if let Some(deepest) = deepest_relocated {
+                super::super::clear_kept_copy_chain(&self.tree.nodes, &mut k.recs, deepest);
             }
         }
         k.recs[i].own = new_own;
