@@ -299,6 +299,7 @@ impl SettleSummary {
     let g = state.gpu.as_mut().unwrap();
     {
         let _upload = StageGuard::enter(FrameStage::Upload);
+        crate::frame::encoded::begin_sampled_surfaces(&state.reports, &mut g.renderer);
         prepare_gpu_resources(&mut g.renderer, &g.gpu, app.rt_mut(), (wp, hp), false);
     }
     let mut encoder = g.gpu.device.create_command_encoder(&Default::default());

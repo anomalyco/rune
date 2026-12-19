@@ -135,7 +135,7 @@ use super::*;
     }
     profile.mark_submitted();
     crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
-    *encoded = host.frame_reports.stamp();
+    *encoded = crate::frame::encoded::stamp_encoded(&mut host.frame_reports, renderer);
     let mut present_stage = StageGuard::enter(FrameStage::Present);
     l.window.pre_present_notify();
     #[cfg(target_os = "macos")]

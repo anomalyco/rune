@@ -390,7 +390,7 @@ pub use frame::after_presented::PresentedOutcome;
 #[cfg(feature = "full-runtime")]
 pub use frame::capture::{CaptureError, FramePixels, LinearFramePixels};
 #[cfg(feature = "full-runtime")]
-pub use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
+pub use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip, NativeSurfaceId, SampledSurfaceFrame};
 #[cfg(feature = "full-runtime")]
 pub use frame::presented::FramePresented;
 #[cfg(feature = "full-runtime")]

@@ -66,6 +66,27 @@ const _: () = {
 
 pub(super) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniforms>();
 
+/// Whether `rect` (`[x, y, w, h]`), intersected with `clip` (`[x0, y0, x1, y1]`) and `viewport`
+/// (`[vx, vy, vw, vh]`), covers a non-empty area (`width > 0` and `height > 0`).
+#[inline]
+pub(super) fn surface_draw_visible(rect: [f32; 4], clip: [f32; 4], viewport: [f32; 4]) -> bool {
+    if !rect.iter().all(|v| v.is_finite())
+        || !clip.iter().all(|v| v.is_finite())
+        || !viewport.iter().all(|v| v.is_finite())
+        || rect[2] <= 0.0
+        || rect[3] <= 0.0
+        || viewport[2] <= 0.0
+        || viewport[3] <= 0.0
+    {
+        return false;
+    }
+    let x0 = rect[0].max(clip[0]).max(viewport[0]);
+    let y0 = rect[1].max(clip[1]).max(viewport[1]);
+    let x1 = (rect[0] + rect[2]).min(clip[2]).min(viewport[0] + viewport[2]);
+    let y1 = (rect[1] + rect[3]).min(clip[3]).min(viewport[1] + viewport[3]);
+    x1 > x0 && y1 > y0
+}
+
 #[inline]
 fn is_float_target(format: rune_gpu::TextureFormat) -> bool {
     matches!(
@@ -372,6 +393,9 @@ impl SurfaceRenderer {
                         }
                     }
                 }
+                if p.surface.key() != d.surface.key() {
+                    p.surface_id = d.surface.id();
+                }
                 p.imported = imported;
                 p.before = d.before_instance;
                 p.surface = d.surface.clone();
@@ -396,6 +420,10 @@ impl SurfaceRenderer {
                     )),
                     imported,
                     surface: d.surface.clone(),
+                    surface_id: d.surface.id(),
+                    rect: d.rect,
+                    clip: d.clip,
+                    visible: std::sync::atomic::AtomicBool::new(false),
                     filter,
                     binds: std::collections::VecDeque::new(),
                     punch: false,
@@ -411,6 +439,13 @@ impl SurfaceRenderer {
             let punch = self.punch.is_some() && self.punched.contains(&key);
             p.punch = punch;
             *p.isolated.get_mut() = false;
+            p.rect = d.rect;
+            p.clip = d.clip;
+            *p.visible.get_mut() = surface_draw_visible(
+                d.rect,
+                d.clip,
+                [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+            );
             let effective_delta = (imported_revision == revision)
                 .then_some(byte_delta)
                 .flatten();
@@ -558,6 +593,7 @@ impl SurfaceRenderer {
                 self.draws[index]
                     .drawn
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.record_sampled_surface(index);
                 pass.set_pipeline(punch);
                 pass.set_bind_group(0, &self.draws[index].bind, &[]);
                 pass.draw(0..4, 0..1);
@@ -591,6 +627,10 @@ impl SurfaceRenderer {
         let staging_ref = self.staging_handle();
         let staging_lost = staging_ref.map_or(0, rune_staging::Staging::lost);
         let p = &self.draws[index];
+        p.visible.store(
+            surface_draw_visible(p.rect, p.clip, bounds),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if p.uniform_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -629,6 +669,7 @@ impl SurfaceRenderer {
         self.draws[index]
             .drawn
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.record_sampled_surface(index);
         pass.set_pipeline(if blend == Blend::PlusLighter {
             let (f, pipeline) = self.additive.as_ref().expect("prepared dissolve surface");
             assert_eq!(*f, format);
