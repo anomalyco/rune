@@ -1,0 +1,1 @@
+- Strip carriage returns from `python3`, `wasm-bindgen`, and `rustup` text stdout in `scripts/web-build.sh` via a `py_lf` helper that preserves caller-defined `python3` shell functions, fixing `--dev` Cargo `--config` package overrides and target selection under Windows Git Bash.
