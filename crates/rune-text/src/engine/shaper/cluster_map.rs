@@ -185,7 +185,7 @@ impl GraphemeCluster {
 }
 
 pub use super::face_select::{face_covers_ascii, select_face_for_cluster};
-pub(super) use super::face_select::{FaceBucketCache, select_face_for_cluster_cached};
+pub(super) use super::face_select::{FaceBucketCache, face_covers_ascii_or_punct, select_face_for_cluster_cached};
 
 /// Emits a `rune-font`-shaped run into `builder`, splitting multi-grapheme ligatures in both LTR
 /// and RTL (cluster `0` owns glyphs; clusters `0..g` share `1/g` advance; `1..g` carry
@@ -567,22 +567,29 @@ pub fn emit_ascii_run(
     let run_idx = builder.runs.len() as u32;
     let (coords_start, coords_len) = builder.push_coords(run_idx, table.normalized_coords());
     let scale = style.font_size / units_per_em;
-    let has_kern = table.has_kerning_for(used_mask);
+    let has_kern = table.has_kerning_for_or_punct(used_mask);
     let cluster_start = builder.clusters.len() as u32;
     let glyph_start = builder.glyphs.len() as u32;
     let mut run_advance = 0.0_f32;
     let mut run_multi_span = false;
+    let char_len = char_range.len();
 
-    builder.clusters.reserve(bytes.len());
+    builder.clusters.reserve(char_len);
     if !char_style_indices.is_empty() {
-        builder.cluster_style_indices.reserve(bytes.len());
+        builder.cluster_style_indices.reserve(char_len);
     }
-
-    emit_clean_ascii_slice(
-        builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
-        char_style_indices, style, run_style_idx, scale, table, has_kern,
-        &mut run_advance, &mut run_multi_span,
-    );
+    if bytes.len() == char_len {
+        emit_clean_ascii_slice(
+            builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
+            char_style_indices, style, run_style_idx, scale, table, has_kern,
+            &mut run_advance, &mut run_multi_span,
+        );
+    } else {
+        super::emit_punct::emit_clean_ascii_punct_slice(
+            builder, bytes, byte_range.start, char_range.start, infos, char_style_indices, style,
+            run_style_idx, scale, table, has_kern, &mut run_advance, &mut run_multi_span,
+        );
+    }
 
     let flags = if run_multi_span { RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
     builder.run_style_indices.push(run_style_idx);

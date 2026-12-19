@@ -12,7 +12,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn take_plain_ascii_fast_hits() -> usize {
+pub(crate) fn take_plain_ascii_fast_hits() -> usize {
     PLAIN_ASCII_FAST_HITS.with(|c| c.replace(0))
 }
 
@@ -180,6 +180,7 @@ impl PlainAsciiPlanCache {
 struct AsciiCmapEntry {
     blob_id: u64,
     face_index: u32,
+    punct_mask: u16,
     mask: u128,
 }
 
@@ -190,6 +191,7 @@ thread_local! {
                 [AsciiCmapEntry {
                     blob_id: 0,
                     face_index: 0,
+                    punct_mask: 0,
                     mask: 0,
                 }; ASCII_CMAP_CACHE_SLOTS],
                 0,
@@ -207,29 +209,34 @@ pub(crate) fn printable_ascii_fully_covered_rune(
     face_index: u32,
     charmap: &crate::fonts::collection::Charmap<'_>,
 ) -> bool {
-    cached_ascii_cmap_mask_with(blob_id, face_index, |b| charmap.map(b)) & PRINTABLE_ASCII_MASK
+    cached_ascii_cmap_masks_with(blob_id, face_index, |cp| charmap.map(cp)).0 & PRINTABLE_ASCII_MASK
         == PRINTABLE_ASCII_MASK
 }
 
-
-fn cached_ascii_cmap_mask_with(
+fn cached_ascii_cmap_masks_with(
     blob_id: u64,
     face_index: u32,
-    mut map_byte: impl FnMut(u8) -> Option<u32>,
-) -> u128 {
-    if let Some(mask) = ASCII_CMAP_CACHE.with(|cache| {
+    mut map_cp: impl FnMut(u32) -> Option<u32>,
+) -> (u128, u16) {
+    if let Some(hit) = ASCII_CMAP_CACHE.with(|cache| {
         let (entries, len) = &*cache.borrow();
         entries[..*len]
             .iter()
             .find(|e| e.blob_id == blob_id && e.face_index == face_index)
-            .map(|e| e.mask)
+            .map(|e| (e.mask, e.punct_mask))
     }) {
-        return mask;
+        return hit;
     }
     let mut mask = 0_u128;
     for b in 0x20_u8..=0x7E_u8 {
-        if map_byte(b).is_some_and(|g| g != 0) {
+        if map_cp(u32::from(b)).is_some_and(|g| g != 0) {
             mask |= 1_u128 << b;
+        }
+    }
+    let mut punct_mask = 0_u16;
+    for (slot, &ch) in crate::engine::ascii_table::PUNCT_CHARS.iter().enumerate() {
+        if map_cp(u32::from(ch)).is_some_and(|g| g != 0) {
+            punct_mask |= 1_u16 << slot;
         }
     }
     ASCII_CMAP_CACHE.with(|cache| {
@@ -245,10 +252,11 @@ fn cached_ascii_cmap_mask_with(
         entries[slot] = AsciiCmapEntry {
             blob_id,
             face_index,
+            punct_mask,
             mask,
         };
     });
-    mask
+    (mask, punct_mask)
 }
 
 /// Returns `true` when `family` came from a loaded system font file and has no variable `wght`
@@ -277,7 +285,7 @@ impl TextSystem {
         stack: &[FamilyId],
         weight: f32,
         italic: bool,
-    ) -> Option<(crate::engine::shaper::AsciiFontHint, FamilyId)> {
+    ) -> Option<(crate::engine::shaper::AsciiFontHint, FamilyId, u16)> {
         use crate::fonts::locale::{
             Attributes as RuneAttrs, FontStyle as RuneFontStyle, FontWeight as RuneFontWeight,
             FontWidth as RuneFontWidth,
@@ -289,7 +297,9 @@ impl TextSystem {
         );
         let matched = self.font_state.fonts.first_matching_face(stack, attrs)?;
         let cm = matched.face.charmap_index().charmap(matched.face.blob().data())?;
-        if !printable_ascii_fully_covered_rune(matched.face.blob().id(), matched.face.index(), &cm) {
+        let (mask, punct_mask) =
+            cached_ascii_cmap_masks_with(matched.face.blob().id(), matched.face.index(), |cp| cm.map(cp));
+        if mask & PRINTABLE_ASCII_MASK != PRINTABLE_ASCII_MASK {
             return None;
         }
         Some((
@@ -298,6 +308,7 @@ impl TextSystem {
                 index: matched.face.index(),
             },
             matched.family,
+            punct_mask,
         ))
     }
 
@@ -375,7 +386,7 @@ impl TextSystem {
         if cfg!(target_os = "windows") && !self.font_state.font_files.is_empty() {
             let ineligible = match hint_and_family {
                 None => true,
-                Some((_, family)) => {
+                Some((_, family, _)) => {
                     let (fonts, sys_ids) = self.font_state.fonts_and_loaded_family_ids();
                     is_non_variable_system_family(fonts, sys_ids, family)
                 }
@@ -387,7 +398,10 @@ impl TextSystem {
                 return None;
             }
         }
-        let hint = hint_and_family.map(|(h, _)| h);
+        let (hint, punct_mask) = match hint_and_family {
+            Some((h, _, pm)) => (Some(h), pm),
+            None => (None, 0),
+        };
         let resolved_features = self.feature_cache.resolve(style.features, element_features);
         let features_slice = resolved_features.features();
         let raw_feature_len = features_slice.len();
@@ -424,6 +438,7 @@ impl TextSystem {
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         let ready = Rc::new(PlainAsciiReadyPlan {
             hint,
+            punct_mask,
             sans,
             resolved_families,
             resolved_features,
@@ -484,6 +499,7 @@ impl TextSystem {
         shape_key: u64,
         key: u64,
         g: u32,
+        ui_punct_mask: u16,
     ) -> Option<Rc<BrokenParagraph>> {
         let (text, style) = (spec.content, spec.style);
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
@@ -494,6 +510,11 @@ impl TextSystem {
             self.load_installed(list);
         }
         let plan = self.resolve_plain_ascii_plan(style, spec.element_features, mono_style)?;
+        if ui_punct_mask != 0
+            && (plan.hint.is_none() || (plan.punct_mask & ui_punct_mask) != ui_punct_mask)
+        {
+            return None;
+        }
         let sans = plan.sans.as_ref();
         if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
             self.engine_scratch.note_oversized_shape();

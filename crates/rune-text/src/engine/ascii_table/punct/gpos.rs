@@ -1,0 +1,353 @@
+//! OpenType `GPOS` and legacy `kern` static audit passes for [`super`].
+
+#![forbid(unsafe_code)]
+
+use rune_font::audit::{
+    Gpos, KernSubtableKind, PairPos, PositionSubtables, ValueFormat, ValueRecord,
+};
+use rune_font::{FontRef, GlyphId};
+
+use super::super::audit::{GposVar, pair_vf_mode, resolve_var_x_advance};
+use super::super::{ASCII_COUNT, ASCII_START, TOTAL_SLOTS, has_byte, slot_to_byte};
+use super::audit::{ALL_SLOTS, PunctAudit, audit_punct_chained, audit_punct_seq, skips_non_marks};
+use super::{PUNCT_COUNT, all_slot_tok, scan_punct_bits};
+
+pub(super) struct PairState {
+    pub adv_ap: Vec<f32>,
+    pub adv_pa: Vec<f32>,
+    pub adv_pp: Vec<f32>,
+    had_pair_ap: [u16; ASCII_COUNT],
+    pair_first_punct: u16,
+}
+
+impl PairState {
+    fn new(ascii_base: &[i32; ASCII_COUNT], punct_base: &[i32; PUNCT_COUNT]) -> Self {
+        let fill = |bases: &[i32], cols: usize| {
+            let mut v = Vec::with_capacity(bases.len() * cols);
+            for &base in bases {
+                v.resize(v.len() + cols, base as f32);
+            }
+            v
+        };
+        Self {
+            adv_ap: fill(ascii_base, PUNCT_COUNT),
+            adv_pa: fill(punct_base, ASCII_COUNT),
+            adv_pp: fill(punct_base, PUNCT_COUNT),
+            had_pair_ap: [0; ASCII_COUNT],
+            pair_first_punct: 0,
+        }
+    }
+}
+
+/// Applies one resolved `(s1, s2)` `PairPos` record where at least one slot is punctuation.
+/// Returns `true` when `s1` is a punctuation slot that must be evicted.
+fn apply_pair(
+    s1: usize,
+    s2: usize,
+    val1: ValueRecord,
+    vd: Option<f32>,
+    st: &mut PunctAudit,
+    ps: &mut PairState,
+) -> bool {
+    let step = vd.and_then(|d| {
+        if val1.x_placement != 0 || val1.y_placement != 0 || val1.y_advance != 0 {
+            return None;
+        }
+        let s = f32::from(val1.x_advance) + d;
+        s.is_finite().then_some(s)
+    });
+    if s1 < TOTAL_SLOTS {
+        let p2 = s2 - TOTAL_SLOTS;
+        let Some(step) = step else {
+            if s1 < ASCII_COUNT {
+                st.fallback_next_ascii[s1] |= 1_u16 << p2;
+            } else {
+                st.punct_eligible &= !(1_u16 << p2);
+            }
+            return false;
+        };
+        if step != 0.0 {
+            if s1 >= ASCII_COUNT {
+                st.punct_eligible &= !(1_u16 << p2);
+            } else {
+                let next = ps.adv_ap[s1 * PUNCT_COUNT + p2] + step;
+                if next.is_finite() {
+                    ps.adv_ap[s1 * PUNCT_COUNT + p2] = next;
+                    ps.had_pair_ap[s1] |= 1_u16 << p2;
+                } else {
+                    st.fallback_next_ascii[s1] |= 1_u16 << p2;
+                }
+            }
+        }
+        return false;
+    }
+    let p1 = s1 - TOTAL_SLOTS;
+    let Some(step) = step else {
+        return true;
+    };
+    if step != 0.0 {
+        let slot = if s2 < ASCII_COUNT {
+            &mut ps.adv_pa[p1 * ASCII_COUNT + s2]
+        } else if s2 < TOTAL_SLOTS {
+            st.fallback_next_punct[p1] |= 1_u128 << slot_to_byte(s2);
+            return false;
+        } else {
+            &mut ps.adv_pp[p1 * PUNCT_COUNT + (s2 - TOTAL_SLOTS)]
+        };
+        let next = *slot + step;
+        if !next.is_finite() {
+            return true;
+        }
+        *slot = next;
+        ps.pair_first_punct |= 1_u16 << p1;
+    }
+    false
+}
+
+#[inline]
+fn reject_bad_first(s1: usize, st: &mut PunctAudit) {
+    if s1 < ASCII_COUNT {
+        st.fallback_next_ascii[s1] |= st.punct_eligible;
+    } else if s1 < TOTAL_SLOTS {
+        st.punct_eligible = 0;
+    } else {
+        st.punct_eligible &= !(1_u16 << (s1 - TOTAL_SLOTS));
+    }
+}
+
+fn audit_pair_punct_subtable(
+    sub: PairPos<'_>,
+    var: GposVar<'_>,
+    all_gids: &[GlyphId; ALL_SLOTS],
+    matched: &mut [u128; ALL_SLOTS],
+    st: &mut PunctAudit,
+    ps: &mut PairState,
+) -> Option<()> {
+    match sub {
+        PairPos::Format1(f1) => {
+            let cov = f1.coverage();
+            let (bad, has_var) = pair_vf_mode(f1.value_format1(), f1.value_format2(), var);
+            for (s1, &g1) in all_gids.iter().enumerate() {
+                if st.punct_eligible == 0 {
+                    break;
+                }
+                let tok1 = all_slot_tok(s1);
+                let Some(ci) = has_byte(st.eligible_ap(), tok1)
+                    .then(|| cov.get(g1))
+                    .flatten()
+                else {
+                    continue;
+                };
+                if bad {
+                    reject_bad_first(s1, st);
+                    continue;
+                }
+                let s2_start = if s1 < TOTAL_SLOTS { TOTAL_SLOTS } else { 0 };
+                let pair_set = f1.pair_set(usize::from(ci)).ok()?;
+                let parent = pair_set.data();
+                'records: for rec in pair_set.iter() {
+                    let mut vd_cache: Option<Option<f32>> = (!has_var).then_some(Some(0.0));
+                    for s2 in s2_start..ALL_SLOTS {
+                        let tok2 = all_slot_tok(s2);
+                        if all_gids[s2] != rec.second_glyph
+                            || !has_byte(st.eligible_ap(), tok2)
+                            || has_byte(matched[s1], tok2)
+                        {
+                            continue;
+                        }
+                        let vd = *vd_cache.get_or_insert_with(|| {
+                            resolve_var_x_advance(parent, rec.value1.x_advance_device, var)
+                        });
+                        matched[s1] |= 1_u128 << tok2;
+                        if apply_pair(s1, s2, rec.value1, vd, st, ps) {
+                            st.punct_eligible &= !(1_u16 << (s1 - TOTAL_SLOTS));
+                            break 'records;
+                        }
+                    }
+                }
+            }
+        }
+        PairPos::Format2(f2) => {
+            let cov = f2.coverage();
+            let (bad, has_var) = pair_vf_mode(f2.value_format1(), f2.value_format2(), var);
+            let (parent, cd1, cd2) = (f2.data(), f2.class_def1(), f2.class_def2());
+            let (c1_count, c2_count) = (f2.class1_count(), f2.class2_count());
+            let mut slot_c2 = [0_u16; ALL_SLOTS];
+            for (s, &g) in all_gids.iter().enumerate() {
+                slot_c2[s] = cd2.get(g);
+            }
+            for (s1, &g1) in all_gids.iter().enumerate() {
+                if st.punct_eligible == 0 {
+                    break;
+                }
+                let tok1 = all_slot_tok(s1);
+                if !has_byte(st.eligible_ap(), tok1) || cov.get(g1).is_none() {
+                    continue;
+                }
+                if bad {
+                    reject_bad_first(s1, st);
+                    continue;
+                }
+                let c1 = cd1.get(g1);
+                if c1 >= c1_count {
+                    return None;
+                }
+                let s2_start = if s1 < TOTAL_SLOTS { TOTAL_SLOTS } else { 0 };
+                for s2 in s2_start..ALL_SLOTS {
+                    let tok2 = all_slot_tok(s2);
+                    if !has_byte(st.eligible_ap(), tok2) || has_byte(matched[s1], tok2) {
+                        continue;
+                    }
+                    let c2 = slot_c2[s2];
+                    if c2 >= c2_count {
+                        return None;
+                    }
+                    let [val1, _] = f2.values(c1, c2).ok()?;
+                    let vd = if has_var {
+                        resolve_var_x_advance(parent, val1.x_advance_device, var)
+                    } else {
+                        Some(0.0)
+                    };
+                    matched[s1] |= 1_u128 << tok2;
+                    if apply_pair(s1, s2, val1, vd, st, ps) {
+                        st.punct_eligible &= !(1_u16 << (s1 - TOTAL_SLOTS));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+pub(super) fn audit_gpos_punct(
+    gpos: &Gpos<'_>,
+    active: &[u16],
+    var: GposVar<'_>,
+    all_gids: &[GlyphId; ALL_SLOTS],
+    ascii_base: &[i32; ASCII_COUNT],
+    punct_base: &[i32; PUNCT_COUNT],
+    st: &mut PunctAudit,
+) -> Option<Option<PairState>> {
+    let lookups = gpos.lookup_list().ok()?;
+    let sets: Vec<Vec<GlyphId>> = all_gids.iter().map(|&g| vec![g]).collect();
+    let (mut pair_state, mut var_single_mask) = (None::<PairState>, 0_u128);
+    for &idx in active {
+        if st.punct_eligible == 0 {
+            return Some(None);
+        }
+        let lookup = lookups.get(usize::from(idx)).ok()?;
+        let skips = skips_non_marks(lookup.lookup_flag());
+        match lookup.subtables().ok()? {
+            PositionSubtables::Single(subs) if var.has_nonzero_coords => {
+                let check_adv = var.ivs.is_some() && pair_state.is_some();
+                let need = if check_adv {
+                    ValueFormat::X_ADVANCE.bits() | ValueFormat::X_ADVANCE_DEVICE.bits()
+                } else {
+                    ValueFormat::X_ADVANCE_DEVICE.bits()
+                };
+                for sub in subs.iter() {
+                    let sub = sub.ok()?;
+                    if (sub.value_format().bits() & need) == 0 {
+                        continue;
+                    }
+                    for (s, &g) in all_gids.iter().enumerate() {
+                        let tok = all_slot_tok(s);
+                        if has_byte(st.eligible_ap(), tok)
+                            && sub.get(g).ok()?.is_some_and(|v| {
+                                v.x_advance_device != 0 || (check_adv && v.x_advance != 0)
+                            })
+                        {
+                            var_single_mask |= 1_u128 << tok;
+                        }
+                    }
+                }
+            }
+            PositionSubtables::EmptyExtension | PositionSubtables::Single(_) => {}
+            PositionSubtables::Pair(subs) => {
+                if skips {
+                    for sub in subs.iter() {
+                        st.drop_cov(&sets, &sub.ok()?.coverage());
+                    }
+                    continue;
+                }
+                let ps = pair_state.get_or_insert_with(|| PairState::new(ascii_base, punct_base));
+                let mut matched = [0_u128; ALL_SLOTS];
+                for sub in subs.iter() {
+                    audit_pair_punct_subtable(sub.ok()?, var, all_gids, &mut matched, st, ps)?;
+                }
+            }
+            PositionSubtables::Cursive(subs) => {
+                for sub in subs.iter() {
+                    st.drop_cov(&sets, &sub.ok()?.coverage());
+                }
+            }
+            PositionSubtables::MarkToBase(subs) => {
+                for sub in subs.iter() {
+                    st.drop_cov(&sets, &sub.ok()?.mark_coverage());
+                }
+            }
+            PositionSubtables::MarkToLig(subs) => {
+                for sub in subs.iter() {
+                    st.drop_cov(&sets, &sub.ok()?.mark_coverage());
+                }
+            }
+            PositionSubtables::MarkToMark(subs) => {
+                for sub in subs.iter() {
+                    st.drop_cov(&sets, &sub.ok()?.mark1_coverage());
+                }
+            }
+            PositionSubtables::Contextual(subs) => {
+                for sub in subs.iter() {
+                    audit_punct_seq(&sub.ok()?, &sets, skips, st)?;
+                }
+            }
+            PositionSubtables::ChainContextual(subs) => {
+                for sub in subs.iter() {
+                    audit_punct_chained(&sub.ok()?, &sets, skips, st)?;
+                }
+            }
+        }
+    }
+    if let Some(ps) = pair_state.as_ref() {
+        st.punct_eligible &= !(ps.pair_first_punct & scan_punct_bits(var_single_mask));
+        for a in 0..ASCII_COUNT {
+            if has_byte(var_single_mask, ASCII_START + a as u8) && ps.had_pair_ap[a] != 0 {
+                st.fallback_next_ascii[a] |= ps.had_pair_ap[a];
+            }
+        }
+    }
+    Some(pair_state)
+}
+
+pub(super) fn audit_legacy_kern_punct(
+    font: &FontRef<'_>,
+    all_gids: &[GlyphId; ALL_SLOTS],
+    st: &mut PunctAudit,
+) -> Option<()> {
+    let kern = font.kern().ok()??;
+    for sub in kern.subtables() {
+        let sub = sub.ok()?;
+        if !sub.is_horizontal() {
+            continue;
+        }
+        let KernSubtableKind::Format0(f0) = sub.kind().ok()? else {
+            return None;
+        };
+        for p in 0..PUNCT_COUNT {
+            if !st.has_punct(p) {
+                continue;
+            }
+            let gp = all_gids[TOTAL_SLOTS + p];
+            let has_kern = all_gids.iter().enumerate().any(|(s, &g)| {
+                has_byte(st.eligible_ap(), all_slot_tok(s))
+                    && (f0.kerning(gp, g).is_some_and(|d| d != 0)
+                        || f0.kerning(g, gp).is_some_and(|d| d != 0))
+            });
+            if has_kern {
+                st.punct_eligible &= !(1_u16 << p);
+            }
+        }
+    }
+    Some(())
+}

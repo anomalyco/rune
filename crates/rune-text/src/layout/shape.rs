@@ -732,6 +732,8 @@ pub(crate) mod compose;
 pub(crate) mod incremental;
 mod min_content;
 pub(crate) use cold::printable_ascii_fully_covered_rune;
+#[cfg(test)]
+pub(crate) use cold::take_plain_ascii_fast_hits;
 pub(crate) mod prepare;
 
 #[cfg(test)]
