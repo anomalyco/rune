@@ -833,13 +833,14 @@ fn rgbx_and_bgrx_strided_frames_render_opaque_and_preserve_bgra_alpha() {
             &[draw(&surface, [0.0, 0.0, 3.0, 2.0])],
             (3, 2),
         );
+        let dirty_id = frame_id;
         surface
             .push_strided_bytes(
-                ByteFrame::new(3, 2, Format::Rgbx, ColorInfo::default(), [dirty_data, Vec::new()])
+                ByteFrame::new(3, 2, Format::Rgbx, ColorInfo::default(), [dirty_data.clone(), Vec::new()])
                     .with_stride_bytes(16)
                     .with_predecessor_frame_id(pred)
                     .with_dirty_rects(vec![[2, 1, 1, 1]]),
-                frame_id,
+                dirty_id,
             )
             .expect("push dirty");
         let out = render_unobserved(
@@ -853,17 +854,18 @@ fn rgbx_and_bgrx_strided_frames_render_opaque_and_preserve_bgra_alpha() {
         assert_eq!(pixel(&out, 3, 0, 0), [255, 0, 0, 255]);
         frame_id += 1;
 
-        // BGRA retains alpha blending, including with an unaligned 14-byte row stride.
-        let mut bgra = vec![0xAAu8; 26];
-        bgra[0..12].copy_from_slice(&[0, 0, 255, 0x00, 0, 0, 255, 0x80, 255, 0, 0, 0xFF]);
-        bgra[14..26].copy_from_slice(&[0, 255, 0, 0xFF, 255, 255, 255, 0xFF, 0, 255, 0, 0x00]);
+        // Third sequential frame reuses slot 0 and replays both 1x1 rects via sub-rect upload.
+        let subrects_before = renderer.byte_ring_pool().unwrap().subrect_uploads;
+        dirty_data[4..8].copy_from_slice(&[255, 255, 0, 0x00]);
         surface
             .push_strided_bytes(
-                ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [bgra, Vec::new()])
-                    .with_stride_bytes(14),
+                ByteFrame::new(3, 2, Format::Rgbx, ColorInfo::default(), [dirty_data, Vec::new()])
+                    .with_stride_bytes(16)
+                    .with_predecessor_frame_id(dirty_id)
+                    .with_dirty_rects(vec![[1, 0, 1, 1]]),
                 frame_id,
             )
-            .expect("push strided bgra");
+            .expect("push dirty 2");
         let out = render_unobserved(
             &gpu,
             &mut renderer,
@@ -871,12 +873,41 @@ fn rgbx_and_bgrx_strided_frames_render_opaque_and_preserve_bgra_alpha() {
             &[draw(&surface, [0.0, 0.0, 3.0, 2.0])],
             (3, 2),
         );
-        assert_eq!(pixel(&out, 3, 0, 0), [0, 0, 0, 0]);
-        let half = pixel(&out, 3, 1, 0);
-        assert!((i16::from(half[3]) - 128).abs() <= 2, "expected ~128 alpha, got {half:?}");
-        assert_eq!(pixel(&out, 3, 2, 0), [0, 0, 255, 255]);
-        assert_eq!(pixel(&out, 3, 0, 1), [0, 255, 0, 255]);
-        assert_eq!(pixel(&out, 3, 2, 1), [0, 0, 0, 0]);
+        assert_eq!(renderer.byte_ring_pool().unwrap().subrect_uploads, subrects_before + 1);
+        assert_eq!(pixel(&out, 3, 2, 1), [255, 0, 255, 255]);
+        assert_eq!(pixel(&out, 3, 1, 0), [255, 255, 0, 255]);
+        assert_eq!(pixel(&out, 3, 0, 0), [255, 0, 0, 255]);
+        frame_id += 1;
+
+        // BGRA retains alpha blending for unaligned 14-byte and exact 16-byte padded-pitch rows.
+        for (stride, len) in [(14usize, 26usize), (16, 28)] {
+            let mut bgra = vec![0xAAu8; len];
+            bgra[0..12].copy_from_slice(&[0, 0, 255, 0x00, 0, 0, 255, 0x80, 255, 0, 0, 0xFF]);
+            bgra[stride..stride + 12]
+                .copy_from_slice(&[0, 255, 0, 0xFF, 255, 255, 255, 0xFF, 0, 255, 0, 0x00]);
+            surface
+                .push_strided_bytes(
+                    ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [bgra, Vec::new()])
+                        .with_stride_bytes(stride),
+                    frame_id,
+                )
+                .expect("push strided bgra");
+            let out = render_unobserved(
+                &gpu,
+                &mut renderer,
+                staging.as_ref(),
+                &[draw(&surface, [0.0, 0.0, 3.0, 2.0])],
+                (3, 2),
+            );
+            assert_eq!(pixel(&out, 3, 0, 0), [0, 0, 0, 0]);
+            let half = pixel(&out, 3, 1, 0);
+            assert!((i16::from(half[3]) - 128).abs() <= 2, "expected ~128 alpha, got {half:?}");
+            assert_eq!(pixel(&out, 3, 2, 0), [0, 0, 255, 255]);
+            assert_eq!(pixel(&out, 3, 0, 1), [0, 255, 0, 255]);
+            assert_eq!(pixel(&out, 3, 1, 1), [255, 255, 255, 255]);
+            assert_eq!(pixel(&out, 3, 2, 1), [0, 0, 0, 0]);
+            frame_id += 1;
+        }
     }
 
     // Standalone SurfaceImporter imports strided Rgbx/Bgrx into single-plane RGB textures.
@@ -898,4 +929,59 @@ fn rgbx_and_bgrx_strided_frames_render_opaque_and_preserve_bgra_alpha() {
         assert!(imported.chroma().is_none());
         assert_eq!(imported.texture().format(), expected_tex_fmt);
     }
+
+    // Oversized stride (131_072 > 65_536 for 4-byte BGRA) packs tightly into scratch, whereas
+    // stride 16 stays on the direct-pitch path without touching scratch.
+    let (textures, _) = super::byte_ring::create_byte_textures(
+        &gpu.device,
+        3,
+        2,
+        [rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8Unorm],
+        false,
+    );
+    let r0 = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255];
+    let r1 = [10u8, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255];
+    let mut direct_buf = vec![0xAAu8; 28];
+    direct_buf[..12].copy_from_slice(&r0);
+    direct_buf[16..28].copy_from_slice(&r1);
+    let direct_frame = ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [direct_buf, Vec::new()]);
+    let mut scratch = Vec::new();
+    super::byte_ring::write_byte_frame_rect(
+        &gpu.queue, None, &mut scratch, &textures, &direct_frame, Some(16),
+        rune_staging::RowTransform::Copy, [0, 0, 3, 2],
+    );
+    assert!(scratch.is_empty());
+
+    let mut wide_buf = vec![0xBBu8; 131_072 + 12];
+    wide_buf[..12].copy_from_slice(&r0);
+    wide_buf[131_072..131_072 + 12].copy_from_slice(&r1);
+    let wide_frame = ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [wide_buf, Vec::new()]);
+    super::byte_ring::write_byte_frame_rect(
+        &gpu.queue, None, &mut scratch, &textures, &wide_frame, Some(131_072),
+        rune_staging::RowTransform::Copy, [0, 0, 3, 2],
+    );
+    assert_eq!(scratch.len(), 24);
+    assert_eq!(&scratch[..12], &r0);
+    assert_eq!(&scratch[12..24], &r1);
+}
+
+#[test]
+fn unstaged_direct_pitch_bounds_stride_and_falls_back_to_packing() {
+    use rune_staging::RowTransform::{Copy, ForceOpaqueAlpha};
+    use super::byte_ring::can_use_direct_pitch;
+
+    assert!(can_use_direct_pitch(Copy, 2, 12, 4));
+    assert!(can_use_direct_pitch(Copy, 2, 16, 4));
+    assert!(can_use_direct_pitch(Copy, 2, 65_536, 4));
+    assert!(!can_use_direct_pitch(Copy, 2, 14, 4));
+    assert!(!can_use_direct_pitch(Copy, 2, 65_540, 4));
+    assert!(!can_use_direct_pitch(Copy, 2, 131_072, 4));
+    assert!(!can_use_direct_pitch(Copy, 2, usize::MAX, 4));
+    assert!(can_use_direct_pitch(Copy, 2, 131_072, 8));
+    assert!(!can_use_direct_pitch(Copy, 2, 131_080, 8));
+    assert!(can_use_direct_pitch(Copy, 1, 131_072, 4));
+    assert!(!can_use_direct_pitch(ForceOpaqueAlpha, 2, 16, 4));
+    assert!(!can_use_direct_pitch(Copy, 0, 16, 4));
+    assert!(!can_use_direct_pitch(Copy, 2, 0, 4));
+    assert!(!can_use_direct_pitch(Copy, 2, 16, 0));
 }

@@ -51,6 +51,18 @@ impl Format {
         }
     }
 
+    /// Tightly packed plane 0 row length in bytes for `width` pixels (`width * bpp` for
+    /// single-plane packed formats, `width * bpc` for 4:2:0 biplanar luma), or `None` on overflow.
+    pub(crate) const fn plane0_row_bytes(self, width: u32) -> Option<usize> {
+        let elem = match self {
+            Self::Bgra | Self::Rgbx | Self::Bgrx => 4,
+            Self::Rgba16Float => 8,
+            Self::Nv12Video | Self::Nv12Full => 1,
+            Self::P010Video | Self::P010Full => 2,
+        };
+        (width as usize).checked_mul(elem)
+    }
+
     /// Expected packed byte lengths `[plane0, plane1]` for a `width x height` frame (even dims for 4:2:0).
     pub(crate) const fn plane_byte_sizes(self, width: usize, height: usize) -> [usize; 2] {
         let n = width * height;
@@ -394,6 +406,34 @@ impl Frame {
     #[inline]
     pub(crate) fn plane0_stride_bytes(&self) -> Option<usize> {
         self.plane0_stride.map(std::num::NonZeroUsize::get)
+    }
+
+    /// Returns plane 0's row stride in bytes for a `Source::Bytes` frame, falling back to its
+    /// tightly packed row length when no explicit stride was supplied.
+    #[inline]
+    pub(crate) fn effective_plane0_stride_bytes(&self, bytes: &ByteFrame) -> Option<usize> {
+        self.plane0_stride_bytes()
+            .or_else(|| bytes.format.plane0_row_bytes(bytes.width))
+    }
+
+    /// Returns `true` when a `Source::Bytes` frame has no padded row stride and exact tightly
+    /// packed plane lengths (matching `ByteFrame`'s packed contract).
+    #[inline]
+    pub(crate) fn is_tightly_packed_bytes(&self, bytes: &ByteFrame) -> bool {
+        let Some(stride) = self.plane0_stride_bytes() else {
+            return true;
+        };
+        let Some(row_bytes) = bytes
+            .format
+            .packed_bpp()
+            .and_then(|bpp| (bytes.width as usize).checked_mul(bpp))
+        else {
+            return false;
+        };
+        let Some(packed_len) = row_bytes.checked_mul(bytes.height as usize) else {
+            return false;
+        };
+        stride == row_bytes && bytes.planes[0].len() == packed_len && bytes.planes[1].is_empty()
     }
 }
 

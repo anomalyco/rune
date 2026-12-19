@@ -8,6 +8,8 @@ use super::super::{ByteFrame, ByteFrameDelta, Format, Frame};
 use super::supports_16bit_unorm;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use upload::can_use_direct_pitch;
 use upload::{UploadPlan, byte_slot_residency, plan_subrect_upload};
 pub(in crate::native_surface::pipeline) use upload::{
     byte_plane_formats, clamp_dirty_rect, create_byte_textures, write_byte_frame_rect,

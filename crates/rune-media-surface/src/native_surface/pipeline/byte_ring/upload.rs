@@ -147,6 +147,41 @@ pub(in crate::native_surface::pipeline) fn clamp_dirty_rect(
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
+/// Conservative row-pitch ceiling (in texels) for the unstaged `Queue::write_texture`
+/// direct-pitch fast path.
+///
+/// Matches [`crate::frame::MAX_FRAME_DIMENSION`] (16,384 texels — `65_536` bytes for 4-byte
+/// formats) and Metal's reported `max_texture_dimension_2d`, keeping `sourceBytesPerRow` bounded
+/// on Metal's blit path and avoiding oversized padded upload allocations on Metal and Vulkan
+/// (DX12 always repacks rows inside `Queue::write_texture`, and WebGPU accepts any `u32`
+/// `bytes_per_row >= width * bpp`). Wider or unaligned strides pack tightly into `scratch`.
+const MAX_DIRECT_PITCH_TEXELS: usize = crate::frame::MAX_FRAME_DIMENSION as usize;
+
+/// Returns `true` when an unstaged `Queue::write_texture` can read `src_stride` directly without
+/// packing rows into `scratch`.
+#[inline]
+pub(super) fn can_use_direct_pitch(
+    transform: rune_staging::RowTransform,
+    height: usize,
+    src_stride: usize,
+    bpp: usize,
+) -> bool {
+    if transform != rune_staging::RowTransform::Copy || bpp == 0 {
+        return false;
+    }
+    if height == 1 {
+        return true;
+    }
+    let Some(max_pitch) = MAX_DIRECT_PITCH_TEXELS.checked_mul(bpp) else {
+        return false;
+    };
+    height > 1
+        && src_stride >= bpp
+        && src_stride <= max_pitch
+        && src_stride.is_multiple_of(bpp)
+        && u32::try_from(src_stride).is_ok()
+}
+
 fn queue_write_rect(
     queue: &rune_gpu::Queue,
     texture: &rune_gpu::Texture,
@@ -240,11 +275,7 @@ fn write_plane_rect(
         }
         return;
     }
-    // Vulkan `bufferRowLength` and Metal blit copies require `bytes_per_row` to be a multiple of
-    // `bpp` when copying more than one row; pack odd-byte strides tightly into `scratch`.
-    let can_direct_pitch = transform == rune_staging::RowTransform::Copy
-        && (h_usize == 1 || (src_stride.is_multiple_of(bpp) && u32::try_from(src_stride).is_ok()));
-    if can_direct_pitch {
+    if can_use_direct_pitch(transform, h_usize, src_stride, bpp) {
         let bpr = if h_usize == 1 {
             sub_row as u32
         } else {

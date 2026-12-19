@@ -31,6 +31,7 @@ pub use frame::FrameStorageKind;
 pub use frame::MAX_FRAME_DIMENSION;
 pub use frame::Rotation;
 pub use frame::SampleAspect;
+pub use frame::StridedByteFrameView;
 pub use frame::VideoFrame;
 pub use frame::VideoFrameBuilder;
 pub use frame::WeakVideoFrame;
