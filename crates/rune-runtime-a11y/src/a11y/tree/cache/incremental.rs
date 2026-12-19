@@ -52,11 +52,12 @@ use crate::runtime::semantic::SemanticView;
         view.a11y_expand_static_text_runs(),
         modal_mask.is_some(),
     );
-    let (has_sticky, has_virtuals, has_exiting, nodes_gen) = (
+    let (has_sticky, has_virtuals, has_exiting, nodes_gen, presence_gen) = (
         view.has_sticky(),
         view.has_virtuals(),
         view.has_exiting(),
         view.nodes_gen(),
+        view.presence_gen(),
     );
 
     let can_use_prev = !full
@@ -67,8 +68,10 @@ use crate::runtime::semantic::SemanticView;
     let commits = view.commits();
     let live_text_gen = view.live_text_gen();
     let tree_changed = commits != cache.prev_commits || nodes_gen != cache.prev_nodes_gen;
+    let presence_changed = presence_gen != cache.prev_presence_gen;
     let same_topology = can_use_prev
         && !tree_changed
+        && !presence_changed
         && !has_exiting
         && !cache.prev_has_exiting
         && !cache.prev_has_non_contiguous
@@ -79,6 +82,7 @@ use crate::runtime::semantic::SemanticView;
             .first()
             .is_none_or(|r| (r.flags & F_HAD_TAIL_CHILD) == 0);
     let relations_dirty = tree_changed
+        || presence_changed
         || live_text_gen != cache.prev_live_text_gen
         || modal_active != cache.prev_modal_active
         || cache.prev_has_exiting;
@@ -95,7 +99,8 @@ use crate::runtime::semantic::SemanticView;
         box_clean: true,
         local_xy_clean: true,
     }];
-    let reused_spans: &[crate::runtime::memo_reuse::A11yReusedSpan] = if !can_use_prev {
+    let reused_spans: &[crate::runtime::memo_reuse::A11yReusedSpan] =
+        if !can_use_prev || (!tree_changed && presence_changed) {
         &[]
     } else if same_topology {
         &identity_span
@@ -678,6 +683,7 @@ use crate::runtime::semantic::SemanticView;
     cache.prev_live_text_gen = live_text_gen;
     cache.prev_live_layout_gen = view.live_layout_gen();
     cache.prev_nodes_gen = nodes_gen;
+    cache.prev_presence_gen = presence_gen;
     let drawn_gen = view.drawn_gen();
     if cache.prev_drawn_gen != drawn_gen || cache.prev_drawn.len() != view.drawn().len() {
         cache.prev_drawn.clear();

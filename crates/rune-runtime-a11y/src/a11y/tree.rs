@@ -77,6 +77,7 @@ pub(crate) struct ObservedGeom {
     pub(crate) drawn_gen: u64,
     pub(crate) live_layout: u64,
     pub(crate) exiting_len: usize,
+    pub(crate) presence_gen: u64,
     pub(crate) viewport: (u32, u32, u32),
     pub(crate) live_geom_sig: u64,
 }
@@ -89,6 +90,7 @@ impl ObservedGeom {
             drawn_gen: view.drawn_gen(),
             live_layout: view.live_layout_gen(),
             exiting_len: view.exiting_len(),
+            presence_gen: view.presence_gen(),
             viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
             live_geom_sig,
         }
@@ -226,25 +228,10 @@ enum ModalLive {
 }
 
 impl A11yTree {
-    #[inline]
-    #[doc(hidden)] pub const fn revision(&self) -> SemanticRevision {
-        self.revision
-    }
-
-    #[inline]
-    #[doc(hidden)] pub const fn reset_revision(&self) -> SemanticRevision {
-        self.reset_revision
-    }
-
-    #[inline]
-    #[doc(hidden)] pub const fn is_full_pending(&self) -> bool {
-        self.full
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn contains_sent(&self, id: AkId) -> bool {
-        self.sent_prints.contains_key(&id)
-    }
+    #[inline] #[doc(hidden)] pub const fn revision(&self) -> SemanticRevision { self.revision }
+    #[inline] #[doc(hidden)] pub const fn reset_revision(&self) -> SemanticRevision { self.reset_revision }
+    #[inline] #[doc(hidden)] pub const fn is_full_pending(&self) -> bool { self.full }
+    #[inline] #[doc(hidden)] pub fn contains_sent(&self, id: AkId) -> bool { self.sent_prints.contains_key(&id) }
     #[inline] pub(crate) fn sent_text_hash(&self, id: AkId) -> Option<u64> { self.sent_text_hashes.get(&id.0).copied() }
 
     #[inline]
@@ -290,7 +277,7 @@ impl A11yTree {
         let sn = cache::target_cap(self.stamp_nodes.len(), 16);
         if self.stamp_nodes.capacity() > sn { self.stamp_nodes.shrink_to(sn); }
         let lm = cache::target_cap(self.live_modal.len(), 16);
-        if self.live_modal.capacity() > lm { self.live_modal.shrink_to(lm); }
+        if self.live_modal.capacity() > crate::runtime::hash_usable_cap(lm) { self.live_modal.shrink_to(lm); }
         let sr = cache::target_cap(self.scroll_rels.len(), 8);
         if self.scroll_rels.capacity() > crate::runtime::hash_usable_cap(sr) { self.scroll_rels.shrink_to(sr); }
         if release_scratch {
@@ -300,22 +287,28 @@ impl A11yTree {
             self.cache.shrink_oversized();
             self.key_index.shrink_oversized(self.cache.prev_nodes_len(), self.cache.prev_nodes_gen());
         }
-        self.changed_scratch.clear(); if self.changed_scratch.capacity() > 64 { self.changed_scratch.shrink_to(0); }
+        let cs = if release_scratch { 0 } else { spr };
+        self.changed_scratch.clear(); if self.changed_scratch.capacity() > cs.max(64) { self.changed_scratch.shrink_to(cs); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
+    }
+
+    #[doc(hidden)] pub fn is_oversized(&self) -> bool {
+        let (n_len, n_gen) = (self.cache.prev_nodes_len(), self.cache.prev_nodes_gen());
+        cache::is_hash_oversized(self.sent_prints.capacity(), self.sent_prints.len(), 64)
+            || cache::is_hash_oversized(self.sent_top_ids.capacity(), self.sent_top_ids.len(), 64)
+            || cache::is_hash_oversized(self.sent_sub_children.capacity(), self.sent_sub_children.len(), 16)
+            || cache::is_hash_oversized(self.sent_slot_meta.capacity(), self.sent_slot_meta.len(), 64)
+            || cache::is_hash_oversized(self.sent_text_hashes.capacity(), self.sent_text_hashes.len(), 8)
+            || self.cache.is_oversized()
+            || self.key_index.is_oversized(n_len, n_gen)
     }
 
     /// Reclaims oversized canonical tree, `WalkCache`, and `KeyIndexCache` buffers with 2x
     /// capacity hysteresis (shrinking to ~1.25x live length above `max(len * 2, 512)`), and trims
     /// oversized transient scratch to `target_cap` when `idle` (zero-release runs only in `rest`).
     #[doc(hidden)] pub fn shrink_if_oversized(&mut self, idle: bool) {
-        let sent_oversized = self.sent_prints.capacity() > self.sent_prints.len().saturating_mul(2).max(512);
-        let (n_len, n_gen) = (self.cache.prev_nodes_len(), self.cache.prev_nodes_gen());
-        if sent_oversized || self.cache.is_oversized() || self.key_index.is_oversized(n_len, n_gen) {
-            self.shrink_buffers(false);
-        } else if idle {
-            self.cache.release_oversized_scratch();
-        }
+        if self.is_oversized() { self.shrink_buffers(false); } else if idle { self.cache.release_oversized_scratch(); }
     }
 
     #[doc(hidden)] pub fn rest(&mut self) { self.shrink_buffers(true); self.sync_gauge(); }
@@ -663,6 +656,7 @@ fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
         || last.commits != view.commits()
         || last.nodes_gen != view.nodes_gen()
         || last.exiting_len != view.exiting_len()
+        || last.presence_gen != view.presence_gen()
         || last.live_layout != view.live_layout_gen()
         || last.animating != view.animating()
         || last.viewport != vp_bits;

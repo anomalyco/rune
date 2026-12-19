@@ -487,3 +487,185 @@ fn a11y_gauge_and_key_index_heap_bytes_match_before_and_after_rest() {
         }
     }
 }
+
+#[test]
+fn presence_swap_without_nodes_gen_updates_a11y_tree_end_to_end() {
+    struct S {
+        show_decoys: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let inner = col()
+            .key("inner")
+            .size(160.0, 80.0)
+            .child(
+                row()
+                    .key("btn")
+                    .role("button")
+                    .focusable(true)
+                    .labelled_by("title")
+                    .controls("panel")
+                    .size(80.0, 20.0),
+            )
+            .child(
+                text("Inner Title")
+                    .key("title")
+                    .transition(Transition::opacity()),
+            )
+            .child(
+                col()
+                    .key("panel")
+                    .role("tabpanel")
+                    .label("Inner Panel")
+                    .size(40.0, 20.0)
+                    .transition(Transition::opacity()),
+            );
+        let mut root = col()
+            .key("root")
+            .size(400.0, 400.0)
+            .child(text("Outer Title").key("title"))
+            .child(
+                col()
+                    .key("panel")
+                    .role("tabpanel")
+                    .label("Outer Panel")
+                    .size(40.0, 20.0),
+            )
+            .child(inner);
+        if s.show_decoys {
+            root = root
+                .child(
+                    col()
+                        .key("decoy-1")
+                        .role("region")
+                        .label("Decoy 1")
+                        .size(40.0, 20.0)
+                        .transition(Transition::opacity()),
+                )
+                .child(
+                    col()
+                        .key("decoy-2")
+                        .role("region")
+                        .label("Decoy 2")
+                        .size(40.0, 20.0)
+                        .transition(Transition::opacity()),
+                );
+        }
+        root
+    }
+    let find_id = |rt: &Runtime<S>, key: &str, seg: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key) && n.path.contains(seg))
+            .unwrap_or_else(|| panic!("missing node {key:?} in {seg:?}"))
+            .id
+    };
+
+    // 1. Put two decoys into `Exiting` so `exiting_len == 2`, while `btn` still resolves inner.
+    let mut rt = Runtime::new(S { show_decoys: true }, view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    rt.update(|s, _| s.show_decoys = false);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "start decoy exits");
+
+    let outer_panel_id = crate::a11y::tree::element_id(
+        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("panel") && !n.path.contains("inner")).expect("outer panel").id,
+    );
+    let inner_panel_id = find_id(&rt, "panel", "inner");
+    let inner_title_id = find_id(&rt, "title", "inner");
+    let inner_panel_ak = crate::a11y::tree::element_id(inner_panel_id);
+    assert_eq!(mirror.by_key("btn").expect("btn").1.label(), Some("Inner Title"));
+    assert_eq!(mirror.by_key("btn").expect("btn").1.controls(), &[inner_panel_ak]);
+
+    // 2. Swap the exiting set with `inner/title` + `inner/panel` at identical `nodes_gen`,
+    //    `commits`, `drawn_gen`, and `exiting_len == 2`. Outer `Stamp` and `walk_cached` gates
+    //    must invalidate via `presence_gen` without setting `tree.full` or running `rt.frame`.
+    let ng_before = rt.core().tree.nodes_gen();
+    let exiting_ids: Vec<_> = rt.core().scene.exiting().to_vec();
+    assert_eq!(exiting_ids.len(), 2, "expected 2 exiting decoys");
+    let builds_before = rt
+        .core()
+        .semantic_view()
+        .a11y()
+        .expect("active")
+        .key_index
+        .build_count();
+    for id in exiting_ids {
+        rt.core_mut().scene.unmount(id);
+    }
+    rt.core_mut().scene.remove(inner_title_id);
+    rt.core_mut().scene.remove(inner_panel_id);
+    assert_eq!(rt.core().tree.nodes_gen(), ng_before);
+    assert_eq!(rt.core().scene.exiting().len(), 2);
+    assert!(
+        crate::a11y::tree::dirty_state(rt.core().semantic_view()).geometry_dirty,
+        "dirty_state must reflect presence_gen change"
+    );
+    let upd = link
+        .service(&mut rt, "Window")
+        .expect("presence swap with unchanged exiting_len must emit TreeUpdate");
+    mirror.apply(upd);
+    mirror.assert_matches_full(&rt, "unchanged-count exiting swap");
+    let (_, btn) = mirror.by_key("btn").expect("btn");
+    assert_eq!(btn.label(), Some("Outer Title"));
+    assert_eq!(btn.controls(), &[outer_panel_id]);
+    assert!(
+        rt.core()
+            .semantic_view()
+            .a11y()
+            .expect("active")
+            .key_index
+            .build_count()
+            > builds_before
+    );
+
+    // 3. Zero-exiting (`0 -> 0`) direct unmount of `inner/panel` also updates `controls` via
+    //    `presence_gen` without skipping the interior subtree.
+    let mut rt2 = Runtime::new(S { show_decoys: false }, view, (400.0, 400.0), Env::new(true, 1.0));
+    rt2.frame(0.0);
+    let (mut link2, mut mirror2) = activate_mirror(&mut rt2);
+    let outer_panel_id2 = crate::a11y::tree::element_id(
+        rt2.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("panel") && !n.path.contains("inner")).expect("outer panel 2").id,
+    );
+    let inner_panel_id2 = find_id(&rt2, "panel", "inner");
+    let ng2 = rt2.core().tree.nodes_gen();
+    assert_eq!(rt2.core().scene.exiting().len(), 0);
+    rt2.core_mut().scene.unmount(inner_panel_id2);
+    assert_eq!(rt2.core().tree.nodes_gen(), ng2);
+    assert_eq!(rt2.core().scene.exiting().len(), 0);
+    let upd2 = link2
+        .service(&mut rt2, "Window")
+        .expect("direct unmount with exiting_len == 0 must emit TreeUpdate");
+    mirror2.apply(upd2);
+    mirror2.assert_matches_full(&rt2, "zero-exiting direct unmount");
+    assert_eq!(mirror2.by_key("btn").expect("btn").1.controls(), &[outer_panel_id2]);
+}
+
+#[test]
+fn sent_map_oversized_check_uses_hash_usable_cap_floor() {
+    // 400 entries with 896 usable capacity: raw 2x threshold is 800, while
+    // `hash_usable_cap(target_cap(400, 64)) == hash_usable_cap(500) == 896`.
+    let mut tree = crate::a11y::tree::A11yTree::default();
+    for k in 1..=400u64 {
+        tree.sent_prints.insert(NodeId(k), k);
+        tree.sent_top_ids.insert(k);
+    }
+    tree.sent_prints.reserve(100);
+    tree.sent_top_ids.reserve(100);
+    assert_eq!(tree.sent_prints.len(), 400);
+    assert_eq!(tree.sent_prints.capacity(), 896);
+    assert_eq!(tree.sent_top_ids.capacity(), 896);
+    assert!(!tree.is_oversized(), "400/896 must not trigger oscillation");
+    tree.shrink_if_oversized(false);
+    assert!(!tree.is_oversized());
+    assert_eq!(tree.sent_prints.capacity(), 896);
+
+    // Burst to 1792: genuinely oversized, shrinks back to 896, then idempotently stays false.
+    tree.sent_prints.reserve(600);
+    assert!(tree.sent_prints.capacity() > 896);
+    assert!(tree.is_oversized());
+    tree.shrink_if_oversized(false);
+    assert!(!tree.is_oversized());
+    assert_eq!(tree.sent_prints.capacity(), 896);
+}

@@ -56,6 +56,14 @@ impl A11yGauge {
 #[doc(hidden)] pub fn target_cap(len: usize, min_cap: usize) -> usize {
     len.saturating_add(len / 4).max(min_cap)
 }
+/// Whether a `hashbrown` map/set with `cap` usable entries exceeds both `max(live_len * 2,
+/// OVERSIZED_FLOOR)` and `hash_usable_cap(target_cap(live_len, min_cap))`, keeping shrinks
+/// strictly idempotent (e.g. `live_len = 400`, `cap = 896`).
+#[inline]
+#[doc(hidden)] pub fn is_hash_oversized(cap: usize, live_len: usize, min_cap: usize) -> bool {
+    let thresh = live_len.saturating_mul(2).max(super::OVERSIZED_FLOOR);
+    cap > thresh.max(crate::runtime::hash_usable_cap(target_cap(live_len, min_cap)))
+}
 #[inline]
 #[doc(hidden)] pub fn shrink_vec<T>(v: &mut Vec<T>, min_cap: usize) {
     cap_vec(v, target_cap(v.len(), min_cap));

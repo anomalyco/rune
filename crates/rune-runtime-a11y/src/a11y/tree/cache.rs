@@ -22,7 +22,7 @@ use crate::runtime::{HashMap, Node};
 #[doc(hidden)] pub use buf::SpokenCache;
 use buf::{CachedNode, WalkBuf, remap_slot};
 #[doc(hidden)] pub use hash::input_focus_hash_impl;
-#[doc(hidden)] pub use hash::{A11yGauge, target_cap};
+#[doc(hidden)] pub use hash::{A11yGauge, is_hash_oversized, target_cap};
 use hash::{InhState, clear_cap, input_focus_hash, live_geom_hash, shrink_vec, vec_bytes};
 
 /// Minimum node/slot floor before 2x hysteresis or transient scratch release trims buffers.
@@ -89,6 +89,7 @@ pub use crate::runtime::semantic::hooks::A11yWalkStats;
     prev_live_text_gen: u64,
     prev_live_layout_gen: u64,
     prev_nodes_gen: u64,
+    prev_presence_gen: u64,
     prev_drawn_gen: u64,
     prev_text_fill_gen: u64,
     prev_drawn: Vec<[f32; 4]>,
@@ -166,6 +167,7 @@ impl WalkCache {
             && self.prev.nodes.len() == view.nodes().len()
             && self.prev_commits == stamp.commits
             && self.prev_nodes_gen == stamp.nodes_gen
+            && self.prev_presence_gen == stamp.presence_gen
             && self.prev_live_layout_gen == stamp.live_layout
             && self.prev_text_fill_gen == view.text_fill_gen()
             && self.prev_drawn_gen == view.drawn_gen()
@@ -403,7 +405,6 @@ impl WalkCache {
         let n_thresh = n_len.saturating_mul(2).max(OVERSIZED_FLOOR);
         let s_thresh = s_len.saturating_mul(2).max(OVERSIZED_FLOOR);
         let k_thresh = k_len.saturating_mul(2).max(OVERSIZED_FLOOR);
-        let by_id_thresh = n_thresh.max(crate::runtime::hash_usable_cap(target_cap(n_len, 64)));
         self.prev.nodes.capacity() > n_thresh
             || self.prev.slots.capacity() > s_thresh
             || self.prev.kids.capacity() > k_thresh
@@ -412,7 +413,7 @@ impl WalkCache {
             || self.next.kids.capacity() > k_thresh
             || self.child_inh.capacity() > n_thresh
             || self.geom_hashes.capacity() > n_thresh
-            || self.by_id.capacity() > by_id_thresh
+            || is_hash_oversized(self.by_id.capacity(), n_len, 64)
             || self.prev_drawn.capacity() > n_thresh
             || self.prev_drawn_scale.capacity() > n_thresh
     }
@@ -488,10 +489,9 @@ impl WalkCache {
         {
             self.next.shrink(true, n_cap, s_cap, k_cap);
         }
-        let by_id_thresh = n_thresh.max(crate::runtime::hash_usable_cap(n_cap));
         if self.child_inh.capacity() > n_thresh
             || self.geom_hashes.capacity() > n_thresh
-            || self.by_id.capacity() > by_id_thresh
+            || is_hash_oversized(self.by_id.capacity(), n_len, 64)
             || self.kid_prints.capacity() > s_thresh
             || self.slot_is_new.capacity() > s_thresh
         {

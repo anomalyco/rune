@@ -5,7 +5,7 @@ use rune_core::fx::FxHashMap;
 
 use super::NodeIx;
 use super::super::tree::cache::OVERSIZED_FLOOR;
-use super::super::tree::cache::hash::{cap_vec, clear_cap, target_cap, vec_bytes};
+use super::super::tree::cache::hash::{cap_vec, clear_cap, is_hash_oversized, target_cap, vec_bytes};
 use super::super::tree::hash_str;
 use crate::runtime::semantic::SemanticView;
 
@@ -123,27 +123,17 @@ impl KeyIndexCache {
     #[inline]
     pub(crate) fn is_oversized(&self, live_nodes: usize, live_nodes_gen: u64) -> bool {
         let n_thresh = live_nodes.saturating_mul(2).max(OVERSIZED_FLOOR);
-        let map_thresh =
-            n_thresh.max(crate::runtime::hash_usable_cap(target_cap(live_nodes, 64)));
-        let sl_live = if self.is_stale(live_nodes, live_nodes_gen) {
-            0
-        } else {
-            self.slash_live.len()
-        };
-        let sl_thresh = sl_live
-            .saturating_mul(2)
-            .max(OVERSIZED_FLOOR)
-            .max(crate::runtime::hash_usable_cap(target_cap(sl_live, 32)));
+        let sl_live = if self.is_stale(live_nodes, live_nodes_gen) { 0 } else { self.slash_live.len() };
         self.ends.capacity() > n_thresh
             || self.unmounted.capacity() > n_thresh
             || self.exiting.capacity() > n_thresh
             || self.open.capacity() > n_thresh
             || self.pairs_scratch.capacity() > n_thresh
             || self.entries.capacity() > n_thresh
-            || self.by_key.capacity() > map_thresh
+            || is_hash_oversized(self.by_key.capacity(), live_nodes, 64)
             || self.path_entries.capacity() > n_thresh
-            || self.by_path.capacity() > map_thresh
-            || self.slash_live.capacity() > sl_thresh
+            || is_hash_oversized(self.by_path.capacity(), live_nodes, 64)
+            || is_hash_oversized(self.slash_live.capacity(), sl_live, 32)
     }
 
     pub(crate) fn shrink_oversized(&mut self, live_nodes: usize, live_nodes_gen: u64) {
