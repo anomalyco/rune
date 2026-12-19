@@ -688,6 +688,13 @@ fn role_with_text(
             node.set_text_selection(sel);
         }
     }
+    if !secure
+        && n.role() != "list-marker"
+        && !view.a11y_expand_static_text_runs()
+        && text_spec.is_some_and(|t| t.selectable)
+    {
+        node.set_text_runs_suppressed();
+    }
     // `El::a11y_actions` replaces every default action; `El::a11y_action` custom actions stay.
     if let Some(bits) = more.and_then(|m| m.proxy.actions) {
         if actionable {

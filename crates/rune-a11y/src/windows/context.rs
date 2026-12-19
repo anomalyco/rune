@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter};
 use std::sync::{
     Arc, Mutex, OnceLock, RwLockReadGuard, RwLockWriteGuard, Weak,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -115,58 +115,26 @@ pub struct PartialScrollOffset {
 #[derive(Clone)]
 pub(crate) struct ScrollOffsetHandler(Arc<dyn Fn(PartialScrollOffset) + Send + Sync>);
 
-impl Debug for ScrollOffsetHandler {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ScrollOffsetHandler")
-    }
-}
-
+impl Debug for ScrollOffsetHandler { fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result { f.write_str("ScrollOffsetHandler") } }
 impl ScrollOffsetHandler {
-    pub(crate) fn new(handler: impl Fn(PartialScrollOffset) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(handler))
-    }
-
-    pub(crate) fn call(&self, offset: PartialScrollOffset) {
-        (self.0)(offset);
-    }
+    pub(crate) fn new(handler: impl Fn(PartialScrollOffset) + Send + Sync + 'static) -> Self { Self(Arc::new(handler)) }
+    pub(crate) fn call(&self, offset: PartialScrollOffset) { (self.0)(offset); }
 }
 
 #[derive(Clone)]
 pub(crate) struct ActionBatchHandler(Arc<dyn Fn(Vec<ActionRequest>) + Send + Sync>);
-
-impl Debug for ActionBatchHandler {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ActionBatchHandler")
-    }
-}
-
+impl Debug for ActionBatchHandler { fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result { f.write_str("ActionBatchHandler") } }
 impl ActionBatchHandler {
-    pub(crate) fn new(handler: impl Fn(Vec<ActionRequest>) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(handler))
-    }
-
-    pub(crate) fn call(&self, requests: Vec<ActionRequest>) {
-        (self.0)(requests);
-    }
+    pub(crate) fn new(handler: impl Fn(Vec<ActionRequest>) + Send + Sync + 'static) -> Self { Self(Arc::new(handler)) }
+    pub(crate) fn call(&self, requests: Vec<ActionRequest>) { (self.0)(requests); }
 }
 
 #[derive(Clone)]
 pub(crate) struct ReactivateHandler(Arc<dyn Fn() + Send + Sync>);
-
-impl Debug for ReactivateHandler {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ReactivateHandler")
-    }
-}
-
+impl Debug for ReactivateHandler { fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result { f.write_str("ReactivateHandler") } }
 impl ReactivateHandler {
-    pub(crate) fn new(handler: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(handler))
-    }
-
-    pub(crate) fn call(&self) {
-        (self.0)();
-    }
+    pub(crate) fn new(handler: impl Fn() + Send + Sync + 'static) -> Self { Self(Arc::new(handler)) }
+    pub(crate) fn call(&self) { (self.0)(); }
 }
 
 pub(crate) const MAX_PENDING_DORMANT_ACTIONS: usize = 64;
@@ -223,6 +191,10 @@ impl PlatformNodesCache {
     }
 }
 
+const ACT_ACTIVE: u8 = 0;
+const ACT_TEXT: u8 = 1;
+const ACT_DORMANT: u8 = 2;
+
 pub(crate) struct Context {
     pub(crate) hwnd: WindowHandle,
     pub(crate) tree: SharedA11yTree,
@@ -230,6 +202,7 @@ pub(crate) struct Context {
     pub(crate) scroll_offset_handler: Option<ScrollOffsetHandler>,
     pub(crate) action_batch_handler: Option<ActionBatchHandler>,
     reactivate_handler: Option<ReactivateHandler>,
+    text_pattern_handler: Option<ReactivateHandler>,
     pending_scroll_offsets: Mutex<FxHashMap<NodeId, (Option<f64>, Option<f64>)>>,
     pub(crate) is_placeholder: AtomicBool,
     /// Atomic mirror of `tree.root_id()` so `WM_GETOBJECT` never locks `tree` on the UI thread.
@@ -237,7 +210,7 @@ pub(crate) struct Context {
     disconnected: AtomicBool,
     tree_traversed: AtomicBool,
     last_uia_query_ms: AtomicU64,
-    dormant: AtomicBool,
+    activity: AtomicU8,
     awaiting_snapshot: AtomicBool,
     dormant_actions: Mutex<DormantActions>,
     platform_nodes: Mutex<PlatformNodesCache>,
@@ -250,7 +223,8 @@ impl Debug for Context {
             .field("tree", &self.tree)
             .field("action_handler", &"ActionHandler")
             .field("is_placeholder", &self.is_placeholder)
-            .field("dormant", &self.dormant)
+            .field("dormant", &self.is_dormant())
+            .field("text_pattern_requested", &self.is_text_pattern_requested())
             .finish()
     }
 }
@@ -263,7 +237,7 @@ impl Context {
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
         is_placeholder: bool,
     ) -> Arc<Self> {
-        Self::new_with_all_handlers(hwnd, tree, action_handler, None, None, None, is_placeholder)
+        Self::new_with_all_handlers(hwnd, tree, action_handler, None, None, None, None, is_placeholder)
     }
 
     #[cfg(test)]
@@ -282,10 +256,12 @@ impl Context {
             scroll_offset_handler,
             action_batch_handler,
             None,
+            None,
             is_placeholder,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_all_handlers(
         hwnd: WindowHandle,
         tree: A11yTree,
@@ -293,6 +269,7 @@ impl Context {
         scroll_offset_handler: Option<ScrollOffsetHandler>,
         action_batch_handler: Option<ActionBatchHandler>,
         reactivate_handler: Option<ReactivateHandler>,
+        text_pattern_handler: Option<ReactivateHandler>,
         is_placeholder: bool,
     ) -> Arc<Self> {
         let root_id = tree.root_id().0;
@@ -303,13 +280,14 @@ impl Context {
             scroll_offset_handler,
             action_batch_handler,
             reactivate_handler,
+            text_pattern_handler,
             pending_scroll_offsets: Mutex::new(FxHashMap::default()),
             is_placeholder: AtomicBool::new(is_placeholder),
             root_id: AtomicU64::new(root_id),
             disconnected: AtomicBool::new(false),
             tree_traversed: AtomicBool::new(false),
             last_uia_query_ms: AtomicU64::new(0),
-            dormant: AtomicBool::new(false),
+            activity: AtomicU8::new(ACT_ACTIVE),
             awaiting_snapshot: AtomicBool::new(false),
             dormant_actions: Mutex::new(DormantActions::default()),
             platform_nodes: Mutex::new(PlatformNodesCache::new()),
@@ -369,9 +347,13 @@ impl Context {
     }
 
     #[inline]
-    pub(crate) fn is_dormant(&self) -> bool {
-        self.dormant.load(Ordering::Acquire)
-    }
+    pub(crate) fn is_dormant(&self) -> bool { self.activity.load(Ordering::Acquire) == ACT_DORMANT }
+
+    #[inline]
+    pub(crate) fn is_text_pattern_requested(&self) -> bool { self.activity.load(Ordering::Acquire) == ACT_TEXT }
+
+    #[inline]
+    pub(crate) fn is_awaiting_snapshot(&self) -> bool { self.awaiting_snapshot.load(Ordering::Acquire) }
 
     #[inline]
     fn record_query_ms(&self) {
@@ -381,20 +363,38 @@ impl Context {
     }
 
     /// Stamps the monotonic external-query clock unless inside `IN_UIA_RAISE`, returning `true`
-    /// when this call atomically flips `dormant` from `true` to `false`.
+    /// when this call atomically flips `Dormant` back to active.
     #[inline]
     pub(crate) fn note_uia_query(&self) -> bool {
         if in_uia_raise() {
             return false;
         }
         self.record_query_ms();
-        if self.dormant.swap(false, Ordering::SeqCst) {
+        if self.activity.compare_exchange(ACT_DORMANT, ACT_ACTIVE, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
             if let Some(handler) = &self.reactivate_handler {
                 handler.call();
             }
             return true;
         }
         false
+    }
+
+    /// Lock-free latch invoked outside `tree` locks when an external `TextPattern` or
+    /// `TextChildPattern` query requests static `Role::TextRun` expansion (reset on `Dormant`).
+    pub(crate) fn note_text_pattern_requested(&self) -> bool {
+        if in_uia_raise() || self.is_disconnected() { return false; }
+        match self.activity.compare_exchange(ACT_ACTIVE, ACT_TEXT, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => {}
+            Err(ACT_DORMANT) => {
+                let _ = self.note_uia_query();
+                if self.activity.compare_exchange(ACT_ACTIVE, ACT_TEXT, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+        if let Some(handler) = &self.text_pattern_handler { handler.call(); }
+        true
     }
 
     #[inline]
@@ -440,12 +440,16 @@ impl Context {
             return false;
         }
         let mut pending = self.dormant_actions.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_disconnected() || self.is_dormant() { return false; }
         let prev_awaiting = pending.awaiting_snapshot;
         pending.awaiting_snapshot = true;
         self.awaiting_snapshot.store(true, Ordering::SeqCst);
-        self.dormant.store(true, Ordering::SeqCst);
+        let prev = self.activity.swap(ACT_DORMANT, Ordering::SeqCst);
         if self.last_uia_query_ms.load(Ordering::SeqCst) != observed_ms {
-            let woke_by_other = !self.dormant.swap(false, Ordering::SeqCst);
+            let woke_by_other = self.activity.compare_exchange(ACT_DORMANT, prev, Ordering::SeqCst, Ordering::SeqCst).is_err();
+            if woke_by_other && prev == ACT_TEXT {
+                let _ = self.activity.compare_exchange(ACT_ACTIVE, ACT_TEXT, Ordering::SeqCst, Ordering::Relaxed);
+            }
             if !woke_by_other && !prev_awaiting {
                 pending.awaiting_snapshot = false;
                 self.awaiting_snapshot.store(false, Ordering::SeqCst);
@@ -491,7 +495,7 @@ impl Context {
     /// such as `WM_SETTINGCHANGE` that enqueue `Inbox::activate` directly).
     #[inline]
     pub(crate) fn wake_from_dormant(&self) -> bool {
-        if !self.dormant.swap(false, Ordering::SeqCst) {
+        if self.activity.compare_exchange(ACT_DORMANT, ACT_ACTIVE, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return false;
         }
         self.record_query_ms();
@@ -679,6 +683,10 @@ impl Context {
         true
     }
 
+    pub(crate) fn query_pattern_for_test(self: &Arc<Self>, id: NodeId, pattern_id: i32) -> bool {
+        PlatformNode { context: Arc::downgrade(self), node_id: Some(id) }.pattern_supported(pattern_id).unwrap_or(false)
+    }
+
     pub(crate) fn get_or_create_platform_node(
         self: &Arc<Self>,
         id: NodeId,
@@ -858,6 +866,7 @@ mod tests {
             Some(ReactivateHandler::new(move || {
                 wakes.fetch_add(1, Ordering::SeqCst);
             })),
+            None,
             false,
         )
     }
@@ -931,6 +940,7 @@ mod tests {
             None,
             None,
             Some(ReactivateHandler::new(move || { wakes_cb.fetch_add(1, Ordering::SeqCst); })),
+            None,
             false,
         );
         let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
@@ -957,5 +967,153 @@ mod tests {
         assert_eq!(ids.len(), MAX_PENDING_DORMANT_ACTIONS);
         assert_eq!(ids.first().copied(), Some(8));
         assert_eq!(ids.last().copied(), Some((MAX_PENDING_DORMANT_ACTIONS + 7) as i32));
+    }
+
+    #[test]
+    fn text_pattern_query_wakes_only_suppressed_static_nodes_and_resets_on_dormant() {
+        use rune_win32::Win32::UI::Accessibility::{
+            UIA_InvokePatternId, UIA_TextChildPatternId, UIA_TextPattern2Id, UIA_TextPatternId,
+        };
+        use super::super::com::test_client;
+
+        let make_run = |s: &str| {
+            let mut n = Node::new(Role::TextRun);
+            n.set_value(s);
+            n.set_character_lengths(s.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+            n
+        };
+        let make_tree = |expanded: bool| {
+            let mut root = Node::new(Role::Window);
+            root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
+            let btn = Node::new(Role::Button);
+            let mut plain = Node::new(Role::Label);
+            plain.set_value("Plain");
+            let mut sel = Node::new(Role::Label);
+            sel.set_value("Selectable");
+            let empty_in = Node::new(Role::TextInput);
+            let mut filled_in = Node::new(Role::TextInput);
+            filled_in.set_value("Hi");
+            filled_in.set_children(vec![NodeId(8)]);
+            let mut doc = Node::new(Role::Document);
+            doc.set_children(vec![NodeId(7)]);
+            let doc_btn = Node::new(Role::Button);
+            let mut nodes = vec![
+                (NodeId(1), btn),
+                (NodeId(2), plain),
+                (NodeId(4), empty_in),
+                (NodeId(5), filled_in),
+                (NodeId(8), make_run("Hi")),
+                (NodeId(6), doc),
+                (NodeId(7), doc_btn),
+            ];
+            if expanded {
+                sel.set_children(vec![NodeId(9)]);
+                nodes.push((NodeId(9), make_run("Selectable")));
+            } else {
+                sel.set_text_runs_suppressed();
+            }
+            nodes.push((NodeId(3), sel));
+            nodes.insert(0, (NodeId(0), root));
+            A11yTree::new(
+                TreeUpdate {
+                    nodes,
+                    tree: Some(TreeInfo::new(NodeId(0))),
+                    tree_id: TreeId::ROOT,
+                    focus: NodeId(0),
+                    kind: UpdateKind::Full,
+                },
+                true,
+            )
+        };
+
+        let react_wakes = Arc::new(AtomicUsize::new(0));
+        let text_wakes = Arc::new(AtomicUsize::new(0));
+        let (rw, tw) = (Arc::clone(&react_wakes), Arc::clone(&text_wakes));
+        let ctx = Context::new_with_all_handlers(
+            WindowHandle(ptr::null_mut()),
+            make_tree(false),
+            Arc::new(NoopAction),
+            None,
+            None,
+            Some(ReactivateHandler::new(move || { rw.fetch_add(1, Ordering::SeqCst); })),
+            Some(ReactivateHandler::new(move || { tw.fetch_add(1, Ordering::SeqCst); })),
+            false,
+        );
+        let get_pat = |id: u64, pat: i32| -> bool {
+            let simple = PlatformNode::new(&ctx, NodeId(id)).to_simple();
+            // SAFETY: `simple` is a live `IRawElementProviderSimple` backed by `PlatformNodeCom`.
+            unsafe { test_client::get_pattern_provider(&simple, pat) }.unwrap().is_some()
+        };
+
+        assert!(!ctx.is_text_pattern_requested());
+        // Root, buttons outside Document, non-selectable label, and editable inputs must not wake.
+        assert!(!get_pat(0, UIA_TextPatternId));
+        assert!(!get_pat(1, UIA_TextPatternId));
+        assert!(!get_pat(1, UIA_TextChildPatternId));
+        assert!(!get_pat(2, UIA_TextPatternId));
+        assert!(!get_pat(4, UIA_TextPatternId));
+        assert!(get_pat(5, UIA_TextPatternId));
+        assert!(!get_pat(3, UIA_InvokePatternId));
+        assert!(!ctx.is_text_pattern_requested());
+        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (0, 0));
+
+        // Re-entrant query inside IN_UIA_RAISE must stay suppressed.
+        {
+            let _guard = UiaRaiseGuard::enter();
+            assert!(!get_pat(3, UIA_TextPatternId));
+            assert!(!ctx.is_text_pattern_requested());
+        }
+        assert_eq!(text_wakes.load(Ordering::SeqCst), 0);
+
+        // Suppressed static selectable label latches once and returns None until expanded.
+        assert!(!get_pat(3, UIA_TextPatternId));
+        assert!(ctx.is_text_pattern_requested());
+        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (0, 1));
+        assert!(!get_pat(3, UIA_TextPatternId));
+        assert_eq!(text_wakes.load(Ordering::SeqCst), 1);
+
+        // Mismatched dormancy token keeps the latch; committing Dormant resets it.
+        let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
+        assert!(!ctx.try_enter_dormant(observed.wrapping_sub(1)));
+        assert!(ctx.is_text_pattern_requested());
+        assert!(ctx.try_enter_dormant(observed));
+        assert!(ctx.is_dormant() && !ctx.is_text_pattern_requested());
+
+        // Plain non-TextPattern wake leaves static text runs suppressed.
+        assert!(ctx.note_uia_query());
+        assert!(!ctx.is_dormant() && !ctx.is_text_pattern_requested());
+        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (1, 1));
+
+        // Empty Document returns TextPattern (degenerate range) and latches lazy expansion.
+        assert!(get_pat(6, UIA_TextPatternId));
+        assert!(ctx.is_text_pattern_requested());
+        assert_eq!(text_wakes.load(Ordering::SeqCst), 2);
+
+        // TextChildPattern on a child inside empty Document while Dormant wakes and latches both.
+        let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
+        assert!(ctx.try_enter_dormant(observed));
+        assert!(get_pat(7, UIA_TextChildPatternId));
+        assert!(!ctx.is_dormant() && ctx.is_text_pattern_requested());
+        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (2, 3));
+
+        // Stale pre-dormancy expanded label queried before fresh snapshot still latches.
+        ctx.with_write_tree_full(true, |t| *t = make_tree(true));
+        assert!(!ctx.is_awaiting_snapshot());
+        let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
+        assert!(ctx.try_enter_dormant(observed));
+        assert!(get_pat(3, UIA_TextPattern2Id));
+        assert!(ctx.is_text_pattern_requested());
+        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (3, 4));
+
+        // Already-expanded label after fresh snapshot does not re-latch once cleared.
+        let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
+        assert!(ctx.try_enter_dormant(observed));
+        assert!(ctx.wake_from_dormant());
+        ctx.with_write_tree_full(true, |t| *t = make_tree(true));
+        assert!(get_pat(3, UIA_TextPatternId));
+        assert!(!ctx.is_text_pattern_requested());
+        assert_eq!(text_wakes.load(Ordering::SeqCst), 4);
+        ctx.mark_disconnected();
+        assert!(!ctx.note_text_pattern_requested());
     }
 }

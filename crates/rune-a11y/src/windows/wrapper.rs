@@ -456,6 +456,34 @@ impl NodeWrapper<'_> {
         super::document::enclosing_text_container(self.node).is_some()
     }
 
+    /// Whether querying `pattern_id` on this node should trigger lazy `Role::TextRun` expansion
+    /// for non-editable static selectable text when no OS screen reader (`SPI_GETSCREENREADER`)
+    /// is active. Editable text inputs and non-selectable labels never wake expansion.
+    pub(crate) fn should_wake_text_runs(
+        &self,
+        pattern_id: UIA_PATTERN_ID,
+        context: &Context,
+    ) -> bool {
+        if !matches!(pattern_id, UIA_TextPatternId | UIA_TextPattern2Id | UIA_TextChildPatternId)
+            || super::context::in_uia_raise()
+            || context.is_text_pattern_requested()
+        {
+            return false;
+        }
+        let awaiting = context.is_awaiting_snapshot();
+        if pattern_id == UIA_TextChildPatternId {
+            let mut cur = self.node.parent();
+            while let Some(ancestor) = cur {
+                if super::document::is_text_boundary(&ancestor) {
+                    return static_text_container_needs_runs(&ancestor, awaiting);
+                }
+                cur = ancestor.parent();
+            }
+            return false;
+        }
+        static_text_node_needs_runs(self.node, awaiting)
+    }
+
     pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool {
         self.node.supports_expand_collapse()
     }
@@ -553,6 +581,33 @@ impl NodeWrapper<'_> {
                 event_id: UIA_Text_TextSelectionChangedEventId,
             });
         }
+    }
+}
+
+fn static_text_container_needs_runs(node: &NodeRef<'_>, awaiting_snapshot: bool) -> bool {
+    if node.is_text_input()
+        || !matches!(node.role(), Role::Document | Role::RootWebArea | Role::Terminal)
+        || long_text(node).is_some()
+    {
+        return false;
+    }
+    node.is_text_runs_suppressed()
+        || node.text_runs().next().is_none()
+        || (awaiting_snapshot && node.supports_text_ranges())
+}
+
+fn static_text_node_needs_runs(node: &NodeRef<'_>, awaiting_snapshot: bool) -> bool {
+    if node.is_text_input() || long_text(node).is_some() {
+        return false;
+    }
+    match node.role() {
+        Role::Label => {
+            node.is_text_runs_suppressed() || (awaiting_snapshot && node.supports_text_ranges())
+        }
+        Role::Document | Role::RootWebArea | Role::Terminal => {
+            static_text_container_needs_runs(node, awaiting_snapshot)
+        }
+        _ => false,
     }
 }
 

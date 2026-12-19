@@ -40,9 +40,7 @@ fn read_pattern_prop<T>(
     get: impl FnOnce(&mut NodeWrapper<'_>) -> T,
 ) -> ComResult<T> {
     node.resolve_with_context(|node, context| {
-        if !node.is_root() || pattern_id == UIA_ScrollPatternId {
-            context.mark_tree_traversed();
-        }
+        if !node.is_root() || pattern_id == UIA_ScrollPatternId { context.mark_tree_traversed(); }
         let mut buffer = StringBuffer::acquire();
         let mut wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
         Ok(get(&mut wrapper))
@@ -93,13 +91,11 @@ macro_rules! void_thunk {
 
 impl PlatformNode {
     pub(crate) fn pattern_supported(&self, pattern_id: UIA_PATTERN_ID) -> ComResult<bool> {
-        self.resolve_with_context(|node, context| {
-            if !node.is_root() {
-                context.mark_tree_traversed();
-            }
+        let (supported, wake) = self.resolve_with_context(|node, context| {
+            if !node.is_root() { context.mark_tree_traversed(); }
             let mut buffer = StringBuffer::acquire();
             let wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
-            Ok(match pattern_id {
+            let supported = match pattern_id {
                 UIA_TableItemPatternId => wrapper.is_table_item_pattern_supported(),
                 UIA_TablePatternId => wrapper.is_table_pattern_supported(),
                 UIA_GridItemPatternId => wrapper.is_grid_item_pattern_supported(),
@@ -117,8 +113,12 @@ impl PlatformNode {
                 UIA_ExpandCollapsePatternId => wrapper.is_expand_collapse_pattern_supported(),
                 UIA_WindowPatternId => wrapper.is_window_pattern_supported(),
                 _ => false,
-            })
-        })
+            };
+            let wake = wrapper.should_wake_text_runs(pattern_id, context).then(|| std::sync::Arc::clone(context));
+            Ok((supported, wake))
+        })?;
+        if let Some(context) = wake { context.note_text_pattern_requested(); }
+        Ok(supported)
     }
 
     pub(super) fn set_value(&self, text: String) -> ComResult<()> {
