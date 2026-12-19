@@ -1,5 +1,5 @@
-//! Unit tests for `O(1)` `focus_only` during active animation, `O(root children)` `announce_only`,
-//! and pre-build `BoundsMode::DeferInMotion` slot suppression.
+//! Unit tests for `focus_only` during active animation, `announce_only` (skipping full tree
+//! rebuilds), and pre-build `BoundsMode::DeferInMotion` slot suppression.
 
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ fn focus_only_fires_during_active_motion_defer_and_flushes_bounds_on_settle() {
     let btn_b_id = mirror.by_key("btn-b").unwrap().0;
     let init_w = mirror.by_key("sidebar").unwrap().1.bounds().unwrap().width();
 
-    // Non-spatial animation with unchanged drawn_gen still takes O(1) focus_only on Emit.
+    // Non-spatial animation with unchanged drawn_gen still takes the focus_only fast path on Emit.
     rt.core_mut().set_anim_state_for_test(true, AnimSource::CARET_PULSE, true);
     focus_no_commit(&mut rt, "btn-a", true);
     let emit_focus = rt.a11y_update().expect("focus during caret pulse");
@@ -69,7 +69,7 @@ fn focus_only_fires_during_active_motion_defer_and_flushes_bounds_on_settle() {
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t_defer).is_none());
     assert!(throttle.is_deferred());
 
-    // Move focus mid-spring: O(1) FocusOnly fires while keeping sidebar bounds deferred.
+    // Move focus mid-spring: FocusOnly fires without rebuilding the tree while keeping sidebar bounds deferred.
     focus_no_commit(&mut rt, "btn-b", true);
     let t_focus = t_defer + Duration::from_millis(16);
     let mid = link
@@ -114,7 +114,7 @@ fn announce_only_skips_tree_walk_and_drains_queued_announcements() {
     rt.frame(0.0);
     let (mut link, mut mirror) = activate_mirror(&mut rt);
 
-    // Single announcement updates only ANNOUNCER in O(root children) without walking the tree.
+    // Single announcement updates only ANNOUNCER without walking or rebuilding the tree.
     let _ = rt.update_if(|_, tx| {
         tx.announce("Saved", LiveRegion::Polite);
         false

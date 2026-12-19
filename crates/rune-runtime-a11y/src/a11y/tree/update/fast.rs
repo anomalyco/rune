@@ -1,5 +1,7 @@
-//! Fast-path accessibility update classification (`O(1)` `focus_only`, `announce_only`,
-//! `scrolled_only`) and lock-free pre-build `BoundsMode::DeferInMotion` slot suppression.
+//! Fast-path accessibility update classification (`focus_only`, `announce_only`, `scrolled_only`,
+//! backed by `O(watched)` geometry fingerprinting to skip full tree rebuilds) and lock-free
+//! pre-build `BoundsMode::DeferInMotion` slot suppression (zero `SharedA11yTree` locks on the UI
+//! thread).
 
 use rune_a11y::{Affine, UpdateKind};
 use rune_runtime::a11y::batch::{A11yCommitBatch, PreparedBatch, is_collapsed_bounds};
@@ -15,7 +17,7 @@ use super::super::{
 #[cfg(any(test, feature = "test-helpers"))]
 use super::super::cache::A11yWalkStats;
 use super::BoundsMode;
-use crate::a11y_ext::{SemanticHostA11yExt, SemanticViewA11yExt};
+use crate::a11y_ext::SemanticHostA11yExt;
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -60,23 +62,27 @@ pub(super) enum FastOutcome {
 }
 
 /// Classifies a turn against `tree`'s last published stamp and geometry generations without
-/// locking `SharedA11yTree`.
+/// locking `SharedA11yTree`, reusing a precomputed `O(watched)` `live_geom_clean` result when
+/// already evaluated by `paced_bounds_mode`.
 pub(super) fn classify(
     view: SemanticView<'_>,
     tree: &A11yTree,
     stamp: &Stamp,
     bounds_mode: BoundsMode,
+    mut live_geom_clean_cached: Option<bool>,
 ) -> FastOutcome {
     let flush_bounds = bounds_mode == BoundsMode::ForceFlush;
     let defer_mode = bounds_mode == BoundsMode::DeferInMotion;
     let drawn_gen = view.drawn_gen();
+    let mut check_live_geom_clean =
+        || *live_geom_clean_cached.get_or_insert_with(|| tree.cache.live_geom_clean(view));
 
     if !tree.full && !tree.held {
         if tree.stamp.as_ref() == Some(stamp) {
             if tree.drawn_gen == drawn_gen {
                 return FastOutcome::Unchanged;
             }
-            if !flush_bounds && tree.drawn_gen != 0 && tree.cache.live_geom_clean(view) {
+            if !flush_bounds && tree.drawn_gen != 0 && check_live_geom_clean() {
                 return FastOutcome::UpdateDrawnGen(drawn_gen);
             }
         } else if tree
@@ -96,7 +102,7 @@ pub(super) fn classify(
         return FastOutcome::FullOrIncremental;
     };
 
-    let live_geom_clean = tree.cache.live_geom_clean(view);
+    let live_geom_clean = check_live_geom_clean();
     if tree.drawn_gen != 0
         && live_geom_clean
         && (Stamp {
@@ -127,7 +133,8 @@ pub(super) fn classify(
                     .is_some_and(|n| tree.contains_sent(element_id(n.id)))
             }),
         }
-        && tree.cache.allows_focus_only(view, defer_mode)
+        && (defer_mode || live_geom_clean)
+        && tree.cache.allows_focus_only(view, true)
     {
         let can_defer_live_layout = defer_mode
             && tree.scrollers.is_empty()
@@ -183,8 +190,9 @@ pub(super) fn classify(
     FastOutcome::FullOrIncremental
 }
 
-/// Extracts an `O(1)` focus-only [`PreparedBatch`], keeping `tree.drawn_gen = 0` and preserving
-/// the prior `live_layout` stamp when geometry was deferred under `BoundsMode::DeferInMotion`.
+/// Extracts a focus-only [`PreparedBatch`] without walking or rebuilding the tree, keeping
+/// `tree.drawn_gen = 0` and preserving the prior `live_layout` stamp when geometry was deferred
+/// under `BoundsMode::DeferInMotion`.
 pub(super) fn prepare_focus_only(
     host: &mut SemanticHost<'_>,
     stamp: Stamp,
@@ -235,8 +243,9 @@ pub(super) fn prepare_focus_only(
     })
 }
 
-/// Extracts an `O(1)` announcement-only [`PreparedBatch`] updating only `ANNOUNCER`, keeping
-/// `tree.drawn_gen = 0` when geometry was deferred under `BoundsMode::DeferInMotion`.
+/// Extracts an announcement-only [`PreparedBatch`] updating only `ANNOUNCER` without walking or
+/// rebuilding the tree, keeping `tree.drawn_gen = 0` when geometry was deferred under
+/// `BoundsMode::DeferInMotion`.
 pub(super) fn prepare_announce_only(
     host: &mut SemanticHost<'_>,
     stamp: Stamp,

@@ -166,8 +166,9 @@ pub fn prepare_batch(
     bounds_mode: BoundsMode,
     on_revision: &mut dyn FnMut(SemanticRevision),
 ) -> Option<PreparedBatch> {
-    {
+    let paced_geom = {
         let view = host.view();
+        let paced = view.a11y().and_then(|t| t.pending_paced_geom.take());
         let nodes = view.nodes();
         if view.a11y().is_none()
             || view_changed(view)
@@ -176,7 +177,8 @@ pub fn prepare_batch(
         {
             return None;
         }
-    }
+        paced
+    };
     let reconciled = host
         .a11y()
         .map(|t| t.deferred_reconcile.drain())
@@ -198,7 +200,13 @@ pub fn prepare_batch(
     let stamp = stamp::compute(host);
     let outcome = {
         let view = host.view();
-        fast::classify(view, view.a11y()?, &stamp, bounds_mode)
+        fast::classify(
+            view,
+            view.a11y()?,
+            &stamp,
+            bounds_mode,
+            paced_geom.map(|(_, clean)| clean),
+        )
     };
     match outcome {
         fast::FastOutcome::Unchanged => return None,
@@ -220,6 +228,7 @@ pub fn prepare_batch(
     #[cfg(any(test, feature = "test-helpers"))]
     fast::reset_fast_stats();
 
+    let full_walk = matches!(outcome, fast::FastOutcome::FullOrIncremental);
     let prepared = match outcome {
         fast::FastOutcome::ScrolledOnly => {
             #[cfg(any(test, feature = "test-helpers"))]
@@ -247,7 +256,14 @@ pub fn prepare_batch(
     {
         let view = host.view();
         if let Some(tree) = view.a11y() {
-            tree.last_observed_geom.set(Some(tree.observed_geom(view)));
+            let obs = if full_walk {
+                tree.observed_geom_stored(view)
+            } else {
+                paced_geom
+                    .map(|(obs, _)| obs)
+                    .unwrap_or_else(|| tree.observed_geom_with_clean(view).0)
+            };
+            tree.last_observed_geom.set(Some(obs));
         }
     }
     if prepared.check_shrink {

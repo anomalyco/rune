@@ -81,6 +81,20 @@ pub(crate) struct ObservedGeom {
     pub(crate) live_geom_sig: u64,
 }
 
+impl ObservedGeom {
+    #[inline]
+    fn new(view: SemanticView<'_>, live_geom_sig: u64) -> Self {
+        let vp = view.viewport();
+        Self {
+            drawn_gen: view.drawn_gen(),
+            live_layout: view.live_layout_gen(),
+            exiting_len: view.exiting_len(),
+            viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
+            live_geom_sig,
+        }
+    }
+}
+
 #[inline]
 pub(super) fn is_owned_sub_id(id: AkId) -> bool {
     split_id(id).1 != 0 && !is_top_sent_id(id.0)
@@ -164,6 +178,9 @@ pub(super) fn remove_sent_subtree(
     /// Geometry snapshot observed on the previous paced turn or committed sync so unchanged host
     /// turns do not extend `State::Defer::settle_due`.
     pub(crate) last_observed_geom: std::cell::Cell<Option<ObservedGeom>>,
+    /// Single-turn handoff from `paced_bounds_mode` to the immediately following `prepare_batch`
+    /// so `live_geom_watch` is hashed once across pacing, classification, and recording.
+    pub(crate) pending_paced_geom: std::cell::Cell<Option<(ObservedGeom, bool)>>,
     /// Single-turn cache shared between `dirty_state_for_turn` and `stamp::compute`.
     urgent_cache: std::cell::Cell<Option<(stamp::UrgentPropsKey, u64, u64)>>,
     proxy_focus: Option<AkId>,
@@ -232,15 +249,14 @@ impl A11yTree {
     }
 
     #[inline]
-    pub(crate) fn observed_geom(&self, view: SemanticView<'_>) -> ObservedGeom {
-        let vp = view.viewport();
-        ObservedGeom {
-            drawn_gen: view.drawn_gen(),
-            live_layout: view.live_layout_gen(),
-            exiting_len: view.exiting_len(),
-            viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
-            live_geom_sig: self.cache.live_geom_sig(view),
-        }
+    pub(crate) fn observed_geom_with_clean(&self, view: SemanticView<'_>) -> (ObservedGeom, bool) {
+        let (sig, clean) = self.cache.live_geom_state(view);
+        (ObservedGeom::new(view, sig), clean)
+    }
+
+    #[inline]
+    pub(crate) fn observed_geom_stored(&self, view: SemanticView<'_>) -> ObservedGeom {
+        ObservedGeom::new(view, self.cache.stored_live_geom_sig())
     }
 
     fn shrink_buffers(&mut self) {
@@ -484,6 +500,7 @@ thread_local! {
     tree.stamp_key = None;
     tree.drawn_gen = 0;
     tree.last_observed_geom.set(None);
+    tree.pending_paced_geom.set(None);
     tree.urgent_cache.set(None);
     if first && stale { tree.activation_build = true; }
     name.clone_into(&mut tree.name);

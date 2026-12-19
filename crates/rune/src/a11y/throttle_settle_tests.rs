@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::a11y::AccessibilityLink;
 use crate::a11y::throttle::{
-    Effect, Event, GEOMETRY_SETTLE_DEBOUNCE, MOTION_MAX_DEFER, SYNC_INTERVAL, State, step,
-    step_with_interval,
+    Effect, Event, GEOMETRY_SETTLE_DEBOUNCE, MOTION_MAX_DEFER, SYNC_INTERVAL, State,
+    adaptive_interval, step, step_with_interval,
 };
 use crate::runtime::AnimSource;
 use crate::{Cx, El, Env, GrowthSpec, Live as LiveValue, Runtime, Spring, col, el, row, text};
@@ -436,4 +436,71 @@ fn single_movement_followed_by_unchanged_turns_flushes_at_settle_not_cap() {
         .expect("final mover bounds emitted")
         .x0;
     assert!((x0_final - (init_x0 + 100.0)).abs() < 0.5);
+}
+
+#[test]
+fn adaptive_cooldown_deadline_floor_preserved_when_extending_defer() {
+    let t0 = crate::time::now();
+    let slow_interval = adaptive_interval(Duration::from_millis(55));
+    assert_eq!(slow_interval, Duration::from_millis(440));
+    let floor = t0 + slow_interval;
+    let mut state = State::SettleCooldown { last_sync: t0 };
+    let turn = |now, motion, urgent, geom| Event::Turn {
+        now,
+        motion,
+        streaming: false,
+        urgent,
+        geometry_only_dirty: geom,
+    };
+
+    // Re-entering Defer at +16 ms inside SettleCooldown sets settle_due to the 440 ms floor.
+    let t_enter = t0 + Duration::from_millis(16);
+    let cap = t_enter + MOTION_MAX_DEFER;
+    assert!(
+        step_with_interval(&mut state, turn(t_enter, true, false, true), slow_interval).is_empty()
+    );
+    assert_eq!(state, State::Defer { cap_due: cap, settle_due: floor });
+
+    // Follow-up motion frame at +32 ms must not shorten settle_due backward to +182 ms.
+    let t_motion = t0 + Duration::from_millis(32);
+    assert!(
+        step_with_interval(&mut state, turn(t_motion, true, false, true), slow_interval).is_empty()
+    );
+    assert_eq!(state, State::Defer { cap_due: cap, settle_due: floor });
+    assert_eq!(state.deadline(), Some(floor));
+
+    // Follow-up geometry-only turn (even with a smaller interval) also preserves the floor.
+    let t_geom = t0 + Duration::from_millis(48);
+    assert!(
+        step_with_interval(&mut state, turn(t_geom, false, false, true), SYNC_INTERVAL).is_empty()
+    );
+    assert_eq!(state, State::Defer { cap_due: cap, settle_due: floor });
+
+    // Urgent motion turn at +64 ms flushes immediately while preserving the 440 ms floor.
+    let t_urgent = t0 + Duration::from_millis(64);
+    let fx: Vec<_> =
+        step_with_interval(&mut state, turn(t_urgent, true, true, false), SYNC_INTERVAL)
+            .into_iter()
+            .collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(state, State::Defer { cap_due: cap, settle_due: floor });
+    assert_eq!(state.deadline(), Some(floor));
+
+    // Quiet branch stays deferred past +182 ms and flushes once the 440 ms floor is reached.
+    let mut quiet = state;
+    assert!(step(&mut quiet, turn(t0 + Duration::from_millis(182), false, false, false)).is_empty());
+    assert!(step(&mut quiet, turn(floor - Duration::from_millis(1), false, false, false)).is_empty());
+    let fx: Vec<_> = step(&mut quiet, turn(floor, false, false, false)).into_iter().collect();
+    assert_eq!(fx, [Effect::SyncNow]);
+    assert_eq!(quiet, State::SettleCooldown { last_sync: floor });
+
+    // Once now + GEOMETRY_SETTLE_DEBOUNCE exceeds the floor, settle_due extends normally.
+    let t_later = t0 + Duration::from_millis(350);
+    let extended = t_later + GEOMETRY_SETTLE_DEBOUNCE;
+    assert!(extended > floor);
+    assert!(
+        step_with_interval(&mut state, turn(t_later, true, false, true), slow_interval).is_empty()
+    );
+    assert_eq!(state, State::Defer { cap_due: cap, settle_due: extended });
+    assert_eq!(state.deadline(), Some(extended));
 }

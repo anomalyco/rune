@@ -155,13 +155,25 @@ impl WalkCache {
             .all(|&(i, s0, s1, prev)| live_geom_hash(view, i, s0, s1) == prev)
     }
 
+    /// Single `O(watched)` pass returning `(live_geom_sig, live_geom_clean)` over
+    /// `live_geom_watch`.
     #[inline]
-    #[doc(hidden)] pub fn live_geom_sig(&self, view: SemanticView<'_>) -> u64 {
+    pub(crate) fn live_geom_state(&self, view: SemanticView<'_>) -> (u64, bool) {
         self.live_geom_watch
             .iter()
-            .fold(0u64, |h, &(i, s0, s1, _)| {
-                mix(h, live_geom_hash(view, i, s0, s1))
+            .fold((0u64, true), |(h, clean), &(i, s0, s1, prev)| {
+                let cur = live_geom_hash(view, i, s0, s1);
+                (mix(h, cur), clean && cur == prev)
             })
+    }
+
+    /// Folds the hashes already stored in `live_geom_watch` (right after `walk_cached` refreshes
+    /// them) without re-sampling node geometry.
+    #[inline]
+    pub(crate) fn stored_live_geom_sig(&self) -> u64 {
+        self.live_geom_watch
+            .iter()
+            .fold(0u64, |h, &(_, _, _, hash)| mix(h, hash))
     }
 
     #[inline]

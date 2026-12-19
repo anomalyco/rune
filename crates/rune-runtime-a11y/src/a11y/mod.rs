@@ -93,6 +93,9 @@ pub(crate) fn paced_bounds_mode(
         if matches!(*throttle, throttle::State::Cooldown { last_sync } if now < last_sync + interval)
             && !dirty.urgent_semantic_dirty
         {
+            if let Some(t) = view.a11y() {
+                t.pending_paced_geom.set(None);
+            }
             return None;
         }
         if !(dirty.urgent_semantic_dirty && matches!(*throttle, throttle::State::Cooldown { .. })) {
@@ -100,14 +103,16 @@ pub(crate) fn paced_bounds_mode(
             streaming = false;
         }
     }
+    let mut paced_geom = None;
     let geom_changed = view.a11y().is_some_and(|t| {
-        let cur = t.observed_geom(view);
+        let (cur, live_geom_clean) = t.observed_geom_with_clean(view);
+        paced_geom = Some((cur, live_geom_clean));
         if t.last_observed_geom.replace(Some(cur)) == Some(cur) {
             return false;
         }
         t.drawn_gen == 0
             || t.drawn_gen != cur.drawn_gen
-            || !t.cache.live_geom_clean(view)
+            || !live_geom_clean
             || t.stamp.as_ref().is_some_and(|last| {
                 last.live_layout != cur.live_layout
                     || last.exiting_len != cur.exiting_len
@@ -155,6 +160,10 @@ pub(crate) fn paced_bounds_mode(
     let mut sync = false;
     for throttle::Effect::SyncNow in throttle::step_with_interval(throttle, event, interval) {
         sync = true;
+    }
+    if let Some(t) = view.a11y() {
+        t.pending_paced_geom
+            .set(if sync { paced_geom } else { None });
     }
     sync.then_some(if deadline_flush {
         tree::BoundsMode::ForceFlush

@@ -58,7 +58,8 @@ pub enum State {
     Rest,
     /// Geometry-only updates are deferred while active motion runs or unsmoothed `drawn_gen`-only
     /// turns arrive (`(motion || geometry_only_dirty) && !urgent`). `settle_due` trails each
-    /// turn by [`GEOMETRY_SETTLE_DEBOUNCE`] (150 ms) and is clamped to `cap_due`
+    /// turn by [`GEOMETRY_SETTLE_DEBOUNCE`] (150 ms) without shortening below an existing floor
+    /// (such as adaptive backoff from [`Self::SettleCooldown`]), clamped to `cap_due`
     /// ([`MOTION_MAX_DEFER`], 1000 ms) so finite animations flush once quiet while perpetual
     /// motion never starves assistive clients.
     Defer { cap_due: Instant, settle_due: Instant },
@@ -221,7 +222,9 @@ impl State {
             } if now < cap_due && now < settle_due => {
                 *state = State::Defer {
                     cap_due,
-                    settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE).min(cap_due),
+                    settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE)
+                        .max(settle_due)
+                        .min(cap_due),
                 };
                 Effects::one(Effect::SyncNow)
             }
@@ -257,7 +260,9 @@ impl State {
                 } else {
                     *state = State::Defer {
                         cap_due,
-                        settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE).min(cap_due),
+                        settle_due: (now + GEOMETRY_SETTLE_DEBOUNCE)
+                            .max(settle_due)
+                            .min(cap_due),
                     };
                     Effects::none()
                 }
