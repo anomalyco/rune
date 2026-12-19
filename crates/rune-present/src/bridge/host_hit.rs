@@ -272,7 +272,6 @@ impl PresentBridge {
             overlay_hits.len(),
         ));
         self.saved_composited_valid = true;
-        self.pose_baseline_diverged = false;
         if !base_unchanged {
             self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
             self.note_rearm_commit_advanced();

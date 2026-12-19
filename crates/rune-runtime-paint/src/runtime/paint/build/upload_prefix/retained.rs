@@ -213,7 +213,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
             }
             return;
         };
-        if !bridge.has_base_stream() {
+        if !bridge.has_base_stream() && !bridge.has_pose_diverged_baseline() {
             if let Some(fast) = self.paint.fast.get_mut() {
                 fast.upload_prefix.retained_prev = None;
             }

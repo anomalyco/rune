@@ -39,6 +39,9 @@ static NEXT_UPLOAD_STREAM_GEN: std::sync::atomic::AtomicU64 =
     #[doc(hidden)] pub uploaded_paint: u64,
     #[doc(hidden)] pub uploaded_stream_gen: u64,
     #[doc(hidden)] pub uploaded_len: usize,
+    /// Set once a host/renderer reports any GPU submission; preserved across `invalidate()` so an
+    /// invalidated `uploaded_stream_gen == 0` is never mistaken for an untracked headless runtime.
+    #[doc(hidden)] pub submission_tracked: bool,
     #[doc(hidden)] pub prev_paint: u64,
     #[doc(hidden)] pub prev_stream_gen: u64,
     #[doc(hidden)] pub prev_len: usize,
@@ -74,6 +77,7 @@ impl Default for UploadPrefixTracker {
             uploaded_paint: 0,
             uploaded_stream_gen: 0,
             uploaded_len: 0,
+            submission_tracked: false,
             prev_paint: 0,
             prev_stream_gen: 0,
             prev_len: 0,
@@ -138,4 +142,64 @@ impl UploadPrefixTracker {
         self.pending_build = None;
         self.last_proof.set(None);
     }
+
+    #[inline]
+    pub(super) fn active_submitted(&self) -> bool {
+        !self.submission_tracked
+            || (self.uploaded_stream_gen != 0
+                && self.active_stream_gen == self.uploaded_stream_gen
+                && self.active_len == self.uploaded_len)
+    }
+
+    #[inline]
+    pub(super) fn note_submitted(&mut self, paint: u64, next_gen: u64, len: usize) -> bool {
+        self.submission_tracked = true;
+        self.uploaded_paint = paint;
+        self.uploaded_stream_gen = next_gen;
+        self.uploaded_len = len;
+        if self.active_stream_gen == next_gen && self.active_len == len {
+            self.active_paint = paint;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_untracked_submit(&mut self) {
+        self.submission_tracked = true;
+        (self.uploaded_paint, self.uploaded_stream_gen, self.uploaded_len) = (0, 0, 0);
+        (self.active_paint, self.active_stream_gen, self.active_len) = (0, 0, 0);
+    }
+}
+
+/// Clears any certified baseline ranges on a cached proof after bridge-only pose divergence while
+/// preserving `next_stream_gen` and frame metadata so a subsequent full submission can re-anchor.
+#[inline]
+pub(super) fn clear_cached_proof(
+    slot: &Cell<Option<crate::render::UploadPrefixProof>>,
+    proof: crate::render::UploadPrefixProof,
+) -> crate::render::UploadPrefixProof {
+    if proof.base_stream_gen == 0
+        && proof.base_paint == 0
+        && proof.base_len == 0
+        && !proof.has_clean_ranges()
+    {
+        return proof;
+    }
+    let empty = crate::render::UploadPrefixProof {
+        base_paint: 0,
+        base_stream_gen: 0,
+        base_len: 0,
+        prefix_len: 0,
+        suffix_len: 0,
+        clean_spans: [crate::render::upload::prefix::UploadCleanSpan::EMPTY;
+            crate::render::upload::prefix::MAX_UPLOAD_CLEAN_SPANS],
+        span_count: 0,
+        prefix_has_layers: false,
+        proof_compared_instances: 0,
+        ..proof
+    };
+    slot.set(Some(empty));
+    empty
 }

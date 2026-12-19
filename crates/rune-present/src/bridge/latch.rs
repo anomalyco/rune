@@ -124,6 +124,28 @@ impl PresentBridge {
         used() && self.pose_baseline_diverged
     }
 
+    /// Clears `pose_baseline_diverged` once a matching full CPU-composited frame is submitted.
+    #[inline]
+    pub fn clear_pose_diverged_baseline(&mut self, submitted_len: usize) {
+        if used()
+            && self.pose_baseline_diverged
+            && !self.manual_active
+            && self.open_capture.is_none()
+            && !self.needs_snapshot
+            && !self.has_uncomposited_frame_cold()
+            && if self.has_base_stream {
+                self.saved_composited_valid
+                    && self
+                        .saved_composited_lens
+                        .is_some_and(|(inst_len, _, _)| inst_len == submitted_len)
+            } else {
+                self.contents.is_empty()
+            }
+        {
+            self.pose_baseline_diverged = false;
+        }
+    }
+
     /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.
     #[inline]
     pub fn has_captured_id(&self, id: RetainedLayerId) -> bool {

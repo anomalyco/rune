@@ -245,28 +245,75 @@ fn pose_only_invalidates_retained_upload_prefix_baseline() {
         assert!(bridge.has_pose_diverged_baseline() && bridge.has_upload_prefix_blocker());
     }
 
-    // First full build after PoseOnly must emit an empty proof (never certify against diverged baseline).
+    // Two consecutive full builds after PoseOnly with NO submission between them must both stay
+    // diverged and emit empty proofs (never certifying build #2 against unsubmitted build #1).
     rt.update(|s, tx| { s.tick += 1; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
-    let p_after = rt.upload_prefix_proof().expect("post-pose proof");
-    assert_eq!((p_after.base_stream_gen, p_after.prefix_len, p_after.suffix_len, p_after.span_count), (0, 0, 0, 0));
+    let p_after1 = rt.upload_prefix_proof().expect("post-pose proof #1");
+    let (paint1, len1) = (rt.core().paint_count(), rt.instances.len());
+    assert_eq!((p_after1.base_stream_gen, p_after1.prefix_len, p_after1.suffix_len, p_after1.span_count), (0, 0, 0, 0));
+    assert!(rt.core().paint.present.as_deref().unwrap().has_pose_diverged_baseline());
+
+    rt.update(|s, tx| { s.tick += 1; tx.instant(); });
+    let _ = rt.frame(1.0 / 60.0);
+    let p_after2 = rt.upload_prefix_proof().expect("post-pose proof #2");
+    assert_ne!(p_after2.next_stream_gen, p_after1.next_stream_gen);
+    assert_eq!((p_after2.base_stream_gen, p_after2.prefix_len, p_after2.suffix_len, p_after2.span_count), (0, 0, 0, 0));
+    assert!(rt.core().paint.present.as_deref().unwrap().has_pose_diverged_baseline());
+
+    // A stale submission of build #1 must not clear divergence; only matching build #2 clears it.
+    rt.core_mut().note_upload_prefix_submitted(paint1, Some(p_after1), len1);
+    assert!(rt.core().paint.present.as_deref().unwrap().has_pose_diverged_baseline());
+    let (paint2, len2) = (rt.core().paint_count(), rt.instances.len());
+    rt.core_mut().note_upload_prefix_submitted(paint2, Some(p_after2), len2);
+    assert!(!rt.core().paint.present.as_deref().unwrap().has_pose_diverged_baseline());
 
     // Following build recovers cleanly against the newly submitted baseline.
-    let (paint1, len1) = (rt.core().paint_count(), rt.instances.len());
-    rt.core_mut().note_upload_prefix_submitted(paint1, Some(p_after), len1);
     rt.update(|s, tx| { s.tick += 1; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     let p_rec = rt.upload_prefix_proof().expect("recovered proof");
-    assert_eq!(p_rec.base_stream_gen, p_after.next_stream_gen);
+    assert_eq!(p_rec.base_stream_gen, p_after2.next_stream_gen);
     assert!(p_rec.prefix_len >= 64, "p_rec={p_rec:?}");
 
-    // Direct bridge-side pose divergence (without RuntimeCore invalidation) also fails closed.
-    let (paint2, len2) = (rt.core().paint_count(), rt.instances.len());
-    rt.core_mut().note_upload_prefix_submitted(paint2, Some(p_rec), len2);
+    // Bridge-only divergence without rebuilding must also scrub the already-cached proof, and
+    // re-submitting the pre-divergence proof must not clear `pose_baseline_diverged`.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rt.core_mut().paint.present.as_deref_mut().unwrap()
+            .note_lease_frame_presented(plan.encoded_frame_id, rune_motion::Vec2::ZERO);
+        let p_cached = rt.upload_prefix_proof().expect("cached proof after lease diverge");
+        assert_eq!((p_cached.base_stream_gen, p_cached.prefix_len, p_cached.suffix_len, p_cached.span_count), (0, 0, 0, 0));
+    }
+    let (paint_rec, len_rec) = (rt.core().paint_count(), rt.instances.len());
+    rt.core_mut().note_upload_prefix_submitted(paint_rec, Some(p_rec), len_rec);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(rt.core().paint.present.as_deref().unwrap().has_pose_diverged_baseline());
     rt.core_mut().paint.present.as_deref_mut().unwrap()
         .note_pose_submit_failed(plan.encoded_frame_id, PoseRejectReason::SubmitFailed);
+    let p_cached2 = rt.upload_prefix_proof().expect("cached proof after pose fail");
+    assert_eq!((p_cached2.base_stream_gen, p_cached2.prefix_len, p_cached2.suffix_len, p_cached2.span_count), (0, 0, 0, 0));
+
     rt.update(|s, tx| { s.tick += 1; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
-    let p_div = rt.upload_prefix_proof().expect("direct bridge diverge proof");
-    assert_eq!((p_div.base_stream_gen, p_div.prefix_len, p_div.suffix_len, p_div.span_count), (0, 0, 0, 0));
+    let p_div1 = rt.upload_prefix_proof().expect("direct bridge diverge proof #1");
+    assert_eq!((p_div1.base_stream_gen, p_div1.prefix_len, p_div1.suffix_len, p_div1.span_count), (0, 0, 0, 0));
+    rt.update(|s, tx| { s.tick += 1; tx.instant(); });
+    let _ = rt.frame(1.0 / 60.0);
+    let p_div2 = rt.upload_prefix_proof().expect("direct bridge diverge proof #2");
+    assert_eq!((p_div2.base_stream_gen, p_div2.prefix_len, p_div2.suffix_len, p_div2.span_count), (0, 0, 0, 0));
+
+    // Even without bridge divergence, `invalidate_upload_prefix()` keeps `submission_tracked` so
+    // two consecutive unsubmitted builds cannot certify against the first intermediate build.
+    let (paint_div, len_div) = (rt.core().paint_count(), rt.instances.len());
+    rt.core_mut().note_upload_prefix_submitted(paint_div, Some(p_div2), len_div);
+    assert!(!rt.core().paint.present.as_deref().unwrap().has_pose_diverged_baseline());
+    rt.core_mut().invalidate_upload_prefix();
+    rt.update(|s, tx| { s.tick += 1; tx.instant(); });
+    let _ = rt.frame(1.0 / 60.0);
+    let p_inv1 = rt.upload_prefix_proof().expect("post-invalidate proof #1");
+    assert_eq!((p_inv1.base_stream_gen, p_inv1.prefix_len, p_inv1.suffix_len, p_inv1.span_count), (0, 0, 0, 0));
+    rt.update(|s, tx| { s.tick += 1; tx.instant(); });
+    let _ = rt.frame(1.0 / 60.0);
+    let p_inv2 = rt.upload_prefix_proof().expect("post-invalidate proof #2");
+    assert_eq!((p_inv2.base_stream_gen, p_inv2.prefix_len, p_inv2.suffix_len, p_inv2.span_count), (0, 0, 0, 0));
 }

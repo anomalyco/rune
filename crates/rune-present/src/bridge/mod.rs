@@ -528,7 +528,11 @@ impl PresentBridge {
     #[cold]
     #[inline(never)]
     pub(super) fn has_upload_prefix_blocker_cold(&self) -> bool {
-        if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
+        if self.manual_active
+            || self.open_capture.is_some()
+            || self.needs_snapshot
+            || self.pose_baseline_diverged
+        {
             return true;
         }
         if self.contents.is_empty() {
@@ -537,7 +541,6 @@ impl PresentBridge {
         !self.has_base_stream
             || self.last_composited_frame_id.is_none()
             || self.has_uncomposited_frame()
-            || self.pose_baseline_diverged
     }
 
     #[cold]
@@ -704,7 +707,6 @@ impl PresentBridge {
         self.drained_z_slots.clear();
         self.chrome_paint_spans.clear();
         self.chrome_pose_dirty = false;
-        self.pose_baseline_diverged = false;
         self.last_applied_chrome = None;
         self.built_this_frame = false;
         self.reset_pose_to_full_quiet();
@@ -762,7 +764,6 @@ impl PresentBridge {
         self.drained_z_slots.clear();
         self.chrome_paint_spans.clear();
         self.chrome_pose_dirty = false;
-        self.pose_baseline_diverged = false;
         self.last_applied_chrome = None;
         self.retry_fallback_build = false;
     }
@@ -792,7 +793,6 @@ impl PresentBridge {
         self.last_composited_frame_id = None;
         self.lazy_pose_arm = pose::LazyPoseArmRequest::Idle;
         self.chrome_pose_dirty = false;
-        self.pose_baseline_diverged = false;
         self.last_applied_chrome = None;
         self.reset_pose_to_full_quiet();
     }
