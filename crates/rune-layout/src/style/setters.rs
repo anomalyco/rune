@@ -341,14 +341,16 @@ impl LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_justify_content(&mut self, v: JustifyContent) {
         self.justify_content_u8 =
-            (self.justify_content_u8 & JUSTIFY_WHOLE_ROWS) | pack_align_content(v);
+            (self.justify_content_u8 & JUSTIFY_ROW_FLAGS) | pack_align_content(v);
     }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_align_content(&mut self, v: AlignContent) {
         self.align_content_u8 = pack_align_content(v);
     }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    pub fn set_whole_rows(&mut self) { self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS; }
+    pub fn set_whole_rows(&mut self) { self.justify_content_u8 = (self.justify_content_u8 & !JUSTIFY_NO_WHOLE_ROWS) | JUSTIFY_WHOLE_ROWS; }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn set_no_whole_rows(&mut self) { self.justify_content_u8 = (self.justify_content_u8 & !JUSTIFY_WHOLE_ROWS) | JUSTIFY_NO_WHOLE_ROWS; }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_justify_items(&mut self, j: JustifyItems) {

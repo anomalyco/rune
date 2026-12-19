@@ -38,6 +38,12 @@ impl El {
         self.style.set_whole_rows();
         self
     }
+    /// Opts this growth column out of inheriting an ancestor's [`Self::whole_rows`] rounding.
+    #[doc(hidden)]
+    pub fn exact_rows(mut self) -> Self {
+        self.style.set_no_whole_rows();
+        self
+    }
     /// A growth-stack row that is streaming: slows near its target and reveals through the
     /// feathered edge.
     pub fn streaming(mut self, on: bool) -> Self {

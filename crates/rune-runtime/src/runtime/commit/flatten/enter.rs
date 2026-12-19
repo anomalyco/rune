@@ -289,6 +289,7 @@ pub(super) fn enter_node_prefix(
     let inherited_whole_rows = el_ref.cold.above.is_none()
         && portal_meta.is_none()
         && el_ref.cold.scroll.is_none()
+        && !el_ref.style.no_whole_rows()
         && parent.is_some_and(|p| t.nodes[p].in_whole_rows());
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
     let pin = crate::el::Pin::of(el_ref);

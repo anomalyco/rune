@@ -266,29 +266,25 @@ impl LayoutStyle {
     pub fn from_style_preserving_display(&self, s: Style) -> Self {
         mark_style_modes(&s);
         let mut out = Self::from_style_unhooked(s);
-        if self.whole_rows() {
-            out.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
+        out.justify_content_u8 |= self.justify_content_u8 & JUSTIFY_ROW_FLAGS;
         out
     }
 
     #[inline(always)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
-        let whole = self.whole_rows();
+        let row_flags = self.justify_content_u8 & JUSTIFY_ROW_FLAGS;
         let mut s = self.to_style();
         let prev_disp = s.display;
         let prev_has_grid = style_has_grid_tracks(&s);
         f(&mut s);
         mark_style_mode_delta(prev_disp, prev_has_grid, &s);
         *self = Self::from_style_unhooked(s);
-        if whole {
-            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
+        self.justify_content_u8 |= row_flags;
     }
 
     #[inline(always)]
     pub fn modify_cold_preserve_display(&mut self, f: impl FnOnce(&mut Style)) {
-        let whole = self.whole_rows();
+        let row_flags = self.justify_content_u8 & JUSTIFY_ROW_FLAGS;
         let prev_disp_bits = self.mode_flags & MODE_DISPLAY_MASK;
         let mut s = self.to_style();
         let prev_disp = s.display;
@@ -300,9 +296,7 @@ impl LayoutStyle {
         if next_disp == prev_disp && prev_disp == Display::None {
             self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | prev_disp_bits;
         }
-        if whole {
-            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
+        self.justify_content_u8 |= row_flags;
     }
 
     pub fn to_style(&self) -> Style {

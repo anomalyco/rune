@@ -456,6 +456,8 @@ impl LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn whole_rows(&self) -> bool { (self.justify_content_u8 & JUSTIFY_WHOLE_ROWS) != 0 }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub const fn no_whole_rows(&self) -> bool { (self.justify_content_u8 & JUSTIFY_NO_WHOLE_ROWS) != 0 }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn whole_rows_column(&self) -> bool {
         self.whole_rows()
             && matches!(self.display(), Display::Flex)

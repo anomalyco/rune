@@ -114,6 +114,7 @@ impl Measurement<'_> {
             });
         let inherited_whole_rows = scroll.in_whole_rows
             && el.cold.growth.is_some()
+            && !el.style.no_whole_rows()
             && el.cold.above.is_none()
             && el.cold.scroll.is_none()
             && el.style.display() == Display::Flex

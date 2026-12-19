@@ -37,6 +37,8 @@ pub(super) const MODE_GAP_W_PCT: u8 = 1 << 5;
 pub(super) const MODE_GAP_H_PCT: u8 = 1 << 6;
 pub(super) const MODE_BASIS_ZERO: u8 = 1 << 7;
 pub(super) const JUSTIFY_WHOLE_ROWS: u8 = 1 << 7;
+pub(super) const JUSTIFY_NO_WHOLE_ROWS: u8 = 1 << 6;
+pub(super) const JUSTIFY_ROW_FLAGS: u8 = JUSTIFY_WHOLE_ROWS | JUSTIFY_NO_WHOLE_ROWS;
 
 /// Default `len_tags`: `size`, `min_size`, `max_size` = `Auto` (`0b10`), `padding` = `Length` (`0`).
 pub(super) const BASE_LEN_TAGS: u16 = 0b0000_1010_1010_1010;
