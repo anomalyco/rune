@@ -295,22 +295,25 @@ impl Renderer<'_> {
                         let card = match self.settled_code_card_digest(code, source, code_map, wrapped) {
                             Some(digest) => rune::memo::cached(digest, || {
                                 memo::note_block_build();
-                                self.code(code, source, code_map, wrapped).key("card")
+                                self.code_card(code, source, code_map, wrapped).key("card")
                             }),
-                            None => self.code(code, source, code_map, wrapped).key("card"),
+                            None => self.code_card(code, source, code_map, wrapped).key("card"),
                         };
-                        f(card, &CodeFrame {
-                            index: n,
-                            source: code,
-                            language: source.and_then(|s| s.lang.as_deref()),
-                            open: source.is_some_and(|s| s.open),
-                            wrapped,
-                            digest: pre.map(|p| p.digest),
-                            font: self.s.code_block,
-                            text_width: eff_w,
-                            inset: self.flow.get().inset,
-                            pad_x: self.s.code_block_pad[0],
-                        })
+                        super::code::wrap_code_lang(
+                            f(card, &CodeFrame {
+                                index: n,
+                                source: code,
+                                language: source.and_then(|s| s.lang.as_deref()),
+                                open: source.is_some_and(|s| s.open),
+                                wrapped,
+                                digest: pre.map(|p| p.digest),
+                                font: self.s.code_block,
+                                text_width: eff_w,
+                                inset: self.flow.get().inset,
+                                pad_x: self.s.code_block_pad[0],
+                            }),
+                            source,
+                        )
                     }
                     None if self.code_frame.as_ref().is_some_and(|w| w.wrap.is_some()) => match self.settled_code_card_digest(code, source, code_map, wrapped) {
                         Some(digest) => rune::memo::cached(digest, || {

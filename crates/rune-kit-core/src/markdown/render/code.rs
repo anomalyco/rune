@@ -125,6 +125,15 @@ fn tabbed(
     )
 }
 
+/// Wraps `card` in a named `role="group"` container when `source` names a non-empty trimmed
+/// language tag, since WAI-ARIA 1.2 prohibits naming `role="code"` directly.
+pub(super) fn wrap_code_lang(card: El, source: Option<&Source>) -> El {
+    match source.and_then(|src| src.lang.as_deref()).map(str::trim).filter(|l| !l.is_empty()) {
+        Some(lang) => col().role("group").label(lang).w_full().child(card),
+        None => card,
+    }
+}
+
 impl Renderer<'_> {
     pub(in crate::markdown) fn wrap_code_default(&self) -> bool {
         self.code_frame.as_ref().is_some_and(|w| w.wrap_default)
@@ -138,6 +147,10 @@ impl Renderer<'_> {
     }
 
     pub(in crate::markdown) fn code(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool) -> El {
+        wrap_code_lang(self.code_card(code, source, map, wrapped), source)
+    }
+
+    pub(super) fn code_card(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool) -> El {
         let s = &self.s;
         let highlights = self.text_highlights_for(code, map);
         let shell = s.shell.filter(|_| source.and_then(|src| src.lang.as_deref()).is_some_and(|l| SHELLS.iter().any(|sh| l.eq_ignore_ascii_case(sh))));
@@ -187,11 +200,6 @@ impl Renderer<'_> {
         // `.highlights`' `border: 0.5px` takes its device pixel each side, inside which the padding sits.
         // Code reads left to right in any document, as `markdown.css` isolates it.
         let frame = col().role("code").dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).clip_rounded(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
-        let frame = if let Some(lang) = source.and_then(|src| src.lang.as_deref()).map(str::trim).filter(|l| !l.is_empty()) {
-            frame.label(lang)
-        } else {
-            frame
-        };
         let frame = if self.has_streaming_motion() { frame.growth_card(0.0, 36.0) } else { frame };
         if self.scroll_wide {
             // Keep `frame -> scroll -> pad -> body` (or `frame -> scroll-scroll-area -> scroll ->
