@@ -96,6 +96,11 @@ impl OverlayCore {
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
             ))]
             wayland_globals: None,
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            layer_drop_sync: None,
             mods: Default::default(),
             control_click: false,
             ime: Default::default(),

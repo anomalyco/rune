@@ -267,12 +267,8 @@ mod native {
             let needs_promote = commit.needs_promote;
             let needs_reconcile = !outcome.committed_deferred_ids.is_empty();
             if !shutting_down.load(Ordering::Acquire) {
-                self.publish(
-                    needs_promote,
-                    commit.diff.into_specs(),
-                    needs_reconcile,
-                    shutting_down,
-                );
+                let specs = commit.diff.into_specs();
+                self.publish(needs_promote, specs, needs_reconcile, shutting_down);
             }
         }
     }

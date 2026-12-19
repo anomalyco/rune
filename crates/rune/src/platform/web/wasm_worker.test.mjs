@@ -601,3 +601,156 @@ test('fetchWasmModule enforces HTML rejection, byte caps, \\0asm magic, and abor
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(fired, false);
 });
+
+test('fetchWasmModule forwards bounded short and bad-magic payloads only when pinned', async () => {
+    const validWasm = buildEchoXorWasm();
+    const streamResp = (bytes) => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: new ReadableStream({
+            start(ctrl) {
+                if (bytes.byteLength > 0) ctrl.enqueue(bytes);
+                ctrl.close();
+            },
+        }),
+    });
+    const blobResp = (bytes) => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: null,
+        async blob() {
+            return {
+                size: bytes.byteLength,
+                async arrayBuffer() { return bytes.slice().buffer; },
+            };
+        },
+    });
+    const arrayBufferResp = (bytes) => ({
+        ok: true,
+        headers: new Headers({
+            'content-type': 'application/wasm',
+            'content-length': String(bytes.byteLength),
+        }),
+        body: null,
+        async arrayBuffer() { return bytes.slice().buffer; },
+    });
+    const runFetch = async (makeResp, maxBytes, pinned) => {
+        let got = undefined;
+        let error = null;
+        await withGlobals({ fetch: async (url, init) => makeResp(url, init) }, async () => {
+            const h = pinned === undefined
+                ? fetchWasmModule('mod.wasm', maxBytes, 5000, (b) => { got = b; })
+                : fetchWasmModule('mod.wasm', maxBytes, 5000, (b) => { got = b; }, pinned);
+            await h.promise;
+            error = h.error;
+        });
+        return { got, error };
+    };
+
+    const shortPayloads = [new Uint8Array(0), new Uint8Array([0x00, 0x61, 0x73, 0x6d])];
+    const badMagicPayloads = [
+        new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+        new TextEncoder().encode('<!doctype html>'),
+    ];
+    for (const payload of [...shortPayloads, ...badMagicPayloads]) {
+        for (const make of [streamResp, blobResp, arrayBufferResp]) {
+            const unpinned = await runFetch(() => make(payload), 64, false);
+            assert.equal(unpinned.got, null);
+            const defaulted = await runFetch(() => make(payload), 64, undefined);
+            assert.equal(defaulted.got, null);
+            const pinned = await runFetch(() => make(payload), 64, true);
+            assert.ok(pinned.got instanceof Uint8Array);
+            assert.deepEqual([...pinned.got], [...payload]);
+            assert.equal(pinned.error, null);
+        }
+    }
+
+    // Valid wasm succeeds, while HTML-MIME and non-OK responses still return null when pinned.
+    const ok = await runFetch(() => streamResp(validWasm), 4096, true);
+    assert.ok(ok.got instanceof Uint8Array);
+    assert.deepEqual([...ok.got], [...validWasm]);
+    const htmlMime = await runFetch(() => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+        body: null,
+        async arrayBuffer() { return validWasm.slice().buffer; },
+    }), 4096, true);
+    assert.equal(htmlMime.got, null);
+    const notFound = await runFetch(() => ({
+        ok: false,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: null,
+    }), 4096, true);
+    assert.equal(notFound.got, null);
+
+    // Oversized (> maxBytes) responses still abort without buffering when pinned.
+    let headerRead = false;
+    let headerAborted = false;
+    const overHeader = await runFetch((_url, init) => {
+        init.signal.addEventListener('abort', () => { headerAborted = true; });
+        return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/wasm', 'content-length': '99999999' }),
+            body: {
+                cancel() { return Promise.resolve(); },
+                getReader() { headerRead = true; throw new Error('must not read body'); },
+            },
+        };
+    }, 16, true);
+    assert.equal(overHeader.got, null);
+    assert.equal(headerRead, false);
+    assert.equal(headerAborted, true);
+    assert.match(overHeader.error?.message ?? '', /exceeds max_wasm_bytes/);
+
+    let streamCancelled = false;
+    const overStream = await runFetch(() => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: {
+            getReader() {
+                let sent = 0;
+                return {
+                    async read() {
+                        sent += 1;
+                        return sent <= 3
+                            ? { done: false, value: new Uint8Array(10) }
+                            : { done: true, value: undefined };
+                    },
+                    async cancel() { streamCancelled = true; },
+                    releaseLock() {},
+                };
+            },
+        },
+    }), 16, true);
+    assert.equal(overStream.got, null);
+    assert.equal(streamCancelled, true);
+    assert.match(overStream.error?.message ?? '', /exceeds max_wasm_bytes/);
+
+    let blobRead = false;
+    const overBlob = await runFetch(() => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm' }),
+        body: null,
+        async blob() {
+            return {
+                size: 32,
+                async arrayBuffer() {
+                    blobRead = true;
+                    throw new Error('must not buffer oversized blob');
+                },
+            };
+        },
+    }), 16, true);
+    assert.equal(overBlob.got, null);
+    assert.equal(blobRead, false);
+    assert.match(overBlob.error?.message ?? '', /exceeds max_wasm_bytes/);
+
+    const lyingShort = await runFetch(() => ({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/wasm', 'content-length': '4' }),
+        body: null,
+        async arrayBuffer() { return new Uint8Array(32).buffer; },
+    }), 16, true);
+    assert.equal(lyingShort.got, null);
+    assert.match(lyingShort.error?.message ?? '', /exceeds max_wasm_bytes/);
+});

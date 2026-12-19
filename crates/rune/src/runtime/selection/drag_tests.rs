@@ -807,3 +807,136 @@ fn accepts_text_drop_false_rejects_drops_and_pairs_with_drag_selection_false_to_
     assert_eq!(rt.state.src.text, "hello world");
     assert_eq!(rt.state.field.text, "ok target");
 }
+
+#[test]
+fn text_drag_and_drop_switch_disables_builtin_drag_and_propagates_from_app_and_window_options() {
+    use std::sync::Arc;
+    use crate::app::shared_runtime::SharedWindowDefaults;
+    use crate::app::shared_runtime::window_parts::shared_window_parts;
+    use crate::{App, AppSpec, DragItem, SharedWindowSpec, WindowOptions, el};
+
+    fn unit_view(_: &(), _: &mut Cx<()>) -> El { el() }
+
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<WindowOptions>() <= 64);
+
+    let default_opts = WindowOptions::default();
+    assert!(default_opts.extra.is_none());
+    assert_eq!(default_opts.text_drag_and_drop_override(), None);
+
+    let mut opts = WindowOptions::default().text_drag_and_drop(false);
+    assert_eq!(opts.text_drag_and_drop_override(), Some(false));
+    let (mut mac, mut win, mut linux, mut edges, mut tr) = Default::default();
+    opts.apply_pending_extra(&mut mac, &mut win, &mut linux, &mut edges, &mut tr);
+    assert_eq!(opts.text_drag_and_drop_override(), Some(false));
+
+    let make_spec = || AppSpec::new("DnD", (120.0, 80.0), || (), unit_view);
+    assert!(App::new(make_spec()).into_parts(None).3.text_drag_and_drop);
+
+    let app_off = App::new(make_spec()).text_drag_and_drop(false);
+    assert!(!SharedWindowDefaults::from_app(&app_off).text_drag_and_drop);
+    assert!(!app_off.into_parts(None).3.text_drag_and_drop);
+
+    // WindowOptions overrides App in either builder order without altering SharedWindowDefaults.
+    let app_off_win_on = App::new(make_spec())
+        .text_drag_and_drop(false)
+        .window_options(WindowOptions::default().text_drag_and_drop(true));
+    let shared_defaults = SharedWindowDefaults::from_app(&app_off_win_on);
+    assert!(!shared_defaults.text_drag_and_drop);
+    assert!(app_off_win_on.into_parts(None).3.text_drag_and_drop);
+
+    let win_first = App::new(make_spec())
+        .window_options(WindowOptions::default().text_drag_and_drop(false))
+        .text_drag_and_drop(true);
+    assert!(!win_first.into_parts(None).3.text_drag_and_drop);
+
+    // Shared secondary windows inherit App::text_drag_and_drop unless overridden.
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let inherited = SharedWindowSpec::new("s1", "S1", (100.0, 80.0), unit_view);
+    let (inherited_core, _) = shared_window_parts(
+        &inherited, &shared_defaults, None, (100.0, 80.0), Env::default(), Arc::clone(&wake), None, false,
+    );
+    assert!(!inherited_core.text_drag_and_drop());
+
+    let overridden = SharedWindowSpec::new("s2", "S2", (100.0, 80.0), unit_view)
+        .options(WindowOptions::default().text_drag_and_drop(true));
+    let (overridden_core, _) = shared_window_parts(
+        &overridden, &shared_defaults, None, (100.0, 80.0), Env::default(), wake, None, false,
+    );
+    assert!(overridden_core.text_drag_and_drop());
+
+    // Runtime-level switch suppresses built-in text DnD while preserving explicit handlers.
+    struct S {
+        field: TextEdit,
+        explicit_files: bool,
+        explicit_text: bool,
+        explicit_drag: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().w_full().h_full().child(
+            text_input(&s.field, style())
+                .single_line()
+                .key("field")
+                .size(200.0, 24.0)
+                .on_edit(|a: &mut S| &mut a.field),
+        );
+        if s.explicit_files {
+            root = root.child(el().size(40.0, 40.0).on_drop_files(|_: &mut S, _, _| {}));
+        }
+        if s.explicit_text {
+            root = root.child(el().size(40.0, 40.0).on_drop_text(|_: &mut S, _, _| {}));
+        }
+        if s.explicit_drag {
+            root = root.child(
+                el().size(40.0, 40.0).drag_out(|_: &S| Some(DragItem::new().text("x"))),
+            );
+        }
+        root
+    }
+    let mut rt = Runtime::new(
+        S { field: TextEdit::new("hello"), explicit_files: false, explicit_text: false, explicit_drag: false },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.set_os_drag(true);
+    rt.frame(0.0);
+    assert!(rt.text_drag_and_drop());
+    assert_eq!(rt.core().drop_target_kinds(), (false, true));
+    assert!(rt.core().has_drag_out());
+
+    rt.set_text_drag_and_drop(false);
+    assert!(!rt.text_drag_and_drop());
+    assert_eq!(rt.core().drop_target_kinds(), (false, false));
+    assert!(!rt.core().has_drop_targets());
+    assert!(!rt.core().has_drag_out());
+    let dst = byte_edge(&rt, "field", 0);
+    rt.drop_text("blocked", Some(dst));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.field.text, "hello");
+
+    rt.update(|s, _| {
+        s.field.focused = true;
+        s.field.set_selection(0, 3);
+    });
+    rt.frame(1.0 / 60.0);
+    let src_pt = point_at(&rt, "field", 1, 0.5);
+    let end_pt = byte_edge(&rt, "field", 5);
+    rt.pointer_down(src_pt.0, src_pt.1);
+    rt.pointer_move(end_pt.0, end_pt.1);
+    assert!(rt.core().text_drag_drop_caret().is_none());
+    rt.pointer_up(end_pt.0, end_pt.1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.field.text, "hello");
+
+    rt.update(|s, _| { s.explicit_files = true; s.explicit_drag = true; });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().drop_target_kinds(), (true, false));
+    assert!(rt.core().has_drop_targets());
+    assert!(rt.core().has_drag_out());
+
+    rt.update(|s, _| s.explicit_text = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().drop_target_kinds(), (true, true));
+}

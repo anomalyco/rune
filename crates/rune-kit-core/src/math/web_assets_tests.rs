@@ -420,3 +420,47 @@ fn stamped_math_urls_apply_while_unloaded_and_explicit_set_base_url_always_wins(
     assert_eq!(*same_effective.state(MathAsset::Wasm), AssetState::Loading { attempt: a_wasm });
     assert_eq!(*same_effective.state(MathAsset::Fonts), AssetState::Loading { attempt: a_fonts });
 }
+
+#[test]
+fn sha256_hex_matches_known_vectors_and_rejects_tampering() {
+    let empty_hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let abc_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(matches_sha256_hex(b"", empty_hex));
+    assert!(matches_sha256_hex(b"abc", abc_hex));
+    assert!(!matches_sha256_hex(b"abb", abc_hex));
+    assert!(!matches_sha256_hex(b"abcd", abc_hex));
+    assert!(!matches_sha256_hex(b"abc", &abc_hex[..63]));
+    assert!(!matches_sha256_hex(b"abc", empty_hex));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn verify_asset_sha256_accepts_committed_assets_and_rejects_tampering() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wasm = std::fs::read(root.join("assets/math/ratex-math.wasm.deflate")).expect("read math wasm");
+    let fonts = std::fs::read(root.join("assets/math/katex-fonts.pack.deflate")).expect("read katex fonts");
+
+    assert!(verify_asset_sha256(MathAsset::Wasm, &wasm));
+    assert!(verify_asset_sha256(MathAsset::Fonts, &fonts));
+    assert!(!verify_asset_sha256(MathAsset::Wasm, &fonts));
+    assert!(!verify_asset_sha256(MathAsset::Fonts, &wasm));
+    assert!(!verify_asset_sha256(MathAsset::Wasm, &[]));
+    assert!(!verify_asset_sha256(MathAsset::Fonts, &[]));
+
+    for (asset, bytes) in [(MathAsset::Wasm, &wasm), (MathAsset::Fonts, &fonts)] {
+        let mut flip_first = bytes.clone();
+        flip_first[0] ^= 0x01;
+        assert!(!verify_asset_sha256(asset, &flip_first));
+
+        let mut flip_last = bytes.clone();
+        let last = flip_last.len() - 1;
+        flip_last[last] ^= 0x01;
+        assert!(!verify_asset_sha256(asset, &flip_last));
+
+        assert!(!verify_asset_sha256(asset, &bytes[..last]));
+
+        let mut extended = bytes.clone();
+        extended.push(0x00);
+        assert!(!verify_asset_sha256(asset, &extended));
+    }
+}

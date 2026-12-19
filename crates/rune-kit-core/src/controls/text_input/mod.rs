@@ -402,6 +402,12 @@ macro_rules! rich_forwarders {
             /// leaving pointer clicks to place the caret where clicked
             /// ([`El::select_all_on_focus`](rune::El::select_all_on_focus)). Off by default (`false`).
             [vis] select_all_on_focus(on: bool);
+            /// Whether dragging inside a non-empty selection starts a built-in text drag
+            /// ([`El::drag_selection`](rune::El::drag_selection)). On by default (`true`).
+            [vis] drag_selection(on: bool);
+            /// Whether dropping plain text inserts it into this field
+            /// ([`El::accepts_text_drop`](rune::El::accepts_text_drop)). On by default (`true`).
+            [vis] accepts_text_drop(on: bool);
         }
     };
 }

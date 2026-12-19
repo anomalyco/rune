@@ -266,18 +266,56 @@ impl OfferSet {
     windows: FxHashMap<SurfaceId, WindowEntry>,
 }
 
+/// Which incoming drag-and-drop payload classes a registered Wayland surface can receive.
+///
+/// On `wl_data_device.enter`, unmatching offers are left untouched (routed as
+/// [`super::machine::Event::EnterForeign`]) when a window is only registered for drag-out,
+/// plain-text drops, or file drops, or is in its teardown grace period, so a sibling
+/// `wl_data_device` on the same seat is not disrupted by eager `accept` / `set_actions` calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct DropInterest {
+    #[doc(hidden)] pub files: bool,
+    #[doc(hidden)] pub text: bool,
+}
+
+impl DropInterest {
+    #[doc(hidden)] pub const NONE: Self = Self { files: false, text: false };
+    #[doc(hidden)] pub const ALL: Self = Self { files: true, text: true };
+
+    /// Whether `offer` carries a payload class this surface should inspect.
+    #[doc(hidden)] pub fn accepts_offer(self, offer: &OfferInfo) -> bool {
+        match (self.files, self.text) {
+            (true, true) => true,
+            (true, false) => offer.has_uri_list,
+            (false, true) => offer.text_mime.is_some(),
+            (false, false) => false,
+        }
+    }
+}
+
 #[doc(hidden)] pub struct WindowEntry {
     token: WindowToken,
+    interest: DropInterest,
     steps: Vec<FileStep>,
 }
 
 impl WindowMap {
-    /// Registers `surface` and returns its unique token. Replaces any stale entry for the same
-    /// surface ID.
+    /// Registers `surface` with [`DropInterest::ALL`] and returns its unique token. Replaces any
+    /// stale entry for the same surface ID.
     #[doc(hidden)] pub fn register(&mut self, surface: SurfaceId) -> WindowToken {
+        self.register_with_interest(surface, DropInterest::ALL)
+    }
+
+    /// Registers `surface` with the given initial [`DropInterest`] and returns its unique token.
+    /// Replaces any stale entry for the same surface ID.
+    #[doc(hidden)] pub fn register_with_interest(
+        &mut self,
+        surface: SurfaceId,
+        interest: DropInterest,
+    ) -> WindowToken {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let token = self.next_token;
-        self.windows.insert(surface, WindowEntry { token, steps: Vec::new() });
+        self.windows.insert(surface, WindowEntry { token, interest, steps: Vec::new() });
         token
     }
 
@@ -296,6 +334,18 @@ impl WindowMap {
     /// Returns the active token for `surface`, if registered.
     #[doc(hidden)] pub fn token(&self, surface: SurfaceId) -> Option<WindowToken> {
         self.windows.get(&surface).map(|w| w.token)
+    }
+
+    /// Returns the active token and [`DropInterest`] for `surface`, if registered.
+    #[doc(hidden)] pub fn entry_info(&self, surface: SurfaceId) -> Option<(WindowToken, DropInterest)> {
+        self.windows.get(&surface).map(|w| (w.token, w.interest))
+    }
+
+    /// Updates which incoming payload classes `surface` inspects.
+    #[doc(hidden)] pub fn set_interest(&mut self, surface: SurfaceId, interest: DropInterest) {
+        if let Some(entry) = self.windows.get_mut(&surface) {
+            entry.interest = interest;
+        }
     }
 
     /// Appends `step` to `surface` if its token still matches, coalescing consecutive

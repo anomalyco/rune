@@ -199,6 +199,8 @@ impl Player {
             waker: WakerSlot::default(),
             notified: AtomicU64::new(0),
             native: Mutex::new(backend::Native::default()),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            text_tracks: super::text_track::TextTrackSlot::default(),
             backend: &BACKEND,
         });
         super::register_enable_hook();
@@ -528,143 +530,6 @@ impl Player {
         backend::js_element(&self.shared)
     }
 
-    /// Registers a WebVTT subtitle track by `url`, BCP 47 `language` tag (for example `"en"`),
-    /// and optional display `label`, returning its stable track ID.
-    ///
-    /// On web (`wasm32`, with `web-video`), tracks attach as `<track kind="subtitles">` children
-    /// of the underlying media element (immediately if it exists, or once it is created) with the
-    /// selected track in `"hidden"` mode (switching to `"showing"` during Picture-in-Picture if
-    /// opted in via [`set_pip_native_captions`](Self::set_pip_native_captions)) so the browser
-    /// fetches and parses cues while the app draws them in Rune via
-    /// [`active_text_cues`](Self::active_text_cues) or
-    /// [`active_text_cue`](Self::active_text_cue). When the track list is empty, the newly added
-    /// track is selected automatically; adding more tracks keeps the current selection (including
-    /// an explicit [`select_text_track(None)`](Self::select_text_track) disable).
-    ///
-    /// Returns `None` for empty or `file://` URLs, failed clips, or platforms without WebVTT
-    /// text-track support.
-    ///
-    /// ```no_run
-    /// let clip = rune_media_av::Player::url("https://example.com/movie.mp4");
-    /// if let Some(en) = clip.add_text_track("https://example.com/en.vtt", "en", Some("English")) {
-    ///     clip.replace_text_track(en, "https://example.com/fr.vtt", "fr", Some("French"));
-    /// }
-    /// ```
-    pub fn add_text_track(&self, url: &str, language: &str, label: Option<&str>) -> Option<u64> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::add_text_track(&self.shared, url, language, label)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            let _ = (url, language, label);
-            None
-        }
-    }
-
-    /// Replaces the WebVTT track identified by `id` in place with a new `url`, `language`, and
-    /// optional `label`, keeping `id` and whether the track is currently active.
-    ///
-    /// Calling this with the same normalized `(url, language, label)` is a no-op and returns
-    /// `true` without reloading the track. If the replaced track was active and changed, stale
-    /// cues clear immediately until the new WebVTT resource emits cues.
-    ///
-    /// Returns `false` if `id` is unknown, `url` is invalid, the clip has failed, or the platform
-    /// does not support WebVTT text tracks.
-    pub fn replace_text_track(&self, id: u64, url: &str, language: &str, label: Option<&str>) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::replace_text_track(&self.shared, id, url, language, label)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            let _ = (id, url, language, label);
-            false
-        }
-    }
-
-    /// Removes the WebVTT track identified by `id`. If it was active, clears the active track and
-    /// any active cues and wakes windows drawing this clip.
-    ///
-    /// Returns `false` if `id` is unknown or unsupported on this platform.
-    pub fn remove_text_track(&self, id: u64) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::remove_text_track(&self.shared, id)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            let _ = id;
-            false
-        }
-    }
-
-    /// Removes all registered WebVTT text tracks, clearing the active selection and cues.
-    /// No-op on platforms without WebVTT text-track support.
-    pub fn clear_text_tracks(&self) {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        backend::clear_text_tracks(&self.shared);
-    }
-
-    /// Selects the active WebVTT track by `id` (`Some(id)`), or disables all tracks (`None`).
-    ///
-    /// Returns `true` on web when `id` is `None` or matches a registered track; `false` when `id`
-    /// is unknown or on platforms without WebVTT text-track support.
-    pub fn select_text_track(&self, id: Option<u64>) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::select_text_track(&self.shared, id)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            let _ = id;
-            false
-        }
-    }
-
-    /// Returns the ID of the currently selected WebVTT text track, or `None` when disabled or
-    /// unsupported.
-    pub fn active_text_track(&self) -> Option<u64> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::active_text_track(&self.shared)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            None
-        }
-    }
-
-    /// Returns the non-empty cue texts currently active on the selected WebVTT track, in DOM
-    /// order, for rendering subtitles inside Rune over the video surface.
-    ///
-    /// Views drawing this player automatically wake and re-run when browser `cuechange` updates
-    /// the active cue list. Returns an empty `Vec` when no track is active, between cues, or on
-    /// platforms without WebVTT text-track support.
-    pub fn active_text_cues(&self) -> Vec<String> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::active_text_cues(&self.shared)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            Vec::new()
-        }
-    }
-
-    /// Convenience wrapper over [`active_text_cues`](Self::active_text_cues) that joins all
-    /// simultaneous active cues with `"\n"`, returning `None` when no cue is active.
-    pub fn active_text_cue(&self) -> Option<String> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::active_text_cue(&self.shared)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            None
-        }
-    }
-
     /// Whether this video clip can enter Picture-in-Picture on the current platform.
     ///
     /// - **macOS:** `true` when `AVPictureInPictureController.isPictureInPictureSupported` is
@@ -806,6 +671,10 @@ impl Player {
             self.shared.settle(false);
         }
         backend::apply(&self.shared);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if self.shared.sync_text_tracks() {
+            self.shared.settle(false);
+        }
         self.shared.wake_windows();
     }
 }

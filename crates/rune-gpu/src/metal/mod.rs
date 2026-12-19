@@ -62,13 +62,20 @@ pub(super) fn error_code_and_message(err: Option<Retained<AnyObject>>) -> (isize
     }
 }
 
+fn os_version() -> (isize, isize, isize) {
+    static VER: std::sync::OnceLock<(isize, isize, isize)> = std::sync::OnceLock::new();
+    *VER.get_or_init(|| {
+        let v = NSProcessInfo::process_info().operating_system_version();
+        (v.majorVersion, v.minorVersion, v.patchVersion)
+    })
+}
+
 pub(super) fn os_at_least(
     macos: (isize, isize, isize),
     ios: (isize, isize, isize),
     tvos: (isize, isize, isize),
     visionos: (isize, isize, isize),
 ) -> bool {
-    static VER: std::sync::OnceLock<(isize, isize, isize)> = std::sync::OnceLock::new();
     let min = if cfg!(target_os = "macos") {
         macos
     } else if cfg!(target_os = "ios") {
@@ -80,11 +87,7 @@ pub(super) fn os_at_least(
     } else {
         return false;
     };
-    let cur = *VER.get_or_init(|| {
-        let v = NSProcessInfo::process_info().operating_system_version();
-        (v.majorVersion, v.minorVersion, v.patchVersion)
-    });
-    cur >= min
+    os_version() >= min
 }
 
 #[allow(unsafe_code)]
@@ -172,17 +175,44 @@ fn devices() -> Vec<Obj<MTLDevice>> {
     out
 }
 
+fn prefers_cpu_for_device(device: &MTLDevice) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let major = u32::try_from(os_version().0).unwrap_or(0);
+    if major < crate::present_policy::MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR {
+        return false;
+    }
+    let is_apple_silicon = device.supports_family(MTLGPUFamily::Apple1);
+    if is_apple_silicon {
+        return false;
+    }
+    let name = device.name().to_string();
+    let has_metal3 = device.supports_family(MTLGPUFamily::Metal3);
+    crate::present_policy::should_prefer_cpu_for_macos_gpu(major, &name, is_apple_silicon, has_metal3)
+}
+
+fn any_device_matching(mut pred: impl FnMut(&MTLDevice) -> bool) -> bool {
+    let all = devices();
+    if all.is_empty() {
+        rune_objc::metal::create_system_default_device().is_some_and(|d| pred(&d))
+    } else {
+        all.iter().any(|d| pred(d))
+    }
+}
+
 /// Whether at least one Metal device on this host supports `MTLSharedEvent`
 /// (required by Rune's native Metal submission pacing).
 #[doc(hidden)]
 pub fn has_shared_event_device() -> bool {
-    let all = devices();
-    if all.is_empty() {
-        rune_objc::metal::create_system_default_device()
-            .is_some_and(|d| d.new_shared_event().is_some())
-    } else {
-        all.iter().any(|d| d.new_shared_event().is_some())
-    }
+    any_device_matching(|d| d.new_shared_event().is_some())
+}
+
+/// Whether at least one Metal device on this host supports `MTLSharedEvent` and is not deferred
+/// to `CpuPainter` under `CpuFirst::Auto` (for example, Intel GPUs on `macOS >= 26`).
+#[doc(hidden)]
+pub fn has_auto_shared_event_device() -> bool {
+    any_device_matching(|d| !prefers_cpu_for_device(d) && d.new_shared_event().is_some())
 }
 
 /// Candidate Metal devices in Rune's evaluation order (`MTLCopyAllDevices`).
@@ -190,12 +220,57 @@ pub fn adapter_infos() -> Vec<crate::AdapterInfo> {
     devices().iter().map(|device| info(device)).collect()
 }
 
+thread_local! {
+    /// Scoped `defer_intel_on_macos_26` policy supplied by callers that already resolved `CpuFirst`
+    /// (such as `prewarm::start_for`, `Host::create_gpu`, and `Host::reattach`).
+    static DEFER_INTEL_ON_MACOS_26: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with an explicit resolved `defer_intel_on_macos_26` policy for native Metal adapter
+/// selection on the current thread, restoring the previous value on return or unwind.
+#[doc(hidden)]
+pub fn with_defer_intel_on_macos_26<R>(defer: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEFER_INTEL_ON_MACOS_26.try_with(|slot| slot.set(self.0)).ok();
+        }
+    }
+    let prev = DEFER_INTEL_ON_MACOS_26.with(|slot| slot.replace(Some(defer)));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn defer_intel_on_macos_26() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    if let Some(defer) = DEFER_INTEL_ON_MACOS_26.try_with(std::cell::Cell::get).ok().flatten() {
+        return defer;
+    }
+    let env_val = rune_core::env::var(crate::present_policy::CPU_FIRST_ENV);
+    crate::present_policy::defer_macos_intel_for(true, env_val.as_deref())
+}
+
 fn preferred(
     devices: Vec<Obj<MTLDevice>>,
     power: crate::types::PowerPreference,
+    defer_intel_on_macos_26: bool,
 ) -> Option<Obj<MTLDevice>> {
+    if devices.len() <= 1 {
+        return devices.into_iter().next();
+    }
     let integrated = power != crate::types::PowerPreference::HighPerformance;
-    let at = devices.iter().position(|d| d.has_unified_memory() == integrated).unwrap_or(0);
+    let candidates: Vec<(bool, bool)> = devices
+        .iter()
+        .map(|d| (d.has_unified_memory(), defer_intel_on_macos_26 && prefers_cpu_for_device(d)))
+        .collect();
+    let at = crate::present_policy::pick_preferred_macos_metal_index(
+        &candidates,
+        integrated,
+        defer_intel_on_macos_26,
+    )?;
     devices.into_iter().nth(at)
 }
 

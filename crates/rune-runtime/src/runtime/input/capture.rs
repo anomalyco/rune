@@ -127,6 +127,8 @@ impl GestureOwners {
     #[doc(hidden)] pub hover_paused: bool,
     /// The host starts OS drags, so `drag_out` elements start one (headless tools act as one).
     #[doc(hidden)] pub os_drag: bool,
+    /// Whether built-in text drag-and-drop for `text_input` fields is enabled (default `true`).
+    #[doc(hidden)] pub text_drag_and_drop: bool,
     /// Distinct bits for currently held named mouse buttons (Primary..Forward), for
     /// `PointerEvent::pressing` and `El::on_any_press` chord suppression.
     buttons_down: u8,
@@ -262,6 +264,7 @@ impl PointerState {
             file_drag: Default::default(),
             app_drag: crate::runtime::app_drag::AppDragState::new(),
             os_drag: true,
+            text_drag_and_drop: true,
             buttons_down: 0,
             drag_out_request: None,
             drag_ends: Default::default(),

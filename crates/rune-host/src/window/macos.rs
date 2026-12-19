@@ -28,6 +28,31 @@ use crate::window::CpuFirst;
     mode.macos_opens_on_cpu_lazy(policy, false, has_metal_device)
 }
 
+/// Whether a resolved macOS `CpuFirst` mode defers Intel GPUs on `macOS >= 26` to `CpuPainter`.
+///
+/// Only `CpuFirst::Auto` applies the fallback: `CpuFirst::Gpu` (`RUNE_CPU_FIRST=gpu` /
+/// `prefer-gpu`) and `CpuFirst::Off` (`RUNE_CPU_FIRST=off` / `0`) stay on Metal, while
+/// `CpuFirst::Only` opens on `CpuPainter` unconditionally without probing Metal.
+#[doc(hidden)] pub const fn defers_intel_on_macos_26(mode: CpuFirst) -> bool {
+    matches!(mode, CpuFirst::Auto)
+}
+
+/// Runs `f` with the resolved macOS 26+ Intel GPU deferral policy for `mode` active during native
+/// Metal adapter selection on the current thread (only `CpuFirst::Auto` defers Intel).
+#[cfg(target_os = "macos")]
+#[doc(hidden)] pub fn with_intel_deferral<R>(mode: CpuFirst, f: impl FnOnce() -> R) -> R {
+    let defer = defers_intel_on_macos_26(mode);
+    #[cfg(feature = "metal-backend")]
+    {
+        crate::gpu::metal::with_defer_intel_on_macos_26(defer, f)
+    }
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        let _ = defer;
+        f()
+    }
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use crate::window::cpu_first::monitor_frame_interval as frame_interval;
 
@@ -122,21 +147,24 @@ mod live {
 
     /// Whether `host` should open its macOS window on `CpuPainter` instead of Metal.
     #[doc(hidden)] pub fn opens_on_cpu(host: &Host) -> bool {
-        host.effective_cpu_first().macos_opens_on_cpu_lazy(
+        let mode = host.effective_cpu_first();
+        mode.macos_opens_on_cpu_lazy(
             crate::gpu::pick::env_policy(),
             host.gpu.is_some() || host.initial_gpu.is_some(),
-            crate::platform::macos::has_metal_device,
+            || crate::platform::macos::has_metal_device_for(mode),
         )
     }
 
     /// Whether `run_configured` should skip `prewarm_gpu()` on macOS for this launch's `CpuFirst`.
     #[doc(hidden)] pub fn skip_prewarm(mode: CpuFirst) -> bool {
-        cfg!(feature = "cpu-boot")
-            && should_skip_prewarm_lazy(
-                mode.effective(),
+        cfg!(feature = "cpu-boot") && {
+            let resolved = mode.effective();
+            should_skip_prewarm_lazy(
+                resolved,
                 crate::gpu::pick::env_policy(),
-                crate::platform::macos::has_metal_device,
+                || crate::platform::macos::has_metal_device_for(resolved),
             )
+        }
     }
 
     impl Host {
