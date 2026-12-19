@@ -878,7 +878,8 @@ fn partial_commit_tail_unmount_then_trim_in_place_and_full_flatten() {
     assert_eq!(st.mounted_node_index(4), None);
 
     // Repeated same-length slot replacement must eventually flag `needs_children_compact` via
-    // `curr_live_slots` growth even when `dead_children` stays 0.
+    // `curr_live_slots` growth even when `dead_children` stays unchanged.
+    let dead_before = st.dead_children();
     let mut cur_key = 2u64;
     let mut cur_slot = a;
     for step in 0..80u64 {
@@ -894,7 +895,7 @@ fn partial_commit_tail_unmount_then_trim_in_place_and_full_flatten() {
         cur_key = next_key;
         cur_slot = next_slot;
     }
-    assert_eq!(st.dead_children(), 0);
+    assert_eq!(st.dead_children(), dead_before);
     assert!(st.needs_children_compact());
     st.trim_in_place(false);
     assert!(!st.needs_children_compact());

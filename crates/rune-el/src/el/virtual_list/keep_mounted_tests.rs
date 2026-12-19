@@ -22,11 +22,11 @@ fn keep_mounted_up_to_zero_preserves_default_overscan_behavior() {
     assert_eq!(v_zero.range, 0..10);
     assert_eq!(v_zero.visible_range(0.0, false), 0..10);
 
-    // Default (2.0, 1.75) overscan on 800 px viewport with 80 px rows mounts 0..30 at offset 0.
+    // Default (0.75, 0.35) overscan on 800 px viewport with 80 px rows mounts 0..18 at offset 0.
     let mut v_def = make_list(200, 0, None);
     assert!(!v_def.keeps_all_mounted());
     v_def.select_with(0.0, false, SelectBudget::None, true);
-    assert_eq!(v_def.range, 0..30);
+    assert_eq!(v_def.range, 0..18);
     assert_eq!(v_def.visible_range(0.0, false), 0..10);
 }
 
@@ -85,8 +85,8 @@ fn keep_mounted_up_to_falls_back_above_cap_and_updates_on_cap_toggle() {
     v_def.select_with(0.0, false, SelectBudget::None, true);
     assert_eq!(
         v_def.range,
-        0..30,
-        "201 > 200 must revert to default 2x overscan"
+        0..18,
+        "201 > 200 must revert to default 0.75x overscan"
     );
 
     // Raising cap from 200 to 201 bumps layout_gen, marks needs_window (even when pinned at tail),

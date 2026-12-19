@@ -725,7 +725,7 @@ fn parked_virtual_window_reuses_on_unrelated_scroll_and_blocks_on_target_or_unsc
     let settle = |rt: &mut Runtime<State>| {
         rt.frame(0.0);
         for _ in 0..80 {
-            if !rt.frame(1.0 / 60.0) {
+            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
                 break;
             }
         }
