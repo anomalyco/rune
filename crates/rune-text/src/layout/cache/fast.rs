@@ -285,8 +285,11 @@ impl ShapeIndex {
     }
 
     #[inline]
-    pub(super) fn has_pending_kept_touch(&self) -> bool {
-        matches!(self.kept_touch, KeptTouchState::Deferred { .. })
+    pub(super) fn pending_kept_touch_gen(&self) -> Option<u32> {
+        match self.kept_touch {
+            KeptTouchState::Deferred { pending_gen, .. } => Some(pending_gen),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -363,6 +366,9 @@ impl<T> super::Cache<T> {
         self.has_probationary = has_prob;
         self.oldest_prob_gen = oldest_prob_gen;
         self.prob_bytes = if has_prob { prob_bytes } else { 0 };
+        if !has_prob {
+            self.reset_prob_ring();
+        }
     }
 
     #[inline]
@@ -413,7 +419,7 @@ impl<T> super::Cache<T> {
     }
 
     #[inline]
-    pub(super) fn note_prob_entry(&mut self, used: u32, cost: u32) {
+    pub(super) fn note_prob_entry(&mut self, key: u64, used: u32, cost: u32) {
         if !self.has_probationary {
             self.has_probationary = true;
             self.oldest_prob_gen = used;
@@ -425,6 +431,7 @@ impl<T> super::Cache<T> {
             }
             self.prob_bytes = self.prob_bytes.saturating_add(cost as u64);
         }
+        self.push_prob_ring(key, used);
     }
 
     #[inline]
@@ -438,7 +445,7 @@ impl<T> super::Cache<T> {
     }
 
     #[inline]
-    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T, u32) -> bool) {
+    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T, u32, bool) -> bool) {
         if self.map.is_empty() {
             return;
         }
@@ -453,7 +460,7 @@ impl<T> super::Cache<T> {
         let mut prob_bytes = 0u64;
         for e in self.map.values_mut() {
             let advance = g.wrapping_sub(e.used);
-            if advance != 0 && advance < (1u32 << 31) && pred(&e.value, e.used) {
+            if advance != 0 && advance < (1u32 << 31) && pred(&e.value, e.used, e.is_promoted()) {
                 e.touch(g);
             }
             if e.used == target_gen {

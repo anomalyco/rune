@@ -11,6 +11,7 @@ use super::evict::{
     evict_stale_to,
 };
 use super::culled::CULLED_SHAPE_ACTIVE_SOFT_BYTES;
+use super::evict::PROB_STALE_BYTES;
 use super::{
     Cache, CachedElision, Entry, PREPARED_MASK,
     SHAPES_RETAIN_DEBT, STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, evict_shared_slru,
@@ -158,18 +159,30 @@ impl TextSystem {
             self.layouts.remove_superseded_culled_shapes(gone);
             self.superseded.clear();
         }
-        if self.shape_index.has_pending_kept_touch()
-            && (self.layouts.has_probationary()
-                || self.paragraphs.has_probationary()
+        if let Some(pending_g) = self.shape_index.pending_kept_touch_gen() {
+            let prob_overflow = (self.layouts.has_probationary()
+                && self.layouts.prob_ring_overflow())
+                || (self.paragraphs.has_probationary() && self.paragraphs.prob_ring_overflow());
+            let over_budget = self
+                .layouts
+                .heap_bytes()
+                .saturating_add(self.paragraphs.heap_bytes())
+                > STALE_BYTES
                 || self
                     .layouts
-                    .heap_bytes()
-                    .saturating_add(self.paragraphs.heap_bytes())
-                    > STALE_BYTES
-                || self.elisions.len() > 0
-                || self.runs.len() > 0)
-        {
-            self.flush_pending_kept_touch();
+                    .prob_bytes()
+                    .saturating_add(self.paragraphs.prob_bytes())
+                    > PROB_STALE_BYTES as u64;
+            if prob_overflow || over_budget || self.elisions.len() > 0 || self.runs.len() > 0 {
+                self.flush_pending_kept_touch();
+            } else {
+                if self.layouts.has_probationary() {
+                    self.layouts.touch_pinned_prob(pending_g);
+                }
+                if self.paragraphs.has_probationary() {
+                    self.paragraphs.touch_pinned_prob(pending_g);
+                }
+            }
         }
         evict_shared_slru(
             &mut self.layouts,
@@ -430,6 +443,18 @@ impl TextSystem {
         if matches!(mode, TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::ColdTrim) {
             self.layouts.clear_l1();
         }
+        if matches!(
+            mode,
+            TrimMode::IdleRest
+                | TrimMode::IdleRestHeldOnly
+                | TrimMode::ColdTrim
+                | TrimMode::LocalMeasurer
+        ) {
+            self.layouts.drop_prob_ring();
+            self.paragraphs.drop_prob_ring();
+            self.elisions.drop_prob_ring();
+            self.runs.drop_prob_ring();
+        }
         shrink_cache(&mut self.layouts, 64);
         shrink_cache(&mut self.paragraphs, 32);
         shrink_cache(&mut self.elisions, 32);
@@ -632,15 +657,18 @@ impl TextSystem {
             deferred_since
                 .is_some_and(|last_gen| used.wrapping_sub(last_gen) < g.wrapping_sub(last_gen))
         };
-        self.layouts
-            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
-        self.paragraphs
-            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
-        self.elisions.touch_where(g, |v, used| {
-            in_window(used) || Rc::strong_count(&v.layout) > 1
+        self.layouts.touch_where(g, |v, used, promoted| {
+            (promoted && in_window(used)) || Rc::strong_count(v) > 1
         });
-        self.runs
-            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
+        self.paragraphs.touch_where(g, |v, used, promoted| {
+            (promoted && in_window(used)) || Rc::strong_count(v) > 1
+        });
+        self.elisions.touch_where(g, |v, used, promoted| {
+            (promoted && in_window(used)) || Rc::strong_count(&v.layout) > 1
+        });
+        self.runs.touch_where(g, |v, used, promoted| {
+            (promoted && in_window(used)) || Rc::strong_count(v) > 1
+        });
         self.shape_index.mark_kept_touch_fresh(g);
     }
 
@@ -657,8 +685,9 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn touch_kept_layouts(&mut self) {
         let g = self.generation;
-        if !self.layouts.has_probationary()
-            && !self.paragraphs.has_probationary()
+        let prob_tracked = (!self.layouts.has_probationary() || !self.layouts.prob_ring_overflow())
+            && (!self.paragraphs.has_probationary() || !self.paragraphs.prob_ring_overflow());
+        if prob_tracked
             && self.elisions.len() == 0
             && self.runs.len() == 0
             && self
@@ -667,9 +696,20 @@ impl TextSystem {
                 .saturating_add(self.paragraphs.heap_bytes())
                 <= (STALE_BYTES * 3) / 4
             && self
+                .layouts
+                .prob_bytes()
+                .saturating_add(self.paragraphs.prob_bytes())
+                <= PROB_STALE_BYTES as u64
+            && self
                 .shape_index
                 .try_defer_kept_touch(g, KEPT_TOUCH_DEFER_MAX_COMMITS)
         {
+            if self.layouts.has_probationary() {
+                self.layouts.touch_pinned_prob(g);
+            }
+            if self.paragraphs.has_probationary() {
+                self.paragraphs.touch_pinned_prob(g);
+            }
             return;
         }
         self.run_kept_touch(g, None);

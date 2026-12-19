@@ -324,7 +324,7 @@ fn touch_where_skips_entries_already_at_or_newer_than_target_gen() {
     cache.insert(3, Entry::new(30, 6, 16, 3));
 
     let mut inspected = Vec::new();
-    cache.touch_where(5, |&v, _| {
+    cache.touch_where(5, |&v, _, _| {
         inspected.push(v);
         true
     });
@@ -392,8 +392,8 @@ fn touch_kept_layouts_defers_in_steady_state_and_flushes_before_trim_and_evictio
 
     // Commit 19 (post-trim reset): full scan re-establishes `Fresh`, then commit 20 defers, then
     // commit 21 introduces a new probationary layout without calling `touch_kept_layouts`:
-    // `end_commit` must flush the deferred touch before `evict_shared_slru` without clobbering
-    // commit 21's newer layout generation.
+    // `end_commit` keeps deferral active via `ProbRing` without clobbering commit 21's newer
+    // layout generation, and `rest()` flushes the still-deferred touch.
     ts.touch_kept_layouts();
     assert_eq!(take_kept_touch_scans(), 1);
     ts.end_commit();
@@ -413,12 +413,17 @@ fn touch_kept_layouts_defers_in_steady_state_and_flushes_before_trim_and_evictio
     ts.end_commit();
     assert_eq!(
         take_kept_touch_scans(),
-        1,
-        "end_commit() with probationary entries must flush pending kept touch before SLRU",
+        0,
+        "end_commit() with active ProbRing keeps pending kept touch deferred",
     );
-    // Calling `rest()` immediately after commit 21 must preserve BOTH `kept` (held) and `fresh`
-    // (used in commit 21, proving flushing pending gen 20 did not clobber gen 21).
+    // Calling `rest()` immediately after commit 21 flushes the deferred gen-20 touch and preserves
+    // BOTH `kept` (held) and `fresh` (used in commit 21, proving flushing did not clobber gen 21).
     ts.rest();
+    assert_eq!(
+        take_kept_touch_scans(),
+        1,
+        "rest() must flush the still-deferred kept touch after ProbRing deferral",
+    );
     assert_eq!(ts.cached_layout_count(), 2);
     assert!(ts.layouts.values().any(|e| Rc::ptr_eq(&e.value, &kept)));
     drop(kept);

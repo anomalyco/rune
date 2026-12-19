@@ -5,6 +5,7 @@ mod fast;
 mod grid;
 mod maintenance;
 mod pool;
+mod prob_ring;
 mod retire;
 mod tracker;
 pub(crate) use fast::{KeyMap, L1Cache, PlainHitL0, ShapeIndex};
@@ -43,8 +44,10 @@ pub(crate) struct Cache<T> {
     ghost: Option<Box<evict::ShapeGhostRing>>,
     culled_shapes: Option<Box<culled::CulledShapeCache>>,
     l1: Option<Box<L1Cache>>,
+    prob_ring: Option<Box<prob_ring::ProbRing>>,
     l1_len: usize,
     has_probationary: bool,
+    prob_ring_state: prob_ring::ProbRingState,
     in_runtime_frame: bool,
     retired_stepped_in_frame: bool,
     used_gen: u32,
@@ -64,8 +67,10 @@ impl<T> Cache<T> {
             ghost: None,
             culled_shapes: None,
             l1: None,
+            prob_ring: None,
             l1_len: 0,
             has_probationary: false,
+            prob_ring_state: prob_ring::ProbRingState::Active,
             in_runtime_frame: false,
             retired_stepped_in_frame: false,
             used_gen: 0,
@@ -124,10 +129,7 @@ impl<T> Cache<T> {
     }
 
     #[inline]
-    pub(super) fn clear_l1(&mut self) {
-        self.l1 = None;
-        self.l1_len = self.map.len();
-    }
+    pub(super) fn clear_l1(&mut self) { self.l1 = None; self.l1_len = self.map.len(); }
 
     #[inline(always)]
     pub(crate) fn last_global_epoch(&self) -> u64 { self.last_global_epoch }
@@ -854,9 +856,7 @@ impl crate::TextSystem {
 #[path = "cache_evict.rs"]
 mod evict;
 use evict::{evict_shared_slru, evict_to};
-pub(crate) use evict::{
-    STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES,
-};
+pub(crate) use evict::{STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES};
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]

@@ -597,13 +597,17 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     assert_eq!(take_stale_scans(), 0, "re-hit commit within PROB_MAX_AGE_COMMITS must skip scan_stale");
     assert_eq!(layouts.len(), 20);
 
-    // Commit 4 (`age = 4 - 1 = 3 > PROB_MAX_AGE_COMMITS`): touch all 20 entries again; one
-    // `scan_stale` runs to clear stale `has_probationary`, then commit 5 skips `scan_stale` in O(1)!
+    // Commit 4 (`age = 4 - 1 = 3 > PROB_MAX_AGE_COMMITS`): touch all 20 entries again; `ProbRing`
+    // drains the stale bucket lazily and clears `has_probationary` with zero `scan_stale` calls.
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, 4).expect("warm hit");
     }
     evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, 4, budget, None, true);
-    assert_eq!(take_stale_scans(), 1, "one scan clears has_probationary after promotion");
+    assert_eq!(
+        take_stale_scans(),
+        0,
+        "ProbRing clears has_probationary after promotion without scan_stale",
+    );
     assert!(!layouts.has_probationary());
 
     for i in 0..20u64 {
@@ -630,7 +634,9 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     for i in 0..20u64 {
         let _ = layouts.get_hit_rc(i + 1, evict_gen).expect("warm hit");
     }
+    take_stale_scans();
     evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, evict_gen, budget, None, true);
+    assert_eq!(take_stale_scans(), 0, "ProbRing evicts expired single-hit entry without scan_stale");
     assert!(
         !layouts.contains_key(&999),
         "probationary entry must evict once age crosses PROB_MAX_AGE_COMMITS",
