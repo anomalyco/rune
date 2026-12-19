@@ -641,9 +641,21 @@ impl Tx {
     /// reading this window's accessibility tree: the tree is built only then. Work done only for
     /// one, such as deciding what [`Tx::announce`] says, can wait for it and cost nothing without.
     /// In a browser it's always true: a page can't tell whether a screen reader reads it, and
-    /// its mirror and live regions are always there.
+    /// its mirror and live regions are always there. For OS screen-reader-only checks, use
+    /// [`Self::system_screen_reader`].
     pub fn assistive_technology(&self) -> bool {
         self.assistive
+    }
+
+    /// Cached OS screen-reader state (VoiceOver / Switch Control / `AXEnhancedUserInterface` on
+    /// macOS, `SPI_GETSCREENREADER` on Windows, AT-SPI `ScreenReaderEnabled` on Linux). Unlike
+    /// [`Self::assistive_technology`], `AXManualAccessibility`-only tools, `wasm32`, and
+    /// `Tx::default()` return `false`. Use `Runtime::set_system_screen_reader` in headless tests,
+    /// and see [`Cx::system_screen_reader`](crate::Cx::system_screen_reader) for the view signal
+    /// and reader-mode pattern.
+    #[inline]
+    pub fn system_screen_reader(&self) -> bool {
+        self.system_screen_reader
     }
 
     /// Whether the window is on screen as this handler or poll runs: false while it's hidden,

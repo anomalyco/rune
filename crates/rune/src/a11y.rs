@@ -58,6 +58,8 @@ mod proxy_tests;
 #[cfg(test)]
 mod role_description_tests;
 #[cfg(test)]
+mod screen_reader_tests;
+#[cfg(test)]
 mod semantic_tests;
 #[cfg(test)]
 mod tests;
