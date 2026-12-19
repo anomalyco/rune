@@ -68,6 +68,8 @@ struct Cfg {
     versioned_heights: bool,
     inner_scroll: bool,
     two_nested: bool,
+    versioned_keys_b: bool,
+    inner_overscan: Option<(f32, f32)>,
 }
 
 impl Default for Cfg {
@@ -80,6 +82,8 @@ impl Default for Cfg {
             versioned_heights: true,
             inner_scroll: false,
             two_nested: false,
+            versioned_keys_b: true,
+            inner_overscan: None,
         }
     }
 }
@@ -91,6 +95,8 @@ struct State {
     note_a: Tracked<u32>,
     note_b: Tracked<u32>,
     key_prefix: &'static str,
+    key_prefix_b: &'static str,
+    key_b_checked: Rc<Cell<bool>>,
     inner_h: f32,
     outer_builds: Rc<Cell<usize>>,
     inner_builds: Rc<Cell<usize>>,
@@ -105,6 +111,8 @@ impl State {
             note_a: Tracked::new(11),
             note_b: Tracked::new(33),
             key_prefix: "b",
+            key_prefix_b: "b",
+            key_b_checked: Rc::new(Cell::new(false)),
             inner_h: ROW_H,
             outer_builds: Rc::new(Cell::new(0)),
             inner_builds: Rc::new(Cell::new(0)),
@@ -122,7 +130,15 @@ fn build_inner(tag: &'static str, cfg: Cfg, use_b: bool) -> El {
         .virtual_rows(
             INNER_COUNT,
             ROW_H,
-            move |st: &State, i| Cow::Owned(format!("{}{i}", st.key_prefix)),
+            move |st: &State, i| {
+                let pfx = if use_b {
+                    st.key_b_checked.set(true);
+                    st.key_prefix_b
+                } else {
+                    st.key_prefix
+                };
+                Cow::Owned(format!("{pfx}{i}"))
+            },
             move |st: &State, i| {
                 st.inner_builds.set(st.inner_builds.get() + 1);
                 let note = if use_b { *st.note_b } else { *st.note_a };
@@ -133,7 +149,10 @@ fn build_inner(tag: &'static str, cfg: Cfg, use_b: bool) -> El {
             },
         )
         .virtual_row_heights(|st: &State, _| st.inner_h);
-    if cfg.versioned_keys {
+    if let Some((os, edge)) = cfg.inner_overscan {
+        list = list.virtual_overscan(os, edge);
+    }
+    if (use_b && cfg.versioned_keys_b) || (!use_b && cfg.versioned_keys) {
         list = list.virtual_rows_version(1);
     }
     if cfg.versioned_heights {
@@ -285,15 +304,27 @@ fn nested_virtual_list_lazy_outer_deferred_inner_splices_and_finishes() {
         ..Cfg::default()
     };
     let (mut rt_m, mut rt_f, ob, ib) = make_pair(cfg);
+    // Start on tab 1 so tab 0 mounts at `commits > 0` (avoiding the frame-0 `held && commits == 0`
+    // eager bypass), then advance only until the immediate 0.5 vp idle band mounts (before the
+    // 100 ms idle overscan tail fires).
+    rt_m.state.tab = 1;
+    rt_f.state.tab = 1;
+    settle(&mut rt_m);
+    settle(&mut rt_f);
     for rt in [&mut rt_m, &mut rt_f] {
-        rt.frame(0.0);
-        for _ in 0..8 {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = 0;
+        });
+        rt.frame(1.0 / 60.0);
+        for _ in 0..4 {
             if !rt.frame(1.0 / 60.0) {
                 break;
             }
         }
     }
     let ip = inner_path(&rt_m, "/vblocks");
+    assert!(rt_m.commit.virtuals[&ip].has_deferred_overscan_fill(), "inner list must be deferred before parking");
     let ids0 = snapshot_ids(&rt_m, "ntab-0");
 
     // Switch away before the 100 ms idle tail completes.
@@ -308,10 +339,16 @@ fn nested_virtual_list_lazy_outer_deferred_inner_splices_and_finishes() {
     assert_eq!(ob.get(), 0);
     assert_eq!(ib.get(), 0);
     assert_eq!(snapshot_ids(&rt_m, "ntab-0"), ids0);
-    assert!(rt_m.commit.virtuals.contains_key(&ip));
+    assert!(rt_m.commit.virtuals[&ip].has_deferred_overscan_fill(), "inner list must remain deferred immediately after splice");
 
+    // Advance past the 100 ms idle overscan tail so the inner list settles completely.
+    for _ in 0..40 {
+        rt_m.frame(1.0 / 60.0);
+        rt_f.frame(1.0 / 60.0);
+    }
     settle(&mut rt_m);
     settle(&mut rt_f);
+    assert!(!rt_m.commit.virtuals[&ip].has_deferred_overscan_fill(), "inner list must settle after idle tail");
     assert_same_tree(&rt_m, &rt_f, "lazy-deferred-settled");
 }
 
@@ -428,23 +465,35 @@ fn nested_virtual_list_independent_inner_scroll_fails_closed() {
 
 #[test]
 fn nested_virtual_list_second_mismatch_rolls_back_first_recent_virtual() {
-    let cfg = Cfg { two_nested: true, ..Cfg::default() };
+    let cfg = Cfg { two_nested: true, versioned_keys_b: false, ..Cfg::default() };
     let (mut rt_m, mut rt_f, _, ib) = make_pair(cfg);
-    // Use a taller viewport so both `msg-b` (`vblocks-b`) and `msg-a` (`vblocks`) are mounted.
     for rt in [&mut rt_m, &mut rt_f] {
         rt.set_viewport((420.0, 1400.0), 1.0);
         settle(rt);
     }
-    let _pa = inner_path(&rt_m, "/vblocks");
+    let pa = inner_path(&rt_m, "/vblocks");
     let _pb = inner_path(&rt_m, "/vblocks-b");
-
     switch_tab(&mut rt_m, &mut rt_f, |s| s.tab = 1, true);
-    // `vblocks` (shorter path) succeeds its probe; `vblocks-b` fails because `note_b` changed.
-    switch_tab(&mut rt_m, &mut rt_f, |s| *s.note_b = 77, true);
 
+    // Mutate only `vblocks-b`'s unversioned key prefix (no `Tracked` invalidation of outer region).
+    // `vblocks` (shorter path) is probed first and succeeds; `vblocks-b` fails `all_keys_match`.
+    let snap_before = rt_m.commit.recent_virtuals.debug_entries();
+    let total_keys_before = rt_m.commit.recent_virtuals.total_keys;
+    let (idx_a, mut entry_a) = rt_m.commit.recent_virtuals.take_raw(&pa).unwrap();
+    let saved_gen = entry_a.list.layout_gen;
+    entry_a.list.layout_gen = saved_gen.wrapping_add(7);
+    entry_a.list.layout_gen = saved_gen;
+    rt_m.commit.recent_virtuals.restore_raw(idx_a, entry_a);
+    assert_eq!(rt_m.commit.recent_virtuals.debug_entries(), snap_before);
+    assert_eq!(rt_m.commit.recent_virtuals.total_keys, total_keys_before);
+
+    let checked = Rc::clone(&rt_m.state.key_b_checked);
+    switch_tab(&mut rt_m, &mut rt_f, |s| s.key_prefix_b = "z", true);
+    checked.set(false);
     ib.set(0);
     let splices0 = rt_m.commit.memo_reuse.parked.splice_count();
     switch_tab(&mut rt_m, &mut rt_f, |s| s.tab = 0, true);
+    assert!(checked.get(), "second nested list's all_keys_match must execute after first probe succeeded");
     assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), splices0);
     assert!(ib.get() > 0);
     assert_same_tree(&rt_m, &rt_f, "second-mismatch-rollback");

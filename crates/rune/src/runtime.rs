@@ -764,6 +764,8 @@ pub mod commit {
             mod deferred_tests;
             #[path = "commit/memo_reuse/parked_nested_tests.rs"]
             mod nested_tests;
+            #[path = "commit/memo_reuse/parked_nested_extra_tests.rs"]
+            mod nested_extra_tests;
             #[path = "commit/memo_reuse/parked_row_tests.rs"]
             mod row_tests;
             #[path = "commit/memo_reuse/parked_slots_tests.rs"]

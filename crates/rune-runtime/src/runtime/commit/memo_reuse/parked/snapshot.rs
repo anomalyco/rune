@@ -41,6 +41,7 @@ fn capture_nested_meta(
     if !v.nested
         || v.horizontal != outer_horizontal
         || v.is_grid()
+        || v.reveal_selected_enabled
         || v.sticky_headers.is_some()
         || v.set_pos.is_some()
         || v.row_labels.is_some()
@@ -233,6 +234,13 @@ fn live_core_matches(
             || virtual_has_offscreen_focus_or_pin(v)
             || !vm.row_reads.hold()
             || !v.row_reads.hold()
+            || vm.deps_gen
+                != v.selection
+                    .pins
+                    .source()
+                    .and_then(|s| s.rebuild())
+                    .and_then(|r| r.deps.as_ref())
+                    .map(crate::memo::deferred::Deferred::generation)
         {
             return false;
         }
@@ -548,6 +556,13 @@ fn build_parked_subtree(
                 deferred_row_range,
                 mounted_keys,
                 row_reads: v.row_reads.clone(),
+                deps_gen: v
+                    .selection
+                    .pins
+                    .source()
+                    .and_then(|s| s.rebuild())
+                    .and_then(|r| r.deps.as_ref())
+                    .map(crate::memo::deferred::Deferred::generation),
                 group_path: v.selection.scope.group_path.as_deref().map(Into::into),
                 scroll_path: v.scroll_path.as_str().into(),
                 top: v.top,

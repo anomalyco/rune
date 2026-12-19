@@ -638,6 +638,7 @@ struct ParkedNestedProbe {
     lru_idx: usize,
     entry: crate::runtime::commit::parked_virtuals::ParkedVirtual,
     snap: NestedSnapshot,
+    layout_gen: u64,
     meta_idx: usize,
     rows: std::rc::Rc<crate::el::virtual_rows::RowSource>,
     skip_eager_selection: bool,
@@ -648,8 +649,10 @@ fn restore_parked_nested_entry(
     lru_idx: usize,
     mut entry: crate::runtime::commit::parked_virtuals::ParkedVirtual,
     snap: NestedSnapshot,
+    layout_gen: u64,
 ) {
     snap.restore(&mut entry.list);
+    entry.list.layout_gen = layout_gen;
     entry.list.viewport = 0.0;
     entry.list.viewport_end_inset = 0.0;
     entry.list.top = 0.0;
@@ -661,7 +664,7 @@ fn restore_parked_nested_entry(
 
 fn rollback_parked_nested(m: &mut super::Measurement<'_>, nested: Vec<ParkedNestedProbe>) {
     for np in nested.into_iter().rev() {
-        restore_parked_nested_entry(m, np.lru_idx, np.entry, np.snap);
+        restore_parked_nested_entry(m, np.lru_idx, np.entry, np.snap, np.layout_gen);
     }
 }
 
@@ -815,6 +818,9 @@ fn probe_parked_list(
         return Err(None);
     }
     let Some(rows) = list_el.cold.virtual_rows.clone() else { return Err(None); };
+    if meta.deps_gen != rows.deps.as_ref().map(crate::memo::deferred::Deferred::generation) {
+        return Err(None);
+    }
     let w = m.window(list_el, list_path, estimate, scroll, el_bound_w, tx, force_all, flow);
     if !w.same { return Err(Some(w)); }
     let prev_scroll = m.committed_node(meta.scroll_path.as_ref());
@@ -911,6 +917,7 @@ fn probe_parked_nested(
         || tx.cold().is_some_and(|c| c.scroll_affects_path_ignoring_anchored(path))
         || !meta.row_reads.hold()
         || nm.rows.deps.is_none()
+        || meta.deps_gen != nm.rows.deps.as_ref().map(crate::memo::deferred::Deferred::generation)
         || !nm.rows.is_tracked()
     {
         return None;
@@ -948,6 +955,7 @@ fn probe_parked_nested(
             || v.has_unhydrated_prefix()
             || v.is_restored_pending()
             || v.has_deferred_overscan_fill()
+            || v.reveal_selected_enabled
             || v.sticky_headers.is_some()
             || v.set_pos.is_some()
             || v.row_labels.is_some()
@@ -967,6 +975,7 @@ fn probe_parked_nested(
         }
     }
     let (lru_idx, mut entry) = m.recent_virtuals.take_raw(path)?;
+    let layout_gen = entry.list.layout_gen;
     let snap = {
         let v = &entry.list;
         NestedSnapshot {
@@ -1003,12 +1012,21 @@ fn probe_parked_nested(
         v.select_with(list_offset, list_pinned, crate::el::virtual_list::SelectBudget::None, m.committing);
         v.anchor = None;
         v.anchor_offset = None;
+        if let Some(motion) = m.motion {
+            motion.launches().mount_destinations(path, v);
+        }
         let exact_match = crate::el::virtual_list::Mounted::of(v) == meta.mounted
             && !v.has_deferred_overscan_fill();
         let deferred_match = !exact_match
             && try_match_deferred_parked(
                 v, meta, list_offset, list_pinned, outer.held, &snap.range, force_all, false, tx,
-            );
+            )
+            && {
+                if let Some(motion) = m.motion {
+                    motion.launches().mount_destinations(path, v);
+                }
+                crate::el::virtual_list::Mounted::of(v) == meta.mounted
+            };
         (exact_match || deferred_match)
             && v.mounted_indices()
                 .map(|i| v.keys[i].as_str())
@@ -1016,13 +1034,14 @@ fn probe_parked_nested(
             && !has_offscreen_focus(v, path, m.focused)
     };
     if !ok {
-        restore_parked_nested_entry(m, lru_idx, entry, snap);
+        restore_parked_nested_entry(m, lru_idx, entry, snap, layout_gen);
         return None;
     }
     Some(ParkedNestedProbe {
         lru_idx,
         entry,
         snap,
+        layout_gen,
         meta_idx,
         rows: std::rc::Rc::clone(&nm.rows),
         skip_eager_selection: nm.skip_eager_selection,

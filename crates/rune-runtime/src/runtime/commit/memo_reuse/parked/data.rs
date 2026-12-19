@@ -141,6 +141,10 @@ impl ParkedNestedMeta {
     #[doc(hidden)] pub deferred_row_range: Option<std::ops::Range<usize>>,
     #[doc(hidden)] pub mounted_keys: Box<[Box<str>]>,
     #[doc(hidden)] pub row_reads: crate::memo::Reads,
+    /// `Deferred::generation()` of the list's `RowSource::deps` at park time (`None` when unowned).
+    /// Catches discarded non-committing probes (e.g. `content_height()`) that overwrite the shared
+    /// `Deferred` row map with a different window while this subtree stays parked.
+    #[doc(hidden)] pub deps_gen: Option<u64>,
     #[doc(hidden)] pub group_path: Option<Box<str>>,
     #[doc(hidden)] pub scroll_path: Box<str>,
     #[doc(hidden)] pub top: f64,
@@ -171,6 +175,10 @@ impl ParkedVirtualMeta {
             )
             .saturating_add(keys_bytes)
             .saturating_add(crate::memo::reads_heap_bytes(&self.row_reads))
+            // Approximate: counts the boxed metadata, `Rc` header, and `RowSource` struct, but
+            // excludes erased `ErasedRowSource` closure allocations and their captured `Rc`
+            // snapshots (typically co-owned by the enclosing memo entry; for `ParkedKey::List`,
+            // retained until the entry is evicted, age-trimmed, or cleared via `clear_memo`).
             .saturating_add(self.nested.as_ref().map_or(0, |_| {
                 size_of::<ParkedNestedMeta>()
                     .saturating_add(2 * size_of::<usize>())

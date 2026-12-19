@@ -288,6 +288,14 @@ impl RecentVirtuals {
         self.entries.iter().any(|e| &*e.path == path)
     }
 
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn debug_entries(&self) -> Vec<(String, u64, usize, String)> {
+        self.entries
+            .iter()
+            .map(|e| (e.path.to_string(), e.list.layout_gen, e.list.keys.len(), format!("{:?}", e.parked_at)))
+            .collect()
+    }
+
     #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
     #[doc(hidden)] pub fn capacity(&self) -> usize {
         self.entries.capacity()
