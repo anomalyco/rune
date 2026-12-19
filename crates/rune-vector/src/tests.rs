@@ -297,7 +297,7 @@ fn vector_scene_hierarchy_fast_paths_stroke_order_fit_and_custom_sink() {
         Op::RectGradient { rect, radii, gradient } => {
             assert_eq!(*rect, [10.0, 20.0, 40.0, 20.0]);
             assert_eq!(*radii, [8.0; 4]);
-            assert!(approx(gradient.stops()[0].1.a, 0.25, 1e-4));
+            assert!(approx(shape.gradient(*gradient).stops()[0].1.a, 0.25, 1e-4));
         }
         other => panic!("expected Op::RectGradient fast path, got {other:?}"),
     }
