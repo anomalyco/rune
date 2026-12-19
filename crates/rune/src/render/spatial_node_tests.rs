@@ -589,26 +589,28 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
     assert_eq!(bad_scene.needs_gpu(), Some(cpu_boot::NeedsGpu::UnknownKind));
     let cpu_fx = render_cpu(&fx_insts, &fx_nodes, &text, &images, fx_size);
 
+    let (mut text_fx_uber, _, _, _, _) = seed_assets();
     let mut r_fx_uber = make_renderer(false);
     r_fx_uber.pinned = Some(Vec::new());
     r_fx_uber.set_spatial_nodes(&fx_nodes);
     r_fx_uber.prepare_ui(
         &gpu.device,
         &gpu.queue,
-        &mut text.atlas,
+        &mut text_fx_uber.atlas,
         &fx_gpu_insts,
         fx_size,
     );
     let gpu_fx_uber = draw_once(&gpu, &mut r_fx_uber, &fx_target);
     assert_eq!(r_fx_uber.uploads.spatial_write_bytes, 6 * 48);
 
+    let (mut text_fx_fast, _, _, _, _) = seed_assets();
     let mut r_fx_fast = make_renderer(true);
     r_fx_fast.pinned = Some(build_fast_pinned_slots(&gpu.device, &r_fx_fast, format));
     r_fx_fast.set_spatial_nodes(&fx_nodes);
     r_fx_fast.prepare_ui(
         &gpu.device,
         &gpu.queue,
-        &mut text.atlas,
+        &mut text_fx_fast.atlas,
         &fx_gpu_insts,
         fx_size,
     );
@@ -618,7 +620,7 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
             r_fx_fast.prepare_ui(
                 &gpu.device,
                 &gpu.queue,
-                &mut text.atlas,
+                &mut text_fx_fast.atlas,
                 &fx_gpu_insts,
                 fx_size,
             );
@@ -629,7 +631,7 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
             r_fx_fast.prepare_ui(
                 &gpu.device,
                 &gpu.queue,
-                &mut text.atlas,
+                &mut text_fx_fast.atlas,
                 &fx_gpu_insts,
                 fx_size,
             );
@@ -716,15 +718,17 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
     }
     let f_size = (128u32, 80u32);
     let f_target = Offscreen::with_format(&gpu.device, f_size.0, f_size.1, format);
+    let (mut text_fbase, _, _, _, _) = seed_assets();
     let mut r_fbase = make_renderer(false);
     r_fbase.pinned = Some(Vec::new());
-    r_fbase.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &frac_base, f_size);
+    r_fbase.prepare_ui(&gpu.device, &gpu.queue, &mut text_fbase.atlas, &frac_base, f_size);
     let gpu_fbase = draw_once(&gpu, &mut r_fbase, &f_target);
 
+    let (mut text_fsp, _, _, _, _) = seed_assets();
     let mut r_fsp = make_renderer(false);
     r_fsp.pinned = Some(build_fast_pinned_slots(&gpu.device, &r_fsp, format));
     r_fsp.set_spatial_nodes(&frac_nodes);
-    r_fsp.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &frac_sp, f_size);
+    r_fsp.prepare_ui(&gpu.device, &gpu.queue, &mut text_fsp.atlas, &frac_sp, f_size);
     let gpu_fsp = draw_once(&gpu, &mut r_fsp, &f_target);
     assert!(
         max_diff(&gpu_fsp, &gpu_fbase) <= 1,
