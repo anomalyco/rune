@@ -16,6 +16,8 @@ export const WIRE_HEADER_BYTES = 16;
 export const WIRE_KIND_REQUEST = 1;
 export const WIRE_KIND_REPLY_OK = 2;
 export const WIRE_KIND_REPLY_ERR = 3;
+export const RW_ABI_EXPORT = 'rw_abi';
+export const RW_ABI_VERSION = 1;
 
 const MIN_WASM_BYTES = 8;
 const EXPORT_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/;
@@ -120,6 +122,8 @@ const ALLOC = ${JSON.stringify(alloc)};
 const CALL = ${JSON.stringify(call)};
 const OUT_PTR = ${JSON.stringify(outPtr)};
 const MEMORY = ${JSON.stringify(memory)};
+const ABI_EXPORT = ${JSON.stringify(RW_ABI_EXPORT)};
+const ABI_VERSION = ${RW_ABI_VERSION};
 const MAX_IN = ${maxIn};
 const MAX_OUT = ${maxOut};
 let inst = null;
@@ -146,8 +150,47 @@ self.onmessage = async (ev) => {
   const msg = ev && ev.data;
   if (!msg || typeof msg !== 'object') return;
   if (msg.kind === 'init') {
+    inst = null;
     try {
-      const { instance } = await WebAssembly.instantiate(msg.wasm, {});
+      let mod;
+      try {
+        mod = await WebAssembly.compile(msg.wasm);
+      } catch (err) {
+        if (err instanceof WebAssembly.CompileError) {
+          self.postMessage({ kind: 'invalid_module', reason: 'compile' });
+          return;
+        }
+        throw err;
+      }
+      if (WebAssembly.Module.imports(mod).length > 0) {
+        self.postMessage({ kind: 'invalid_module', reason: 'imports' });
+        return;
+      }
+      let hasAlloc = false;
+      let hasCall = false;
+      let hasOutPtr = false;
+      let hasMemory = false;
+      let hasAbi = false;
+      let badAbi = false;
+      for (const entry of WebAssembly.Module.exports(mod)) {
+        if (entry.name === ALLOC && entry.kind === 'function') hasAlloc = true;
+        if (entry.name === CALL && entry.kind === 'function') hasCall = true;
+        if (entry.name === OUT_PTR && entry.kind === 'function') hasOutPtr = true;
+        if (entry.name === MEMORY && entry.kind === 'memory') hasMemory = true;
+        if (entry.name === ABI_EXPORT) {
+          if (entry.kind === 'function') hasAbi = true;
+          else badAbi = true;
+        }
+      }
+      if (!hasAlloc || !hasCall || !hasOutPtr || !hasMemory) {
+        self.postMessage({ kind: 'invalid_module', reason: 'missing_exports' });
+        return;
+      }
+      if (badAbi) {
+        self.postMessage({ kind: 'invalid_module', reason: 'abi_invalid' });
+        return;
+      }
+      const instance = await WebAssembly.instantiate(mod, {});
       const ex = instance && instance.exports;
       if (
         !ex ||
@@ -156,8 +199,26 @@ self.onmessage = async (ev) => {
         typeof ex[OUT_PTR] !== 'function' ||
         !(ex[MEMORY] instanceof WebAssembly.Memory)
       ) {
-        self.postMessage({ kind: 'init_err' });
+        self.postMessage({ kind: 'invalid_module', reason: 'missing_exports' });
         return;
+      }
+      if (hasAbi) {
+        const abiFn = ex[ABI_EXPORT];
+        if (typeof abiFn !== 'function' || abiFn.length !== 0) {
+          self.postMessage({ kind: 'invalid_module', reason: 'abi_invalid' });
+          return;
+        }
+        let abiVersion;
+        try {
+          abiVersion = abiFn();
+        } catch (_) {
+          self.postMessage({ kind: 'invalid_module', reason: 'abi_invalid' });
+          return;
+        }
+        if (abiVersion !== ABI_VERSION) {
+          self.postMessage({ kind: 'invalid_module', reason: 'abi_mismatch' });
+          return;
+        }
       }
       inst = instance;
       self.postMessage({ kind: 'ready' });
@@ -450,6 +511,7 @@ export function spawnWorker(
     onInitErr,
     onReply,
     onError,
+    onInvalidModule,
 ) {
     let blobUrl = null;
     let worker = null;
@@ -511,6 +573,12 @@ export function spawnWorker(
                 if (typeof onReady === 'function') onReady();
             } else if (data.kind === 'init_err') {
                 if (typeof onInitErr === 'function') onInitErr();
+            } else if (data.kind === 'invalid_module') {
+                if (typeof onInvalidModule === 'function') {
+                    onInvalidModule(typeof data.reason === 'string' ? data.reason : '');
+                } else if (typeof onInitErr === 'function') {
+                    onInitErr();
+                }
             } else if (data.kind === 'res' && data.frame instanceof ArrayBuffer) {
                 if (data.frame.byteLength > maxTransportBytes) {
                     if (typeof onError === 'function') onError();

@@ -31,6 +31,14 @@ pub const WIRE_HEADER_BYTES: usize = 16;
 pub const WASM_MAGIC: [u8; 4] = *b"\0asm";
 /// Minimum valid WebAssembly binary size (`\0asm` magic + 4-byte version).
 pub const MIN_WASM_BYTES: usize = 8;
+/// Optional guest export name queried during initialization to check ABI compatibility
+/// (`rw_abi() -> u32`).
+pub const RW_ABI_EXPORT: &str = "rw_abi";
+/// Supported `rw_abi()` version for `rune::web::WasmWorker` guest modules.
+pub const RW_ABI_VERSION: u32 = 1;
+
+const WASM_VERSION: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
+const WASM_SECTION_IMPORT: u8 = 2;
 
 /// Default maximum `.wasm` module size accepted by fetch or raw-bytes init (4 MiB).
 pub const DEFAULT_MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
@@ -236,6 +244,46 @@ pub fn decode_reply_frame(frame: &[u8], max_output_bytes: usize) -> Result<WireF
 
 /// Export names for a zero-import raw-byte guest `.wasm` module:
 /// `alloc(len) -> ptr`, `call(len) -> out_len`, `out_ptr() -> ptr`, and `memory`.
+///
+/// Before serving any request, `WasmWorker` validates that the module declares no host imports,
+/// exports each required entry with the matching kind, and—when the optional [`RW_ABI_EXPORT`]
+/// (`rw_abi`) export is present—that `rw_abi()` is a zero-argument function returning
+/// [`RW_ABI_VERSION`]. Violations fail without retry with [`WasmWorkerError::InvalidModule`].
+///
+/// # Minimal `#![no_std]` guest example (`wasm32-unknown-unknown`)
+///
+/// ```rust,ignore
+/// #![no_std]
+/// #![no_main]
+///
+/// extern crate alloc;
+/// use alloc::vec::Vec;
+/// use core::cell::RefCell;
+///
+/// struct Local<T>(RefCell<T>);
+/// // SAFETY: `wasm32-unknown-unknown` without atomics is strictly single-threaded.
+/// unsafe impl<T> Sync for Local<T> {}
+/// static STATE: Local<(Vec<u8>, Vec<u8>)> = Local(RefCell::new((Vec::new(), Vec::new())));
+///
+/// #[unsafe(no_mangle)]
+/// pub extern "C" fn rw_abi() -> u32 { 1 }
+/// #[unsafe(no_mangle)]
+/// pub extern "C" fn alloc_input(len: u32) -> u32 {
+///     let mut st = STATE.0.borrow_mut();
+///     st.0.resize(len as usize, 0);
+///     st.0.as_mut_ptr() as u32
+/// }
+/// #[unsafe(no_mangle)]
+/// pub extern "C" fn out_ptr() -> u32 { STATE.0.borrow().1.as_ptr() as u32 }
+/// #[unsafe(no_mangle)]
+/// pub extern "C" fn run(len: u32) -> u32 {
+///     let mut st = STATE.0.borrow_mut();
+///     let (input, output) = &mut *st;
+///     output.clear();
+///     output.extend_from_slice(&input[..len as usize]);
+///     output.len() as u32
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmWorkerExports {
     pub alloc: String,
@@ -440,7 +488,28 @@ pub enum WasmWorkerStatus {
     Disposed,
 }
 
-/// Validates a `.wasm` binary payload's magic header (`\0asm`) and byte bounds.
+fn read_uleb128_u32(bytes: &[u8], mut pos: usize) -> Result<(u32, usize), WasmWorkerError> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let Some(&byte) = bytes.get(pos) else {
+            return Err(WasmWorkerError::InvalidModule("truncated wasm LEB128 integer"));
+        };
+        pos += 1;
+        if shift == 28 && (byte & 0xF0) != 0 {
+            return Err(WasmWorkerError::InvalidModule("wasm LEB128 u32 overflow"));
+        }
+        result |= u32::from(byte & 0x7F) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok((result, pos));
+        }
+        shift += 7;
+    }
+}
+
+/// Validates a `.wasm` binary payload's magic header (`\0asm`), core v1 binary version, byte
+/// bounds, section framing, and zero-import contract (rejecting any import section with one or
+/// more entries).
 pub fn validate_wasm_bytes(bytes: &[u8], max_wasm_bytes: usize) -> Result<(), WasmWorkerError> {
     if bytes.len() < MIN_WASM_BYTES {
         return Err(WasmWorkerError::InvalidModule("wasm payload shorter than 8-byte header"));
@@ -451,12 +520,64 @@ pub fn validate_wasm_bytes(bytes: &[u8], max_wasm_bytes: usize) -> Result<(), Wa
     if bytes[..WASM_MAGIC.len()] != WASM_MAGIC {
         return Err(WasmWorkerError::InvalidModule("wasm payload missing \\0asm magic"));
     }
+    if bytes[WASM_MAGIC.len()..MIN_WASM_BYTES] != WASM_VERSION {
+        return Err(WasmWorkerError::InvalidModule("unsupported wasm binary version"));
+    }
+    let mut pos = MIN_WASM_BYTES;
+    let mut seen_import_section = false;
+    while pos < bytes.len() {
+        let section_id = bytes[pos];
+        pos += 1;
+        let (section_len, payload_start) = read_uleb128_u32(bytes, pos)?;
+        let payload_end = payload_start
+            .checked_add(section_len as usize)
+            .filter(|&end| end <= bytes.len())
+            .ok_or(WasmWorkerError::InvalidModule("wasm section exceeds payload bounds"))?;
+        if section_id == WASM_SECTION_IMPORT {
+            if seen_import_section {
+                return Err(WasmWorkerError::InvalidModule("duplicate wasm import section"));
+            }
+            seen_import_section = true;
+            let (import_count, count_end) = read_uleb128_u32(&bytes[..payload_end], payload_start)?;
+            if import_count > 0 {
+                return Err(WasmWorkerError::InvalidModule("wasm module must not declare imports"));
+            }
+            if count_end != payload_end {
+                return Err(WasmWorkerError::InvalidModule("malformed wasm import section"));
+            }
+        }
+        pos = payload_end;
+    }
     Ok(())
+}
+
+/// Validates an optional guest `rw_abi()` return value against [`RW_ABI_VERSION`].
+///
+/// Modules without an `rw_abi` export (`None`) remain accepted alongside modules returning
+/// [`RW_ABI_VERSION`]; any other version returns [`WasmWorkerError::InvalidModule`].
+pub fn validate_abi_version(version: Option<u32>) -> Result<(), WasmWorkerError> {
+    match version {
+        None | Some(RW_ABI_VERSION) => Ok(()),
+        Some(_) => Err(WasmWorkerError::InvalidModule("unsupported rw_abi version")),
+    }
+}
+
+/// Maps a worker-reported `invalid_module` reason tag onto a static diagnostic string.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn invalid_module_reason(reason: &str) -> &'static str {
+    match reason {
+        "imports" => "wasm module must not declare imports",
+        "missing_exports" => "wasm module missing required exports",
+        "abi_mismatch" => "unsupported rw_abi version",
+        "abi_invalid" => "invalid rw_abi export",
+        "compile" => "wasm module failed compilation",
+        _ => "wasm module failed pre-init validation",
+    }
 }
 
 /// Validates a `.wasm` payload against `config.max_wasm_bytes`, optional
 /// `config.expected_size`, optional `config.blake3` digest (constant-time comparison via
-/// [`rune_core::blake3::Hash`]), and the `\0asm` magic header.
+/// [`rune_core::blake3::Hash`]), and [`validate_wasm_bytes`].
 ///
 /// Callers that omit both `expected_size` and `blake3` get the same checks as
 /// [`validate_wasm_bytes`].
@@ -482,8 +603,10 @@ pub fn verify_wasm_bytes(bytes: &[u8], config: &WasmWorkerConfig) -> Result<(), 
 /// timeout, or `max_wasm_bytes` cap failures; `Some(bytes)` for a bounded payload).
 ///
 /// Pinned configs (`blake3` or `expected_size` set) preserve [`verify_wasm_bytes`] errors so
-/// truncated or bad-magic payloads report [`WasmWorkerError::Integrity`]. Unpinned configs keep
-/// [`WasmWorkerError::FetchFailed`] for any rejected fetched payload.
+/// truncated or bad-magic payloads report [`WasmWorkerError::Integrity`]. Unpinned configs also
+/// preserve [`WasmWorkerError::InvalidModule`] for bounded payloads with a valid `\0asm` header
+/// (such as modules declaring imports), while keeping [`WasmWorkerError::FetchFailed`] for
+/// short, oversized, or bad-magic responses.
 pub(crate) fn classify_fetched_wasm(
     bytes: Option<&[u8]>,
     config: &WasmWorkerConfig,
@@ -492,7 +615,14 @@ pub(crate) fn classify_fetched_wasm(
         return Err(WasmWorkerError::FetchFailed);
     };
     let check = verify_wasm_bytes(bytes, config);
-    if config.has_integrity_pin() { check } else { check.map_err(|_| WasmWorkerError::FetchFailed) }
+    let bounded_wasm_header = bytes.len() >= MIN_WASM_BYTES
+        && bytes.len() <= config.max_wasm_bytes
+        && bytes[..WASM_MAGIC.len()] == WASM_MAGIC;
+    if config.has_integrity_pin() || bounded_wasm_header {
+        check
+    } else {
+        check.map_err(|_| WasmWorkerError::FetchFailed)
+    }
 }
 
 /// Normalizes and validates a `.wasm` module URL, rejecting empty strings, control characters,
@@ -511,6 +641,10 @@ pub fn validate_module_url(raw: &str) -> Result<String, WasmWorkerError> {
     }
     Ok(trimmed.to_owned())
 }
+
+#[cfg(test)]
+#[path = "wasm_worker/contract_tests.rs"]
+mod contract_tests;
 
 #[cfg(test)]
 #[path = "wasm_worker_tests.rs"]

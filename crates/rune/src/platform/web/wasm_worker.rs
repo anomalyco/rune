@@ -18,14 +18,15 @@ use crate::machine::Attempt;
 pub use crate::platform::wasm_worker::{
     DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_INIT_DEADLINE_MS, DEFAULT_MAX_BACKOFF_MS,
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_QUEUED,
-    DEFAULT_MAX_WASM_BYTES, DEFAULT_REQUEST_DEADLINE_MS, MIN_WASM_BYTES, WASM_MAGIC,
-    WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_VERSION, WasmWorkerConfig, WasmWorkerError,
-    WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind, decode_reply_frame,
-    decode_request_frame, encode_reply_frame, encode_request_frame, validate_module_url,
-    validate_wasm_bytes, verify_wasm_bytes,
+    DEFAULT_MAX_WASM_BYTES, DEFAULT_REQUEST_DEADLINE_MS, MIN_WASM_BYTES, RW_ABI_EXPORT,
+    RW_ABI_VERSION, WASM_MAGIC, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_VERSION, WasmWorkerConfig,
+    WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind,
+    decode_reply_frame, decode_request_frame, encode_reply_frame, encode_request_frame,
+    validate_abi_version, validate_module_url, validate_wasm_bytes, verify_wasm_bytes,
 };
 use crate::platform::wasm_worker::{
     WorkerEffect, WorkerEvent, WorkerMachine, classify_fetched_wasm, drive_machine,
+    invalid_module_reason,
 };
 
 #[wasm_bindgen(module = "/src/platform/web/wasm_worker.js")]
@@ -55,6 +56,7 @@ extern "C" {
         on_init_err: &js_sys::Function,
         on_reply: &js_sys::Function,
         on_error: &js_sys::Function,
+        on_invalid_module: &js_sys::Function,
     ) -> JsValue;
 
     #[wasm_bindgen(js_name = postWorkerRequest)]
@@ -83,7 +85,8 @@ struct PendingJob {
 
 /// Defers dropping retired `wasm_bindgen::Closure` containers onto the next microtask.
 ///
-/// A JS->Wasm callback (`on_done`, timer `cb`, `on_ready`, `on_init_err`, `on_reply`, `on_error`)
+/// A JS->Wasm callback (`on_done`, timer `cb`, `on_ready`, `on_init_err`, `on_invalid_module`,
+/// `on_reply`, `on_error`)
 /// can synchronously dispose, abort, kill, or replace its own owner. Dropping a `Closure` while
 /// its own frame is still on the JS->Wasm call stack frees the closure underneath the running
 /// invocation; cancelling the JS handle immediately and deferring only the `Closure` drop
@@ -97,6 +100,7 @@ fn defer_drop<T: 'static>(value: T) {
 struct LiveWorkerClosures {
     _on_ready: Closure<dyn FnMut()>,
     _on_init_err: Closure<dyn FnMut()>,
+    _on_invalid_module: Closure<dyn FnMut(String)>,
     _on_reply: Closure<dyn FnMut(js_sys::Uint8Array, bool)>,
     _on_error: Closure<dyn FnMut()>,
 }
@@ -173,9 +177,10 @@ pub struct WasmWorker {
 
 impl WasmWorker {
     /// Creates a worker host that lazily fetches and validates the `.wasm` module at `url`
-    /// (including optional `config.expected_size` and `config.blake3` checks) on the first
+    /// (including optional `config.expected_size` and `config.blake3` checks, zero-import
+    /// validation, required exports, and optional `rw_abi()` compatibility) on the first
     /// [`WasmWorker::request`], failing without retry with [`WasmWorkerError::Integrity`] on
-    /// size or digest mismatch.
+    /// size or digest mismatch or [`WasmWorkerError::InvalidModule`] on contract violations.
     pub fn from_url(
         url: impl AsRef<str>,
         config: WasmWorkerConfig,
@@ -195,8 +200,9 @@ impl WasmWorker {
     }
 
     /// Creates a worker host backed by pre-loaded `.wasm` bytes (validated immediately against
-    /// `config.max_wasm_bytes`, optional `config.expected_size`, optional `config.blake3`, and
-    /// `\0asm` magic).
+    /// `config.max_wasm_bytes`, optional `config.expected_size`, optional `config.blake3`,
+    /// `\0asm` v1 framing, and zero declared imports; required exports and optional `rw_abi()`
+    /// version compatibility are checked before serving requests).
     pub fn from_bytes(
         wasm_bytes: impl Into<Arc<[u8]>>,
         config: WasmWorkerConfig,
@@ -435,6 +441,16 @@ fn spawn(cell: &Rc<RefCell<Inner>>, id: Attempt) -> bool {
         }
     });
 
+    let weak_invalid = Rc::downgrade(cell);
+    let on_invalid_module = Closure::<dyn FnMut(String)>::new(move |reason: String| {
+        if let Some(strong) = weak_invalid.upgrade() {
+            drive(
+                &strong,
+                WorkerEvent::InvalidModule { worker: id, reason: invalid_module_reason(&reason) },
+            );
+        }
+    });
+
     let weak_reply = Rc::downgrade(cell);
     let on_reply = Closure::<dyn FnMut(js_sys::Uint8Array, bool)>::new(
         move |arr: js_sys::Uint8Array, fatal: bool| {
@@ -466,6 +482,7 @@ fn spawn(cell: &Rc<RefCell<Inner>>, id: Attempt) -> bool {
         on_init_err.as_ref().unchecked_ref(),
         on_reply.as_ref().unchecked_ref(),
         on_error.as_ref().unchecked_ref(),
+        on_invalid_module.as_ref().unchecked_ref(),
     );
     if handle.is_null() || handle.is_undefined() {
         return false;
@@ -482,6 +499,7 @@ fn spawn(cell: &Rc<RefCell<Inner>>, id: Attempt) -> bool {
         closures: Some(LiveWorkerClosures {
             _on_ready: on_ready,
             _on_init_err: on_init_err,
+            _on_invalid_module: on_invalid_module,
             _on_reply: on_reply,
             _on_error: on_error,
         }),

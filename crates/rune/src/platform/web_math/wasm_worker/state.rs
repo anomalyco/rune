@@ -38,6 +38,7 @@ pub(crate) enum WorkerEvent<J> {
     SpawnFailed { worker: Attempt, now: f64 },
     Ready { worker: Attempt, now: f64 },
     InitFailed { worker: Attempt, now: f64 },
+    InvalidModule { worker: Attempt, reason: &'static str },
     Crashed { worker: Attempt, now: f64 },
     PostFailed { request_id: Attempt, now: f64 },
     ReplyFrame { worker: Attempt, frame: Vec<u8>, fatal: bool, now: f64 },
@@ -201,6 +202,14 @@ impl<J: Clone> WorkerMachine<J> {
                 fx.push(WorkerEffect::Kill { worker });
                 self.fail_queue(WasmWorkerError::InitFailed, &mut fx);
                 self.restart(now, &mut fx);
+            }
+            (WorkerState::Starting { worker, .. }, WorkerEvent::InvalidModule { worker: w, reason })
+                if w == worker =>
+            {
+                let err = WasmWorkerError::InvalidModule(reason);
+                self.state = WorkerState::ModuleFailed(err);
+                fx.push(WorkerEffect::Kill { worker });
+                self.fail_queue(err, &mut fx);
             }
             (WorkerState::Starting { worker, .. }, WorkerEvent::Crashed { worker: w, now })
                 if w == worker =>

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    RW_ABI_EXPORT,
+    RW_ABI_VERSION,
     WIRE_HEADER_BYTES,
     WIRE_KIND_REPLY_ERR,
     WIRE_KIND_REPLY_OK,
@@ -242,10 +244,10 @@ test('generated worker script executes real WebAssembly module over RW01 binary 
     assert.equal(decAfterTrap.kind, WIRE_KIND_REPLY_ERR);
     assert.equal(decAfterTrap.requestId, 4);
 
-    // 5. Missing required export emits init_err.
+    // 5. Missing required export emits invalid_module (missing_exports).
     const emptyWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
     await fakeSelf.onmessage({ data: { kind: 'init', wasm: emptyWasm.buffer } });
-    assert.deepEqual(posted.shift().msg, { kind: 'init_err' });
+    assert.deepEqual(posted.shift().msg, { kind: 'invalid_module', reason: 'missing_exports' });
 });
 
 test('spawnWorker creates and revokes Blob URL cleanly on terminate and failure', async () => {
@@ -753,4 +755,233 @@ test('fetchWasmModule forwards bounded short and bad-magic payloads only when pi
     }), 16, true);
     assert.equal(lyingShort.got, null);
     assert.match(lyingShort.error?.message ?? '', /exceeds max_wasm_bytes/);
+});
+
+function buildContractWasm({
+    importFn = false,
+    omit = null,
+    memoryAsFunc = false,
+    abi = null,
+} = {}) {
+    const leb = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do {
+            let b = v & 0x7f;
+            v >>>= 7;
+            if (v !== 0) b |= 0x80;
+            out.push(b);
+        } while (v !== 0);
+        return out;
+    };
+    const sleb = (n) => {
+        const out = [];
+        let v = n | 0;
+        let more = true;
+        while (more) {
+            let b = v & 0x7f;
+            v >>= 7;
+            if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) {
+                more = false;
+            } else {
+                b |= 0x80;
+            }
+            out.push(b);
+        }
+        return out;
+    };
+    const str = (s) => [s.length, ...[...s].map((c) => c.charCodeAt(0))];
+    const sec = (id, body) => [id, ...leb(body.length), ...body];
+    const fnEntry = (b) => [...leb(b.length), ...b];
+
+    const types = [
+        [0x60, 1, 0x7f, 1, 0x7f], // 0: (i32) -> i32
+        [0x60, 0, 1, 0x7f],       // 1: () -> i32
+        [0x60, 0, 0],             // 2: () -> ()
+        [0x60, 0, 1, 0x7e],       // 3: () -> i64
+    ];
+    const typeSec = sec(1, [types.length, ...types.flat()]);
+    const importSec = importFn
+        ? sec(2, [1, ...str('env'), ...str('log'), 0x00, 2])
+        : [];
+    const fnBase = importFn ? 1 : 0;
+
+    // Defined functions: alloc_input (0), out_ptr (1), run (0), optional extra.
+    const funcTypes = [0, 1, 0];
+    const bodies = [
+        [0, 0x41, 16, 0x0b],
+        [0, 0x41, 16, 0x0b],
+        [0, 0x41, 0, 0x0b],
+    ];
+    const exports = [];
+    if (omit !== 'alloc_input') exports.push([...str('alloc_input'), 0x00, fnBase]);
+    if (omit !== 'out_ptr') exports.push([...str('out_ptr'), 0x00, fnBase + 1]);
+    if (omit !== 'run') exports.push([...str('run'), 0x00, fnBase + 2]);
+
+    const memSec = memoryAsFunc ? [] : sec(5, [1, 0x00, 1]);
+    if (omit !== 'memory') {
+        if (memoryAsFunc) {
+            exports.push([...str('memory'), 0x00, fnBase + 1]);
+        } else {
+            exports.push([...str('memory'), 0x02, 0]);
+        }
+    }
+
+    let globalSec = [];
+    if (abi && abi.kind === 'i32') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(1);
+        bodies.push([0, 0x41, ...sleb(abi.value), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'i64') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(3);
+        bodies.push([0, 0x42, ...sleb(abi.value), 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'arity1') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(0);
+        bodies.push([0, 0x41, 1, 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'trap') {
+        const idx = fnBase + funcTypes.length;
+        funcTypes.push(1);
+        bodies.push([0, 0x00, 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x00, idx]);
+    } else if (abi && abi.kind === 'global') {
+        globalSec = sec(6, [1, 0x7f, 0x00, 0x41, 1, 0x0b]);
+        exports.push([...str(RW_ABI_EXPORT), 0x03, 0]);
+    }
+
+    const funcSec = sec(3, [funcTypes.length, ...funcTypes]);
+    const expSec = sec(7, [exports.length, ...exports.flat()]);
+    const codeSec = sec(10, [bodies.length, ...bodies.map(fnEntry).flat()]);
+    return new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...typeSec, ...importSec, ...funcSec, ...memSec, ...globalSec, ...expSec, ...codeSec,
+    ]);
+}
+
+test('worker script enforces zero-import, required-export, and optional rw_abi() pre-init checks', async () => {
+    assert.equal(RW_ABI_EXPORT, 'rw_abi');
+    assert.equal(RW_ABI_VERSION, 1);
+
+    const script = buildWorkerScript({
+        alloc: 'alloc_input',
+        call: 'run',
+        outPtr: 'out_ptr',
+        memory: 'memory',
+        maxInputBytes: 64,
+        maxOutputBytes: 64,
+    });
+    const posted = [];
+    const fakeSelf = {
+        onmessage: null,
+        postMessage(msg, transfer) { posted.push({ msg, transfer }); },
+    };
+    new Function('self', script)(fakeSelf);
+
+    const runInit = async (wasm) => {
+        let instantiateCalls = 0;
+        const origInstantiate = WebAssembly.instantiate;
+        WebAssembly.instantiate = (...args) => {
+            instantiateCalls += 1;
+            return origInstantiate.apply(WebAssembly, args);
+        };
+        try {
+            await fakeSelf.onmessage({ data: { kind: 'init', wasm: wasm.slice().buffer } });
+        } finally {
+            WebAssembly.instantiate = origInstantiate;
+        }
+        return { msg: posted.shift().msg, instantiateCalls };
+    };
+
+    // Valid modules: without rw_abi and with rw_abi() == RW_ABI_VERSION.
+    assert.deepEqual(await runInit(buildContractWasm()), { msg: { kind: 'ready' }, instantiateCalls: 1 });
+    assert.deepEqual(
+        await runInit(buildContractWasm({ abi: { kind: 'i32', value: RW_ABI_VERSION } })),
+        { msg: { kind: 'ready' }, instantiateCalls: 1 },
+    );
+
+    // Pre-instantiate rejections never call WebAssembly.instantiate.
+    assert.deepEqual(
+        await runInit(buildContractWasm({ importFn: true })),
+        { msg: { kind: 'invalid_module', reason: 'imports' }, instantiateCalls: 0 },
+    );
+    for (const missing of ['alloc_input', 'run', 'out_ptr', 'memory']) {
+        assert.deepEqual(
+            await runInit(buildContractWasm({ omit: missing })),
+            { msg: { kind: 'invalid_module', reason: 'missing_exports' }, instantiateCalls: 0 },
+        );
+    }
+    assert.deepEqual(
+        await runInit(buildContractWasm({ memoryAsFunc: true })),
+        { msg: { kind: 'invalid_module', reason: 'missing_exports' }, instantiateCalls: 0 },
+    );
+    assert.deepEqual(
+        await runInit(buildContractWasm({ abi: { kind: 'global' } })),
+        { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 0 },
+    );
+    assert.deepEqual(
+        await runInit(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0xff])),
+        { msg: { kind: 'invalid_module', reason: 'compile' }, instantiateCalls: 0 },
+    );
+
+    // Post-instantiate rw_abi() mismatches and invalid signatures/traps.
+    for (const value of [0, 2, -1]) {
+        assert.deepEqual(
+            await runInit(buildContractWasm({ abi: { kind: 'i32', value } })),
+            { msg: { kind: 'invalid_module', reason: 'abi_mismatch' }, instantiateCalls: 1 },
+        );
+    }
+    assert.deepEqual(
+        await runInit(buildContractWasm({ abi: { kind: 'i64', value: 1 } })),
+        { msg: { kind: 'invalid_module', reason: 'abi_mismatch' }, instantiateCalls: 1 },
+    );
+    assert.deepEqual(
+        await runInit(buildContractWasm({ abi: { kind: 'arity1' } })),
+        { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 1 },
+    );
+    assert.deepEqual(
+        await runInit(buildContractWasm({ abi: { kind: 'trap' } })),
+        { msg: { kind: 'invalid_module', reason: 'abi_invalid' }, instantiateCalls: 1 },
+    );
+
+    // After a rejected init, inst remains null so requests return fatal ReplyErr.
+    const req = encodeWireFrame(WIRE_KIND_REQUEST, 9, new Uint8Array([1]));
+    await fakeSelf.onmessage({ data: { kind: 'req', frame: req.buffer } });
+    const afterReject = posted.shift();
+    assert.equal(afterReject.msg.fatal, true);
+    assert.equal(decodeWireFrame(new Uint8Array(afterReject.msg.frame), 64).kind, WIRE_KIND_REPLY_ERR);
+
+    // spawnWorker forwards invalid_module to onInvalidModule (and falls back to onInitErr when omitted).
+    const workers = [];
+    class StubWorker {
+        constructor() { this.onmessage = null; this.onerror = null; workers.push(this); }
+        postMessage() {}
+        terminate() {}
+    }
+    const stubUrl = { createObjectURL: () => 'blob:contract-test', revokeObjectURL: () => {} };
+    await withGlobals({ Worker: StubWorker, URL: stubUrl }, () => {
+        const wasm = buildContractWasm();
+        const reasons = [];
+        let initErrs = 0;
+        const h1 = spawnWorker(
+            wasm, 'alloc_input', 'run', 'out_ptr', 'memory', 64, 64,
+            () => {}, () => { initErrs += 1; }, () => {}, () => {},
+            (reason) => { reasons.push(reason); },
+        );
+        workers[0].onmessage({ data: { kind: 'invalid_module', reason: 'abi_mismatch' } });
+        assert.deepEqual(reasons, ['abi_mismatch']);
+        assert.equal(initErrs, 0);
+        terminateWorkerHandle(h1);
+
+        const h2 = spawnWorker(
+            wasm, 'alloc_input', 'run', 'out_ptr', 'memory', 64, 64,
+            () => {}, () => { initErrs += 1; }, () => {}, () => {},
+        );
+        workers[1].onmessage({ data: { kind: 'invalid_module', reason: 'imports' } });
+        assert.equal(initErrs, 1);
+        terminateWorkerHandle(h2);
+    });
 });
