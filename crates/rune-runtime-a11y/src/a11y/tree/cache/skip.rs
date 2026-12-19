@@ -163,6 +163,7 @@ fn find_in_unclaimed_gaps(
 
 #[doc(hidden)] pub struct SkipCtx {
     #[doc(hidden)] pub present_len: usize,
+    #[doc(hidden)] pub same_topology: bool,
     #[doc(hidden)] pub modal_clean: bool,
     #[doc(hidden)] pub relations_dirty: bool,
     #[doc(hidden)] pub caret_dirty: bool,
@@ -245,10 +246,18 @@ fn find_in_unclaimed_gaps(
     }
     let prev_nodes = &cache.prev.nodes;
     if ctx.drawn_gen_same && same_shift && o == i {
-        debug_assert!(
-            (1..len).all(|k| nodes[i + k].epoch() == prev_nodes[o + k].epoch),
-            "box_clean reused span interior epoch diverged"
-        );
+        if ctx.same_topology {
+            for k in 1..len {
+                if nodes[i + k].epoch() != prev_nodes[o + k].epoch {
+                    return None;
+                }
+            }
+        } else {
+            debug_assert!(
+                (1..len).all(|k| nodes[i + k].epoch() == prev_nodes[o + k].epoch),
+                "box_clean reused span interior epoch diverged"
+            );
+        }
     } else {
         let drawn = view.drawn();
         let prev_drawn = &cache.prev_drawn;

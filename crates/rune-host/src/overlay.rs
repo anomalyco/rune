@@ -499,6 +499,9 @@ impl Backing {
     #[doc(hidden)] pub hidden_pace: crate::window::HiddenPace,
     /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
     #[doc(hidden)] pub app_woken: Option<crate::window::WakeGate>,
+    /// Set when the live accessibility adapter's waker fires so `a11y_turn` probes
+    /// `system_screen_reader_active()` only after an actual accessibility wake or attach.
+    #[doc(hidden)] pub a11y_woken: Option<Arc<AtomicBool>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[doc(hidden)] pub frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).

@@ -75,6 +75,8 @@ use crate::machine::{Attempt, Effects};
     #[doc(hidden)] pub clamp_pending: bool,
     #[doc(hidden)] pub has_tx_watch: bool,
     #[doc(hidden)] pub tell_followups: u8,
+    #[doc(hidden)] pub scoped_anchors_skipped: bool,
+    #[doc(hidden)] pub scoped_anchor_skips: Vec<usize>,
 }
 
 impl ScrollTables {
@@ -104,6 +106,8 @@ impl ScrollTables {
             clamp_pending: false,
             has_tx_watch: false,
             tell_followups: 0,
+            scoped_anchors_skipped: false,
+            scoped_anchor_skips: Vec::new(),
         }
     }
 
@@ -113,10 +117,7 @@ impl ScrollTables {
         self.wheel_glide && !reduced_motion && !settled
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn wheel_glide(&self) -> bool {
-        self.wheel_glide
-    }
+    #[inline] #[doc(hidden)] pub fn wheel_glide(&self) -> bool { self.wheel_glide }
 
     #[inline]
     #[doc(hidden)] pub fn set_wheel_glide(&mut self, on: bool) {
@@ -295,10 +296,7 @@ impl ScrollTables {
     }
 
     /// A user or explicit scroll ends the holds and reveals that would pull the view back.
-    #[inline]
-    #[doc(hidden)] pub fn drop_holds(&mut self) {
-        self.requests.step(Event::Cancel);
-    }
+    #[inline] #[doc(hidden)] pub fn drop_holds(&mut self) { self.requests.step(Event::Cancel); self.clear_scoped_anchor_skips(); }
 
     /// Whether a `Tx::keep_on_screen` holds a stuck header (`Hold`).
     #[inline]
@@ -614,7 +612,7 @@ impl<I: Fn(&str) -> Option<usize>> Transition for FoldOpens<'_, I> {
 impl<P: Fn(&str) -> bool> Transition for EndTakesOver<'_, P> {
     fn apply(self, requests: &mut Requests) -> Effects<Effect> {
         let Self { giving, pinned } = self;
-        requests.keeps.retain(|k| !(k.hold.as_ref().is_some_and(|h| giving.contains(&&h.path)) && pinned(&k.viewport)));
+        requests.keeps.retain(|k| !(k.hold.as_ref().is_some_and(|h| giving.iter().any(|g| g.as_str() == h.path.as_str())) && pinned(&k.viewport)));
         Effects::none()
     }
 }

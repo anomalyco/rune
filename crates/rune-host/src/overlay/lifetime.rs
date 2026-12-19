@@ -83,6 +83,7 @@ impl OverlayCore {
         let dark = crate::platform::preferences::reread_dark().unwrap_or(self.dark);
         self.dark = dark;
         rt.set_system_dark(dark);
+        let _ = Self::take_a11y_woken(self.a11y_woken.as_deref());
         crate::input::host_events::refresh_accessibility_preferences(rt);
         if !was_dirty && rt.stale() {
             self.dirty = true;

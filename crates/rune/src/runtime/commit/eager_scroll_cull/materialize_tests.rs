@@ -881,15 +881,15 @@ fn scoped_reveal_and_request_pin_merging_stay_isolated() {
     };
     let mut reqs = Requests::default();
     reqs.keeps.push(Keep {
-        path: p150_title,
-        viewport: vp_a_path.clone(),
+        path: p150_title.into(),
+        viewport: vp_a_path.as_str().into(),
         was: 0.0,
         virtual_row: None,
-        hold: Some(Hold { path: p180, inset: 0.0, just_finished_give: false, just_finished_shut_frames: 0 }),
+        hold: Some(Hold { path: p180.into(), inset: 0.0, just_finished_give: false, just_finished_shut_frames: 0 }),
         fallbacks: vec![
-            KeepCandidate { path: p210, was: 34.0, virtual_row: None },
-            KeepCandidate { path: p0, was: 0.0, virtual_row: None },
-            KeepCandidate { path: format!("{vp_a_path}/rows/row-9999"), was: 0.0, virtual_row: None },
+            KeepCandidate { path: p210.into(), was: 34.0, virtual_row: None },
+            KeepCandidate { path: p0.into(), was: 0.0, virtual_row: None },
+            KeepCandidate { path: format!("{vp_a_path}/rows/row-9999").into(), was: 0.0, virtual_row: None },
         ],
         explicit: true,
     });

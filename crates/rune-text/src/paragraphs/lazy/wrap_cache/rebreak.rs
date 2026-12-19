@@ -6,9 +6,18 @@
 use std::cell::Cell;
 
 use super::super::super::{Flow, Found, RUN_LINES, keying};
-use super::super::{AsciiLine, AsciiPairCache, FixedWrapCfg, advance_waiting_y};
-use super::groups::{BreakGroupPlan, MonoCellSums, measure_break_groups};
+use super::super::ascii::AsciiPairTable;
+use super::super::fixed_wrap::printable_ascii_mask;
+use super::super::{
+    AsciiLine, AsciiPairCache, FixedWrapCfg, FixedWrapMetrics, advance_waiting_y, printable,
+};
+use super::groups::{BreakGroupPlan, MonoCellSums, measure_break_groups, pair_break};
 use super::{FixedWrapCache, WrapCacheCursor, WrapCacheStamp, WrapStage};
+
+/// Minimum and maximum source-row byte lengths eligible for the overflow-only forward `f32`
+/// `wrap_anywhere` scan (keeps the stack prefix buffer at `516` bytes and avoids short-row churn).
+pub(super) const OVERFLOW_MIN_BYTES: usize = 24;
+pub(super) const OVERFLOW_MAX_BYTES: usize = 128;
 
 #[cfg(test)]
 thread_local! {
@@ -17,6 +26,8 @@ thread_local! {
     static WRAP_CACHE_GROUP_HITS: Cell<usize> = const { Cell::new(0) };
     static WRAP_CACHE_RUN_DIGEST_HITS: Cell<usize> = const { Cell::new(0) };
     static WRAP_CACHE_RUN_REHASHES: Cell<usize> = const { Cell::new(0) };
+    static OVERFLOW_SCAN_HITS: Cell<usize> = const { Cell::new(0) };
+    static OVERFLOW_KEYING_HITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -46,6 +57,194 @@ fn record_rebreak_counters(_hits: usize, _misses: usize, _group_hits: usize, _di
         if _digest_hits != 0 { WRAP_CACHE_RUN_DIGEST_HITS.with(|c| c.set(c.get().saturating_add(_digest_hits))); }
         if _rehashes != 0 { WRAP_CACHE_RUN_REHASHES.with(|c| c.set(c.get().saturating_add(_rehashes))); }
     }
+}
+
+#[inline]
+fn record_overflow_scan_hits(_n: usize) {
+    #[cfg(test)]
+    if _n != 0 {
+        OVERFLOW_SCAN_HITS.with(|c| c.set(c.get().saturating_add(_n)));
+    }
+}
+
+#[inline]
+fn record_overflow_keying_hit() {
+    #[cfg(test)]
+    OVERFLOW_KEYING_HITS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[inline]
+fn overflow_cfg_ok(ascii: &AsciiLine, fw: FixedWrapCfg) -> bool {
+    fw.proportional
+        && fw.wrap_anywhere
+        && ascii.all_positive
+        && fw.max_width.is_finite()
+        && fw.max_width > 0.0
+        && ascii.shape_plan.as_ref().is_some_and(|sp| sp.has_kern)
+}
+
+/// Measures a pre-validated printable-ASCII (`0x20..0x7f`), tab-free, proportional `wrap_anywhere`
+/// row using sequential forward `f32` accumulation, searching for a soft or emergency break only on
+/// overflow.
+///
+/// Reproduces `FixedWrapCfg::measure_validated_bytes` to 0 ULP (including `widths`, `height`,
+/// `lines`, and `[w_lo, w_hi)`) as well as exact visual-line break indices, returning `None` if any
+/// pair/tail advance is non-positive/non-finite or any prefix/lookahead sum overflows `f32` so the
+/// caller falls back to the baseline scanner.
+fn measure_overflow_inner(
+    avail: f32,
+    line_h: f32,
+    bytes: &[u8],
+    pair_table: &AsciiPairTable,
+    px: &mut [f32; OVERFLOW_MAX_BYTES + 1],
+    mut on_break: impl FnMut(usize, usize),
+) -> Option<FixedWrapMetrics> {
+    let n = bytes.len();
+    debug_assert!((OVERFLOW_MIN_BYTES..=OVERFLOW_MAX_BYTES).contains(&n));
+    let last = n - 1;
+    let adv_at = |idx: usize| -> f32 { pair_table.advance(bytes[idx], bytes.get(idx + 1).copied()) };
+    let sum_ws_rev = |ws_start: usize, end: usize| -> f32 {
+        let mut sum = 0.0_f32;
+        let mut j = end;
+        while j > ws_start {
+            j -= 1;
+            sum += adv_at(j);
+        }
+        sum
+    };
+    let (mut width, mut full_width, mut lines) = (0.0_f32, 0.0_f32, 0u32);
+    let (mut w_lo, mut w_hi, mut valid) = (0.0_f32, f32::INFINITY, true);
+    let mut line_start = 0usize;
+    while line_start < n {
+        let mut cur_x = 0.0_f32;
+        let mut k = line_start;
+        let mut overflow_next_x = 0.0_f32;
+        while k < last {
+            px[k] = cur_x;
+            let b = bytes[k];
+            let adv = pair_table.advance(b, Some(bytes[k + 1]));
+            let next_x = cur_x + adv;
+            if !(adv > 0.0 && next_x.is_finite()) {
+                return None;
+            }
+            if next_x > avail && b != b' ' && k > line_start {
+                overflow_next_x = next_x;
+                break;
+            }
+            cur_x = next_x;
+            k += 1;
+        }
+        if k == last {
+            px[last] = cur_x;
+            let b = bytes[last];
+            let adv = pair_table.advance(b, None);
+            let next_x = cur_x + adv;
+            if !(adv > 0.0 && next_x.is_finite()) {
+                return None;
+            }
+            if next_x > avail && b != b' ' && last > line_start {
+                overflow_next_x = next_x;
+            } else {
+                cur_x = next_x;
+                k = n;
+            }
+        }
+        if k == n {
+            let mut ws_start = n;
+            while ws_start > line_start && bytes[ws_start - 1] == b' ' {
+                ws_start -= 1;
+            }
+            // Under `wrap_anywhere` with positive advances, `has_break_opp` becomes true at
+            // `line_start + 1`, so `cur_fit_req` is the prefix width after the last non-space byte
+            // strictly past `line_start` (i.e. `ws_start >= line_start + 2`).
+            if ws_start >= line_start + 2 {
+                w_lo = w_lo.max(if ws_start == n { cur_x } else { px[ws_start] });
+            }
+            let hanging = if ws_start < n {
+                if cur_x <= avail {
+                    w_lo = w_lo.max(cur_x);
+                } else {
+                    valid = false;
+                }
+                let ca = sum_ws_rev(ws_start, n);
+                ca - (ca - ca.min(cur_x - avail).max(0.0))
+            } else {
+                0.0
+            };
+            width = width.max(cur_x - hanging);
+            full_width = full_width.max(cur_x);
+            lines = lines.saturating_add(1);
+            on_break(line_start, n);
+            break;
+        }
+        // Overflow at `k > line_start` with `bytes[k] != b' '`: locate the last soft break in
+        // `(line_start + 1)..=k`, or take the emergency cut directly at `k`.
+        let mut s = k;
+        while s > line_start && !pair_break(bytes, s) {
+            s -= 1;
+        }
+        let (bp_idx, bp_x) = if s > line_start {
+            let mut look_x = overflow_next_x;
+            let mut word_max_x = overflow_next_x;
+            let mut j = k + 1;
+            while j < n && !pair_break(bytes, j) {
+                let bj = bytes[j];
+                let adv = adv_at(j);
+                look_x += adv;
+                if !(adv > 0.0 && look_x.is_finite()) {
+                    return None;
+                }
+                if bj != b' ' {
+                    word_max_x = word_max_x.max(look_x);
+                }
+                j += 1;
+            }
+            w_hi = w_hi.min(word_max_x);
+            (s, px[s])
+        } else {
+            w_hi = w_hi.min(overflow_next_x);
+            (k, cur_x)
+        };
+        let mut ws_start = bp_idx;
+        while ws_start > line_start && bytes[ws_start - 1] == b' ' {
+            ws_start -= 1;
+        }
+        if ws_start >= line_start + 2 {
+            w_lo = w_lo.max(px[ws_start]);
+        }
+        let hanging = if ws_start < bp_idx { sum_ws_rev(ws_start, bp_idx) } else { 0.0 };
+        width = width.max(bp_x - hanging);
+        full_width = full_width.max(bp_x);
+        lines = lines.saturating_add(1);
+        on_break(line_start, bp_idx);
+        line_start = bp_idx;
+    }
+    let (out_lo, out_hi) =
+        if valid && avail >= w_lo && avail < w_hi { (w_lo, w_hi) } else { (f32::INFINITY, 0.0) };
+    let height = advance_waiting_y(0.0, lines, line_h) as f32;
+    Some(FixedWrapMetrics { height, widths: [width, full_width], lines, has_tab: false, w_lo: out_lo, w_hi: out_hi })
+}
+
+#[cfg(test)]
+pub(super) fn measure_overflow_wrap_anywhere_with_breaks(
+    fw: FixedWrapCfg,
+    ascii: &AsciiLine,
+    bytes: &[u8],
+    pairs: Option<&AsciiPairCache>,
+) -> Option<(FixedWrapMetrics, Vec<(usize, usize)>)> {
+    if !(OVERFLOW_MIN_BYTES..=OVERFLOW_MAX_BYTES).contains(&bytes.len())
+        || !overflow_cfg_ok(ascii, fw)
+        || !printable(bytes)
+    {
+        return None;
+    }
+    let pair_table = pairs?.exact_table(ascii)?;
+    let mut px = [0.0_f32; OVERFLOW_MAX_BYTES + 1];
+    let mut breaks = Vec::new();
+    let m = measure_overflow_inner(fw.max_width, ascii.height, bytes, pair_table, &mut px, |s, e| {
+        breaks.push((s, e));
+    })?;
+    Some((m, breaks))
 }
 
 /// Borrowed monotonic row and break-group lookup into a stamp-verified prior [`FixedWrapCache`]
@@ -93,6 +292,73 @@ impl<'a> WrapCacheLookup<'a> {
             ws.push_row_keep_groups(new_start, byte_len, m, row.has_letter(), row.crlf());
         }
         Some((m.lines, m.widths, row.has_letter()))
+    }
+
+    /// Whether waiting-run re-keying can fold the `one_line_with_pairs` fit check and `fixed_wrap`
+    /// measurement into one overflow-only `wrap_anywhere` pass when no break-group plan applies.
+    #[inline]
+    pub(in crate::paragraphs) fn can_overflow_first(
+        edit: bool,
+        ascii: &AsciiLine,
+        fixed_wrap: Option<FixedWrapCfg>,
+        max_width: Option<f32>,
+    ) -> bool {
+        !edit
+            && fixed_wrap.is_some_and(|fw| {
+                overflow_cfg_ok(ascii, fw)
+                    && max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits())
+            })
+    }
+
+    /// Validates and classifies a `24..=128`-byte printable-ASCII `wrap_anywhere` row in one pass
+    /// during waiting-run re-keying when no compact break-group plan applies and the pair table is
+    /// warm. Returns `(fits_entry, Some(metrics))` only when the baseline `one_line` +
+    /// `measure_for_keying` rules would classify the row as wrapped (so callers stage it only
+    /// then), `(fits_entry, None)` for a single-line fit (including the `bound <= floor` shortcut),
+    /// or `None` to fall back cleanly to the ordinary path.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::paragraphs) fn measure_overflow_for_keying(
+        fw: FixedWrapCfg,
+        ascii: &AsciiLine,
+        bytes: &[u8],
+        floor: f32,
+        pairs: Option<&AsciiPairCache>,
+    ) -> Option<((f32, [f32; 2], u32, bool), Option<FixedWrapMetrics>)> {
+        if !(OVERFLOW_MIN_BYTES..=OVERFLOW_MAX_BYTES).contains(&bytes.len())
+            || !overflow_cfg_ok(ascii, fw)
+        {
+            return None;
+        }
+        let pairs = pairs?;
+        let plan = ascii.shape_plan.as_ref()?;
+        let mask = printable_ascii_mask(bytes)?;
+        if !plan.table.can_shape(bytes, mask, true, true) {
+            return None;
+        }
+        let mw = Some(fw.max_width);
+        let bound = bytes.len() as f32 * ascii.widest;
+        if bound <= floor && AsciiLine::fits_one_line(bound, mw) {
+            return Some(((ascii.height, [floor, floor], 1, false), None));
+        }
+        let pair_table = pairs.exact_table(ascii)?;
+        let mut px = [0.0_f32; OVERFLOW_MAX_BYTES + 1];
+        let m = measure_overflow_inner(fw.max_width, ascii.height, bytes, pair_table, &mut px, |_, _| {})?;
+        record_overflow_keying_hit();
+        if m.lines == 1 && AsciiLine::fits_one_line(m.widths[1], mw) {
+            Some(((ascii.height, [m.widths[1], m.widths[1]], 1, false), None))
+        } else {
+            Some(((m.height, m.widths, m.lines, true), Some(m)))
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::paragraphs) fn take_overflow_scan_hits() -> usize {
+        OVERFLOW_SCAN_HITS.with(|c| c.replace(0))
+    }
+
+    #[cfg(test)]
+    pub(in crate::paragraphs) fn take_overflow_keying_hits() -> usize {
+        OVERFLOW_KEYING_HITS.with(|c| c.replace(0))
     }
 }
 
@@ -201,6 +467,10 @@ pub(in crate::paragraphs) fn try_rebreak_fixed_wrap_run(
     let group_plan = BreakGroupPlan::from_ascii_cfg(ascii, fw);
     let mut mono_sums = MonoCellSums::default();
     let (mut hits, mut misses, mut group_hits, mut digest_hits, mut rehashes) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let overflow_ok = overflow_cfg_ok(ascii, fw) && pairs.is_some();
+    let mut overflow_pair_table: Option<&AsciiPairTable> = None;
+    let mut overflow_px = [0.0_f32; OVERFLOW_MAX_BYTES + 1];
+    let mut overflow_hits = 0usize;
     let mut cur_run: Option<SubRun> = None;
     let mut last_flow = start_flow;
     let mut expect = old_start;
@@ -233,8 +503,28 @@ pub(in crate::paragraphs) fn try_rebreak_fixed_wrap_run(
                     return rollback(out, stage, cursor);
                 }
                 let Some(words) = content.get(new_a..new_b) else { return rollback(out, stage, cursor); };
+                let bytes = words.as_bytes();
                 if let Some(p) = pairs { p.add_scan_bytes(byte_len); }
-                let m = fw.measure_validated_bytes(ascii, words.as_bytes(), row.has_tab(), pairs);
+                let overflow_m = if overflow_ok
+                    && !row.has_tab()
+                    && (OVERFLOW_MIN_BYTES..=OVERFLOW_MAX_BYTES).contains(&byte_len)
+                    && printable(bytes)
+                {
+                    if overflow_pair_table.is_none() {
+                        overflow_pair_table = pairs.and_then(|c| c.exact_table(ascii));
+                    }
+                    overflow_pair_table.and_then(|t| {
+                        measure_overflow_inner(mw, ascii.height, bytes, t, &mut overflow_px, |_, _| {})
+                    })
+                } else {
+                    None
+                };
+                let m = if let Some(m) = overflow_m {
+                    overflow_hits += 1;
+                    m
+                } else {
+                    fw.measure_validated_bytes(ascii, bytes, row.has_tab(), pairs)
+                };
                 if gw.is_empty() {
                     stage.push_row(new_a, byte_len, m, row.has_letter(), row.crlf());
                 } else {
@@ -296,5 +586,6 @@ pub(in crate::paragraphs) fn try_rebreak_fixed_wrap_run(
         return rollback(out, stage, cursor);
     }
     record_rebreak_counters(hits, misses, group_hits, digest_hits, rehashes);
+    record_overflow_scan_hits(overflow_hits);
     true
 }

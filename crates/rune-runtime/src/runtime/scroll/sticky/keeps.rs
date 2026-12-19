@@ -6,20 +6,20 @@ use super::*;
 /// or begins exiting during the commit.
 #[derive(Clone)]
 #[doc(hidden)] pub struct KeepCandidate {
-    pub path: String,
+    pub path: types::NodePath,
     pub was: f32,
     /// When the element lives inside a virtual row: `(virtual_list_path, row_key, y_in_row)`.
-    pub virtual_row: Option<(String, String, f32)>,
+    pub virtual_row: Option<(types::NodePath, String, f32)>,
 }
 
 /// One `Tx::keep_on_screen` or `El::scroll_anchor` anchor captured before a commit.
 #[derive(Clone)]
 #[doc(hidden)] pub struct Keep {
-    pub path: String,
-    pub viewport: String,
+    pub path: types::NodePath,
+    pub viewport: types::NodePath,
     pub was: f32,
     /// When the element lives inside a virtual row: `(virtual_list_path, row_key, y_in_row)`.
-    pub virtual_row: Option<(String, String, f32)>,
+    pub virtual_row: Option<(types::NodePath, String, f32)>,
     /// The element, or the header it's in, was stuck to the top: it stays there for the commit.
     pub hold: Option<Hold>,
     /// Ordered fallback candidates from `El::scroll_anchor` when `path` is removed by the commit.
@@ -45,7 +45,7 @@ impl Keep {
 /// the rows under it fold up to it before the scroll moves, on the same frame.
 #[derive(Clone)]
 #[doc(hidden)] pub struct Hold {
-    pub path: String,
+    pub path: types::NodePath,
     pub inset: f32,
     /// Set for the single frame where a `give_way` fold finishes and clears `GrowTrack::give`
     /// right before `lower_hold` applies its final descent delta; cleared immediately after
@@ -128,13 +128,13 @@ pub fn keep_deadband_pt(env_scale: f32) -> f32 {
 }
 
 impl RuntimeCore {
-    #[doc(hidden)] pub fn keep_virtual_row(&self, i: usize, s: usize) -> Option<(String, String, f32)> {
+    #[doc(hidden)] pub fn keep_virtual_row(&self, i: usize, s: usize) -> Option<(types::NodePath, String, f32)> {
         std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .take_while(|&p| p != s)
             .find_map(|r| {
                 let c = self.tree.nodes[r].parent()?;
                 self.commit.virtuals.get(self.tree.nodes[c].path.as_str()).is_some_and(|v| !v.horizontal).then(|| (
-                    self.tree.nodes[c].path.to_string(),
+                    self.tree.nodes[c].path.clone(),
                     self.tree.nodes[r].key.as_deref().unwrap_or_default().to_owned(),
                     self.tree.nodes[i].target[1] - self.tree.nodes[r].target[1],
                 ))
@@ -142,24 +142,37 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn build_keep_candidate(&self, i: usize, s: usize) -> KeepCandidate {
+        self.build_keep_candidate_shifted(i, s, s)
+    }
+
+    #[doc(hidden)] pub fn build_keep_candidate_shifted(&self, i: usize, s: usize, old_s: usize) -> KeepCandidate {
+        let old_i = old_s + (i - s);
         KeepCandidate {
-            path: self.tree.nodes[i].path.to_string(),
-            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s),
+            path: self.tree.nodes[i].path.clone(),
+            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
         }
     }
 
     #[doc(hidden)] pub fn build_keep(&self, i: usize, s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
-        let hold = self.scroll.stuck_header(&self.tree.nodes, self.tree.has_sticky, i, s).map(|h| Hold {
-            path: self.tree.nodes[h].path.to_string(),
-            inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, h, s),
-            just_finished_give: false,
-            just_finished_shut_frames: 0,
-        });
+        self.build_keep_shifted(i, s, s, fallbacks)
+    }
+
+    #[doc(hidden)] pub fn build_keep_shifted(&self, i: usize, s: usize, old_s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
+        let old_i = old_s + (i - s);
+        let hold = (self.tree.has_sticky && self.scroll.stuck.len() == self.paint.drawn.len())
+            .then(|| self.scroll.stuck_header_shifted(&self.tree.nodes, i, s, old_s))
+            .flatten()
+            .map(|h| Hold {
+                path: self.tree.nodes[h].path.clone(),
+                inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_s + (h - s), old_s),
+                just_finished_give: false,
+                just_finished_shut_frames: 0,
+            });
         Keep {
-            path: self.tree.nodes[i].path.to_string(),
-            viewport: self.tree.nodes[s].path.to_string(),
-            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s),
+            path: self.tree.nodes[i].path.clone(),
+            viewport: self.tree.nodes[s].path.clone(),
+            was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
             virtual_row: self.keep_virtual_row(i, s),
             hold,
             fallbacks,
@@ -171,12 +184,25 @@ impl RuntimeCore {
     /// last frame, before the commit moves it. Explicit `Tx::keep_on_screen` entries arrive
     /// after `El::scroll_anchor` captures and replace them on the same viewport.
     #[doc(hidden)] pub fn capture_keeps(&mut self, tx: &mut Tx) {
-        // The last frame's rects describe these nodes only until a commit replaces them.
+        self.capture_keeps_scoped(tx, false);
+    }
+
+    /// Like [`Self::capture_keeps`], optionally skipping exterior `El::scroll_anchor` viewports
+    /// when the upcoming commit is an eligible `CommitKind::Retained` splice.
+    #[doc(hidden)] pub fn capture_keeps_scoped(&mut self, tx: &mut Tx, scope_retained: bool) {
+        // The last frame's rects describe these nodes only until a commit replaces them; when a
+        // retained splice cleared `built`, restore deferred exterior anchor skips from `built_ids`
+        // instead of dropping them before the follow-up commit measures.
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
+            if !self.tree.built {
+                self.restore_scoped_anchor_keeps();
+            } else {
+                self.scroll.clear_scoped_anchor_skips();
+            }
             if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
             return;
         }
-        self.capture_anchor_keeps();
+        self.capture_anchor_keeps_scoped(scope_retained);
         for key in tx.take_cold(|cold| &mut cold.keep_on_screen) {
             let Some(i) = self.live_named(None, &key) else { continue };
             let Some(s) = self.viewport_of(i) else { continue };
@@ -194,9 +220,9 @@ impl RuntimeCore {
         self.live_index(path).filter(|&i| self.viewport_of(i) == Some(s))
     }
 
-    fn virtual_row_laid(&self, vr: &Option<(String, String, f32)>) -> Option<f64> {
+    fn virtual_row_laid(&self, vr: &Option<(types::NodePath, String, f32)>) -> Option<f64> {
         let (v_path, row_key, in_row) = vr.as_ref()?;
-        let v = self.commit.virtuals.get(v_path)?;
+        let v = self.commit.virtuals.get(v_path.as_str())?;
         if v.horizontal { return None; }
         let idx = v.index_of(row_key)?;
         Some(v.top + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
@@ -286,6 +312,11 @@ impl RuntimeCore {
                 moved = true;
             }
             if !moved || !self.virtual_window_changed() { break; }
+            if self.scroll.scoped_anchors_skipped {
+                self.scroll.requests.restore_keeps(keeps);
+                self.restore_scoped_anchor_keeps();
+                keeps = self.scroll.requests.take_keeps();
+            }
             self.commit_virtual_scroll(app, &Tx::default());
         }
         self.scroll.requests.restore_keeps(keeps);

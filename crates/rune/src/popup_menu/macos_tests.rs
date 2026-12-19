@@ -364,10 +364,47 @@ fn symbol_items_request_visible_image_on_main(_mtm: crate::testing::MainThreadMa
     }
 }
 
+#[test]
+fn badge_items_attach_native_badge_or_fallback_title() { crate::testing::on_main(); }
+
+fn badge_items_attach_native_badge_or_fallback_title_on_main(_mtm: crate::testing::MainThreadMarker) {
+    let spec = PopupMenu::new()
+        .item(PopupItem::new("plain", "Plain"))
+        .item(PopupItem::new("empty", "Empty").badge(""))
+        .item(PopupItem::new("host", "prod-db").badge("offline"));
+    let owned = make_owned(&spec);
+    let plain = owned.menu.item_at_index(0).expect("plain item");
+    let empty = owned.menu.item_at_index(1).expect("empty badge item");
+    let host = owned.menu.item_at_index(2).expect("badged item");
+
+    assert_eq!(plain.title().to_string(), "Plain");
+    assert_eq!(empty.title().to_string(), "Empty");
+    // SAFETY: `respondsToSelector:` guards macOS 14+ `NSMenuItem.badge` and
+    // `NSMenuItemBadge.stringValue` on live AppKit instances.
+    unsafe {
+        let has_badge: BOOL = msg_send![&host, respondsToSelector: sel!(badge)];
+        if from_objc_bool(has_badge) && rune_objc::lookup_class(c"NSMenuItemBadge").is_some() {
+            let plain_badge: *mut AnyObject = msg_send![&plain, badge];
+            let empty_badge: *mut AnyObject = msg_send![&empty, badge];
+            let host_badge: *mut AnyObject = msg_send![&host, badge];
+            assert!(plain_badge.is_null(), "item without badge has no NSMenuItemBadge");
+            assert!(empty_badge.is_null(), "empty badge does not attach an NSMenuItemBadge");
+            assert!(!host_badge.is_null(), "badged item attaches an NSMenuItemBadge");
+            let raw_str: *const AnyObject = msg_send![host_badge, stringValue];
+            let badge_str = rune_objc::NSString::retain_ptr(raw_str).expect("badge stringValue");
+            assert_eq!(badge_str.to_string(), "offline");
+            assert_eq!(host.title().to_string(), "prod-db");
+        } else {
+            assert_eq!(host.title().to_string(), "prod-db (offline)");
+        }
+    }
+}
+
 crate::testing::register_main_thread_tests! {
     cancelled_session_still_clears_menu_and_submenu_targets => cancelled_session_still_clears_menu_and_submenu_targets_on_main,
     normal_and_unwinding_sessions_clear_targets_and_resolve_once => normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main,
     run_menu_returns_dismissed_anchor_only_when_resolved_unpicked => run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main,
     synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly => synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main,
     symbol_items_request_visible_image => symbol_items_request_visible_image_on_main,
+    badge_items_attach_native_badge_or_fallback_title => badge_items_attach_native_badge_or_fallback_title_on_main,
 }

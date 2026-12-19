@@ -86,17 +86,28 @@ use crate::runtime::semantic::SemanticView;
 
     // Step 1: Match `old[i]`, compute contiguous subtree `end[i]`, scalar `geom_hash[i]`, and node flags.
     cache.reset_scan_scratch(n_nodes);
-    let reused_spans = if can_use_prev && !same_topology {
-        view.a11y_reused_spans(cache.prev_nodes_gen)
-    } else {
+    let identity_span = [crate::runtime::memo_reuse::A11yReusedSpan {
+        new_start: 0,
+        old_start: 0,
+        len: n_nodes as u32,
+        box_clean: true,
+        local_xy_clean: true,
+    }];
+    let reused_spans: &[crate::runtime::memo_reuse::A11yReusedSpan] = if !can_use_prev {
         &[]
+    } else if same_topology {
+        &identity_span
+    } else {
+        view.a11y_reused_spans(cache.prev_nodes_gen)
     };
-    let unclaimed_small = can_scan_unclaimed_gaps(reused_spans, cache.prev.nodes.len());
+    let unclaimed_small =
+        !same_topology && can_scan_unclaimed_gaps(reused_spans, cache.prev.nodes.len());
     if !same_topology && (has_exiting || !view.is_preorder()) {
         premark_tail_anc(view, nodes, has_exiting, &mut cache.tail_anc);
     }
     let skip_ctx = SkipCtx {
         present_len: view.present_len(),
+        same_topology,
         modal_clean: !modal_active && !cache.prev_modal_active,
         relations_dirty,
         caret_dirty,
@@ -194,7 +205,8 @@ use crate::runtime::semantic::SemanticView;
             || crate::runtime::is_elided_inline_child(nodes, i);
         let modal_gone = (anc_s1 & S1_MODAL_GONE) != 0
             || (!gone && modal_mask.is_some_and(|m| !m.visible(i)));
-        let has_sticky_own = view.has_anchor(i) || (has_sticky && view.has_sticky_at(i));
+        let is_sticky_own = has_sticky && view.has_sticky_at(i);
+        let has_sticky_own = view.has_anchor(i) || is_sticky_own;
         let has_proxy_clip = n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip);
         if has_sticky_own || has_proxy_clip {
             flags |= F_SUB_STICKY_OR_CLIP;
@@ -220,7 +232,7 @@ use crate::runtime::semantic::SemanticView;
         };
         let is_tf = !gone
             && !modal_gone
-            && !in_sticky
+            && !is_sticky_own
             && !anc_in_leaf
             && !anc_in_clip
             && has_children
@@ -352,8 +364,7 @@ use crate::runtime::semantic::SemanticView;
         {
             cache.walk_clean[i] = true;
         }
-        if !same_topology
-            && !reused_spans.is_empty()
+        if !reused_spans.is_empty()
             && let Some(skip_len) = try_skip_interior(
                 view,
                 nodes,
@@ -379,7 +390,17 @@ use crate::runtime::semantic::SemanticView;
     // Step 2: Bottom-up subtree isomorphism, cleanliness, and subtree summary flag propagation.
     let skip_step3 = same_topology && live_text_gen == cache.prev_live_text_gen && all_own_clean;
     if same_topology {
-        for i in (0..n_nodes).rev() {
+        let mut skip_idx = cache.skipped_ranges_scratch.len();
+        let mut i = n_nodes;
+        while i > 0 {
+            i -= 1;
+            if skip_idx > 0 {
+                let (s_root, s_end) = cache.skipped_ranges_scratch[skip_idx - 1];
+                if i + 1 == s_end {
+                    skip_idx -= 1;
+                    i = s_root;
+                }
+            }
             if let Some(p) = nodes[i].parent() {
                 if !skip_step3 && !cache.content_clean[i] {
                     cache.content_clean[p] = false;
