@@ -68,9 +68,9 @@ struct LeafAlphaGuard {
     scales_paint_opacity: bool,
     #[doc(hidden)] pub kind: SlotKind,
     descendants: Vec<(usize, f32, f32, bool)>,
-    invalidated_keep: bool,
+    pub(super) invalidated_keep: bool,
     #[doc(hidden)] pub has_rewind_target: bool,
-    rewind_exact: bool,
+    pub(super) rewind_exact: bool,
 }
 
 #[doc(hidden)] pub struct OpacityPlan {

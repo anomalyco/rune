@@ -3,6 +3,33 @@
 //! patched into the next layout.
 use super::*;
 
+#[inline]
+fn is_quiet_live_track_bound(
+    bound: &crate::live::Bound,
+    is_present: bool,
+    exiting_any: bool,
+    scene: &Scene,
+    node_id: NodeId,
+) -> bool {
+    let is_off = match bound.property {
+        crate::live::Property::Opacity => false,
+        crate::live::Property::Offset => true,
+        _ => return false,
+    };
+    let not_anim = if is_off {
+        !scene.store().is_animating(node_id, prop::OFFSET)
+    } else {
+        !scene.store().is_animating(node_id, prop::OPACITY)
+    };
+    is_present
+        && not_anim
+        && bound.is_tween()
+        && bound.enter.is_none()
+        && bound.leave.is_none()
+        && scene.contains(node_id)
+        && !(exiting_any && matches!(scene.phase(node_id), Some(PresencePhase::Exiting { .. })))
+}
+
 impl timer_wake::FrameState {
     /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
     /// Only `nodes[..present_len]` are mounted in `taffy`; retired exiting nodes at
@@ -27,10 +54,13 @@ impl timer_wake::FrameState {
         self.last_latch_mutated = false;
         self.last_latch_only_direct_fills = false;
         self.last_latch_direct_fills.clear();
+        self.last_latch_only_quiet_tracks = false;
+        self.last_latch_quiet_tracks.clear();
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let mut active = false;
         let mut mutated = false;
         let mut only_direct_fills = true;
+        let mut only_quiet_tracks = true;
         let mut text_changed = false;
         let mut inline_placed = false;
         let present_len = present_len.min(nodes.len());
@@ -168,6 +198,7 @@ impl timer_wake::FrameState {
                 if node_text_changed {
                     mutated = true;
                     only_direct_fills = false;
+                    only_quiet_tracks = false;
                     node.epoch = crate::runtime::paint::state::next_epoch();
                     if !node.is_secure() && scene.contains(node.id) {
                         text_changed = true;
@@ -208,6 +239,11 @@ impl timer_wake::FrameState {
                             active = true;
                             mutated = true;
                             only_direct_fills = false;
+                            if only_quiet_tracks
+                                && !is_quiet_live_track_bound(bound, is_present, exiting_any, scene, node.id)
+                            {
+                                only_quiet_tracks = false;
+                            }
                             bound.attach(&self.live_clock, clock);
                         }
                     }
@@ -228,6 +264,24 @@ impl timer_wake::FrameState {
                 mutated |= active_now || op.is_some();
                 if active_now {
                     only_direct_fills = false;
+                }
+                if (active_now || op.is_some()) && only_quiet_tracks {
+                    if active_now
+                        && is_quiet_live_track_bound(bound, is_present, exiting_any, scene, node.id)
+                    {
+                        if op.is_some() {
+                            let entry = (i, node.id, bound.property == crate::live::Property::Offset);
+                            if !self.last_latch_quiet_tracks.contains(&entry) {
+                                if self.last_latch_quiet_tracks.len() < timer_wake::MAX_DIRECT_FILL_PATCHES {
+                                    self.last_latch_quiet_tracks.push(entry);
+                                } else {
+                                    only_quiet_tracks = false;
+                                }
+                            }
+                        }
+                    } else {
+                        only_quiet_tracks = false;
+                    }
                 }
                 let Some(op) = op else { continue };
                 let (enter, leave) = (bound.enter, bound.leave);
@@ -529,6 +583,14 @@ impl timer_wake::FrameState {
             && !self.last_latch_direct_fills.is_empty();
         if !self.last_latch_only_direct_fills {
             self.last_latch_direct_fills.clear();
+        }
+        self.last_latch_only_quiet_tracks = only_quiet_tracks
+            && (active || mutated)
+            && !text_changed
+            && !inline_placed
+            && no_reflow_or_size;
+        if !self.last_latch_only_quiet_tracks {
+            self.last_latch_quiet_tracks.clear();
         }
         self.live.latch_end(active)
     }

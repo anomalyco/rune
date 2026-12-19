@@ -59,6 +59,10 @@ use wall::WallWakeState;
     #[doc(hidden)] pub last_latch_direct_fills: Vec<(usize, rune_motion::NodeId)>,
     /// True during `step_motion` when `frame_step` permits the direct `live_fill` in-place patch.
     #[doc(hidden)] pub frame_direct_fill_candidate: bool,
+    /// True when the latest `latch_live` touched only active unsmoothed Opacity/Offset `Tween`s.
+    #[doc(hidden)] pub last_latch_only_quiet_tracks: bool,
+    #[doc(hidden)] pub last_latch_quiet_tracks: Vec<(usize, rune_motion::NodeId, bool)>,
+    #[doc(hidden)] pub frame_quiet_track_live_candidate: bool,
     #[doc(hidden)] pub live_size_patches: Vec<commit::live_size::LiveSizePatch>,
     #[doc(hidden)] pub live_text_reflows: Vec<commit::live_size::LiveTextReflow>,
     #[doc(hidden)] pub live_size_scratch: commit::live_size::LiveSizeScratch,
@@ -135,6 +139,9 @@ impl FrameState {
             last_latch_only_direct_fills: false,
             last_latch_direct_fills: Vec::new(),
             frame_direct_fill_candidate: false,
+            last_latch_only_quiet_tracks: false,
+            last_latch_quiet_tracks: Vec::new(),
+            frame_quiet_track_live_candidate: false,
             live_size_patches: Vec::new(),
             live_text_reflows: Vec::new(),
             live_size_scratch: commit::live_size::LiveSizeScratch::default(),
@@ -445,6 +452,7 @@ impl FrameState {
         crate::runtime::rest::shrink_vec(&mut self.live_size_patches, 8);
         crate::runtime::rest::shrink_vec(&mut self.live_text_reflows, 8);
         crate::runtime::rest::shrink_vec(&mut self.last_latch_direct_fills, 8);
+        crate::runtime::rest::shrink_vec(&mut self.last_latch_quiet_tracks, 8);
         self.live_size_scratch.rest();
     }
 

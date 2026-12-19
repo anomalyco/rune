@@ -24,15 +24,28 @@ impl CyclePaint {
     }
 
     #[inline]
-    fn retained_slot_counts(&self) -> [usize; 6] {
+    fn retained_slot_counts(&self) -> [usize; 7] {
         [
             self.drawn_loops.len(),
             self.dot_cycle_count,
             self.icons.len(),
             self.track_slots.len(),
             self.slides.len(),
+            self.offsets.len(),
             usize::from(self.caret_pulse.is_some()),
         ]
+    }
+
+    #[inline]
+    pub(super) fn has_any_retained_slot(&self) -> bool {
+        !self.slots.is_empty()
+            || !self.dot_cycles.is_empty()
+            || !self.rotations.is_empty()
+            || !self.icons.is_empty()
+            || !self.track_slots.is_empty()
+            || !self.slides.is_empty()
+            || !self.offsets.is_empty()
+            || self.caret_pulse.is_some()
     }
 
     #[inline]
@@ -316,8 +329,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         }
         let stamp_snap = self.idle_stamp_loop_snapshot();
         let has_offset_updates = !offset_plan.is_empty();
-        let non_quiet_slots = !scroll_steps.is_empty()
-            || !opacity_plan.track_updates.is_empty()
+        let has_track_or_offset = !opacity_plan.track_updates.is_empty()
             || !opacity_plan.live_updates.is_empty()
             || has_offset_updates;
         self.clock = wall;
@@ -359,28 +371,27 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
         self.sync_loop_step_upload_prefix(patched, None);
-        if non_quiet_slots {
-            if !self.animating && !has_offset_updates {
-                if !opacity_plan.track_updates.is_empty() || !opacity_plan.live_updates.is_empty() {
-                    let keep = self.paint.keep.or_insert();
-                    let slots = &keep.cycles.track_slots;
-                    // Updated opacity slots already invalidated their `PaintRec` keep chain in
-                    // `apply_single_opacity_slot`, so drop only their IDs from `keep.moved` to
-                    // allow `record_idle_paint_stamp` to restore `idle_stamp` when nothing else moved.
-                    keep.moved.retain(|id| {
-                        !opacity_plan
-                            .track_updates
-                            .iter()
-                            .chain(&opacity_plan.live_updates)
-                            .any(|&(idx, _)| slots[idx].node_id == *id)
-                    });
-                }
+        if !scroll_steps.is_empty() {
+            if !self.animating {
                 self.record_idle_paint_stamp(false, false, false);
-            } else {
-                if let Some(fast) = self.paint.fast.get_mut() { fast.clear_idle_stamp(); }
+            } else if let Some(fast) = self.paint.fast.get_mut() {
+                fast.clear_idle_stamp();
             }
         } else {
-            self.sync_idle_stamp_after_loop_step(stamp_snap, applied_caret_pulse, spliced_shape);
+            if has_track_or_offset {
+                let node_index = &self.tree.node_index;
+                quiet::prune_patched_track_moved(
+                    self.paint.keep.or_insert(),
+                    &opacity_plan,
+                    &offset_plan,
+                    |id, start, end| node_index.get(&id).is_some_and(|&i| i >= start && i < end),
+                );
+            }
+            if has_track_or_offset && !self.animating {
+                self.record_idle_paint_stamp(false, false, false);
+            } else {
+                self.sync_idle_stamp_after_loop_step(stamp_snap, applied_caret_pulse, spliced_shape);
+            }
         }
         Ok(())
     }

@@ -77,7 +77,7 @@ enum OffsetKind {
     applied_snap: [f32; 2],
     check_inst: Option<(usize, f32, [f32; 4])>,
     kind: OffsetKind,
-    invalidated_keep: bool,
+    pub(super) invalidated_keep: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +118,14 @@ impl OffsetTrackSlot {
     #[inline] #[doc(hidden)] pub fn shift_check_after(&mut self, start: usize) {
         if let Some((at, _, _)) = &mut self.check_inst && *at > start { *at -= 1; }
     }
+
+    #[inline] #[doc(hidden)] pub fn rebase_check(&mut self, old_start: usize, new_start: usize) {
+        if let Some((at, _, _)) = &mut self.check_inst { *at = new_start + at.saturating_sub(old_start); }
+    }
+
+    #[inline] #[doc(hidden)] pub fn has_overlay_hits(&self) -> bool {
+        matches!(&self.kind, OffsetKind::Rigid { ranges, .. } if !ranges[2].is_empty())
+    }
 }
 
 #[inline] #[doc(hidden)] pub fn decode_offset_op(op: LatchOp) -> [f32; 2] {
@@ -134,6 +142,13 @@ impl OffsetTrackSlot {
 /// True near `k + 0.5 - 1/128`, where 1-ULP `f32` drift can flip `quantize_px` across `0.5`.
 #[inline] fn edge_near_snap_tie(v_px: f32) -> bool {
     !v_px.is_finite() || ((v_px - v_px.floor()) - (0.5 - 1.0 / 128.0)).abs() < 1.0 / 256.0
+}
+
+/// Wider tie guard for non-power-of-two `OffsetSource::Track` scales (e.g. `1.25x`, `1.5x`), where
+/// `grid(base + off, s) * s` can differ from `base * s + quantize_px(off * s)` near half-pixels.
+#[inline] fn track_near_snap_tie(v_px: f32, pow2: bool) -> bool {
+    if pow2 { edge_near_snap_tie(v_px) }
+    else { !v_px.is_finite() || ((v_px - v_px.floor()) - (0.5 - 1.0 / 128.0)).abs() < 1.0 / 32.0 }
 }
 
 #[inline] fn shift_rect(r: [f32; 4], dx: f32, dy: f32) -> [f32; 4] { [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy] }
@@ -567,6 +582,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             if vis_vp[2] <= vis_vp[0] + SAFE_PAD * 2.0 || vis_vp[3] <= vis_vp[1] + SAFE_PAD * 2.0 { continue; }
             let off_now = self.scene.get(vn.id, rune_motion::prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
             if !off_now.x.is_finite() || !off_now.y.is_finite() || (off_now.x * s).abs() >= max_mag || (off_now.y * s).abs() >= max_mag { continue; }
+            let rigid_px = [pixel_snap::quantize_px(pinh.rigid[0] * s), pixel_snap::quantize_px(pinh.rigid[1] * s + pcold.snap_phase)];
             let painted_off = [off_now.x, off_now.y];
             let (painted_snap, off_d_painted) = match source {
                 OffsetSource::LiveTween => (
@@ -574,13 +590,16 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                     [pixel_snap::offset_delta_px(off_now.x, s), pixel_snap::offset_delta_px(off_now.y, s)],
                 ),
                 OffsetSource::Track => {
-                    if !pow2 || edge_near_snap_tie(off_now.x * s) || edge_near_snap_tie(off_now.y * s) { continue; }
+                    if track_near_snap_tie(off_now.x * s, pow2) || track_near_snap_tie(off_now.y * s, pow2)
+                        || rigid_px[0] != rigid_px[0].trunc() || rigid_px[1] != rigid_px[1].trunc()
+                    { continue; }
                     let target = store.target(vn.id, rune_motion::prop::OFFSET).unwrap_or(off_now);
                     if pixel_snap::offset_delta_px(target.x, s) != 0.0 || pixel_snap::offset_delta_px(target.y, s) != 0.0 { continue; }
+                    // `apply_offset_snap_cold` supplies `offset_delta_px(target, s) == 0.0` while
+                    // `prop::OFFSET` animates, so `build()` snaps via `round(quantize_px(off * s))`.
                     ([pixel_snap::round(pixel_snap::quantize_px(off_now.x * s)), pixel_snap::round(pixel_snap::quantize_px(off_now.y * s))], [0.0, 0.0])
                 }
             };
-            let rigid_px = [pixel_snap::quantize_px(pinh.rigid[0] * s), pixel_snap::quantize_px(pinh.rigid[1] * s + pcold.snap_phase)];
             let parent_snap_rest = pcold.snap_parent.map(|p| p.rest);
             let ctx = RecordCtx { v, end, source, pinh, pinh_clip, pinh_paint_clip, cache_vis_clip, vis_vp, painted_off, off_d_painted, rigid_px, parent_snap_rest, max_mag, s };
             let mut snap_boxes = Vec::new();
@@ -599,17 +618,20 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
     }
 
     fn plan_offset_step(&self, idx: usize, next_off: [f32; 2]) -> Option<OffsetStep> {
-        if self.motion.has_rewind() || self.paint.has_active_retained_layers() { return None; }
+        if self.motion.has_rewind() || self.paint.has_busy_retained_layers()
+            || self.paint.keep.or_init().cycles.retained_conflict
+        { return None; }
         let sl = self.paint.keep.or_init().cycles.offsets.get(idx)?;
         if sl.in_scroll && (self.motion.anim_sources() & AnimSource::SCROLL) != 0 { return None; }
         let s = sl.s;
         if s.to_bits() != self.env.scale.to_bits() || !next_off[0].is_finite() || !next_off[1].is_finite() { return None; }
-        let max_mag = if is_pow2_scale(s) { 65_536.0 } else { 8_192.0 };
+        let pow2 = is_pow2_scale(s);
+        let max_mag = if pow2 { 65_536.0 } else { 8_192.0 };
         if (next_off[0] * s).abs() >= max_mag || (next_off[1] * s).abs() >= max_mag { return None; }
         let next_snap = match sl.source {
             OffsetSource::LiveTween => [snap_offset_px(next_off[0], s), snap_offset_px(next_off[1], s)],
             OffsetSource::Track => {
-                if edge_near_snap_tie(next_off[0] * s) || edge_near_snap_tie(next_off[1] * s) { return None; }
+                if track_near_snap_tie(next_off[0] * s, pow2) || track_near_snap_tie(next_off[1] * s, pow2) { return None; }
                 [pixel_snap::round(pixel_snap::quantize_px(next_off[0] * s)), pixel_snap::round(pixel_snap::quantize_px(next_off[1] * s))]
             }
         };
@@ -632,7 +654,18 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                     || e[3] + lo_y <= sl.vis_vp[1] + SAFE_PAD || e[1] + hi_y >= sl.vis_vp[3] - SAFE_PAD) { return None; }
             }
             OffsetKind::Rigid { safe, vis_bounds, has_pointer_interactive, has_hits, .. } => {
-                if (*has_pointer_interactive || *has_hits) && self.pointer.pos.is_some() { return None; }
+                if (*has_pointer_interactive || *has_hits)
+                    && (self.pointer.captured() || self.pointer.pos.is_some_and(|(x, y)| {
+                        let (px, py, pad) = (x * s, y * s, s.max(1.0));
+                        let (cdx, cdy) = ((sl.applied_off[0] - sl.painted_off[0]) * s, (sl.applied_off[1] - sl.painted_off[1]) * s);
+                        let (csx, csy) = (sl.applied_snap[0] - sl.painted_snap[0], sl.applied_snap[1] - sl.painted_snap[1]);
+                        let (min_x, max_x) = (0.0_f32.min(cdx).min(csx).min(tdpx).min(tsx), 0.0_f32.max(cdx).max(csx).max(tdpx).max(tsx));
+                        let (min_y, max_y) = (0.0_f32.min(cdy).min(csy).min(tdpy).min(tsy), 0.0_f32.max(cdy).max(csy).max(tdpy).max(tsy));
+                        !px.is_finite() || !py.is_finite()
+                            || (px >= vis_bounds[0] + min_x - pad && px <= vis_bounds[2] + max_x + pad
+                                && py >= vis_bounds[1] + min_y - pad && py <= vis_bounds[3] + max_y + pad)
+                    }))
+                { return None; }
                 let axis_ok = |a: usize, d_pt: f32, d_px: f32, d_sn: f32| (d_pt == 0.0 && d_sn == 0.0)
                     || (sign_safe(vis_bounds[a], vis_bounds[a + 2], d_px)
                         && vis_bounds[a] >= safe[a] + SAFE_PAD && vis_bounds[a + 2] <= safe[a + 2] - SAFE_PAD
@@ -676,17 +709,30 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         }
         if let Some((ranges, overlay_nodes)) = &hit_info {
             let [h, w, o, dr] = ranges;
-            let (tree, paint, scene) = (&self.tree, &self.paint, &self.scene);
             let mut hits_changed = false;
-            let mut sync = |id: NodeId, dst: &mut [f32; 4], for_hit: bool| {
-                if let Some(b) = node_hit_xy_bounds(tree, paint, scene, id, node, outer_hit_clip, s, for_hit)
-                    && dst.map(f32::to_bits) != b.map(f32::to_bits) { *dst = b; hits_changed = true; }
-            };
-            for (id, dst) in &mut self.hit.hits[h.clone()] { sync(*id, dst, true); }
-            for (id, dst) in &mut self.hit.wheel_hits[w.clone()] { sync(*id, dst, false); }
-            for (dst, id) in self.hit.overlay_hits[o.clone()].iter_mut().zip(overlay_nodes) { sync(*id, dst, true); }
-            for (id, dst, _) in &mut self.hit.drop_hits[dr.clone()] { sync(*id, dst, false); }
-            if hits_changed { self.hit.invalidate_grids(); mutated = true; }
+            {
+                let (tree, paint, scene) = (&self.tree, &self.paint, &self.scene);
+                let mut sync = |id: NodeId, dst: &mut [f32; 4], for_hit: bool| {
+                    if let Some(b) = node_hit_xy_bounds(tree, paint, scene, id, node, outer_hit_clip, s, for_hit)
+                        && dst.map(f32::to_bits) != b.map(f32::to_bits) { *dst = b; hits_changed = true; }
+                };
+                for (id, dst) in &mut self.hit.hits[h.clone()] { sync(*id, dst, true); }
+                for (id, dst) in &mut self.hit.wheel_hits[w.clone()] { sync(*id, dst, false); }
+                for (dst, id) in self.hit.overlay_hits[o.clone()].iter_mut().zip(overlay_nodes) { sync(*id, dst, true); }
+                for (id, dst, _) in &mut self.hit.drop_hits[dr.clone()] { sync(*id, dst, false); }
+            }
+            if hits_changed {
+                if !o.is_empty()
+                    && let Some(bridge) = self.paint.present.as_deref_mut()
+                    && bridge.has_base_stream()
+                    && bridge.base_overlay_hits.len() >= o.end
+                {
+                    bridge.base_overlay_hits[o.clone()].copy_from_slice(&self.hit.overlay_hits[o.clone()]);
+                    bridge.invalidate_base_fingerprint();
+                }
+                self.hit.invalidate_grids();
+                mutated = true;
+            }
         }
         if self.paint.drawn.len() == self.tree.nodes.len() {
             let mut drawn_changed = false;
