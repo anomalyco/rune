@@ -483,10 +483,24 @@ impl ReadyReceipt {
 
     /// Writes the single-line JSON object (without trailing newline) to `out`.
     pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
+        self.write_json_with_source(out, None)
+    }
+
+    /// Writes the single-line JSON object (without trailing newline) to `out`, appending an
+    /// optional `"source"` field when `source` is `Some`.
+    pub fn write_json_with_source(
+        &self,
+        out: &mut impl Write,
+        source: Option<&str>,
+    ) -> io::Result<()> {
         write!(out, r#"{{"pid":{},"bundle_id":"#, self.pid)?;
         write_json_str(out, &self.bundle_id)?;
         write!(out, r#","ready_ms":{},"rune":"#, self.ready_ms)?;
         write_json_str(out, &self.rune_version)?;
+        if let Some(source) = source {
+            out.write_all(br#","source":"#)?;
+            write_json_str(out, source)?;
+        }
         out.write_all(b"}")
     }
 
@@ -519,21 +533,30 @@ impl ReadyReceipt {
     /// missing) through a temporary file renamed into place. Returns `None` when `dir` is `None`
     /// or empty.
     pub fn write_in(&self, dir: Option<&OsStr>) -> Option<io::Result<PathBuf>> {
+        self.write_in_with_source(dir, None)
+    }
+
+    /// Like [`Self::write_in`], appending an optional `"source"` field when `source` is `Some`.
+    pub fn write_in_with_source(
+        &self,
+        dir: Option<&OsStr>,
+        source: Option<&str>,
+    ) -> Option<io::Result<PathBuf>> {
         let dir = Path::new(dir.filter(|d| !d.is_empty())?);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            let _ = dir;
+            let _ = (dir, source);
             Some(Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "filesystem readiness receipts are unsupported on browser wasm32",
             )))
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        Some(self.write_atomic(dir))
+        Some(self.write_atomic(dir, source))
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    fn write_atomic(&self, dir: &Path) -> io::Result<PathBuf> {
+    fn write_atomic(&self, dir: &Path, source: Option<&str>) -> io::Result<PathBuf> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -543,7 +566,7 @@ impl ReadyReceipt {
         let path = dir.join(self.file_name());
         crate::fs::write_atomic_with(&path, false, |file| {
             let mut writer = io::BufWriter::with_capacity(256, file);
-            self.write_json(&mut writer)?;
+            self.write_json_with_source(&mut writer, source)?;
             writer.write_all(b"\n")?;
             writer.flush()
         })?;

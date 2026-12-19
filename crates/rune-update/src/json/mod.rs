@@ -449,8 +449,50 @@ impl<V: JsonDecode> JsonDecode for BTreeMap<String, V> {
     }
 }
 
-/// Serializes Linux/macOS `--apply-update` supervisor milestone timing (`apply-timing.json`),
-/// sorting and deduplicating mark keys last-wins to match `BTreeMap` output.
+/// Optional unified telemetry fields included in `apply-timing.json` (serialized as `null`
+/// when absent so cross-platform consumers see one stable top-level schema).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TimingExtra<'a> {
+    pub(crate) click_epoch_us: Option<u64>,
+    pub(crate) verify_quick_us: Option<u64>,
+    pub(crate) full_hashes: Option<u32>,
+    pub(crate) full_dll_hashes: Option<u32>,
+    pub(crate) tx_mode: Option<&'a str>,
+    pub(crate) helper_age_us: Option<u64>,
+    pub(crate) exit_wait_us: Option<u64>,
+    pub(crate) identify_staged_us: Option<u64>,
+    pub(crate) identify_prior_us: Option<u64>,
+    pub(crate) place_us: Option<u64>,
+    pub(crate) spawn_us: Option<u64>,
+    pub(crate) ready_wait_us: Option<u64>,
+    pub(crate) ready_source: Option<&'a str>,
+    pub(crate) apply_done_epoch_us: Option<u64>,
+}
+
+fn write_opt_u64<S: JsonSink + ?Sized>(
+    w: &mut JsonWriter<'_, S>,
+    key: &str,
+    val: Option<u64>,
+) -> Result<(), JsonError> {
+    match val {
+        Some(v) => w.field_u64(key, v),
+        None => w.field_null(key),
+    }
+}
+
+fn write_opt_str<S: JsonSink + ?Sized>(
+    w: &mut JsonWriter<'_, S>,
+    key: &str,
+    val: Option<&str>,
+) -> Result<(), JsonError> {
+    match val {
+        Some(s) => w.field_str(key, s),
+        None => w.field_null(key),
+    }
+}
+
+/// Serializes `--apply-update` supervisor milestone timing (`apply-timing.json`), sorting and
+/// deduplicating mark keys last-wins to match `BTreeMap` output.
 pub(crate) fn encode_timing_json_pretty(
     pid: u32,
     wait_pid: u32,
@@ -463,13 +505,42 @@ pub(crate) fn encode_timing_json_pretty(
     entered_realtime_us: u64,
     marks: &[(&str, u64, u64)],
 ) -> Result<Vec<u8>, JsonError> {
+    encode_timing_json_pretty_with(
+        pid,
+        wait_pid,
+        version,
+        relaunch,
+        ok,
+        error,
+        swapped_via,
+        launched_via,
+        entered_realtime_us,
+        marks,
+        &TimingExtra::default(),
+    )
+}
+
+/// Like [`encode_timing_json_pretty`], appending the unified [`TimingExtra`] fields.
+pub(crate) fn encode_timing_json_pretty_with(
+    pid: u32,
+    wait_pid: u32,
+    version: &str,
+    relaunch: bool,
+    ok: bool,
+    error: Option<&str>,
+    swapped_via: Option<&str>,
+    launched_via: Option<&str>,
+    entered_realtime_us: u64,
+    marks: &[(&str, u64, u64)],
+    extra: &TimingExtra<'_>,
+) -> Result<Vec<u8>, JsonError> {
     let mut marks_wall: BTreeMap<&str, u64> = BTreeMap::new();
     let mut marks_delta: BTreeMap<&str, u64> = BTreeMap::new();
     for &(name, wall, delta) in marks {
         marks_wall.insert(name, wall);
         marks_delta.insert(name, delta);
     }
-    let mut out = Vec::with_capacity(512);
+    let mut out = Vec::with_capacity(768);
     let mut w = JsonWriter::pretty(&mut out);
     w.begin_object()?;
     w.field_u64("pid", u64::from(pid))?;
@@ -477,19 +548,28 @@ pub(crate) fn encode_timing_json_pretty(
     w.field_str("version", version)?;
     w.field_bool("relaunch", relaunch)?;
     w.field_bool("ok", ok)?;
-    match error {
-        Some(s) => w.field_str("error", s)?,
-        None => w.field_null("error")?,
-    }
-    match swapped_via {
-        Some(s) => w.field_str("swapped_via", s)?,
-        None => w.field_null("swapped_via")?,
-    }
-    match launched_via {
-        Some(s) => w.field_str("launched_via", s)?,
-        None => w.field_null("launched_via")?,
-    }
+    write_opt_str(&mut w, "error", error)?;
+    write_opt_str(&mut w, "swapped_via", swapped_via)?;
+    write_opt_str(&mut w, "launched_via", launched_via)?;
     w.field_u64("entered_realtime_us", entered_realtime_us)?;
+    write_opt_u64(&mut w, "click_epoch_us", extra.click_epoch_us)?;
+    write_opt_u64(&mut w, "verify_quick_us", extra.verify_quick_us)?;
+    write_opt_u64(&mut w, "full_hashes", extra.full_hashes.map(u64::from))?;
+    write_opt_u64(
+        &mut w,
+        "full_dll_hashes",
+        extra.full_dll_hashes.map(u64::from),
+    )?;
+    write_opt_str(&mut w, "tx_mode", extra.tx_mode)?;
+    write_opt_u64(&mut w, "helper_age_us", extra.helper_age_us)?;
+    write_opt_u64(&mut w, "exit_wait_us", extra.exit_wait_us)?;
+    write_opt_u64(&mut w, "identify_staged_us", extra.identify_staged_us)?;
+    write_opt_u64(&mut w, "identify_prior_us", extra.identify_prior_us)?;
+    write_opt_u64(&mut w, "place_us", extra.place_us)?;
+    write_opt_u64(&mut w, "spawn_us", extra.spawn_us)?;
+    write_opt_u64(&mut w, "ready_wait_us", extra.ready_wait_us)?;
+    write_opt_str(&mut w, "ready_source", extra.ready_source)?;
+    write_opt_u64(&mut w, "apply_done_epoch_us", extra.apply_done_epoch_us)?;
     w.key("marks_realtime_us")?;
     w.begin_object()?;
     for (name, wall) in marks_wall {
@@ -546,5 +626,99 @@ mod tests {
             to_string(&val).unwrap(),
             r#"{"a":{"x":"new"},"arr":[{"k":2}],"z":3}"#
         );
+    }
+
+    #[test]
+    fn apply_timing_json_encodes_unified_schema_and_omitted_defaults() {
+        let extra = TimingExtra {
+            click_epoch_us: Some(1_700_000_000_123_456),
+            verify_quick_us: Some(420),
+            full_hashes: Some(0),
+            full_dll_hashes: Some(0),
+            tx_mode: Some("transacted"),
+            helper_age_us: Some(1_500),
+            exit_wait_us: Some(300),
+            identify_staged_us: Some(50),
+            identify_prior_us: Some(60),
+            place_us: Some(900),
+            spawn_us: Some(250),
+            ready_wait_us: Some(12_000),
+            ready_source: Some("presented"),
+            apply_done_epoch_us: Some(1_700_000_000_140_000),
+        };
+        let bytes = encode_timing_json_pretty_with(
+            10,
+            9,
+            "2.0.0",
+            true,
+            true,
+            None,
+            Some("transacted"),
+            Some("ready_receipt"),
+            1_700_000_000_125_000,
+            &[("helper.entered", 1_700_000_000_125_000, 0)],
+            &extra,
+        )
+        .unwrap();
+        let parsed = rune_json::parse_owned(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(parsed["pid"].as_u64(), Some(10));
+        assert_eq!(parsed["wait_pid"].as_u64(), Some(9));
+        assert_eq!(parsed["version"].as_str(), Some("2.0.0"));
+        assert_eq!(parsed["relaunch"].as_bool(), Some(true));
+        assert_eq!(parsed["ok"].as_bool(), Some(true));
+        assert!(parsed["error"].is_null());
+        assert_eq!(parsed["swapped_via"].as_str(), Some("transacted"));
+        assert_eq!(parsed["launched_via"].as_str(), Some("ready_receipt"));
+        assert_eq!(parsed["click_epoch_us"].as_u64(), Some(1_700_000_000_123_456));
+        assert_eq!(parsed["verify_quick_us"].as_u64(), Some(420));
+        assert_eq!(parsed["full_hashes"].as_u64(), Some(0));
+        assert_eq!(parsed["full_dll_hashes"].as_u64(), Some(0));
+        assert_eq!(parsed["tx_mode"].as_str(), Some("transacted"));
+        assert_eq!(parsed["helper_age_us"].as_u64(), Some(1_500));
+        assert_eq!(parsed["exit_wait_us"].as_u64(), Some(300));
+        assert_eq!(parsed["identify_staged_us"].as_u64(), Some(50));
+        assert_eq!(parsed["identify_prior_us"].as_u64(), Some(60));
+        assert_eq!(parsed["place_us"].as_u64(), Some(900));
+        assert_eq!(parsed["spawn_us"].as_u64(), Some(250));
+        assert_eq!(parsed["ready_wait_us"].as_u64(), Some(12_000));
+        assert_eq!(parsed["ready_source"].as_str(), Some("presented"));
+        assert_eq!(
+            parsed["apply_done_epoch_us"].as_u64(),
+            Some(1_700_000_000_140_000)
+        );
+        assert_eq!(parsed["marks_delta_us"]["helper.entered"].as_u64(), Some(0));
+
+        // Default wrapper preserves legacy schema with null optional telemetry fields.
+        let legacy_bytes = encode_timing_json_pretty(
+            1,
+            0,
+            "1.0.0",
+            false,
+            false,
+            Some("boom"),
+            None,
+            None,
+            42,
+            &[],
+        )
+        .unwrap();
+        let legacy = rune_json::parse_owned(std::str::from_utf8(&legacy_bytes).unwrap()).unwrap();
+        assert_eq!(legacy["ok"].as_bool(), Some(false));
+        assert_eq!(legacy["error"].as_str(), Some("boom"));
+        assert!(legacy["click_epoch_us"].is_null());
+        assert!(legacy["verify_quick_us"].is_null());
+        assert!(legacy["full_hashes"].is_null());
+        assert!(legacy["full_dll_hashes"].is_null());
+        assert!(legacy["tx_mode"].is_null());
+        assert!(legacy["ready_source"].is_null());
+
+        // Legacy install.json without optional telemetry fields decodes with None defaults.
+        let install_doc = rune_json::parse(
+            r#"{"app":"demo","artifact":"win","channel":"dev","method":"direct","root":"C:\\demo"}"#,
+        )
+        .unwrap();
+        let install_obj = Obj::from_node(install_doc.root(), "InstallReceiptDoc").unwrap();
+        assert_eq!(install_obj.opt::<u64>("click_epoch_us").unwrap(), None);
+        assert_eq!(install_obj.opt::<u64>("verify_quick_us").unwrap(), None);
     }
 }

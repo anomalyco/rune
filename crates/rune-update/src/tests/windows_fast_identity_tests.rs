@@ -710,3 +710,160 @@ fn inplace_upgrade_hashes_intact_bundle_and_aborts_on_tampered_staged() {
 fn os_has_txf_driver_does_not_require_standalone_txf_sys() {
     assert!(os_has_txf_driver());
 }
+
+#[test]
+fn apply_timing_json_records_zero_dll_hashes_on_ntfs_and_counts_fallback() {
+    use crate::apply::{build_windows_apply_argv, parse_windows_apply_argv};
+    use crate::windows::handoff_spawn::read_ready_receipt_source;
+    use crate::windows::supervisor::run_apply_args_inner;
+
+    let sandbox = temp_sandbox("apply-timing");
+    let root = sandbox.join("app");
+    let updates = sandbox.join("updates");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::write(root.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(root.join("app.dll"), b"v1-dll").unwrap();
+
+    let staged_v2 = beside(&root, "ready-v2");
+    std::fs::create_dir_all(&staged_v2).unwrap();
+    std::fs::write(staged_v2.join("app.exe"), b"v2-exe").unwrap();
+    std::fs::write(staged_v2.join("app.dll"), b"v2-dll-payload").unwrap();
+
+    let cfg = SupervisorConfig {
+        companion_dll: Some("app.dll".to_owned()),
+        on_post_publish_refresh: Some(Arc::new(|_| Ok(false))),
+        ..Default::default()
+    };
+    let args_v2 = WindowsApplyArgs {
+        wait: 0,
+        cwd: sandbox.clone(),
+        root: root.clone(),
+        staged: staged_v2,
+        exe: "app.exe".to_owned(),
+        version: "2.0.0".to_owned(),
+        sha256: "2".repeat(64),
+        updates: updates.clone(),
+        relaunch: false,
+        rest: Vec::new(),
+    };
+    assert_eq!(
+        parse_windows_apply_argv(&build_windows_apply_argv(&args_v2)),
+        Some(args_v2.clone())
+    );
+
+    let counter = CountingDigest::new();
+    let click_us = 1_700_000_000_111_222u64;
+    let verify_us = 345u64;
+    assert_eq!(
+        run_apply_args_inner(&args_v2, &cfg, &counter, Some(click_us), Some(verify_us)),
+        0
+    );
+    assert_eq!(counter.calls(), 0);
+
+    let raw_v2 = std::fs::read_to_string(updates.join("apply-timing.json")).unwrap();
+    let t2: rune_json::Value = rune_json::parse_owned(&raw_v2).unwrap();
+    assert_eq!(t2["ok"].as_bool(), Some(true), "{raw_v2}");
+    assert_eq!(t2["relaunch"].as_bool(), Some(false));
+    assert_eq!(t2["version"].as_str(), Some("2.0.0"));
+    assert!(t2["error"].is_null());
+    assert_eq!(t2["click_epoch_us"].as_u64(), Some(click_us));
+    assert_eq!(t2["verify_quick_us"].as_u64(), Some(verify_us));
+    assert_eq!(t2["full_dll_hashes"].as_u64(), Some(0));
+    assert_eq!(t2["full_hashes"].as_u64(), Some(0));
+    assert!(
+        matches!(t2["tx_mode"].as_str(), Some("transacted" | "plain-fallback")),
+        "unexpected tx_mode: {raw_v2}"
+    );
+    assert!(t2["helper_age_us"].is_u64());
+    assert_eq!(t2["exit_wait_us"].as_u64(), Some(0));
+    assert!(t2["identify_staged_us"].is_u64());
+    assert!(t2["identify_prior_us"].is_u64());
+    assert!(t2["place_us"].is_u64());
+    assert!(t2["spawn_us"].is_null());
+    assert!(t2["ready_wait_us"].is_null());
+    assert_eq!(t2["ready_source"].as_str(), Some("unknown"));
+    assert!(t2["apply_done_epoch_us"].is_u64());
+    for mark in [
+        "helper.entered",
+        "helper.old_exited",
+        "helper.staged_identified",
+        "helper.prior_identified",
+        "helper.swapped",
+        "helper.finalized",
+    ] {
+        assert!(
+            t2["marks_delta_us"][mark].is_u64(),
+            "missing mark {mark} in {raw_v2}"
+        );
+    }
+
+    // Legacy parent without telemetry env vars + FAT32/exFAT fallback (no FileIdInfo).
+    let staged_v3 = beside(&root, "ready-v3");
+    std::fs::create_dir_all(&staged_v3).unwrap();
+    std::fs::write(staged_v3.join("app.exe"), b"v3-exe").unwrap();
+    std::fs::write(staged_v3.join("app.dll"), b"v3-dll-payload").unwrap();
+    let args_v3 = WindowsApplyArgs {
+        staged: staged_v3,
+        version: "3.0.0".to_owned(),
+        sha256: "3".repeat(64),
+        ..args_v2.clone()
+    };
+    assert_eq!(
+        with_fault_plan(no_file_id_plan(), || {
+            run_apply_args_inner(&args_v3, &cfg, &counter, None, None)
+        }),
+        0
+    );
+    let raw_v3 = std::fs::read_to_string(updates.join("apply-timing.json")).unwrap();
+    let t3: rune_json::Value = rune_json::parse_owned(&raw_v3).unwrap();
+    assert!(t3["click_epoch_us"].is_null());
+    assert!(t3["verify_quick_us"].is_null());
+    assert!(
+        t3["full_dll_hashes"].as_u64().unwrap_or(0) >= 1,
+        "expected >= 1 companion DLL hash on fallback: {raw_v3}"
+    );
+    assert!(
+        t3["full_hashes"].as_u64().unwrap_or(0) >= 2,
+        "expected >= 2 file hashes on fallback: {raw_v3}"
+    );
+
+    // Readiness receipt source extraction handles both annotated and legacy receipts.
+    let ready_dir = sandbox.join("ready");
+    let rec_new = rune_core::handoff::ReadyReceipt::new(101, "com.example.app", 12, "0.1.0");
+    rec_new
+        .write_in_with_source(Some(ready_dir.as_os_str()), Some("presented"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_ready_receipt_source(&ready_dir, ".101").as_deref(),
+        Some("presented")
+    );
+    let rec_old = rune_core::handoff::ReadyReceipt::new(102, "com.example.app", 12, "0.1.0");
+    rec_old
+        .write_in(Some(ready_dir.as_os_str()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_ready_receipt_source(&ready_dir, ".102").as_deref(),
+        Some("unknown")
+    );
+
+    // Best-effort timing write never fails an update when updates path is a regular file.
+    let blocked_updates = sandbox.join("updates-file");
+    std::fs::write(&blocked_updates, b"not-a-dir").unwrap();
+    let staged_v4 = beside(&root, "ready-v4");
+    std::fs::create_dir_all(&staged_v4).unwrap();
+    std::fs::write(staged_v4.join("app.exe"), b"v4-exe").unwrap();
+    std::fs::write(staged_v4.join("app.dll"), b"v4-dll-payload").unwrap();
+    let args_v4 = WindowsApplyArgs {
+        staged: staged_v4,
+        updates: blocked_updates,
+        version: "4.0.0".to_owned(),
+        sha256: "4".repeat(64),
+        ..args_v2
+    };
+    assert_eq!(run_apply_args_inner(&args_v4, &cfg, &counter, None, None), 0);
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}

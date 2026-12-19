@@ -670,3 +670,22 @@ fn win_install_checked_path_for_accepted_artifacts_and_allowed_existing_exes() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn parse_optional_u64_env_handles_absent_zero_and_valid_values() {
+    use std::ffi::OsStr;
+
+    use crate::apply::parse_optional_u64_env;
+
+    assert_eq!(parse_optional_u64_env(None, true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("   ")), true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("abc")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("-1")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("0")), true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("0")), false), Some(0));
+    assert_eq!(
+        parse_optional_u64_env(Some(OsStr::new(" 1700000000123456 ")), true),
+        Some(1_700_000_000_123_456)
+    );
+}

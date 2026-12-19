@@ -215,6 +215,7 @@ fn is_handoff_env_key(key: &str, legacy_prefix: Option<&str>) -> bool {
             | super::warm::ENV_WARM_FONTS
             | super::warm::ENV_WARM_DATA_FILES
             | super::warm::ENV_WARM_DISABLE_ENV_VARS
+            | crate::apply::VERIFY_QUICK_US_ENV
     ) {
         return true;
     }
