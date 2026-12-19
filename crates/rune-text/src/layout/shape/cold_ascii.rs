@@ -267,8 +267,8 @@ pub(super) fn is_non_variable_system_family(
 }
 
 impl TextSystem {
-    /// Resolves the first candidate face in `stack` matching `(weight, italic)` that carries a
-    /// valid `cmap`, paired with its cached printable-ASCII (`0x20..=0x7E`) coverage bitmask.
+    /// Resolves the first candidate face in `stack` matching `(weight, italic)` whose `cmap` covers
+    /// every printable ASCII byte (`0x20..=0x7E`), returning its hint and owning `FamilyId`.
     ///
     /// Queries only the explicit family stack (without script fallbacks) so any face covering all
     /// ASCII bytes in the paragraph matches per-cluster font selection identically.

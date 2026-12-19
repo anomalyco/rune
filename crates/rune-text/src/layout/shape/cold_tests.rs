@@ -1,4 +1,4 @@
-//! Bit-exact parity tests for the plain-ASCII single-line cold-shaping fast path.
+//! Bit-exact parity tests for the plain-ASCII single-paragraph cold-shaping fast path.
 
 use super::ascii::take_plain_ascii_fast_hits;
 use crate::{Color, GlyphQuad, BrokenParagraph, Span, TextStyle, TextSystem};
@@ -889,6 +889,7 @@ fn plain_ascii_windows_per_family_eligibility() {
         let mut ts = TextSystem::with_config(
             crate::FontConfig::new()
                 .families("Inter", "IBM Plex Mono")
+                .bundled_fonts(true)
                 .system_fonts(false)
                 .with_font(partial_bytes.clone()),
         );
@@ -943,8 +944,10 @@ fn plain_ascii_windows_per_family_eligibility() {
         ..TextStyle::new(14.0, 700.0)
     };
     take_plain_ascii_fast_hits();
-    let _var_fast = ts.layout_rich("Variable sys font fast", &[], var_style, 1.0, None);
+    let var_fast = ts.layout_rich("Variable sys font fast", &[], var_style, 1.0, None);
     assert_eq!(take_plain_ascii_fast_hits(), 1);
+    let var_ref = reference.layout_rich("Variable sys font fast", &[Span::new(0, 22)], var_style, 1.0, None);
+    assert_eq!(normalize_blob(layout_sig(&var_fast)), normalize_blob(layout_sig(&var_ref)));
 
     // Non-variable system font is Ineligible on Windows (cached) and matches DirectWrite path.
     let static_style = TextStyle {
@@ -977,8 +980,9 @@ fn plain_ascii_windows_per_family_eligibility() {
     };
     take_plain_ascii_fast_hits();
     let fb_fast = ts.layout_rich("hello", &[], fallback_style, 1.0, None);
+    let fb_hits = take_plain_ascii_fast_hits();
     if cfg!(target_os = "windows") {
-        assert_eq!(take_plain_ascii_fast_hits(), 0);
+        assert_eq!(fb_hits, 0);
     }
     let fb_ref = reference.layout_rich("hello", &[Span::new(0, 5)], fallback_style, 1.0, None);
     assert_eq!(normalize_blob(layout_sig(&fb_fast)), normalize_blob(layout_sig(&fb_ref)));
