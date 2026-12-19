@@ -186,10 +186,9 @@ impl tracks::MotionState {
             let built = &*built_index.get_or_insert_with(|| tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect());
             let from_parent_built = std::iter::successors(tree.node(from_i).parent(), |&p| tree.node(p).parent())
                 .find_map(|p| built.get(&tree.node(p).id).copied());
-            let from_parent_inh = tree.node(from_i).parent()
-                .and_then(|p| built.get(&tree.node(p).id).copied())
-                .and_then(|k| paint.inh_scratch.get(k))
-                .copied();
+            let from_parent_direct = tree.node(from_i).parent().and_then(|p| built.get(&tree.node(p).id).copied());
+            let from_parent_inh = from_parent_direct.and_then(|k| paint.inh_scratch.get(k)).copied();
+            let from_spatial_off = flight_clip::spatial_child_offset_pt(from_parent_direct, paint, scale);
             let (from_seen, from_override_stops, from_clip_stops) =
                 self.flight_clips.drawn_with_stops(from).unwrap_or_else(|| {
                     let seen = if self.launches.flying(from) {
@@ -219,7 +218,7 @@ impl tracks::MotionState {
                 let held = from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).held);
                 let dxy = from_parent_inh.map_or([0.0, row], |h| {
                     let cover = paint.inh_cold_of(&h).cover;
-                    [h.dx - cover[0], h.dy - cover[1] + row]
+                    [h.dx - cover[0] + from_spatial_off[0], h.dy - cover[1] + from_spatial_off[1] + row]
                 });
                 let anc_off = super::tracks::ancestor_scene_offset(&tree.nodes, scene, tree.node(from_i).parent());
                 let row_h = built.get(&from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
@@ -245,13 +244,11 @@ impl tracks::MotionState {
                             (paint.inh_mod_of(h).scale, c.anchor, c.anchor_to)
                         })
                 };
-                let source = from_parent_inh.map_or([0.0; 2], |h| {
-                    if self.launches.launched(from) {
-                        let cover = paint.inh_cold_of(&h).cover;
-                        [h.dx - cover[0], h.dy - cover[1]]
-                    } else {
-                        [h.dx, h.dy]
-                    }
+                let source = from_parent_inh.map_or([0.0; 2], |h| if self.launches.launched(from) {
+                    let cover = paint.inh_cold_of(&h).cover;
+                    [h.dx - cover[0], h.dy - cover[1]]
+                } else {
+                    [h.dx + from_spatial_off[0], h.dy + from_spatial_off[1]]
                 });
                 let offset = rune_motion::Vec2::new(source[0], source[1] + row - root_dy);
                 scene.match_geometry_scaled(

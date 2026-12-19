@@ -145,6 +145,8 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub outline_glide: bool,
     #[doc(hidden)] pub populated_local_rect: [f32; 4],
     #[doc(hidden)] pub cull_local_rect: [f32; 4],
+    #[doc(hidden)] pub offset: [f32; 2],
+    #[doc(hidden)] pub clip: [f32; 4],
 }
 
 /// Spill cooldown entry suppressing repeated open-and-retry passes across consecutive commits.
@@ -193,6 +195,19 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn has_soft_fade(&self, sid: u16) -> bool { self.entries.get(usize::from(sid)).is_some_and(|e| e.has_soft_fade) }
     #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { self.prev_node_sid.get(o).copied().unwrap_or(0) }
     #[inline(always)] #[doc(hidden)] pub fn cur_sid_of(&self, i: usize) -> u16 { self.cur_node_sid.get(i).copied().unwrap_or(0) }
+    /// Whether spatial scope topology, flattened offsets/clips, or per-node `spatial_id`
+    /// assignments changed relative to the prior paint pass.
+    #[inline] #[doc(hidden)] pub fn geom_changed(&self) -> bool {
+        let cur = self.is_active_entries();
+        if !cur && !self.prev_had_spatial { return false; }
+        if cur != self.prev_had_spatial || self.entries.len() != self.prev_scopes.len() || self.cur_node_sid != self.prev_node_sid { return true; }
+        for sid in 1..self.entries.len() {
+            let (e, ps) = (self.entries[sid], self.prev_scopes[sid]);
+            let Some(sn) = self.nodes.get(sid) else { return true; };
+            if e.node_id != ps.node_id || e.is_sticky != ps.is_sticky || sn.offset.map(f32::to_bits) != ps.offset.map(f32::to_bits) || sn.clip.map(f32::to_bits) != ps.clip.map(f32::to_bits) { return true; }
+        }
+        false
+    }
     #[inline] #[doc(hidden)] pub fn sticky_owner_parent(&self, sid: u16, i: usize) -> Option<u16> {
         self.entries.get(usize::from(sid)).filter(|e| e.is_sticky && e.node_idx == i).map(|e| e.parent)
     }
@@ -262,9 +277,13 @@ impl SpatialTree {
         if !retry {
             (self.retry_count, self.prev_had_spatial) = (0, self.entries.len() > 1);
             if self.prev_had_spatial {
-                self.prev_scopes.extend(self.entries.iter().map(|e| PrevSpatialScope {
-                    node_id: e.node_id, is_sticky: e.is_sticky, outline_glide: e.outline_glide,
-                    populated_local_rect: e.populated_local_rect, cull_local_rect: e.cull_local_rect,
+                let nodes = &self.nodes;
+                self.prev_scopes.extend(self.entries.iter().enumerate().map(|(sid, e)| {
+                    let (offset, clip) = nodes.get(sid).map_or(([0.0; 2], NO_CLIP), |n| (n.offset, n.clip));
+                    PrevSpatialScope {
+                        node_id: e.node_id, is_sticky: e.is_sticky, outline_glide: e.outline_glide,
+                        populated_local_rect: e.populated_local_rect, cull_local_rect: e.cull_local_rect, offset, clip,
+                    }
                 }));
                 swap(&mut self.prev_node_sid, &mut self.cur_node_sid);
             } else { self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); }

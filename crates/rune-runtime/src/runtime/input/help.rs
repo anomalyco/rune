@@ -652,10 +652,12 @@ impl RuntimeCore {
         scratch: &mut RectScratch,
     ) {
         parts.clear();
-        parts.push(self.hit_screen_rect(self.tree.node(h).id, r));
+        let r = self.hit_screen_rect(self.tree.node(h).id, r);
+        if !(r[2] > r[0] && r[3] > r[1]) { return; }
+        parts.push(r);
         for &(id, o) in self.hit.hits_since(seq) {
             let o = self.hit_screen_rect(id, o);
-            if !parts.iter().any(|p| overlaps(*p, o)) { continue; }
+            if !(o[2] > o[0] && o[3] > o[1]) || !parts.iter().any(|p| overlaps(*p, o)) { continue; }
             let Some(&t) = self.tree.node_index.get(&id) else { continue };
             if std::iter::successors(Some(t), |&p| self.tree.node(p).parent()).any(|p| p == h) { continue; }
             scratch.clear();
