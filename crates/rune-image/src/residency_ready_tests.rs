@@ -655,3 +655,64 @@ fn dropping_sole_image_in_waker_and_after_wait_frees_tail_leases_immediately() {
         "dropping the sole Image immediately after wait() must free PublishedTail leases at once"
     );
 }
+
+#[test]
+fn finish_frame_and_submit_pin_reuse_atlas_list_capacities_and_clear_on_drop() {
+    use crate::pixels::{Backing, ImageAtlas};
+    use crate::{
+        HeadState, ImageLimits, head_state_for_test, pin_atlas_for_submit, unpin_atlas_after_submit,
+    };
+
+    let _guard = ReadyBudgetGuard::lock();
+    const DEV_KEY: u64 = 0x7000_9401;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: 8 * HEAD_BYTES, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load = |rgba: [u8; 4]| {
+        let img = cache.load_with_limits(
+            encode_solid_png(192, 192, rgba),
+            ImageLimits::new().with_gpu_only(true).with_mips(false),
+        );
+        assert_eq!(img.wait(), Ok([192, 192]));
+        img
+    };
+    let img_a = load([20, 120, 220, 255]);
+    let img_b = load([220, 90, 40, 255]);
+
+    let mut win_a = ImageAtlas::default();
+    let mut win_b = ImageAtlas::default();
+    for win in [&mut win_a, &mut win_b] {
+        win.set_backing(Backing::Gpu);
+        win.set_gpu_device_key(Some(DEV_KEY));
+    }
+    let (id_a, id_b) = (win_a.atlas_id(), win_b.atlas_id());
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), None);
+
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    let caps = crate::residency::atlas_list_caps_for_test(id_a).expect("tracked atlas lists");
+    assert!(caps.0 >= 2 && caps.1 >= 2 && caps.2 >= 2, "unexpected caps: {caps:?}");
+
+    unpin_atlas_after_submit(id_a);
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), Some(caps));
+    pin_atlas_for_submit(id_a);
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), Some(caps));
+
+    // Second frame + shared second window (promotes head sets to `Many`) reuse `win_a`'s buffers.
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
+    assert!(win_b.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    win_b.end_frame();
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), Some(caps));
+
+    unpin_atlas_after_submit(id_a);
+    unpin_atlas_after_submit(id_b);
+    drop(win_a);
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_a), None);
+    drop(win_b);
+    assert_eq!(crate::residency::atlas_list_caps_for_test(id_b), None);
+    assert_eq!(head_state_for_test(img_a.pixels().id), Some(HeadState::Resident));
+}

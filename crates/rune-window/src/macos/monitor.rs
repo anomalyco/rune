@@ -237,7 +237,8 @@ pub(crate) fn ns_screen_for_display_id(
     // SAFETY: `_mtm` proves main-thread execution; every element of `NSScreen.screens` is an
     // `NSScreen`.
     let screens = unsafe { NSScreen::screens() };
-    screens.to_vec().into_iter().find_map(|obj| {
+    (0..screens.count()).find_map(|i| {
+        let obj = screens.object_at_index(i)?;
         // SAFETY: `NSScreen.screens` contains `NSScreen` instances.
         let screen = unsafe { obj.cast::<NSScreen>() };
         let other_id = get_display_id(&screen)?;

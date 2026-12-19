@@ -105,7 +105,7 @@ pub(crate) fn touch_warm_source(source_id: u64) {
         };
         let touch = c.next_clock();
         let mut promote = Vec::new();
-        for scope in scopes {
+        for &scope in scopes.as_slice() {
             let key = HeadKey { scope, source_id };
             let Some((state, generation, ctrl)) = c
                 .heads
@@ -158,7 +158,7 @@ pub(crate) fn on_source_dropped(source_id: u64) {
     {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(scopes) = c.scopes_by_source.get(&source_id).cloned() {
-            for scope in scopes {
+            for &scope in scopes.as_slice() {
                 let key = HeadKey { scope, source_id };
                 if let Some(rec) = c.heads.get(&key) {
                     if rec.is_drawn_now() {
@@ -233,6 +233,40 @@ pub(crate) fn drain_events_since(cursor: &mut u64, scope: u64) -> Result<Vec<Res
     Ok(out)
 }
 
+impl super::BudgetCoordinator {
+    fn clear_pinned_for_atlas(&mut self, atlas_id: u64) {
+        let Self { heads, atlas_pinned, .. } = self;
+        if let Some(pinned) = atlas_pinned.get_mut(&atlas_id) {
+            for key in pinned.drain(..) {
+                if let Some(rec) = heads.get_mut(&key) {
+                    rec.pinned_for_submit.remove(atlas_id);
+                }
+            }
+        }
+    }
+
+    fn pin_shown_for_submit(&mut self, atlas_id: u64) {
+        let Self { heads, atlas_shown, atlas_pinned, .. } = self;
+        let Some(shown) = atlas_shown.get(&atlas_id) else {
+            return;
+        };
+        if shown.is_empty() {
+            return;
+        }
+        let pinned = atlas_pinned.entry(atlas_id).or_default();
+        for &key in shown {
+            if let Some(rec) = heads.get_mut(&key)
+                && rec.pinned_for_submit.insert(atlas_id)
+            {
+                pinned.push(key);
+            }
+        }
+        if pinned.is_empty() && pinned.capacity() == 0 {
+            atlas_pinned.remove(&atlas_id);
+        }
+    }
+}
+
 /// Completes a frame for `atlas_id` in O(visible + evicted + dead) time: reaps dead handles,
 /// enforces the global `resident` and `volatile` caps (never evicting heads drawn in this frame),
 /// and shifts `drawn_this_frame` into `shown_last_frame` (and `pinned_for_submit` when
@@ -245,50 +279,11 @@ pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndF
     let mut actions = Vec::new();
     let excess_tail_bytes = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev_pinned) = c.atlas_pinned.remove(&atlas_id) {
-            for key in prev_pinned {
-                if let Some(rec) = c.heads.get_mut(&key) {
-                    rec.pinned_for_submit.remove(atlas_id);
-                }
-            }
-        }
+        c.clear_pinned_for_atlas(atlas_id);
         // Enforce BEFORE clearing `drawn_this_frame` so anything drawn in this frame is strictly
         // protected from eviction on this frame's `end_frame`.
         let excess = c.enforce_locked(None, &mut actions);
-
-        let old_shown = c.atlas_shown.remove(&atlas_id).unwrap_or_default();
-        for key in old_shown {
-            if let Some(rec) = c.heads.get_mut(&key) {
-                rec.shown_last_frame.remove(atlas_id);
-            }
-        }
-        let drawn = c.atlas_drawn.remove(&atlas_id).unwrap_or_default();
-        if !drawn.is_empty() {
-            let mut next_shown = Vec::with_capacity(drawn.len());
-            let mut next_pinned = if defer_unpin_until_submit {
-                Vec::with_capacity(drawn.len())
-            } else {
-                Vec::new()
-            };
-            for key in drawn {
-                if let Some(rec) = c.heads.get_mut(&key)
-                    && rec.drawn_this_frame.remove(atlas_id)
-                {
-                    if rec.shown_last_frame.insert(atlas_id) {
-                        next_shown.push(key);
-                    }
-                    if defer_unpin_until_submit && rec.pinned_for_submit.insert(atlas_id) {
-                        next_pinned.push(key);
-                    }
-                }
-            }
-            if !next_shown.is_empty() {
-                c.atlas_shown.insert(atlas_id, next_shown);
-            }
-            if !next_pinned.is_empty() {
-                c.atlas_pinned.insert(atlas_id, next_pinned);
-            }
-        }
+        c.finish_frame_lists(atlas_id, defer_unpin_until_submit);
         excess
     };
     run_actions(actions);
@@ -304,20 +299,7 @@ pub fn pin_atlas_for_submit(atlas_id: u64) {
         return;
     }
     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(shown) = c.atlas_shown.get(&atlas_id).cloned() else {
-        return;
-    };
-    let mut newly_pinned = Vec::new();
-    for key in shown {
-        if let Some(rec) = c.heads.get_mut(&key)
-            && rec.pinned_for_submit.insert(atlas_id)
-        {
-            newly_pinned.push(key);
-        }
-    }
-    if !newly_pinned.is_empty() {
-        c.atlas_pinned.entry(atlas_id).or_default().extend(newly_pinned);
-    }
+    c.pin_shown_for_submit(atlas_id);
 }
 
 /// Releases `atlas_id`'s GPU-submission draw pins once `queue.submit` completes (or on renderer
@@ -328,14 +310,7 @@ pub fn unpin_atlas_after_submit(atlas_id: u64) {
         return;
     }
     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pinned) = c.atlas_pinned.remove(&atlas_id) else {
-        return;
-    };
-    for key in pinned {
-        if let Some(rec) = c.heads.get_mut(&key) {
-            rec.pinned_for_submit.remove(atlas_id);
-        }
-    }
+    c.clear_pinned_for_atlas(atlas_id);
 }
 
 /// Idle rest (`GiveBackUnused`) under a budget: keeps heads drawn in `atlas_id`'s last frame
@@ -530,15 +505,15 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
                 let merged_touch = c.heads[&new_key].last_touch.max(old_rec.last_touch);
                 let cur_state = c.heads[&new_key].state;
                 c.set_head_state(new_key, cur_state, Some(merged_touch));
-                for aid in old_rec.drawn_this_frame.0 {
+                for &aid in old_rec.drawn_this_frame.as_slice() {
                     c.note_drawn(new_key, aid);
                 }
-                for aid in old_rec.pinned_for_submit.0 {
+                for &aid in old_rec.pinned_for_submit.as_slice() {
                     if let Some(ex) = c.heads.get_mut(&new_key) && ex.pinned_for_submit.insert(aid) {
                         c.atlas_pinned.entry(aid).or_default().push(new_key);
                     }
                 }
-                for aid in old_rec.shown_last_frame.0 {
+                for &aid in old_rec.shown_last_frame.as_slice() {
                     if let Some(ex) = c.heads.get_mut(&new_key) && ex.shown_last_frame.insert(aid) {
                         c.atlas_shown.entry(aid).or_default().push(new_key);
                     }
@@ -555,9 +530,9 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
                     }
                 }
             } else {
-                for &aid in &old_rec.drawn_this_frame.0 { c.atlas_drawn.entry(aid).or_default().push(new_key); }
-                for &aid in &old_rec.pinned_for_submit.0 { c.atlas_pinned.entry(aid).or_default().push(new_key); }
-                for &aid in &old_rec.shown_last_frame.0 { c.atlas_shown.entry(aid).or_default().push(new_key); }
+                for &aid in old_rec.drawn_this_frame.as_slice() { c.atlas_drawn.entry(aid).or_default().push(new_key); }
+                for &aid in old_rec.pinned_for_submit.as_slice() { c.atlas_pinned.entry(aid).or_default().push(new_key); }
+                for &aid in old_rec.shown_last_frame.as_slice() { c.atlas_shown.entry(aid).or_default().push(new_key); }
                 c.insert_head_rec(new_key, old_rec);
             }
         }
@@ -750,7 +725,7 @@ pub fn set_mock_purgeable_for_test(enabled: bool) {
 #[doc(hidden)]
 pub fn head_state_for_test(source_id: u64) -> Option<HeadState> {
     let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    let scope = c.scopes_by_source.get(&source_id)?.first().copied()?;
+    let scope = c.scopes_by_source.get(&source_id)?.as_slice().first().copied()?;
     c.heads.get(&HeadKey { scope, source_id }).map(|r| r.state)
 }
 

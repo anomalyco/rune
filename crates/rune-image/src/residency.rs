@@ -63,32 +63,78 @@ fn lru_key(last_touch: u64, key: HeadKey) -> (u64, u64, u64) {
     (last_touch, key.source_id, key.scope)
 }
 
-#[derive(Default)]
-struct SmallAtlasSet(Vec<u64>);
+#[derive(Clone, Default)]
+enum SmallAtlasSet {
+    #[default]
+    Empty,
+    One(u64),
+    #[allow(
+        clippy::box_collection,
+        reason = "keeps SmallAtlasSet 16 B inline (vs 24 B Vec) so single-atlas heads avoid heap allocation"
+    )]
+    Many(Box<Vec<u64>>),
+}
 
 impl SmallAtlasSet {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Empty => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids.as_slice(),
+        }
     }
 
     #[inline]
     fn insert(&mut self, atlas_id: u64) -> bool {
-        if !self.0.contains(&atlas_id) {
-            self.0.push(atlas_id);
-            true
-        } else {
-            false
+        match self {
+            Self::Empty => {
+                *self = Self::One(atlas_id);
+                true
+            }
+            Self::One(existing) if *existing == atlas_id => false,
+            Self::One(existing) => {
+                let prev = *existing;
+                *self = Self::Many(Box::new(vec![prev, atlas_id]));
+                true
+            }
+            Self::Many(ids) if ids.contains(&atlas_id) => false,
+            Self::Many(ids) => {
+                ids.push(atlas_id);
+                true
+            }
         }
     }
 
     #[inline]
     fn remove(&mut self, atlas_id: u64) -> bool {
-        if let Some(pos) = self.0.iter().position(|&id| id == atlas_id) {
-            self.0.swap_remove(pos);
-            true
-        } else {
-            false
+        match self {
+            Self::Empty => false,
+            Self::One(existing) if *existing == atlas_id => {
+                *self = Self::Empty;
+                true
+            }
+            Self::One(_) => false,
+            Self::Many(ids) => {
+                let Some(pos) = ids.iter().position(|&id| id == atlas_id) else {
+                    return false;
+                };
+                ids.remove(pos);
+                match ids.len() {
+                    0 => *self = Self::Empty,
+                    1 => {
+                        let only = ids[0];
+                        *self = Self::One(only);
+                    }
+                    _ => {}
+                }
+                true
+            }
         }
     }
 }
@@ -139,7 +185,7 @@ struct BudgetCoordinator {
     /// Volatile heads ordered by `(last_touch, source_id, scope)` for O(log N) LRU eviction.
     volatile_lru: BTreeMap<(u64, u64, u64), HeadKey>,
     /// O(1) index from `source_id` -> tracked scopes (typically 1 scope).
-    scopes_by_source: FxHashMap<u64, Vec<u64>>,
+    scopes_by_source: FxHashMap<u64, SmallAtlasSet>,
     /// Running byte totals kept exact on every head mutation.
     resident_head_bytes: u64,
     volatile_head_bytes: u64,
@@ -216,10 +262,7 @@ impl BudgetCoordinator {
                 self.volatile_head_bytes = self.volatile_head_bytes.saturating_add(rec.bytes);
             }
         }
-        let scopes = self.scopes_by_source.entry(key.source_id).or_default();
-        if !scopes.contains(&key.scope) {
-            scopes.push(key.scope);
-        }
+        self.scopes_by_source.entry(key.source_id).or_default().insert(key.scope);
         self.heads.insert(key, rec);
     }
 
@@ -238,7 +281,7 @@ impl BudgetCoordinator {
             }
         }
         if let Some(scopes) = self.scopes_by_source.get_mut(&key.source_id) {
-            scopes.retain(|&s| s != key.scope);
+            scopes.remove(key.scope);
             if scopes.is_empty() {
                 self.scopes_by_source.remove(&key.source_id);
             }
@@ -334,6 +377,44 @@ impl BudgetCoordinator {
             && rec.drawn_this_frame.insert(atlas_id)
         {
             self.atlas_drawn.entry(atlas_id).or_default().push(key);
+        }
+    }
+
+    fn finish_frame_lists(&mut self, atlas_id: u64, defer_unpin_until_submit: bool) {
+        let Self { heads, atlas_drawn, atlas_shown, atlas_pinned, .. } = self;
+        if let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
+            for key in old_shown.drain(..) {
+                if let Some(rec) = heads.get_mut(&key) {
+                    rec.shown_last_frame.remove(atlas_id);
+                }
+            }
+        }
+        let Some(drawn) = atlas_drawn.get_mut(&atlas_id) else {
+            return;
+        };
+        if drawn.is_empty() {
+            return;
+        }
+        let shown = atlas_shown.entry(atlas_id).or_default();
+        shown.reserve(drawn.len());
+        let mut pinned = defer_unpin_until_submit.then(|| {
+            let list = atlas_pinned.entry(atlas_id).or_default();
+            list.reserve(drawn.len());
+            list
+        });
+        for key in drawn.drain(..) {
+            if let Some(rec) = heads.get_mut(&key)
+                && rec.drawn_this_frame.remove(atlas_id)
+            {
+                if rec.shown_last_frame.insert(atlas_id) {
+                    shown.push(key);
+                }
+                if let Some(list) = pinned.as_mut()
+                    && rec.pinned_for_submit.insert(atlas_id)
+                {
+                    list.push(key);
+                }
+            }
         }
     }
 
@@ -681,4 +762,52 @@ pub fn is_head_tracked(scope: u64, source_id: u64, generation: u64) -> bool {
     c.heads
         .get(&HeadKey { scope, source_id })
         .is_some_and(|r| r.generation == generation)
+}
+
+#[cfg(test)]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+pub(crate) fn atlas_list_caps_for_test(atlas_id: u64) -> Option<(usize, usize, usize)> {
+    let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    let (d, s, p) = (
+        c.atlas_drawn.get(&atlas_id).map(Vec::capacity),
+        c.atlas_shown.get(&atlas_id).map(Vec::capacity),
+        c.atlas_pinned.get(&atlas_id).map(Vec::capacity),
+    );
+    (d.is_some() || s.is_some() || p.is_some()).then_some((d.unwrap_or(0), s.unwrap_or(0), p.unwrap_or(0)))
+}
+
+#[cfg(test)]
+mod small_atlas_set_tests {
+    use super::SmallAtlasSet;
+
+    #[test]
+    fn inline_set_size_dedup_order_and_demotion() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<SmallAtlasSet>(), 16);
+
+        let mut set = SmallAtlasSet::default();
+        assert!(set.is_empty());
+        assert_eq!(set.as_slice(), &[]);
+        assert!(!set.remove(1));
+
+        assert!(set.insert(10));
+        assert!(!set.insert(10));
+        assert!(matches!(set, SmallAtlasSet::One(10)));
+        assert_eq!(set.as_slice(), &[10]);
+
+        assert!(set.insert(20));
+        assert!(!set.insert(20));
+        assert!(set.insert(30));
+        assert!(matches!(set, SmallAtlasSet::Many(_)));
+        assert_eq!(set.clone().as_slice(), &[10, 20, 30]);
+
+        assert!(!set.remove(99));
+        assert!(set.remove(20));
+        assert_eq!(set.as_slice(), &[10, 30]);
+        assert!(set.remove(10));
+        assert!(matches!(set, SmallAtlasSet::One(30)));
+        assert!(set.remove(30));
+        assert!(matches!(set, SmallAtlasSet::Empty));
+        assert!(set.is_empty());
+    }
 }

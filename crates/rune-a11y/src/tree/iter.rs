@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+
 use crate::filter::FilterResult;
 use crate::model::NodeId;
 
@@ -128,7 +130,7 @@ pub(super) struct FilteredSiblings<'a, F> {
     forward: bool,
     stack: Vec<(NodeId, &'a [NodeId], usize, usize)>,
     ancestors: Vec<NodeRef<'a>>,
-    collected_back: Option<Vec<NodeRef<'a>>>,
+    collected_back: Option<VecDeque<NodeRef<'a>>>,
 }
 
 impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
@@ -234,7 +236,7 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredSiblings<'a, 
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(buf) = self.collected_back.as_mut() {
-            return (!buf.is_empty()).then(|| buf.remove(0));
+            return buf.pop_front();
         }
         self.step()
     }
@@ -243,12 +245,16 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredSiblings<'a, 
 impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredSiblings<'a, F> {
     fn next_back(&mut self) -> Option<Self::Item> {
         if self.collected_back.is_none() {
-            let mut rest = Vec::new();
+            let mut rest = VecDeque::new();
             while let Some(item) = self.step() {
-                rest.push(item);
+                rest.push_back(item);
             }
             self.collected_back = Some(rest);
         }
-        self.collected_back.as_mut()?.pop()
+        self.collected_back.as_mut()?.pop_back()
     }
 }
+
+#[cfg(test)]
+#[path = "iter_tests.rs"]
+mod tests;

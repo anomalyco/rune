@@ -126,3 +126,66 @@ fn standard_mouse_buttons_still_return_zero_with_balanced_capture() {
         assert_button_cycle(&win, dblclk_msg, up_msg, 0, 0, expected_button);
     }
 }
+
+#[test]
+fn inline_or_heap_stays_inline_within_capacity_and_spills_above() {
+    use super::inline_or_heap;
+
+    let mut stack = [0u32; 4];
+    let mut heap = Vec::new();
+    let empty = inline_or_heap(&mut stack, &mut heap, 0);
+    assert!(empty.is_empty());
+    assert_eq!(heap.capacity(), 0);
+
+    let fit = inline_or_heap(&mut stack, &mut heap, 3);
+    assert_eq!(fit.len(), 3);
+    fit.copy_from_slice(&[7, 8, 9]);
+    assert_eq!(&stack[..3], &[7, 8, 9]);
+    assert_eq!(heap.capacity(), 0);
+
+    let spilled = inline_or_heap(&mut stack, &mut heap, 6);
+    assert_eq!(spilled.len(), 6);
+    assert_eq!(heap.len(), 6);
+}
+
+#[test]
+fn pointer_source_cache_evicts_oldest_updates_in_place_and_clears_on_end() {
+    use super::{MAX_CACHED_POINTER_SOURCES, cache_pointer_source, take_cached_pointer_source};
+    use crate::event::TouchPhase;
+    use crate::platform::windows::{Win32PointerSample, Win32TouchInfo};
+
+    std::thread::spawn(|| {
+        let cap = MAX_CACHED_POINTER_SOURCES as u32;
+        for id in 0..cap {
+            cache_pointer_source(
+                id,
+                Win32PointerSample::Touch(Some(Win32TouchInfo {
+                    pointer_id: id,
+                    touch_mask: 1,
+                    contact_width_px: 4,
+                    contact_height_px: 4,
+                    pressure: 512,
+                })),
+                TouchPhase::Started,
+            );
+        }
+        // Updating an existing entry does not evict the oldest entry.
+        cache_pointer_source(5, Win32PointerSample::Pen(None), TouchPhase::Moved);
+        assert_eq!(take_cached_pointer_source(5), Some(Win32PointerSample::Pen(None)));
+        assert_eq!(take_cached_pointer_source(5), None);
+
+        // Refill to capacity, then push one more to evict pointer `0`.
+        cache_pointer_source(cap, Win32PointerSample::Mouse, TouchPhase::Started);
+        cache_pointer_source(cap + 1, Win32PointerSample::Touchpad, TouchPhase::Started);
+        assert_eq!(take_cached_pointer_source(0), None);
+        assert_eq!(take_cached_pointer_source(1), Some(Win32PointerSample::Touch(None)));
+        assert_eq!(take_cached_pointer_source(cap + 1), Some(Win32PointerSample::Touchpad));
+
+        cache_pointer_source(2, Win32PointerSample::Mouse, TouchPhase::Ended);
+        assert_eq!(take_cached_pointer_source(2), None);
+        cache_pointer_source(3, Win32PointerSample::Mouse, TouchPhase::Cancelled);
+        assert_eq!(take_cached_pointer_source(3), None);
+    })
+    .join()
+    .expect("pointer source cache test thread panicked");
+}

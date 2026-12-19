@@ -1,6 +1,7 @@
 //! Win32 mouse, wheel, double-click, capture, touch (`WM_TOUCH`), and pointer (`WM_POINTER*`) handlers.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem;
 use std::ptr;
@@ -443,17 +444,35 @@ fn pointer_move_kind(window: HWND, was_inside: bool, x: i32, y: i32) -> PointerM
     }
 }
 
+const INLINE_POINTER_BATCH: usize = 8;
+
+#[inline]
+fn inline_or_heap<'a, T: Copy + Default, const N: usize>(
+    stack: &'a mut [T; N],
+    heap: &'a mut Vec<T>,
+    len: usize,
+) -> &'a mut [T] {
+    if len <= N {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, T::default());
+        heap.as_mut_slice()
+    }
+}
+
 unsafe fn handle_wm_touch(window: HWND, wparam: WPARAM, lparam: LPARAM, userdata: &WindowData) {
     let count = usize::from(loword(wparam as u32));
     let htouch = ptr::with_exposed_provenance_mut::<c_void>(lparam as usize);
-    let mut inputs = vec![TOUCHINPUT::default(); count];
+    let mut stack_inputs = [TOUCHINPUT::default(); INLINE_POINTER_BATCH];
+    let mut heap_inputs = Vec::new();
+    let inputs = inline_or_heap(&mut stack_inputs, &mut heap_inputs, count);
     // SAFETY: reads `count` `TOUCHINPUT` structs from `htouch` and closes the handle afterwards.
     let ok = unsafe {
         GetTouchInputInfo(htouch, inputs.len() as u32, inputs.as_mut_ptr(), mem::size_of::<TOUCHINPUT>() as i32) != 0
     };
     if ok {
         let window_id = hwnd_to_window_id(window);
-        for input in &inputs {
+        for input in inputs.iter() {
             let mut pt = POINT { x: input.x / 100, y: input.y / 100 };
             // SAFETY: converts touch screen coordinate to `window` client coordinates.
             if unsafe { ScreenToClient(window, &mut pt) } == 0 {
@@ -580,7 +599,9 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
         return false;
     }
     let total = (entries as usize).saturating_mul(pointers as usize);
-    let mut infos = vec![POINTER_INFO::default(); total];
+    let mut stack_infos = [POINTER_INFO::default(); INLINE_POINTER_BATCH];
+    let mut heap_infos = Vec::new();
+    let infos = inline_or_heap(&mut stack_infos, &mut heap_infos, total);
     // SAFETY: fills `infos` with `entries * pointers` pointer records.
     if unsafe { get_history(pointer_id, &mut entries, &mut pointers, infos.as_mut_ptr()) } == 0
     {
@@ -588,7 +609,7 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
     }
 
     let pointers_per_frame = pointers as usize;
-    if !pointer_frame_handles_originating(&infos, pointers_per_frame, pointer_id) {
+    if !pointer_frame_handles_originating(infos, pointers_per_frame, pointer_id) {
         return false;
     }
 
@@ -672,7 +693,7 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
 const MAX_CACHED_POINTER_SOURCES: usize = 32;
 
 thread_local! {
-    static POINTER_SOURCES: RefCell<Vec<(u32, Win32PointerSample)>> = const { RefCell::new(Vec::new()) };
+    static POINTER_SOURCES: RefCell<VecDeque<(u32, Win32PointerSample)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 fn cache_pointer_source(pointer_id: u32, sample: Win32PointerSample, phase: TouchPhase) {
@@ -693,16 +714,19 @@ fn cache_pointer_source(pointer_id: u32, sample: Win32PointerSample, phase: Touc
             return;
         }
         if list.len() >= MAX_CACHED_POINTER_SOURCES {
-            list.remove(0);
+            let _ = list.pop_front();
         }
-        list.push((pointer_id, kind_only));
+        list.push_back((pointer_id, kind_only));
     });
 }
 
 fn take_cached_pointer_source(pointer_id: u32) -> Option<Win32PointerSample> {
     POINTER_SOURCES.with(|list| {
         let mut list = list.borrow_mut();
-        list.iter().position(|(id, _)| *id == pointer_id).map(|i| list.swap_remove(i).1)
+        list.iter()
+            .position(|(id, _)| *id == pointer_id)
+            .and_then(|i| list.swap_remove_back(i))
+            .map(|(_, sample)| sample)
     })
 }
 
