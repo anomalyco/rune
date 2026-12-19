@@ -479,7 +479,9 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
     fn paint_prepared_drag_preview(&mut self, prepared: &mut PreparedDragPreview, origin: [f32; 2], s: f32) {
         let n_nodes = prepared.nodes.len();
         let root_inh = self.root_inh();
+        let saved_topo = self.tree.take_topo_for_swap();
         let saved_nodes = std::mem::replace(&mut self.tree.nodes, std::mem::take(&mut prepared.nodes));
+        self.tree.sync_topo_with_present(n_nodes);
         let saved_tables = std::mem::replace(&mut self.tree.tables, std::mem::take(&mut prepared.tables));
         let saved_layout = std::mem::replace(&mut self.commit.layout, std::mem::replace(&mut prepared.layout, LayoutEngine::with_capacity(0)));
         let saved_origins = std::mem::replace(&mut self.tree.root_origins, std::mem::take(&mut prepared.root_origins));
@@ -551,6 +553,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         prepared.layout = std::mem::replace(&mut self.commit.layout, saved_layout);
         prepared.tables = std::mem::replace(&mut self.tree.tables, saved_tables);
         prepared.nodes = std::mem::replace(&mut self.tree.nodes, saved_nodes);
+        self.tree.restore_topo_after_swap(saved_topo);
         self.pointer.app_drag.preview.set_drawn_occluders(drawn_occluders);
     }
 
