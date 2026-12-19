@@ -240,6 +240,19 @@ impl RuntimeCore {
                 && self.tree.path_ids.get(vf.path.as_str()) == Some(&node))
     }
 
+    /// Whether an `ArmedSpace::Held` identity `(node, path)` matches mounted focused node `i`
+    /// (by exact `NodeId`, or by path when armed offscreen with `UNMAPPED_VIRTUAL_NODE`).
+    #[inline]
+    pub(crate) fn armed_space_matches_mounted(
+        &self,
+        node: NodeId,
+        path: Option<&str>,
+        i: usize,
+    ) -> bool {
+        let n = self.tree.node(i);
+        n.id == node || (node == UNMAPPED_VIRTUAL_NODE && path == Some(n.path.as_str()))
+    }
+
     /// Whether the active offscreen virtual focus carries row-internal keymap data.
     #[inline]
     pub(crate) fn has_virtual_keymap(&self) -> bool {
@@ -269,7 +282,7 @@ impl RuntimeCore {
             .path_ids
             .get(path)
             .copied()
-            .unwrap_or_else(|| NodeId((1u64 << 63) | idx as u64))
+            .unwrap_or(NodeId((1u64 << 63) | idx as u64))
     }
 
     /// Whether `path` matches an active offscreen [`VirtualFocus`] whose host list is still live,

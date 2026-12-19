@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::super::{ROW_H, VP_H, press, virtual_range};
-use super::{click, focused_path, scroll_bottom, settle};
+use super::{click, focused_path, scroll_bottom, scroll_to_y, settle};
 use crate::{
     Cx, El, Env, FocusGroupAxis, GrowthSpec, Key, KeyEvent, Keymap, Mods, Runtime, ScrollSpec, col,
     el, row,
@@ -34,34 +34,49 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
         ids: Vec<usize>,
         pressed: usize,
         pressing: Vec<bool>,
+        sibling_ups: usize,
     }
 
     fn view(s: &S, _: &mut Cx<S>) -> El {
-        col().size(240.0, 120.0).child(
-            col()
-                .key("pane")
-                .size(240.0, 120.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(
-                    col()
-                        .key("rows")
-                        .growth(GrowthSpec::default())
-                        .virtual_rows(
-                            s.ids.len(),
-                            40.0,
-                            |s: &S, i| Cow::Owned(format!("r{}", s.ids[i])),
-                            |_, _| {
-                                el().size(240.0, 40.0)
-                                    .focusable(true)
-                                    .press_on_space_release()
-                                    .on_press(|s: &mut S| s.pressed += 1)
-                                    .on_pressing_change(|s: &mut S, p, _| s.pressing.push(p))
-                            },
-                        ),
-                ),
-        )
+        col()
+            .size(240.0, 140.0)
+            .child(
+                el().key("sib")
+                    .size(240.0, 20.0)
+                    .on_key_up(|s: &mut S, ev, _| {
+                        if ev.key == Key::Text(" ".into()) {
+                            s.sibling_ups += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+            )
+            .child(
+                col()
+                    .key("pane")
+                    .size(240.0, 120.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        col()
+                            .key("rows")
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                s.ids.len(),
+                                40.0,
+                                |s: &S, i| Cow::Owned(format!("r{}", s.ids[i])),
+                                |_: &S, _| {
+                                    el().size(240.0, 40.0)
+                                        .focusable(true)
+                                        .press_on_space_release()
+                                        .on_press(|s: &mut S| s.pressed += 1)
+                                        .on_pressing_change(|s: &mut S, p, _| s.pressing.push(p))
+                                },
+                            ),
+                    ),
+            )
     }
 
     let mut rt = Runtime::new(
@@ -69,9 +84,10 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
             ids: (0..64).collect(),
             pressed: 0,
             pressing: Vec::new(),
+            sibling_ups: 0,
         },
         view,
-        (240.0, 120.0),
+        (240.0, 140.0),
         Env::new(true, 1.0),
     );
     rt.set_system_reduced_motion(true);
@@ -119,8 +135,44 @@ fn offscreen_space_release_arms_cancels_on_escape_and_disarms_on_delete() {
     assert!(rt.key_up(space_ev()));
     rt.frame(0.0);
     assert_eq!(rt.state.pressed, 1);
+    assert_eq!(
+        rt.state.sibling_ups, 0,
+        "sibling on_key_up must not steal offscreen Space release"
+    );
     assert_eq!(rt.state.pressing, vec![true, false]);
     assert!(!rt.wants_key_up());
+
+    // Armed offscreen with pruned path_ids (UNMAPPED_VIRTUAL_NODE) -> remount -> Space up activates once.
+    rt.state.pressed = 0;
+    rt.state.pressing.clear();
+    let r2_path = focused_path(&rt).unwrap().to_owned();
+    rt.core_mut().tree.path_ids.remove(r2_path.as_str());
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, 0);
+    assert!(rt.wants_key_up());
+    scroll_to_y(&mut rt, "pane", 0.0);
+    assert!(rt.find("r2").is_some());
+    assert!(rt.wants_key_up());
+    assert!(rt.key_up(space_ev()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, 1);
+    assert_eq!(rt.state.pressing, vec![true, false]);
+    assert_eq!(rt.state.sibling_ups, 0);
+
+    // Armed onscreen -> scrolled offscreen -> Space up activates once without sibling interference.
+    rt.state.pressed = 0;
+    rt.state.pressing.clear();
+    rt.key(space_ev());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, 0);
+    scroll_bottom(&mut rt, "pane");
+    assert!(rt.find("r2").is_none());
+    assert!(rt.wants_key_up());
+    assert!(rt.key_up(space_ev()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, 1);
+    assert_eq!(rt.state.sibling_ups, 0);
 
     // Deleting the armed offscreen row disarms it cleanly and suppresses later Space key-up.
     rt.state.pressed = 0;
@@ -164,7 +216,7 @@ fn offscreen_roving_navigates_same_row_siblings_before_adjacent_rows() {
                         .virtual_rows(
                             64,
                             ROW_H,
-                            |_, i| Cow::Owned(format!("row-{i}")),
+                            |_: &S, i| Cow::Owned(format!("row-{i}")),
                             |s: &S, i| {
                                 let dis = s.disabled.contains(&i);
                                 row()
@@ -270,8 +322,8 @@ fn offscreen_row_only_keymap_works_without_mounted_keymaps() {
                         .virtual_rows(
                             64,
                             40.0,
-                            |_, i| Cow::Owned(format!("r{i}")),
-                            |_, i| {
+                            |_: &S, i| Cow::Owned(format!("r{i}")),
+                            |_: &S, i| {
                                 let item = el().size(240.0, 40.0).focusable(true);
                                 if i == 2 {
                                     item.key_context("PinnedRow").on_action_id(

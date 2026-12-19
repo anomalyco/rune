@@ -33,7 +33,9 @@ impl RuntimeCore {
         }
         let node = self.tree.node(i).id;
         let link_index = self.focused_link_index_on(i);
-        if self.kbd.armed_space.target() == Some((node, link_index)) {
+        if self.kbd.armed_space.target().is_some_and(|(n, l)| {
+            l == link_index && self.armed_space_matches_mounted(n, self.kbd.armed_space.path(), i)
+        }) {
             tx.local_only = true;
             return FocusKeyOutcome::Local;
         }
@@ -279,8 +281,9 @@ impl RuntimeCore {
     /// After a commit, disarms any held Space node that is no longer focused, live, enabled, or opted in.
     #[doc(hidden)] pub fn sync_armed_space(&mut self, app: &mut dyn AppDriver) -> bool {
         let Some((node, link_index)) = self.kbd.armed_space.target() else { return false };
+        let armed_path = self.kbd.armed_space.path().map(str::to_owned);
         let valid = self.focused_index().filter(|&i| {
-            self.tree.node(i).id == node
+            self.armed_space_matches_mounted(node, armed_path.as_deref(), i)
                 && self.focused_link_index_on(i) == link_index
                 && self.tree.node(i).input.is_none()
                 && self.allowed(i)
@@ -290,18 +293,20 @@ impl RuntimeCore {
                 && self.space_activates_on_release(i)
         });
         if let Some(i) = valid {
+            let mounted_id = self.tree.node(i).id;
             let fresh = self.tree.node(i).handlers.get()
                 .and_then(|h| h.on_pressing_change.clone())
                 .map(|f| (f, self.is_node_local_only(i)));
-            if let focus_machine::ArmedSpace::Held { on_pressing_change, delivered, .. } = &mut self.kbd.armed_space
-                && *delivered
-                && let Some(fresh) = fresh
-            {
-                *on_pressing_change = Some(fresh);
+            if let focus_machine::ArmedSpace::Held { node: held_node, on_pressing_change, delivered, .. } = &mut self.kbd.armed_space {
+                if *held_node == super::super::virtual_focus::UNMAPPED_VIRTUAL_NODE {
+                    *held_node = mounted_id;
+                }
+                if *delivered && let Some(fresh) = fresh {
+                    *on_pressing_change = Some(fresh);
+                }
             }
             return false;
         }
-        let armed_path = self.kbd.armed_space.path().map(str::to_owned);
         if link_index.is_none()
             && let Some(vl) = self.reachable_virtual_focus_host()
             && let Some(vf) = self.active_virtual_focus()
