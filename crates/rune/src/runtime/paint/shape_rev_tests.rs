@@ -650,3 +650,103 @@ fn with_passive_shape_mode_restores_live_after_panic() {
         "drop guard must restore PassiveShapeMode::Live after unwind"
     );
 }
+
+#[test]
+fn shape_builder_resolve_staged_into_recycles_uniquely_owned_and_protects_shared() {
+    let rev = Rc::new(Cell::new(0u64));
+    let calls = Rc::new(Cell::new(0usize));
+    let seen = Rc::new(RefCell::new(Vec::<(usize, Option<[f32; 2]>, bool)>::new()));
+
+    let rev_c = Rc::clone(&rev);
+    let calls_c = Rc::clone(&calls);
+    let seen_c = Rc::clone(&seen);
+    let sb = ShapeBuilder::new_rev(Rc::clone(&rev), move |[w, h], _scale, mut shape| {
+        calls_c.set(calls_c.get() + 1);
+        seen_c
+            .borrow_mut()
+            .push((shape.ops.capacity(), shape.view_box, shape.fixed_arity));
+        if shape.ops.capacity() < 32 {
+            shape = Shape::with_capacity(32);
+        }
+        let r = rev_c.get() as f32;
+        shape
+            .view_box(w, h)
+            .with_fixed_arity()
+            .rect([0.0, 0.0, 10.0 + r * 2.0, h], BAR_A)
+            .rect([40.0, 0.0, 12.0 + r * 3.0, h], BAR_A)
+    });
+
+    // Seed initial cached shape (buffer A).
+    let s0 = sb.resolve([100.0, 20.0], 1.0, PassiveShapeMode::Live).unwrap();
+    let rc_ptr_a = Rc::as_ptr(&s0);
+    let ops_ptr_a = s0.ops.as_ptr();
+    sb.mark_live_painted();
+    drop(s0);
+
+    // Stage rev 1 without a spare (buffer B): Hold cache stays on buffer A until commit.
+    rev.set(1);
+    let (r1, opt1) = sb.resolve_staged_into([100.0, 20.0], 1.0, PassiveShapeMode::Live, None);
+    let s1 = opt1.unwrap();
+    let rc_ptr_b = Rc::as_ptr(&s1);
+    let ops_ptr_b = s1.ops.as_ptr();
+    assert_eq!(r1, 1);
+    assert!(sb.is_dirty());
+    let held0 = sb.resolve([100.0, 20.0], 1.0, PassiveShapeMode::Hold).unwrap();
+    assert_eq!(Rc::as_ptr(&held0), rc_ptr_a);
+    assert_eq!(calls.get(), 2, "Hold must hit cached rev 0 after resolve_staged_into");
+    drop(held0);
+
+    // Committing buffer B evicts uniquely owned buffer A for reuse.
+    let spare_a = sb
+        .commit_staged_returning([100.0, 20.0], 1.0, r1, Some(s1))
+        .expect("uniquely owned cached shape should be returned on commit");
+    assert_eq!(Rc::as_ptr(&spare_a), rc_ptr_a);
+    assert_eq!(spare_a.ops.as_ptr(), ops_ptr_a);
+    assert!(!sb.is_dirty());
+
+    // Stage rev 2 into spare_a: exact Rc box and ops buffer pointer are reused, fields cleared.
+    rev.set(2);
+    let (r2, opt2) = sb.resolve_staged_into([100.0, 20.0], 1.0, PassiveShapeMode::Live, Some(spare_a));
+    let s2 = opt2.unwrap();
+    assert_eq!(r2, 2);
+    assert_eq!(Rc::as_ptr(&s2), rc_ptr_a, "staged resolve must reuse uniquely owned Rc");
+    assert_eq!(s2.ops.as_ptr(), ops_ptr_a, "staged resolve must reuse uniquely owned ops buffer");
+    let (in_cap, in_vb, in_fixed) = seen.borrow()[2];
+    assert!(in_cap >= 32);
+    assert_eq!(in_vb, None, "recycled Shape must clear view_box");
+    assert!(!in_fixed, "recycled Shape must clear fixed_arity");
+    let spare_b = sb
+        .commit_staged_returning([100.0, 20.0], 1.0, r2, Some(s2))
+        .expect("evicted buffer B should be returned on commit");
+    assert_eq!(Rc::as_ptr(&spare_b), rc_ptr_b);
+
+    // Stage rev 3 into spare_b (completes ping-pong). Hold an external clone of cached rev 2 so
+    // commit_staged_returning does not hand back a shared Rc<Shape>.
+    rev.set(3);
+    let (r3, opt3) = sb.resolve_staged_into([100.0, 20.0], 1.0, PassiveShapeMode::Live, Some(spare_b));
+    let s3 = opt3.unwrap();
+    assert_eq!(Rc::as_ptr(&s3), rc_ptr_b);
+    assert_eq!(s3.ops.as_ptr(), ops_ptr_b);
+    let shared_rev2 = sb.resolve([100.0, 20.0], 1.0, PassiveShapeMode::Hold).unwrap();
+    assert_eq!(Rc::as_ptr(&shared_rev2), rc_ptr_a);
+    assert!(
+        sb.commit_staged_returning([100.0, 20.0], 1.0, r3, Some(s3)).is_none(),
+        "shared cached Rc<Shape> must not be evicted as recyclable"
+    );
+
+    // Passing a shared spare (strong_count > 1) must allocate fresh without mutating it in place.
+    rev.set(4);
+    let ops_before = shared_rev2.ops.clone();
+    let (r4, opt4) = sb.resolve_staged_into(
+        [100.0, 20.0],
+        1.0,
+        PassiveShapeMode::Live,
+        Some(Rc::clone(&shared_rev2)),
+    );
+    let s4 = opt4.unwrap();
+    assert_eq!(r4, 4);
+    assert_ne!(Rc::as_ptr(&s4), Rc::as_ptr(&shared_rev2));
+    assert_eq!(shared_rev2.ops, ops_before, "shared spare ops must remain intact");
+    assert_eq!(shared_rev2.view_box, Some([100.0, 20.0]));
+    assert!(shared_rev2.fixed_arity);
+}

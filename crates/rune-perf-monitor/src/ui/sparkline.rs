@@ -82,6 +82,7 @@ fn push_dashed_polyline(
 }
 
 pub(crate) fn build_memory_spark(
+    mut shape: Shape,
     snap: &PanelSnapshot,
     theme: &PerfTheme,
     w: f32,
@@ -91,7 +92,7 @@ pub(crate) fn build_memory_spark(
     is_windows: bool,
 ) -> Shape {
     if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
-        return Shape::new();
+        return shape;
     }
     let sc = if scale.is_finite() && scale > 0.0 {
         scale.max(0.25)
@@ -100,7 +101,7 @@ pub(crate) fn build_memory_spark(
     };
     let samples = &snap.process.samples;
     let Some(latest) = samples.last() else {
-        return Shape::new();
+        return shape;
     };
     let use_fp = latest.footprint_bytes.is_some();
     let use_pws = !use_fp && is_windows && latest.anonymous_resident_bytes.is_some();
@@ -144,7 +145,7 @@ pub(crate) fn build_memory_spark(
         hi = hi.max(pk);
     }
     if primary.len() < 2 || !lo.is_finite() || !hi.is_finite() {
-        return Shape::new();
+        return shape;
     }
 
     let px = 1.0 / sc;
@@ -158,7 +159,7 @@ pub(crate) fn build_memory_spark(
     let (min_v, max_v) = ((lo - span * 0.08).max(0.0), hi + span * 0.08);
     let range = max_v - min_v;
     if !range.is_finite() || range <= 0.0 {
-        return Shape::new();
+        return shape;
     }
     let inv_v = f64::from(plot_h) / range.max(1.0);
     let t_span = if t_max > t_min { t_max - t_min } else { 0.0 };
@@ -179,7 +180,6 @@ pub(crate) fn build_memory_spark(
     } else {
         theme.mem_line
     };
-    let mut shape = Shape::new();
     if !mini && let Some(pk) = peak_val {
         let line_h = hairline(px, h);
         let yp = y_of(pk).clamp(0.0, (h - line_h).max(0.0));
