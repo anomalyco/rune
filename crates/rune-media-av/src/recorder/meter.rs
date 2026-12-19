@@ -52,17 +52,24 @@ fn db(amplitude: f64) -> f64 {
     if amplitude > 0.0 { (20.0 * amplitude.log10()).max(FLOOR_DB as f64) } else { FLOOR_DB as f64 }
 }
 
-/// Smooths raw block measurements into a [`Level`].
+fn mean_square_db(ms: f64) -> f64 {
+    if ms > 0.0 { (10.0 * ms.log10()).max(FLOOR_DB as f64) } else { FLOOR_DB as f64 }
+}
+
+/// Smooths raw block measurements into a [`Level`], and retains the most recent block's
+/// unsmoothed [`Level`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Meter {
     peak_db: f64,
     /// Smoothed mean square.
     ms: f64,
+    /// Unsmoothed peak and RMS from the most recent valid block.
+    raw: Level,
 }
 
 impl Default for Meter {
     fn default() -> Self {
-        Self { peak_db: FLOOR_DB as f64, ms: 0.0 }
+        Self { peak_db: FLOOR_DB as f64, ms: 0.0, raw: Level::SILENT }
     }
 }
 
@@ -78,6 +85,7 @@ impl Meter {
         self.ms += (mean_square - self.ms) * (1.0 - (-dt / tau).exp());
         let peak = if peak.is_finite() { db(peak.abs()) } else { FLOOR_DB as f64 };
         self.peak_db = peak.max(self.peak_db - PEAK_FALL * dt).max(FLOOR_DB as f64);
+        self.raw = Level::new(peak as f32, mean_square_db(mean_square) as f32);
     }
 
     /// Folds in a block measured in dBFS, as AVAudioRecorder reports it.
@@ -106,7 +114,16 @@ impl Meter {
     }
 
     pub fn level(&self) -> Level {
-        let rms_db = if self.ms > 0.0 { (10.0 * self.ms.log10()).max(FLOOR_DB as f64) } else { FLOOR_DB as f64 };
-        Level::new(self.peak_db as f32, rms_db as f32)
+        Level::new(self.peak_db as f32, mean_square_db(self.ms) as f32)
+    }
+
+    /// The unsmoothed peak and RMS in dBFS (`FLOOR_DB..=0.0`) from the most recent valid block,
+    /// or [`Level::SILENT`] before any block has been pushed.
+    pub fn raw_level(&self) -> Level {
+        self.raw
     }
 }
+
+#[cfg(test)]
+#[path = "meter_tests.rs"]
+mod tests;

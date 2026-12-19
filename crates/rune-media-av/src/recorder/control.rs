@@ -147,7 +147,7 @@ pub(super) enum Event {
     Failed { attempt: Attempt, error: Box<RecorderError> },
     /// The device went away (or hit a write error) after saving partial audio.
     Interrupted { attempt: Attempt, info: Box<InterruptedDevice> },
-    Metered { attempt: Attempt, level: Level },
+    Metered { attempt: Attempt, level: Level, raw: Level },
     /// Catch up to the clock: elapsed time, and a fake input's levels, cap, and unplugging.
     Tick,
     Pause,
@@ -167,7 +167,7 @@ const _: () = {
 pub(super) enum Effect {
     /// Publish a silent level.
     Silence,
-    Publish(Level),
+    Publish { level: Level, raw: Level },
     /// Check (or ask for) microphone access, then answer with `Event::Permission`.
     Ask { attempt: Attempt },
     /// Open the input: a fake one, answering with `Event::FakeOpened`, or the device,
@@ -435,8 +435,8 @@ impl Control {
                 let saved = Recording { path, duration: info.duration, bytes: info.bytes };
                 (Phase::Interrupted { attempt, error: info.error, saved }, Effects::one(Silence))
             }
-            (phase @ Phase::Recording { attempt, source: Source::Device(_), .. }, Event::Metered { attempt: a, level }) if a == attempt => {
-                (phase, Effects::one(Publish(level)))
+            (phase @ Phase::Recording { attempt, source: Source::Device(_), .. }, Event::Metered { attempt: a, level, raw }) if a == attempt => {
+                (phase, Effects::one(Publish { level, raw }))
             }
 
             (Phase::Recording { attempt, source, mut anchor }, Event::Tick) => {
@@ -640,7 +640,8 @@ impl Control {
             return (phase, Effects::one(Effect::Silence));
         }
         let level = fake.meter_to(self.elapsed);
-        (Phase::Recording { attempt, source: Source::Fake(fake), anchor }, Effects::one(Effect::Publish(level)))
+        let raw = fake.0.meter.raw_level();
+        (Phase::Recording { attempt, source: Source::Fake(fake), anchor }, Effects::one(Effect::Publish { level, raw }))
     }
 }
 

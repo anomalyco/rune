@@ -373,7 +373,7 @@ fn run<F>(
                     }
                 }
                 if !paused {
-                    shared.metered(attempt, meter.level());
+                    shared.metered(attempt, meter.level(), meter.raw_level());
                 }
                 if let AudioInputState::DeviceLost(reason) = stream.state() {
                     stream.stop();

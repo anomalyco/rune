@@ -225,10 +225,13 @@ pub(crate) struct Shared {
     /// The published level: peak and RMS f32 bits in one word, so reads take no lock and
     /// always see a matching pair.
     level: AtomicU64,
-    /// Whether a fake recording is in progress, so `level` knows to catch it up without
-    /// locking for a device recording.
+    /// The published unsmoothed level of the most recent block, packed identically to `level`.
+    raw_level: AtomicU64,
+    /// Whether a fake recording is in progress, so `level` and `raw_level` know to catch it up
+    /// without locking for a device recording.
     faked: AtomicBool,
     live: Live<f32>,
+    live_raw: Live<f32>,
     waker: WakerSlot,
 }
 
@@ -344,8 +347,10 @@ impl Recorder {
                 pending_stop: Mutex::new(None),
                 path,
                 level: AtomicU64::new(pack(Level::SILENT)),
+                raw_level: AtomicU64::new(pack(Level::SILENT)),
                 faked: AtomicBool::new(false),
                 live: Live::new(0.0),
+                live_raw: Live::new(0.0),
                 waker: WakerSlot::default(),
             }),
         }
@@ -547,6 +552,25 @@ impl Recorder {
     /// re-running the view, and draws nothing while idle or paused.
     pub fn live_level(&self) -> Live<f32> {
         self.shared.live.clone()
+    }
+    /// The unsmoothed input level of the most recent block in dBFS (`-160.0..=0.0`), silent unless
+    /// recording. Unlike [`level`](Self::level), peak and RMS omit attack/release smoothing, so
+    /// silence drops immediately to [`Level::SILENT`] with no release tail. Takes no lock in a
+    /// window and never allocates, so it's fine to read every frame.
+    ///
+    /// On macOS `AVAudioRecorder` paths (where raw PCM is not exposed), this reflects the
+    /// recorder's most recent platform-polled peak and average power before Rune's smoothing.
+    pub fn raw_level(&self) -> Level {
+        if self.shared.faked.load(Ordering::Relaxed) {
+            self.shared.follow();
+        }
+        unpack(self.shared.raw_level.load(Ordering::Acquire))
+    }
+    /// [`raw_level().meter()`](Level::meter) as a [`Live`] value, mirroring the unsmoothed RMS in
+    /// `0.0..=1.0` (`-60` dBFS and below is `0.0`, `0` dBFS is `1.0`) on the same meter ticks as
+    /// [`live_level`](Self::live_level), without attack/release smoothing.
+    pub fn live_raw_level(&self) -> Live<f32> {
+        self.shared.live_raw.clone()
     }
     /// Called, from any thread, when the state changes: started, paused, resumed, stopped,
     /// interrupted or failed. Hand it the app's `setup` waker so `poll` hears a permission
