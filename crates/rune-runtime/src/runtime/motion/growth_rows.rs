@@ -43,14 +43,13 @@ impl RuntimeCore {
     /// lifted body content never peeks above the header and fractional `r[1]` never slices off
     /// the top of the header itself.
     #[doc(hidden)] pub fn fold_lift_clip_top_px(&self, i: usize, r: [f32; 4], k: f32) -> f32 {
-        let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else {
+        let Some(path) = self.motion.fold_headers.get(&self.tree.node(i).id) else {
             return r[1];
         };
         let Some(&h) = self.tree.path_ids.get(path.as_str()).and_then(|id| self.tree.node_index.get(id)) else {
             return r[1];
         };
-        let inside = std::iter::successors(self.tree.nodes[h].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == i);
-        if !inside {
+        if h == i || !self.tree.contains_descendant(i, h) {
             return r[1];
         }
         let (ht, it) = (self.node_target(h), self.node_target(i));
@@ -93,9 +92,9 @@ impl RuntimeCore {
     /// for a direct child `i` of a growth-row virtual list (`0.0` when exact).
     #[inline]
     #[doc(hidden)] pub fn virtual_child_sub_err(&self, i: usize) -> f64 {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(p) = n.parent() else { return 0.0 };
-        let pn = &self.tree.nodes[p];
+        let pn = self.tree.node(p);
         if !pn.virtual_list() || pn.growth.is_none() || self.is_exiting(n.id) || !self.motion.stacks.contains_key(&pn.id) {
             return 0.0;
         }
@@ -180,14 +179,14 @@ impl RuntimeCore {
             if stack.moving || stack.growing || stack.slides.shifts().next().is_some() {
                 self.motion.has_active_growth = true;
             }
-            let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
+            let Some(spec) = self.tree.node(ci).growth.as_deref().copied() else { continue };
             if self.stack_all_settled(ci, stack) {
                 continue;
             }
             self.paint.ensure_growth_rows(n_nodes);
             // Rows live in the list's scene space: layout less `scene_before`.
             let (origin, scene_before) = self.commit.virtuals
-                .get(self.tree.nodes[ci].path.as_str())
+                .get(self.tree.node(ci).path.as_str())
                 .filter(|v| v.uses_growth_rows())
                 .map_or((0.0, 0.0), |v| (v.before_f64, v.scene_before()));
             // `v.scene_origin()` stays out of `f32` `row_dy[ci]` so small animated row shifts are not
@@ -240,7 +239,7 @@ impl RuntimeCore {
                     }
                     settled_prefix &= !row_unsettled;
                     self.paint.row_h[ri] = presented_h;
-                    let ri_h = self.tree.geom(&self.commit.layout).h(&self.tree.nodes[ri]);
+                    let ri_h = self.tree.geom(&self.commit.layout).h(self.tree.node(ri));
                     let withheld = if g.streaming { (ri_h - g.target).max(0.0) } else { 0.0 };
                     let rewrap = stack.pending_heights.contains_key(id) && ri_h > g.h + 0.01;
                     let overflows = spec.edge.overflow && (g.streaming || g.paced());
@@ -259,7 +258,7 @@ impl RuntimeCore {
                             0.0
                         };
                         let reveal_k = if withheld > 0.01 && grow_k < 1.0 {
-                            self.motion.subtree_reveal_remaining(&self.tree.nodes, &self.scene, self.time_scale, ri)
+                            self.motion.subtree_reveal_remaining(&self.tree, &self.scene, self.time_scale, ri)
                         } else {
                             0.0
                         };
@@ -269,7 +268,7 @@ impl RuntimeCore {
                         if (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
                             let lead = g.text_lead();
                             let bottom = g.h + lead;
-                            if self.tree.nodes[ri].vis.adaptive_stream.is_some() {
+                            if self.tree.node(ri).vis.adaptive_stream.is_some() {
                                 want = want.min(g.text_feather(spec.edge.mask_max));
                             }
                             want += 1.55 * lead;
@@ -316,9 +315,9 @@ impl RuntimeCore {
         if any_row_unsettled || !self.paint.row_after_phase_pt.is_empty() {
             let stack_count = stack_order.len();
             for idx in 0..stack_count {
-                let mut cur = self.tree.nodes[stack_order[idx].0].parent();
+                let mut cur = self.tree.node(stack_order[idx].0).parent();
                 while let Some(p) = cur {
-                    let pn = &self.tree.nodes[p];
+                    let pn = self.tree.node(p);
                     if pn.scroll.is_some() || pn.growth.is_some() {
                         break;
                     }
@@ -340,34 +339,30 @@ impl RuntimeCore {
                 let p = stack_order[idx].0;
                 let mut cum_dy = 0.0f64;
                 let mut cum_phase = 0.0f64;
-                let mut ch = p + 1;
-                while ch < n_nodes && self.tree.nodes[ch].parent().is_some_and(|par| par >= p) {
-                    if self.tree.nodes[ch].parent() == Some(p) {
-                        let cn = &self.tree.nodes[ch];
-                        if cn.in_flow() && !self.is_exiting(cn.id) {
-                            if cum_dy.abs() > 1e-6 || cum_phase != 0.0 {
-                                self.paint.ensure_growth_rows(n_nodes);
-                                self.paint.row_dy[ch] += cum_dy as f32;
-                                self.paint.ensure_row_phases(n_nodes);
-                                self.paint.row_dy_exact[ch] += cum_dy;
-                                self.paint.row_phase_pt[ch] += cum_phase;
-                                self.paint.row_after_phase_pt[ch] += cum_phase;
-                            }
-                            let deficit = crate::runtime::commit::apply::compute_nested_growth_deficit(
-                                &self.tree.nodes,
-                                self.commit.memo.present_len,
-                                self.tree.geom(&self.commit.layout),
-                                &self.commit.virtuals,
-                                &self.motion,
-                                |nid| self.is_exiting(nid),
-                                ch,
-                            )
-                            .0;
-                            cum_dy -= deficit;
-                            cum_phase += self.subtree_pinned_after_delta(ch);
+                for ch in self.tree.children(p) {
+                    let cn = self.tree.node(ch);
+                    if cn.in_flow() && !self.is_exiting(cn.id) {
+                        if cum_dy.abs() > 1e-6 || cum_phase != 0.0 {
+                            self.paint.ensure_growth_rows(n_nodes);
+                            self.paint.row_dy[ch] += cum_dy as f32;
+                            self.paint.ensure_row_phases(n_nodes);
+                            self.paint.row_dy_exact[ch] += cum_dy;
+                            self.paint.row_phase_pt[ch] += cum_phase;
+                            self.paint.row_after_phase_pt[ch] += cum_phase;
                         }
+                        let deficit = crate::runtime::commit::apply::compute_nested_growth_deficit(
+                            &self.tree.nodes,
+                            self.commit.memo.present_len,
+                            self.tree.geom(&self.commit.layout),
+                            &self.commit.virtuals,
+                            &self.motion,
+                            |nid| self.is_exiting(nid),
+                            ch,
+                        )
+                        .0;
+                        cum_dy -= deficit;
+                        cum_phase += self.subtree_pinned_after_delta(ch);
                     }
-                    ch += 1;
                 }
             }
         }
@@ -377,13 +372,13 @@ impl RuntimeCore {
         // stack.order (including its gap), but its retained paint must stay clipped.
         for id in self.scene.exiting() {
             if let Some(&i) = self.tree.node_index.get(id)
-                && self.tree.nodes[i].parent().is_some_and(|p| {
+                && self.tree.node(i).parent().is_some_and(|p| {
                     self.motion
                         .stacks
-                        .get(&self.tree.nodes[p].id)
+                        .get(&self.tree.node(p).id)
                         .is_some_and(|stack| stack.shut_exits.contains(id))
                 })
-                && self.tree.nodes[i].in_flow()
+                && self.tree.node(i).in_flow()
                 && !self.motion.grows.contains_key(id)
             {
                 self.paint.ensure_growth_rows(n_nodes);
@@ -408,18 +403,15 @@ impl RuntimeCore {
         // the header it shuts under.
         for idx in 0..self.paint.row_lifts().len() {
             let (ri, lift) = self.paint.row_lifts()[idx];
-            let mut k = ri + 1;
-            while k < n_nodes && self.tree.nodes[k].parent().is_some_and(|p| p >= ri) {
-                if self.tree.nodes[k].parent() == Some(ri) {
-                    self.paint.row_dy[k] -= lift;
-                    if !self.paint.row_dy_exact.is_empty() {
-                        self.paint.row_dy_exact[k] -= f64::from(lift);
-                    }
+            let ri_exiting = self.tree.is_exiting(ri);
+            for k in self.tree.children(ri).filter(|&k| self.tree.is_present(k) || ri_exiting) {
+                self.paint.row_dy[k] -= lift;
+                if !self.paint.row_dy_exact.is_empty() {
+                    self.paint.row_dy_exact[k] -= f64::from(lift);
                 }
-                k += 1;
             }
-            let header = self.motion.fold_headers.get(&self.tree.nodes[ri].id).and_then(|p| self.tree.path_ids.get(p.as_str())).and_then(|id| self.tree.node_index.get(id));
-            if let Some(&h) = header.filter(|&&h| h > ri && h < k) {
+            let header = self.motion.fold_headers.get(&self.tree.node(ri).id).and_then(|p| self.tree.path_ids.get(p.as_str())).and_then(|id| self.tree.node_index.get(id));
+            if let Some(&h) = header.filter(|&&h| h != ri && (self.tree.is_present(h) || ri_exiting) && self.tree.contains_descendant(ri, h)) {
                 self.paint.row_dy[h] += lift;
                 if !self.paint.row_dy_exact.is_empty() {
                     self.paint.row_dy_exact[h] += f64::from(lift);
@@ -434,19 +426,19 @@ impl RuntimeCore {
         if any_row_unsettled || any_ride_phase {
             for i in 0..n_nodes {
                 use crate::el::RowBottom;
-                let Some(ride) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
-                let id = self.tree.nodes[i].id;
+                let Some(ride) = self.tree.node(i).cold.get().and_then(|c| c.ride_bottom) else { continue };
+                let id = self.tree.node(i).id;
                 if self.subtree_exiting(i) {
                     if any_row_unsettled
                         && let Some(&frozen) = self.motion.ride_dy.get(&id)
                     {
                         let mut anc_dy = 0.0f64;
-                        let mut cur = self.tree.nodes[i].parent();
+                        let mut cur = self.tree.node(i).parent();
                         while let Some(anc) = cur {
-                            if self.tree.nodes[anc].scroll.is_some()
+                            if self.tree.node(anc).scroll.is_some()
                                 || (self.paint.row_h[anc] >= 0.0
-                                    && self.tree.nodes[anc].growth.is_none()
-                                    && !self.tree.nodes[anc].cold.get().is_some_and(|c| c.ride_bottom == Some(RowBottom::Stretch)))
+                                    && self.tree.node(anc).growth.is_none()
+                                    && !self.tree.node(anc).cold.get().is_some_and(|c| c.ride_bottom == Some(RowBottom::Stretch)))
                             {
                                 break;
                             }
@@ -455,7 +447,7 @@ impl RuntimeCore {
                             } else {
                                 f64::from(self.paint.row_dy_at(anc))
                             };
-                            cur = self.tree.nodes[anc].parent();
+                            cur = self.tree.node(anc).parent();
                         }
                         let rem64 = f64::from(frozen) - anc_dy;
                         let rem = rem64 as f32;
@@ -468,7 +460,7 @@ impl RuntimeCore {
                     }
                     continue;
                 }
-                let mut cur = self.tree.nodes[i].parent();
+                let mut cur = self.tree.node(i).parent();
                 let mut applied: Option<f32> = None;
                 let mut carried_dy = if !self.paint.row_dy_exact.is_empty() {
                     self.paint.row_dy_exact_at(i)
@@ -477,9 +469,9 @@ impl RuntimeCore {
                 };
                 let mut carried_phase = self.paint.row_phase_pt_at(i);
                 while let Some(anc) = cur {
-                    if self.tree.nodes[anc].scroll.is_some() { break; }
-                    if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none()
-                        && !self.tree.nodes[anc].cold.get().is_some_and(|c| c.ride_bottom == Some(RowBottom::Stretch))
+                    if self.tree.node(anc).scroll.is_some() { break; }
+                    if self.paint.row_h[anc] >= 0.0 && self.tree.node(anc).growth.is_none()
+                        && !self.tree.node(anc).cold.get().is_some_and(|c| c.ride_bottom == Some(RowBottom::Stretch))
                     {
                         let anct = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, anc);
                         let layout_h = anct[3] - anct[1];
@@ -488,7 +480,7 @@ impl RuntimeCore {
                             // Apply the row's actual displacement to the painted frame only.
                             // Its own children (including bottom riders) still use the row.
                             if any_row_unsettled && delta.abs() > 1e-4 && self.paint.row_h[i] < 0.0 {
-                                self.paint.row_h[i] = (self.tree.geom(&self.commit.layout).h(&self.tree.nodes[i]) + delta).max(0.0);
+                                self.paint.row_h[i] = (self.tree.geom(&self.commit.layout).h(self.tree.node(i)) + delta).max(0.0);
                             }
                             break;
                         };
@@ -530,7 +522,7 @@ impl RuntimeCore {
                         f64::from(self.paint.row_dy_at(anc))
                     };
                     carried_phase += self.paint.row_phase_pt_at(anc);
-                    cur = self.tree.nodes[anc].parent();
+                    cur = self.tree.node(anc).parent();
                 }
                 if let Some(total) = applied {
                     self.motion.ride_dy.insert(id, total);
@@ -543,7 +535,7 @@ impl RuntimeCore {
         // Joined seams read each row's final `row_dy`, `ride_bottom` included.
         self.place_joined_rows();
         if !self.motion.fold_headers.is_empty() {
-            let lifted: Vec<NodeId> = self.paint.row_lifts().iter().map(|&(ri, _)| self.tree.nodes[ri].id).collect();
+            let lifted: Vec<NodeId> = self.paint.row_lifts().iter().map(|&(ri, _)| self.tree.node(ri).id).collect();
             self.motion.fold_headers.retain(|id, _| {
                 self.tree.node_index.contains_key(id)
                     && (lifted.contains(id) || self.motion.grows.get(id).is_some_and(GrowTrack::has_lift))
@@ -571,7 +563,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let cn = &self.tree.nodes[ci];
+        let cn = self.tree.node(ci);
         let store = self.scene.store();
         if store.is_node_animating(cn.id) {
             return false;
@@ -623,7 +615,7 @@ impl RuntimeCore {
             let Some(&ri) = self.tree.node_index.get(id) else {
                 return false;
             };
-            let rn = &self.tree.nodes[ri];
+            let rn = self.tree.node(ri);
             if store.is_node_animating(rn.id) {
                 return false;
             }
@@ -673,7 +665,7 @@ impl RuntimeCore {
                 }
                 return true;
             }
-            keep_live && self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom).is_some()
+            keep_live && self.tree.node(i).cold.get().and_then(|c| c.ride_bottom).is_some()
         });
         self.motion.ride_dy = ride_dy;
     }
@@ -699,16 +691,8 @@ impl RuntimeCore {
     /// horizontal/parallel containers compare `max(cur_h) - max(prev_h)` across live in-flow
     /// children so neither overtaking nor side-by-side stacks overcount.
     fn subtree_pinned_after_delta(&self, root: usize) -> f64 {
-        fn skip_subtree(nodes: &[Node], idx: usize, limit: usize) -> usize {
-            let mut end = idx + 1;
-            while end < limit && nodes[end].parent().is_some_and(|p| p >= idx) {
-                end += 1;
-            }
-            end
-        }
-        fn visit(core: &RuntimeCore, idx: usize, limit: usize) -> (f64, usize) {
-            let nodes = &core.tree.nodes;
-            let node = &nodes[idx];
+        fn visit(core: &RuntimeCore, idx: usize) -> f64 {
+            let node = core.tree.node(idx);
             let non_growth_virtual = node.virtual_list()
                 && !core
                     .commit
@@ -720,13 +704,12 @@ impl RuntimeCore {
                 || non_growth_virtual
                 || core.is_exiting(node.id)
             {
-                return (0.0, skip_subtree(nodes, idx, limit));
+                return 0.0;
             }
             if node.growth.is_some()
                 && let Some(stack) = core.motion.stacks.get(&node.id)
             {
-                let phase = stack.pinned_lead + stack.pinned_after.values().copied().sum::<f64>();
-                return (phase, skip_subtree(nodes, idx, limit));
+                return stack.pinned_lead + stack.pinned_after.values().copied().sum::<f64>();
             }
             let vertical = crate::runtime::commit::apply::node_stacks_vertically(
                 &core.commit.layout,
@@ -735,16 +718,15 @@ impl RuntimeCore {
             let mut sum = 0.0f64;
             let mut max_cur_h = 0.0f64;
             let mut max_prev_h = 0.0f64;
-            let mut k = idx + 1;
-            while k < limit && nodes[k].parent().is_some_and(|p| p >= idx) {
-                let child = &nodes[k];
+            for k in core.tree.children(idx) {
+                let child = core.tree.node(k);
                 let in_flow_live = child.in_flow() && !core.is_exiting(child.id);
                 let cur_h = if !vertical && in_flow_live {
                     f64::from(core.node_h(child).max(0.0))
                 } else {
                     0.0
                 };
-                let (phase, next_k) = visit(core, k, limit);
+                let phase = visit(core, k);
                 if vertical {
                     sum += phase;
                 } else if in_flow_live {
@@ -752,30 +734,19 @@ impl RuntimeCore {
                     max_cur_h = max_cur_h.max(cur_h);
                     max_prev_h = max_prev_h.max(prev_h);
                 }
-                k = next_k;
             }
             let combined = if vertical { sum } else { max_cur_h - max_prev_h };
-            let combined = if combined.abs() <= 1e-9 { 0.0 } else { combined };
-            (combined, k)
+            if combined.abs() <= 1e-9 { 0.0 } else { combined }
         }
-        let nodes = &self.tree.nodes;
-        if self.motion.stacks.is_empty() || root >= nodes.len() {
+        if self.motion.stacks.is_empty() || root >= self.tree.nodes.len() {
             return 0.0;
         }
-        let limit = skip_subtree(nodes, root, nodes.len());
-        visit(self, root, limit).0
+        visit(self, root)
     }
 
     /// Something inside row `ri` is leaving. Leaving nodes follow the ones that stay, so they
     /// needn't sit in one run after it.
     fn holds_exiting(&self, ri: usize) -> bool {
-        let inside = |mut i: usize| loop {
-            match self.tree.nodes[i].parent() {
-                Some(p) if p == ri => return true,
-                Some(p) if p > ri => i = p,
-                _ => return false,
-            }
-        };
-        (ri + 1..self.tree.nodes.len()).any(|i| inside(i) && self.is_exiting(self.tree.nodes[i].id))
+        self.tree.walk_preorder(ri).skip(1).any(|i| self.is_exiting(self.tree.node(i).id))
     }
 }

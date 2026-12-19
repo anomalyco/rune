@@ -153,7 +153,7 @@ impl RuntimeCore {
         let idx = self
             .selection_live(group)
             .or_else(|| self.live_named(None, group))?;
-        self.tree.nodes[idx].selection_group().then_some(idx)
+        self.tree.node(idx).selection_group().then_some(idx)
     }
 
     /// Resolves `ep` against the current committed tree without building any unmounted row.
@@ -223,7 +223,7 @@ impl RuntimeCore {
             if x < vis[0] || x > vis[2] || y < vis[1] || y > vis[3] {
                 continue;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             let Some(spec) = n.text_spec() else { continue };
             let z = self.paint.drawn_scale.get(j).copied().unwrap_or(1.0).max(1e-4);
             let (rect, ux, uy) = self.unturned_box_and_point(j, x, y);
@@ -346,7 +346,7 @@ impl RuntimeCore {
             ResolvedEndpoint::Unmounted { .. } => return VirtualSelectionQuery::Unmounted,
             ResolvedEndpoint::Missing => return VirtualSelectionQuery::Missing,
         };
-        let n = &self.tree.nodes[node];
+        let n = self.tree.node(node);
         let Some(spec) = n.text_spec() else {
             return VirtualSelectionQuery::Missing;
         };
@@ -510,7 +510,7 @@ impl RuntimeCore {
             if clip[2] <= clip[0] || clip[3] <= clip[1] {
                 continue;
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let Some(spec) = n.text_spec() else { continue };
             let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
             let z = if valid {

@@ -226,7 +226,7 @@ impl RuntimeCore {
         if !self.scroll.requests.has_keeps() {
             return None;
         }
-        let vp = self.tree.nodes[i].path.as_str();
+        let vp = self.tree.node(i).path.as_str();
         for k in self.scroll.requests.keeps() {
             if k.viewport != vp {
                 continue;
@@ -243,7 +243,7 @@ impl RuntimeCore {
             }
             let Some(hi) = self.live_index(&h.path) else { continue };
             let Some(fi) = self.fold_row_for_header(&h.path, hi, i) else { continue };
-            let Some(g) = self.motion.grows.get(&self.tree.nodes[fi].id) else { continue };
+            let Some(g) = self.motion.grows.get(&self.tree.node(fi).id) else { continue };
             let hdr_doc_y = f64::from(self.node_target(hi)[1] - self.node_target(i)[1])
                 + self.virtual_layout_origin_between(hi, i);
             let deadband = f64::from(sticky::keeps::keep_deadband_pt(self.env.scale));
@@ -252,7 +252,7 @@ impl RuntimeCore {
             }
             let fold_doc_y = f64::from(self.node_target(fi)[1] - self.node_target(i)[1])
                 + self.virtual_layout_origin_between(fi, i);
-            let hdr_h = f64::from(self.node_h(&self.tree.nodes[hi]));
+            let hdr_h = f64::from(self.node_h(self.tree.node(hi)));
             if fold_doc_y + f64::from(g.h) <= st.offset + f64::from(h.inset) + hdr_h + 1e-3 {
                 let end = st.laid().unwrap_or(st.max).max(0.0);
                 return Some((hdr_doc_y - f64::from(h.inset)).clamp(0.0, end));
@@ -273,10 +273,10 @@ impl RuntimeCore {
         let Some(vi) = self.live_index(viewport_path) else { return false };
         let Some(fi) = self.fold_row_for_header(header_path, hi, vi) else { return false };
         let store = self.scene.store();
-        std::iter::successors(Some(fi), |&a| self.tree.nodes[a].parent())
+        std::iter::successors(Some(fi), |&a| self.tree.node(a).parent())
             .take_while(|&a| a != vi)
             .any(|a| {
-                let id = self.tree.nodes[a].id;
+                let id = self.tree.node(a).id;
                 store.is_moving(id, prop::FRAME) || store.is_moving(id, prop::OFFSET)
             })
     }
@@ -287,9 +287,9 @@ impl RuntimeCore {
             .iter()
             .find_map(|(id, path)| if path == header_path { self.tree.node_index.get(id).copied() } else { None })
             .or_else(|| {
-                std::iter::successors(self.tree.nodes[hi].parent(), |&a| self.tree.nodes[a].parent())
+                std::iter::successors(self.tree.node(hi).parent(), |&a| self.tree.node(a).parent())
                     .take_while(|&a| a != viewport)
-                    .find(|&a| self.tree.nodes[a].growth.is_none() && self.motion.grows.contains_key(&self.tree.nodes[a].id))
+                    .find(|&a| self.tree.node(a).growth.is_none() && self.motion.grows.contains_key(&self.tree.node(a).id))
             })
     }
 
@@ -454,7 +454,7 @@ impl RuntimeCore {
     /// the holds on the fold or above it expect it that much higher.
     #[doc(hidden)] pub fn restore_above(&mut self, ci: usize, row: NodeId, r: f32) {
         let Some(s) = self.viewport_of(ci) else { return };
-        let (path, id) = (self.tree.nodes[s].path.clone(), self.tree.nodes[s].id);
+        let (path, id) = (self.tree.node(s).path.clone(), self.tree.node(s).id);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         if st.pinned() { return; }
         let delta = f64::from(r);

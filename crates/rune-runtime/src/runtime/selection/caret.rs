@@ -554,10 +554,10 @@ impl RuntimeCore {
             .or_else(|| self.selectable_focus_mounted().map(|(fi, _, _)| fi));
         if let Some(i) = target_idx {
             let mut cur = Some(i);
-            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
+            while let Some(v) = cur.and_then(|p| self.tree.node(p).parent().filter(|_| self.tree.node(p).above.is_none())) {
                 cur = Some(v);
-                if self.tree.nodes[v].scroll.is_some() {
-                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.nodes[v].path, Some(self.tree.nodes[v].id));
+                if self.tree.node(v).scroll.is_some() {
+                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.node(v).path, Some(self.tree.node(v).id));
                 }
             }
             return;
@@ -600,9 +600,9 @@ impl RuntimeCore {
         let mut scroll_mutated = false;
         for horizontal in [false, true] {
             let mut cur = Some(i);
-            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
+            while let Some(v) = cur.and_then(|p| self.tree.node(p).parent().filter(|_| self.tree.node(p).above.is_none())) {
                 cur = Some(v);
-                if !(self.tree.nodes[v].scroll.is_some() && self.tree.nodes[v].scroll_axes.has(horizontal)) {
+                if !(self.tree.node(v).scroll.is_some() && self.tree.node(v).scroll_axes.has(horizontal)) {
                     continue;
                 }
                 if scroll_mutated {
@@ -622,11 +622,11 @@ impl RuntimeCore {
                 }
                 let view = f64::from(end - start);
                 let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
-                let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
+                let margin = f64::from(self.tree.node(v).scroll_edges.margin);
                 let delta = scroll_edge::reveal(0.0, at, len, view, margin);
                 if delta == 0.0 { continue; }
-                let id = self.tree.nodes[v].id;
-                let stick = self.tree.nodes[v].scroll.is_some_and(|s| s.stick_bottom);
+                let id = self.tree.node(v).id;
+                let stick = self.tree.node(v).scroll.is_some_and(|s| s.stick_bottom);
                 let Some((cur, max, raw, rtl)) = self.scroll.scrolls.get(&id).map(|st| {
                     if horizontal {
                         let raw = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);

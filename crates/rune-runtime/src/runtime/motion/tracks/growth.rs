@@ -98,7 +98,7 @@ impl RuntimeCore {
             rune_core::sort::small_sort_unstable_by(&mut stack_order, |a, b| b.0 < a.0);
         }
         for &(ci, cid) in &stack_order {
-            let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else {
+            let Some(spec) = self.tree.node(ci).growth.as_deref().copied() else {
                 continue;
             };
             let Some(mut stack) = self.motion.stacks.remove(&cid) else {
@@ -248,11 +248,11 @@ impl RuntimeCore {
                         landed_shut.push(*id);
                     }
                     if let Some(&ri) = self.tree.node_index.get(id)
-                        && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
+                        && self.tree.node(ri).handlers.on_growth_settled.is_some()
                     {
                         self.frame
                             .queue
-                            .push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
+                            .push(Action::GrowthSettled(self.tree.node(ri).path.clone()));
                     }
                 }
                 g.was_moving = now_moving;

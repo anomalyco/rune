@@ -25,7 +25,7 @@ impl RuntimeCore {
     /// disabled/exiting state that must handle the press instead of dragging a read-only selection.
     pub(super) fn selectable_drag_blocked(&self, primary: Option<usize>) -> bool {
         let Some(t) = primary else { return true };
-        let Some(n) = self.tree.nodes.get(t) else { return true };
+        let Some(n) = self.tree.get_node(t) else { return true };
         let h = &n.handlers;
         self.node_disabled(t)
             || !self.allowed(t)
@@ -50,7 +50,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(n) = self.tree.nodes.get(i) else { return false };
+        let Some(n) = self.tree.get_node(i) else { return false };
         let Some(spec) = n.text() else { return false };
         if spec.redacted
             || spec.cold.no_drag_selection
@@ -143,7 +143,7 @@ impl RuntimeCore {
             || self.edit.selectable.shift
             || !self.kbd.held_mods.is_empty()
             || self.selectable_drag_blocked(primary)
-            || self.tree.nodes.get(i).and_then(|n| n.text()).is_some_and(|t| t.cold.no_drag_selection)
+            || self.tree.get_node(i).and_then(|n| n.text()).is_some_and(|t| t.cold.no_drag_selection)
         {
             return false;
         }
@@ -151,9 +151,9 @@ impl RuntimeCore {
         if !self.point_in_selectable_selection(i, down.0, down.1) {
             return false;
         }
-        let Some(n) = self.tree.nodes.get(i) else { return false };
+        let Some(n) = self.tree.get_node(i) else { return false };
         let primary_threshold = primary
-            .and_then(|t| self.tree.nodes.get(t))
+            .and_then(|t| self.tree.get_node(t))
             .and_then(|pn| pn.handlers.drag_threshold);
         let threshold = primary_threshold
             .or(n.handlers.drag_threshold)
@@ -178,7 +178,7 @@ impl RuntimeCore {
             && self.has_nonempty_selection()
             && self.live_index(source_path).is_some_and(|si| {
                 self.is_selectable(si)
-                    && self.tree.nodes[si].text().is_some_and(|t| !t.cold.no_drag_selection)
+                    && self.tree.node(si).text().is_some_and(|t| !t.cold.no_drag_selection)
                     && !self.node_disabled(si)
                     && self.allowed(si)
                     && !self.tree.node_is_secure(si)
@@ -246,7 +246,7 @@ impl RuntimeCore {
                 .text_index_at(i, release.0, release.1)
                 .or_else(|| self.text_index_at(i, down.0, down.1))
         {
-            let path = self.tree.nodes[i].path.to_string();
+            let path = self.tree.node(i).path.to_string();
             let content = self.content_of(i).to_owned();
             if on_link || wait_slop {
                 self.select_step(phase::Event::Arm {
@@ -277,7 +277,7 @@ impl RuntimeCore {
         x: f32,
         y: f32,
     ) -> Option<crate::el::Cursor> {
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         let auto_or_none = n.handlers.cursor.is_none()
             || n.text()
                 .is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR));

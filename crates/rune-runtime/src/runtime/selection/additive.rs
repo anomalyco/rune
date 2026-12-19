@@ -122,7 +122,7 @@ impl RuntimeCore {
             return false;
         }
         let (selection_change, access, single, mut overrides, geometry) = {
-            let Some(inp) = self.tree.nodes[i].input.as_deref() else {
+            let Some(inp) = self.tree.node(i).input.as_deref() else {
                 self.edit.drop_input_drag();
                 return false;
             };
@@ -139,7 +139,7 @@ impl RuntimeCore {
             )
         };
         let geom_point = geometry.as_ref().and_then(|_| self.input_geometry_point(i, x, y));
-        let layout = self.tree.nodes[i].text_layout().cloned();
+        let layout = self.tree.node(i).text_layout().cloned();
         let point = self.input_text_point(i, x, y);
         let s = self.env.scale;
         let node_is_secure = self.tree.node_is_secure(i);
@@ -161,7 +161,7 @@ impl RuntimeCore {
                 self.edit.drop_input_drag();
                 return false;
             }
-            let Some(committed) = self.tree.nodes[i].input.as_deref() else {
+            let Some(committed) = self.tree.node(i).input.as_deref() else {
                 e.clear_drag_anchor();
                 self.edit.drop_input_drag();
                 return false;
@@ -244,7 +244,7 @@ impl RuntimeCore {
         if touch || self.tree.node_is_secure(ji) {
             return false;
         }
-        let Some(inp) = self.tree.nodes[ji].input.as_deref() else {
+        let Some(inp) = self.tree.node(ji).input.as_deref() else {
             return false;
         };
         if inp.edit.is_secure() || inp.edit.preedit().is_some() {
@@ -323,7 +323,7 @@ impl RuntimeCore {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         if n.is_secure() || self.tree.node_is_secure(i) {
             return None;
         }
@@ -429,13 +429,13 @@ impl RuntimeCore {
             if offset.is_some() && (self.node_disabled(i) || !self.allowed(i)) {
                 return None;
             }
-            self.tree.nodes[i].text_spec()?.cold.on_hover_offset.clone()
+            self.tree.node(i).text_spec()?.cold.on_hover_offset.clone()
         });
         let exiting = || {
             offset.is_none().then(|| {
                 self.tree
                     .find_path(path, |_| true)
-                    .and_then(|i| self.tree.nodes[i].text_spec()?.cold.on_hover_offset.clone())
+                    .and_then(|i| self.tree.node(i).text_spec()?.cold.on_hover_offset.clone())
             })
             .flatten()
         };

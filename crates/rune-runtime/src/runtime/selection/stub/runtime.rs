@@ -57,7 +57,7 @@ impl RuntimeCore {
         self.tree.find_path(path, |i| {
             !self.subtree_exiting(i)
                 && (self.allowed(i)
-                    || (self.tree.nodes.get(i).is_some_and(|n| !n.inert())
+                    || (self.tree.get_node(i).is_some_and(|n| !n.inert())
                         && self.blocked_only_by_menu_modal(i)))
         })
     }
@@ -77,9 +77,9 @@ impl RuntimeCore {
     }
 
     fn on_press_keeps(&self, i: usize) -> OnPress {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
             .take_while(|&p| self.allowed(p))
-            .map(|p| self.tree.nodes[p].focus.preserve_on_press)
+            .map(|p| self.tree.node(p).focus.preserve_on_press)
             .fold(OnPress::default(), |a, b| OnPress {
                 focus: a.focus || b.focus,
                 selection: a.selection || b.selection,

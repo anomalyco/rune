@@ -310,7 +310,7 @@ impl RuntimeCore {
         };
         let (text, html) =
             if let Some(p) = self.host_selection_copy_provider(list_node, &st.anchor, &st.focus) {
-                let base = self.tree.nodes[p].path.as_str();
+                let base = self.tree.node(p).path.as_str();
                 for piece in &mut sel.texts {
                     strip_base_in_place(&mut piece.path, base);
                 }

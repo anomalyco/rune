@@ -33,7 +33,7 @@ impl RuntimeCore {
     /// Whether node `i` is a live, allowed, editable `text_input` capable of receiving a text drop.
     #[doc(hidden)] pub fn can_drop_text_into_input(&self, i: usize) -> bool {
         if !self.pointer.text_drag_and_drop { return false; }
-        let Some(n) = self.tree.nodes.get(i) else { return false };
+        let Some(n) = self.tree.get_node(i) else { return false };
         let Some(inp) = n.input.as_deref() else { return false };
         inp.accepts_text_drop
             && inp.access.is_some()
@@ -48,7 +48,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn can_drag_selection_out(&self, i: usize) -> bool {
         if !self.pointer.text_drag_and_drop { return false; }
-        let Some(n) = self.tree.nodes.get(i) else { return false };
+        let Some(n) = self.tree.get_node(i) else { return false };
         if self.subtree_exiting(i)
             || !self.allowed(i)
             || self.node_disabled(i)
@@ -66,7 +66,7 @@ impl RuntimeCore {
     /// when window point `(x, y)` lies strictly inside one of its rendered selection boxes.
     #[doc(hidden)] pub fn point_in_input_selection(&self, ji: usize, x: f32, y: f32) -> Option<(usize, usize)> {
         if !self.pointer.text_drag_and_drop { return None; }
-        let n = self.tree.nodes.get(ji)?;
+        let n = self.tree.get_node(ji)?;
         let inp = n.input.as_deref()?;
         if !inp.drag_selection
             || !inp.edit.focused
@@ -117,7 +117,7 @@ impl RuntimeCore {
         let Some(sel) = self.point_in_input_selection(ji, x, y) else {
             return false;
         };
-        let n = &self.tree.nodes[ji];
+        let n = self.tree.node(ji);
         let Some(inp) = n.input.as_deref() else { return false };
         if direct && inp.on_input_press.is_some() {
             return false;
@@ -141,7 +141,7 @@ impl RuntimeCore {
         y: f32,
     ) -> Option<(usize, crate::text::Affinity)> {
         self.fill_text_near_node(ji);
-        let n = self.tree.nodes.get(ji)?;
+        let n = self.tree.get_node(ji)?;
         let inp = n.input.as_deref()?;
         let laid = n.text_layout()?;
         let [tx, ty] = self.input_text_point(ji, x, y)?;
@@ -165,7 +165,7 @@ impl RuntimeCore {
             return None;
         }
         let (byte, side) = self.input_drop_caret_at(ji, x, y)?;
-        let path = self.tree.nodes[ji].path.as_str();
+        let path = self.tree.node(ji).path.as_str();
         if let Some((source_path, source_sel)) = own_input
             && path == source_path
             && byte >= source_sel.0
@@ -301,7 +301,7 @@ impl RuntimeCore {
             ActiveInfo::Input { source_path, selection, outside_attempted } => {
                 let valid = self.live_index(source_path).is_some_and(|si| {
                     !self.node_disabled(si)
-                        && self.tree.nodes[si]
+                        && self.tree.node(si)
                             .input
                             .as_deref()
                             .is_some_and(|inp| !inp.edit.is_secure() && !self.tree.node_is_secure(si))
@@ -349,7 +349,7 @@ impl RuntimeCore {
         item: crate::DragItem,
         at: (f32, f32),
     ) {
-        let n = &self.tree.nodes[si];
+        let n = self.tree.node(si);
         let node_path = n.path.clone();
         let bounds = self.offset_xywh_for_presented(
             si,
@@ -436,7 +436,7 @@ impl RuntimeCore {
         let Some(si) = self.live_index(&source_path) else {
             return false;
         };
-        let Some(inp) = self.tree.nodes[si].input.as_deref() else {
+        let Some(inp) = self.tree.node(si).input.as_deref() else {
             return false;
         };
         if self.node_disabled(si) || inp.edit.is_secure() || self.tree.node_is_secure(si) {
@@ -530,7 +530,7 @@ impl RuntimeCore {
                     } else if self.in_viewport(x, y)
                         && self.has_explicit_text_drop_at(x, y)
                         && let Some(si) = self.live_index(&source_path)
-                        && let Some(inp) = self.tree.nodes[si].input.as_deref()
+                        && let Some(inp) = self.tree.node(si).input.as_deref()
                         && !inp.edit.is_secure()
                         && !self.tree.node_is_secure(si)
                     {

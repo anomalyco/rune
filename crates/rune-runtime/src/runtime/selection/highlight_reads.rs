@@ -49,7 +49,7 @@ fn in_viewport(nodes: &[Node], i: usize, viewport: usize) -> bool {
 
 impl RuntimeCore {
     fn is_live_vertical_viewport(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         n.scroll.is_some()
             && n.scroll_axes.y()
             && !self.subtree_exiting(i)
@@ -71,7 +71,7 @@ impl RuntimeCore {
             return Some(i);
         }
         let has_slash = selector.contains('/');
-        (0..self.tree.nodes.len()).find(|&i| {
+        self.tree.walk_present().find(|&i| {
             self.live_node_matches(i, selector, has_slash) && self.is_live_vertical_viewport(i)
         })
     }

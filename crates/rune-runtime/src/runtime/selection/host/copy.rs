@@ -107,9 +107,9 @@ impl RuntimeCore {
         if v.is_mounted(r0) && v.is_mounted(r1) {
             let i0 = self.selection_live(&start_ep.full_path())?;
             let i1 = self.selection_live(&end_ep.full_path())?;
-            let inner = std::iter::successors(Some(i0), |&x| self.tree.nodes[x].parent())
+            let inner = std::iter::successors(Some(i0), |&x| self.tree.node(x).parent())
                 .take_while(|&x| x != list_node)
-                .any(|x| self.tree.has_selection_copy_hook(x) && self.tree.is_descendant(i1, x));
+                .any(|x| self.tree.has_selection_copy_hook(x) && self.tree.contains_descendant(x, i1));
             if inner {
                 return None;
             }
@@ -121,7 +121,7 @@ impl RuntimeCore {
             start: start_ep.with_byte_offset_ref(s_off, r0),
             end: end_ep.with_byte_offset_ref(e_off, r1),
             backward,
-            list_path: relative_path(anchor.list_path(), Some(self.tree.nodes[p].path.as_str()))
+            list_path: relative_path(anchor.list_path(), Some(self.tree.node(p).path.as_str()))
                 .into(),
         };
         (provider.call)(&range)
@@ -187,7 +187,7 @@ impl RuntimeCore {
         let mut out = CopyJoin::default();
         let mut unbuilt_rows = 0usize;
         let mut truncated = false;
-        let base_str = base.map(|b| self.tree.nodes[b].path.as_str());
+        let base_str = base.map(|b| self.tree.node(b).path.as_str());
 
         for r in r0..=r1 {
             let outcome = self.append_host_row(
@@ -269,15 +269,14 @@ impl RuntimeCore {
 
         if v.is_mounted(r) {
             let row_key = &v.keys[r];
-            let list_end = self.tree.subtree_end(list_node);
             let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
-            let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)
+            let Some(row_node) = self.tree.children(list_node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c))
             else {
                 return Ok(RowStepOutcome::MissingChild);
             };
             let g = group_path.and_then(|gp| self.selection_live(gp));
-            let row_nodes: Vec<usize> = (row_node..=list_end)
-                .take_while(|&j| self.tree.is_descendant(j, row_node))
+            let row_nodes: Vec<usize> = self.tree
+                .walk_preorder(row_node)
                 .filter(|&j| match g {
                     Some(g) => self.member(j, g),
                     None => self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j),
@@ -285,7 +284,7 @@ impl RuntimeCore {
                 .collect();
             let find_node = |ep: &VirtualSelectionEndpoint| -> Option<usize> {
                 let full = ep.full_path();
-                row_nodes.iter().position(|&j| self.tree.nodes[j].path == full)
+                row_nodes.iter().position(|&j| self.tree.node(j).path == full)
             };
             let (first_idx, first_byte, last_idx, last_byte) = if same_row {
                 let Some(ia) = find_node(anchor) else { return Ok(RowStepOutcome::MissingChild); };
@@ -332,14 +331,14 @@ impl RuntimeCore {
                 let a = if k == first_idx { first_byte.min(len) } else { 0 };
                 let b = if k == last_idx { last_byte.min(len) } else { len };
                 if a >= b {
-                    if len == 0 && let Some(spec) = self.tree.nodes[j].text() {
+                    if len == 0 && let Some(spec) = self.tree.node(j).text() {
                         let beside = prev.is_some_and(|p| self.beside(p, j));
                         out.push_empty(spec, beside);
                         prev = Some(j);
                     }
                     continue;
                 }
-                let Some(spec) = self.tree.nodes[j].text() else { continue };
+                let Some(spec) = self.tree.node(j).text() else { continue };
                 let piece = self.selected_piece(j, a..b, base);
                 let beside = prev.is_some_and(|p| self.beside(p, j));
                 let capped = out.push(spec, a..b, piece.text(), beside, max_bytes);

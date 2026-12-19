@@ -90,31 +90,16 @@ impl RuntimeCore {
         exiting.clear();
         exiting.resize(len, false);
         for &id in &roots {
-            if let Some(&i) = self.tree.node_index.get(&id)
-                && i < len
-            {
-                exiting[i] = true;
-            }
-        }
-        for i in 0..len {
-            if exiting[i] {
+            let Some(&root) = self.tree.node_index.get(&id).filter(|&&i| i < len) else {
                 continue;
-            }
-            if let Some(p) = self.tree.nodes[i].parent() {
-                exiting[i] = if p < i {
-                    exiting[p]
+            };
+            let mut cur = self.tree.walk_preorder_skip(root);
+            while let Some(s) = cur.next() {
+                if exiting[s] {
+                    cur.skip_subtree(s);
                 } else {
-                    let mut cur = Some(p);
-                    let mut any = false;
-                    while let Some(k) = cur {
-                        if exiting[k] {
-                            any = true;
-                            break;
-                        }
-                        cur = self.tree.nodes[k].parent();
-                    }
-                    any
-                };
+                    exiting[s] = true;
+                }
             }
         }
         self.tree.exit_mask = Mask::Fresh { exiting, roots, nodes_gen };
@@ -137,7 +122,7 @@ impl RuntimeCore {
             return exiting;
         }
         for _ in 0..len {
-            let Some(node) = self.tree.nodes.get(i) else {
+            let Some(node) = self.tree.get_node(i) else {
                 return false;
             };
             if self.is_exiting(node.id) {

@@ -97,7 +97,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let inp = n.input.as_deref()?;
         n.text_spec()?;
         if !inp.edit.focused || inp.edit.preedit().is_some() {
@@ -124,7 +124,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) {
             return None;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if !inp.edit.focused || inp.edit.preedit().is_some() {
             return None;
@@ -418,7 +418,7 @@ impl RuntimeCore {
         if self.is_text_hidden(i) {
             return HandleAnchor::hidden();
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else {
             return HandleAnchor::hidden();
         };
@@ -462,7 +462,7 @@ impl RuntimeCore {
     }
 
     fn for_each_selectable_box(&self, i: usize, a: usize, b: usize, mut f: impl FnMut([f32; 4])) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
         let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
@@ -575,9 +575,9 @@ impl RuntimeCore {
         if let Some(i) = self.focused_index()
             && !self.subtree_exiting(i)
             && !self.node_disabled(i)
-            && self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some() && inp.edit.preedit().is_none())
+            && self.tree.node(i).input.as_deref().is_some_and(|inp| inp.access.is_some() && inp.edit.preedit().is_none())
         {
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             let Some((menu, field)) = self.build_field_menu(app, i, path.to_string(), anchor, None) else {
                 return false;
             };

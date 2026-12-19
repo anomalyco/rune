@@ -74,6 +74,21 @@ impl TreeState {
         self.sync_topo();
     }
 
+    /// Saves the current topology buffer, generation, and `present_len` across a temporary
+    /// `self.nodes` swap (e.g. `sync_requested_focus`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn take_topo_for_swap(&mut self) -> (Vec<SlotTopo>, u64, usize) {
+        (std::mem::take(&mut self.topo), self.topo_gen, self.present_len)
+    }
+
+    /// Restores topology state saved by [`Self::take_topo_for_swap`] after swapping `self.nodes` back.
+    #[inline]
+    #[doc(hidden)]
+    pub fn restore_topo_after_swap(&mut self, saved: (Vec<SlotTopo>, u64, usize)) {
+        (self.topo, self.topo_gen, self.present_len) = saved;
+    }
+
     /// Advances `topo_gen` across a `nodes_gen` bump that leaves `nodes`'s topology untouched.
     #[inline]
     #[doc(hidden)]

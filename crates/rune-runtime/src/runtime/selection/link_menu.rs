@@ -99,10 +99,10 @@ use crate::el::{TextFlags, TextSpec};
 impl RuntimeCore {
     /// Whether node `i` or any allowed ancestor has an active `on_secondary_press` handler.
     #[doc(hidden)] pub fn ancestor_has_secondary_press(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&idx| self.tree.nodes[idx].parent())
+        std::iter::successors(Some(i), |&idx| self.tree.node(idx).parent())
             .take_while(|&idx| self.allowed(idx))
             .any(|idx| {
-                let n = &self.tree.nodes[idx];
+                let n = self.tree.node(idx);
                 !(n.input.is_some() && self.node_disabled(idx)) && n.handlers.on_secondary_press.is_some()
             })
     }
@@ -110,7 +110,7 @@ impl RuntimeCore {
     /// Link of node `i` under `(x, y)` eligible for Rune's default link menu (no explicit
     /// `on_link_secondary` on node `i`, and `link_address` resolves to a real address).
     #[doc(hidden)] pub fn default_link_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        let spec = self.tree.nodes[i].text_spec()?;
+        let spec = self.tree.node(i).text_spec()?;
         if spec.cold.on_link_secondary.is_some() {
             return None;
         }
@@ -145,7 +145,7 @@ impl RuntimeCore {
     ) -> bool {
         let Some(i) = self.live(path) else { return false };
         if self.node_disabled(i) { return false; }
-        let Some((address, on_link, id)) = self.tree.nodes[i].text_spec().and_then(|spec| {
+        let Some((address, on_link, id)) = self.tree.node(i).text_spec().and_then(|spec| {
             let l = spec.cold.links.get(k)?;
             let address = link_address(spec, l)?;
             Some((address, spec.cold.on_link.clone(), l.id.clone()))
@@ -218,10 +218,10 @@ impl RuntimeCore {
         if self.node_disabled(i) || (self.selection_menu_provider(i).is_none() && self.ancestor_has_secondary_press(i)) {
             return false;
         }
-        let Some(k) = self.edit.link_focus().filter(|&k| k < links::link_count(&self.tree.nodes[i])) else {
+        let Some(k) = self.edit.link_focus().filter(|&k| k < links::link_count(self.tree.node(i))) else {
             return false;
         };
-        let has_addr = self.tree.nodes[i].text_spec()
+        let has_addr = self.tree.node(i).text_spec()
             .and_then(|spec| spec.cold.links.get(k).and_then(|l| link_address(spec, l)))
             .is_some();
         if !has_addr {
@@ -230,7 +230,7 @@ impl RuntimeCore {
         let Some((_, r)) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next() else {
             return false;
         };
-        let path = self.tree.nodes[i].path.clone();
+        let path = self.tree.node(i).path.clone();
         self.open_link_menu(app, &path, k, r[0], r[3], None)
     }
 }

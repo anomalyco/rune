@@ -193,7 +193,7 @@ impl RuntimeCore {
             if is_elided_inline_child(&self.tree.nodes, self.geom(), j) {
                 return true;
             }
-            let n = &self.tree.nodes[j];
+            let n = self.tree.node(j);
             if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
@@ -232,14 +232,14 @@ impl RuntimeCore {
                 }
                 if n.vis.group_opacity.is_some() {
                     let parent_group =
-                        std::iter::successors(n.parent(), |&k| self.tree.nodes[k].parent())
+                        std::iter::successors(n.parent(), |&k| self.tree.node(k).parent())
                             .find(|&k| {
-                                let an = &self.tree.nodes[k];
+                                let an = self.tree.node(k);
                                 an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
                             })
                             .map_or(0.0, |k| {
                                 self.scene
-                                    .get(self.tree.nodes[k].id, P_HOVER)
+                                    .get(self.tree.node(k).id, P_HOVER)
                                     .unwrap_or(0.0)
                                     .clamp(0.0, 1.0)
                             });
@@ -354,7 +354,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn inline_icon_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
             return Vec::new();
         };
@@ -494,7 +494,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn text_index_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let spec = n.text()?;
         let z = self
             .paint
@@ -531,7 +531,7 @@ impl RuntimeCore {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let n = self.tree.nodes.get(i)?;
+        let n = self.tree.get_node(i)?;
         if n.is_secure() || self.tree.node_is_secure(i) || n.input.is_some() {
             return None;
         }
@@ -619,7 +619,7 @@ impl RuntimeCore {
             if offset.is_some() && (self.node_disabled(i) || !self.allowed(i)) {
                 return None;
             }
-            self.tree.nodes[i].text_spec()?.cold.on_hover_offset.clone()
+            self.tree.node(i).text_spec()?.cold.on_hover_offset.clone()
         });
         let exiting = || {
             offset
@@ -627,7 +627,7 @@ impl RuntimeCore {
                 .then(|| {
                     self.tree
                         .find_path(path, |_| true)
-                        .and_then(|i| self.tree.nodes[i].text_spec()?.cold.on_hover_offset.clone())
+                        .and_then(|i| self.tree.node(i).text_spec()?.cold.on_hover_offset.clone())
                 })
                 .flatten()
         };

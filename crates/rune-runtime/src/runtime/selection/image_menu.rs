@@ -123,16 +123,16 @@ impl RuntimeCore {
     /// Whether node `i` carries an opt-in [`El::image_menu`](crate::El::image_menu).
     #[inline]
     #[doc(hidden)] pub fn has_image_menu(&self, i: usize) -> bool {
-        self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.image_menu.is_some())
+        self.tree.node(i).vis.cold.get().is_some_and(|c| c.image_menu.is_some())
     }
 
     /// Nearest allowed link enclosing node `i` (an `El::href` on `i` or an ancestor with a valid
     /// openable URL), for linked images: `(url, on_press)`.
     fn enclosing_href_link(&self, i: usize) -> Option<(String, Option<crate::el::PressFn>)> {
-        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
+        std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
             .find_map(|j| {
-                let n = &self.tree.nodes[j];
+                let n = self.tree.node(j);
                 if self.node_disabled(j) { return None; }
                 let raw = n.a11y.more.as_deref()?.href.as_deref()?;
                 let url = crate::open_url::check(raw).ok()?;
@@ -152,7 +152,7 @@ impl RuntimeCore {
     ) -> bool {
         let Some(i) = self.live(path) else { return false };
         if self.node_disabled(i) { return false; }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.handlers.on_secondary_press.is_some() { return false; }
         let Some(img_menu) = n.vis.cold.get().and_then(|c| c.image_menu.clone()) else {
             return false;

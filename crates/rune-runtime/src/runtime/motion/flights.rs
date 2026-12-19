@@ -10,11 +10,11 @@ use super::*;
 /// clip still belong to the last paint. Never borrow a different node's slot.
 fn painted_source(tree: &types::TreeState, paint: &paint_state::PaintState, i: usize, scale: f32) -> Option<([f32; 4], [f32; 4])> {
     let built = |j: usize| {
-        let id = tree.nodes[j].id;
+        let id = tree.node(j).id;
         if tree.built_ids.get(j) == Some(&id) { Some(j) } else { tree.built_ids.iter().position(|&old| old == id) }
     };
     let rect = *paint.drawn.get(built(i)?)?;
-    let parent = tree.nodes[i].parent().and_then(built);
+    let parent = tree.node(i).parent().and_then(built);
     let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
     Some((rect, clip.map(|v| v / scale)))
 }
@@ -183,10 +183,10 @@ impl tracks::MotionState {
             // on screen. They come from the last build, which a commit earlier in the same frame
             // (a glide's poll before the key that closes it) leaves in place, so look nodes up by id.
             let built = &*built_index.get_or_insert_with(|| tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect());
-            let from_parent_built = std::iter::successors(tree.nodes[from_i].parent(), |&p| tree.nodes[p].parent())
-                .find_map(|p| built.get(&tree.nodes[p].id).copied());
-            let from_parent_inh = tree.nodes[from_i].parent()
-                .and_then(|p| built.get(&tree.nodes[p].id).copied())
+            let from_parent_built = std::iter::successors(tree.node(from_i).parent(), |&p| tree.node(p).parent())
+                .find_map(|p| built.get(&tree.node(p).id).copied());
+            let from_parent_inh = tree.node(from_i).parent()
+                .and_then(|p| built.get(&tree.node(p).id).copied())
                 .and_then(|k| paint.inh_scratch.get(k))
                 .copied();
             let (from_seen, from_override_stops, from_clip_stops) =
@@ -208,7 +208,7 @@ impl tracks::MotionState {
             };
             let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
             let flight_anim = matched_flight_anim(&nodes[i], tx);
-            let rest_fill = tree.nodes[from_i].vis.fill;
+            let rest_fill = tree.node(from_i).vis.fill;
             let fill = if scene.store().is_animating(from, P_FILL) { scene.get(from, P_FILL).unwrap_or(rest_fill) } else { rest_fill };
             let opacity = scene.get(from, prop::OPACITY);
             let anim = LayoutAnim::new(flight_anim).screen();
@@ -220,9 +220,9 @@ impl tracks::MotionState {
                     let cover = paint.inh_cold_of(&h).cover;
                     [h.dx - cover[0], h.dy - cover[1] + row]
                 });
-                let anc_off = super::tracks::ancestor_scene_offset(&tree.nodes, scene, tree.nodes[from_i].parent());
+                let anc_off = super::tracks::ancestor_scene_offset(&tree.nodes, scene, tree.node(from_i).parent());
                 let row_h = built.get(&from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
-                let from_node = &tree.nodes[from_i];
+                let from_node = tree.node(from_i);
                 let from_p = scene.presented(from);
                 let p_rect = from_p.map_or_else(|| old_geom.local(&tree.nodes, from_i), |p| p.rect);
                 let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
@@ -267,7 +267,7 @@ impl tracks::MotionState {
                 let start = [h.start.x, h.start.y, h.start.w, h.start.h];
                 let from_rect = built.get(&h.from).and_then(|&k| paint.drawn.get(k).copied()).unwrap_or(start);
                 self.record_handover(tracks::RecordedHandover {
-                    from_path: tree.nodes[from_i].path.to_string(),
+                    from_path: tree.node(from_i).path.to_string(),
                     to_path: nodes[i].path.to_string(),
                     to_id: h.to,
                     from_rect,
@@ -378,15 +378,8 @@ impl tracks::MotionState {
             }
             return;
         };
-        let within = |mut j: usize| loop {
-            match nodes[j].parent() {
-                Some(p) if p == i => break true,
-                Some(p) if p > i => j = p,
-                _ => break false,
-            }
-        };
-        let found = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
-            let (Some(spec), Some(laid)) = (&nodes[j].text(), &nodes[j].text_layout()) else { return None };
+        let found = tree.walk_preorder(i).filter(|&j| !(tree.is_present(i) && tree.is_exiting(j))).find_map(|j| {
+            let (Some(spec), Some(laid)) = (&tree.node(j).text(), &tree.node(j).text_layout()) else { return None };
             let (r, raw_clip) = painted_source(tree, paint, j, scale)?;
             if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
             let (_, origin) = text_extent(geom.inset(&nodes[j]), spec, laid.view(), r, scale);
@@ -587,7 +580,7 @@ impl RuntimeCore {
     /// its `flight_clips` transition when flying as a matched element, or its parent's screen clip
     /// adjusted for any active retained layer.
     #[doc(hidden)] pub fn presented_node_clip_px(&self, i: usize, rect_top_pt: f32) -> [f32; 4] {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let s = self.env.scale;
         if self.motion.launches().flying(n.id) {
             let target_y = self.commit.flight_target_y(&self.tree.nodes, self.tree.geom(&self.commit.layout), i);
@@ -717,13 +710,13 @@ fn placeholder_receiver(
         return source;
     }
     let Some(si) = tree.nodes.iter().position(|n| n.id == source) else { return source };
-    if tree.nodes[si].input.is_none() {
+    if tree.node(si).input.is_none() {
         return source;
     }
     let mut anchor_host: Option<usize> = None;
     let mut ancestor = Some(si);
     while let Some(p) = ancestor {
-        let old = &tree.nodes[p];
+        let old = tree.node(p);
         let Some(&(_, ni)) = pairs.iter().find(|&&(from, _)| from == old.id) else {
             ancestor = old.parent();
             continue;
