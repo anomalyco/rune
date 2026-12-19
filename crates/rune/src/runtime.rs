@@ -958,6 +958,8 @@ pub mod commit {
         mod coalesce_tests;
         #[path = "commit/retained/latch_tests.rs"]
         mod latch_tests;
+        #[path = "commit/retained/optimistic_subtree_tests.rs"]
+        mod optimistic_subtree_tests;
         #[path = "commit/retained/scroll_splice_tests.rs"]
         mod scroll_splice_tests;
         #[path = "commit/retained/subtree_layout_tests.rs"]

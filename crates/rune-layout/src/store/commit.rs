@@ -7,7 +7,7 @@ use crate::types::Display;
 
 use super::slot::{
     ANCESTORS_STALE_BIT, BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT, MUTATED_BIT,
-    SlotId, SlotMeta, reserve_quarter_octave,
+    OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, reserve_quarter_octave,
 };
 use super::{
     CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent, attach_children,
@@ -25,6 +25,11 @@ impl LayoutStore {
         for idx in self.commit_dirty_slots.drain(..) {
             if let Some(m) = self.meta.get_mut(idx as usize) {
                 m.len_and_flags &= !COMMIT_DIRTY_BIT;
+            }
+        }
+        for idx in self.oof_only_slots.drain(..) {
+            if let Some(m) = self.meta.get_mut(idx as usize) {
+                m.len_and_flags &= !OOF_ONLY_DIRTY_BIT;
             }
         }
         self.dirty_child_positions.clear();
@@ -292,10 +297,12 @@ impl LayoutStore {
             start
         };
 
+        let old_pos = self.styles[idx].position();
         let style_changed = self.styles[idx] != style;
         if style_changed {
             self.styles[idx] = style;
         }
+        let new_pos = self.styles[idx].position();
         let slot_display = self.styles[idx].display();
         if !self.grid_infos.is_empty() && (slot_display != Display::Grid || child_len == 0) {
             self.grid_infos.remove(&(s as u64));
@@ -317,22 +324,58 @@ impl LayoutStore {
         let was_mutated = self.meta[idx].has_mutated();
         let ancestors_stale = self.meta[idx].has_ancestors_stale();
         let was_commit_dirty = self.meta[idx].is_commit_dirty();
+        let was_oof_only = self.meta[idx].is_oof_only_dirty();
         let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
         let track_grids = !self.uniform_grids.is_empty();
 
-        let (dirty, now_commit_dirty, now_ancestors_stale) = match mode {
+        let (dirty, now_commit_dirty, now_ancestors_stale, now_oof_only) = match mode {
             ReconcileMode::Live { .. } => {
-                let dirty = style_changed
+                let self_dirty = style_changed
                     || kids_changed
                     || measure_changed
-                    || children_dirty
                     || ancestors_stale
                     || (was_mutated && self.caches[idx].is_empty());
+                let dirty = self_dirty || children_dirty;
+                // Out-of-flow (`Position::Absolute` / `Fixed`) children cannot change an ancestor's
+                // `RunMode::ComputeSize` probe, though `PerformLayout` must still re-enter the
+                // containing block to place the child and refresh `scrollable_overflow_rect`.
+                let oof_only_children = dirty
+                    && !self_dirty
+                    && first_visit
+                    && (!track_grids || !self.uniform_grids.contains_key(&(s as u64)))
+                    && !self.oof_only_slots.is_empty()
+                    && child_len > 0
+                    && child_len <= 256
+                    && {
+                        let mut saw_oof = false;
+                        let mut ok = true;
+                        for &cs in &self.child_scratch[child_mark..] {
+                            let ci = cs as usize;
+                            if self.meta[ci].is_oof_only_dirty() {
+                                saw_oof = true;
+                            } else if self.caches[ci].is_empty() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok && saw_oof
+                    };
                 if dirty {
-                    self.caches[idx]
-                        .clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                    if oof_only_children {
+                        self.caches[idx]
+                            .clear_final(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                    } else {
+                        self.caches[idx]
+                            .clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                    }
                 }
-                (dirty, was_commit_dirty || (dirty && track_grids), false)
+                let stayed_oof = first_visit && old_pos == new_pos && new_pos.is_out_of_flow();
+                // Do not propagate `OOF_ONLY_DIRTY` past a node that `clear_final` left empty
+                // (no retained `ComputeSize` entries): ancestors must clear fully so a later
+                // `mark_dirty_and_ancestors` cannot stop early on `ClearState::AlreadyEmpty`.
+                let kept_measure_cache = oof_only_children && !self.caches[idx].is_empty();
+                let oof_only = dirty && (kept_measure_cache || stayed_oof);
+                (dirty, was_commit_dirty || (dirty && track_grids), false, oof_only)
             }
             ReconcileMode::Parked(warm) => {
                 if track_grids {
@@ -363,7 +406,7 @@ impl LayoutStore {
                         .clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
                     true
                 };
-                (dirty, was_commit_dirty || track_grids, ancestors_stale && !dirty)
+                (dirty, was_commit_dirty || track_grids, ancestors_stale && !dirty, false)
             }
         };
 
@@ -373,13 +416,17 @@ impl LayoutStore {
                 | if has_measure { HAS_CTX_BIT } else { 0 }
                 | if now_mutated { MUTATED_BIT } else { 0 }
                 | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 }
-                | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 },
+                | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 }
+                | if now_oof_only { OOF_ONLY_DIRTY_BIT } else { 0 },
         };
         if now_mutated && !was_mutated {
             self.mutated_slots.push(s);
         }
         if now_commit_dirty && !was_commit_dirty {
             self.commit_dirty_slots.push(s);
+        }
+        if now_oof_only && !was_oof_only {
+            self.oof_only_slots.push(s);
         }
 
         match mode {

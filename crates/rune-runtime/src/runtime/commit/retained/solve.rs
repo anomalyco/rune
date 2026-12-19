@@ -1,7 +1,8 @@
 //! Subtree-bounded layout solving, placement, and text layout for isolated
 //! [`RetainedRegion`](crate::RetainedRegion) splices.
 
-use super::eligibility::{arr_close, close, node_has_external_layout_dep};
+use super::bounds::{SubtreeMode, subtree_solve_mode};
+use super::eligibility::{arr_close, close};
 use super::*;
 
 #[inline]
@@ -14,24 +15,83 @@ fn box_layout_close(a: BoxLayout, b: BoxLayout) -> bool {
 }
 
 #[inline]
-fn is_fixed_lp(d: LengthPercentage) -> bool {
-    d.into_raw().tag() == CompactLength::LENGTH_TAG
+fn box_layout_bit_exact(a: BoxLayout, b: BoxLayout) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+        && a.h.to_bits() == b.h.to_bits()
+        && a.inset.map(f32::to_bits) == b.inset.map(f32::to_bits)
 }
 
-#[inline]
-fn is_auto_or_fixed_lpa(d: LengthPercentageAuto) -> bool {
-    matches!(
-        d.into_raw().tag(),
-        CompactLength::AUTO_TAG | CompactLength::LENGTH_TAG
-    )
+fn pinned_both_style(orig: &CompactStyle, bl: BoxLayout) -> CompactStyle {
+    let mut pinned = orig.clone();
+    pinned.set_size(Size { width: Dimension::length(bl.w), height: Dimension::length(bl.h) });
+    pinned.set_min_width(LengthPercentageAuto::AUTO);
+    pinned.set_min_height(LengthPercentageAuto::AUTO);
+    pinned.set_max_width(LengthPercentageAuto::AUTO);
+    pinned.set_max_height(LengthPercentageAuto::AUTO);
+    pinned.set_margin_x(0.0);
+    pinned.set_margin_y(0.0);
+    if pinned.position().is_out_of_flow() {
+        pinned.set_position(Position::Relative);
+    }
+    pinned.set_inset(Rect::auto());
+    pinned
 }
 
-#[inline]
-fn matches_definite_length(d: Dimension, actual: f32) -> bool {
-    let raw = d.into_raw();
-    raw.tag() == CompactLength::LENGTH_TAG
-        && raw.value().is_finite()
-        && (raw.value() - actual).abs() < 1e-3
+fn pinned_width_auto_height_style(orig: &CompactStyle, bl: BoxLayout) -> CompactStyle {
+    let mut probe = orig.clone();
+    probe.set_width(Dimension::length(bl.w));
+    probe.set_height(Dimension::AUTO);
+    probe.set_min_width(LengthPercentageAuto::AUTO);
+    probe.set_max_width(LengthPercentageAuto::AUTO);
+    probe.set_margin_x(0.0);
+    probe.set_margin_y(0.0);
+    probe.set_inset(Rect::auto());
+    probe
+}
+
+/// Scans a spliced host's interior `(start + 1)..end`, returning `(has_unsupported, has_height_dep)`.
+fn interior_subtree_flags(
+    taffy: &LayoutEngine,
+    nodes: &[Node],
+    start: usize,
+    end: usize,
+    host_cb: bool,
+    check_auto_height: bool,
+) -> (bool, bool) {
+    let mut has_height_dep = false;
+    for node in &nodes[(start + 1)..end] {
+        let st = taffy.style(node.taffy);
+        if !host_cb && st.position() == Position::Fixed {
+            return (true, true);
+        }
+        if !check_auto_height {
+            continue;
+        }
+        if matches!(st.flex_direction(), FlexDirection::Column | FlexDirection::ColumnReverse)
+            && st.flex_wrap() != FlexWrap::NoWrap
+        {
+            return (true, true);
+        }
+        if !has_height_dep {
+            let (sz, mn, mx, ins, gap) = (st.size(), st.min_size(), st.max_size(), st.inset(), st.gap());
+            let size_dep = |raw: CompactLength| {
+                raw.uses_percentage()
+                    || raw.is_stretch()
+                    || raw.tag() == CompactLength::FIT_CONTENT_KEYWORD_TAG
+            };
+            has_height_dep = size_dep(sz.height.into_raw())
+                || size_dep(mn.height.into_raw())
+                || size_dep(mx.height.into_raw())
+                || size_dep(st.flex_basis().into_raw())
+                || gap.height.into_raw().uses_percentage()
+                || ins.top.into_raw().uses_percentage()
+                || ins.bottom.into_raw().uses_percentage()
+                || st.aspect_ratio().is_some();
+        }
+    }
+    (false, has_height_dep)
 }
 
 #[doc(hidden)] pub fn has_definite_size(style: &CompactStyle) -> bool {
@@ -40,97 +100,16 @@ fn matches_definite_length(d: Dimension, actual: f32) -> bool {
     is_len(sz.width) && is_len(sz.height)
 }
 
-/// Returns whether spliced `RetainedRegion` container `nodes[idx]` is an independent fixed-size
-/// layout boundary whose interior can be solved strictly via
+/// Returns whether spliced `RetainedRegion` container `nodes[idx]` is an independent layout
+/// boundary (strictly fixed-size, parent-determined definite on both axes, or parent-determined
+/// width with `Auto` height verified optimistically) whose interior can be solved strictly via
 /// [`LayoutEngine::compute_subtree_layout`] without dirtying ancestors up to root `0`.
 #[doc(hidden)] pub fn is_independent_subtree_container(
     taffy: &LayoutEngine,
     nodes: &[Node],
     idx: usize,
 ) -> bool {
-
-    let Some(n) = nodes.get(idx) else {
-        return false;
-    };
-    if n.virtual_list()
-        || n.virtual_items()
-        || n.scroll.is_some()
-        || n.growth.is_some()
-        || n.sticky.is_some()
-    {
-        return false;
-    }
-    if node_has_external_layout_dep(n) {
-        return false;
-    }
-    let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else {
-        return false;
-    };
-    // Require a positioned containing block (`Position::Relative` by default in Rune) so interior
-    // `Position::Absolute` descendants (such as overlay scrollbar tracks or pinned headers) never
-    // bubble `OofCandidates` past the subtree root into an unvisited ancestor.
-    if matches!(st.display(), Display::None | Display::Block)
-        || !st.position().is_positioned()
-        || st.aspect_ratio().is_some()
-        || st.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
-        || GridItemStyle::justify_self(st)
-            .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
-        || st.flex_shrink() != 0.0
-        || CoreStyle::scrollbar_width(st) != 0.0
-    {
-        return false;
-    }
-    let pad = CoreStyle::padding(st);
-    let border = CoreStyle::border(st);
-    if !is_fixed_lp(pad.left)
-        || !is_fixed_lp(pad.right)
-        || !is_fixed_lp(pad.top)
-        || !is_fixed_lp(pad.bottom)
-        || !is_fixed_lp(border.left)
-        || !is_fixed_lp(border.right)
-        || !is_fixed_lp(border.top)
-        || !is_fixed_lp(border.bottom)
-    {
-        return false;
-    }
-    let min_sz = st.min_size();
-    let max_sz = st.max_size();
-    if !is_auto_or_fixed_lpa(min_sz.width)
-        || !is_auto_or_fixed_lpa(min_sz.height)
-        || !is_auto_or_fixed_lpa(max_sz.width)
-        || !is_auto_or_fixed_lpa(max_sz.height)
-    {
-        return false;
-    }
-    let bl = taffy.box_layout(n.taffy);
-    if !matches_definite_length(st.size().width, bl.w)
-        || !matches_definite_length(st.size().height, bl.h)
-    {
-        return false;
-    }
-    // Walk every ancestor up to root `0`: any baseline alignment, hidden ancestor, or non-zero
-    // scrollbar gutter can couple ancestor layout to interior baselines or overflow content size.
-    let mut cur = n.parent();
-    while let Some(p) = cur {
-        let Some(pn) = nodes.get(p) else {
-            return false;
-        };
-        let Some(pst) = taffy.mounted_style(pn.id.0, pn.taffy) else {
-            return false;
-        };
-        if pst.display() == Display::None
-            || FlexboxContainerStyle::align_items(pst).keyword == AlignItemsKeyword::Baseline
-            || GridContainerStyle::justify_items(pst).keyword == AlignItemsKeyword::Baseline
-            || pst.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
-            || GridItemStyle::justify_self(pst)
-                .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
-            || CoreStyle::scrollbar_width(pst) != 0.0
-        {
-            return false;
-        }
-        cur = pn.parent();
-    }
-    true
+    subtree_solve_mode(taffy, nodes, idx) != SubtreeMode::None
 }
 
 /// Marks spliced `RetainedRegion` containers and their ancestors dirty up to root `0`, used
@@ -176,30 +155,94 @@ impl Measurement<'_> {
             if !plan.dirty && (any_dirty || idx > 0) {
                 continue;
             }
+            let mode = subtree_solve_mode(taffy, nodes, plan.new_idx);
             let container_taffy = nodes[plan.new_idx].taffy;
             let old_bl = taffy.box_layout(container_taffy);
             let sub_room = Size {
                 width: AvailableSpace::Definite(old_bl.w),
                 height: AvailableSpace::Definite(old_bl.h),
             };
-            {
+            let run_sub = |taffy: &mut LayoutEngine, text: &mut TextSystem, room| {
                 let _layout_time =
                     crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
                 text_layout::compute_subtree_layout_with_trailing(
                     taffy,
                     container_taffy,
-                    sub_room,
+                    room,
                     nodes,
                     self.tables,
                     text,
                     scale,
                     &[],
                 );
-            }
-            total_computed += taffy.last_computed_nodes();
-            let new_bl = taffy.box_layout(container_taffy);
-            if text.text_epoch() != text_epoch || !box_layout_close(old_bl, new_bl) {
-                return false;
+            };
+            match mode {
+                SubtreeMode::None => return false,
+                SubtreeMode::ExactFixed => {
+                    run_sub(taffy, text, sub_room);
+                    total_computed += taffy.last_computed_nodes();
+                    if text.text_epoch() != text_epoch
+                        || !box_layout_close(old_bl, taffy.box_layout(container_taffy))
+                    {
+                        return false;
+                    }
+                }
+                SubtreeMode::PinBoth => {
+                    let host_cb = taffy.style(container_taffy).contain().establishes_containing_block();
+                    if interior_subtree_flags(taffy, nodes, plan.new_idx, plan.new_subtree_end, host_cb, false).0 {
+                        return false;
+                    }
+                    let orig = taffy.style(container_taffy).clone();
+                    let pinned = pinned_both_style(&orig, old_bl);
+                    taffy.set_style_and_mark_ancestors(container_taffy, pinned, std::iter::empty());
+                    run_sub(taffy, text, sub_room);
+                    total_computed += taffy.last_computed_nodes();
+                    let new_bl = taffy.box_layout(container_taffy);
+                    taffy.restore_style_after_subtree(container_taffy, orig);
+                    if text.text_epoch() != text_epoch || !box_layout_bit_exact(old_bl, new_bl) {
+                        return false;
+                    }
+                }
+                SubtreeMode::PinWidthAutoHeight { parent_height_definite } => {
+                    let host_cb = taffy.style(container_taffy).contain().establishes_containing_block();
+                    let (has_unsupported, has_height_dep) = interior_subtree_flags(
+                        taffy,
+                        nodes,
+                        plan.new_idx,
+                        plan.new_subtree_end,
+                        host_cb,
+                        true,
+                    );
+                    if has_unsupported || (has_height_dep && !parent_height_definite) {
+                        return false;
+                    }
+                    let orig = taffy.style(container_taffy).clone();
+                    let mut probe = pinned_width_auto_height_style(&orig, old_bl);
+                    let first = if has_height_dep { probe.clone() } else { std::mem::take(&mut probe) };
+                    taffy.set_style_and_mark_ancestors(container_taffy, first, std::iter::empty());
+                    let auto_room = Size {
+                        width: AvailableSpace::Definite(old_bl.w),
+                        height: AvailableSpace::MaxContent,
+                    };
+                    run_sub(taffy, text, auto_room);
+                    total_computed += taffy.last_computed_nodes();
+                    let mut ok = text.text_epoch() == text_epoch
+                        && box_layout_bit_exact(old_bl, taffy.box_layout(container_taffy));
+                    if ok && has_height_dep {
+                        probe.set_height(Dimension::length(old_bl.h));
+                        probe.set_min_height(LengthPercentageAuto::AUTO);
+                        probe.set_max_height(LengthPercentageAuto::AUTO);
+                        taffy.set_style_and_mark_ancestors(container_taffy, probe, std::iter::empty());
+                        run_sub(taffy, text, sub_room);
+                        total_computed += taffy.last_computed_nodes();
+                        ok = text.text_epoch() == text_epoch
+                            && box_layout_bit_exact(old_bl, taffy.box_layout(container_taffy));
+                    }
+                    taffy.restore_style_after_subtree(container_taffy, orig);
+                    if !ok {
+                        return false;
+                    }
+                }
             }
         }
         self.stats.layout_nodes = total_computed;

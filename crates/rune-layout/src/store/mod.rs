@@ -105,6 +105,7 @@ pub struct LayoutStore {
     pub(crate) curr_children: Vec<u32>,
     pub(super) child_scratch: Vec<u32>,
     pub(super) commit_dirty_slots: Vec<u32>,
+    pub(super) oof_only_slots: Vec<u32>,
     pub(super) dirty_child_positions: Vec<u32>,
     pub(super) mutated_slots: Vec<u32>,
     pub(super) curr_live_slots: Vec<u32>,
@@ -160,6 +161,7 @@ impl LayoutStore {
             curr_children: Vec::with_capacity(capacity),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
             commit_dirty_slots: Vec::new(),
+            oof_only_slots: Vec::new(),
             dirty_child_positions: Vec::new(),
             mutated_slots: Vec::new(),
             curr_live_slots: Vec::with_capacity(capacity),
@@ -206,6 +208,7 @@ impl LayoutStore {
         self.curr_children.clear();
         self.child_scratch.clear();
         self.commit_dirty_slots.clear();
+        self.oof_only_slots.clear();
         self.dirty_child_positions.clear();
         self.mutated_slots.clear();
         self.curr_live_slots.clear();

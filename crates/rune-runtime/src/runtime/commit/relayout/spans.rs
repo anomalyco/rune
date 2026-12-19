@@ -130,3 +130,49 @@ use super::*;
         i += span_len;
     }
 }
+
+fn cull_viewports_unchanged(
+    prev: &[eager_scroll_cull::EagerCullViewport],
+    next: &[eager_scroll_cull::EagerCullViewport],
+) -> bool {
+    prev.len() == next.len()
+        && prev.iter().zip(next).all(|(a, b)| {
+            a.vp_id == b.vp_id
+                && a.list_id == b.list_id
+                && a.list_top.to_bits() == b.list_top.to_bits()
+                && a.viewport_h.to_bits() == b.viewport_h.to_bits()
+                && a.content_h.to_bits() == b.content_h.to_bits()
+                && a.active_start == b.active_start
+                && a.active_end == b.active_end
+                && a.pinned_bottom == b.pinned_bottom
+                && a.has_deferred == b.has_deferred
+                && a.overscan_incomplete == b.overscan_incomplete
+                && a.pinned_children == b.pinned_children
+                && a.revealed_rows == b.revealed_rows
+        })
+}
+
+/// Re-places only clamped `anchored_fit` subtrees when `!force_full` (no auto line widgets or
+/// width-clamped `content_sizing` root), no `span_y_of` nodes exist, and eager scroll culls did
+/// not change during the refit pass; otherwise falls back to full `place`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn replace_after_fit(
+    m: &mut Measurement<'_>,
+    taffy: &LayoutEngine,
+    nodes: &mut [Node],
+    fitted: &[(usize, CompactStyle)],
+    summary: &anchor::layout::PlaceSummary,
+    force_full: bool,
+    prev_culls: &[eager_scroll_cull::EagerCullViewport],
+    next_culls: &[eager_scroll_cull::EagerCullViewport],
+) -> usize {
+    if !force_full
+        && !summary.has_span_y
+        && cull_viewports_unchanged(prev_culls, next_culls)
+        && let Some(count) = m.place_fitted_overlays(taffy, nodes, fitted, summary.above_count)
+    {
+        return count;
+    }
+    m.place(taffy, nodes);
+    nodes.len()
+}

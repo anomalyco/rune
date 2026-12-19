@@ -3,8 +3,8 @@
 #[doc(hidden)] pub mod deferred;
 
 use super::{
-    Align, Anchor, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId, ScrollState, Side,
-    Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
+    Align, Anchor, CompactStyle, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId,
+    ScrollState, Side, Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
     clean_viewport_bounds, in_subtree, inherited_zoom, rect_all_finite, sanitize_zoom, sticky,
     types, zoomed_gap, zoomed_rect,
 };
@@ -25,6 +25,8 @@ fn is_box_written(taffy: &LayoutEngine, slot: rune_layout::SlotId) -> bool {
 /// empty `fit_anchored` scans and clean moved `ReusedSpan` text loops in O(1).
 #[doc(hidden)] pub struct PlaceSummary {
     #[doc(hidden)] pub has_above_fit: bool,
+    #[doc(hidden)] pub has_span_y: bool,
+    #[doc(hidden)] pub above_count: usize,
     #[doc(hidden)] pub clean_text_spans: Vec<(usize, usize)>,
 }
 
@@ -341,7 +343,7 @@ impl Measurement<'_> {
         };
         if text_check.is_none() { self.node_index.clear_solve_meta(); }
         if !reuse_index { self.node_index.rebuild(nodes.len()); }
-        let mut has_above = false;
+        let mut above_count = 0usize;
         let mut has_above_fit = false;
         let mut clean_text_spans = Vec::new();
         let mut deferred = Vec::new();
@@ -383,7 +385,7 @@ impl Measurement<'_> {
             let (x, y) = (px + l.x, py + l.y);
             let mut deferred_anchor = false;
             if let Some(a) = &nodes[i].above {
-                has_above = true;
+                above_count += 1;
                 has_above_fit |= a.fit;
                 if a.rect.is_some() {
                     if let Some(target) = a.explicit_target() {
@@ -644,19 +646,115 @@ impl Measurement<'_> {
         if !deferred.is_empty() {
             self.place_deferred(nodes, &mut deferred);
         }
-        if !span_y.is_empty() {
+        let has_span_y = !span_y.is_empty();
+        if has_span_y {
             let mut moved_roots = Vec::new();
             for i in span_y {
                 self.apply_span_y(nodes, i, &mut moved_roots);
             }
-            if has_above && !moved_roots.is_empty() {
+            if above_count > 0 && !moved_roots.is_empty() {
                 self.re_resolve_moved_overlays(nodes, &moved_roots);
             }
         }
         PlaceSummary {
             has_above_fit,
+            has_span_y,
+            above_count,
             clean_text_spans,
         }
+    }
+
+    /// Re-places only the out-of-flow `anchored_fit` subtrees clamped by `fit_anchored` (and any
+    /// overlays transitively anchored to or bounded by them), returning the number of subtree
+    /// nodes updated, or `None` when a nested overlay or non-out-of-flow clamped root requires a
+    /// full `place` pass.
+    #[doc(hidden)] pub fn place_fitted_overlays(
+        &mut self,
+        taffy: &LayoutEngine,
+        nodes: &mut [Node],
+        fitted: &[(usize, CompactStyle)],
+        above_count: usize,
+    ) -> Option<usize> {
+        if fitted.is_empty() {
+            return None;
+        }
+        let len = nodes.len();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(fitted.len());
+        let mut prev_end = 0usize;
+        let mut placed = 0usize;
+        for &(fit_idx, _) in fitted {
+            if fit_idx < prev_end || fit_idx >= len {
+                return None;
+            }
+            let n = &nodes[fit_idx];
+            if n.deferred_offscreen()
+                || n.above.is_none()
+                || !taffy.style(n.taffy).position().is_out_of_flow()
+            {
+                return None;
+            }
+            let mut sub_end = fit_idx + 1;
+            while sub_end < len && nodes[sub_end].parent().is_some_and(|p| p >= fit_idx) {
+                if nodes[sub_end].above.is_some() {
+                    return None;
+                }
+                sub_end += 1;
+            }
+            ranges.push((fit_idx, sub_end));
+            placed += sub_end - fit_idx;
+            prev_end = sub_end;
+        }
+        self.node_index.clear_solve_meta();
+        let mut deferred = Vec::with_capacity(ranges.len());
+        for &(fit_idx, sub_end) in &ranges {
+            let mut l = taffy.box_layout(nodes[fit_idx].taffy);
+            if nodes[fit_idx].flow() == Flow::Rtl {
+                l.inset.swap(0, 2);
+            }
+            nodes[fit_idx].local = MRect::new(l.x, l.y, l.w, l.h);
+            self.tables.set_node_inset(&mut nodes[fit_idx], l.inset);
+            for c in (fit_idx + 1)..sub_end {
+                if nodes[c].deferred_offscreen() {
+                    nodes[c].local = MRect::new(0.0, 0.0, 0.0, 0.0);
+                    nodes[c].clear_inset();
+                    continue;
+                }
+                let mut cl = taffy.box_layout(nodes[c].taffy);
+                if let Some(p) = nodes[c]
+                    .parent()
+                    .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[c].pin() == Pin::Flowing)
+                {
+                    cl.x = nodes[p].local.w - cl.x - cl.w;
+                }
+                if nodes[c].flow() == Flow::Rtl {
+                    cl.inset.swap(0, 2);
+                }
+                nodes[c].local = MRect::new(cl.x, cl.y, cl.w, cl.h);
+                self.tables.set_node_inset(&mut nodes[c], cl.inset);
+            }
+            let resolved = {
+                let a = nodes[fit_idx].above.as_ref().expect("validated above");
+                if a.rect.is_some() {
+                    a.explicit_target().map(|_| (None, boundary_index(nodes, fit_idx)))
+                } else {
+                    anchor_index(nodes, fit_idx, a).map(|j| (Some(j), boundary_index(nodes, fit_idx)))
+                }
+            };
+            if let Some((j, b)) = resolved {
+                deferred.push((fit_idx, j, b));
+            } else {
+                clear_resolved_anchor(&mut nodes[fit_idx]);
+                propagate_placed_subtree_with(nodes, fit_idx, &mut |_| {});
+            }
+        }
+        if !deferred.is_empty() {
+            self.place_deferred(nodes, &mut deferred);
+        }
+        if above_count > ranges.len() {
+            let moved_roots: Vec<usize> = ranges.iter().map(|&(r, _)| r).collect();
+            self.re_resolve_moved_overlays(nodes, &moved_roots);
+        }
+        Some(placed)
     }
 
     fn apply_span_y(&self, nodes: &mut [Node], i: usize, moved_roots: &mut Vec<usize>) {
