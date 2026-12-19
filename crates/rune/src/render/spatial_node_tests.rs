@@ -413,17 +413,18 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
     r_base.upload_images(&gpu.device, &gpu.queue, &mut images);
     let gpu_base = draw_once(&gpu, &mut r_base, &target);
 
+    let (mut text_uber, _, _, mut images_uber, _) = seed_assets();
     let mut r_uber = make_renderer(false);
     r_uber.pinned = Some(Vec::new());
     r_uber.set_spatial_nodes(&nodes);
     r_uber.prepare_ui(
         &gpu.device,
         &gpu.queue,
-        &mut text.atlas,
+        &mut text_uber.atlas,
         &spatial_insts,
         size,
     );
-    r_uber.upload_images(&gpu.device, &gpu.queue, &mut images);
+    r_uber.upload_images(&gpu.device, &gpu.queue, &mut images_uber);
     let gpu_uber = draw_once(&gpu, &mut r_uber, &target);
     assert_eq!(
         diff_count(&gpu_uber, &gpu_base),
@@ -432,17 +433,18 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
     );
 
     // 3. GPU specialized fast paths (`rect_opaque`, `rect_fast`, `image_fast`, `CompactGlyph`).
+    let (mut text_fast, _, _, mut images_fast, _) = seed_assets();
     let mut r_fast = make_renderer(true);
     r_fast.pinned = Some(build_fast_pinned_slots(&gpu.device, &r_fast, format));
     r_fast.set_spatial_nodes(&nodes);
     r_fast.prepare_ui(
         &gpu.device,
         &gpu.queue,
-        &mut text.atlas,
+        &mut text_fast.atlas,
         &spatial_insts,
         size,
     );
-    r_fast.upload_images(&gpu.device, &gpu.queue, &mut images);
+    r_fast.upload_images(&gpu.device, &gpu.queue, &mut images_fast);
     let mut gpu_fast = draw_once(&gpu, &mut r_fast, &target);
     if !r_fast.compact_glyphs.is_active() {
         let _ = r_fast.take_glyph_pack_stats();
@@ -450,7 +452,7 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
             r_fast.prepare_ui(
                 &gpu.device,
                 &gpu.queue,
-                &mut text.atlas,
+                &mut text_fast.atlas,
                 &spatial_insts,
                 size,
             );
@@ -462,7 +464,7 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
             r_fast.prepare_ui(
                 &gpu.device,
                 &gpu.queue,
-                &mut text.atlas,
+                &mut text_fast.atlas,
                 &spatial_insts,
                 size,
             );
@@ -474,10 +476,12 @@ fn spatial_node_parity_all_kinds_fast_paths_clips_and_clamping() {
         stats.compact_drawn_runs >= 1,
         "expected compact glyph run for spatial-tagged glyphs"
     );
-    assert_eq!(
-        diff_count(&gpu_fast, &gpu_uber),
-        0,
-        "gpu fast paths must match uber 0 bytes"
+    // Scaled bilinear `image_fast` can differ from `shader.wgsl` by 1 LSB on hardware sampling.
+    assert!(
+        max_diff(&gpu_fast, &gpu_uber) <= 1,
+        "gpu fast paths must match uber within 1 LSB (max_diff={}, diff_bytes={})",
+        max_diff(&gpu_fast, &gpu_uber),
+        diff_count(&gpu_fast, &gpu_uber)
     );
 
     // 4. `clip_fade`, uniform & mixed continuous `clip_radius`, nested `fade_parent`, `opacity`,
