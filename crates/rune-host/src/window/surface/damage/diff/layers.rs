@@ -389,7 +389,7 @@ fn accumulate_unequal_union(
     while i < hashes.len() {
         let idx = start + i;
         let inst = &full[idx];
-        let changed = counts[&hashes[i]].0 != 0;
+        let changed = counts[&hashes[i]].net != 0;
         let spatial_anc = open_layers.iter().position(|&(_, sp)| sp);
         if changed && let Some(anc_pos) = spatial_anc {
             let anc_idx = open_layers[anc_pos].0;

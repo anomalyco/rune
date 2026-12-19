@@ -2,7 +2,7 @@
 
 use bytemuck::Zeroable;
 
-use super::super::{Counts, hash};
+use super::super::{CountEntry, Counts, hash};
 use super::expand_changed_layers;
 use crate::render::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
 
@@ -35,7 +35,7 @@ fn expand_changed_layers_covers_rotated_local_and_screen_bounds() {
     let hashes: Vec<u64> = full.iter().map(hash).collect();
     let mut counts = Counts::default();
     for (idx, &h) in hashes.iter().enumerate() {
-        counts.insert(h, (1, idx));
+        counts.insert(h, CountEntry { net: 1, seen_old: true, seen_new: false, at: idx });
     }
     let mut clip_stack = Vec::new();
     let mut each = Vec::new();
@@ -78,7 +78,8 @@ fn expand_changed_layers_covers_nested_spatial_layers_unchanged_ancestor_and_rej
     // rotated ancestor so both local and transformed screen bounds are covered.
     let mut counts = Counts::default();
     for (idx, &h) in hashes.iter().enumerate() {
-        counts.insert(h, (if idx == 1 { 1 } else { 0 }, idx));
+        let net = i32::from(idx == 1);
+        counts.insert(h, CountEntry { net, seen_old: true, seen_new: net == 0, at: idx });
     }
     let mut clip_stack = Vec::new();
     let mut each = Vec::new();
@@ -103,7 +104,8 @@ fn expand_changed_layers_covers_nested_spatial_layers_unchanged_ancestor_and_rej
     // Case 2: unchanged outer rotated parent in middle slice (`start = 0`), changed leaf rect (`idx = 2`).
     counts.clear();
     for (idx, &h) in hashes.iter().enumerate() {
-        counts.insert(h, (if idx == 2 { 1 } else { 0 }, idx));
+        let net = i32::from(idx == 2);
+        counts.insert(h, CountEntry { net, seen_old: true, seen_new: net == 0, at: idx });
     }
     each.clear();
     assert!(expand_changed_layers(&nested, 0, &hashes, &counts, size, &mut clip_stack, &mut each));
@@ -118,7 +120,7 @@ fn expand_changed_layers_covers_nested_spatial_layers_unchanged_ancestor_and_rej
     let bad_hashes: Vec<u64> = bad.iter().map(hash).collect();
     let mut bad_counts = Counts::default();
     for (idx, &h) in bad_hashes.iter().enumerate() {
-        bad_counts.insert(h, (1, idx));
+        bad_counts.insert(h, CountEntry { net: 1, seen_old: true, seen_new: false, at: idx });
     }
     each.clear();
     assert!(!expand_changed_layers(&bad, 0, &bad_hashes, &bad_counts, size, &mut clip_stack, &mut each));
