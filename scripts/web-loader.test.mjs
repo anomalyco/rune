@@ -1856,7 +1856,7 @@ test('bootRune uses splitLoaderOptions.fetch for speculative and subsequent spli
         ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('val'), 0x00, 0]),
-        ...encodeSec(10, [1, 4, 0, 0x41, 77, 0x0b]),
+        ...encodeSec(10, [1, 5, 0, 0x41, 0xcd, 0x00, 0x0b]),
     ]);
     const manifest = {
         build_id: buildId,
