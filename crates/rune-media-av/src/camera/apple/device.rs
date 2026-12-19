@@ -165,7 +165,7 @@ impl<'a> DeviceConfigLockGuard<'a> {
         // SAFETY: Verified `device` responds to `lockForConfiguration:`; `lock_err` is a valid
         // out-pointer.
         let locked: BOOL = unsafe { msg_send![dev_ptr, lockForConfiguration: &raw mut lock_err] };
-        from_objc_bool(locked).then_some(Self { device })
+        from_objc_bool(locked).then(|| Self { device })
     }
 }
 
