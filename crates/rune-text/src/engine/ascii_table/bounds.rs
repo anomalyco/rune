@@ -34,9 +34,28 @@ pub(crate) struct AdvanceBounds {
     /// Printable ASCII bytes whose reachable glyph set contains a component of any active ligature,
     /// or that are ineligible.
     pub(crate) ligature_mask: u128,
+    /// Printable ASCII bytes whose isolated (`rl == 1`) `Single` substitution closure preserves
+    /// exact singleton `hmtx` + `SinglePos` `x_advance` (with zero placement/`y_advance` shifts).
+    pub(crate) single_exact_tail_mask: u128,
+    /// Per-first-byte bitmask of isolated second bytes `b2` where every pair in `S(b1) x S(b2)`
+    /// produces the exact same active `GPOS` `PairPos` `x_advance` delta as `(slot1, slot2)`.
+    pub(super) exact_pair_mask: Option<Box<[u128; ASCII_COUNT]>>,
     /// `true` when any active GPOS `PairPos` subtable covering a reachable glyph has a non-empty
     /// `value_format2` (so shaping could advance by two glyphs and affect a following clean byte).
     pub(crate) has_pair_value2: bool,
+}
+
+impl AdvanceBounds {
+    #[inline]
+    pub(crate) fn is_exact_single_pair(&self, b1: u8, b2: u8) -> bool {
+        (ASCII_START..0x7f).contains(&b1)
+            && self.exact_pair_mask.as_deref().is_some_and(|m| has_byte(m[usize::from(b1 - ASCII_START)], b2))
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(self) + self.exact_pair_mask.as_deref().map_or(0, std::mem::size_of_val)
+    }
 }
 
 const MAX_REACHABLE_GLYPHS: usize = 512;
@@ -58,10 +77,10 @@ pub(super) struct BoundsInput<'a, 'f> {
     pub state: &'a AuditState,
 }
 
-struct Reachable {
-    glyphs: Vec<GlyphId>,
-    raw_adv: Vec<i32>,
-    index_of: FxHashMap<GlyphId, usize>,
+pub(super) struct Reachable {
+    pub(super) glyphs: Vec<GlyphId>,
+    pub(super) raw_adv: Vec<i32>,
+    pub(super) index_of: FxHashMap<GlyphId, usize>,
 }
 
 impl Reachable {
@@ -170,16 +189,13 @@ pub(super) fn compute_advance_bounds(
         })
     };
     let (gsub_mutable_mask, ligature_mask) = compute_gsub_masks(&g);
+    let (single_exact_tail_mask, exact_pair_mask) =
+        super::bounds_exact::compute_single_exact_masks(
+            inp, &reach, &single_edges, &lig_edges, has_pair_value2,
+        );
     Some(AdvanceBounds {
-        single_min: tighten(1),
-        single_max,
-        lig2_min: tighten(2),
-        lig2_max,
-        min,
-        max,
-        gsub_mutable_mask,
-        ligature_mask,
-        has_pair_value2,
+        single_min: tighten(1), single_max, lig2_min: tighten(2), lig2_max, min, max,
+        gsub_mutable_mask, ligature_mask, single_exact_tail_mask, exact_pair_mask, has_pair_value2,
     })
 }
 

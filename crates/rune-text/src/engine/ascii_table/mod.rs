@@ -9,6 +9,7 @@
 
 mod audit;
 mod bounds;
+mod bounds_exact;
 mod context;
 mod latin1;
 mod latin1_ctx;
@@ -262,7 +263,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
-            + self.advance_bounds.as_deref().map_or(0, std::mem::size_of_val)
+            + self.advance_bounds.as_deref().map_or(0, AdvanceBounds::heap_bytes)
     }
 
     /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides
@@ -350,6 +351,8 @@ impl AsciiShapeTable {
             max,
             gsub_mutable_mask: 0,
             ligature_mask: 0,
+            single_exact_tail_mask: 0,
+            exact_pair_mask: None,
             has_pair_value2: false,
         }));
         self
