@@ -288,6 +288,8 @@ pub mod text {
     mod runs_alloc_tests;
     #[path = "text/spelling_tests.rs"]
     mod spelling_tests;
+    #[path = "text/static_runs_tests.rs"]
+    mod static_runs_tests;
     #[path = "text/tests.rs"]
     mod tests;
     #[doc(hidden)]

@@ -126,8 +126,8 @@ pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 #[doc(hidden)] pub use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
-#[doc(hidden)]
-pub use rare::{AsHostedNativeView, HostedNativeView, HostedNativeViewSlot};
+pub use rare::AsHostedNativeView;
+#[doc(hidden)] pub use rare::{HostedNativeView, HostedNativeViewSlot};
 #[doc(hidden)] pub use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
 pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};

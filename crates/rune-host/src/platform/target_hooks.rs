@@ -64,6 +64,29 @@ pub mod ios_keys {
 #[doc(hidden)] pub use android::AndroidDrawTarget;
 #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
 #[doc(hidden)] pub use android::{AndroidPageState, ErasedAndroidPage};
+
+/// Rendering fallback inputs forwarded from `App::try_run` or `AnyWindowSpec` into the Android
+/// host shell so `resolve_android_render_mode` sees builder policy without erasing it.
+#[cfg(any(target_os = "android", test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct AndroidRenderPolicy {
+    #[doc(hidden)] pub cpu_first: crate::CpuFirst,
+    #[doc(hidden)] pub has_explicit_gpu: bool,
+    #[doc(hidden)] pub gpu_loss_policy: crate::GpuLossPolicy,
+}
+
+#[cfg(any(target_os = "android", test, feature = "test-hooks"))]
+impl AndroidRenderPolicy {
+    /// Captures the Android rendering fallback inputs configured on `app`.
+    #[inline]
+    #[doc(hidden)] pub fn from_app<S: 'static>(app: &crate::App<S>) -> Self {
+        Self {
+            cpu_first: app.cpu_first,
+            has_explicit_gpu: app.gpu.is_some(),
+            gpu_loss_policy: app.gpu_loss_policy,
+        }
+    }
+}
 #[cfg(any(target_os = "android", target_os = "ios", test, feature = "test-hooks"))]
 #[doc(hidden)] pub use incoming::MobileIncomingSinks;
 #[cfg(target_os = "ios")]
@@ -187,8 +210,11 @@ impl Default for WebGpuCanvasProfile {
     #[cfg(all(target_arch = "wasm32", debug_assertions))]
     #[doc(hidden)] pub web_take_dev_state: fn(&str) -> Option<Vec<u8>>,
     #[cfg(target_os = "android")]
-    #[doc(hidden)] pub android_run_windows:
-        fn(Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>, Option<String>) -> Result<(), String>,
+    #[doc(hidden)] pub android_run_windows: fn(
+        Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
+        Option<String>,
+        Option<AndroidRenderPolicy>,
+    ) -> Result<(), String>,
     #[cfg(target_os = "android")]
     #[doc(hidden)] pub android_notify_opened: fn(),
     #[cfg(target_os = "android")]
@@ -591,9 +617,10 @@ fn unregistered_web_promise() -> js_sys::Promise {
 #[doc(hidden)] pub fn android_run_windows(
     factory: Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
     inspect_endpoint: Option<String>,
+    render_policy: Option<AndroidRenderPolicy>,
 ) -> Result<(), String> {
     match get() {
-        Some(hooks) => (hooks.android_run_windows)(factory, inspect_endpoint),
+        Some(hooks) => (hooks.android_run_windows)(factory, inspect_endpoint, render_policy),
         None => Err("android host is not registered".into()),
     }
 }

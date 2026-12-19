@@ -672,3 +672,68 @@ fn probationary_age_1_recycles_layout_pool_across_digit_tick() {
     assert_eq!(second.height().to_bits(), reference.height().to_bits());
     drop(second);
 }
+
+#[test]
+fn promote_layout_preserves_single_hit_entry_past_prob_max_age_and_updates_prob_bytes() {
+    use crate::TextLayout;
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0);
+
+    let kept = text.layout_rich("Parked tab heading stays warm", &[], style, 1.0, Some(320.0));
+    let dropped = text.layout_rich("Transient scroll row ages out", &[], style, 1.0, Some(320.0));
+    let kept_key = kept.cache_key.get();
+    let dropped_key = dropped.cache_key.get();
+    assert_ne!(kept_key, 0);
+    assert_ne!(dropped_key, 0);
+    assert_ne!(kept_key, dropped_key);
+
+    let kept_cost = text.layouts.get(&kept_key).expect("kept cached").cost as u64;
+    let dropped_cost = text.layouts.get(&dropped_key).expect("dropped cached").cost as u64;
+    assert_eq!(text.layouts.prob_bytes(), kept_cost + dropped_cost);
+    assert!(!text.layouts.get(&kept_key).unwrap().is_promoted());
+    assert!(!text.layouts.get(&dropped_key).unwrap().is_promoted());
+
+    let kept_layout = TextLayout::Single(Rc::clone(&kept));
+    let kept_used = text.layouts.get(&kept_key).unwrap().used;
+    text.promote_layout(&kept_layout);
+    // Repeated promotion, unstamped Rc, and mismatched Rc sharing the same cache key are no-ops.
+    text.promote_layout(&kept_layout);
+    text.promote_layout(&TextLayout::Single(Rc::new(BrokenParagraph::default())));
+    let stale_other = Rc::new(BrokenParagraph::default());
+    stale_other.cache_key.set(dropped_key);
+    text.promote_layout(&TextLayout::Single(stale_other));
+
+    assert!(text.layouts.get(&kept_key).unwrap().is_promoted());
+    assert_eq!(
+        text.layouts.get(&kept_key).unwrap().used,
+        kept_used,
+        "promote_layout must not advance entry.used",
+    );
+    assert_eq!(
+        text.layouts.prob_bytes(),
+        dropped_cost,
+        "prob_bytes must subtract the promoted entry cost exactly once",
+    );
+    assert!(!text.layouts.get(&dropped_key).unwrap().is_promoted());
+
+    drop(kept_layout);
+    drop(kept);
+    drop(dropped);
+    for _ in 0..=(PROB_MAX_AGE_COMMITS + 2) {
+        text.end_commit();
+    }
+    assert!(
+        text.layouts.contains_key(&kept_key),
+        "promoted single-hit layout must survive past PROB_MAX_AGE_COMMITS",
+    );
+    assert!(
+        !text.layouts.contains_key(&dropped_key),
+        "unpromoted single-hit layout must still evict past PROB_MAX_AGE_COMMITS",
+    );
+    assert_eq!(text.layouts.prob_bytes(), 0);
+    assert!(!text.layouts.has_probationary());
+
+    text.rest();
+    assert!(!text.layouts.contains_key(&kept_key), "rest() must still reclaim promoted stale layout");
+}

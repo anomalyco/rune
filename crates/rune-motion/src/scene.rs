@@ -706,6 +706,10 @@ pub struct Scene {
     /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
     /// `reenter`, finished exit removal) so callers can detect external mutations.
     mutation_gen: u64,
+    /// Monotonic counter bumped whenever a node is inserted, unmounted/removed, or changes
+    /// presence phase (`Present` / `Entering` / `Exiting`), staying constant across steady-state
+    /// track ticks and in-place re-inserts that leave phase unchanged.
+    presence_gen: u64,
 }
 
 impl Default for Scene {
@@ -761,6 +765,7 @@ impl Scene {
             keep: false,
             resting: RestingStore::new(),
             mutation_gen: 0,
+            presence_gen: 0,
         }
     }
 }

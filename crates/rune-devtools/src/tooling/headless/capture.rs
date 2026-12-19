@@ -501,8 +501,12 @@ impl HeadlessLoop<'_> {
             win.app.rt().srgb_blend(),
         );
         let (new_format, new_srgb) = (plan.render_format, plan.srgb_blend);
-        win.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-        win.app.rt_mut().set_srgb_blend(new_srgb);
+        {
+            let g = state.gpu.as_ref().unwrap();
+            let rt = win.app.rt_mut();
+            g.publish_runtime_adapter(rt);
+            rt.set_srgb_blend(new_srgb);
+        }
         state.wp = new_wp;
         state.hp = new_hp;
         let g = state.gpu.as_mut().unwrap();

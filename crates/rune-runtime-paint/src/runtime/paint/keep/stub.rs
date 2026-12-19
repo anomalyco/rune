@@ -262,10 +262,15 @@ impl PaintKeep {
         self.frame_unshifted_hits = 0;
         self.frame_exec_path = crate::frame::stage::FrameExecPath::Unknown;
     }
+    /// Always increments `shape_spliced_frames`; only writes `ShapeSplice` when no built/diagnostic
+    /// path claimed the frame (post-step `repaint_dirty_versioned_shapes` runs after `finish_frame_telemetry`).
     #[inline]
     #[doc(hidden)] pub fn record_shape_splice(&mut self) {
+        use crate::frame::stage::FrameExecPath as P;
         self.stats.shape_spliced_frames = self.stats.shape_spliced_frames.saturating_add(1);
-        self.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice;
+        if matches!(self.frame_exec_path, P::Unknown | P::IdlePaintSkip) {
+            self.frame_exec_path = P::ShapeSplice;
+        }
     }
     #[inline]
     #[doc(hidden)] pub fn record_double_build_shape(&mut self) {

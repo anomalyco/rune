@@ -136,6 +136,8 @@ pub struct FontState {
     /// Bit `i` is set once `fallback::SCRIPT_FONTS[i]` has been looked up.
     pub scripts: u64,
     pub font_files: LoadedFiles,
+    /// Per-instance lock-free snapshot cache for [`LoadedFiles::family_ids_cached`].
+    loaded_family_ids: (u64, usize, Option<Arc<[FamilyId]>>),
     /// Shared mutation coordinator when this text system shares the default font collection.
     pub shared_fonts: Option<Arc<SharedCollectionState>>,
     /// The system fonts looked up so far, and the app's own (`load_fallbacks`).
@@ -216,6 +218,7 @@ impl FontState {
             slot_system_mono: [false; 2],
             scripts: 0,
             font_files: LoadedFiles::new(),
+            loaded_family_ids: (0, 0, None),
             shared_fonts: None,
             fallbacks: system_fonts::Fallbacks::default(),
             system_faces: Default::default(),
@@ -267,6 +270,14 @@ impl FontState {
         self.primary_family_features = Default::default();
         self.family_feature_blobs = Default::default();
         self.active_ids.clear();
+        self.loaded_family_ids = (0, 0, None);
+    }
+
+    /// Borrows the font collection alongside the cached sorted, deduplicated system-font
+    /// `FamilyId` slice without locking or allocating in the steady state.
+    #[inline]
+    pub fn fonts_and_loaded_family_ids(&mut self) -> (&Collection, &[FamilyId]) {
+        (&self.fonts, self.font_files.family_ids_cached(&mut self.loaded_family_ids))
     }
 
     pub fn drop_shaped(&mut self) {

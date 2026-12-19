@@ -143,7 +143,7 @@ pub mod input {
 pub mod native_view {
     pub use rune_el::runtime_pods::native_view::{
         FocusDir, FocusInbox, KeyboardOwner, NativeViewFocus, NativeViewId, NativeViewPlacement,
-        OccluderScale, PlatformFocusEvent, ResponderCommand,
+        NativeViewRoundedClip, OccluderScale, PlatformFocusEvent, ResponderCommand,
     };
 
     pub type NativeViewDraw =

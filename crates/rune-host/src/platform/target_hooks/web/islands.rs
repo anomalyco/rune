@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::app::{IslandHandle, RedrawKey, Shared, WebIsland};
 use crate::edit::KeyEvent;
 use crate::el::Tx;
+use crate::runtime::shared_state::CoreSlot;
 use crate::runtime::{AppDriver, AppRefMut, Runtime, RuntimeCore, RuntimeHooks};
 use crate::text::TextSystem;
 use crate::{Env, Waker};
@@ -43,7 +44,7 @@ mod state;
 
 /// One web island's retained `RuntimeCore` coupled to a shared `Rc<SharedStateCell<S>>`.
 #[doc(hidden)] pub struct SharedIslandRuntime<S: 'static> {
-    core: Option<RuntimeCore>,
+    core: CoreSlot,
     #[doc(hidden)] pub state: Rc<SharedStateCell<S>>,
     seen_version: u64,
     poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
@@ -84,7 +85,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         );
         let seen_version = state.version();
         Self {
-            core: Some(core),
+            core: CoreSlot::new(core),
             state,
             seen_version,
             poll,
@@ -132,10 +133,9 @@ impl<S: 'static> SharedIslandRuntime<S> {
         live_wake: Waker,
     ) -> Self {
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
-        let mut rt = Runtime::with_text_hosted((), |_, _| crate::el(), viewport, env, text);
-        rt.core_mut().enable_motion_needs_cause();
-        rt.set_live_waker(live_wake);
-        let (mut core, _, _, _, _) = rt.into_parts();
+        let mut core = RuntimeCore::new(viewport, env, text);
+        core.enable_motion_needs_cause();
+        core.set_live_waker(live_wake);
         core.enable_view_reads();
         core.set_window_key(Some(&island.canvas_id));
         if let Some(cb) = island.window_pointer_hook() {
@@ -161,7 +161,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         hooks.on_panic = state.on_panic.borrow().clone();
         let seen_version = state.version();
         Self {
-            core: Some(core),
+            core: CoreSlot::new(core),
             state,
             seen_version,
             poll: None,
@@ -253,7 +253,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             fn drop(&mut self) {
                 if let Some(rt) = self.rt.take() {
                     let (core, state, poll, on_key, hooks) = rt.into_parts();
-                    self.slot.core = Some(core);
+                    self.slot.core.put(core);
                     self.slot.poll = poll;
                     self.slot.on_key = on_key;
                     self.slot.hooks = Some(hooks);
@@ -268,7 +268,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             "shared island runtime is already lent",
         );
         let state = self.state.take_state();
-        let core = self.core.take().expect("shared island core is already lent");
+        let core = self.core.try_take().expect("shared island core is already lent");
         let hooks = self.hooks.take().expect("shared island hooks are already lent");
         let rt = Runtime::from_parts(core, state, self.poll, self.on_key, hooks);
         let mut guard = Guard { slot: self, rt: Some(rt) };

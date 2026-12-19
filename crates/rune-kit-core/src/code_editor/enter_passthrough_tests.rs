@@ -546,3 +546,21 @@ fn read_only_and_disabled_guard_enter_passthrough() {
     assert_eq!(rt_disabled.state.changes, 0);
     assert_eq!(rt_disabled.state.submitted, 0);
 }
+
+#[test]
+fn rich_text_in_code_editor_with_indent_with_tab_false_moves_focus() {
+    struct S { code: TextEdit }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .child(CodeEditor::new(&s.code).indent_with_tab(false).on_edit(|s: &mut S| &mut s.code).build(&k))
+            .child(el().key("next").focusable(true).size(80.0, 24.0))
+    }
+    let mut code = TextEdit::from_parts("let x = 1;", vec![], vec![rune::Block::Code]).rich();
+    code.set_caret(0);
+    code.focused = true;
+    let mut rt = Runtime::new(S { code }, view, (360.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt, Key::Tab);
+    assert!(!rt.state.code.focused && rt.state.code.text == "let x = 1;");
+}

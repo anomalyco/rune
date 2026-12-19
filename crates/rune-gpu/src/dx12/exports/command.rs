@@ -429,14 +429,15 @@ impl CommandEncoder {
         match enc.begin_render_pass_with_timestamp(&raw_desc, begin_ts) {
             Ok(mut pass) => {
                 let resolves = core::mem::take(&mut pass.resolves);
+                let key = pass.encoder.device_key();
                 core::mem::forget(pass);
-                RenderPass {
-                    slot: Some(Arc::clone(slot)),
-                    hub,
-                    resolves,
-                    end_ts,
-                    _marker: PhantomData,
-                }
+                let ctx = crate::bundle::PassContext::from_attachments(
+                    raw_desc.color_attachments.len(),
+                    raw_desc.color_attachments.iter().map(|a| a.as_ref().map(|c| (c.view.format, c.view.texture.sample_count()))),
+                    raw_desc.depth_stencil_attachment.as_ref().map(|d| (d.view.format, d.view.texture.sample_count(), d.depth_ops.is_some(), d.stencil_ops.is_some())),
+                    desc.multiview_mask,
+                );
+                RenderPass { slot: Some(Arc::clone(slot)), hub, resolves, end_ts, bundle_target: Some((key, ctx)), _marker: PhantomData }
             }
             Err(err) => {
                 slot.active_pass.store(false, Ordering::Release);
@@ -532,18 +533,14 @@ pub struct RenderPass<'a> {
     hub: Arc<ErrorHub>,
     resolves: SmallBuf<super::super::command::pass::ResolveEntry, 2>,
     end_ts: Option<(Dx12QuerySet, u32)>,
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    bundle_target: Option<(crate::types::DeviceKey, crate::bundle::PassContext)>,
     _marker: PhantomData<&'a mut CommandEncoder>,
 }
 
 impl RenderPass<'_> {
     fn invalid(hub: Arc<ErrorHub>) -> Self {
-        Self {
-            slot: None,
-            hub,
-            resolves: SmallBuf::new(),
-            end_ts: None,
-            _marker: PhantomData,
-        }
+        Self { slot: None, hub, resolves: SmallBuf::new(), end_ts: None, bundle_target: None, _marker: PhantomData }
     }
 
     /// Erases the borrow on [`CommandEncoder`], matching `wgpu::RenderPass::forget_lifetime`.
@@ -554,6 +551,7 @@ impl RenderPass<'_> {
             hub: Arc::clone(&self.hub),
             resolves: core::mem::take(&mut self.resolves),
             end_ts: self.end_ts.take(),
+            bundle_target: self.bundle_target,
             _marker: PhantomData,
         }
     }
@@ -599,13 +597,13 @@ impl RenderPass<'_> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
-        let Some(buf) = buffer_slice.buffer.raw_dx12() else { return };
+        let Some(buf) = buffer_slice.buffer.raw_dx12() else { self.with_raw_pass(|p, _| p.encoder.graphics_state.clear_vertex_buffer(slot)); return; };
         let (offset, size) = (buffer_slice.offset, buffer_slice.size);
         self.with_raw_pass(|p, _| p.set_vertex_buffer(slot, buf, offset, size));
     }
 
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
-        let Some(buf) = buffer_slice.buffer.raw_dx12() else { return };
+        let Some(buf) = buffer_slice.buffer.raw_dx12() else { self.with_raw_pass(|p, _| p.encoder.graphics_state.clear_index_buffer()); return; };
         let (offset, size) = (buffer_slice.offset, buffer_slice.size);
         self.with_raw_pass(|p, _| p.set_index_buffer(buf, index_format, offset, size));
     }
@@ -650,6 +648,9 @@ impl RenderPass<'_> {
     pub fn push_debug_group(&mut self, _label: &str) {}
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn bundle_target(&self) -> Option<(crate::types::DeviceKey, crate::bundle::PassContext)> { self.bundle_target }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn reset_bundle_state(&mut self) { self.with_raw_pass(|p, _| p.reset_bundle_state()); }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn report_bundle_error(&self, msg: String) { self.hub.report_validation(msg); }
 }
 
 impl Drop for RenderPass<'_> {

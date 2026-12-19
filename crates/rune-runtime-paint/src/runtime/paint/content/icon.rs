@@ -131,7 +131,11 @@ impl PaintContentIconCoreExt for RuntimeCore {
                 })
             });
         let kind = self.text.icon_kind_source(ic);
-        if kind == crate::text::IconKind::AnimatedMono && (!self.reduced_motion || !icon_playback.is_auto()) && drawn > 1e-4 {
+        if cfg!(any(feature = "animated-icons", test, feature = "test-helpers"))
+            && kind == crate::text::IconKind::AnimatedMono
+            && (!self.reduced_motion || !icon_playback.is_auto())
+            && drawn > 1e-4
+        {
             let (canvas, scale_side, at, draw_side) = if resting && exact > 1e-4 {
                 let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
                 let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0], rigid_shift[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1], rigid_shift[1])];
@@ -283,7 +287,8 @@ impl IconPaint<'_> {
         scope_id: u64,
     ) {
         let source = crate::text::IconSource::Static(icon);
-        if (!self.reduced_motion || !playback.is_auto())
+        if cfg!(any(feature = "animated-icons", test, feature = "test-helpers"))
+            && (!self.reduced_motion || !playback.is_auto())
             && self.text.icon_kind(icon) == crate::text::IconKind::AnimatedMono
             && self.animated(&source, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), 1.0, rate, playback, scope_id, fg)
         {

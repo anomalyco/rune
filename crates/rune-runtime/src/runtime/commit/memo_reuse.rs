@@ -382,9 +382,9 @@ fn reuse_flattened_slice(
                 n.set_group_fade(false);
                 n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
                 n.set_parent(if k == 0 { parent } else { n.parent().map(|p| new_start + (p - flat.start)) });
-                n.target = [0.0; 4];
-                n.local = MRect::ZERO;
-                n.clear_inset();
+                // Keep prior `target`/`local`/`inset` intact (stubs retain copies for
+                // `restore_moved_nodes`) so unchanged reused spans skip zeroing and copying them
+                // back in `place_with_reused_inner`; any newly placed slot overwrites all three.
                 n
             };
             nodes.push(n);

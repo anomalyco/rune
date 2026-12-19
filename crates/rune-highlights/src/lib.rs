@@ -39,6 +39,8 @@ mod auto;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod bridge;
 mod env;
+#[cfg(test)]
+mod highlight_into_tests;
 mod langs;
 mod rt;
 #[cfg(test)]
@@ -273,69 +275,108 @@ impl Highlighter {
         self.highlight_checked(lang, src).0
     }
 
+    /// Like [`Self::highlight`], clearing `out` and writing the token runs into it so callers can
+    /// reuse its buffer across snippets.
+    pub fn highlight_into(&mut self, lang: Lang, src: &str, out: &mut Vec<(Range<usize>, Token)>) {
+        let _ = self.highlight_checked_into(lang, src, out);
+    }
+
     /// Like [`Self::highlight`], also returning `true` when the tokens are provisional: either a
     /// temporary [`Lang::AUTO`] fallback on browser `wasm32` while `highlights.wasm` is downloading
     /// or an off-thread Web Worker job is still in flight, or an empty result after a Wasm lexer
     /// trap (so host caches never permanently pin provisional or faulted results as settled). A
     /// lexer that runs out of fuel (see `rt::fuel_budget`) returns no tokens, settled.
     pub fn highlight_checked(&mut self, lang: Lang, src: &str) -> (Vec<(Range<usize>, Token)>, bool) {
+        let mut out = Vec::new();
+        let provisional = self.highlight_checked_into(lang, src, &mut out);
+        (out, provisional)
+    }
+
+    /// Like [`Self::highlight_checked`], clearing `out` and writing the token runs into it so
+    /// callers can reuse its buffer across snippets.
+    ///
+    /// On a Wasm lexer trap or out-of-fuel fault, `out` is cleared before returning so partial
+    /// runs from the aborted call are never exposed.
+    pub fn highlight_checked_into(
+        &mut self,
+        lang: Lang,
+        src: &str,
+        out: &mut Vec<(Range<usize>, Token)>,
+    ) -> bool {
+        out.clear();
         if lang == Lang::PLAIN || lang.is_disabled() || src.is_empty() {
-            return (Vec::new(), false);
+            return false;
         }
         if lang == Lang::AUTO {
-            return (auto::highlight(src), false);
+            auto::highlight_into(src, out);
+            return false;
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             match wasm_host::request_module_status() {
-                wasm_host::ModuleStatus::Pending => return (auto::highlight(src), true),
-                wasm_host::ModuleStatus::Failed => return (auto::highlight(src), false),
+                wasm_host::ModuleStatus::Pending => {
+                    auto::highlight_into(src, out);
+                    return true;
+                }
+                wasm_host::ModuleStatus::Failed => {
+                    auto::highlight_into(src, out);
+                    return false;
+                }
                 wasm_host::ModuleStatus::Ready => {}
             }
             match bridge::try_highlight_off_thread(lang, src) {
-                bridge::WorkerHighlightOutcome::Hit(runs) => return (runs, false),
-                bridge::WorkerHighlightOutcome::Pending => return (auto::highlight(src), true),
+                bridge::WorkerHighlightOutcome::Hit(runs) => {
+                    out.extend(runs);
+                    return false;
+                }
+                bridge::WorkerHighlightOutcome::Pending => {
+                    auto::highlight_into(src, out);
+                    return true;
+                }
                 bridge::WorkerHighlightOutcome::UseMainThread => {}
             }
             // Instantiate a fresh isolated `WebAssembly.Instance` for this synchronous fallback
             // call and drop it immediately on return (`0` resident main-thread Wasm instances).
             let Some(mut wasm) = self.wasm.take().or_else(Wasm::try_new) else {
-                return (auto::highlight(src), false);
+                auto::highlight_into(src, out);
+                return false;
             };
-            let mut out = Vec::new();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let records = wasm.highlight_records(lang, src);
-                push_runs_bytes(&mut out, src, records);
+                push_runs_bytes(out, src, records);
             }));
             let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             drop(wasm);
-            return match result {
-                Ok(()) => (out, false),
+            match result {
+                Ok(()) => false,
                 // Out of fuel is settled: retrying would only spend the budget again.
-                Err(_) => (Vec::new(), !out_of_fuel),
-            };
+                Err(_) => {
+                    out.clear();
+                    !out_of_fuel
+                }
+            }
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             let wasm = self.wasm.get_or_insert_with(Wasm::new_patched);
-            let mut out = Vec::new();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let records = wasm.highlight_records(lang, src);
-                push_runs_bytes(&mut out, src, records);
+                push_runs_bytes(out, src, records);
             }));
             let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             if self.wasm.as_ref().is_some_and(|w| w.memory_bytes() > KEEP_PAGES * PAGE) {
                 self.wasm = None;
             }
             match result {
-                Ok(()) => (out, false),
+                Ok(()) => false,
                 // A trap is a bug in the lexers; the code draws plain rather than taking the app
                 // down, and marks the result provisional so host caches never pin empty highlights.
                 // A lexer that ran out of fuel (never returns on this input) is settled plain:
                 // retrying would only spend the whole budget again.
                 Err(_) => {
                     self.wasm = None;
-                    (Vec::new(), !out_of_fuel)
+                    out.clear();
+                    !out_of_fuel
                 }
             }
         }

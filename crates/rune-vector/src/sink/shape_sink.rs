@@ -146,9 +146,10 @@ impl VectorSink for ShapeSink<'_> {
             ResolvedPaint::Gradient(gradient) => {
                 let transformed_grad = gradient.transformed(world_transform.0);
                 if !transformed_grad.is_empty() {
+                    let gradient = self.out.push_gradient(transformed_grad);
                     self.out.ops.push(Op::FillAreaGradient {
                         area: transformed_area,
-                        gradient: Box::new(transformed_grad),
+                        gradient,
                     });
                 }
             }
@@ -197,10 +198,11 @@ impl VectorSink for ShapeSink<'_> {
                 ResolvedPaint::Gradient(gradient) => {
                     let transformed = gradient.transformed(world_transform.0);
                     if !transformed.is_empty() {
+                        let gradient = self.out.push_gradient(transformed);
                         self.out.ops.push(Op::RectGradient {
                             rect: world_rect,
                             radii: world_radii,
-                            gradient: Box::new(transformed),
+                            gradient,
                         });
                     }
                 }
@@ -227,7 +229,8 @@ impl VectorSink for ShapeSink<'_> {
             ResolvedPaint::Gradient(gradient) => {
                 let transformed = gradient.transformed(world_transform.0);
                 if !transformed.is_empty() {
-                    self.out.ops.push(Op::FillGradient { points, gradient: Box::new(transformed) });
+                    let gradient = self.out.push_gradient(transformed);
+                    self.out.ops.push(Op::FillGradient { points, gradient });
                 }
             }
         }

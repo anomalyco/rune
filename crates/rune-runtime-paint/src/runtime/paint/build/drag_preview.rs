@@ -538,7 +538,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let video_clock = crate::native_surface::Clock::Virtual(self.clock);
         #[cfg(not(feature = "media"))]
         let video_clock = super::finish::VideoClock;
-        let (n_nodes, now) = (self.tree.nodes.len(), self.t);
+        let (n_nodes, now, blur_allowed) = (self.tree.nodes.len(), self.t, self.host.blur_allowed());
         let (mut video_signature, mut glyph_count) = (0u64, 0usize);
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let (mut layers, mut active_cache): (Vec<(usize, usize, usize)>, Option<ActiveCache>) = (Vec::new(), None);
@@ -546,7 +546,8 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         for i in 0..n_nodes {
             let (is_root, node_id, node_parent) = (i == 0, self.tree.nodes[i].id, self.tree.nodes[i].parent());
             if !is_root { self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count); }
-            let Some(p) = self.scene.presented(node_id) else { continue };
+            let Some(mut p) = self.scene.presented(node_id) else { continue };
+            if !blur_allowed { p.blur = 0.0; }
             let mut pinh = if is_root {
                 let mut h = self.root_inh();
                 (h.dx, h.dy, h.clip_id) = (origin[0], origin[1], inh::CLIP_DEFAULT);

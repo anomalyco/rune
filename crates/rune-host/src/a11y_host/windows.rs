@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune_a11y::windows::{HWND, LRESULT};
@@ -20,7 +21,10 @@ use winit::platform::windows::{
 
 use crate::machine::Effects;
 
-use crate::a11y::{Actions, Activation, Inbox};
+use crate::a11y::{Actions, Activation, Inbox, Shared};
+/// Query-silence duration before a traversed Windows UIA adapter without an active OS screen
+/// reader (`SPI_GETSCREENREADER == FALSE`) enters [`IdleProbe::Dormant`].
+#[doc(hidden)] pub const DORMANT_QUERY_SILENCE: Duration = rune_a11y::windows::Adapter::DORMANT_QUERY_SILENCE;
 /// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a traversed
 /// UIA client left no live listeners or COM references.
 #[doc(hidden)] pub const IDLE_DEACTIVATE_GRACE: Duration = Duration::from_secs(10);
@@ -50,6 +54,10 @@ use crate::a11y::{Actions, Activation, Inbox};
     /// background timer stays armed (`deadline() == None`); future active turns re-check lazily at
     /// most once per [`IDLE_RECHECK_INTERVAL`] starting at `next_check`.
     Listening { next_check: crate::time::Instant },
+    /// Adapter entered query-silence dormancy while keeping cached COM providers valid. No
+    /// background timer stays armed (`deadline() == None`); an external COM query, `WM_GETOBJECT`,
+    /// or `WM_SETTINGCHANGE` with `SPI_GETSCREENREADER == TRUE` wakes it.
+    Dormant,
 }
 
 impl IdleProbe {
@@ -57,7 +65,7 @@ impl IdleProbe {
     #[doc(hidden)] pub fn deadline(&self) -> Option<crate::time::Instant> {
         match *self {
             Self::Armed { due } => Some(due),
-            Self::Inactive | Self::Listening { .. } => None,
+            Self::Inactive | Self::Listening { .. } | Self::Dormant => None,
         }
     }
 }
@@ -68,6 +76,9 @@ impl IdleProbe {
     Turn { now: crate::time::Instant },
     Deactivated,
     StillActive { now: crate::time::Instant },
+    RenewDormancy { now: crate::time::Instant, remaining: Duration },
+    EnteredDormant,
+    WokeFromDormant { now: crate::time::Instant },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,16 +93,22 @@ impl IdleProbe {
             *state = IdleProbe::Armed { due: now + grace };
             Effects::none()
         }
-        IdleProbeEvent::Deactivated => {
-            *state = IdleProbe::Inactive;
-            Effects::none()
-        }
+        IdleProbeEvent::Deactivated => { *state = IdleProbe::Inactive; Effects::none() }
         IdleProbeEvent::StillActive { now } => {
             *state = IdleProbe::Listening { next_check: now + IDLE_RECHECK_INTERVAL };
             Effects::none()
         }
+        IdleProbeEvent::RenewDormancy { now, remaining } => {
+            *state = IdleProbe::Armed { due: now + remaining };
+            Effects::none()
+        }
+        IdleProbeEvent::EnteredDormant => { *state = IdleProbe::Dormant; Effects::none() }
+        IdleProbeEvent::WokeFromDormant { now } => {
+            *state = IdleProbe::Armed { due: now + DORMANT_QUERY_SILENCE };
+            Effects::none()
+        }
         IdleProbeEvent::Turn { now } => match *state {
-            IdleProbe::Inactive => Effects::none(),
+            IdleProbe::Inactive | IdleProbe::Dormant => Effects::none(),
             IdleProbe::Armed { due } if now >= due => Effects::one(IdleProbeEffect::ProbeNow),
             IdleProbe::Listening { next_check } if now >= next_check => {
                 Effects::one(IdleProbeEffect::ProbeNow)
@@ -215,30 +232,23 @@ fn raise_events(events: rune_a11y::windows::QueuedEvents) {
 
 #[doc(hidden)] pub struct SharedState {
     #[doc(hidden)] pub state: RefCell<State>,
+    #[doc(hidden)] pub inbox: Arc<Shared>,
     /// A focus or activation message arrived while `state` was already borrowed; reconcile once
     /// the borrow ends.
     #[doc(hidden)] pub reconcile_pending: Cell<bool>,
+    #[doc(hidden)] pub screen_reader_recheck: Cell<bool>,
     #[doc(hidden)] pub destroyed: Cell<bool>,
 }
 
 impl SharedState {
     #[doc(hidden)] pub fn new(hwnd: isize, native: NativeFocus, activation: Activation, actions: Actions) -> Self {
         let focus = HostFocus::from_native(native);
-        let scroll_shared = std::sync::Arc::clone(&actions.0);
-        let batch_shared = std::sync::Arc::clone(&actions.0);
-        let adapter = rune_a11y::windows::Adapter::new(
-            hwnd as HWND,
-            focus.is_focused(),
-            actions,
-        )
+        let inbox = Arc::clone(&activation.0);
+        let (scroll_shared, batch_shared, wake_shared) = (Arc::clone(&actions.0), Arc::clone(&actions.0), Arc::clone(&actions.0));
+        let adapter = rune_a11y::windows::Adapter::new(hwnd as HWND, focus.is_focused(), actions)
             .with_scroll_offset_handler(move |offset| {
                 scroll_shared.push(|i| {
-                    i.push_partial_scroll_offset(
-                        offset.target_tree,
-                        offset.target_node,
-                        offset.x,
-                        offset.y,
-                    );
+                    i.push_partial_scroll_offset(offset.target_tree, offset.target_node, offset.x, offset.y);
                 });
             })
             .with_action_batch_handler(move |requests| {
@@ -247,15 +257,13 @@ impl SharedState {
                         i.push_action(request);
                     }
                 });
-            });
+            })
+            .with_reactivate_handler(move || wake_shared.push(Inbox::activate));
         Self {
-            state: RefCell::new(State {
-                adapter,
-                activation,
-                focus,
-                idle_probe: IdleProbe::Inactive,
-            }),
+            state: RefCell::new(State { adapter, activation, focus, idle_probe: IdleProbe::Inactive }),
+            inbox,
             reconcile_pending: Cell::new(false),
+            screen_reader_recheck: Cell::new(false),
             destroyed: Cell::new(false),
         }
     }
@@ -353,48 +361,108 @@ fn apply_focus_event(
     now: crate::time::Instant,
     probe: F,
     sample: &impl Fn(isize) -> NativeFocus,
-    mut raise: impl FnMut(rune_a11y::windows::QueuedEvents),
+    raise: impl FnMut(rune_a11y::windows::QueuedEvents),
 ) -> bool
 where
     F: FnOnce(&mut rune_a11y::windows::Adapter) -> Option<D>,
     D: FnOnce(),
 {
-    let deactivated = match shared.state.try_borrow_mut() {
+    try_deactivate_idle_or_dormant_with(shared, hwnd, now, probe, || true, sample, raise)
+}
+
+#[doc(hidden)] pub fn try_deactivate_idle_or_dormant_with<F, D, S>(
+    shared: &SharedState,
+    hwnd: isize,
+    now: crate::time::Instant,
+    probe: F,
+    screen_reader: S,
+    sample: &impl Fn(isize) -> NativeFocus,
+    mut raise: impl FnMut(rune_a11y::windows::QueuedEvents),
+) -> bool
+where
+    F: FnOnce(&mut rune_a11y::windows::Adapter) -> Option<D>,
+    D: FnOnce(),
+    S: FnOnce() -> bool,
+{
+    enum Outcome<D> {
+        None,
+        Disconnect(Arc<Shared>, D),
+        Sleep(Arc<Shared>),
+        Wake(Arc<Shared>),
+    }
+    let outcome = match shared.state.try_borrow_mut() {
+        Ok(mut s) if s.idle_probe == IdleProbe::Dormant => {
+            if !s.adapter.is_active() {
+                let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
+                Outcome::None
+            } else if !s.adapter.is_dormant() {
+                let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::WokeFromDormant { now });
+                Outcome::None
+            } else if shared.screen_reader_recheck.replace(false)
+                && screen_reader()
+                && s.adapter.wake_from_dormant()
+            {
+                let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::StillActive { now });
+                let inbox = s.activation.0.clone();
+                inbox.enqueue(Inbox::activate);
+                Outcome::Wake(inbox)
+            } else {
+                Outcome::None
+            }
+        }
         Ok(mut s) => {
             let mut should_probe = false;
             for IdleProbeEffect::ProbeNow in step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Turn { now }) {
                 should_probe = true;
             }
-            if !should_probe {
-                return false;
-            }
+            if !should_probe { return false; }
             if !s.adapter.is_active() {
                 let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
                 return false;
             }
-            match probe(&mut s.adapter) {
-                Some(disconnect) => {
-                    let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
-                    Some((s.activation.0.clone(), disconnect))
-                }
-                None => {
-                    let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::StillActive { now });
-                    None
+            if let Some(disconnect) = probe(&mut s.adapter) {
+                let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
+                Outcome::Disconnect(s.activation.0.clone(), disconnect)
+            } else {
+                let inbox = s.activation.0.clone();
+                let sr_active = s.adapter.has_tree_traversed() && screen_reader();
+                // Latch `dormant = true` and enqueue `Deactivate` under the inbox lock so no MTA
+                // query can observe `dormant == true` and enqueue `Activate` ahead of `Deactivate`.
+                match s.adapter.try_enter_dormant_at(now, sr_active, DORMANT_QUERY_SILENCE, |latch| {
+                    inbox.enqueue(|i| if latch() { i.deactivate(); });
+                }) {
+                    Ok(true) => {
+                        let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::EnteredDormant);
+                        Outcome::Sleep(inbox)
+                    }
+                    Ok(false) => {
+                        let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::StillActive { now });
+                        Outcome::None
+                    }
+                    Err(remaining) => {
+                        let remaining = remaining.min(IDLE_DEACTIVATE_GRACE);
+                        let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::RenewDormancy { now, remaining });
+                        Outcome::None
+                    }
                 }
             }
         }
         Err(_) => return false,
     };
-    let Some((inbox, disconnect)) = deactivated else {
-        return false;
-    };
-    // Push `Inbox::deactivate` before disconnecting UIA providers so a re-entrant `WM_GETOBJECT`
-    // arriving during `UiaDisconnectProvider` upgrades `Deactivate -> Reactivate` cleanly.
-    inbox.push(Inbox::deactivate);
-    // All `RefCell` and `Context` locks are released before calling `UiaDisconnectProvider`.
-    disconnect();
-    flush_pending_focus(shared, hwnd, sample, &mut raise);
-    true
+    match outcome {
+        Outcome::None => false,
+        Outcome::Wake(inbox) => { inbox.wake(); false }
+        Outcome::Sleep(inbox) => { inbox.wake(); true }
+        Outcome::Disconnect(inbox, disconnect) => {
+            // Push `Inbox::deactivate` before disconnecting UIA providers so a re-entrant `WM_GETOBJECT`
+            // arriving during `UiaDisconnectProvider` upgrades `Deactivate -> Reactivate` cleanly.
+            inbox.push(Inbox::deactivate);
+            // All `RefCell` and `Context` locks are released before calling `UiaDisconnectProvider`.
+            disconnect();
+            flush_pending_focus(shared, hwnd, sample, &mut raise);
+            true
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -475,13 +543,50 @@ where
         if !s.adapter.is_active() && is_iconic() {
             return None;
         }
+        let was_active = s.adapter.is_active();
         let res = s.adapter.handle_wm_getobject(wparam, lparam, &mut s.activation);
-        if res.is_some() {
+        if res.is_some()
+            && !s.adapter.is_dormant()
+            && (!was_active || !rune_a11y::windows::Adapter::in_uia_raise())
+        {
             let traversed = s.adapter.has_tree_traversed();
             let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now, traversed });
         }
         res
     })
+}
+
+#[doc(hidden)] pub fn handle_settings_change_with(
+    shared: &SharedState,
+    message: u32,
+    now: crate::time::Instant,
+    screen_reader: impl FnOnce() -> bool,
+) -> bool {
+    let mut wake_dormant = false;
+    let inbox = match shared.state.try_borrow_mut() {
+        Ok(mut s) => {
+            if message == WM_SETTINGCHANGE {
+                shared.screen_reader_recheck.set(false);
+                wake_dormant = s.adapter.is_dormant() && screen_reader() && s.adapter.wake_from_dormant();
+                if wake_dormant {
+                    let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::StillActive { now });
+                }
+            }
+            let inbox = s.activation.0.clone();
+            inbox.enqueue(|i| { i.settings = true; if wake_dormant { i.activate(); } });
+            Some(inbox)
+        }
+        Err(_) => {
+            if message == WM_SETTINGCHANGE {
+                shared.screen_reader_recheck.set(true);
+                Some(Arc::clone(&shared.inbox))
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(inbox) = inbox { inbox.wake(); }
+    wake_dormant
 }
 
 struct A11yHook(Rc<SharedState>);
@@ -510,9 +615,7 @@ impl Win32A11yHook for A11yHook {
                 }
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-                if let Ok(s) = shared.state.try_borrow() {
-                    s.activation.0.push(|i| i.settings = true);
-                }
+                let _ = handle_settings_change_with(shared, message, crate::time::now(), super::system_screen_reader_active);
             }
             WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP | WM_ACTIVATE => {
                 handle_focus_message(shared, hwnd, message, wparam, &sample_focus, &mut raise_events);
@@ -548,10 +651,10 @@ impl Adapter {
         use rune_win32::Win32::UI::Accessibility::NotifyWinEvent;
         use rune_win32::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CLIENT};
         notify_events(changes, motion, now, &self.win_events, |event| {
-            // SAFETY: plain notifications about a live window this thread owns.
-            unsafe {
-                NotifyWinEvent(event, self.hwnd as _, OBJID_CLIENT, CHILDID_SELF as i32);
-            }
+            rune_a11y::windows::Adapter::with_uia_raise_guard(|| {
+                // SAFETY: plain notifications about a live window this thread owns.
+                unsafe { NotifyWinEvent(event, self.hwnd as _, OBJID_CLIENT, CHILDID_SELF as i32); }
+            });
         });
     }
 
@@ -587,11 +690,12 @@ impl Adapter {
     }
 
     #[doc(hidden)] pub fn try_deactivate_idle(&mut self, now: crate::time::Instant) -> bool {
-        try_deactivate_idle_with(
+        try_deactivate_idle_or_dormant_with(
             &self.shared,
             self.hwnd,
             now,
             |adapter| adapter.try_deactivate_idle(IDLE_DEACTIVATE_GRACE),
+            super::system_screen_reader_active,
             &sample_focus,
             raise_events,
         )

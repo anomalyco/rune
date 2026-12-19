@@ -1,4 +1,6 @@
-use rune_runtime::native_view::{NativeViewDraw, NativeViewId, NativeViewPlacement};
+use rune_runtime::native_view::{
+    NativeViewDraw, NativeViewId, NativeViewPlacement, NativeViewRoundedClip,
+};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::compose::Compositor;
@@ -174,6 +176,7 @@ fn same_element_shader(
     view_id: NativeViewId,
     #[doc(hidden)] pub rect: [f32; 4],
     #[doc(hidden)] pub clip: Option<[f32; 4]>,
+    #[doc(hidden)] pub rounded_clip: Option<NativeViewRoundedClip>,
     #[doc(hidden)] pub radius: f32,
     #[doc(hidden)] pub continuous: bool,
     #[doc(hidden)] pub opacity: f32,
@@ -191,6 +194,7 @@ impl NativeViewStamp {
             view_id: draw.view_id,
             rect: draw.rect,
             clip: draw.clip,
+            rounded_clip: draw.rounded_clip,
             radius: draw.radius,
             continuous: draw.continuous,
             opacity: draw.opacity,
@@ -207,6 +211,7 @@ impl NativeViewStamp {
             && self.view_id == draw.view_id
             && self.rect == draw.rect
             && self.clip == draw.clip
+            && self.rounded_clip == draw.rounded_clip
             && self.radius == draw.radius
             && self.continuous == draw.continuous
             && self.opacity == draw.opacity

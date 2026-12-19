@@ -848,7 +848,8 @@ mod tests {
         );
         assert_eq!(words_of(sample, &out.info), vec!["xx", " ", "日", "本", "語", " ", "yy"]);
 
-        // When the platform ICU backend handles `日本語`, end-to-end `Analyzer::analyze` keeps it unified.
+        // When the platform ICU backend handles `日本語`, end-to-end `Analyzer::analyze` keeps it
+        // unified; default Apple `CFStringTokenizer` uses MeCab (`["日本", "語"]`).
         if crate::segmenter::dictionary_words("日本語", "ja", &mut Vec::new()) {
             analyzer.analyze(
                 sample,
@@ -858,7 +859,15 @@ mod tests {
                 &[],
                 &mut out,
             );
-            assert_eq!(words_of(sample, &out.info), vec!["xx", " ", "日本語", " ", "yy"]);
+            let actual = words_of(sample, &out.info);
+            #[cfg(all(target_vendor = "apple", not(feature = "apple-private-apis")))]
+            assert!(
+                actual == ["xx", " ", "日本語", " ", "yy"]
+                    || actual == ["xx", " ", "日本", "語", " ", "yy"],
+                "unexpected Apple CFStringTokenizer split for {sample:?}: {actual:?}"
+            );
+            #[cfg(not(all(target_vendor = "apple", not(feature = "apple-private-apis"))))]
+            assert_eq!(actual, vec!["xx", " ", "日本語", " ", "yy"]);
         }
     }
 

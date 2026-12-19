@@ -19,10 +19,11 @@ use rune_win32::Win32::System::Com::{
 };
 
 use super::super::checked_rgba_bytes_with;
+use super::super::color::NclxColor;
 use super::super::limits::too_large;
 use super::dynlib::DynLib;
 use super::{BackendError, DecodedAvif, invalid};
-use crate::ImageLimits;
+use crate::{ColorGamut, ImageLimits};
 
 /// `CLSID_WICImagingFactory2` (`wincodec.h`).
 const CLSID_WIC_IMAGING_FACTORY_2: Guid = Guid::from_values(
@@ -337,8 +338,10 @@ pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<DecodedAv
         width,
         height,
         pixels,
-        icc_applied: false,
+        color_applied: false,
         orientation_applied: false,
+        gamut: ColorGamut::Srgb,
+        cicp: NclxColor::UNSPECIFIED,
     })
 }
 

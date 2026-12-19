@@ -218,6 +218,16 @@ impl Default for PaintRec {
     same_topo: scan::SameTopoState,
     prev_plain_own: Option<u64>,
     prev_any_screen_box: bool,
+    prev_lifted_gen: Option<u64>,
+    prev_paint_epoch: Option<u32>,
+    cur_layer_order_gen: Option<u64>,
+    #[doc(hidden)] pub same_layer_order: bool,
+    lifted_stamp: Option<(u64, usize, bool)>,
+    virtual_list_nodes: Vec<u32>,
+    deferred_recs: Vec<u32>,
+    deferred_recs_all: bool,
+    deferred_recs_stamp: Option<(u64, usize)>,
+    #[doc(hidden)] pub cur_paint_index: usize,
     /// What `keep_begin` found for each node while copying is on: its own key, so `keep_open`
     /// doesn't ask again.
     own_at: Vec<u64>,
@@ -354,7 +364,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         let key = shareable.then(|| {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[self.env.scale]);
-            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.host.system_invert_colors, self.env.system_dark, self.text.emit_key_global(), self.tree.has_sticky, tree_order).hash(&mut h);
+            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.host.blur_allowed(), self.host.system_invert_colors, self.env.system_dark, self.text.emit_key_global(), self.tree.has_sticky, tree_order).hash(&mut h);
             let ring = self.default_focus_ring();
             bits(&mut h, &[ring.width, ring.offset, ring.color.r, ring.color.g, ring.color.b, ring.color.a]);
             h.finish()
@@ -365,6 +375,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         let is_snap = self.paint.is_snapshot();
         let atlas_stamp = self.keep_atlas_stamp();
         let k = self.paint.keep.or_insert();
+        k.cur_paint_index = usize::MAX;
         if !is_snap { k.direct_fill_slots.clear(); }
         let prev_stamp = k.atlas_stamp;
         let evicted_pages = k.page_track.begin(&self.text.atlas);
@@ -399,6 +410,14 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         if !k.recording {
             k.prev_plain_own = None;
+            k.prev_lifted_gen = None;
+            k.prev_paint_epoch = None;
+            k.cur_layer_order_gen = None;
+            k.same_layer_order = false;
+            k.lifted_stamp = None;
+            k.deferred_recs.clear();
+            k.deferred_recs_all = false;
+            k.deferred_recs_stamp = None;
             k.clear_same_id_topo();
             if k.track_reasons {
                 k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, false);
@@ -412,17 +431,67 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.prev.iter().all(|r| r.id != NodeId(u64::MAX - 1)),
             "paint keep: uninitialized PaintRec survived previous recorded paint"
         );
-        if has_lifted || tree_order {
-            k.recs.fill(PaintRec::default());
-            k.shift.fill(shift::ShiftRec::default());
+        let layer_order_gen = self.paint.layer_order_gen;
+        if tree_order {
+            let order = &self.paint.layer_paint_order;
+            if order.len() != n {
+                k.recs.fill(PaintRec::default());
+                k.shift.fill(shift::ShiftRec::default());
+                k.deferred_recs_stamp = None;
+            } else {
+                // Only nodes deferred behind a higher-indexed node in `layer_paint_order` can sit
+                // inside `..k.hi` before `keep_open` / copy writes them (scanned by `unmark_after`
+                // and retained capture closing). `k.shift` is never read before a node is opened.
+                let stamp = (layer_order_gen, n);
+                if k.deferred_recs_stamp != Some(stamp) {
+                    k.deferred_recs.clear();
+                    k.deferred_recs_all = false;
+                    let limit = n / 2;
+                    let mut max_seen = 0usize;
+                    for &idx in order {
+                        let j = idx as usize;
+                        if j < max_seen {
+                            if k.deferred_recs.len() >= limit {
+                                k.deferred_recs.clear();
+                                k.deferred_recs_all = true;
+                                break;
+                            }
+                            k.deferred_recs.push(idx);
+                        } else {
+                            max_seen = j;
+                        }
+                    }
+                    k.deferred_recs_stamp = Some(stamp);
+                }
+                if k.deferred_recs_all {
+                    k.recs.fill(PaintRec::default());
+                } else {
+                    for &j in &k.deferred_recs {
+                        k.recs[j as usize] = PaintRec::default();
+                    }
+                }
+            }
+        } else if k.deferred_recs_stamp.is_some() {
+            k.deferred_recs.clear();
+            k.deferred_recs_all = false;
+            k.deferred_recs_stamp = None;
         }
         let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
+        let (prev_paint_epoch, prev_layer_order_gen) = (k.prev_paint_epoch, k.cur_layer_order_gen);
         let same_topo_known = prev_gen.is_some_and(|pg| (pg == nodes_gen || k.same_topo.matches(pg, nodes_gen, n)) && k.prev.len() == n);
         let clean_spans_ok = same_topo_known && prev_gen.is_some_and(|pg| k.same_topo.clean_spans_valid(pg, nodes_gen, n, cur_epoch, text_fill_gen));
+        let non_commit_clean = same_topo_known
+            && prev_gen == Some(nodes_gen)
+            && prev_paint_epoch == Some(cur_epoch)
+            && k.same_topo.text_fill_gen_at_paint == text_fill_gen;
         let fits_stamp = (nodes_gen, cur_epoch, n);
         let preserve_fits = k.scan_flags.len() == n && (k.fits_stamp == Some(fits_stamp) || (clean_spans_ok && k.fits_stamp.is_some_and(|(fg, _, fn_)| Some(fg) == prev_gen && fn_ == n)));
-        if preserve_fits {
-            for f in &mut k.scan_flags { *f &= SCAN_FITS; }
+        let lifted_stamp = has_lifted.then_some((layer_order_gen, n, tree_order));
+        let preserve_lifted = same_topo_known && has_lifted && k.scan_flags.len() == n && k.lifted_stamp == lifted_stamp;
+        let keep_mask = (if preserve_fits { SCAN_FITS } else { 0 }) | (if preserve_lifted { SCAN_LIFTED_EXCL } else { 0 });
+        if keep_mask != 0 {
+            for f in &mut k.scan_flags { *f &= keep_mask; }
+            if !preserve_fits { k.fits_stamp = None; }
         } else {
             k.scan_flags.clear(); reserve_twin_headroom(&mut k.scan_flags, n, 64); k.scan_flags.resize(n, 0);
             k.fits_stamp = None;
@@ -433,7 +502,36 @@ impl PaintKeepCoreExt for RuntimeCore {
                 if let Some(at) = k.scan_flags.get_mut(r.0) { *at |= SCAN_RANGED; }
             }
         }
-        if has_lifted { scan::prepare_lifted(self, tree_order); }
+        if has_lifted {
+            if !preserve_lifted {
+                scan::prepare_lifted(self, tree_order);
+                self.paint.keep.or_insert().lifted_stamp = lifted_stamp;
+            }
+            #[cfg(debug_assertions)]
+            if preserve_lifted {
+                let mut expected = vec![false; n];
+                for j in 0..n {
+                    if self.tree.nodes[j].vis_flags.raise()
+                        || (tree_order && self.paint.is_lifted_anchor(j))
+                        || self.tree.nodes[j].parent().is_some_and(|p| expected[p])
+                    {
+                        expected[j] = true;
+                    }
+                }
+                for j in (0..n).rev() {
+                    if expected[j] && let Some(p) = self.tree.nodes[j].parent() {
+                        expected[p] = true;
+                    }
+                }
+                let flags = &self.paint.keep.or_init().scan_flags;
+                debug_assert!(
+                    expected.iter().enumerate().all(|(j, &e)| ((flags[j] & SCAN_LIFTED_EXCL) != 0) == e),
+                    "preserved SCAN_LIFTED_EXCL diverged from prepare_lifted"
+                );
+            }
+        } else {
+            self.paint.keep.or_insert().lifted_stamp = None;
+        }
         let k = self.paint.keep.or_insert();
         let same_topo = if same_topo_known {
             debug_assert!(k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.nodes[i].id));
@@ -450,13 +548,17 @@ impl PaintKeepCoreExt for RuntimeCore {
             if struct_same { k.old_identity_len = Some(n); } else { k.end_nodes_gen = None; }
             struct_same
         };
-        let (prev_plain_own, prev_any_screen_box) = (k.prev_plain_own, k.prev_any_screen_box);
+        let (prev_plain_own, prev_any_screen_box, prev_lifted_gen) = (k.prev_plain_own, k.prev_any_screen_box, k.prev_lifted_gen);
         scan::fill_fits(self, clean_spans_ok && preserve_fits);
         self.prepare_virtual_origins(n);
         if !self.paint.keep.or_init().on {
-            let first_plain_own = (!has_lifted).then(|| scan::compute_plain_own(self)).flatten();
+            let first_plain_own = scan::compute_plain_own(self);
             let k = self.paint.keep.or_insert();
             k.prev_plain_own = first_plain_own;
+            k.prev_lifted_gen = has_lifted.then_some(layer_order_gen);
+            k.prev_paint_epoch = Some(cur_epoch);
+            k.cur_layer_order_gen = Some(layer_order_gen);
+            k.same_layer_order = false;
             k.same_topo.text_fill_gen_at_paint = text_fill_gen;
             if k.track_reasons {
                 k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, true);
@@ -481,17 +583,60 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         k.own_at.clear(); reserve_twin_headroom(&mut k.own_at, n, 64);
         let scan_ctx = scan::prepare_scan_ctx(self);
-        let fast_clean_own = (same_topo && reuse_end && clean_spans_ok && evicted_pages == 0 && !logging() && !scan_ctx.any_per_node_dynamic && !has_ranged && !has_lifted && !prev_any_screen_box && prev_plain_own.is_some() && prev_plain_own == scan_ctx.plain_own).then_some(scan_ctx.plain_own).flatten();
-        let (mut clean_idx, mut i) = (0usize, 0usize);
+        let lifted_ok = prev_lifted_gen.is_none() || (has_lifted && prev_lifted_gen == Some(layer_order_gen));
+        let any_screen_box = prev_any_screen_box || self.paint.keep.or_init().prev_any_screen_box;
+        let fast_clean_own = (same_topo
+            && reuse_end
+            && (clean_spans_ok || (non_commit_clean && n > 0))
+            && evicted_pages == 0
+            && !logging()
+            && !scan_ctx.any_per_node_dynamic
+            && !has_ranged
+            && lifted_ok
+            && !any_screen_box
+            && prev_plain_own.is_some()
+            && prev_plain_own == scan_ctx.plain_own)
+            .then_some(scan_ctx.plain_own)
+            .flatten();
+        let (mut clean_idx, mut vs_idx, mut vl_idx, mut i) = (0usize, 0usize, 0usize, 0usize);
         while i < n {
-            if let Some(default_own) = fast_clean_own
-                && let Some(&(cs, ce)) = self.paint.keep.or_init().same_topo.clean_spans.get(clean_idx)
-                && cs as usize == i
-            {
-                clean_idx += 1;
-                scan::finish_clean_span_fast(self, &scan_ctx, cs as usize, ce as usize, default_own);
-                i = ce as usize;
-                continue;
+            if let Some(default_own) = fast_clean_own {
+                let span_end = if non_commit_clean {
+                    Some(n)
+                } else {
+                    let spans = &self.paint.keep.or_init().same_topo.clean_spans;
+                    while clean_idx < spans.len() && (spans[clean_idx].1 as usize) <= i {
+                        clean_idx += 1;
+                    }
+                    spans
+                        .get(clean_idx)
+                        .filter(|&&(cs, ce)| (cs as usize) <= i && i < (ce as usize))
+                        .map(|&(_, ce)| ce as usize)
+                };
+                if let Some(ce) = span_end {
+                    let vs = &self.tree.versioned_shape_nodes;
+                    while vs_idx < vs.len() && vs[vs_idx] < i {
+                        vs_idx += 1;
+                    }
+                    let mut chunk_end = ce;
+                    if let Some(&v) = vs.get(vs_idx) {
+                        chunk_end = chunk_end.min(v);
+                    }
+                    if non_commit_clean {
+                        let vl = &self.paint.keep.or_init().virtual_list_nodes;
+                        while vl_idx < vl.len() && (vl[vl_idx] as usize) < i {
+                            vl_idx += 1;
+                        }
+                        if let Some(&v) = vl.get(vl_idx) {
+                            chunk_end = chunk_end.min(v as usize);
+                        }
+                    }
+                    if chunk_end > i {
+                        scan::finish_clean_span_fast(self, &scan_ctx, i, chunk_end, default_own);
+                        i = chunk_end;
+                        continue;
+                    }
+                }
             }
             let parent = self.tree.nodes[i].parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);
@@ -544,7 +689,11 @@ impl PaintKeepCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         if !reuse_end { k.open.clear(); }
         k.end_nodes_gen = Some(nodes_gen);
-        k.prev_plain_own = (!has_lifted).then_some(scan_ctx.plain_own).flatten();
+        k.prev_plain_own = scan_ctx.plain_own;
+        k.prev_lifted_gen = has_lifted.then_some(layer_order_gen);
+        k.prev_paint_epoch = Some(cur_epoch);
+        k.same_layer_order = same_topo_known && prev_layer_order_gen == Some(layer_order_gen);
+        k.cur_layer_order_gen = Some(layer_order_gen);
         k.same_topo.text_fill_gen_at_paint = text_fill_gen;
         layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree.nodes, &k.prev, &k.old, &k.end, &mut k.scan_flags);
         #[cfg(any(test, feature = "test-helpers"))]

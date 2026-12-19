@@ -159,11 +159,11 @@ impl RuntimeCore {
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, system_screen_reader_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, blur_allowed_read: false, system_screen_reader_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
-            layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
+            layout: &mut self.commit.layout, spare_layout: &mut self.commit.spare_layout, node_index: &mut self.tree.node_index,
             path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
             memo_reuse: &mut self.commit.memo_reuse,
             next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
@@ -262,7 +262,7 @@ impl Measurement<'_> {
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
             shader_status_reads: Default::default(),
-            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false), system_screen_reader: self.system_screen_reader.clone(), system_screen_reader_read: std::cell::Cell::new(false),
+            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false), blur_allowed: self.blur_allowed.clone(), blur_allowed_read: std::cell::Cell::new(false), system_screen_reader: self.system_screen_reader.clone(), system_screen_reader_read: std::cell::Cell::new(false),
             clock_generation: self.clock_generation.clone(), clock_generation_read: std::cell::Cell::new(false),
             wall_now_ns: self.wall_now_ns.clone(),
             wall_wake: std::cell::Cell::new(None),
@@ -420,9 +420,7 @@ impl Measurement<'_> {
         reused.clear();
         self.memo_reuse.pending_scratch = pending;
         self.memo_reuse.reused_scratch = reused;
-        if self.committing {
-            *self.layout = taffy;
-        }
+        self.return_layout(taffy);
     }
 
     /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
@@ -525,7 +523,7 @@ impl Measurement<'_> {
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), system_screen_reader_read: Some(self.system_screen_reader_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
             clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
@@ -638,7 +636,7 @@ impl Measurement<'_> {
             let mut shader_reads = cx.shader_status_reads.into_inner();
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
-            self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status; self.system_screen_reader_read = cx.system_screen_reader_read.get() || replayed.system_screen_reader;
+            self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status; self.blur_allowed_read = cx.blur_allowed_read.get() || replayed.blur_allowed; self.system_screen_reader_read = cx.system_screen_reader_read.get() || replayed.system_screen_reader;
             self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation; self.keyboard_inset_read = cx.keyboard_inset_read.get() || replayed.keyboard_inset;
             self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -648,11 +646,7 @@ impl Measurement<'_> {
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
 
-            let mut taffy = if self.committing {
-                std::mem::replace(self.layout, LayoutEngine::with_capacity(0))
-            } else {
-                LayoutEngine::with_capacity(self.nodes.len().max(32))
-            };
+            let mut taffy = self.take_or_alloc_layout();
             taffy.begin_commit();
             let mut nodes = std::mem::take(self.spare_nodes);
             nodes.clear();
@@ -733,7 +727,7 @@ impl Measurement<'_> {
                 }
             }
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo_reuse, self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
+                memo_reuse::stage_unmounted_for_park(self.memo_reuse, self.memo, self.nodes, self.tables, &mut taffy, text, &pending, self.virtuals, self.text_epoch, self.commits);
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();
@@ -774,7 +768,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub wm_state_read: Option<bool>, #[doc(hidden)] pub window_focused_read: Option<bool>,
     #[doc(hidden)] pub primary_pointer_read: Option<bool>, #[doc(hidden)] pub edr_headroom_read: Option<bool>,
     #[doc(hidden)] pub shader_status_reads: Option<Vec<u64>>,
-    #[doc(hidden)] pub network_status_read: Option<bool>, #[doc(hidden)] pub shortcuts_inhibit_status_read: Option<bool>, #[doc(hidden)] pub system_screen_reader_read: Option<bool>,
+    #[doc(hidden)] pub network_status_read: Option<bool>, #[doc(hidden)] pub shortcuts_inhibit_status_read: Option<bool>, #[doc(hidden)] pub blur_allowed_read: Option<bool>, #[doc(hidden)] pub system_screen_reader_read: Option<bool>,
     #[doc(hidden)] pub clock_generation_read: Option<bool>, #[doc(hidden)] pub keyboard_inset_read: Option<bool>, #[doc(hidden)] pub view_wall_wake: Option<Option<i128>>,
     #[doc(hidden)] pub app_drag_read: Option<AppDragCommitRead>,
     #[doc(hidden)] pub layout_reads: layout_read::LayoutReads,

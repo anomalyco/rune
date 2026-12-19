@@ -25,13 +25,16 @@ use crate::types::{HitRegion, RetainedLayerId};
 /// Maximum number of recycled buffers retained per pool on one window's [`PresentBridge`].
 const MAX_POOLED_BUFFERS: usize = 2;
 /// Maximum total Rust heap bytes retained across all recycle pools on one [`PresentBridge`].
-/// Native desktop budgets `4 MiB` so timeline captures above `4,096` instances (`512 KiB`) recycle
-/// across scroll frames instead of reallocating every frame; `wasm32`, `ios`, and `android` keep
-/// `512 KiB`. All pooled buffers still release to `0 B` on [`PresentBridge::rest`] and `clear()`.
+/// Native desktop budgets `1.5 MiB` (`12,288` instances) so typical timeline captures (e.g.
+/// `5,000` instances / `625 KiB`) still recycle across scroll frames without keeping displaced
+/// multi-megabyte buffers parked; `wasm32`, `ios`, and `android` keep `512 KiB`. All pooled
+/// buffers still release to `0 B` on [`PresentBridge::rest`] and `clear()`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(super) const MAX_POOL_BYTES: usize = 4 << 20;
+pub(super) const MAX_POOL_BYTES: usize = 1_572_864;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(super) const MAX_POOL_BYTES: usize = 512 << 10;
+/// Consecutive commits with zero eligible or live retained layers before dropping pooled buffers.
+const EMPTY_COMMIT_CLEAR_GRACE: u8 = 2;
 /// Floor below which over-capacity reuse is permitted without allocating a smaller buffer.
 const MAX_OVERCAP_FLOOR: usize = 64;
 
@@ -347,6 +350,7 @@ impl RecyclePools {
 #[derive(Default)]
 pub(super) struct CaptureBufferPool {
     pools: RecyclePools,
+    empty_commit_streak: u8,
     pub(super) scratch_hit_regions: Vec<HitRegion>,
     pub(super) scratch_eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
     pub(super) scratch_fallbacks: Vec<FallbackEntry>,
@@ -394,9 +398,24 @@ impl CaptureBufferPool {
         fill_hit_regions(targets, &mut self.scratch_hit_regions);
     }
 
-    /// Drops every pooled buffer and scratch allocation (called on `rest()` and `shutdown()`).
+    /// Drops pooled buffers and scratch after `EMPTY_COMMIT_CLEAR_GRACE` consecutive commits with
+    /// zero eligible, live, or fallback retained layers so displaced tab buffers release promptly.
+    pub(super) fn note_commit_occupancy(&mut self, empty: bool) {
+        if empty {
+            self.empty_commit_streak = self.empty_commit_streak.saturating_add(1);
+            if self.empty_commit_streak >= EMPTY_COMMIT_CLEAR_GRACE {
+                self.clear();
+            }
+        } else {
+            self.empty_commit_streak = 0;
+        }
+    }
+
+    /// Drops every pooled buffer and scratch allocation (called on `trim_unused()`, `rest()`,
+    /// `shutdown()`, and `note_commit_occupancy()`).
     pub(super) fn clear(&mut self) {
         self.pools.clear();
+        self.empty_commit_streak = 0;
         self.scratch_hit_regions = Vec::new();
         self.scratch_eligible = Vec::new();
         self.scratch_fallbacks = Vec::new();

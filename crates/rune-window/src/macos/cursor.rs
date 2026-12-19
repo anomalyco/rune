@@ -1,8 +1,8 @@
 //! macOS `NSCursor` mapping for all [`CursorIcon`] variants plus RGBA [`CustomCursorSource`].
 //!
 //! Single authoritative AppKit cursor table shared by `rune-window` and `rune` overlays, using
-//! thread-local caching (zero `unsafe impl Send/Sync` wrappers, zero repeated HIServices PDF disk
-//! reads).
+//! thread-local caching (zero `unsafe impl Send/Sync` wrappers, and zero repeated HIServices PDF
+//! disk reads when the opt-in `apple-private-apis` feature is enabled).
 
 #![allow(unsafe_code)]
 
@@ -18,10 +18,16 @@ use rune_objc::app_kit::{
 use rune_objc::core_graphics::{
     CGError, CGWarpMouseCursorPosition, associate_mouse_and_cursor,
 };
-use rune_objc::foundation::{NSData, NSDictionary, NSNumber, NSThread};
-use rune_objc::{CGFloat, CGPoint, NSPoint, NSSize, NSString, Retained, Sel, class, msg_send, sel};
+#[cfg(feature = "apple-private-apis")]
+use rune_objc::foundation::{NSDictionary, NSNumber};
+use rune_objc::foundation::{NSData, NSThread};
+#[cfg(feature = "apple-private-apis")]
+use rune_objc::{NSString, Sel};
+use rune_objc::{CGFloat, CGPoint, NSPoint, NSSize, Retained, class, msg_send, sel};
 
-use super::objc::{class_responds_to, down_ref, retain_static_str};
+#[cfg(feature = "apple-private-apis")]
+use super::objc::down_ref;
+use super::objc::{class_responds_to, retain_static_str};
 use super::window_delegate::RuneWindowDelegate;
 use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
 use crate::dpi::Position;
@@ -99,11 +105,15 @@ pub(crate) fn invisible_cursor() -> Retained<NSCursor> {
 }
 
 /// macOS 15's public `+[NSCursor frameResizeCursorFromPosition:inDirections:]`, or `None` on
-/// older macOS releases lacking that selector.
-fn frame_resize_cursor(position: NSCursorFrameResizePosition) -> Option<Retained<NSCursor>> {
-    NSCursor::frame_resize_cursor(position, NSCursorFrameResizeDirections::All)
+/// older macOS releases lacking that selector (checked via `respondsToSelector:` in `rune-objc`).
+fn frame_resize_cursor(
+    position: NSCursorFrameResizePosition,
+    directions: NSCursorFrameResizeDirections,
+) -> Option<Retained<NSCursor>> {
+    NSCursor::frame_resize_cursor(position, directions)
 }
 
+#[cfg(feature = "apple-private-apis")]
 fn try_cursor_from_selector(selector: Sel) -> Retained<NSCursor> {
     let cls = class!(NSCursor);
     if class_responds_to(cls, selector) {
@@ -119,6 +129,7 @@ fn try_cursor_from_selector(selector: Sel) -> Retained<NSCursor> {
     default_cursor()
 }
 
+#[cfg(feature = "apple-private-apis")]
 fn load_hiservices_cursor(name: &str) -> Retained<NSCursor> {
     const ROOT: &str = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/\
                         Frameworks/HIServices.framework/Versions/A/Resources/cursors";
@@ -153,6 +164,7 @@ fn load_hiservices_cursor(name: &str) -> Retained<NSCursor> {
     NSCursor::with_image_hot_spot(&image, NSPoint::new(x, y))
 }
 
+#[cfg(feature = "apple-private-apis")]
 fn cached_hiservices_move() -> Retained<NSCursor> {
     thread_local! {
         static MOVE: OnceCell<Retained<NSCursor>> = const { OnceCell::new() };
@@ -160,6 +172,7 @@ fn cached_hiservices_move() -> Retained<NSCursor> {
     MOVE.with(|cell| cell.get_or_init(|| load_hiservices_cursor("move")).clone())
 }
 
+#[cfg(feature = "apple-private-apis")]
 fn cached_hiservices_cell() -> Retained<NSCursor> {
     thread_local! {
         static CELL: OnceCell<Retained<NSCursor>> = const { OnceCell::new() };
@@ -168,6 +181,7 @@ fn cached_hiservices_cell() -> Retained<NSCursor> {
 }
 
 pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
+    use NSCursorFrameResizeDirections as Dir;
     use NSCursorFrameResizePosition as Pos;
     assert!(NSThread::is_main_thread(), "cursor_from_icon must be called on the main thread");
     let cls = class!(NSCursor);
@@ -195,32 +209,75 @@ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
             NSCursor::row_resize_cursor().unwrap_or_else(NSCursor::resize_up_down_cursor)
         }
         CursorIcon::RowResize => NSCursor::resize_up_down_cursor(),
-        CursorIcon::EwResize => {
-            frame_resize_cursor(Pos::Left).unwrap_or_else(NSCursor::resize_left_right_cursor)
-        }
+        CursorIcon::EwResize => frame_resize_cursor(Pos::Left, Dir::All)
+            .unwrap_or_else(NSCursor::resize_left_right_cursor),
         CursorIcon::NsResize => {
-            frame_resize_cursor(Pos::Top).unwrap_or_else(NSCursor::resize_up_down_cursor)
+            frame_resize_cursor(Pos::Top, Dir::All).unwrap_or_else(NSCursor::resize_up_down_cursor)
         }
-        CursorIcon::NwseResize => frame_resize_cursor(Pos::TopLeft).unwrap_or_else(|| {
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::NwseResize => frame_resize_cursor(Pos::TopLeft, Dir::All).unwrap_or_else(|| {
             try_cursor_from_selector(sel!(_windowResizeNorthWestSouthEastCursor))
         }),
-        CursorIcon::NeswResize => frame_resize_cursor(Pos::TopRight).unwrap_or_else(|| {
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::NwseResize => {
+            frame_resize_cursor(Pos::TopLeft, Dir::All).unwrap_or_else(NSCursor::crosshair_cursor)
+        }
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::NeswResize => frame_resize_cursor(Pos::TopRight, Dir::All).unwrap_or_else(|| {
             try_cursor_from_selector(sel!(_windowResizeNorthEastSouthWestCursor))
         }),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::NeswResize => {
+            frame_resize_cursor(Pos::TopRight, Dir::All).unwrap_or_else(NSCursor::crosshair_cursor)
+        }
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::NeResize => try_cursor_from_selector(sel!(_windowResizeNorthEastCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::NeResize => frame_resize_cursor(Pos::TopRight, Dir::Outward)
+            .unwrap_or_else(NSCursor::crosshair_cursor),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::NwResize => try_cursor_from_selector(sel!(_windowResizeNorthWestCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::NwResize => frame_resize_cursor(Pos::TopLeft, Dir::Outward)
+            .unwrap_or_else(NSCursor::crosshair_cursor),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::SeResize => try_cursor_from_selector(sel!(_windowResizeSouthEastCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::SeResize => frame_resize_cursor(Pos::BottomRight, Dir::Outward)
+            .unwrap_or_else(NSCursor::crosshair_cursor),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::SwResize => try_cursor_from_selector(sel!(_windowResizeSouthWestCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::SwResize => frame_resize_cursor(Pos::BottomLeft, Dir::Outward)
+            .unwrap_or_else(NSCursor::crosshair_cursor),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::Help => try_cursor_from_selector(sel!(_helpCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::Help => default_cursor(),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::ZoomIn => NSCursor::zoom_in_cursor()
             .unwrap_or_else(|| try_cursor_from_selector(sel!(_zoomInCursor))),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::ZoomIn => NSCursor::zoom_in_cursor().unwrap_or_else(default_cursor),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::ZoomOut => NSCursor::zoom_out_cursor()
             .unwrap_or_else(|| try_cursor_from_selector(sel!(_zoomOutCursor))),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::ZoomOut => NSCursor::zoom_out_cursor().unwrap_or_else(default_cursor),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::Wait | CursorIcon::Progress => {
             try_cursor_from_selector(sel!(busyButClickableCursor))
         }
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::Wait | CursorIcon::Progress => default_cursor(),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::Move | CursorIcon::AllScroll => cached_hiservices_move(),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::Move | CursorIcon::AllScroll => NSCursor::open_hand_cursor(),
+        #[cfg(feature = "apple-private-apis")]
         CursorIcon::Cell => cached_hiservices_cell(),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::Cell => NSCursor::crosshair_cursor(),
     }
 }
 

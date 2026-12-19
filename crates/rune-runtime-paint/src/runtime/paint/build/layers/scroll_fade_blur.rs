@@ -189,7 +189,7 @@ impl PaintBuildLayersScrollFadeBlurCoreExt for RuntimeCore {
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> [f32; 4] {
         let next_clip = if skip_clip { *clip } else { axes.intersect(*clip, rs) };
-        let (mut own, mut origin, blur_spec) = if allow_sfb {
+        let (mut own, mut origin, blur_spec) = if allow_sfb && self.host.blur_allowed() {
             self.scroll_edge_fade_with_blur(i, f, rs, k, bottom)
         } else {
             let (own, origin) = self.scroll_edge_fade(i, f, rs, k, bottom);

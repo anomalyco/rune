@@ -137,3 +137,55 @@ fn merging_keyed_wakes_keeps_last_op_per_key() {
         ],
     );
 }
+
+#[test]
+fn order_drag_ends_empty_ended_updates_open_and_reuses_vec_buffer() {
+    use super::{Action, ActionQueue, order_drag_ends};
+    use crate::DragOutcome;
+
+    let mut q = ActionQueue::default();
+    q.push(Action::DragStart("a".into()));
+    q.push(Action::DragStart("b".into()));
+    q.push(Action::DragEnd("a".into(), DragOutcome::Cancelled));
+    let ptr = q.items_ptr();
+    let mut open = 0;
+    let out = order_drag_ends(q, Vec::new(), &mut open);
+    assert_eq!(open, 1);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out.items_ptr(), ptr, "empty ended must return queue without reallocating");
+
+    let mut q2 = ActionQueue::default();
+    q2.push(Action::DragEnd("b".into(), DragOutcome::Copied));
+    q2.push(Action::DragEnd("c".into(), DragOutcome::Cancelled));
+    let ptr2 = q2.items_ptr();
+    let out2 = order_drag_ends(q2, Vec::new(), &mut open);
+    assert_eq!(open, 0, "open count must saturate at zero");
+    assert_eq!(out2.len(), 2);
+    assert_eq!(out2.items_ptr(), ptr2);
+}
+
+#[test]
+fn action_queue_recycle_preserves_capacity_and_caps_at_64() {
+    use super::Action;
+    use crate::{Cx, El, Env, Runtime, el};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { el().size(40.0, 40.0) }
+    let mut rt = Runtime::new((), view, (40.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.core_mut().frame.queue.push(Action::Blur);
+    let cap0 = rt.core().frame.queue.capacity();
+    assert!(cap0 > 0);
+    rt.frame(0.0);
+    assert!(rt.core().frame.queue.is_empty());
+    let cap1 = rt.core().frame.queue.capacity();
+    assert!(cap1 >= cap0, "draining must retain queue capacity");
+
+    for _ in 0..100 {
+        rt.core_mut().frame.queue.push(Action::Blur);
+    }
+    assert!(rt.core().frame.queue.capacity() >= 100);
+    rt.frame(0.0);
+    assert!(rt.core().frame.queue.is_empty());
+    assert!(rt.core().frame.queue.capacity() <= 64, "recycled queue capacity must cap at 64");
+}

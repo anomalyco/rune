@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::app::{AppSpec, CloseResponse, OnWindow, RuntimeConfig, Shared, WindowRequests, runtime_for_configured};
 use crate::el::Tx;
-use crate::runtime::{AppDriver, Runtime, RuntimeCore};
+use crate::runtime::shared_state::SplitRuntime;
+use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::WindowHandle;
 use crate::windows::{WindowPlacement, WindowSpec};
 use crate::{ColorScheme, Env, ResizeAnchor, Waker};
@@ -50,6 +51,7 @@ impl PendingInCanvasWindow {
             .or(app.spec.min_size)
             .unwrap_or(DEFAULT_MIN_CONTENT);
         let max_content = options.max_size;
+        app.window_options.set_blur_policy_override(options.blur_policy_override());
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
         let metrics = FrameMetrics {
             titled: !options.borderless,
@@ -193,7 +195,7 @@ struct TypedInCanvasWindow<S: 'static> {
     rest: crate::window::Rest,
     rest_after: std::time::Duration,
     pending: Option<PendingState<S>>,
-    rt: Option<Box<Runtime<S>>>,
+    rt: Option<SplitRuntime<S>>,
     wake: Option<Waker>,
     outer: [f32; 4],
     visible: bool,
@@ -351,7 +353,7 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
             core.set_renderer_kind(crate::RendererKind::Cpu);
         }
-        self.rt = Some(rt);
+        self.rt = Some(SplitRuntime::from_boxed_runtime(rt));
         self.sync_handle_placement(canvas, env.scale);
         if let Some(on_created) = self.on_created.take() {
             on_created(self.handle.clone());
@@ -359,8 +361,8 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
     }
 
     fn is_started(&self) -> bool { self.rt.is_some() }
-    fn rt(&self) -> Option<&RuntimeCore> { self.rt.as_deref().map(Runtime::core) }
-    fn rt_mut(&mut self) -> Option<&mut RuntimeCore> { self.rt.as_deref_mut().map(Runtime::core_mut) }
+    fn rt(&self) -> Option<&RuntimeCore> { self.rt.as_ref().map(SplitRuntime::core) }
+    fn rt_mut(&mut self) -> Option<&mut RuntimeCore> { self.rt.as_mut().map(SplitRuntime::core_mut) }
 
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         if let Some(rt) = &mut self.rt {

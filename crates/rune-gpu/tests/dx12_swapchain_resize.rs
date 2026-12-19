@@ -12,16 +12,17 @@ use core::num::NonZeroIsize;
 use std::ptr;
 
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
-use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::{HWND, RECT};
 
 use rune_gpu::dx12::exports::{
     Adapter, CurrentSurfaceTexture, Device, Instance, Queue, RenderPassColorAttachment,
     RenderPassDescriptor, Surface,
 };
 use rune_gpu::types::{
-    Color, CommandEncoderDescriptor, CompositeAlphaMode, DeviceDescriptor,
-    Dx12UseFrameLatencyWaitableObject, ErrorFilter, InstanceDescriptor, InstanceFlags, LoadOp,
-    Operations, RequestAdapterOptions, StoreOp, SurfaceTargetUnsafe, TextureViewDescriptor,
+    BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, CompositeAlphaMode,
+    DeviceDescriptor, Dx12UseFrameLatencyWaitableObject, ErrorFilter, InstanceDescriptor,
+    InstanceFlags, LoadOp, Operations, RequestAdapterOptions, StoreOp, SubmissionIndex,
+    SurfaceTargetUnsafe, TextureTransition, TextureUses, TextureViewDescriptor,
 };
 
 const WS_POPUP: u32 = 0x8000_0000;
@@ -285,4 +286,94 @@ fn dx12_warp_reconfigure_create_fresh_after_present_drains_old_backbuffers() {
         "unexpected internal error during CreateFresh reconfigure",
     );
     assert!(!device.is_lost(), "device must stay live across CreateFresh reconfigure");
+}
+
+#[test]
+fn dx12_warp_present_skips_second_submit_when_pretransitioned_and_falls_back_otherwise() {
+    let Some((instance, adapter, device, queue)) = open_warp_dont_wait() else {
+        return;
+    };
+    let Some(window) = HiddenWindow::new(128, 128) else {
+        return;
+    };
+    let surface = create_surface(&instance, &window);
+    let mut config = surface
+        .get_default_config(&adapter, 128, 128)
+        .expect("default DX12 surface config");
+    config.alpha_mode = CompositeAlphaMode::Opaque;
+
+    let val_scope = device.push_error_scope(ErrorFilter::Validation);
+    let int_scope = device.push_error_scope(ErrorFilter::Internal);
+    let err_before = device.error_gen();
+    surface.configure(&device, &config);
+
+    let acquire = || match surface.get_current_texture() {
+        CurrentSurfaceTexture::Success(f) | CurrentSurfaceTexture::Suboptimal(f) => f,
+        other => panic!("unexpected get_current_texture outcome: {other:?}"),
+    };
+    let draw = |frame: &rune_gpu::dx12::exports::SurfaceTexture, pretransition: bool| {
+        let view = frame.texture.create_view(&TextureViewDescriptor::default());
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("dx12_present_fold"),
+        });
+        {
+            let _pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("dx12_present_fold_pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations { load: LoadOp::Clear(Color::BLUE), store: StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+        }
+        if pretransition {
+            enc.transition_resources(
+                core::iter::empty(),
+                core::iter::once(TextureTransition {
+                    texture: &frame.texture,
+                    selector: None,
+                    state: TextureUses::PRESENT,
+                }),
+            );
+        }
+        queue.submit([enc.finish()])
+    };
+
+    // 1. Pre-transitioned full present: skips the fallback submit.
+    let f1 = acquire();
+    assert_eq!(draw(&f1, true), SubmissionIndex::new(1));
+    f1.present();
+    assert_eq!(queue.submit([]), SubmissionIndex::new(2));
+
+    // 2. Untransitioned present: emits the fallback `dx12_present` submit (serial 4).
+    let f2 = acquire();
+    assert_eq!(draw(&f2, false), SubmissionIndex::new(3));
+    f2.present();
+    assert_eq!(queue.submit([]), SubmissionIndex::new(5));
+
+    // 3. Pre-transitioned present with a pending staged write: flushes via fallback (serial 7).
+    let dst = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 64,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let f3 = acquire();
+    assert_eq!(draw(&f3, true), SubmissionIndex::new(6));
+    queue.write_buffer(&dst, 0, &[1, 2, 3, 4]);
+    f3.present();
+    assert_eq!(queue.submit([]), SubmissionIndex::new(8));
+
+    // 4. Untouched already-PRESENT frame with dirty rects (after initial full present): no submit.
+    let f4 = acquire();
+    surface.set_present_rects(&[RECT { left: 0, top: 0, right: 16, bottom: 16 }]);
+    f4.present();
+    assert_eq!(queue.submit([]), SubmissionIndex::new(9));
+
+    drop((dst, surface, window));
+    assert_eq!(rune_core::task::block_on(int_scope.pop()).map(|e| e.to_string()), None);
+    assert_eq!(rune_core::task::block_on(val_scope.pop()).map(|e| e.to_string()), None);
+    assert_eq!(device.error_gen(), err_before);
 }

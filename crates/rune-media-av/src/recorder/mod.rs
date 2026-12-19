@@ -13,17 +13,26 @@
 //!   (`audio/webm;codecs=opus` -> `audio/webm` -> `audio/mp4` fallback) with `AnalyserNode`
 //!   metering, returning a `blob:` URL in [`Recording::path`].
 //!
-//! Headless runs (no window event loop yet, as with `Player`) never open a device: recorders
-//! hear a [`FakeMicrophone`], elapsed time follows the virtual clock of the runtime stepping
-//! on the thread that started them, levels come from the fake samples in 10 ms blocks (so they
-//! don't depend on the frame rate), and `stop` writes a real WAV.
+//! Native headless runs (no window event loop yet, as with `Player`) default to
+//! [`FakeMicrophone`] instead of opening a device unless [`RecorderConfig::require_device`] (or
+//! [`Recorder::require_device`]) is `true`: elapsed time follows the virtual clock of the runtime
+//! stepping on the thread that started them, levels come from the fake samples in 10 ms blocks (so
+//! they don't depend on the frame rate), and `stop` writes a WAV file (or returns WAV bytes for
+//! [`Recorder::to_memory`]). On web (`wasm32`), recorders always use the browser backend unless an
+//! explicit [`Recorder::fake`] is set.
 
 mod container;
 mod control;
+mod error;
 mod fake;
 mod format;
 mod meter;
-#[cfg(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test))]
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
+    test
+))]
 mod pcm;
 mod shared;
 
@@ -63,6 +72,7 @@ mod unsupported;
 )))]
 use unsupported as backend;
 
+pub use error::RecorderError;
 pub use fake::FakeMicrophone;
 pub use format::{
     DEFAULT_RECORD_CHANNELS, DEFAULT_RECORD_SAMPLE_RATE, MAX_RECORD_CHANNELS,
@@ -125,9 +135,15 @@ pub struct Recording {
     /// The file, ready for [`Player::audio`](crate::Player::audio). Its extension follows
     /// the format, and a [fake microphone](Recorder::fake) always writes `.wav`, so read the
     /// type from this path rather than from the one given to [`Recorder::to_file`].
+    ///
+    /// Empty (`PathBuf::new()`) for recordings created with [`Recorder::to_memory`] or
+    /// [`Recorder::to_memory_with_config`]; read [`bytes`](Self::bytes) instead.
     pub path: PathBuf,
     /// Seconds of audio, pauses excluded.
     pub duration: f64,
+    /// Encoded container bytes when created with [`Recorder::to_memory`] or
+    /// [`Recorder::to_memory_with_config`]; `None` for file-backed recordings.
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// Records the microphone to a file. Clones share one recorder; dropping the last clone while
@@ -179,11 +195,29 @@ pub(crate) struct Options {
     pub sample_rate: u32,
     pub channels: u16,
     pub device_id: Option<String>,
+    pub require_device: bool,
+    pub private_file: bool,
+    pub max_duration: Option<Duration>,
     fake: Option<FakeMicrophone>,
 }
 
+impl Options {
+    fn from_config(config: RecorderConfig) -> Self {
+        Self {
+            format: config.format,
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+            device_id: config.device_id,
+            require_device: config.require_device,
+            private_file: config.private_file,
+            max_duration: config.max_duration,
+            fake: None,
+        }
+    }
+}
+
 pub(crate) struct Shared {
-    path: PathBuf,
+    path: Option<PathBuf>,
     opts: Mutex<Options>,
     ctl: Mutex<Control>,
     /// In-flight asynchronous stop session and completion callbacks (used on web).
@@ -277,32 +311,31 @@ impl Recorder {
     }
     fn to_file_inner(path: PathBuf) -> Self {
         let format = RecordFormat::from_path(&path);
-        Self::from_options(
-            path,
-            Options {
-                format,
-                sample_rate: DEFAULT_RECORD_SAMPLE_RATE,
-                channels: DEFAULT_RECORD_CHANNELS,
-                device_id: None,
-                fake: None,
-            },
-        )
+        Self::from_options(Some(path), Options::from_config(RecorderConfig::new(format)))
+    }
+    /// A recorder that captures encoded audio entirely in memory without creating or touching any
+    /// file on disk. Defaults to 16-bit PCM WAV at 44.1 kHz mono. When stopped, encoded bytes are
+    /// returned in [`Recording::bytes`] with an empty [`Recording::path`].
+    ///
+    /// Supports WAV on macOS, Windows, Linux, and [`FakeMicrophone`], and Opus/WebM on Windows
+    /// and Linux. File-URL-only formats (such as AAC) and web `MediaRecorder` fail cleanly with
+    /// [`RecorderError::Unsupported`].
+    #[inline]
+    pub fn to_memory() -> Self {
+        Self::from_options(None, Options::from_config(RecorderConfig::new(RecordFormat::Wav)))
     }
     /// Creates a recorder writing `path` with a validated [`RecorderConfig`].
     pub fn with_config(path: impl Into<PathBuf>, config: RecorderConfig) -> Result<Self, String> {
         config.validate()?;
-        Ok(Self::from_options(
-            path.into(),
-            Options {
-                format: config.format,
-                sample_rate: config.sample_rate,
-                channels: config.channels,
-                device_id: config.device_id,
-                fake: None,
-            },
-        ))
+        Ok(Self::from_options(Some(path.into()), Options::from_config(config)))
     }
-    fn from_options(path: PathBuf, opts: Options) -> Self {
+    /// Creates an in-memory recorder with a validated [`RecorderConfig`], without creating or
+    /// touching any file on disk. Encoded bytes are returned in [`Recording::bytes`].
+    pub fn to_memory_with_config(config: RecorderConfig) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self::from_options(None, Options::from_config(config)))
+    }
+    fn from_options(path: Option<PathBuf>, opts: Options) -> Self {
         HEADLESS_HOOKS.get_or_init(|| (follow_headless, reset_headless));
         Self {
             shared: Arc::new(Shared {
@@ -325,6 +358,9 @@ impl Recorder {
             sample_rate: opts.sample_rate,
             channels: opts.channels,
             device_id: opts.device_id.clone(),
+            require_device: opts.require_device,
+            private_file: opts.private_file,
+            max_duration: opts.max_duration,
         }
     }
     /// The format for the next start, overriding the extension's. The file's extension
@@ -354,6 +390,31 @@ impl Recorder {
     pub fn selected_device_id(&self) -> Option<String> {
         lock(&self.shared.opts).device_id.clone()
     }
+    /// For the next start, when `require` is `true`, forbids the implicit headless
+    /// [`FakeMicrophone`] fallback when no window loop is running and opens a real input device
+    /// (failing with a typed [`RecorderError`] if unavailable). An explicit [`fake`](Self::fake)
+    /// on this recorder still overrides this.
+    pub fn require_device(self, require: bool) -> Self {
+        lock(&self.shared.opts).require_device = require;
+        self
+    }
+    /// For the next start, when `private` is `true`, stages output files in a unique
+    /// `create_new` sibling file (`0o600` on Unix) and atomically renames into place on finalize
+    /// so existing files are never truncated in place and symlinks are never followed. Fails with
+    /// [`RecorderError::Unsupported`] for macOS [`RecordFormat::Aac`] (use [`RecordFormat::Wav`]).
+    /// See [`RecorderConfig::private_file`] for platform details.
+    pub fn private_file(self, private: bool) -> Self {
+        lock(&self.shared.opts).private_file = private;
+        self
+    }
+    /// For the next start, caps recording length (pauses excluded) to `duration`, auto-stopping
+    /// cleanly into [`RecorderState::Stopped`] at the exact sample boundary on PCM-backed and
+    /// [`FakeMicrophone`] paths. Fails with [`RecorderError::Unsupported`] for macOS
+    /// [`RecordFormat::Aac`] and web (`wasm32`) `MediaRecorder`.
+    pub fn max_duration(self, duration: Duration) -> Self {
+        lock(&self.shared.opts).max_duration = Some(duration);
+        self
+    }
     /// Record from `mic` instead of a device, even in a window (where its level and elapsed
     /// time update when read). A fake microphone always writes 16-bit mono WAV at its input's
     /// rate: for an AAC recorder at `note.m4a` it writes `note.wav`, and [`Recording::path`]
@@ -366,7 +427,10 @@ impl Recorder {
     /// The file a device recording writes: the path given to [`to_file`](Self::to_file),
     /// with the format's extension. A fake microphone writes the `.wav` beside it.
     pub fn path(&self) -> PathBuf {
-        lock(&self.shared.opts).format.with_extension(&self.shared.path)
+        match self.shared.path.as_deref() {
+            Some(path) => lock(&self.shared.opts).format.with_extension(path),
+            None => PathBuf::new(),
+        }
     }
 
     /// Microphone access now. Headless: the installed [`FakeMicrophone`]'s (default
@@ -389,7 +453,7 @@ impl Recorder {
         let shared = &self.shared;
         let fake = shared.fake_mic().is_some();
         let format = if fake { RecordFormat::Wav } else { lock(&shared.opts).format };
-        let path = format.with_extension(&shared.path);
+        let path = shared.path.as_deref().map(|p| format.with_extension(p));
         shared.apply(Event::Start { path, virtual_clock: fake && !devices() });
         shared.settle();
     }
@@ -449,6 +513,18 @@ impl Recorder {
     pub fn state(&self) -> RecorderState {
         self.shared.lock_following().status()
     }
+    /// The typed error for the current [`RecorderState::Failed`] or [`RecorderState::Interrupted`]
+    /// state, or `None` otherwise. Cleared on the next [`start`](Self::start), or when an
+    /// interrupted recording is cancelled or stopped.
+    ///
+    /// Returns an owned, cloned [`RecorderError`] (matching [`state`](Self::state) and
+    /// [`recording`](Self::recording)) because the underlying recorder state is shared across
+    /// clones and backend threads behind an internal `Mutex`, so a reference cannot borrow across
+    /// the `MutexGuard` without exposing the lock.
+    #[must_use]
+    pub fn error(&self) -> Option<RecorderError> {
+        self.shared.lock_following().error()
+    }
     /// Whether audio is being captured now (`Recording`, not paused).
     pub fn is_recording(&self) -> bool {
         self.shared.lock_following().status() == RecorderState::Recording
@@ -489,6 +565,8 @@ fn unpack(bits: u64) -> Level {
     Level::new(f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32))
 }
 
+#[cfg(test)]
+mod controls_tests;
 #[cfg(test)]
 mod format_tests;
 #[cfg(test)]

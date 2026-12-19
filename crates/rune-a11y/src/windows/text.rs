@@ -229,8 +229,7 @@ impl PlatformRange {
             let end = text.clamp(end).max(start);
             let (target_node, target_tree) = node.locate();
             let data = data(node, start, end);
-            drop(tree);
-            context.do_action(ActionRequest { action, target_tree, target_node, data });
+            context.submit_action(tree, ActionRequest { action, target_tree, target_node, data });
             Ok(())
         })
     }
@@ -300,8 +299,7 @@ impl PlatformRange {
             let range = self.upgrade_for_read(&tree)?;
             if range.node().is_disabled() { return Err(element_not_enabled()); }
             let request = f(range, &tree);
-            drop(tree);
-            context.do_action(request);
+            context.submit_action(tree, request);
             Ok(())
         })
     }
@@ -635,7 +633,12 @@ unsafe fn range_void(this: *mut c_void, f: impl FnOnce(&PlatformRange) -> ComRes
 
 unsafe extern "system" fn range_clone(this: *mut c_void, ret_val: *mut *mut c_void) -> HResult {
     // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
-    unsafe { range_out(this, ret_val, ptr::null_mut(), |me| Ok(me.clone().into_com().into_raw())) }
+    unsafe {
+        range_out(this, ret_val, ptr::null_mut(), |me| {
+            me.upgrade_context().ok();
+            Ok(me.clone().into_com().into_raw())
+        })
+    }
 }
 
 unsafe extern "system" fn range_compare(this: *mut c_void, other: *mut c_void, ret_val: *mut BOOL) -> HResult {

@@ -279,9 +279,10 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
                 write_svg_rect(&mut body, rc.rect, rc.radii, SvgPaint::Color(rc.color));
             }
             Op::FillGradient { points: pts, gradient: g } => {
+                let g = shape.gradient(*g);
                 flush(&mut body, &mut fill, &mut fill_buf);
                 if pts.len() >= 3 && !g.is_empty() {
-                    let paint = add_grad(g.as_ref(), pts_bounds(pts));
+                    let paint = add_grad(g, pts_bounds(pts));
                     path_buf.clear();
                     push_contour(&mut path_buf, pts);
                     push_path(&mut body, paint, &path_buf, false, true);
@@ -289,8 +290,8 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
             }
             Op::FillCompoundGradient { .. } | Op::FillAreaGradient { .. } => {
                 let (contours, rule, g) = match op {
-                    Op::FillCompoundGradient { contours, rule, gradient } => (contours.as_slice(), *rule, gradient.as_ref()),
-                    Op::FillAreaGradient { area, gradient } => (area.contours(), area.rule(), gradient.as_ref()),
+                    Op::FillCompoundGradient { contours, rule, gradient } => (contours.as_slice(), *rule, shape.gradient(*gradient)),
+                    Op::FillAreaGradient { area, gradient } => (area.contours(), area.rule(), shape.gradient(*gradient)),
                     _ => unreachable!(),
                 };
                 flush(&mut body, &mut fill, &mut fill_buf);
@@ -307,9 +308,10 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
                 }
             }
             Op::RectGradient { rect: [rx, ry, rw, rh], radii, gradient: g } => {
+                let g = shape.gradient(*g);
                 flush(&mut body, &mut fill, &mut fill_buf);
                 if !g.is_empty() {
-                    let paint = add_grad(g.as_ref(), [*rx, *ry, *rx + *rw, *ry + *rh]);
+                    let paint = add_grad(g, [*rx, *ry, *rx + *rw, *ry + *rh]);
                     write_svg_rect(&mut body, [*rx, *ry, *rw, *rh], *radii, paint);
                 }
             }

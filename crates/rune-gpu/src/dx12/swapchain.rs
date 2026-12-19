@@ -717,30 +717,67 @@ impl Drop for Dx12SurfaceTexture {
     }
 }
 
+/// Failure returned by [`Dx12SurfaceTexture::try_present_if_ready`].
+pub(crate) enum TryPresentError {
+    /// Device is flagged removed, staged `UploadRing` copies remain pending, or the backbuffer
+    /// is not yet in `D3D12_RESOURCE_STATE_PRESENT`; the frame-latency permit and dirty rects
+    /// remain untouched so the caller can submit the fallback transition and call `present`.
+    NeedsTransition(Dx12SurfaceTexture),
+    Surface(SurfaceError),
+}
+
 impl Dx12SurfaceTexture {
     /// Presents this frame via `IDXGISwapChain1::Present1`, clamping staged dirty rects to the
     /// current swapchain extent and passing `DXGI_PRESENT_ALLOW_TEARING` when `Immediate` + tearing.
-    pub fn present(mut self) -> Result<(), SurfaceError> {
+    pub fn present(self) -> Result<(), SurfaceError> {
+        match self.present_inner(false) {
+            Ok(()) => Ok(()),
+            Err(TryPresentError::Surface(err)) => Err(err),
+            Err(TryPresentError::NeedsTransition(_)) => {
+                unreachable!("present_inner(false) never requests fallback")
+            }
+        }
+    }
+
+    /// Atomically verifies under `submit_lock` that the device is live, no staged uploads are
+    /// pending, and the backbuffer is already in `D3D12_RESOURCE_STATE_PRESENT`, then calls
+    /// `Present1` without a second queue submission.
+    pub(crate) fn try_present_if_ready(self) -> Result<(), TryPresentError> {
+        self.present_inner(true)
+    }
+
+    fn present_inner(mut self, allow_fallback: bool) -> Result<(), TryPresentError> {
         // Lock order: `submit_lock` -> `surface.inner` -> `subresource_states`.
         // Never hold `submit_lock` across `WaitForSingleObject` or callback/command-buffer drops.
         let submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if allow_fallback
+            && (self.sync.removed.load(Ordering::Acquire) || self.sync.upload_ring.has_staged())
+        {
+            drop(submit_guard);
+            return Err(TryPresentError::NeedsTransition(self));
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
         let sc = match &mut inner.state {
             SwapchainState::Configured(sc) if sc.generation == self.generation => sc,
             SwapchainState::Configured(_) | SwapchainState::Unconfigured => {
-                return Err(SurfaceError::Outdated);
+                return Err(TryPresentError::Surface(SurfaceError::Outdated));
             }
-            SwapchainState::Lost => return Err(SurfaceError::Lost),
+            SwapchainState::Lost => return Err(TryPresentError::Surface(SurfaceError::Lost)),
         };
         let state = self.texture.committed_subresource_state(0);
         if state != D3D12_RESOURCE_STATE_PRESENT {
-            return Err(SurfaceError::Other(format!(
+            if allow_fallback {
+                drop(guard);
+                drop(submit_guard);
+                return Err(TryPresentError::NeedsTransition(self));
+            }
+            return Err(TryPresentError::Surface(SurfaceError::Other(format!(
                 "cannot present DX12 backbuffer in state {state:?}; expected D3D12_RESOURCE_STATE_PRESENT"
-            )));
+            ))));
         }
-        let raw_dirty = std::mem::take(&mut inner.dirty_rects);
-        let mut dirty = clamp_dirty_rects(&raw_dirty, sc.width, sc.height);
+        let mut dirty = clamp_dirty_rects(&inner.dirty_rects, sc.width, sc.height);
+        inner.dirty_rects.clear();
         let (sync_interval, flags) = present_sync_and_flags(sc.present_mode, sc.allow_tearing);
         let params = DXGI_PRESENT_PARAMETERS {
             DirtyRectsCount: dirty.len() as u32,
@@ -758,9 +795,11 @@ impl Dx12SurfaceTexture {
             if super::is_dxgi_device_lost_hresult(code) {
                 self.sync.removed.store(true, Ordering::Release);
                 let _ = inner.state.step(SwapchainEvent::SurfaceLost);
-                return Err(SurfaceError::Lost);
+                return Err(TryPresentError::Surface(SurfaceError::Lost));
             }
-            return Err(SurfaceError::Other(format!("Present1 failed: {hr:?}")));
+            return Err(TryPresentError::Surface(SurfaceError::Other(format!(
+                "Present1 failed: {hr:?}"
+            ))));
         }
         Ok(())
     }

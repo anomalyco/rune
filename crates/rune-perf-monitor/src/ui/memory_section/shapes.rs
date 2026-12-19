@@ -440,6 +440,7 @@ impl MemoryShapes {
                 };
                 match guard.as_ref() {
                     Some(st) => build_memory_spark(
+                        shape,
                         &st.snapshot,
                         &st.theme,
                         size[0],

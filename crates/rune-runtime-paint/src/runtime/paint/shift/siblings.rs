@@ -29,15 +29,21 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
     let (k, has_sticky, node_i) = (rt.paint.keep.or_init(), rt.tree.has_sticky, &rt.tree.nodes[i]);
     let r0 = k.prev[o];
     let slot = r0.capture_slot();
-    if tree_order
+    let order_pos = k.cur_paint_index;
+    if (tree_order
+        && (!k.last_same_topo
+            || !k.same_layer_order
+            || rt.paint.layer_paint_order.len() != rt.tree.nodes.len()
+            || rt.paint.layer_paint_order.get(order_pos).copied() != Some(i as u32)))
         || plan.edge_clipped
         || plan.contain != 0
         || plan.contain_x_shifted
         || plan.snap_layer != 0
         || (r0.range_mask & (RANGE_HELP | RANGE_DROP)) != 0
         || (plan.flags & HAS_OUTLINE_GLYPH) != 0
-        || k.has_lifted
-        || !k.prev_dot_cycles.is_empty()
+        || k.in_lifted
+        || (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0
+        || k.has_prev_dot_cycle_in(o, r0.end as usize)
         || k.cycles.has_open_cycle()
         || k.cycles.open.is_some()
         || !rt.motion.flying.is_empty()
@@ -179,7 +185,8 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
             || rt.paint.row_phase_pt_at(next) != 0.0
             || crate::runtime::commit::inline::is_elided_inline_child(&rt.tree.nodes, next)
             || !f64_same(rt.virtual_child_sub_err(next), first_sub_err)
-            || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
+            || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
+            || (tree_order && rt.paint.layer_paint_order.get(order_pos + (end - i)).copied() != Some(next as u32))
             || k.old[next] as usize != next_o
             || next_o >= k.prev.len()
         {
@@ -196,6 +203,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
             || next_end <= next
             || next_end > n
             || (r_next.end as usize - next_o) != (next_end - next)
+            || k.has_prev_dot_cycle_in(next_o, r_next.end as usize)
             || r_next_inst[0] != inst_hi
             || (sr_next.inh_base ^ plan.growth_bottom_base_xor) != plan.inh_base
             || (plan.growth_bottom_changed && rt.paint.row_mask_at(next) >= 0.0)

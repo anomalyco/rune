@@ -26,7 +26,9 @@ use super::monitor::{flip_window_screen_coordinates, ns_screen_for_display_id};
 use super::objc::{ENC_BOOL_0, ENC_VOID_1, add_m, impl_objc_subclass, retain_obj};
 use super::view::RuneView;
 use super::window_delegate::{AdoptedPanel, RuneWindowDelegate};
-use super::{MainThreadBound, MainThreadMarker, ffi};
+#[cfg(feature = "apple-private-apis")]
+use super::ffi;
+use super::{MainThreadBound, MainThreadMarker};
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
@@ -815,12 +817,17 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_blur(&self, blur: bool) {
-        let radius = if blur { 80 } else { 0 };
-        let win_num = self.window().window_number();
-        // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
-        unsafe {
-            ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
+        #[cfg(feature = "apple-private-apis")]
+        {
+            let radius = if blur { 80 } else { 0 };
+            let win_num = self.window().window_number();
+            // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
+            unsafe {
+                ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
+            }
         }
+        #[cfg(not(feature = "apple-private-apis"))]
+        let _ = blur;
     }
 
     pub(crate) fn is_visible(&self) -> Option<bool> {

@@ -158,7 +158,7 @@ impl Measurement<'_> {
             primary_pointer_read: None,
             edr_headroom_read: None,
             shader_status_reads: None,
-            network_status_read: None, shortcuts_inhibit_status_read: None, system_screen_reader_read: None,
+            network_status_read: None, shortcuts_inhibit_status_read: None, blur_allowed_read: None, system_screen_reader_read: None,
             clock_generation_read: None, keyboard_inset_read: None,
             view_wall_wake: None,
             app_drag_read: None,
@@ -367,14 +367,25 @@ impl Measurement<'_> {
         if verified_text_epoch != Some(text_epoch) {
             if text_epoch != self.text_epoch {
                 dirty_text_nodes(&mut taffy, &nodes, |n| !n.deferred_offscreen() && n.text().is_some());
-            }
-            for span in reused {
-                for n in &nodes[span.new_start..span.new_start + span.len] {
-                    if !n.deferred_offscreen()
-                        && n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch)
-                    {
-                        taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
+            } else if self.commits == 0 || text_epoch != self.memo_reuse.committed_text_epoch {
+                // `reused` holds only live nodes from the prior committed tree (parked splices
+                // never enter `reused`); scan them whenever `committed_text_epoch` lags `text_epoch`.
+                for span in reused {
+                    for n in &nodes[span.new_start..span.new_start + span.len] {
+                        if !n.deferred_offscreen() && n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch) {
+                            taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
+                        }
                     }
+                }
+            } else {
+                #[cfg(debug_assertions)]
+                for span in reused {
+                    debug_assert!(
+                        nodes[span.new_start..span.new_start + span.len].iter().all(|n| {
+                            n.deferred_offscreen() || n.cold.text_ref().is_none_or(|t| t.epoch == text_epoch)
+                        }),
+                        "reused span skipped text_epoch check while a stale-epoch text node existed",
+                    );
                 }
             }
         }

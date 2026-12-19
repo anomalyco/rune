@@ -305,6 +305,7 @@ pub struct TextField {
     key: Option<String>,
     single_line: bool,
     return_inserts_newline: Option<bool>,
+    indent_with_tab: Option<bool>,
     label: Option<String>,
     placeholder: String,
     description: Option<String>,
@@ -327,6 +328,7 @@ impl TextField {
             key: None,
             single_line: false,
             return_inserts_newline: None,
+            indent_with_tab: None,
             label: None,
             placeholder: String::new(),
             description: None,
@@ -398,6 +400,10 @@ impl TextField {
         /// macOS/iOS, `Ctrl+Return` elsewhere) for multi-line fields
         /// ([`El::return_inserts_newline`]). Off by default (`false`).
         [some] return_inserts_newline(on: bool) => return_inserts_newline;
+        /// Whether unmodified `Tab` / `Shift+Tab` indent or outdent rich list items and code blocks
+        /// instead of moving focus ([`El::indent_with_tab`]). On by default (`true`); set to
+        /// `false` so `Tab` and `Shift+Tab` always move focus.
+        [some] indent_with_tab(on: bool) => indent_with_tab;
         /// Accessible name (`aria-label`). When empty or absent, the placeholder text names the field.
         [some_into] label(label: impl Into<String>) => label;
         /// Sets or clears the optional accessible name.
@@ -512,6 +518,9 @@ impl TextField {
         }
         if let Some(on) = self.return_inserts_newline {
             field = field.return_inserts_newline(on);
+        }
+        if let Some(on) = self.indent_with_tab {
+            field = field.indent_with_tab(on);
         }
         let desc = join_description(self.description.as_deref(), self.error.as_deref());
         field = name_field(

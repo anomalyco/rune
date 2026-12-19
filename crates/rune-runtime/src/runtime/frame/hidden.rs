@@ -118,6 +118,22 @@ impl RuntimeCore {
         }
     }
 
+    /// Whether non-editable static selectable text emits child `Role::TextRun` nodes. Defaults to
+    /// `true` in headless runs, tests, and non-Windows hosts; Windows desktop hosts mirror
+    /// `SPI_GETSCREENREADER` so background UIA probes skip eager static `Role::TextRun` fan-out.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    #[doc(hidden)] pub fn a11y_expand_static_text_runs(&self) -> bool {
+        self.host.a11y_expand_static_text_runs
+    }
+
+    /// Sets whether non-editable static selectable text emits child `Role::TextRun` nodes.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    #[doc(hidden)] pub fn set_a11y_expand_static_text_runs(&mut self, expand: bool) {
+        self.host.a11y_expand_static_text_runs = expand;
+    }
+
     /// Disarms any pending covered-window screen-reader refresh deadline.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]

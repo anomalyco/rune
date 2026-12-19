@@ -136,6 +136,7 @@ impl VideoFrame {
                 meta,
                 release: None,
                 recycler: None,
+                plane0_stride: None,
             },
         })
     }
@@ -321,14 +322,93 @@ impl VideoFrame {
         WeakVideoFrame { frame: Arc::downgrade(&self.frame) }
     }
 
-    /// Borrows the underlying CPU [`ByteFrame`] when [`Self::storage_kind`] is
-    /// [`FrameStorageKind::Cpu`], or `None` for GPU-backed frames.
+    /// Borrows the underlying tightly packed CPU [`ByteFrame`] when [`Self::storage_kind`] is
+    /// [`FrameStorageKind::Cpu`], or `None` for GPU-backed frames and for CPU frames published
+    /// with padded rows or trailing plane 0 bytes (for example via
+    /// [`crate::native_surface::NativeSurface::push_strided_bytes`]).
+    ///
+    /// Use [`Self::as_strided_bytes`] (or [`Self::stride_bytes`]) to inspect padded or unpadded
+    /// CPU frames with their exact row stride.
     #[must_use]
     pub fn as_bytes(&self) -> Option<&ByteFrame> {
         match &self.frame.source {
-            Source::Bytes(bytes) => Some(bytes),
+            Source::Bytes(bytes) if self.frame.is_tightly_packed_bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Borrows the underlying CPU [`ByteFrame`] paired with its plane 0 row stride in bytes, or
+    /// `None` for GPU-backed frames.
+    ///
+    /// Unlike [`Self::as_bytes`], this also returns frames published with padded rows or trailing
+    /// plane 0 bytes (for example via
+    /// [`crate::native_surface::NativeSurface::push_strided_bytes`]). For tightly packed
+    /// single-plane frames, `stride_bytes` equals `width * bytes_per_pixel`; for tightly packed
+    /// 4:2:0 biplanar frames, it equals plane 0's luma row width (`width * bytes_per_component`).
+    #[must_use]
+    pub fn as_strided_bytes(&self) -> Option<StridedByteFrameView<'_>> {
+        match &self.frame.source {
+            Source::Bytes(bytes) => Some(StridedByteFrameView {
+                frame: bytes,
+                stride_bytes: self.frame.effective_plane0_stride_bytes(bytes)?,
+            }),
             #[allow(unreachable_patterns)]
             _ => None,
         }
+    }
+
+    /// Returns plane 0's row stride in bytes for CPU-backed frames, or `None` for GPU-backed
+    /// frames.
+    ///
+    /// Equals the explicit `stride_bytes` for frames pushed via
+    /// [`crate::native_surface::NativeSurface::push_strided_bytes`], `width * bytes_per_pixel` for
+    /// tightly packed single-plane frames, and plane 0's luma row width
+    /// (`width * bytes_per_component`) for tightly packed 4:2:0 biplanar frames.
+    #[must_use]
+    pub fn stride_bytes(&self) -> Option<usize> {
+        self.as_strided_bytes().map(|view| view.stride_bytes)
+    }
+}
+
+/// Borrowed view of a CPU-backed [`VideoFrame`]'s [`ByteFrame`] paired with its plane 0 row stride
+/// in bytes, returned by [`VideoFrame::as_strided_bytes`].
+///
+/// Row `y` of plane 0 starts at byte offset `y * stride_bytes` in `frame.planes[0]` and spans
+/// `width * bytes_per_pixel` bytes for single-plane packed formats (or `width * bytes_per_component`
+/// for 4:2:0 biplanar luma). Trailing bytes after the final row's active pixels may be omitted or
+/// contain caller padding.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct StridedByteFrameView<'a> {
+    /// Underlying CPU frame planes and metadata.
+    pub frame: &'a ByteFrame,
+    /// Byte distance between consecutive rows of `frame.planes[0]`.
+    pub stride_bytes: usize,
+}
+
+impl<'a> StridedByteFrameView<'a> {
+    /// Returns the active pixel bytes of plane 0 row `y` (excluding any trailing stride padding),
+    /// or `None` if `y >= self.frame.height`.
+    #[must_use]
+    pub fn plane0_row(&self, y: u32) -> Option<&'a [u8]> {
+        if y >= self.frame.height {
+            return None;
+        }
+        let row_bytes = self.frame.format.plane0_row_bytes(self.frame.width)?;
+        let start = (y as usize).checked_mul(self.stride_bytes)?;
+        let end = start.checked_add(row_bytes)?;
+        self.frame.planes[0].get(start..end)
+    }
+}
+
+impl fmt::Debug for StridedByteFrameView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StridedByteFrameView")
+            .field("width", &self.frame.width)
+            .field("height", &self.frame.height)
+            .field("format", &self.frame.format)
+            .field("stride_bytes", &self.stride_bytes)
+            .field("plane_lens", &[self.frame.planes[0].len(), self.frame.planes[1].len()])
+            .finish()
     }
 }

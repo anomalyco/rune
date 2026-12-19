@@ -23,6 +23,67 @@ impl RuntimeCore {
             .is_some_and(|&i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
     }
 
+    /// Returns the sorted sparse `mount_nodes` / `unmount_nodes` slice for `0..present_len` and
+    /// `present_len` when `prev_summary` matches the current tree, or `None` to fall back to a
+    /// full scan over `0..self.tree.nodes.len()`.
+    #[inline]
+    fn sparse_lifecycle_nodes(&self, unmount: bool) -> Option<(&[usize], usize)> {
+        let total_len = self.tree.nodes.len();
+        let present_len = self.commit.memo.present_len.min(total_len);
+        let summary = &self.commit.apply_scratch.prev_summary;
+        if !summary.matches(
+            self.tree.nodes_gen(),
+            present_len,
+            total_len,
+            self.tree.nodes.as_ptr() as usize,
+        ) {
+            return None;
+        }
+        let list = if unmount {
+            summary.flags.unmount_nodes.as_slice()
+        } else {
+            summary.flags.mount_nodes.as_slice()
+        };
+        #[cfg(debug_assertions)]
+        {
+            let expected = self.tree.nodes[..present_len]
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| {
+                    n.handlers.get().is_some_and(|h| {
+                        if unmount {
+                            h.on_unmount.is_some()
+                        } else {
+                            h.on_mount.is_some()
+                        }
+                    })
+                })
+                .map(|(i, _)| i);
+            debug_assert!(
+                list.iter().copied().eq(expected),
+                "sparse lifecycle index list diverged from present nodes (unmount={unmount})",
+            );
+        }
+        Some((list, present_len))
+    }
+
+    #[inline]
+    fn for_each_lifecycle_node(&self, unmount: bool, mut visit: impl FnMut(usize)) {
+        let total_len = self.tree.nodes.len();
+        if let Some((list, present_len)) = self.sparse_lifecycle_nodes(unmount) {
+            for &i in list {
+                visit(i);
+            }
+            for i in present_len..total_len {
+                visit(i);
+            }
+        } else {
+            for i in 0..total_len {
+                visit(i);
+            }
+        }
+    }
+
     /// Synchronizes live `El::on_unmount` registrations at every commit boundary:
     /// - Evicts non-live ids from `mounted_seen` so a remove + same-ID remount across commits
     ///   before delivery keeps `on_mount` / `on_unmount` paired 1:1.
@@ -50,15 +111,16 @@ impl RuntimeCore {
         }
         let (mut prev_armed, mut next_armed) = self.commit.take_unmount_armed();
         if self.tree.has_unmount {
-            for (i, n) in self.tree.nodes.iter().enumerate() {
+            self.for_each_lifecycle_node(true, |i| {
+                let n = &self.tree.nodes[i];
                 let Some(h) = n.handlers.get() else {
-                    continue;
+                    return;
                 };
                 let Some(f) = h.on_unmount.clone() else {
-                    continue;
+                    return;
                 };
                 if self.subtree_exiting(i) || self.subtree_unmounted(i) {
-                    continue;
+                    return;
                 }
                 let was_armed = prev_armed.remove(&n.id).is_some();
                 if was_armed || h.on_mount.is_none() || self.commit.is_mount_seen(n.id) {
@@ -73,7 +135,7 @@ impl RuntimeCore {
                         },
                     );
                 }
-            }
+            });
         }
         if self.commit.panic.is_panicked() {
             self.commit.clear_pending_unmounts();
@@ -104,12 +166,19 @@ impl RuntimeCore {
         if !self.tree.has_mount || self.commit.mounted_gen() == self.commit.commit_gen() {
             return false;
         }
-        self.tree.nodes.iter().enumerate().any(|(i, n)| {
+        let is_pending = |i: usize| {
+            let n = &self.tree.nodes[i];
             n.handlers.get().is_some_and(|h| h.on_mount.is_some())
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && !self.commit.is_mount_seen(n.id)
-        })
+        };
+        if let Some((list, present_len)) = self.sparse_lifecycle_nodes(false) {
+            list.iter().copied().any(is_pending)
+                || (present_len..self.tree.nodes.len()).any(is_pending)
+        } else {
+            (0..self.tree.nodes.len()).any(is_pending)
+        }
     }
 
     /// Fires queued `El::on_unmount` callbacks (in FIFO commit order, reverse tree order per
@@ -159,15 +228,16 @@ impl RuntimeCore {
             let (prev_seen, mut live_seen) = self.commit.take_mounted_seen();
             let mut mounts_to_fire = Vec::new();
             if self.tree.has_mount {
-                for (i, n) in self.tree.nodes.iter().enumerate() {
+                self.for_each_lifecycle_node(false, |i| {
+                    let n = &self.tree.nodes[i];
                     let Some(h) = n.handlers.get() else {
-                        continue;
+                        return;
                     };
                     let Some(f) = h.on_mount.clone() else {
-                        continue;
+                        return;
                     };
                     if self.subtree_exiting(i) || self.subtree_unmounted(i) {
-                        continue;
+                        return;
                     }
                     live_seen.insert(n.id);
                     if !prev_seen.contains(&n.id) {
@@ -192,7 +262,7 @@ impl RuntimeCore {
                             arm_unmount,
                         });
                     }
-                }
+                });
             }
             self.commit.set_mounted_seen(live_seen, prev_seen);
             if unmounts_to_fire.is_empty() && mounts_to_fire.is_empty() {
@@ -347,19 +417,20 @@ impl RuntimeCore {
             self.commit.clear_pending_unmounts();
         }
         if self.tree.has_mount {
-            for (i, n) in self.tree.nodes.iter().enumerate() {
+            self.for_each_lifecycle_node(false, |i| {
+                let n = &self.tree.nodes[i];
                 if n.handlers.get().is_none_or(|h| h.on_mount.is_none()) {
-                    continue;
+                    return;
                 }
                 if self.subtree_exiting(i) || self.subtree_unmounted(i) {
-                    continue;
+                    return;
                 }
                 if prev_seen.contains(&n.id) {
                     kept_seen.insert(n.id);
                 } else {
                     any_pending = true;
                 }
-            }
+            });
         }
         self.commit.set_mounted_seen(kept_seen, prev_seen);
         if any_pending {

@@ -265,3 +265,101 @@ fn promote_and_present_resting_subtree_preserves_bfs_order_and_poses_past_inline
         assert!(lazy.changed().is_empty());
     }
 }
+
+#[test]
+fn promote_and_present_resting_subtree_reuses_work_queue_and_trims_on_shrink_to_live() {
+    let mut scene = Scene::new();
+    let mount_subtree = |scene: &mut Scene, base: u64| -> u32 {
+        let root = NodeId(base);
+        let root_slot = scene.insert_lazy_resting(
+            root,
+            None,
+            None,
+            Rect::new(0.0, 0.0, 300.0, 200.0),
+            1.0,
+            Corners::ZERO,
+            Color::TRANSPARENT,
+            None,
+            false,
+            0.0,
+        );
+        for c in 0..6u64 {
+            let cid = NodeId(base + 1 + c);
+            let cslot = scene.insert_lazy_resting(
+                cid,
+                Some(root),
+                Some(root_slot),
+                Rect::new(4.0, (c as f32) * 20.0, 200.0, 18.0),
+                1.0,
+                Corners::ZERO,
+                Color::TRANSPARENT,
+                None,
+                false,
+                0.0,
+            );
+            for g in 0..4u64 {
+                let gid = NodeId(base + 100 + c * 4 + g);
+                scene.insert_lazy_resting(
+                    gid,
+                    Some(cid),
+                    Some(cslot),
+                    Rect::new((g as f32) * 16.0, 2.0, 12.0, 12.0),
+                    1.0,
+                    Corners::ZERO,
+                    Color::TRANSPARENT,
+                    None,
+                    false,
+                    0.0,
+                );
+            }
+        }
+        root_slot
+    };
+
+    let slot_a = mount_subtree(&mut scene, 1);
+    let slot_b = mount_subtree(&mut scene, 1_000);
+    scene.frame_at(0.0);
+    assert_eq!(scene.resting.promote_work.capacity(), 0);
+
+    let prev_of = |scene: &Scene, active: usize| {
+        let n = &scene.nodes[active];
+        let r = &scene.rests[active];
+        PrevActivePose {
+            presented: n.last.is_presented(),
+            origin_x: r.origin_x,
+            origin_y: r.origin_y,
+            rest_x: r.rest_x,
+            rest_y: r.rest_y,
+            origin_moving: false,
+            parent_intent: n.last.cascaded_intent_bits(),
+        }
+    };
+
+    let Some(SlotRef::Resting(ra)) = decode_slot(slot_a) else { panic!("expected resting root_a") };
+    let active_a = scene.promote_resting(ra);
+    let prev_a = prev_of(&scene, active_a);
+    scene.promote_and_present_resting_subtree(active_a, prev_a, 1.0, false);
+    assert!(scene.resting.promote_work.is_empty());
+    let cap_a = scene.resting.promote_work.capacity();
+    assert!(cap_a >= 24, "promote_work must hold depth-2 frontier: {cap_a}");
+    assert!(
+        scene.resting.estimated_bytes() >= cap_a * core::mem::size_of::<PromoteWorkItem>(),
+        "estimated_bytes must account for promote_work capacity"
+    );
+
+    let Some(SlotRef::Resting(rb)) = decode_slot(slot_b) else { panic!("expected resting root_b") };
+    let active_b = scene.promote_resting(rb);
+    let prev_b = prev_of(&scene, active_b);
+    scene.promote_and_present_resting_subtree(active_b, prev_b, 1.0, false);
+    assert!(scene.resting.promote_work.is_empty());
+    assert_eq!(scene.resting.promote_work.capacity(), cap_a, "promote_work reused without realloc");
+
+    let peak_bytes = scene.estimated_bytes();
+    scene.shrink_to_live();
+    assert_eq!(scene.resting.promote_work.capacity(), 0, "shrink_to_live releases promote_work");
+    assert_eq!(scene.resting.estimated_bytes(), 0);
+    let after_trim = scene.estimated_bytes();
+    assert!(after_trim < peak_bytes, "shrink_to_live must drop retained bytes");
+    scene.shrink_to_live();
+    assert_eq!(scene.estimated_bytes(), after_trim, "shrink_to_live remains idempotent");
+}

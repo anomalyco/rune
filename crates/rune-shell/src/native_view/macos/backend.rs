@@ -251,38 +251,50 @@ impl Backend {
         if clip_changed {
             clip_view.set_frame(cg_rect(next.clip_frame));
         }
+        let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
         let placement_changed = prev.is_none_or(|p| p.placement != next.placement);
         let cutouts_changed = prev.is_none_or(|p| p.cutouts != next.cutouts);
+        let rounded_changed = prev.is_none_or(|p| p.rounded_clip != next.rounded_clip);
+        let has_mask = !next.cutouts.is_empty() || next.rounded_clip.is_some();
         let mask_changed = placement_changed
             || cutouts_changed
-            || (!next.cutouts.is_empty()
+            || rounded_changed
+            || (has_mask
                 && prev.is_none_or(|p| {
                     p.clip_frame[2] != next.clip_frame[2]
                         || p.clip_frame[3] != next.clip_frame[3]
-                }));
+                }))
+            || (next.rounded_clip.is_some() && !next.cutouts.is_empty() && inner_changed);
         if mask_changed {
-            let mask = ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone());
+            let mask = ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone())
+                .with_rounded_clip(next.rounded_clip);
             // Under-hosted views rely on Rune's canvas compositing above them rather than a
-            // `CAShapeLayer` cutout mask, so clear `CALayer.mask` to `nil` while still updating
-            // `ClipView`'s hit-test mask for non-modal occluders.
+            // `CAShapeLayer` cutout mask, so apply only the ancestor rounded clip visually
+            // (clearing when `None`) while still updating `ClipView`'s hit-test mask for
+            // non-modal occluders.
             if let Some(layer) = clip_view.layer() {
-                if next.placement == NativeViewPlacement::Under {
-                    layer.set_mask(None);
+                let cont_layer = container.layer();
+                let cont_arg = cont_layer.as_deref().map(|l| (l.as_any_object(), next.inner_frame));
+                let visual_mask;
+                let applied = if next.placement == NativeViewPlacement::Under {
+                    visual_mask = ClipMask::default().with_rounded_clip(next.rounded_clip);
+                    &visual_mask
                 } else {
-                    // SAFETY: main-thread `CALayer` mask update on our layer-backed `ClipView`.
-                    unsafe {
-                        super::super::apple_mask::apply_clip_mask(
-                            layer.as_any_object(),
-                            next.clip_frame[2],
-                            next.clip_frame[3],
-                            &mask,
-                        );
-                    }
+                    &mask
+                };
+                // SAFETY: main-thread `CALayer` mask update on our layer-backed views.
+                unsafe {
+                    super::super::apple_mask::apply_clip_mask_layers(
+                        layer.as_any_object(),
+                        next.clip_frame[2],
+                        next.clip_frame[3],
+                        cont_arg,
+                        applied,
+                    );
                 }
             }
             *self.mask.borrow_mut() = mask;
         }
-        let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
         if inner_changed {
             container.set_frame(cg_rect(next.inner_frame));
             resize_subviews_to_bounds(container);

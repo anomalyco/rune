@@ -207,6 +207,9 @@ pub enum Label<'a> {
     /// A table column resize divider's accessible description when keyboard resizing is enabled
     /// (English: `"Drag, or use Left and Right arrow keys; Enter fits or resets"`).
     ResizeColumnHint,
+    /// A button or action that cancels a dialog, prompt, or in-progress operation
+    /// (English: `"Cancel"`).
+    Cancel,
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -351,6 +354,7 @@ pub fn label(label: Label<'_>) -> String {
         Label::ResizeColumnHint => {
             "Drag, or use Left and Right arrow keys; Enter fits or resets".into()
         }
+        Label::Cancel => "Cancel".into(),
     }
 }
 

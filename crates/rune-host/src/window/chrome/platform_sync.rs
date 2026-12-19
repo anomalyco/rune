@@ -6,9 +6,23 @@ use crate::window::surface::Win;
 /// help tags and the clipboard. With `ime_waits` the IME is left as it is (`Host::ime_waits`,
 /// or on Windows GPU frames where `sync_ime` runs post-present outside `FrameStage::Redraw`
 /// after releasing the DX12 `SurfaceTexture`).
-#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 #[doc(hidden)] pub fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mut crate::input::secure_input::SecureInput,
     ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme) {
+    sync_platform_core_inner(l, rt, secure_input, ime, ime_waits, clipboard, menu_scheme, true);
+}
+
+/// Variant of [`sync_platform_core`] for callers that already synchronized Win32's layered help
+/// tooltip before upload/present (for example drag-resize frames) so a failed popup rendered inline
+/// is never retried post-present.
+#[cfg(target_os = "windows")]
+#[doc(hidden)] pub fn sync_platform_core_without_tooltip(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mut crate::input::secure_input::SecureInput,
+    ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme) {
+    sync_platform_core_inner(l, rt, secure_input, ime, ime_waits, clipboard, menu_scheme, false);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mut crate::input::secure_input::SecureInput,
+    ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme, sync_tooltip: bool) {
     let focused = l.window.has_focus();
     secure_input.set(rt.has_secure_focus() && focused);
     l.apply_pointer_lock_core(rt, focused);
@@ -48,7 +62,7 @@ use crate::window::surface::Win;
             crate::platform::win32::dark_mode::set_menu_theme(mode);
         }
         crate::platform::win32::drop_target::set_feedback(&l.window, rt.drop_feedback());
-        let no_drag = l.window.fullscreen().is_some() || rt.has_window_modal();
+        let no_drag = l.window.fullscreen().is_some() || (rt.has_window_modal() && !rt.has_modal_exempt());
         if l.native.drag_sync.needs_update(
             rt.commit_generation(),
             rt.drag_hit_gen(),
@@ -69,6 +83,12 @@ use crate::window::surface::Win;
         if let Some(cmd) = rt.take_native_view_focus_command() {
             l.native.native_views.schedule_focus(cmd);
         }
+        if sync_tooltip {
+            let minimized = l.minimized();
+            if sync_win32_help_tooltip(&mut l.native.tooltip, &l.window, minimized, rt) {
+                l.request_redraw();
+            }
+        }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
@@ -88,6 +108,25 @@ use crate::window::surface::Win;
     let _ = rt.take_drop_finishes();
     clipboard.flush_core(rt);
     if !ime_waits { host_events::sync_ime(&l.window, rt, ime, focused); }
+}
+
+/// Synchronizes the Win32 layered `El::help` popup strictly when the owner `HWND` hosts actual
+/// child `HWND`s (`GetWindow(_, GW_CHILD) != null`), keeping DirectComposition-only `Under`
+/// native views on the inline swapchain path.
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn sync_win32_help_tooltip(
+    tooltip: &mut crate::platform::win32::tooltip::HelpTooltip,
+    window: &winit::window::Window,
+    minimized: bool,
+    rt: &mut RuntimeCore,
+) -> bool {
+    if rt.help_instances().is_empty() && !tooltip.is_initialized() {
+        return false;
+    }
+    let has_child_hwnds = crate::platform::win32::tooltip::has_child_hwnds(window);
+    let visible_owner = !minimized && crate::platform::win32::is_visible(window);
+    tooltip.sync_window(window, rt, has_child_hwnds, visible_owner)
 }
 
 /// Whether macOS AppKit cursor syncing should be skipped while live resize is active.

@@ -406,6 +406,10 @@ use crate::frame::host_step::{
             if !overlay.prewarm { overlay.core.fail_waiting_after_committed(overlay.app); }
             return crate::time::now();
         };
+        #[cfg(target_os = "windows")]
+        let mut encoder = encoder;
+        #[cfg(target_os = "windows")]
+        gpu.transition_for_dx12_present(&mut encoder, &frame.texture);
         renderer.submit(&gpu.queue, encoder);
     }
     let terminal_lost = overlay.core.poll_device_for_terminal_loss(overlay.app);

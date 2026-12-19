@@ -33,12 +33,16 @@ thread_local! {
 /// Linear-memory offset of `@pierre/highlights` 0.7.0's embedded fence-alias lookup table
 /// (20 little-endian `u16` bucket offsets covering tag lengths `0..19`, where bucket `len`
 /// holds `(lang_id: u8, tag: [u8; len])` entries of stride `len + 1`).
+///
+/// Must match `ALIAS_TABLE_OFFSET` in `src/web.js` (checked by Rust and `web.test.mjs` tests).
 pub(crate) const ALIAS_TABLE_OFFSET: usize = 6976;
 /// Number of length buckets in the embedded fence-alias table (`0..19`).
 const ALIAS_TABLE_BUCKETS: usize = 19;
 /// Byte length of the 20-entry `u16` header (`(19 + 1) * 2`).
 const ALIAS_TABLE_HEADER_LEN: usize = (ALIAS_TABLE_BUCKETS + 1) * 2;
 /// Total byte length of the embedded fence-alias table (`header[19]`).
+///
+/// Must match `ALIAS_TABLE_LEN` in `src/web.js` (checked by Rust and `web.test.mjs` tests).
 pub(crate) const ALIAS_TABLE_LEN: usize = 2698;
 /// Expected `(lang_id, tag)` entries disabled in `@pierre/highlights` 0.7.0's embedded alias table.
 const EXPECTED_DISABLED_ENTRIES: [(u8, &[u8]); 6] = [

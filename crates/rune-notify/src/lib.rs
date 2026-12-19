@@ -54,6 +54,8 @@ pub mod android;
 #[cfg(any(target_os = "android", test))]
 mod android_format;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
+mod apple_focus;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 mod apple_media;
 mod dispatch;
 mod image;
@@ -79,9 +81,11 @@ mod windows;
 #[cfg(any(target_os = "windows", test))]
 mod windows_format;
 
+mod interruptions;
 mod permission;
 mod settings;
 pub use image::{MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, NotificationImage};
+pub use interruptions::interruptions_allowed;
 pub use model::{Click, DeliveredNotification, Identity, Notification, Urgency};
 // Shared with the platform backends and tests, each of which uses a subset.
 #[allow(unused_imports)]
@@ -662,6 +666,8 @@ pub fn bring_to_front() {
 mod android_tests;
 #[cfg(test)]
 mod image_tests;
+#[cfg(test)]
+mod interruptions_tests;
 #[cfg(test)]
 mod ios_tests;
 #[cfg(test)]

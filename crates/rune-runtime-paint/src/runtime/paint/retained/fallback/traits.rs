@@ -174,12 +174,15 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
             if j == root_idx
                 && let Some(sc) = node.scroll
                 && self.scroll.scrolls.get(&node.id).is_none_or(|st| {
+                    let wheel = st.mode.wheel();
+                    let eval_y = wheel.map_or(st.offset, |c| c.target());
                     st.laid().is_some()
                         || (sc.stick_bottom
                             && (st.pinned()
                                 || st.slack.height() != 0.0
                                 || st.slack.moving()
-                                || st.offset >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+                                || wheel.is_some_and(|c| c.ends_at_end() || !c.target().is_finite())
+                                || !(eval_y < st.max - crate::runtime::scroll::bottom::AT_BOTTOM)))
                 })
             {
                 pose_blocked = true;
@@ -260,7 +263,15 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                 if c.material.is_some() {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
                 }
-                if j > root_idx && c.scroll_chrome.is_some() {
+                if j > root_idx
+                    && !pose_blocked
+                    && let Some(driver) = c.rare.get().and_then(|r| r.scroll_chrome.as_ref())
+                    && (node.scroll.is_none()
+                        || inner_scroll_chrome_animating(self, j)
+                        || driver
+                            .post_pose_hold_wake_at(self.clock.min(self.now_clock()))
+                            .is_some())
+                {
                     pose_blocked = true;
                 }
                 if (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
@@ -452,6 +463,32 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                 || st.nudge.due().is_some()
         })
     }
+}
+
+/// Returns `true` when any node inside an inner viewport's sibling `"scroll-bar"` or
+/// `"scroll-bar-x"` chrome subtrees currently has an active property animation in `Scene`.
+fn inner_scroll_chrome_animating(rt: &RuntimeCore, viewport_idx: usize) -> bool {
+    let Some(outer_idx) = rt.tree.nodes.get(viewport_idx).and_then(|n| n.parent()) else {
+        return false;
+    };
+    let n_nodes = rt.tree.nodes.len();
+    let store = rt.scene.store();
+    let mut s = outer_idx + 1;
+    while s < n_nodes && rt.is_descendant_of(s, outer_idx) {
+        let end = (rt.tree.subtree_end(s) + 1).min(n_nodes);
+        if matches!(
+            rt.tree.nodes[s].key.as_deref(),
+            Some("scroll-bar" | "scroll-bar-x")
+        ) {
+            for k in s..end {
+                if store.is_node_animating(rt.tree.nodes[k].id) {
+                    return true;
+                }
+            }
+        }
+        s = end;
+    }
+    false
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]

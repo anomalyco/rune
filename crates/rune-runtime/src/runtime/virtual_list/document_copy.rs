@@ -188,7 +188,7 @@ impl RuntimeCore {
             let inner_selection_copy = matches!(h, EndRef::Mounted(i)
                 if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                     .take_while(|&p| p != list_node)
-                    .any(|p| self.tree.nodes[p].handlers.selection_copy.is_some()));
+                    .any(|p| self.tree.has_selection_copy_hook(p)));
             let start = VirtualDocumentEndpoint {
                 row_index: va.row_index,
                 row_key: va.row_key.as_str().into(),
@@ -227,7 +227,7 @@ impl RuntimeCore {
         let inner_selection_copy = matches!((first_end, last_end), (EndRef::Mounted(i0), EndRef::Mounted(i1))
             if std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent())
                 .take_while(|&p| p != list_node)
-                .any(|p| self.tree.nodes[p].handlers.selection_copy.is_some() && self.tree.is_descendant(i1, p)));
+                .any(|p| self.tree.has_selection_copy_hook(p) && self.tree.is_descendant(i1, p)));
         let start = VirtualDocumentEndpoint {
             row_index: va.row_index,
             row_key: va.row_key.into_boxed_str(),

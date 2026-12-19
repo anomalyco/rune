@@ -260,6 +260,8 @@ impl Win {
         self.reset_frame_cap();
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         self.native.x11_pending_show.set(None);
+        #[cfg(target_os = "windows")]
+        self.native.tooltip.hide_window();
         self.window.set_visible(false);
         // Hidden before its frame: the next show cloaks it again.
         #[cfg(target_os = "windows")]

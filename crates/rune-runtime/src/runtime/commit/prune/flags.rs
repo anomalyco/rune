@@ -55,6 +55,8 @@ use super::*;
     #[doc(hidden)] pub return_to: Vec<usize>,
     #[doc(hidden)] pub key_layers: Vec<usize>,
     #[doc(hidden)] pub above_overlays: Vec<usize>,
+    /// Sorted indices in `0..present_len` carrying `El::anchored_backdrop` (`above.backdrop`).
+    #[doc(hidden)] pub above_backdrops: Vec<usize>,
     #[doc(hidden)] pub span_y_nodes: Vec<usize>,
     #[doc(hidden)] pub inputs: Vec<usize>,
     #[doc(hidden)] pub default_buttons: Vec<usize>,
@@ -65,6 +67,10 @@ use super::*;
     #[doc(hidden)] pub portal_roots: Vec<usize>,
     /// Sorted indices in `0..present_len` carrying one or more `El::data` attachments.
     #[doc(hidden)] pub el_data_nodes: Vec<usize>,
+    /// Sorted indices in `0..present_len` carrying an `El::on_mount` handler.
+    #[doc(hidden)] pub mount_nodes: Vec<usize>,
+    /// Sorted indices in `0..present_len` carrying an `El::on_unmount` handler.
+    #[doc(hidden)] pub unmount_nodes: Vec<usize>,
 }
 
 impl FlagSummary {
@@ -86,6 +92,7 @@ impl FlagSummary {
         self.return_to.clear();
         self.key_layers.clear();
         self.above_overlays.clear();
+        self.above_backdrops.clear();
         self.span_y_nodes.clear();
         self.inputs.clear();
         self.default_buttons.clear();
@@ -95,6 +102,8 @@ impl FlagSummary {
         self.modal_nodes.clear();
         self.portal_roots.clear();
         self.el_data_nodes.clear();
+        self.mount_nodes.clear();
+        self.unmount_nodes.clear();
     }
 
     #[inline]
@@ -120,6 +129,15 @@ impl FlagSummary {
             self.el_data_nodes.push(node_idx);
         }
         if bits != 0 {
+            if (bits & F_ABOVE) != 0 && self.above_overlays.last().copied() != Some(node_idx) {
+                self.above_backdrops.push(node_idx);
+            }
+            if (bits & F_MOUNT) != 0 {
+                self.mount_nodes.push(node_idx);
+            }
+            if (bits & F_UNMOUNT) != 0 {
+                self.unmount_nodes.push(node_idx);
+            }
             self.flag_nodes.push((node_idx, bits));
             self.flag_bits |= bits;
         }
@@ -175,6 +193,7 @@ impl FlagSummary {
             (&prev.return_to, &mut self.return_to),
             (&prev.key_layers, &mut self.key_layers),
             (&prev.above_overlays, &mut self.above_overlays),
+            (&prev.above_backdrops, &mut self.above_backdrops),
             (&prev.span_y_nodes, &mut self.span_y_nodes),
             (&prev.inputs, &mut self.inputs),
             (&prev.default_buttons, &mut self.default_buttons),
@@ -184,6 +203,8 @@ impl FlagSummary {
             (&prev.modal_nodes, &mut self.modal_nodes),
             (&prev.portal_roots, &mut self.portal_roots),
             (&prev.el_data_nodes, &mut self.el_data_nodes),
+            (&prev.mount_nodes, &mut self.mount_nodes),
+            (&prev.unmount_nodes, &mut self.unmount_nodes),
         ] {
             if src.is_empty() {
                 continue;
@@ -207,6 +228,7 @@ impl FlagSummary {
             &mut self.return_to,
             &mut self.key_layers,
             &mut self.above_overlays,
+            &mut self.above_backdrops,
             &mut self.span_y_nodes,
             &mut self.inputs,
             &mut self.default_buttons,
@@ -216,6 +238,8 @@ impl FlagSummary {
             &mut self.modal_nodes,
             &mut self.portal_roots,
             &mut self.el_data_nodes,
+            &mut self.mount_nodes,
+            &mut self.unmount_nodes,
         ] {
             shrink_vec(v, 16);
         }
@@ -231,6 +255,7 @@ impl FlagSummary {
             &mut self.return_to,
             &mut self.key_layers,
             &mut self.above_overlays,
+            &mut self.above_backdrops,
             &mut self.span_y_nodes,
             &mut self.inputs,
             &mut self.default_buttons,
@@ -240,6 +265,8 @@ impl FlagSummary {
             &mut self.modal_nodes,
             &mut self.portal_roots,
             &mut self.el_data_nodes,
+            &mut self.mount_nodes,
+            &mut self.unmount_nodes,
         ] {
             shrink_clear(v, 16);
         }
@@ -253,6 +280,7 @@ impl FlagSummary {
                 &self.return_to,
                 &self.key_layers,
                 &self.above_overlays,
+                &self.above_backdrops,
                 &self.span_y_nodes,
                 &self.inputs,
                 &self.default_buttons,
@@ -262,6 +290,8 @@ impl FlagSummary {
                 &self.modal_nodes,
                 &self.portal_roots,
                 &self.el_data_nodes,
+                &self.mount_nodes,
+                &self.unmount_nodes,
             ]
             .into_iter()
             .map(|v| v.capacity() * size_of::<usize>())
@@ -665,5 +695,8 @@ mod tests {
         let mut fit_summary = TreeScanSummary::default();
         scan_new_tree(&mut fit_only, &scene, &[], None, false, &mut fit_summary);
         assert_eq!(fit_summary.flags.flag_bits & all_three, F_ASPECT_OR_ABOVE_FIT);
+        assert_eq!(fit_summary.flags.above_backdrops, vec![0]);
+        assert!(fit_summary.flags.above_overlays.is_empty());
+        assert_eq!(prev.flags.above_backdrops, vec![4, 5]);
     }
 }

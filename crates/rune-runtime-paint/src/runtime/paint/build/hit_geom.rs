@@ -93,7 +93,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         any_turned: bool,
         hit_has_turn: bool,
     ) -> bool {
-        if self.has_window_modal() {
+        if self.has_window_modal() && !self.has_modal_exempt() {
             return false;
         }
         let help_same = help_hits_equal(&self.hit.help_hits, prev.help);
@@ -176,11 +176,13 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         const META_MODAL_SCOPE: u8 = 1 << 2;
         const META_WINDOW_MODAL: u8 = 1 << 3;
         const META_TURNED: u8 = 1 << 4;
+        const META_MODAL_EXEMPT: u8 = 1 << 5;
         const META_COMPARE_MASK: u8 = !META_TURNED;
 
         let cur_flags = (u8::from(!self.motion.flying.is_empty()) * META_FLYING)
             | (u8::from(self.kbd.modal_scope.is_some()) * META_MODAL_SCOPE)
             | (u8::from(self.has_window_modal()) * META_WINDOW_MODAL)
+            | (u8::from(self.has_modal_exempt()) * META_MODAL_EXEMPT)
             | (u8::from(!self.paint.turn_scratch.is_empty()) * META_TURNED);
         let cur_meta = types::HitGeomMeta {
             scale_bits: self.env.scale.to_bits(),

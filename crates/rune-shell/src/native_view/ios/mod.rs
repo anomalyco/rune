@@ -27,7 +27,7 @@ use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowH
 
 use rune_core::fx::{FxBuildHasher, FxHashMap};
 
-use super::cutout::{ClipMask, MaskPlan};
+use super::cutout::ClipMask;
 use super::focus::{FocusDir, FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::{
     AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices,
@@ -185,7 +185,7 @@ thread_local! {
 fn set_ios_clip_mask(clip_ptr: usize, mask: ClipMask) {
     IOS_CLIP_MASKS.with(|m| {
         let mut map = m.borrow_mut();
-        if matches!(mask.plan, MaskPlan::None) {
+        if mask.is_empty() {
             map.remove(&clip_ptr);
         } else {
             map.insert(clip_ptr, mask);
@@ -392,15 +392,21 @@ impl Backend {
         let (Some(clip), Some(container)) = (self.clip.as_ref(), self.container.as_ref()) else {
             return;
         };
+        let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
         let cutouts_changed = prev.is_none_or(|p| p.cutouts != next.cutouts);
+        let rounded_changed = prev.is_none_or(|p| p.rounded_clip != next.rounded_clip);
+        let has_mask = !next.cutouts.is_empty() || next.rounded_clip.is_some();
         let mask_changed = cutouts_changed
-            || (!next.cutouts.is_empty()
+            || rounded_changed
+            || (has_mask
                 && prev.is_none_or(|p| {
                     p.clip_frame[2] != next.clip_frame[2]
                         || p.clip_frame[3] != next.clip_frame[3]
-                }));
+                }))
+            || (next.rounded_clip.is_some() && !next.cutouts.is_empty() && inner_changed);
         let next_mask = mask_changed.then(|| {
             ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone())
+                .with_rounded_clip(next.rounded_clip)
         });
         // SAFETY: main-thread `UIView` and `CALayer` setters on our live owned views.
         unsafe {
@@ -425,11 +431,13 @@ impl Backend {
             }
             if let Some(mask) = next_mask.as_ref() {
                 let clip_layer: *mut AnyObject = msg_send![clip, layer];
+                let cont_layer: *mut AnyObject = msg_send![container, layer];
                 if let Some(layer) = clip_layer.as_ref() {
-                    super::apple_mask::apply_clip_mask(layer, next.clip_frame[2], next.clip_frame[3], mask);
+                    let cont_arg = cont_layer.as_ref().map(|l| (l, next.inner_frame));
+                    super::apple_mask::apply_clip_mask_layers(layer, next.clip_frame[2], next.clip_frame[3], cont_arg, mask);
                 }
             }
-            if prev.is_none_or(|p| p.inner_frame != next.inner_frame) {
+            if inner_changed {
                 let (): () = msg_send![container, setFrame: cg_rect(next.inner_frame)];
                 resize_subviews_to_bounds(container);
             }

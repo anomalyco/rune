@@ -214,6 +214,124 @@ fn byte_frame_validation_rejects_bad_dimensions_and_plane_lengths() {
     ));
 }
 
+#[test]
+fn as_bytes_hides_padded_frames_and_as_strided_bytes_exposes_stride_and_rows() {
+    let surface = NativeSurface::new();
+    let row0 = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255];
+    let row1 = [10u8, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255];
+
+    // Tightly packed 3x2 BGRA stays accessible via both as_bytes() and as_strided_bytes().
+    let mut packed = Vec::with_capacity(24);
+    packed.extend_from_slice(&row0);
+    packed.extend_from_slice(&row1);
+    surface
+        .push_bytes(
+            ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [packed.clone(), Vec::new()]),
+            1,
+        )
+        .unwrap();
+    let vf = surface.latest_video_frame().unwrap();
+    assert_eq!(vf.as_bytes().unwrap().planes[0], packed);
+    assert_eq!(vf.stride_bytes(), Some(12));
+    let view: StridedByteFrameView<'_> = vf.as_strided_bytes().unwrap();
+    assert_eq!(view.stride_bytes, 12);
+    assert_eq!(view.plane0_row(0), Some(row0.as_slice()));
+    assert_eq!(view.plane0_row(1), Some(row1.as_slice()));
+    assert_eq!(view.plane0_row(2), None);
+
+    // Padded 3x2 BGRA with stride 16 and exact 28 bytes returns None from as_bytes().
+    let mut padded = Vec::with_capacity(28);
+    padded.extend_from_slice(&row0);
+    padded.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    padded.extend_from_slice(&row1);
+    surface
+        .push_strided_bytes(
+            ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [padded, Vec::new()])
+                .with_stride_bytes(16),
+            2,
+        )
+        .unwrap();
+    let vf = surface.latest_video_frame().unwrap();
+    assert_eq!(vf.storage_kind(), FrameStorageKind::Cpu);
+    assert!(vf.as_bytes().is_none());
+    assert_eq!(vf.stride_bytes(), Some(16));
+    let view = vf.as_strided_bytes().unwrap();
+    assert_eq!(view.stride_bytes, 16);
+    assert_eq!(view.plane0_row(0), Some(row0.as_slice()));
+    assert_eq!(view.plane0_row(1), Some(row1.as_slice()));
+    assert_eq!(view.plane0_row(2), None);
+    assert!(format!("{view:?}").contains("stride_bytes: 16"));
+
+    // Strided push with tight stride and exact length still satisfies as_bytes(); trailing bytes
+    // past the active image hide it from as_bytes() while remaining readable via as_strided_bytes().
+    surface
+        .push_strided_bytes(
+            ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [packed.clone(), Vec::new()])
+                .with_stride_bytes(12),
+            3,
+        )
+        .unwrap();
+    let vf = surface.latest_video_frame().unwrap();
+    assert!(vf.as_bytes().is_some());
+    assert_eq!(vf.stride_bytes(), Some(12));
+
+    let mut trailing = packed;
+    trailing.extend_from_slice(&[0xAA; 8]);
+    surface
+        .push_strided_bytes(
+            ByteFrame::new(3, 2, Format::Bgra, ColorInfo::default(), [trailing, Vec::new()])
+                .with_stride_bytes(12),
+            4,
+        )
+        .unwrap();
+    let vf = surface.latest_video_frame().unwrap();
+    assert!(vf.as_bytes().is_none());
+    assert_eq!(vf.as_strided_bytes().unwrap().plane0_row(1), Some(row1.as_slice()));
+
+    // Single-row frame with stride > width * bpp stays hidden from as_bytes().
+    surface
+        .push_strided_bytes(
+            ByteFrame::new(3, 1, Format::Bgra, ColorInfo::default(), [row0.to_vec(), Vec::new()])
+                .with_stride_bytes(16),
+            5,
+        )
+        .unwrap();
+    let vf = surface.latest_video_frame().unwrap();
+    assert!(vf.as_bytes().is_none());
+    assert_eq!(vf.stride_bytes(), Some(16));
+    assert_eq!(vf.as_strided_bytes().unwrap().plane0_row(0), Some(row0.as_slice()));
+
+    // 8-byte-per-pixel Rgba16Float (2x2, packed row 16, stride 24) and biplanar NV12 (4x2).
+    let mut f16 = vec![0x55u8; 40];
+    f16[24..40].copy_from_slice(&[0x99u8; 16]);
+    surface
+        .push_strided_bytes(
+            ByteFrame::new(2, 2, Format::Rgba16Float, ColorInfo::default(), [f16, Vec::new()])
+                .with_stride_bytes(24),
+            6,
+        )
+        .unwrap();
+    let vf = surface.latest_video_frame().unwrap();
+    assert!(vf.as_bytes().is_none());
+    assert_eq!(vf.stride_bytes(), Some(24));
+    assert_eq!(vf.as_strided_bytes().unwrap().plane0_row(1), Some([0x99u8; 16].as_slice()));
+
+    let nv12 = VideoFrame::from_bytes(
+        ByteFrame::new(
+            4,
+            2,
+            Format::Nv12Video,
+            ColorInfo::default(),
+            [vec![1, 2, 3, 4, 5, 6, 7, 8], vec![128; 4]],
+        ),
+        7,
+    )
+    .unwrap();
+    assert!(nv12.as_bytes().is_some());
+    assert_eq!(nv12.stride_bytes(), Some(4));
+    assert_eq!(nv12.as_strided_bytes().unwrap().plane0_row(1), Some([5u8, 6, 7, 8].as_slice()));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_render_applies_crop_and_rotations_without_padding_bleed() {

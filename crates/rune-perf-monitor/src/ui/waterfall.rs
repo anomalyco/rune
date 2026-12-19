@@ -359,6 +359,7 @@ pub(crate) fn push_hatch_rect(
 
 /// Draws one horizontal sequential waterfall segment inside a track of `size`.
 pub(crate) fn build_waterfall_segment_shape(
+    shape: Shape,
     size: [f32; 2],
     left_frac: f32,
     width_frac: f32,
@@ -373,20 +374,21 @@ pub(crate) fn build_waterfall_segment_shape(
         && h >= 1.0
         && width_frac > 0.0)
     {
-        return Shape::new();
+        return shape;
     }
     let x0 = (left_frac.clamp(0.0, 1.0) * w).clamp(0.0, (w - 1.5).max(0.0));
     let avail = (w - x0).clamp(0.0, w);
     let seg_w = (width_frac.clamp(0.0, 1.0) * w).clamp(2.0f32.min(avail), avail);
     if seg_w <= 0.0 {
-        return Shape::new();
+        return shape;
     }
     let radius = (h * 0.5).min(2.0);
-    Shape::new().rounded_rect([x0, 0.0, seg_w, h], radius, fill)
+    shape.rounded_rect([x0, 0.0, seg_w, h], radius, fill)
 }
 
 /// Draws a 45-degree hatched horizontal waterfall segment for residual `Unattributed` work.
 pub(crate) fn build_waterfall_hatch_shape(
+    shape: Shape,
     size: [f32; 2],
     left_frac: f32,
     width_frac: f32,
@@ -402,20 +404,21 @@ pub(crate) fn build_waterfall_hatch_shape(
         && h >= 1.0
         && width_frac > 0.0)
     {
-        return Shape::new();
+        return shape;
     }
     let x0 = (left_frac.clamp(0.0, 1.0) * w).clamp(0.0, (w - 1.5).max(0.0));
     let avail = (w - x0).clamp(0.0, w);
     let seg_w = (width_frac.clamp(0.0, 1.0) * w).clamp(2.0f32.min(avail), avail);
     if seg_w <= 0.0 {
-        return Shape::new();
+        return shape;
     }
     let radius = (h * 0.5).min(2.0);
-    push_hatch_rect(Shape::new(), [x0, 0.0, seg_w, h], radius, bg, stroke, 4.2)
+    push_hatch_rect(shape, [x0, 0.0, seg_w, h], radius, bg, stroke, 4.2)
 }
 
 /// Draws ONE continuous vertical dashed vsync hairline spanning all waterfall tracks at `budget_frac`.
 pub(crate) fn build_budget_hairline_shape(
+    mut shape: Shape,
     size: [f32; 2],
     scale: f32,
     budget_frac: f32,
@@ -423,7 +426,7 @@ pub(crate) fn build_budget_hairline_shape(
 ) -> Shape {
     let [w, h] = size;
     if !(w.is_finite() && h.is_finite() && budget_frac.is_finite() && w >= 1.0 && h >= 1.0) {
-        return Shape::new();
+        return shape;
     }
     let sc = if scale.is_finite() && scale > 0.0 {
         scale.max(0.25)
@@ -432,7 +435,6 @@ pub(crate) fn build_budget_hairline_shape(
     };
     let line_w = hairline(1.0 / sc, w).max(1.0);
     let x = (budget_frac.clamp(0.0, 1.0) * w).clamp(0.0, (w - line_w).max(0.0));
-    let mut shape = Shape::new();
     let mut y = 0.0f32;
     while y < h {
         let dh = 3.0f32.min(h - y);

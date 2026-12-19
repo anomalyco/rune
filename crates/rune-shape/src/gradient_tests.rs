@@ -102,6 +102,7 @@ fn shape_gradient_builders_overlaps_and_trimmed() {
     let half = single.drawn(0.5);
     match half.ops.as_slice() {
         [Op::FillCompoundGradient { gradient, .. }] => {
+            let gradient = half.gradient(*gradient);
             assert!((gradient.stops()[0].1.a - 0.5).abs() < 1e-5);
             assert!((gradient.stops()[1].1.a - 0.5).abs() < 1e-5);
         }
@@ -318,7 +319,7 @@ fn gradient_size_invariants() {
     assert_eq!(std::mem::size_of::<super::Stops>(), 48);
     assert_eq!(std::mem::size_of::<Gradient>(), 72);
     assert_eq!(std::mem::size_of::<Op>(), 48);
-    assert_eq!(std::mem::size_of::<Shape>(), 40);
+    assert_eq!(std::mem::size_of::<Shape>(), 64);
 }
 
 #[test]

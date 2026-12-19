@@ -178,20 +178,23 @@ pub fn cow_common_suffix_deque<'a, T: Copy>(
 }
 
 #[inline]
-fn with_key_common_prefix_slice<T: Copy>(
+fn scan_with_key_deque<T: Copy>(
     st: T,
     key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
-    slice: &[RowKey],
-    base_idx: usize,
+    existing: &VecDeque<RowKey>,
+    scan: CommonScan,
 ) -> usize {
-    for (i, exp) in slice.iter().enumerate() {
+    let matches = |i: usize, exp: &RowKey| {
         let mut matched = exp.as_bytes().is_empty();
-        key(st, base_idx + i, &mut |k| matched = exp.eq_str(k));
-        if !matched {
-            return i;
+        key(st, i, &mut |k| matched = exp.eq_str(k));
+        matched
+    };
+    match scan {
+        CommonScan::Prefix { limit } => common_prefix_deque(existing, limit, &matches),
+        CommonScan::Suffix { prefix, count } => {
+            common_suffix_deque(existing, prefix, count, &matches)
         }
     }
-    slice.len()
 }
 
 #[inline]
@@ -201,37 +204,7 @@ pub(super) fn with_key_common_prefix_deque<T: Copy>(
     existing: &VecDeque<RowKey>,
     limit: usize,
 ) -> usize {
-    let (front, back) = existing.as_slices();
-    let f_lim = limit.min(front.len());
-    let matched_front = with_key_common_prefix_slice(st, key, &front[..f_lim], 0);
-    if matched_front < f_lim || f_lim == limit {
-        return matched_front;
-    }
-    let b_lim = limit - f_lim;
-    f_lim + with_key_common_prefix_slice(st, key, &back[..b_lim], f_lim)
-}
-
-#[inline]
-fn with_key_common_suffix_slice<T: Copy>(
-    st: T,
-    key: &impl Fn(T, usize, &mut dyn FnMut(&str)),
-    slice: &[RowKey],
-    new_end_idx: usize,
-) -> usize {
-    let len = slice.len();
-    let mut k = 0usize;
-    while k < len {
-        let old_i = len - 1 - k;
-        let new_i = new_end_idx - 1 - k;
-        let exp = &slice[old_i];
-        let mut matched = exp.as_bytes().is_empty();
-        key(st, new_i, &mut |got| matched = exp.eq_str(got));
-        if !matched {
-            break;
-        }
-        k += 1;
-    }
-    k
+    scan_with_key_deque(st, key, existing, CommonScan::Prefix { limit })
 }
 
 #[inline]
@@ -242,23 +215,7 @@ pub(super) fn with_key_common_suffix_deque<T: Copy>(
     prefix: usize,
     count: usize,
 ) -> usize {
-    let old_len = existing.len();
-    let max_suf = (old_len - prefix).min(count - prefix);
-    if max_suf == 0 {
-        return 0;
-    }
-    let (front, back) = existing.as_slices();
-    let b_take = max_suf.min(back.len());
-    if b_take > 0 {
-        let b_slice = &back[back.len() - b_take..];
-        let matched_back = with_key_common_suffix_slice(st, key, b_slice, count);
-        if matched_back < b_take || b_take == max_suf {
-            return matched_back;
-        }
-    }
-    let f_take = max_suf - b_take;
-    let f_slice = &front[front.len() - f_take..];
-    b_take + with_key_common_suffix_slice(st, key, f_slice, count - b_take)
+    scan_with_key_deque(st, key, existing, CommonScan::Suffix { prefix, count })
 }
 
 #[inline]
@@ -666,5 +623,69 @@ mod tests {
             shrunk.len(),
         );
         assert_eq!((pre, suf), (3, 3));
+    }
+
+    #[test]
+    fn with_key_prefix_and_suffix_share_short_circuit_and_empty_key_semantics() {
+        let old: Vec<String> = vec![
+            "".to_owned(),
+            "a".to_owned(),
+            "b".to_owned(),
+            "c".to_owned(),
+            "d".to_owned(),
+            "".to_owned(),
+        ];
+        let existing = wrapped_deque(&old);
+        assert!(!existing.as_slices().0.is_empty());
+        assert!(!existing.as_slices().1.is_empty());
+
+        fn emit_key(st: (&[Option<&str>], &Cell<usize>), i: usize, out: &mut dyn FnMut(&str)) {
+            st.1.set(st.1.get() + 1);
+            if let Some(k) = st.0[i] {
+                if k == "b" {
+                    out("ignored-first");
+                }
+                out(k);
+            }
+        }
+
+        let calls = Cell::new(0usize);
+        let same: [Option<&str>; 6] = [None, Some("a"), Some("b"), Some("c"), Some("d"), None];
+        assert_eq!(
+            with_key_common_prefix_deque((same.as_slice(), &calls), &emit_key, &existing, 12),
+            6
+        );
+        assert_eq!(calls.get(), 6);
+
+        let edited: [Option<&str>; 6] = [None, Some("a"), Some("x"), Some("c"), Some("d"), None];
+        calls.set(0);
+        let pre = with_key_common_prefix_deque(
+            (edited.as_slice(), &calls),
+            &emit_key,
+            &existing,
+            edited.len(),
+        );
+        assert_eq!((pre, calls.get()), (2, 3));
+
+        calls.set(0);
+        let suf = with_key_common_suffix_deque(
+            (edited.as_slice(), &calls),
+            &emit_key,
+            &existing,
+            pre,
+            edited.len(),
+        );
+        assert_eq!((suf, calls.get()), (3, 4));
+
+        assert_eq!(
+            with_key_common_suffix_deque(
+                (edited.as_slice(), &calls),
+                &emit_key,
+                &existing,
+                99,
+                edited.len(),
+            ),
+            0
+        );
     }
 }

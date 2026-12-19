@@ -5,11 +5,14 @@
 
 #![allow(unsafe_code)]
 
+use super::container::{AudioSink, WavFileWriter};
 use super::control::{StopOutcome, StoppedDevice};
 use super::meter::Meter;
-use super::{MicPermission, Options, RecordFormat, Recorder, Shared};
+use super::pcm;
+use super::{MicPermission, Options, RecordFormat, Recorder, RecorderError, Shared};
 
 pub(super) const IS_SUPPORTED: bool = true;
+use crate::audio::{AudioInputConfig, AudioInputStream};
 use crate::lock::lock;
 use rune_core::machine::Attempt;
 use rune_objc::av_foundation::{
@@ -121,7 +124,7 @@ pub(super) fn invoke_permission_callback(
 
 /// macOS ends a bundled app that touches the microphone without a usage description; refuse
 /// instead. An unbundled binary is attributed to the terminal that ran it.
-pub(super) fn preflight() -> Result<(), String> {
+pub(super) fn preflight() -> Result<(), RecorderError> {
     let Some(bundle_cls) = lookup_class(c"NSBundle") else {
         return Ok(());
     };
@@ -137,14 +140,16 @@ pub(super) fn preflight() -> Result<(), String> {
     let key = NSString::from_str("NSMicrophoneUsageDescription");
     match bundle.object_for_info_dictionary_key(&key) {
         Some(_) => Ok(()),
-        None => Err("the app's Info.plist has no NSMicrophoneUsageDescription, so macOS won't let it record".into()),
+        None => Err(RecorderError::PermissionDenied(
+            "the app's Info.plist has no NSMicrophoneUsageDescription, so macOS won't let it record".into(),
+        )),
     }
 }
 
 /// An AVAudioRecorder for `path`, not yet prepared or recording: no file and no capture.
-pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AVAudioRecorder>, String> {
+pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AVAudioRecorder>, RecorderError> {
     if lookup_class(c"AVAudioRecorder").is_none() {
-        return Err("the system recorder (AVAudioRecorder) is unavailable".into());
+        return Err(RecorderError::Unsupported("the system recorder (AVAudioRecorder) is unavailable".into()));
     }
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let url = NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()));
@@ -170,7 +175,9 @@ pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AVAu
                 entries.push((AVLinearPCMIsNonInterleaved, NSNumber::new_bool(false)));
             }
             RecordFormat::OpusWebM => {
-                return Err("Opus/WebM recording isn't supported by AVAudioRecorder on macOS yet; use RecordFormat::Aac or RecordFormat::Wav".into());
+                return Err(RecorderError::Unsupported(
+                    "Opus/WebM recording isn't supported by AVAudioRecorder on macOS yet; use RecordFormat::Aac or RecordFormat::Wav".into(),
+                ));
             }
         }
     }
@@ -181,7 +188,7 @@ pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AVAu
     // SAFETY: `url` is a live file `NSURL` and `settings` maps valid `AVAudioSettings` keys to matching `NSNumber` values.
     unsafe { AVAudioRecorder::with_url_settings(&url, &settings) }.map_err(|e| {
         let msg = e.map_or_else(|| "unknown error".to_owned(), |e| e.localized_description().to_string());
-        format!("couldn't record to {}: {msg}", path.display())
+        RecorderError::Io(format!("couldn't record to {}: {msg}", path.display()))
     })
 }
 
@@ -189,41 +196,122 @@ thread_local! {
     static ON_RECORDER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) struct Session {
-    commands: Sender<Command>,
+pub(crate) enum Session {
+    Av(Sender<Command>),
+    Pcm(pcm::Session),
 }
 
 pub(super) enum Command {
     Pause,
     Resume,
-    Stop(Sender<Result<f64, String>>),
+    Stop(Sender<Result<f64, RecorderError>>),
     Cancel(Sender<()>),
 }
 
-pub(super) fn start(shared: &Arc<Shared>, attempt: Attempt, path: &Path, opts: &Options) -> Result<Session, String> {
+fn open_pcm_session(
+    path: Option<&Path>,
+    opts: &Options,
+) -> Result<(AudioInputStream, Box<dyn AudioSink>), RecorderError> {
+    let capture_rate = opts.sample_rate;
+    let channels = opts.channels.clamp(1, 2);
+    let mut cfg = AudioInputConfig::new(capture_rate, channels)
+        .buffer_duration(Duration::from_millis(500));
+    if let Some(id) = opts.device_id.as_deref() {
+        cfg = cfg.device_id(id);
+    }
+    let stream = AudioInputStream::open(cfg)
+        .map_err(|err| RecorderError::from_input(err, opts.device_id.as_deref()))?;
+    let sink: Box<dyn AudioSink> = match path {
+        Some(p) => Box::new(WavFileWriter::create_with_privacy(p, capture_rate, channels, opts.private_file)?),
+        None => Box::new(WavFileWriter::create_memory(capture_rate, channels)),
+    };
+    Ok((stream, sink))
+}
+
+pub(super) fn start(
+    shared: &Arc<Shared>,
+    attempt: Attempt,
+    path: Option<&Path>,
+    opts: &Options,
+) -> Result<Session, RecorderError> {
+    match opts.format {
+        RecordFormat::OpusWebM => {
+            return Err(RecorderError::Unsupported(
+                "Opus/WebM recording isn't supported by AVAudioRecorder on macOS yet; use RecordFormat::Aac or RecordFormat::Wav".into(),
+            ));
+        }
+        RecordFormat::Aac if path.is_none() => {
+            return Err(RecorderError::Unsupported(
+                "in-memory AAC recording isn't supported on macOS; use RecordFormat::Wav".into(),
+            ));
+        }
+        RecordFormat::Aac if opts.private_file => {
+            return Err(RecorderError::Unsupported(
+                "private_file recording isn't supported with RecordFormat::Aac on macOS; use RecordFormat::Wav".into(),
+            ));
+        }
+        RecordFormat::Aac if opts.max_duration.is_some() => {
+            return Err(RecorderError::Unsupported(
+                "max_duration recording isn't supported with RecordFormat::Aac on macOS; use RecordFormat::Wav".into(),
+            ));
+        }
+        RecordFormat::Wav if path.is_none() || opts.private_file || opts.max_duration.is_some() => {
+            let path_owned = path.map(Path::to_path_buf);
+            let path_for_pcm = path_owned.clone();
+            let opts_owned = opts.clone();
+            let max_duration = opts.max_duration;
+            let session = pcm::start_with(shared, attempt, path_for_pcm, max_duration, move || {
+                open_pcm_session(path_owned.as_deref(), &opts_owned)
+            })?;
+            return Ok(Session::Pcm(session));
+        }
+        RecordFormat::Aac | RecordFormat::Wav => {}
+    }
+    let path = path
+        .ok_or_else(|| {
+            RecorderError::Unsupported("in-memory recording requires RecordFormat::Wav on macOS".into())
+        })?
+        .to_path_buf();
     let (commands, rx) = mpsc::channel();
-    let (weak, path, opts) = (Arc::downgrade(shared), path.to_path_buf(), opts.clone());
+    let (weak, opts) = (Arc::downgrade(shared), opts.clone());
     std::thread::Builder::new()
         .name("rune-recorder".into())
         .spawn(move || run(weak, attempt, path, opts, rx))
-        .map_err(|e| format!("couldn't start the recorder thread: {e}"))?;
-    Ok(Session { commands })
+        .map_err(|e| RecorderError::Backend(format!("couldn't start the recorder thread: {e}")))?;
+    Ok(Session::Av(commands))
 }
 
 pub(super) fn pause(session: &Session) {
-    session.commands.send(Command::Pause).ok();
+    match session {
+        Session::Av(commands) => {
+            commands.send(Command::Pause).ok();
+        }
+        Session::Pcm(s) => pcm::pause(s),
+    }
 }
 
 pub(super) fn resume(session: &Session) {
-    session.commands.send(Command::Resume).ok();
+    match session {
+        Session::Av(commands) => {
+            commands.send(Command::Resume).ok();
+        }
+        Session::Pcm(s) => pcm::resume(s),
+    }
 }
 
-fn stop_blocking(session: Session) -> Result<StoppedDevice, String> {
-    let (reply, done) = mpsc::channel();
-    session.commands.send(Command::Stop(reply)).map_err(|_| "the recording already ended".to_string())?;
-    done.recv_timeout(REPLY_PATIENCE)
-        .unwrap_or_else(|_| Err("the recorder didn't stop".into()))
-        .map(StoppedDevice::from_duration)
+fn stop_blocking(session: Session) -> Result<StoppedDevice, RecorderError> {
+    match session {
+        Session::Av(commands) => {
+            let (reply, done) = mpsc::channel();
+            commands
+                .send(Command::Stop(reply))
+                .map_err(|_| RecorderError::Backend("the recording already ended".to_string()))?;
+            done.recv_timeout(REPLY_PATIENCE)
+                .unwrap_or_else(|_| Err(RecorderError::Backend("the recorder didn't stop".into())))
+                .map(StoppedDevice::from_duration)
+        }
+        Session::Pcm(s) => pcm::stop(s),
+    }
 }
 
 pub(super) fn stop(_shared: &Arc<Shared>, _attempt: Attempt, session: Session) -> StopOutcome {
@@ -235,8 +323,13 @@ pub(super) fn stop(_shared: &Arc<Shared>, _attempt: Attempt, session: Session) -
 /// handle dropped while it reported) waiting would deadlock; dropping the session disconnects
 /// it instead, and the thread stops the recorder as soon as its report returns.
 pub(super) fn finish(session: Session) {
-    if !ON_RECORDER_THREAD.try_with(|on| on.get()).unwrap_or(true) {
-        stop_blocking(session).ok();
+    match session {
+        Session::Av(commands) => {
+            if !ON_RECORDER_THREAD.try_with(|on| on.get()).unwrap_or(true) {
+                stop_blocking(Session::Av(commands)).ok();
+            }
+        }
+        Session::Pcm(s) => pcm::finish(s),
     }
 }
 
@@ -248,40 +341,47 @@ pub(super) fn mark_recorder_thread() {
 #[cfg(test)]
 pub(super) fn idle_session() -> (Session, Receiver<Command>) {
     let (commands, rx) = mpsc::channel();
-    (Session { commands }, rx)
+    (Session::Av(commands), rx)
 }
 
 pub(super) fn cancel(session: Session) {
-    let (reply, done) = mpsc::channel();
-    if session.commands.send(Command::Cancel(reply)).is_ok() {
-        done.recv_timeout(REPLY_PATIENCE).ok();
+    match session {
+        Session::Av(commands) => {
+            let (reply, done) = mpsc::channel();
+            if commands.send(Command::Cancel(reply)).is_ok() {
+                done.recv_timeout(REPLY_PATIENCE).ok();
+            }
+        }
+        Session::Pcm(s) => pcm::cancel(s),
     }
 }
 
 /// Prepares and starts the recorder: (recorder, the input device it started on).
-fn open(path: &Path, opts: &Options) -> Result<(Retained<AVAudioRecorder>, Option<u32>), String> {
-    let default = default_input().ok_or("no microphone is connected")?;
+fn open(path: &Path, opts: &Options) -> Result<(Retained<AVAudioRecorder>, Option<u32>), RecorderError> {
+    let default = default_input()
+        .ok_or_else(|| RecorderError::DeviceNotFound("no microphone is connected".into()))?;
     let device = match opts.device_id.as_deref() {
         Some(uid) => {
             let found = crate::audio::input::macos::find_input_device_id(uid)
-                .ok_or_else(|| format!("input device '{uid}' was not found"))?;
+                .ok_or_else(|| RecorderError::DeviceNotFound(format!("input device '{uid}' was not found")))?;
             if found != default {
-                return Err(format!(
+                return Err(RecorderError::Unsupported(format!(
                     "recording to a non-default device ('{uid}') isn't supported by AVAudioRecorder yet; use AudioInputStream for per-device capture"
-                ));
+                )));
             }
             found
         }
         None => default,
     };
+    // `start()` rejects `private_file` and `max_duration` for AAC and routes WAV to `pcm`.
     let recorder = make_recorder(path, opts)?;
     recorder.set_metering_enabled(true);
     if !recorder.prepare_to_record() {
-        return Err(format!("couldn't create {}", path.display()));
+        return Err(RecorderError::Io(format!("couldn't create {}", path.display())));
     }
     if !recorder.record() {
         let _deleted = recorder.delete_recording();
-        return Err("couldn't start recording from the microphone".into());
+        return Err(RecorderError::Backend("couldn't start recording from the microphone".into()));
     }
     Ok((recorder, Some(device)))
 }
@@ -360,7 +460,7 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
                 match lost {
                     Some(reason) => {
                         stop();
-                        shared.interrupted(attempt, reason.into(), recorded);
+                        shared.interrupted(attempt, RecorderError::DeviceLost(reason.into()), recorded);
                         true
                     }
                     None => false,

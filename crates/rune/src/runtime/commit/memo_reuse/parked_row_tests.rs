@@ -571,3 +571,364 @@ fn build_parked_subtree_preserves_cold_and_rare_rc_when_live_empty_and_detaches_
             .is_some_and(|r| r.live.iter().all(|b| b.seen.is_some()))
     );
 }
+
+#[test]
+fn tx_cold_scroll_affects_path_matches_target_and_fails_closed() {
+    use crate::{ScrollAnchor, Tx};
+
+    type Ask = fn(&mut Tx);
+    let affects = |path: &str, apply: Ask| {
+        let mut tx = Tx::default();
+        apply(&mut tx);
+        tx.cold().is_some_and(|c| c.scroll_affects_path(path))
+    };
+
+    let target = "root/session/scroll-ses_123";
+    assert!(!affects(target, |tx| tx.set_title("no-scroll")));
+    let unrelated: [(&str, Ask); 12] = [
+        ("scroll_to_y", |tx| tx.scroll_to_y("sidebar-scroll", 40.0)),
+        ("scroll_to_x", |tx| tx.scroll_to_x("tab-strip", 40.0)),
+        ("scroll_to", |tx| tx.scroll_to("sidebar-scroll", 0.0, 40.0)),
+        ("scroll_to_bottom", |tx| tx.scroll_to_bottom("sidebar-scroll")),
+        ("scroll_page", |tx| tx.scroll_page("sidebar-scroll", 1)),
+        ("fling", |tx| tx.fling("sidebar-scroll", [0.0, -400.0])),
+        ("stop_scroll", |tx| tx.stop_scroll("sidebar-scroll")),
+        ("release_stick_bottom", |tx| tx.release_stick_bottom("sidebar-scroll")),
+        ("suffix_collision_tail", |tx| tx.scroll_to_y("scroll-ses_123-other", 10.0)),
+        ("suffix_collision_head", |tx| tx.scroll_to_y("other-scroll-ses_123", 10.0)),
+        ("scoped_into_view", |tx| tx.scroll_into_view_in("tab-strip", "tab-0")),
+        ("scoped_center", |tx| tx.scroll_center_in("sidebar-scroll", "side-0")),
+    ];
+    for (name, ask) in unrelated {
+        assert!(!affects(target, ask), "{name} should not affect {target}");
+    }
+    assert!(!affects("root/pane-a/scroll", |tx| tx.scroll_to_y("pane-b/scroll", 10.0)));
+    assert!(!affects("root/pane-a/scroll", |tx| tx.scroll_to_y("pane-b/scroll/child", 10.0)));
+    assert!(!affects("root/#0", |tx| tx.scroll_to_y("root/sidebar", 10.0)));
+
+    let affecting: [(&str, Ask); 18] = [
+        ("key_y", |tx| tx.scroll_to_y("scroll-ses_123", 0.0)),
+        ("keyed_suffix_y", |tx| tx.scroll_to_y("session/scroll-ses_123", 10.0)),
+        ("full_path_y", |tx| tx.scroll_to_y("root/session/scroll-ses_123", 10.0)),
+        ("descendant_keyed", |tx| tx.scroll_to_y("scroll-ses_123/rows/r-1", 10.0)),
+        ("descendant_full", |tx| tx.scroll_to_y("root/session/scroll-ses_123/rows/r-1", 10.0)),
+        ("scroll_to_bottom", |tx| tx.scroll_to_bottom("scroll-ses_123")),
+        ("scroll_page", |tx| tx.scroll_page("scroll-ses_123", 1)),
+        ("fling", |tx| tx.fling("scroll-ses_123", [0.0, -400.0])),
+        ("stop_scroll", |tx| tx.stop_scroll("scroll-ses_123")),
+        ("release_stick_bottom", |tx| tx.release_stick_bottom("scroll-ses_123")),
+        ("scoped_ancestor", |tx| tx.scroll_into_view_in("session", "r-1")),
+        ("scoped_self", |tx| tx.scroll_into_view_in("scroll-ses_123", "r-1")),
+        ("unscoped_into_view", |tx| tx.scroll_into_view("tab-0")),
+        ("unscoped_center", |tx| tx.scroll_center("tab-0")),
+        ("scroll_key_to", |tx| tx.scroll_key_to("side-0", 0.0)),
+        ("scroll_key_center_at", |tx| tx.scroll_key_center_at("side-0", 0.0)),
+        ("scroll_to_anchor", |tx| tx.scroll_to_anchor(ScrollAnchor::new("side-0", 0.0))),
+        ("empty_selector", |tx| tx.scroll_to_y("", 0.0)),
+    ];
+    for (name, ask) in affecting {
+        assert!(affects(target, ask), "{name} must affect {target}");
+    }
+    assert!(affects("root/session/#0/scroll-ses_123", |tx| tx.scroll_to_y("session/scroll-ses_123", 10.0)));
+    assert!(affects("root/#!a%2Fb", |tx| tx.scroll_to_y("a/b", 10.0)));
+    assert!(affects("root/#0", |tx| tx.scroll_to_y("root/#0/child", 10.0)));
+    assert!(affects("", |tx| tx.scroll_to_y("sidebar-scroll", 10.0)));
+    assert!(affects("", |tx| tx.scroll_into_view_in("sidebar-scroll", "side-0")));
+}
+
+#[test]
+fn parked_virtual_window_reuses_on_unrelated_scroll_and_blocks_on_target_or_unscoped_reveal() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::{GrowthSpec, ScrollSpec, TextStyle, Tx};
+
+    struct State {
+        use_region: bool,
+        tab: u8,
+        builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let sidebar = col()
+            .key("sidebar-scroll")
+            .w_full()
+            .h(60.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..20).map(|i| {
+                text(format!("Side {i}"))
+                    .key(format!("side-{i}"))
+                    .h(28.0)
+                    .font(TextStyle::new(12.0, 400.0))
+            }));
+        let tabs = col()
+            .key("tab-strip")
+            .w_full()
+            .h(32.0)
+            .scroll_x()
+            .child(row().gap(6.0).children((0..12).map(|i| {
+                text(format!("Tab {i}"))
+                    .key(format!("tab-btn-{i}"))
+                    .padding(4.0)
+                    .font(TextStyle::new(12.0, 400.0))
+            })));
+        let body = if s.tab == 0 {
+            let build_pane = || {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                60,
+                                28.0,
+                                |_: &State, i| Cow::Owned(format!("r-{i}")),
+                                |st: &State, i| {
+                                    st.builds.set(st.builds.get() + 1);
+                                    row().w_full().h(28.0).padding(4.0).child(
+                                        text(format!("Row {i}"))
+                                            .font(TextStyle::new(12.0, 400.0))
+                                            .key("lbl"),
+                                    )
+                                },
+                            ),
+                    )
+            };
+            if s.use_region {
+                crate::memo::region("vtab-0", build_pane)
+            } else {
+                build_pane().key("vtab-0")
+            }
+        } else {
+            col().key("other-tab").w_full().grow(1.0).child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().children([sidebar, tabs, body])
+    }
+
+    let settle = |rt: &mut Runtime<State>| {
+        rt.frame(0.0);
+        for _ in 0..80 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    };
+
+    let run = |label: &str, expect_reuse: bool, apply: fn(&mut Tx)| {
+        let builds_m = Rc::new(Cell::new(0usize));
+        let mut rt_m = Runtime::new(
+            State { use_region: true, tab: 0, builds: Rc::clone(&builds_m) },
+            view,
+            (420.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        let mut rt_f = Runtime::new(
+            State { use_region: false, tab: 0, builds: Rc::new(Cell::new(0)) },
+            view,
+            (420.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt_m);
+        settle(&mut rt_f);
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.tab = 1;
+            });
+            settle(rt);
+        }
+        assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1, "{label}: vtab-0 must park");
+        let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
+        builds_m.set(0);
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| {
+                tx.instant();
+                apply(tx);
+                s.tab = 0;
+            });
+            settle(rt);
+        }
+        assert_same_tree(&rt_m, &rt_f, label);
+        let spliced = rt_m.commit.memo_reuse.parked.splice_count() > splices_before;
+        if expect_reuse {
+            assert!(spliced, "{label}: unrelated scroll must allow warm parked splice");
+            assert_eq!(builds_m.get(), 0, "{label}: warm splice must skip row builds");
+        } else {
+            assert!(!spliced, "{label}: matching or unscoped scroll must block warm parked splice");
+            assert!(builds_m.get() > 0, "{label}: blocked splice must rebuild rows");
+        }
+    };
+
+    run("unrelated-scroll-y", true, |tx| tx.scroll_to_y("sidebar-scroll", 40.0));
+    run("unrelated-scroll-x", true, |tx| tx.scroll_to_x("tab-strip", 40.0));
+    run("unrelated-scoped-reveal", true, |tx| tx.scroll_into_view_in("sidebar-scroll", "side-12"));
+    run("target-scrollport-y", false, |tx| tx.scroll_to_y("vtab-0", 0.0));
+    run("target-list-key-y", false, |tx| tx.scroll_to_y("rows", 120.0));
+    run("target-scoped-reveal", false, |tx| tx.scroll_into_view_in("vtab-0", "r-40"));
+    run("unscoped-reveal", false, |tx| tx.scroll_into_view("side-12"));
+    run("unscoped-key-anchor", false, |tx| tx.scroll_key_to("side-12", 0.0));
+}
+
+#[test]
+fn candidate_scoped_park_seeding_reuses_scratch_and_promotes_parked_text() {
+    use std::borrow::Cow;
+
+    use crate::{GrowthSpec, ScrollSpec, Tx, TxHandler, VirtualFill};
+
+    struct ScopedState {
+        active: usize,
+        wrap_row_memo: bool,
+        shared: TxHandler,
+        tick: u32,
+    }
+
+    fn view(s: &ScopedState, _: &mut Cx<ScopedState>) -> El {
+        let holder_handler = s.shared.clone();
+        let unrelated = memo("unrelated-holder", 1u32, move || {
+            el().key("unrelated").size(10.0, 10.0).on_press(holder_handler)
+        });
+        let body = if s.active == 0 {
+            crate::memo::region("list-tab", || {
+                col()
+                    .key("scroll-host")
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_fill(VirtualFill::Eager)
+                            .virtual_rows(
+                                6,
+                                20.0,
+                                |_: &ScopedState, i| Cow::Owned(format!("vr-{i}")),
+                                |st: &ScopedState, i| {
+                                    let h = st.shared.clone();
+                                    if st.wrap_row_memo {
+                                        memo(format!("vr-m-{i}"), 1u32, move || {
+                                            el().size(40.0, 20.0).on_press(h)
+                                        })
+                                    } else {
+                                        el().size(40.0, 20.0).on_press(h)
+                                    }
+                                },
+                            ),
+                    )
+            })
+        } else {
+            memo("text-tab", 1u32, || {
+                col().key("tt").w_full().h(200.0).children([
+                    text("parked-tab-alpha").key("t0"),
+                    text("parked-tab-beta").key("t1"),
+                    text("parked-tab-gamma").key("t2"),
+                    el().size(4.0, 4.0).key("pad"),
+                ])
+            })
+        };
+        let pulse = el()
+            .key("pulse")
+            .size(10.0, 10.0)
+            .opacity(if s.tick.is_multiple_of(2) { 1.0 } else { 0.9 });
+        col().key("root").w_full().h_full().children([unrelated, pulse, body])
+    }
+
+    let make_rt = |wrap_row_memo: bool, large: bool| -> Runtime<ScopedState> {
+        let shared = if large {
+            let payload = [0x5Au8; 4096];
+            TxHandler::new(move |_: &mut ScopedState, _: &mut Tx| {
+                std::hint::black_box(payload);
+            })
+        } else {
+            TxHandler::new(|_: &mut ScopedState, _: &mut Tx| {})
+        };
+        let mut rt = Runtime::new(
+            ScopedState { active: 0, wrap_row_memo, shared, tick: 0 },
+            view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
+        assert!(rt.commit.memo_reuse.park_scratch.is_empty());
+        rt
+    };
+
+    // 1. Unmemoized virtual rows sharing a `TxHandler` with an unrelated mounted memo are counted
+    // conservatively (once across rows via `local_seen`) because unrelated memos are not seeded.
+    let unmemo_small = make_rt(false, false).commit.memo_reuse.parked.total_bytes();
+    let unmemo_large = make_rt(false, true).commit.memo_reuse.parked.total_bytes();
+    assert!(
+        unmemo_large >= unmemo_small + 4096 && unmemo_large < unmemo_small + 8192,
+        "unrelated mounted memo must not suppress shared closure bytes (small={unmemo_small}, large={unmemo_large})",
+    );
+
+    // 2. Nested `FlatTarget::Memo` rows inside the parked region are seeded and excluded.
+    let nested_small = make_rt(true, false).commit.memo_reuse.parked.total_bytes();
+    let mut rt = make_rt(true, true);
+    let nested_large = rt.commit.memo_reuse.parked.total_bytes();
+    assert!(
+        nested_large < nested_small + 1024,
+        "nested FlatTarget::Memo closures must be deduplicated (small={nested_small}, large={nested_large})",
+    );
+
+    // 3. `ParkStageScratch` stays cleared yet retains capacity across repeated staging passes, and
+    // parking `text-tab` promotes its single-hit layouts past `PROB_MAX_AGE_COMMITS`.
+    let cap_after_first = rt.commit.memo_reuse.park_scratch.capacity_bytes();
+    assert!(cap_after_first > 0, "park_scratch must retain scratch capacity after staging");
+
+    // Switch back to tab 0 (parking `text-tab`), then advance 3 unrelated commits.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active = 0;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo_reuse.park_scratch.is_empty());
+    assert!(rt.commit.memo_reuse.park_scratch.capacity_bytes() >= cap_after_first);
+    assert_eq!(rt.commit.memo_reuse.parked.retained_text_layout_count(), 0);
+
+    for _ in 0..3 {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tick += 1;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    let splices_before = rt.commit.memo_reuse.parked.splice_count();
+    #[cfg(feature = "text-full")]
+    let shaped_before = rt.text.shaped;
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo_reuse.parked.splice_count() > splices_before);
+    #[cfg(feature = "text-full")]
+    {
+        assert!(
+            rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("t0") && n.text_layout().is_some()),
+            "spliced tab text must re-link its cached TextLayout",
+        );
+        assert_eq!(
+            rt.text.shaped,
+            shaped_before,
+            "promoted single-hit parked tab text must not reshape after 3 commits",
+        );
+    }
+
+    rt.rest();
+    assert_eq!(rt.commit.memo_reuse.park_scratch.capacity_bytes(), 0);
+}

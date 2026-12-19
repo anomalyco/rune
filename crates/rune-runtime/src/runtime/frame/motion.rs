@@ -282,8 +282,7 @@ impl RuntimeCore {
             }
         }
         self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
-        self.paint
-            .record_moved(self.scene.paint_changed().iter().copied());
+        hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
         self.commit.sync_scene_gauge(&self.scene);
         pending_dirty
     }
@@ -434,8 +433,7 @@ impl RuntimeCore {
         }
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
-        self.paint
-            .record_moved(self.scene.paint_changed().iter().copied());
+        hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
         let filled_text = hooks::paint::fill_text(self);
         self.project_shape_links();
         let mut non_text_fill = animating;
@@ -480,6 +478,7 @@ impl RuntimeCore {
         let scroll_moved = scroll_anim || scroll_clamped || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
             && hooks::paint::sync_scroll_observers_before_build(self, app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
+        self.paint.repaint_pending = false;
         self.paint.begin_frame();
         self.begin_exit_mask();
         let forced_off = hooks::paint::keep_off_once(&self.paint);

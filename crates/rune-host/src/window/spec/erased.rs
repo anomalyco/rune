@@ -147,6 +147,10 @@ impl AnyWindowSpec {
     #[doc(hidden)] pub fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
         self.0.wants_mobile_prewarm(env_cpu_first)
     }
+    #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn android_render_policy(&self) -> crate::platform::target_hooks::AndroidRenderPolicy {
+        self.0.android_render_policy()
+    }
 
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn into_android_page(self, subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage {
@@ -198,6 +202,8 @@ trait ErasedWindow {
     fn start(self: Box<Self>, inherited: crate::app::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool;
+    #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
+    fn android_render_policy(&self) -> crate::platform::target_hooks::AndroidRenderPolicy { Default::default() }
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     fn into_android_page(self: Box<Self>, subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage;
     #[cfg(target_arch = "wasm32")]
@@ -349,6 +355,10 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
         wants_mobile_prewarm_core(self.spec.app.cpu_first, self.spec.app.gpu.is_some(), env_cpu_first)
+    }
+    #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
+    fn android_render_policy(&self) -> crate::platform::target_hooks::AndroidRenderPolicy {
+        crate::platform::target_hooks::AndroidRenderPolicy::from_app(&self.spec.app)
     }
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     fn into_android_page(self: Box<Self>, subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage {
@@ -701,6 +711,7 @@ mod hosted {
             ) {
                 app.rest_after = after;
             }
+            app.window_options.set_blur_policy_override(self.spec.options.blur_policy_override());
         }
         fn has_playground(&self) -> bool {
             self.spec.app.playground.as_ref().is_some_and(ErasedPlayground::is_enabled) && self.spec.app.attach_playground.is_some()
@@ -715,7 +726,7 @@ mod hosted {
         fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, StartError> { self.spec.app.try_resolve_args(inherited) }
         fn build(self: Box<Self>, req: HostedBuildRequest<'_>, on_core: &mut dyn FnMut(&mut RuntimeCore)) -> Result<HostedBuiltWindow, StartError> {
             let Erased { spec: WindowSpec { key, mut app, options, .. }, handle, secondary } = *self;
-            if req.sync_window_options { app.window_options = options.clone(); }
+            if req.sync_window_options { app.window_options = options.clone(); } else { app.window_options.set_blur_policy_override(options.blur_policy_override()); }
             let shared_defaults = SharedWindowDefaults::from_app(&app);
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             let overlay_defaults = req.attach_guards.then(|| crate::overlay::headless::overlay_defaults_from_app(&app));

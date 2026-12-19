@@ -562,3 +562,381 @@ fn subpixel_scroll_hover_jitter_covers_unphased_vertical_and_horizontal_wheel_ea
     assert!(is_subpixel_scroll_hover_jitter(rt_x.core(), 180.2, 79.8));
     assert!(!is_subpixel_scroll_hover_jitter(rt_x.core(), 180.6, 80.0));
 }
+
+fn test_open_args(node_index: usize) -> crate::runtime::paint::retained::RetainedOpenArgs {
+    crate::runtime::paint::retained::RetainedOpenArgs {
+        node_index,
+        scale: 1.0,
+        r_px: [10.0, 10.0, 210.0, 160.0],
+        r_exact: [10.0, 10.0, 210.0, 160.0],
+        clip_px: [0.0, 0.0, 240.0, 190.0],
+        fade: [0.0; 4],
+        fade_origin: [0.0; 4],
+        parent_rigid: [0.0; 2],
+        has_rounded_clip: false,
+        is_turned: false,
+        in_cache: false,
+        blur: 0.0,
+        lifted: false,
+        isolate: false,
+        layer_depth: 0,
+    }
+}
+
+#[test]
+fn detect_subtree_traits_evaluates_stick_bottom_against_active_wheel_target() {
+    use crate::runtime::scroll::bottom::AT_BOTTOM;
+
+    fn chat_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col()
+            .key("chat-scroll")
+            .absolute(10.0, 10.0)
+            .size(200.0, 150.0)
+            .scroll(ScrollSpec { stick_bottom: true });
+        for i in 0..32usize {
+            list = list.child(
+                el().key(format!("msg-{i}"))
+                    .size(180.0, 28.0)
+                    .fill(if i % 2 == 0 { CARD_A } else { CARD_B }),
+            );
+        }
+        el().w_full().h_full().fill(BG).child(list)
+    }
+
+    let mut rt = Runtime::new((), chat_view, (240.0, 190.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    let _ = rt.frame(0.0);
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+
+    let root_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("chat-scroll"))
+        .expect("chat-scroll node");
+    let root_id = rt.core().tree.nodes[root_idx].id;
+    let args = test_open_args(root_idx);
+
+    assert_eq!(rt.scroll_pinned("chat-scroll"), Some(true));
+    assert!(
+        rt.core().detect_subtree_traits(root_idx, args).1,
+        "pinned stick_bottom scrollport must remain pose-blocked"
+    );
+
+    // Notch 1 UP leaves `st.offset` at `st.max` before the first ease step while the active
+    // `WheelEase` targets above `st.max - AT_BOTTOM`.
+    rt.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    let (offset, max, target) = {
+        let st = &rt.core().scroll.scrolls[&root_id];
+        (
+            st.offset,
+            st.max,
+            st.mode.wheel().expect("active upward WheelEase").target(),
+        )
+    };
+    assert!(offset >= max - AT_BOTTOM);
+    assert!(target < max - AT_BOTTOM);
+    assert!(
+        !rt.core().detect_subtree_traits(root_idx, args).1,
+        "active upward WheelEase clearing AT_BOTTOM must not block detect_subtree_traits"
+    );
+
+    // Aiming back to the bottom keeps the scrollport blocked so re-pinning still runs.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -120.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    assert!(
+        rt.core().detect_subtree_traits(root_idx, args).1,
+        "scrollport retargeted back to bottom must remain pose-blocked"
+    );
+
+    // Even when detached above bottom, an active downward WheelEase targeting bottom stays blocked.
+    rt.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 80.0)
+            .precise(true)
+            .notch(false),
+    );
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    assert!(!rt.core().detect_subtree_traits(root_idx, args).1);
+    rt.core_mut().scroll.scrolls.get_mut(&root_id).unwrap().max = f64::NAN;
+    assert!(
+        rt.core().detect_subtree_traits(root_idx, args).1,
+        "non-finite stick_bottom max must remain pose-blocked"
+    );
+    rt.core_mut().scroll.scrolls.get_mut(&root_id).unwrap().max = max;
+    rt.wheel_event(
+        WheelEvent::new(0.0, -120.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    let down_wheel = rt.core().scroll.scrolls[&root_id]
+        .mode
+        .wheel()
+        .expect("active downward WheelEase");
+    assert!(down_wheel.ends_at_end() && down_wheel.target() >= max - AT_BOTTOM);
+    assert!(
+        rt.core().detect_subtree_traits(root_idx, args).1,
+        "downward WheelEase targeting within AT_BOTTOM must stay pose-blocked"
+    );
+
+}
+
+#[test]
+fn detect_subtree_traits_admits_stationary_inner_scroll_chrome_and_blocks_active() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::present::{ScrollChromeDriver, VerticalNativeBarSnapshot};
+
+    struct StubInnerChrome(Rc<Cell<Option<f64>>>);
+    impl ScrollChromeDriver for StubInnerChrome {
+        fn on_normal_scroll(&self, _: crate::ScrollPos, _: bool, _: bool, _: f64) {}
+        fn snapshot_vertical_native(&self, _: f64) -> Option<VerticalNativeBarSnapshot> {
+            None
+        }
+        fn commit_pose_scroll(
+            &self,
+            _: crate::ScrollPos,
+            _: [f32; 4],
+            _: [f32; 4],
+            _: bool,
+            _: f64,
+        ) {
+        }
+        fn post_pose_hold_wake_at(&self, now: f64) -> Option<f64> {
+            self.0.get().filter(|&until| until.is_finite() && until > now)
+        }
+    }
+
+    let hold_due = Rc::new(Cell::new(None));
+    let mut rt = Runtime::new(
+        Rc::clone(&hold_due),
+        |due: &Rc<Cell<Option<f64>>>, _: &mut Cx<Rc<Cell<Option<f64>>>>| {
+            let drv: Rc<dyn ScrollChromeDriver> = Rc::new(StubInnerChrome(Rc::clone(due)));
+            let inner = col()
+                .key("inner-scroll")
+                .size(180.0, 50.0)
+                .scroll(ScrollSpec::default())
+                .bind_path(move |_, patch| {
+                    patch.native_scroll_chrome(Rc::clone(&drv));
+                })
+                .child(el().size(180.0, 240.0).fill(CARD_A));
+            let wrapper = col()
+                .key("inner-wrap")
+                .size(180.0, 50.0)
+                .child(inner)
+                .child(el().key("scroll-bar").size(6.0, 40.0).fill(CARD_B))
+                .child(el().key("scroll-bar-x").size(40.0, 6.0).fill(CARD_B));
+            el().w_full().h_full().fill(BG).child(
+                col()
+                    .key("outer-scroll")
+                    .absolute(10.0, 10.0)
+                    .size(210.0, 160.0)
+                    .scroll(ScrollSpec::default())
+                    .child(wrapper)
+                    .child(el().size(180.0, 400.0).fill(CARD_B)),
+            )
+        },
+        (240.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    let _ = rt.frame(0.0);
+
+    let find_idx = |rt: &Runtime<Rc<Cell<Option<f64>>>>, key: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key}"))
+    };
+    let root_idx = find_idx(&rt, "outer-scroll");
+    let vbar_id = rt.core().tree.nodes[find_idx(&rt, "scroll-bar")].id;
+    let hbar_id = rt.core().tree.nodes[find_idx(&rt, "scroll-bar-x")].id;
+    let args = test_open_args(root_idx);
+
+    assert!(
+        !rt.core().detect_subtree_traits(root_idx, args).1,
+        "stationary inner scroll_chrome must not block outer detect_subtree_traits"
+    );
+
+    // Active or clock-skewed pending post-pose hold (`clock < hold_until <= now_clock`) blocks
+    // until `clock` reaches `hold_until` and `poll_expired_pose_hold(self.clock)` can expire it.
+    let base_clock = rt.core().clock;
+    hold_due.set(Some(base_clock + 0.05));
+    assert!(
+        rt.core().detect_subtree_traits(root_idx, args).1,
+        "active inner scroll_chrome post-pose hold must block outer detect_subtree_traits"
+    );
+    let mut skewed_wall = crate::ManualClock::new(60.0);
+    skewed_wall.seek(base_clock + 0.1);
+    rt.core_mut().frame.set_test_clock(skewed_wall);
+    assert!(
+        rt.core().detect_subtree_traits(root_idx, args).1,
+        "clock-skewed inner scroll_chrome post-pose hold (clock < hold_until <= now_clock) must stay blocked"
+    );
+    rt.core_mut().clock = base_clock + 0.05;
+    assert!(
+        !rt.core().detect_subtree_traits(root_idx, args).1,
+        "expired inner scroll_chrome hold wake must re-admit outer detect_subtree_traits"
+    );
+    hold_due.set(None);
+
+    for bar_id in [vbar_id, hbar_id] {
+        rt.core_mut().scene.animate(
+            bar_id,
+            rune_motion::prop::OPACITY,
+            0.5,
+            crate::Anim::new(rune_motion::Curve::linear(0.2)),
+        );
+        assert!(rt.core().scene.store().is_node_animating(bar_id));
+        assert!(
+            rt.core().detect_subtree_traits(root_idx, args).1,
+            "animating inner scroll-bar sibling must block outer detect_subtree_traits"
+        );
+        rt.core_mut()
+            .scene
+            .snap(bar_id, rune_motion::prop::OPACITY, 1.0);
+        assert!(!rt.core().detect_subtree_traits(root_idx, args).1);
+    }
+
+    rt.update(|_, tx| tx.scroll_to("inner-scroll", 0.0, 120.0));
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(
+        rt.core().detect_subtree_traits(root_idx, args).1,
+        "actively gliding inner scroller must block outer detect_subtree_traits"
+    );
+}
+
+#[test]
+fn ambient_loop_wake_is_deferred_while_lazy_pose_arm_pending_until_cap() {
+    let mut rt = make_survival_runtime(true, false);
+    let (due, _) = rt
+        .core()
+        .motion
+        .raw_loop_wake()
+        .expect("30 Hz DotCycle must arm raw_loop_wake");
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, -72.0)
+            .at(100.0, 100.0)
+            .precise(false)
+            .notch(true),
+    );
+    rt.core_mut().motion.set_scroll_hold_wake(None);
+    rt.core_mut().clock = due + 0.01;
+    // Simulate a due non-`ambient` deferrable wake (e.g. a waiting animated icon frame) where
+    // `self.ambient` is `None` and `has_continuous_pose_blocker_for` relies on deferral.
+    rt.core_mut().ambient = None;
+    rt.core_mut().motion.add_anim_sources(AnimSource::ICON_ANIM);
+
+    {
+        let bridge = rt.core_mut().paint.present.as_deref_mut().unwrap();
+        assert!(bridge.armed_pose_layer().is_none());
+        assert!(!bridge.already_attempted_arm_for_current_rev());
+        bridge.clear_lazy_pose_arm();
+    }
+    assert!(
+        !super::guard::can_defer_ambient_loop_wake(rt.core(), due + 0.01),
+        "unarmed viewport without wants_lazy_pose_arm must not defer ambient loop_wake"
+    );
+    assert!(
+        rt.core().has_continuous_pose_blocker(),
+        "due non-ambient loop_wake without pending lazy arm must block"
+    );
+
+    rt.core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .unwrap()
+        .request_lazy_pose_arm();
+    assert!(
+        super::guard::can_defer_ambient_loop_wake(rt.core(), due + 0.01),
+        "pending lazy pose arm during active scroll must defer due ambient loop_wake"
+    );
+    assert!(
+        !rt.core().has_continuous_pose_blocker(),
+        "pending lazy pose arm during active scroll must exempt due deferrable loop_wake"
+    );
+
+    // Past `MAX_AMBIENT_LOOP_DEFER`, deferral stops and the blocker returns.
+    rt.core_mut().clock = due + MAX_AMBIENT_LOOP_DEFER + 0.001;
+    assert!(
+        !super::guard::can_defer_ambient_loop_wake(rt.core(), due + MAX_AMBIENT_LOOP_DEFER + 0.001),
+        "pending lazy pose arm deferral must stop at MAX_AMBIENT_LOOP_DEFER"
+    );
+    assert!(rt.core().has_continuous_pose_blocker());
+
+    // Due `scroll_hold_wake` is never deferred while arming.
+    rt.core_mut().clock = due + 0.01;
+    rt.core_mut()
+        .motion
+        .set_scroll_hold_wake(Some((due + 0.005, due + 0.005)));
+    assert!(
+        !super::guard::can_defer_ambient_loop_wake(rt.core(), due + 0.01),
+        "due scroll_hold_wake must never be deferred while arming"
+    );
+    assert!(rt.core().has_continuous_pose_blocker());
+
+    // Structurally failed arm attempts on the current `base_stream_rev` must not keep deferring.
+    rt.core_mut().motion.set_scroll_hold_wake(None);
+    assert!(!rt.core().has_continuous_pose_blocker());
+    rt.core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .unwrap()
+        .note_arm_failed_for_current_rev();
+    assert!(
+        !super::guard::can_defer_ambient_loop_wake(rt.core(), due + 0.01),
+        "failed arm revision must not defer ambient loop_wake"
+    );
+    assert!(rt.core().has_continuous_pose_blocker());
+    rt.present_shutdown();
+
+    // At rest (no active scroll gesture), `wants_lazy_pose_arm` alone must not defer loop_wake.
+    let mut rt_rest = make_survival_runtime(true, false);
+    let (rest_due, _) = rt_rest
+        .core()
+        .motion
+        .raw_loop_wake()
+        .expect("30 Hz DotCycle must arm raw_loop_wake");
+    rt_rest
+        .core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .unwrap()
+        .request_lazy_pose_arm();
+    rt_rest.core_mut().ambient = None;
+    rt_rest.core_mut().clock = rest_due + 0.01;
+    rt_rest.core_mut().motion.add_anim_sources(AnimSource::ICON_ANIM);
+    rt_rest.core_mut().motion.set_scroll_hold_wake(None);
+    assert!(
+        !super::guard::can_defer_ambient_loop_wake(rt_rest.core(), rest_due + 0.01),
+        "pending lazy pose arm at rest must not defer ambient loop_wake"
+    );
+    assert!(rt_rest.core().has_continuous_pose_blocker());
+    rt_rest.present_shutdown();
+}

@@ -27,13 +27,23 @@ pub(super) fn prune_patched_track_moved(
         return;
     }
     let has_op = !opacity_plan.track_updates.is_empty() || !opacity_plan.live_updates.is_empty();
+    let has_fill = !opacity_plan.fill_updates.is_empty();
     let has_off = !offset_plan.is_empty();
-    if !has_op && !has_off {
+    if !has_op && !has_fill && !has_off {
         return;
     }
     let slots = &keep.cycles.track_slots;
+    let fill_slots = &keep.cycles.fill_slots;
     let offsets = &keep.cycles.offsets;
     keep.moved.retain(|&id| {
+        if has_fill
+            && opacity_plan.fill_updates.iter().any(|&(idx, _)| {
+                let s = &fill_slots[idx];
+                s.invalidated_keep && s.node_id == id
+            })
+        {
+            return false;
+        }
         if has_op
             && opacity_plan
                 .track_updates
@@ -69,7 +79,7 @@ fn quiet_slot_owns_node(rt: &RuntimeCore, keep: &PaintKeep, id: NodeId) -> bool 
     if c.slides.iter().any(|sl| sl.owns_subtree_id(nodes, id)) {
         return true;
     }
-    if c.track_slots.is_empty() && c.offsets.is_empty() {
+    if c.track_slots.is_empty() && c.offsets.is_empty() && c.fill_slots.is_empty() {
         return false;
     }
     let store = rt.scene.store();
@@ -80,6 +90,11 @@ fn quiet_slot_owns_node(rt: &RuntimeCore, keep: &PaintKeep, id: NodeId) -> bool 
     let in_span = |root_id: NodeId, start: usize, end: usize| {
         root_id == id || node_idx.is_some_and(|i| i >= start && i < end)
     };
+    for s in &c.fill_slots {
+        if s.node_id == id && store.is_moving(s.node_id, crate::runtime::motion::props::P_FILL) {
+            return true;
+        }
+    }
     for s in &c.track_slots {
         if !in_span(s.node_id, s.node, s.end) {
             continue;
@@ -117,12 +132,13 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore) -> Option<(fast::OpacityPlan, offset:
     let mut opacity = fast::OpacityPlan {
         track_updates: Vec::new(),
         live_updates: Vec::new(),
+        fill_updates: Vec::new(),
         any_live_active: false,
         touched_live_lane: false,
     };
     let mut offsets = offset::OffsetPlan::default();
     let c = &rt.paint.keep.or_init().cycles;
-    let (track_slots, offset_slots) = (&c.track_slots, &c.offsets);
+    let (track_slots, offset_slots, fill_slots) = (&c.track_slots, &c.offsets, &c.fill_slots);
     let store = rt.scene.store();
     if store.has_pending_sets() {
         return None;
@@ -162,11 +178,25 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore) -> Option<(fast::OpacityPlan, offset:
                     .position(|s| s.node_id == node_id && s.source == offset::OffsetSource::Track)?;
                 let raw = rt.scene.get(node_id, rune_motion::prop::OFFSET)?;
                 offsets.track_updates.push(rt.plan_offset_step(idx, [raw.x, raw.y])?);
+            } else if prop_id == crate::runtime::motion::props::P_FILL.id {
+                if !store.is_moving(node_id, crate::runtime::motion::props::P_FILL) {
+                    return None;
+                }
+                let idx = fill_slots.iter().position(|s| s.node_id == node_id)?;
+                let fs = &fill_slots[idx];
+                if fs.overlaps_host_dots(rt) {
+                    return None;
+                }
+                let color = rt.scene.get(node_id, crate::runtime::motion::props::P_FILL)?;
+                opacity.fill_updates.push((idx, fs.plan_color(color, rt.paint.srgb_blend)?));
             } else {
                 return None;
             }
         }
-        if opacity.track_updates.is_empty() && offsets.track_updates.is_empty() {
+        if opacity.track_updates.is_empty()
+            && offsets.track_updates.is_empty()
+            && opacity.fill_updates.is_empty()
+        {
             return None;
         }
     }
@@ -204,6 +234,9 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore) -> Option<(fast::OpacityPlan, offset:
         }
         opacity.any_live_active = rt.frame.live.dirty();
     }
+    if !opacity.fill_updates.is_empty() && rt.motion.rewind_recording() {
+        return None;
+    }
     let has_opacity = !opacity.track_updates.is_empty() || !opacity.live_updates.is_empty();
     if has_opacity && rt.motion.rewind_recording() {
         for &(idx, _) in opacity.track_updates.iter().chain(&opacity.live_updates) {
@@ -236,7 +269,11 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             return self.scene.changed().is_empty();
         };
         let c = &keep.cycles;
-        if c.slides.is_empty() && c.track_slots.is_empty() && c.offsets.is_empty() {
+        if c.slides.is_empty()
+            && c.track_slots.is_empty()
+            && c.offsets.is_empty()
+            && c.fill_slots.is_empty()
+        {
             return self.scene.changed().is_empty() && keep.moved.is_empty();
         }
         self.scene
@@ -297,7 +334,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
     #[inline]
     fn has_active_quiet_track_conflict(&self) -> bool {
         let c = &self.paint.keep.or_init().cycles;
-        let (track_slots, offsets) = (&c.track_slots, &c.offsets);
+        let (track_slots, offsets, fill_slots) = (&c.track_slots, &c.offsets, &c.fill_slots);
         let store = self.scene.store();
         if store.has_pending_sets() {
             return true;
@@ -307,7 +344,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
                 || !self.motion.flying.is_empty()
                 || !self.scene.exiting().is_empty()
                 || store.waiting_until().is_some()
-                || (track_slots.is_empty() && offsets.is_empty())
+                || (track_slots.is_empty() && offsets.is_empty() && fill_slots.is_empty())
             {
                 return true;
             }
@@ -324,6 +361,9 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
                         && offsets
                             .iter()
                             .any(|s| s.node_id == nid && s.source == offset::OffsetSource::Track)
+                } else if pid == crate::runtime::motion::props::P_FILL.id {
+                    store.is_moving(nid, crate::runtime::motion::props::P_FILL)
+                        && fill_slots.iter().any(|s| s.node_id == nid)
                 } else {
                     false
                 };
@@ -490,6 +530,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             && self.caret_blink_eligible()
             && self.host.system_caret_blink.is_some();
         let loops = keep.slots.len()
+            + keep.sequences.len()
             + keep.rotations.len()
             + keep
                 .slides
@@ -579,6 +620,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
                 t,
             )
             .ok()?;
+        let seq_vals = sequence::plan_opacities(self, t).ok()?;
         let turns = self.rotation_turns(wall, t).ok()?;
         let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse).ok()?;
         let shape_plan = if has_dirty_shapes {
@@ -589,6 +631,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         let (opacity_plan, offset_plan) = plan_quiet_tracks(self)?;
         let has_track_or_offset = !opacity_plan.track_updates.is_empty()
             || !opacity_plan.live_updates.is_empty()
+            || !opacity_plan.fill_updates.is_empty()
             || !offset_plan.is_empty();
 
         let pre = (self.paint_count(), self.instances.len());
@@ -598,6 +641,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         let mut patched = std::mem::take(&mut self.paint.keep.or_insert().cycles.quiet_patched);
         patched.clear();
         self.sample_cycle_slots_with(&mut patched, false);
+        sequence::apply_opacities(self, &seq_vals, &mut patched, false);
         self.apply_rotations_with(&turns, &mut patched, false);
         self.paint.apply_slides(
             &self.tree.nodes,
@@ -617,6 +661,9 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             .chain(&opacity_plan.live_updates)
         {
             self.apply_single_opacity_slot(idx, v, &mut patched);
+        }
+        for &(idx, fill) in &opacity_plan.fill_updates {
+            fill::apply_single(self, idx, fill, &mut patched, false);
         }
         for &step in offset_plan
             .track_updates

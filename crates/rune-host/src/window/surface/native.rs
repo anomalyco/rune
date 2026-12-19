@@ -248,6 +248,8 @@ impl Prime {
     /// Hosted `El::native_view` child `HWND` containers and DirectComposition under-visuals.
     /// Declared before `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     #[doc(hidden)] pub native_views: crate::window::shell_hooks::WindowsNativeViews,
+    /// Lazy owned layered popup `HWND` keeping `El::help` tooltips above native child `HWND`s.
+    #[doc(hidden)] pub tooltip: crate::platform::win32::tooltip::HelpTooltip,
     /// `Handover::generation()` that still owes a deferred DirectComposition `native_view_under`
     /// commit when an earlier GPU submission wait suppressed `handover.commit()`.
     #[doc(hidden)] pub under_dcomp_pending_commit: Option<u64>,

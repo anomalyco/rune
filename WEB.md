@@ -313,6 +313,17 @@ one winit event loop and (on WebGPU) one GPU device, while keeping per-canvas li
 - **Independent state:** pass `WindowSpec::new("board", board_spec).canvas_id("board")` to `app.window(...)`, call `rune::web::mount_island("board", App::new(board_spec))`, or start another inline `App::new(board_spec).canvas_id("board").try_run()?`.
 - **Clean unmount:** call `IslandHandle::unmount()` to release that island's DOM listeners, `ResizeObserver`, canvas surface, borrowed canvas attributes, and `[data-rune-a11y]` mirror without disturbing sibling islands.
 
+### Hosting islands from JavaScript and React
+
+When migrating an existing React or web page incrementally onto Rune, register named Rust islands on startup and drive them directly from JavaScript without app-specific `wasm_bindgen` wrappers or a `serde` dependency in `rune`:
+
+- **Register in Rust:** call `rune::web::register_json_island` (with any `fn(&str) -> Result<P, String>` parser such as `rune_json` or your app's own `serde_json`), `rune::web::register_value_island` (decoding directly to `rune_json::Value`), or `rune::web::register_island` for custom `JsMountedIsland` lifecycles.
+- **Mount from JS:** `mount_rune_island(element, name, propsJson)` accepts either a container `HTMLElement` (Rune creates a `100% × 100%` child `<canvas>` and removes it on unmount, recommended for React `<StrictMode>`) or an existing `<canvas>` (kept on unmount). Mounted islands default to `preserve_host_focus(true)` so they do not steal focus from the host page; omitted or blank `propsJson` defaults to `"{}"`.
+- **Update and unmount:** call `handle.update(propsJson)` to push new props (queued via `AppHandle::update_island`; invalid JSON rejects synchronously) and `handle.unmount()` to tear down the island, its listeners, `ResizeObserver`, and any Rune-owned `<canvas>`. `unmount()` is idempotent, and dropping the handle also unmounts it.
+- **Events out:** clone `IslandHost` into state and call `host.emit(eventType, detailJson)` or `host.emit_value(eventType, &value)` to dispatch a bubbling, composed, cancelable `CustomEvent` on `element`.
+
+See [`examples/web-react-island`](examples/web-react-island) for a complete Rust + React wrapper (`RuneIsland.tsx` and `App.tsx`).
+
 ## Two canvases while starting
 
 While a full-window page is on the CPU renderer it holds two `<canvas>` elements: the app's,
@@ -471,6 +482,21 @@ opens it in the same tab. Tab moves through the mirror's links and buttons; a pr
 one runs the element's handler. The page tints selections and focus rings with `--rune-selection` and
 `--rune-focus`, and sets the mirror's fonts with `--rune-sans` and `--rune-mono`, so match them
 to the fonts the app draws with.
+
+### Browser page translation
+
+The `[data-rune-a11y]` mirror root is created with `translate="no"` and `class="notranslate"` in
+full-window, embedded-island, and document modes. Host elements (`<html>` and `<canvas>`) are left
+untouched so surrounding content outside an embedded island remains translatable, and subsequent
+mirror patches do not overwrite `translate`. Browser page translators rewrite DOM text nodes (often
+wrapping them in `<font>` elements), which would change only the transparent mirror while the
+canvas keeps drawing the original strings—diverging screen-reader output from visible pixels and
+desynchronizing DOM selection and copy offsets until the next commit updates the node. Feeding
+mutated mirror text back into Rune's layout tree is unsupported because inline wrapper injection
+and word reordering break byte-ranged styling, inline link ranges, `El::uncopied`, and virtualized
+rows. Localize app UI with `rune-i18n` and `Cx::system_languages()` (which tracks
+`navigator.languages` and `languagechange`), and use an explicit app-level translation action for
+user-authored content so layout and canvas rendering stay deterministic.
 
 ### A static first frame
 

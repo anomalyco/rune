@@ -36,6 +36,7 @@ export const WORKER_MAX_MEMORY_BYTES = 8 * 1024 * 1024;
 export const MAX_WORKER_REPLY_BYTES = 4 * 1024 * 1024;
 
 export const DISABLED_LANG_IDS = Object.freeze([9, 80, 105, 143]);
+// Must match `ALIAS_TABLE_OFFSET` and `ALIAS_TABLE_LEN` in `src/rt.rs` (checked by `web.test.mjs` and Rust tests).
 export const ALIAS_TABLE_OFFSET = 6976;
 export const ALIAS_TABLE_LEN = 2698;
 const DISABLED_LANG_ID_SET = new Set(DISABLED_LANG_IDS);

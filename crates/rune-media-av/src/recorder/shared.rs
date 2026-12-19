@@ -1,8 +1,11 @@
 //! Carrying out the recorder's effects: [`Shared`] steps the state machine, runs the work that
 //! must happen with the control unlocked, and settles the app's waker.
 
-use super::control::{self, Control, Effect, Event, FakeSession, Phase, Source, StopOutcome, StoppedDevice};
-use super::{FakeMicrophone, Level, MicPermission, Recording, Shared, backend, fake};
+use super::control::{
+    self, Control, Effect, Event, FakeOutput, FakeSession, InterruptedDevice, Phase, Source,
+    StopOutcome, StoppedDevice,
+};
+use super::{FakeMicrophone, Level, MicPermission, RecorderError, Recording, Shared, backend, fake};
 use crate::lock::lock;
 use crate::video::headless_clock;
 use rune_core::machine::Attempt;
@@ -10,15 +13,16 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 const DENIED: &str = "microphone access is denied: allow it in System Settings > Privacy & Security > Microphone";
 const RESTRICTED: &str = "microphone access is restricted on this device";
 
-fn granted(answer: MicPermission) -> Result<(), String> {
+fn granted(answer: MicPermission) -> Result<(), RecorderError> {
     match answer {
         MicPermission::Granted => Ok(()),
-        MicPermission::Restricted => Err(RESTRICTED.into()),
-        MicPermission::Denied | MicPermission::Undetermined => Err(DENIED.into()),
+        MicPermission::Restricted => Err(RecorderError::PermissionDenied(RESTRICTED.into())),
+        MicPermission::Denied | MicPermission::Undetermined => Err(RecorderError::PermissionDenied(DENIED.into())),
     }
 }
 
@@ -44,17 +48,27 @@ pub(super) struct PendingStop {
 /// An effect that runs with the control unlocked, as it blocks, re-enters or does I/O.
 enum Unlocked {
     Ask(Attempt),
-    OpenFake { attempt: Attempt, mic: FakeMicrophone, path: PathBuf },
+    OpenFake {
+        attempt: Attempt,
+        mic: FakeMicrophone,
+        path: Option<PathBuf>,
+        private_file: bool,
+        max_duration: Option<Duration>,
+    },
     StopDevice { attempt: Attempt, session: backend::Session },
     CancelDevice(backend::Session),
     RemoveFile(PathBuf),
 }
 
 impl Shared {
-    /// The fake microphone a start would use: the recorder's own, or, headless, the thread's.
+    /// The fake microphone a start would use: the recorder's own, or (when headless and
+    /// `require_device` is `false`) the thread's installed fake microphone.
     pub(super) fn fake_mic(&self) -> Option<FakeMicrophone> {
-        let own = lock(&self.opts).fake.clone();
-        own.or_else(|| (!super::devices()).then(FakeMicrophone::installed))
+        let (own, require_device) = {
+            let opts = lock(&self.opts);
+            (opts.fake.clone(), opts.require_device)
+        };
+        own.or_else(|| (!require_device && !super::devices()).then(FakeMicrophone::installed))
     }
 
     fn resolve_fake_permission(&self) -> MicPermission {
@@ -84,10 +98,25 @@ impl Shared {
                             Effect::Publish(level) => self.publish(level),
                             Effect::Ask { attempt } => unlocked.push(Unlocked::Ask(attempt)),
                             Effect::Open { attempt } => match self.fake_mic() {
-                                Some(mic) => unlocked.push(Unlocked::OpenFake { attempt, mic, path: c.path.clone() }),
+                                Some(mic) => {
+                                    let (private_file, max_duration) = {
+                                        let opts = lock(&self.opts);
+                                        (opts.private_file, opts.max_duration)
+                                    };
+                                    unlocked.push(Unlocked::OpenFake {
+                                        attempt,
+                                        mic,
+                                        path: c.path.clone(),
+                                        private_file,
+                                        max_duration,
+                                    });
+                                }
                                 None => {
                                     let opts = lock(&self.opts).clone();
-                                    events.push_back(Event::DeviceOpened { attempt, opened: backend::start(self, attempt, &c.path, &opts) });
+                                    events.push_back(Event::DeviceOpened {
+                                        attempt,
+                                        opened: backend::start(self, attempt, c.path.as_deref(), &opts).map_err(Box::new),
+                                    });
                                 }
                             },
                             Effect::FollowHeadless => self.follow_headless(),
@@ -110,16 +139,32 @@ impl Shared {
     fn run(self: &Arc<Self>, job: Unlocked) -> Option<Event> {
         match job {
             Unlocked::Ask(attempt) => self.ask(attempt),
-            Unlocked::OpenFake { attempt, mic, path } => {
+            Unlocked::OpenFake { attempt, mic, path, private_file, max_duration } => {
                 let opened = mic.open().and_then(|input| {
-                    // The file exists from the start, as a device recording's does.
-                    fake::write_wav(&path, &input, 0)?;
-                    Ok(FakeSession::new(input, path, mic.unplug))
+                    let max_frames = max_duration.map(|d| super::format::max_frames_for(d, input.rate));
+                    let output = match path {
+                        Some(file_path) if private_file => {
+                            // Stage into a unique sibling file and defer atomic replacement of
+                            // `file_path` until finalization so cancelling leaves it untouched.
+                            let file = fake::stage_wav(&file_path)?;
+                            FakeOutput::Staged { path: file_path, file }
+                        }
+                        Some(file_path) => {
+                            // The file exists from the start, as a device recording's does.
+                            fake::write_wav(&file_path, &input, 0, false)?;
+                            FakeOutput::Direct(file_path)
+                        }
+                        None => FakeOutput::Memory,
+                    };
+                    Ok(FakeSession::new(input, output, max_frames, mic.unplug))
                 });
-                Some(Event::FakeOpened { attempt, opened })
+                Some(Event::FakeOpened { attempt, opened: opened.map_err(Box::new) })
             }
             Unlocked::StopDevice { attempt, session } => match backend::stop(self, attempt, session) {
-                StopOutcome::Ready(result) => Some(Event::Stopped { attempt, result: result.map(Box::new) }),
+                StopOutcome::Ready(result) => Some(Event::Stopped {
+                    attempt,
+                    result: result.map(Box::new).map_err(Box::new),
+                }),
                 StopOutcome::Pending(session) => {
                     let orphan = {
                         let c = lock(&self.ctl);
@@ -162,7 +207,7 @@ impl Shared {
         if fake.is_none()
             && let Err(e) = backend::preflight()
         {
-            return Some(Event::Permission { attempt, granted: Err(e) });
+            return Some(Event::Permission { attempt, granted: Err(Box::new(e)) });
         }
         let answer = match (fake.as_ref().map_or_else(backend::permission, |mic| mic.permission), fake) {
             (MicPermission::Undetermined, Some(_)) => self.resolve_fake_permission(),
@@ -170,14 +215,14 @@ impl Shared {
                 let weak = Arc::downgrade(self);
                 backend::request_permission(Box::new(move |answer| {
                     let Some(shared) = weak.upgrade() else { return };
-                    shared.apply(Event::Permission { attempt, granted: granted(answer) });
+                    shared.apply(Event::Permission { attempt, granted: granted(answer).map_err(Box::new) });
                     shared.settle();
                 }));
                 return None;
             }
             (answer, _) => answer,
         };
-        Some(Event::Permission { attempt, granted: granted(answer) })
+        Some(Event::Permission { attempt, granted: granted(answer).map_err(Box::new) })
     }
 
     /// Follow this recorder on every headless frame of this thread, once.
@@ -253,7 +298,7 @@ impl Shared {
                     .last_recording
                     .clone()
                     .ok_or_else(|| control::NOT_RECORDING.to_owned()),
-                Phase::Failed(e) => Err(e.clone()),
+                Phase::Failed(e) => Err(e.to_string()),
                 _ => Err(control::NOT_RECORDING.to_owned()),
             }
         };
@@ -308,23 +353,37 @@ impl Shared {
         )),
         allow(dead_code)
     )]
-    pub(crate) fn failed(self: &Arc<Self>, attempt: Attempt, error: String) {
-        self.apply(Event::Failed { attempt, error });
+    pub(crate) fn failed(self: &Arc<Self>, attempt: Attempt, error: RecorderError) {
+        self.apply(Event::Failed { attempt, error: Box::new(error) });
         self.settle();
     }
 
+    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+    pub(crate) fn interrupted(self: &Arc<Self>, attempt: Attempt, error: RecorderError, duration: f64) {
+        self.interrupted_with_output(attempt, error, duration, None);
+    }
+
+    /// Reports an interruption along with any finalized in-memory bytes captured before the fault.
     #[cfg_attr(
         not(any(
             all(target_os = "macos", feature = "macos-media"),
             all(target_os = "windows", feature = "windows-media"),
             target_os = "linux",
-            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
             test,
         )),
         allow(dead_code)
     )]
-    pub(crate) fn interrupted(self: &Arc<Self>, attempt: Attempt, reason: String, duration: f64) {
-        self.apply(Event::Interrupted { attempt, reason, duration });
+    pub(crate) fn interrupted_with_output(
+        self: &Arc<Self>,
+        attempt: Attempt,
+        error: RecorderError,
+        duration: f64,
+        bytes: Option<Vec<u8>>,
+    ) {
+        self.apply(Event::Interrupted {
+            attempt,
+            info: Box::new(InterruptedDevice { error, duration, path: None, bytes }),
+        });
         self.settle();
     }
 
@@ -340,30 +399,34 @@ impl Shared {
     pub(crate) fn interrupted_with_path(
         self: &Arc<Self>,
         attempt: Attempt,
-        reason: String,
+        error: RecorderError,
         duration: f64,
         path: Option<PathBuf>,
     ) {
-        if let Some(path) = path {
-            let mut c = lock(&self.ctl);
-            if c.current_attempt() == Some(attempt) {
-                c.path = path;
-            }
-        }
-        self.interrupted(attempt, reason, duration);
+        self.apply(Event::Interrupted {
+            attempt,
+            info: Box::new(InterruptedDevice { error, duration, path, bytes: None }),
+        });
+        self.settle();
     }
 
-    /// Reports asynchronous stop finalization (used by the Web `MediaRecorder` backend once the
-    /// final `dataavailable` chunk has arrived and `onstop` built the final `Blob`).
+    /// Reports stop finalization (used by Web `MediaRecorder` on `onstop` and by native backends
+    /// when stopping automatically at `max_duration`).
     #[cfg_attr(
         not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
             test,
         )),
         allow(dead_code)
     )]
-    pub(super) fn stopped(self: &Arc<Self>, attempt: Attempt, result: Result<StoppedDevice, String>) {
-        let reply = self.apply(Event::Stopped { attempt, result: result.map(Box::new) });
+    pub(super) fn stopped(self: &Arc<Self>, attempt: Attempt, result: Result<StoppedDevice, RecorderError>) {
+        let reply = self.apply(Event::Stopped {
+            attempt,
+            result: result.map(Box::new).map_err(Box::new),
+        });
         let pending = {
             let mut slot = lock(&self.pending_stop);
             if slot.as_ref().is_some_and(|p| p.attempt == attempt) {
@@ -421,7 +484,9 @@ impl Drop for Shared {
         };
         match source {
             Source::Fake(fake) => {
-                fake.write(c.elapsed).ok();
+                if fake.is_file() {
+                    fake.write(c.elapsed).ok();
+                }
             }
             Source::Device(session) => backend::finish(session),
         }
