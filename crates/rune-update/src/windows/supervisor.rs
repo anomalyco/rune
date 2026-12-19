@@ -31,6 +31,7 @@ use rune_win32::Win32::System::Threading::{
 };
 
 use crate::apply::{WindowsApplyArgs, parse_windows_apply_argv};
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::handoff::windows::{
     HandoffEffect, HandoffEvent, HandoffState, PublishFailure, step,
 };
@@ -90,6 +91,9 @@ pub struct SupervisorConfig {
     /// Override replacement readiness timeout (`None` uses `WINDOWS_READY_TIMEOUT` = 30 s, or
     /// `FaultPlan` in tests).
     pub ready_timeout: Option<Duration>,
+    /// Optional cryptographic digest provider used when identifying and verifying bundles
+    /// (`None` defaults to [`ShaDigestProvider`]).
+    pub digest_provider: Option<Arc<dyn DigestProvider>>,
 }
 
 struct SwapToken {
@@ -228,8 +232,17 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                         continue;
                     }
                 }
+                let digest_provider: &dyn DigestProvider = effective_cfg
+                    .digest_provider
+                    .as_deref()
+                    .unwrap_or(&ShaDigestProvider);
                 let dll = effective_cfg.companion_dll.as_deref();
-                let expected = match bundle::identify(&args.staged, &args.exe, dll) {
+                let expected = match bundle::identify_with(
+                    &args.staged,
+                    &args.exe,
+                    dll,
+                    digest_provider,
+                ) {
                     Ok(id) => id,
                     Err(e) => {
                         let reason = format!("staged bundle is unavailable: {e}");
@@ -243,7 +256,8 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     }
                 };
                 log.line("staged build identified");
-                let prior_id = bundle::identify(&args.root, &args.exe, dll).ok();
+                let prior_id =
+                    bundle::identify_with(&args.root, &args.exe, dll, digest_provider).ok();
                 match publish_with_retry_for(
                     &args.root,
                     &args.staged,
@@ -253,13 +267,20 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     &log,
                 ) {
                     Ok(mode) => {
-                        if !bundle::matches_id(&args.root, &args.exe, dll, &expected) {
-                            let rec = recovery::recover_post_publish_mismatch(
+                        if !bundle::matches_id_with(
+                            &args.root,
+                            &args.exe,
+                            dll,
+                            &expected,
+                            digest_provider,
+                        ) {
+                            let rec = recovery::recover_post_publish_mismatch_with(
                                 args,
                                 &old_dir,
                                 dll,
                                 prior_id.as_ref(),
                                 effective_cfg.store.as_deref(),
+                                digest_provider,
                                 &log,
                             );
                             failure_kind = rec.kind;

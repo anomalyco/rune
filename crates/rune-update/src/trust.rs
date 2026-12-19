@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub use crate::crypto::{Ed25519Verifier, SignatureVerifier};
 use crate::model::{Checksum, PatchFormat, UpdateError};
 
 /// Domain separator prefix for all canonical `rune-update` signing tuples.
@@ -524,8 +525,38 @@ impl TrustPolicy {
         signature_b64: Option<&str>,
         previous_sequence: Option<&SequenceState>,
     ) -> Result<Option<SequenceState>, UpdateError> {
+        self.verify_target_inner(meta, signature_b64, previous_sequence, |m, sig| {
+            verify_signature_strict(&self.ed25519_public_keys, m, sig)
+        })
+    }
+
+    /// Like [`Self::verify_target`], delegating cryptographic verification to `verifier`.
+    ///
+    /// Preserves canonical tuple construction, [`Self::signature_mode`] enforcement (rejecting
+    /// missing or blank signatures under [`SignatureMode::Required`] before invoking `verifier`),
+    /// and post-verification monotonic `sequence` checks. `self.ed25519_public_keys` is not
+    /// consulted; `verifier` owns its keys and any key-ID or revocation checks.
+    pub fn verify_target_with(
+        &self,
+        meta: TargetSigningMeta<'_>,
+        signature: Option<&str>,
+        previous_sequence: Option<&SequenceState>,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<Option<SequenceState>, UpdateError> {
+        self.verify_target_inner(meta, signature, previous_sequence, |m, sig| {
+            verifier.verify(m, sig)
+        })
+    }
+
+    fn verify_target_inner(
+        &self,
+        meta: TargetSigningMeta<'_>,
+        signature: Option<&str>,
+        previous_sequence: Option<&SequenceState>,
+        verify: impl FnOnce(&[u8], &str) -> Result<(), UpdateError>,
+    ) -> Result<Option<SequenceState>, UpdateError> {
         let msg = target_signing_message(meta)?;
-        self.verify_message_signature(&msg, signature_b64)?;
+        self.verify_message_signature_with(&msg, signature, verify)?;
 
         if self.enforce_monotonic_sequence {
             let digest = meta.checksum.to_tagged_string();
@@ -543,27 +574,42 @@ impl TrustPolicy {
         signature_b64: Option<&str>,
     ) -> Result<(), UpdateError> {
         let msg = patch_signing_message(meta)?;
-        self.verify_message_signature(&msg, signature_b64)
+        self.verify_message_signature_with(&msg, signature_b64, |m, sig| {
+            verify_signature_strict(&self.ed25519_public_keys, m, sig)
+        })
     }
 
-    fn verify_message_signature(
+    /// Like [`Self::verify_patch`], delegating cryptographic verification to `verifier`.
+    pub fn verify_patch_with(
+        &self,
+        meta: PatchSigningMeta<'_>,
+        signature: Option<&str>,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<(), UpdateError> {
+        let msg = patch_signing_message(meta)?;
+        self.verify_message_signature_with(&msg, signature, |m, sig| verifier.verify(m, sig))
+    }
+
+    fn verify_message_signature_with(
         &self,
         message: &[u8],
-        signature_b64: Option<&str>,
+        signature: Option<&str>,
+        verify: impl FnOnce(&[u8], &str) -> Result<(), UpdateError>,
     ) -> Result<(), UpdateError> {
         match self.signature_mode {
             SignatureMode::Disabled => Ok(()),
-            SignatureMode::WhenPresent => match signature_b64.filter(|s| !s.trim().is_empty()) {
-                Some(sig) => verify_signature_strict(&self.ed25519_public_keys, message, sig),
+            SignatureMode::WhenPresent => match signature.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sig) => verify(message, sig),
                 None => Ok(()),
             },
             SignatureMode::Required => {
-                let sig = signature_b64
-                    .filter(|s| !s.trim().is_empty())
+                let sig = signature
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         UpdateError::verification("manifest is missing required Ed25519 signature")
                     })?;
-                verify_signature_strict(&self.ed25519_public_keys, message, sig)
+                verify(message, sig)
             }
         }
     }

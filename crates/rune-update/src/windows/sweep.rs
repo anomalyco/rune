@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::store::UpdateStore;
 
 #[cfg(feature = "win-install")]
@@ -42,13 +43,20 @@ fn active_receipt_keep(
     reference_version: &str,
     store: Option<&dyn UpdateStore>,
     prune_superseded: bool,
+    digest: &dyn DigestProvider,
 ) -> Option<(String, String)> {
     if let Some(store) = store
         && let Some(st) = receipt::staged(store)
     {
         let path = st.staged_path(root);
-        let matches =
-            bundle::matches_id_for_version(&path, exe_name, companion_dll, &st.bundle, &st.version);
+        let matches = bundle::matches_id_for_version_with(
+            &path,
+            exe_name,
+            companion_dll,
+            &st.bundle,
+            &st.version,
+            digest,
+        );
         if !matches
             || (prune_superseded
                 && crate::win_install::is_superseded_version(&st.version, reference_version))
@@ -70,7 +78,6 @@ fn active_receipt_keep(
 
 /// Sweeps stale downloads, exited helper `.exe`/`.dll` pairs, dead `.old-*`/`.staging-*` siblings,
 /// and superseded `.ready-*`/`.staged` bundles beside `root`.
-#[cfg_attr(not(feature = "win-install"), allow(unused_assignments))]
 pub fn sweep(
     root: &Path,
     updates: &Path,
@@ -81,8 +88,35 @@ pub fn sweep(
     store: Option<&dyn UpdateStore>,
     active_staged: Option<(&Path, &str)>,
 ) {
+    sweep_with_digest(
+        root,
+        updates,
+        running_version,
+        exe_name,
+        companion_dll,
+        helper_prefixes,
+        store,
+        active_staged,
+        &ShaDigestProvider,
+    );
+}
+
+#[cfg_attr(not(feature = "win-install"), allow(unused_assignments))]
+pub(super) fn sweep_with_digest(
+    root: &Path,
+    updates: &Path,
+    running_version: &str,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    helper_prefixes: &[String],
+    store: Option<&dyn UpdateStore>,
+    active_staged: Option<(&Path, &str)>,
+    digest: &dyn DigestProvider,
+) {
     let mut root_intact = root.join(exe_name).is_file();
-    if !root_intact && plain::repair_interrupted(root, exe_name, companion_dll, store) {
+    if !root_intact
+        && plain::repair_interrupted_with(root, exe_name, companion_dll, store, digest)
+    {
         root_intact = root.join(exe_name).is_file();
     }
     let self_pid = std::process::id();
@@ -185,7 +219,15 @@ pub fn sweep(
     let pinned_ready: Option<(String, String)> = active_staged
         .and_then(|(p, v)| Some((p.file_name()?.to_string_lossy().into_owned(), v.to_owned())))
         .or_else(|| {
-            active_receipt_keep(root, exe_name, companion_dll, running_version, store, true)
+            active_receipt_keep(
+                root,
+                exe_name,
+                companion_dll,
+                running_version,
+                store,
+                true,
+                digest,
+            )
         });
     #[cfg(feature = "win-install")]
     let best_unpinned = crate::win_install::pick_highest_ready_candidate(
@@ -266,6 +308,26 @@ pub fn sweep_post_apply(
     companion_dll: Option<&str>,
     store: Option<&dyn UpdateStore>,
 ) -> usize {
+    sweep_post_apply_with_digest(
+        root,
+        applied_staged,
+        installed_version,
+        exe_name,
+        companion_dll,
+        store,
+        &ShaDigestProvider,
+    )
+}
+
+pub(super) fn sweep_post_apply_with_digest(
+    root: &Path,
+    applied_staged: &Path,
+    installed_version: &str,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    store: Option<&dyn UpdateStore>,
+    digest: &dyn DigestProvider,
+) -> usize {
     if !root.join(exe_name).is_file() {
         return 0;
     }
@@ -305,6 +367,7 @@ pub fn sweep_post_apply(
         installed_version,
         store,
         false,
+        digest,
     );
     #[cfg(feature = "win-install")]
     let best_unpinned = crate::win_install::pick_highest_ready_candidate(
@@ -327,7 +390,7 @@ pub fn sweep_post_apply(
         self_pid,
     };
     #[cfg(not(feature = "win-install"))]
-    let _ = (installed_version, companion_dll, store);
+    let _ = (installed_version, companion_dll, store, digest);
 
     let mut swept = 0usize;
     for (entry_name, path) in &entries {

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::apply::WindowsApplyArgs;
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::handoff::windows::{PublishFailure, post_publish_mismatch_outcome};
 use crate::store::UpdateStore;
 
@@ -29,13 +30,18 @@ pub(super) fn finalize_cleanup(
         Ok(m) => log.line(&format!("retired previous bundle ({})", m.label())),
         Err(e) => log.line(&format!("previous bundle kept for later launch: {e}")),
     }
-    let swept = sweep::sweep_post_apply(
+    let digest: &dyn DigestProvider = cfg
+        .digest_provider
+        .as_deref()
+        .unwrap_or(&ShaDigestProvider);
+    let swept = sweep::sweep_post_apply_with_digest(
         &args.root,
         &args.staged,
         &args.version,
         &args.exe,
         cfg.companion_dll.as_deref(),
         cfg.store.as_deref(),
+        digest,
     );
     if swept > 0 {
         log.line(&format!("swept {swept} superseded update bundle(s)"));
@@ -122,12 +128,33 @@ pub(crate) struct PostPublishMismatchRecovery {
     pub(crate) relaunch_verified: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn recover_post_publish_mismatch(
     args: &WindowsApplyArgs,
     old_dir: &Path,
     companion_dll: Option<&str>,
     prior_id: Option<&bundle::BundleId>,
     store: Option<&dyn UpdateStore>,
+    log: &ApplyLog,
+) -> PostPublishMismatchRecovery {
+    recover_post_publish_mismatch_with(
+        args,
+        old_dir,
+        companion_dll,
+        prior_id,
+        store,
+        &ShaDigestProvider,
+        log,
+    )
+}
+
+pub(crate) fn recover_post_publish_mismatch_with(
+    args: &WindowsApplyArgs,
+    old_dir: &Path,
+    companion_dll: Option<&str>,
+    prior_id: Option<&bundle::BundleId>,
+    store: Option<&dyn UpdateStore>,
+    digest: &dyn DigestProvider,
     log: &ApplyLog,
 ) -> PostPublishMismatchRecovery {
     use crate::store::ApplyFailureKind;
@@ -165,7 +192,9 @@ pub(crate) fn recover_post_publish_mismatch(
     };
 
     let restored_ok = rollback_ok
-        && prior_id.is_some_and(|id| bundle::matches_id(&args.root, &args.exe, companion_dll, id));
+        && prior_id.is_some_and(|id| {
+            bundle::matches_id_with(&args.root, &args.exe, companion_dll, id, digest)
+        });
     let outcome = post_publish_mismatch_outcome(args.relaunch, rollback_ok, restored_ok);
     let detail = if rollback_ok && !restored_ok {
         Some("restored bundle failed prior identity verification".to_owned())

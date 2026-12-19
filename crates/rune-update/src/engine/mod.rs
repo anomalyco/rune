@@ -18,7 +18,10 @@ use crate::model::{
     TargetPlatform, UpdateError,
 };
 use crate::store::{StoreData, UpdateStore};
-use crate::transport::{HttpRequest, HttpResponse, Transport, TransportError, copy_verified};
+use crate::crypto::{DigestProvider, Ed25519Verifier, SignatureVerifier, default_digest_provider};
+use crate::transport::{
+    HttpRequest, HttpResponse, Transport, TransportError, copy_verified_with_digest,
+};
 use crate::trust::{PatchSigningMeta, TargetSigningMeta};
 
 pub mod stage;
@@ -92,6 +95,8 @@ pub struct UpdateEngine {
     transport: Arc<dyn Transport>,
     store: Arc<dyn UpdateStore>,
     cache: ManifestCache,
+    verifier: Arc<dyn SignatureVerifier>,
+    digest: Arc<dyn DigestProvider>,
 }
 
 impl UpdateEngine {
@@ -105,6 +110,8 @@ impl UpdateEngine {
         // startup channel so switching channels and hitting `UpToDate` before restart never causes
         // the new channel to inherit the old channel's high-water mark.
         store.modify(&mut |data| data.seed_legacy_sequence(&config.feed_channel)).ok();
+        let verifier: Arc<dyn SignatureVerifier> =
+            Arc::new(Ed25519Verifier::new(config.trust.ed25519_public_keys.clone()));
         let active = RwLock::new(ActiveFeed {
             channel: config.feed_channel.clone(),
             feed,
@@ -117,8 +124,22 @@ impl UpdateEngine {
             transport,
             store,
             cache: ManifestCache::new(),
+            verifier,
+            digest: default_digest_provider(),
         }
     }
+
+    /// Replaces the default Ed25519 verifier while keeping [`crate::trust::TrustPolicy`] mode and
+    /// monotonic-sequence checks. The verifier owns its trusted keys and revocation checks.
+    pub fn with_signature_verifier(mut self, verifier: Arc<dyn SignatureVerifier>) -> Self {
+        self.verifier = verifier; self
+    }
+    /// Replaces the default SHA-256/SHA-512 [`DigestProvider`] for payload and delta verification.
+    pub fn with_digest_provider(mut self, digest: Arc<dyn DigestProvider>) -> Self {
+        self.digest = digest; self
+    }
+    pub fn signature_verifier(&self) -> &Arc<dyn SignatureVerifier> { &self.verifier }
+    pub fn digest_provider(&self) -> &Arc<dyn DigestProvider> { &self.digest }
 
     pub fn config(&self) -> &UpdaterConfig {
         &self.config
@@ -463,10 +484,12 @@ impl UpdateEngine {
             size: payload.size,
             checksum: payload.checksum,
         };
-        let next_seq =
-            self.config
-                .trust
-                .verify_target(meta, payload.signature.as_deref(), prev_seq)?;
+        let next_seq = self.config.trust.verify_target_with(
+            meta,
+            payload.signature.as_deref(),
+            prev_seq,
+            self.verifier.as_ref(),
+        )?;
 
         if let Some(seq_state) = next_seq
             && prev_seq != Some(&seq_state)
@@ -505,9 +528,12 @@ impl UpdateEngine {
             size: payload.size,
             checksum: payload.checksum,
         };
-        self.config
-            .trust
-            .verify_target(meta, payload.signature.as_deref(), None)?;
+        self.config.trust.verify_target_with(
+            meta,
+            payload.signature.as_deref(),
+            None,
+            self.verifier.as_ref(),
+        )?;
         Ok(())
     }
 
@@ -532,7 +558,7 @@ impl UpdateEngine {
         };
         self.config
             .trust
-            .verify_patch(meta, patch.signature.as_deref())
+            .verify_patch_with(meta, patch.signature.as_deref(), self.verifier.as_ref())
     }
 
     /// Downloads `payload` to a fresh non-executable file inside `dest_dir`, enforcing exact byte
@@ -568,11 +594,12 @@ impl UpdateEngine {
         let mut guard = TempFileGuard::new(dest);
 
         let reader = self.wrap_cancellable(resp.body, cancel_gen);
-        let copy_res = copy_verified(
+        let copy_res = copy_verified_with_digest(
             reader,
             &mut file,
             payload.size,
             payload.checksum,
+            self.digest.as_ref(),
             |downloaded, total| {
                 on_phase(StagePhase::Downloading {
                     downloaded,
@@ -657,11 +684,12 @@ impl UpdateEngine {
         };
 
         let reader = self.wrap_cancellable(resp.body, cancel_gen);
-        let copy_res = copy_verified(
+        let copy_res = copy_verified_with_digest(
             reader,
             &mut file,
             payload.size,
             payload.checksum,
+            self.digest.as_ref(),
             |downloaded, total| {
                 on_phase(StagePhase::Downloading {
                     downloaded,
@@ -724,7 +752,10 @@ fn derive_rollout_bucket(app_slug: &str, bundle_id: &str) -> u8 {
     let pid = std::process::id();
     let stack_anchor = std::ptr::from_ref(&salt) as usize as u64;
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[cfg(all(
+        feature = "sha",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    ))]
     {
         let mut h = rune_sha::Sha256::new();
         h.update(nanos.to_le_bytes());
@@ -740,7 +771,10 @@ fn derive_rollout_bucket(app_slug: &str, bundle_id: &str) -> u8 {
         (u64::from_le_bytes(word) % 100) as u8
     }
 
-    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+    #[cfg(not(all(
+        feature = "sha",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    )))]
     {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, bytes: &[u8]| {

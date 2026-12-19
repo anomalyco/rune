@@ -7,11 +7,14 @@ autobins = false
 description = "Cross-platform self-updater core, feeds, Ed25519 trust, verified transport, explicit state machines, safe streaming .tar.zst unpacker/packer, dual-magic delta engine, and OS transaction primitives for Rune apps."
 
 [features]
-default = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"]
+default = ["runtime", "in-app", "net", "tar-zst", "delta", "sha", "ed25519"]
 # Core updater models, feeds, trust verification, persistence, streaming checksums, and state
 # machines. Disable (`default-features = false, features = ["win-resources"]`) in build scripts so
 # host `build.rs` compiles only the pure-Rust `.res` emitter with zero external dependencies.
-runtime = ["dep:rune-json", "dep:rune-sha"]
+runtime = ["dep:rune-json"]
+# Built-in pure-Rust SHA-256 / SHA-512 default (`ShaDigestProvider`). Disable alongside
+# `ed25519` when injecting an OS or FIPS-validated `DigestProvider` and `SignatureVerifier`.
+sha = ["dep:rune-sha"]
 in-app = ["runtime", "dep:rune-core", "local-tx"]
 net = ["runtime", "dep:rune-http", "dep:libc"]
 tar-zst = ["runtime", "dep:rune-zstd"]
@@ -20,7 +23,7 @@ diff = ["delta"]
 # Opt-in parallel diff generator (`bidiff` + multithreaded `zstd`) for release CI tools;
 # `default`, `delta`, `tar-zst`, `diff`, and `delta::apply` stay pure-Rust zero-dep.
 fast-diff = ["diff", "dep:bidiff", "dep:zstd", "zstd?/zstdmt"]
-ed25519 = ["runtime", "dep:rune-base64"]
+ed25519 = ["runtime", "sha", "dep:rune-base64"]
 ed25519-sign = ["ed25519"]
 manifest-sign = ["ed25519-sign", "dep:rune-rand"]
 local-tx = [

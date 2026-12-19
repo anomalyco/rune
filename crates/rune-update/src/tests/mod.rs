@@ -4,6 +4,7 @@
 
 pub(crate) mod rng;
 
+mod crypto_provider_tests;
 mod handoff_machine_torture;
 mod mac_team_policy_tests;
 mod machine_torture;
@@ -33,11 +34,13 @@ mod durability_hooks_torture;
 mod durability_hooks_torture_extra;
 #[cfg(all(
     feature = "in-app",
+    feature = "sha",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod durability_hooks_torture_p1;
 #[cfg(all(
     feature = "in-app",
+    feature = "sha",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod durability_hooks_torture_p2;

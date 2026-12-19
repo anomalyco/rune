@@ -6,6 +6,9 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::crypto::DigestProvider;
 
 /// Frozen `v1`-compatible Windows `--apply-update` helper arguments.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -304,8 +307,13 @@ fn skip_unknown_val<'a>(it: &mut std::iter::Peekable<std::slice::Iter<'a, OsStri
 /// matches `--apply-update` (or Linux `--install-linux` / `--uninstall-linux`).
 ///
 /// Preserves compiled-in host configuration (`companion_dll`, `ProductSpec`, `LinuxUpdateConfig`,
-/// `SupervisorOptions`, `WarmConfig`, legacy env prefixes) across `v1 -> v2` handoffs where the
-/// older parent process passes no `RUNE_UPDATE_*` environment variables.
+/// `SupervisorOptions`, `WarmConfig`, `digest_provider`, legacy env prefixes) across `v1 -> v2`
+/// handoffs where the older parent process passes no `RUNE_UPDATE_*` environment variables.
+///
+/// Manifest signature verification runs inside [`crate::engine::UpdateEngine`] before spawning the
+/// supervisor; the supervisor only swaps pre-verified staged artifacts and forwards
+/// `digest_provider` to its digest checks (Linux cross-device AppImage copy and Windows bundle
+/// identity checks).
 pub struct ApplyHostConfig<D> {
     pub data_dir: D,
     #[cfg(target_os = "linux")]
@@ -314,6 +322,11 @@ pub struct ApplyHostConfig<D> {
     pub macos: Option<Box<dyn FnOnce() -> crate::macos::SupervisorOptions>>,
     #[cfg(windows)]
     pub windows: Option<Box<dyn FnOnce() -> crate::windows::supervisor::SupervisorConfig>>,
+    /// Optional [`DigestProvider`] forwarded to the `--apply-update` supervisor.
+    ///
+    /// Defaults to [`crate::crypto::ShaDigestProvider`] when `None`. The macOS supervisor verifies
+    /// staged bundles through OS `codesign` and does not compute payload digests.
+    pub digest_provider: Option<Arc<dyn DigestProvider>>,
 }
 
 impl<D> ApplyHostConfig<D> {
@@ -327,7 +340,14 @@ impl<D> ApplyHostConfig<D> {
             macos: None,
             #[cfg(windows)]
             windows: None,
+            digest_provider: None,
         }
+    }
+
+    /// Sets the [`DigestProvider`] forwarded to the `--apply-update` supervisor.
+    pub fn with_digest_provider(mut self, digest: Arc<dyn DigestProvider>) -> Self {
+        self.digest_provider = Some(digest);
+        self
     }
 
     #[cfg(target_os = "linux")]
@@ -373,15 +393,23 @@ pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>
         if !is_cli {
             return;
         }
-        if let Some(make_linux) = cfg.linux {
-            let linux_cfg = make_linux();
-            crate::linux::run_if_asked_with_config(cfg.data_dir, &linux_cfg);
+        let linux_cfg = cfg.linux.map(|make| make());
+        if let Some(digest) = cfg.digest_provider {
+            crate::linux::xdg::run_if_asked_with_digest(
+                cfg.data_dir,
+                linux_cfg.as_ref(),
+                digest.as_ref(),
+            );
+        } else if let Some(linux_cfg) = linux_cfg.as_ref() {
+            crate::linux::run_if_asked_with_config(cfg.data_dir, linux_cfg);
         } else {
             crate::linux::run_if_asked(cfg.data_dir);
         }
     }
     #[cfg(target_os = "macos")]
     {
+        // macOS's supervisor delegates bundle integrity checks to OS `codesign`.
+        let _ = &cfg.digest_provider;
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         if args.first().and_then(|s| s.to_str()) != Some("--apply-update") {
             return;
@@ -404,11 +432,15 @@ pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>
     {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         if args.first().and_then(|s| s.to_str()) == Some("--apply-update") {
+            let digest_provider = cfg.digest_provider;
             if let Some(make_win) = cfg.windows {
                 let Some(parsed) = parse_windows_apply_argv(&args) else {
                     std::process::exit(2);
                 };
                 let mut win_cfg = make_win();
+                if win_cfg.digest_provider.is_none() {
+                    win_cfg.digest_provider = digest_provider;
+                }
                 if let Some(dll) = std::env::var_os(crate::windows::supervisor::COMPANION_DLL_ENV)
                     .and_then(|v| v.into_string().ok())
                     .filter(|s| !s.is_empty())
@@ -426,6 +458,13 @@ pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>
                 std::process::exit(crate::windows::supervisor::run_apply_args(
                     &parsed, &win_cfg,
                 ));
+            } else if let Some(digest) = digest_provider {
+                crate::windows::run_if_asked_with(move || {
+                    crate::windows::supervisor::SupervisorConfig {
+                        digest_provider: Some(digest),
+                        ..Default::default()
+                    }
+                });
             } else {
                 crate::windows::run_if_asked(cfg.data_dir);
             }
@@ -442,7 +481,7 @@ pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = cfg.data_dir;
+        let _ = (cfg.data_dir, cfg.digest_provider);
     }
 }
 

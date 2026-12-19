@@ -5,17 +5,151 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rune_core::handoff::without_relaunch_drops;
+#[cfg(feature = "authenticode")]
+use rune_core::time::now;
 
 use crate::config::UpdaterConfig;
+use crate::crypto::DigestProvider;
+use crate::engine::UpdateEngine;
 use crate::feed::FeedCandidate;
+use crate::hooks::{DefaultHooks, UpdateHooks};
 use crate::model::{DeltaPatch, Payload, PayloadFormat, TargetArch, UpdateError};
 use crate::platform::{Report, StageStep};
+use crate::store::{MemoryUpdateStore, UpdateStore};
 
 use super::{
-    SEQ, Staged, WindowsOptions, WindowsPlatform, beside, bundle, first_start, flush, plain,
-    receipt, verify_publisher_policy_supported,
+    SEQ, Staged, WindowsOptions, WindowsPlatform, beside, bundle, default_updates_dir, detect,
+    first_start,
+    flush, log, plain, receipt, sweep, verify_publisher_policy_supported,
 };
+
+pub(super) fn build_inner(
+    exe: &Path,
+    config: UpdaterConfig,
+    store: Option<Arc<dyn UpdateStore>>,
+    digest: &dyn DigestProvider,
+    hooks: Option<Arc<dyn UpdateHooks>>,
+    opts: WindowsOptions,
+    make_engine: impl FnOnce(UpdaterConfig, Arc<dyn UpdateStore>) -> Arc<UpdateEngine>,
+) -> Option<Arc<WindowsPlatform>> {
+    if config.validate().is_err() {
+        return None;
+    }
+    if detect::is_externally_managed() {
+        log("updater: off (MSIX package-managed install)");
+        return None;
+    }
+    #[cfg(feature = "win-install")]
+    if let Some(key) = opts.policy_key.as_ref()
+        && crate::win_install::updates_disabled_by_policy(key)
+    {
+        log(&format!("updater: off (DisableUpdates is set under {key})"));
+        return None;
+    }
+    if let Err(err) = verify_publisher_policy_supported(&config.trust.windows_publisher) {
+        log(&format!("updater: off: {err}"));
+        return None;
+    }
+    #[cfg(feature = "authenticode")]
+    if !matches!(
+        config.trust.windows_publisher,
+        crate::trust::WindowsPublisherPolicy::Disabled
+    ) {
+        if config.build_channel == crate::model::BuildChannel::Local {
+            return None;
+        }
+        let started = now();
+        if let Err(err) =
+            crate::authenticode::verify_embedded_signer(exe, &config.trust.windows_publisher)
+        {
+            log(&format!(
+                "updater: off: {err} (checked in {} us)",
+                now().saturating_duration_since(started).as_micros()
+            ));
+            return None;
+        }
+    }
+
+    let root = exe.parent()?.to_path_buf();
+    let exe_name = exe.file_name()?.to_string_lossy().into_owned();
+    let updates_dir = default_updates_dir(&root, config.updates_dir.as_deref());
+    if rune_core::handoff::is_inside_install_dir(&updates_dir, &root) {
+        log(&format!(
+            "updater: off: updates dir {} must be outside install root {}",
+            updates_dir.display(),
+            root.display()
+        ));
+        return None;
+    }
+    let store: Arc<dyn UpdateStore> =
+        store.unwrap_or_else(|| Arc::new(MemoryUpdateStore::default()));
+    let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
+
+    if !root.join(&exe_name).is_file() {
+        plain::repair_interrupted_with(
+            &root,
+            &exe_name,
+            config.companion_dll.as_deref(),
+            Some(store.as_ref()),
+            digest,
+        );
+    }
+    let _ = receipt::at_with_digest(
+        &root,
+        &exe_name,
+        config.companion_dll.as_deref(),
+        store.as_ref(),
+        digest,
+    );
+    sweep::sweep_with_digest(
+        &root,
+        &updates_dir,
+        &config.current_version,
+        &exe_name,
+        config.companion_dll.as_deref(),
+        &config.sweep_helper_prefixes,
+        Some(store.as_ref()),
+        None,
+        digest,
+    );
+
+    let owned = resolve_owned(&root, &config, &opts);
+    let preferred_targets = if opts.preferred_targets.is_empty() {
+        default_windows_targets()
+    } else {
+        opts.preferred_targets
+    };
+    let relaunch_args = opts
+        .relaunch_args
+        .unwrap_or_else(|| without_relaunch_drops(std::env::args_os().skip(1).collect()));
+    let external_installer_url = opts
+        .external_installer_url
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty());
+    let engine = make_engine(config.clone(), store.clone());
+
+    Some(Arc::new(WindowsPlatform {
+        config,
+        engine,
+        store,
+        hooks,
+        root,
+        exe_name,
+        updates_dir,
+        owned,
+        preferred_targets,
+        relaunch_args,
+        external_installer_url,
+        found: Mutex::new(None),
+        staged: Mutex::new(None),
+        last_install_failure: Mutex::new(None),
+        last_stage_allows_fallback: AtomicBool::new(true),
+    }))
+}
 
 struct DirCleanupGuard(PathBuf);
 
@@ -113,12 +247,13 @@ impl WindowsPlatform {
         }
         let r = receipt::staged(self.store.as_ref())?;
         let path = r.staged_path(&self.root);
-        bundle::matches_id_for_version(
+        bundle::matches_id_for_version_with(
             &path,
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             &r.bundle,
             &r.version,
+            self.engine.digest_provider().as_ref(),
         )
         .then_some((r.sha256, r.version, path))
     }
@@ -201,7 +336,7 @@ impl WindowsPlatform {
         } else {
             cand.channel.clone()
         };
-        if let Err(e) = receipt::stage_with_channel(
+        if let Err(e) = receipt::stage_with_channel_and_digest(
             &self.root,
             &dest,
             &self.exe_name,
@@ -210,6 +345,7 @@ impl WindowsPlatform {
             &target_sha,
             Some(&stage_channel),
             self.store.as_ref(),
+            self.engine.digest_provider().as_ref(),
         ) {
             plain::retire_retrying(&dest, Some(&self.exe_name)).ok();
             return Err(UpdateError::io(e));
