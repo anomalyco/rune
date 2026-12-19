@@ -126,7 +126,7 @@ fn place_inline_children_inner(
         return;
     };
     let flow = laid.view();
-    if matches!(flow, TextFlow::Paragraphs(_)) {
+    if matches!(flow, TextFlow::Paragraphs(_)) && trailing.is_none() {
         return;
     }
     let pins = tables.node_inset(&nodes[parent_idx]);

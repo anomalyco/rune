@@ -361,7 +361,7 @@ impl RuntimeCore {
         let said = |p: &PillChip| {
             p.bare
                 .as_deref()
-                .is_some_and(|b| b.replace.is_none() && (b.label.is_some() || b.help.is_some()))
+                .is_some_and(|b| b.help.is_some() || (b.replace.is_none() && b.label.is_some()))
         };
         if !spec.cold.pills.iter().any(said) {
             return Vec::new();
@@ -369,7 +369,14 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let [ox, oy] = origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let ins = self.tree.tables.node_inset(n);
+        let [ox, oy] = origin(ins, spec, flow, rect, s, z);
+        let single_line = n.input.as_deref().is_some_and(|input| input.single_line);
+        let scroll_x = if single_line { self.edit.input_scroll.get(n.path.as_str()).copied().unwrap_or(0.0) * z } else { 0.0 };
+        let field_x = single_line.then(|| {
+            let x0 = rect[0] + ins[0] * z;
+            (x0, (rect[2] - ins[2] * z).max(x0))
+        });
         let px = s / z.max(1e-4);
         let (mut out, mut found) = (Vec::new(), Vec::new());
         for piece in flow.pieces() {
@@ -415,15 +422,19 @@ impl RuntimeCore {
                     };
                     k
                 };
-                out.push((
-                    k,
-                    [
-                        ox + at[0] / px,
-                        oy + at[1] / px,
-                        ox + (at[0] + size[0]) / px,
-                        oy + (at[1] + size[1]) / px,
-                    ],
-                ));
+                let mut r = [
+                    ox + at[0] / px - scroll_x,
+                    oy + at[1] / px,
+                    ox + (at[0] + size[0]) / px - scroll_x,
+                    oy + (at[1] + size[1]) / px,
+                ];
+                if let Some((cx0, cx1)) = field_x {
+                    r = [r[0].max(cx0), r[1].max(rect[1]), r[2].min(cx1), r[3].min(rect[3])];
+                    if !(r[2] > r[0] && r[3] > r[1]) {
+                        continue;
+                    }
+                }
+                out.push((k, r));
             }
         }
         out
