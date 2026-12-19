@@ -21,9 +21,14 @@ use super::web_math::islands::IslandRegistry;
 use super::{Running, Wake, error, error_with_options, frame, gpu, health, page, web_math};
 
 mod control;
+mod js_bridge;
 mod pending;
 mod start;
 
+pub use js_bridge::{
+    IslandHost, JsIslandHandle, JsMountedIsland, mount_rune_island, register_island,
+    register_json_island, register_value_island, unregister_island,
+};
 pub use pending::{mount_canvas, mount_island};
 #[allow(unused_imports)]
 pub(crate) use pending::{PendingIsland, pending_from_app, pending_from_erased};

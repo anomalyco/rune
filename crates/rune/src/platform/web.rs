@@ -55,7 +55,7 @@ pub(crate) use memory::{sample_island_memory, sample_primary_memory};
 pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
-pub use islands::{mount_canvas, mount_island};
+pub use islands::{IslandHost, JsIslandHandle, JsMountedIsland, mount_canvas, mount_island, mount_rune_island, register_island, register_json_island, register_value_island, unregister_island};
 #[cfg(all(target_os = "unknown", feature = "web-video"))]
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};

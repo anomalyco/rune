@@ -104,6 +104,7 @@ members = [
     "examples/ios-hello",
     "examples/launch-floor",
     "examples/web-hello",
+    "examples/web-react-island",
     "examples/web-showcase",
     "examples/web-split",
     "examples/fetch",
