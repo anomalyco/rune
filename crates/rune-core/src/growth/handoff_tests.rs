@@ -417,7 +417,7 @@ fn set_stage_free_reinterpolates_non_converging_lift_to_target() {
 #[test]
 fn spare_only_opening_growing_past_aim_releases_stage_without_lift_jump() {
     let mut g = GrowTrack::settled(28.0);
-    g.set_kind(false, false, Some((FoldGlide::new(0.20), 900.0)));
+    g.set_kind(false, false, Some(fold_kind(900.0)));
     g.retarget(400.0);
     g.ride_up_within(400.0 - 28.0, 320.0, 560.0);
     assert_eq!(g.stage, Stage::RideTo(400.0));
