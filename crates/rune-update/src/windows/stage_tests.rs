@@ -188,6 +188,7 @@ fn cached_fallback_adoption_enforces_verify_fallback_payload_in_mem_and_persiste
         dir: cached_fb_dir,
         had_companion_dll: false,
         channel: None,
+        verified_stamp: None,
     });
     assert!(
         plat.stage(&|_, _, _| {}).is_err(),

@@ -14,6 +14,7 @@ pub mod plain;
 pub mod receipt;
 pub(crate) mod recovery;
 mod stage;
+pub(crate) mod stamp;
 pub mod supervisor;
 pub mod sweep;
 pub mod txf;
@@ -75,6 +76,10 @@ pub(crate) struct Staged {
     pub(crate) dir: PathBuf,
     pub(crate) had_companion_dll: bool,
     pub(crate) channel: Option<String>,
+    /// Handle-bound stamp captured immediately around full Authenticode verification under an
+    /// active `WindowsPublisherPolicy::AnyOf` (`None` when unverified, under `Disabled`, or when
+    /// `FileIdInfo` / `FILE_BASIC_INFO` timestamps are unavailable).
+    pub(crate) verified_stamp: Option<stamp::BundleStamp>,
 }
 
 /// Full Windows [`Platform`] implementation driven by [`crate::service::UpdaterService`].
@@ -195,7 +200,11 @@ impl WindowsPlatform {
         }) {
             return Ok(None);
         }
-        if let Err(e) = self.verify_quick(&staged.dir, staged.had_companion_dll) {
+        if let Err(e) = self.verify_quick_inner(
+            &staged.dir,
+            staged.had_companion_dll,
+            staged.verified_stamp.as_ref(),
+        ) {
             if let Ok(mut slot) = self.last_install_failure.lock() {
                 *slot = Some(crate::platform::LastApplyFailure {
                     version: staged.version.clone(),
@@ -247,7 +256,12 @@ impl WindowsPlatform {
             .filter(|u| !u.is_empty())
     }
 
-    fn verify_quick_inner(&self, dir: &Path, require_companion_dll: bool) -> Result<bool, String> {
+    fn verify_quick_inner(
+        &self,
+        dir: &Path,
+        require_companion_dll: bool,
+        verified_stamp: Option<&stamp::BundleStamp>,
+    ) -> Result<bool, String> {
         let has_companion_dll = stage::verify_companion_dll_if_needed(
             dir,
             &self.exe_name,
@@ -261,15 +275,29 @@ impl WindowsPlatform {
             self.config.trust.windows_publisher,
             crate::trust::WindowsPublisherPolicy::Disabled
         ) {
-            let exe = dir.join(&self.exe_name);
-            crate::authenticode::verify_file(&exe, &self.config.trust.windows_publisher)
-                .map_err(|e| e.to_string())?;
-            if has_companion_dll && let Some(ref dll_name) = self.config.companion_dll {
-                let dll = dir.join(dll_name);
-                crate::authenticode::verify_file(&dll, &self.config.trust.windows_publisher)
-                    .map_err(|e| e.to_string())?;
-            }
+            let dll_name = has_companion_dll
+                .then_some(self.config.companion_dll.as_deref())
+                .flatten();
+            verify_staged_authenticode(
+                dir,
+                &self.exe_name,
+                dll_name,
+                verified_stamp,
+                |path| {
+                    crate::authenticode::verify_embedded_signer(
+                        path,
+                        &self.config.trust.windows_publisher,
+                    )
+                    .is_ok()
+                },
+                |path| {
+                    crate::authenticode::verify_file(path, &self.config.trust.windows_publisher)
+                        .map_err(|e| e.to_string())
+                },
+            )?;
         }
+        #[cfg(not(feature = "authenticode"))]
+        let _ = verified_stamp;
         Ok(has_companion_dll)
     }
 
@@ -278,7 +306,7 @@ impl WindowsPlatform {
         dir: &Path,
         require_companion_dll: bool,
     ) -> Result<(), String> {
-        self.verify_quick_inner(dir, require_companion_dll)
+        self.verify_quick_inner(dir, require_companion_dll, None)
             .map(|_| ())
     }
 
@@ -430,7 +458,9 @@ impl Platform for WindowsPlatform {
             && st.version == cand.offer.version
             && st.channel.as_deref().is_none_or(|c| c == active_ch)
             && st.dir.is_dir()
-            && self.verify_quick(&st.dir, st.had_companion_dll).is_ok()
+            && self
+                .verify_quick_inner(&st.dir, st.had_companion_dll, st.verified_stamp.as_ref())
+                .is_ok()
         {
             let primary_hit = st.sha256.eq_ignore_ascii_case(&primary_sha);
             let fallback_hit = !primary_hit
@@ -476,7 +506,8 @@ impl Platform for WindowsPlatform {
             .map(|d| (d, fb_sha))
         });
         if let Some((staged_dir, matched_sha)) = matched_persisted {
-            let had_companion_dll = match self.verify_quick_inner(&staged_dir, false) {
+            let stamp_before = self.capture_policy_stamp(&staged_dir);
+            let had_companion_dll = match self.verify_quick_inner(&staged_dir, false, None) {
                 Ok(has_dll) => has_dll,
                 Err(e) => {
                     self.last_stage_allows_fallback
@@ -484,6 +515,10 @@ impl Platform for WindowsPlatform {
                     return Err(e);
                 }
             };
+            let stamp_after = self.capture_policy_stamp(&staged_dir);
+            let verified_stamp = stamp_before.filter(|b| {
+                b.dll.is_some() == had_companion_dll && stamp_after.as_ref() == Some(b)
+            });
             if self.config.prewarm {
                 first_start(&staged_dir.join(&self.exe_name));
             }
@@ -495,6 +530,7 @@ impl Platform for WindowsPlatform {
                     dir: staged_dir,
                     had_companion_dll,
                     channel: Some(active_ch),
+                    verified_stamp,
                 })
             });
             if let Some(prev) = prev
@@ -709,6 +745,36 @@ pub fn beside(root: &Path, what: &str) -> PathBuf {
 }
 
 pub(crate) use plain::{dir_name, parse_pid_prefix, strip_prefix_ci, strip_suffix_ci};
+
+/// Skips redundant full `WinVerifyTrust` hashing when `verified_stamp` matches `dir` (including
+/// `FileIdInfo`, byte length, `LastWriteTime`, `ChangeTime`, and companion-DLL presence) and
+/// `verify_embedded` (~300 µs PKCS#7 chain check) succeeds on each binary. Fails closed to
+/// `verify_full` on any mismatch, missing stamp/ID, or embedded-signer error.
+#[cfg(any(feature = "authenticode", test))]
+pub(crate) fn verify_staged_authenticode(
+    dir: &Path,
+    exe_name: &str,
+    dll_name: Option<&str>,
+    verified_stamp: Option<&stamp::BundleStamp>,
+    mut verify_embedded: impl FnMut(&Path) -> bool,
+    mut verify_full: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let exe = dir.join(exe_name);
+    let dll = dll_name.map(|name| dir.join(name));
+    if let Some(expected) = verified_stamp
+        && expected.dll.is_some() == dll_name.is_some()
+        && stamp::stamp_bundle(dir, exe_name, dll_name).as_ref() == Some(expected)
+        && verify_embedded(&exe)
+        && dll.as_deref().is_none_or(&mut verify_embedded)
+    {
+        return Ok(());
+    }
+    verify_full(&exe)?;
+    if let Some(ref dll_path) = dll {
+        verify_full(dll_path)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn log(message: &str) {
     eprintln!("{message}");

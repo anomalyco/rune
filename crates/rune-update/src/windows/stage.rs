@@ -23,8 +23,7 @@ use crate::store::{MemoryUpdateStore, UpdateStore};
 
 use super::{
     SEQ, Staged, WindowsOptions, WindowsPlatform, beside, bundle, default_updates_dir, detect,
-    first_start,
-    flush, log, plain, receipt, sweep, verify_publisher_policy_supported,
+    first_start, flush, log, plain, receipt, stamp, sweep, verify_publisher_policy_supported,
 };
 
 pub(super) fn build_inner(
@@ -275,14 +274,13 @@ impl WindowsPlatform {
             .map_err(|e| UpdateError::io(format!("could not create unpack dir: {e}")))?;
 
         let target_sha = payload.checksum.to_hex();
-        let app = if let Some((patch, base_dir)) = delta {
+        let (app, verified_stamp) = if let Some((patch, base_dir)) = delta {
             #[cfg(feature = "delta")]
             {
                 self.engine
                     .stream_and_apply_delta(base_dir, patch, &unpack, None, report)?;
                 report(StageStep::Verifying, 0, 0);
-                self.verify_dir(&unpack)
-                    .map_err(UpdateError::verification)?;
+                let verified_stamp = self.verify_dir_and_stamp(&unpack)?;
                 let allow_any_channel = matches!(
                     self.config.trust.windows_publisher,
                     crate::trust::WindowsPublisherPolicy::Disabled
@@ -296,7 +294,7 @@ impl WindowsPlatform {
                     allow_any_channel,
                 )
                 .map_err(UpdateError::verification)?;
-                unpack.clone()
+                (unpack.clone(), verified_stamp)
             }
             #[cfg(not(feature = "delta"))]
             {
@@ -309,8 +307,8 @@ impl WindowsPlatform {
             self.unpack_full_payload(payload, &unpack, pid, seq, report)?;
             let app = bundle::locate(&unpack, &self.exe_name).map_err(UpdateError::verification)?;
             report(StageStep::Verifying, 0, 0);
-            self.verify_dir(&app).map_err(UpdateError::verification)?;
-            app
+            let verified_stamp = self.verify_dir_and_stamp(&app)?;
+            (app, verified_stamp)
         };
 
         let had_companion_dll = verify_companion_dll_if_needed(
@@ -360,7 +358,33 @@ impl WindowsPlatform {
             dir: dest,
             had_companion_dll,
             channel: Some(stage_channel),
+            verified_stamp: verified_stamp.filter(|b| b.dll.is_some() == had_companion_dll),
         })
+    }
+
+    pub(super) fn capture_policy_stamp(&self, dir: &Path) -> Option<stamp::BundleStamp> {
+        #[cfg(feature = "authenticode")]
+        {
+            if !matches!(
+                &self.config.trust.windows_publisher,
+                crate::trust::WindowsPublisherPolicy::AnyOf(allowed) if !allowed.is_empty()
+            ) {
+                return None;
+            }
+            stamp::stamp_bundle(dir, &self.exe_name, self.config.companion_dll.as_deref())
+        }
+        #[cfg(not(feature = "authenticode"))]
+        {
+            let _ = dir;
+            None
+        }
+    }
+
+    fn verify_dir_and_stamp(&self, app: &Path) -> Result<Option<stamp::BundleStamp>, UpdateError> {
+        let before = self.capture_policy_stamp(app);
+        self.verify_dir(app).map_err(UpdateError::verification)?;
+        let after = self.capture_policy_stamp(app);
+        Ok(before.filter(|b| after.as_ref() == Some(b)))
     }
 
     pub(super) fn verify_dir(&self, app: &Path) -> Result<(), String> {

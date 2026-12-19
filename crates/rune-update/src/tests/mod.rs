@@ -103,4 +103,6 @@ mod delta_torture;
 mod packaging_torture;
 
 #[cfg(all(windows, feature = "in-app"))]
+mod windows_fast_identity_tests;
+#[cfg(all(windows, feature = "in-app"))]
 mod windows_recovery_torture;

@@ -249,7 +249,7 @@ pub fn run_apply_args_with_digest(
                     }
                 }
                 let dll = effective_cfg.companion_dll.as_deref();
-                let expected = match bundle::identify_with(
+                let mut expected = match super::stamp::identify_for_swap_with(
                     &args.staged,
                     &args.exe,
                     dll,
@@ -268,24 +268,53 @@ pub fn run_apply_args_with_digest(
                     }
                 };
                 log.line("staged build identified");
-                let prior_id =
-                    bundle::identify_with(&args.root, &args.exe, dll, digest_provider).ok();
-                match publish_with_retry_for(
+                let mut prior_id =
+                    super::stamp::identify_for_swap_with(&args.root, &args.exe, dll, digest_provider)
+                        .ok();
+                // `Mode::InPlace` moves child entries into the existing pinned `root` (keeping
+                // `root`'s directory `FileIdInfo` and updating each moved file's `ChangeTime`),
+                // so upgrade stamp-only identities to full SHA-256 right before entering the rare
+                // `InPlace` fallback—only while each untouched directory still matches its stamp.
+                let mut staged_verify_failed = false;
+                let publish_res = publish_with_retry_for_inner(
                     &args.root,
                     &args.staged,
                     &old_dir,
                     Some(&args.exe),
                     dll,
                     &log,
-                ) {
-                    Ok(mode) => {
-                        if !bundle::matches_id_with(
-                            &args.root,
+                    &mut || {
+                        match expected.upgrade_to_full(
+                            &args.staged,
                             &args.exe,
                             dll,
-                            &expected,
                             digest_provider,
                         ) {
+                            Ok(Some(full)) => expected = full,
+                            Ok(None) => {}
+                            Err(err) => {
+                                staged_verify_failed = true;
+                                return Err(err);
+                            }
+                        }
+                        // Keep `prior_id` upgrade failure non-blocking so an intact staged install
+                        // can still proceed; leaving `prior_id` as an un-upgraded `Stamp` ensures
+                        // any subsequent rollback still fails closed to `Unrestored`.
+                        let upgraded_prior = prior_id.as_ref().and_then(|prior| {
+                            prior
+                                .upgrade_to_full(&args.root, &args.exe, dll, digest_provider)
+                                .ok()
+                                .flatten()
+                        });
+                        if let Some(full) = upgraded_prior {
+                            prior_id = Some(full);
+                        }
+                        Ok(())
+                    },
+                );
+                match publish_res {
+                    Ok(mode) => {
+                        if !expected.matches(&args.root, &args.exe, dll, digest_provider) {
                             let rec = recovery::recover_post_publish_mismatch_with(
                                 args,
                                 &old_dir,
@@ -311,15 +340,27 @@ pub fn run_apply_args_with_digest(
                         });
                     }
                     Err((err, status)) => {
-                        let diag = format_publish_error(
-                            err.phase, &err.path, &args.root, &args.exe, dll, &err.io,
-                        );
-                        log.line(&format!("couldn't publish {}: {diag}", args.version));
-                        failure_kind = if status == PublishFailure::Unrestored {
-                            ApplyFailureKind::RollbackFailed
+                        let (diag, kind) = if staged_verify_failed {
+                            (
+                                format!(
+                                    "staged bundle verification failed before in-place swap: {}",
+                                    err.io
+                                ),
+                                ApplyFailureKind::VerificationFailed,
+                            )
                         } else {
-                            ApplyFailureKind::MechanismBlocked
+                            let diag = format_publish_error(
+                                err.phase, &err.path, &args.root, &args.exe, dll, &err.io,
+                            );
+                            let kind = if status == PublishFailure::Unrestored {
+                                ApplyFailureKind::RollbackFailed
+                            } else {
+                                ApplyFailureKind::MechanismBlocked
+                            };
+                            (diag, kind)
                         };
+                        log.line(&format!("couldn't publish {}: {diag}", args.version));
+                        failure_kind = kind;
                         event = HandoffEvent::PublishFailed {
                             reason: diag,
                             status,
@@ -494,7 +535,7 @@ pub fn publish_with_retry(
     publish_with_retry_for(root, staged, old, None, None, log).map_err(|(e, s)| (e.io, s))
 }
 
-/// Retries publish with per-operation KTM TxF latching (`os_has_txf_driver`) and automatic
+/// Retries publish with per-operation KTM TxF latching on `tx_not_supported` and automatic
 /// `Mode::InPlace` fallback at `attempt == QUICK_TRIES` when `MoveOldAside` is blocked by a
 /// directory-hold Win32 error while `root` remains intact (`PublishFailure::Unchanged`).
 pub fn publish_with_retry_for(
@@ -505,7 +546,21 @@ pub fn publish_with_retry_for(
     companion_dll: Option<&str>,
     log: &ApplyLog,
 ) -> Result<Mode, (PublishError, PublishFailure)> {
-    let mut try_txf = plain::os_has_txf_driver();
+    publish_with_retry_for_inner(root, staged, old, exe_name, companion_dll, log, &mut || {
+        Ok(())
+    })
+}
+
+pub(crate) fn publish_with_retry_for_inner(
+    root: &Path,
+    staged: &Path,
+    old: &Path,
+    exe_name: Option<&str>,
+    companion_dll: Option<&str>,
+    log: &ApplyLog,
+    on_inplace: &mut dyn FnMut() -> std::io::Result<()>,
+) -> Result<Mode, (PublishError, PublishFailure)> {
+    let mut try_txf = true;
     let mut use_inplace = false;
     let mut last: Option<(PublishError, PublishFailure)> = None;
 
@@ -536,6 +591,12 @@ pub fn publish_with_retry_for(
             && root.exists()
             && is_dir_hold_error(&prev_err.io)
         {
+            if let Err(err) = on_inplace() {
+                return Err((
+                    PublishError::new("verify", staged, err),
+                    PublishFailure::Unchanged,
+                ));
+            }
             use_inplace = true;
             log.line("whole-dir rename blocked after quick retries; switching to in-place fallback");
         }
