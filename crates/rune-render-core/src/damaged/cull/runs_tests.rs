@@ -460,3 +460,74 @@ fn plain_outer_layer_scoping_blend_mode_child_collapses_into_one_cull_unit() {
     assert!(has_layer, "collapsed outer layer must mark layers_reached");
     assert_eq!(runs[0], vec![0..7]);
 }
+
+#[test]
+fn patch_cached_unit_blocks_skips_interior_and_suffix_clean_spans_and_hashes_straddling() {
+    use crate::upload::prefix::{UploadCleanSpan, UploadCleanSpans};
+
+    let size = (1280u32, 720u32);
+    let rects = [[0i32, 0, 200, 160], [600, 300, 900, 520]];
+    // 540 instances = 8 full 64-instance blocks [0..512) + 1 tail block [512..540).
+    let mut insts: Vec<Instance> = (0..540usize)
+        .map(|i| rect_inst([(i % 30) as f32 * 40.0, (i / 30) as f32 * 36.0, 20.0, 16.0], NO_CLIP))
+        .collect();
+    let id_of = |s: &[Instance]| (s.as_ptr().addr(), s.len());
+
+    let mut scratch = CullScratch::default();
+    let mut active = None;
+    scratch.set_pending_verified_prefix(0, 40, id_of(&insts), 0);
+    let _ = scratch.cull_instances(&mut active, &insts, size, &rects).expect("seed");
+    assert_eq!(scratch.full_rebuilds, 1);
+
+    // Prefix [0..10) covers 0 blocks; interior [100..270) contains blocks 2 [128..192) and
+    // 3 [192..256) (straddling blocks 1 and 4); suffix [400..540) contains block 7 [448..512)
+    // and tail block 8 [512..540) (straddling block 6). Total skipped: 4 blocks.
+    insts[10].rect = [20.0, 20.0, 28.0, 24.0]; // block 0 (uncontained prefix edge)
+    insts[80].rect = [640.0, 320.0, 28.0, 24.0]; // block 1 (straddles left of [100..270))
+    insts[290].rect = [680.0, 340.0, 28.0, 24.0]; // block 4 (straddles right of [100..270))
+    insts[390].rect = [720.0, 360.0, 28.0, 24.0]; // block 6 (straddles left of [400..540))
+    let spans = UploadCleanSpans::from_edges_and_spans(10, &[UploadCleanSpan::new(100, 270)], 140, 540, true);
+    scratch.set_pending_verified_ranges(40, 41, id_of(&insts), spans);
+    let (r1, l1) = scratch.cull_instances(&mut active, &insts, size, &rects).expect("patch spans");
+    assert_eq!(scratch.full_rebuilds, 1);
+    assert_eq!(scratch.skipped_blocks, 4);
+    assert_eq!(scratch.patched_blocks, 4);
+    let exp1 = units(&insts, size).expect("exp1");
+    let (_, exp_r1, exp_l1) = cull_runs(&insts, &exp1, &rects, &[]);
+    assert_eq!(scratch.units, exp1);
+    assert_eq!((&*r1, l1), (&*exp_r1, exp_l1));
+
+    // Tail block [512..540) stops 1 instance short of containment in [400..539): must still hash!
+    insts[539].rect = [760.0, 380.0, 22.0, 18.0];
+    let partial_tail = UploadCleanSpans::from_edges_and_spans(0, &[UploadCleanSpan::new(400, 539)], 0, 540, true);
+    scratch.set_pending_verified_ranges(41, 42, id_of(&insts), partial_tail);
+    let _ = scratch.cull_instances(&mut active, &insts, size, &rects).expect("partial tail");
+    assert_eq!(scratch.skipped_blocks, 5, "only block 7 [448..512) is completely contained");
+    assert_eq!(scratch.patched_blocks, 5);
+    assert_eq!(scratch.units, units(&insts, size).expect("exp2"));
+
+    // Stale base_stream_gen fails closed: skips 0 blocks and catches mutation inside block 2.
+    insts[150].rect = [40.0, 40.0, 30.0, 24.0];
+    scratch.set_pending_verified_ranges(999, 43, id_of(&insts), spans);
+    let _ = scratch.cull_instances(&mut active, &insts, size, &rects).expect("stale gen");
+    assert_eq!(scratch.skipped_blocks, 5);
+    assert_eq!(scratch.patched_blocks, 6);
+    assert_eq!(scratch.units, units(&insts, size).expect("exp3"));
+
+    // Length change retains only the certified leading prefix (2 blocks), ignoring interior spans.
+    let mut grown = insts.clone();
+    grown.extend((0..20usize).map(|k| rect_inst([k as f32 * 10.0, 500.0, 8.0, 8.0], NO_CLIP)));
+    grown[200].rect = [800.0, 400.0, 18.0, 14.0];
+    let grown_spans = UploadCleanSpans::from_edges_and_spans(
+        2 * UNIT_BLOCK,
+        &[UploadCleanSpan::new(192, 320)],
+        0,
+        grown.len(),
+        false,
+    );
+    scratch.set_pending_verified_ranges(43, 44, id_of(&grown), grown_spans);
+    let _ = scratch.cull_instances(&mut active, &grown, size, &rects).expect("grown");
+    assert_eq!(scratch.full_rebuilds, 1);
+    assert_eq!(scratch.skipped_blocks, 7);
+    assert_eq!(scratch.units, units(&grown, size).expect("exp4"));
+}

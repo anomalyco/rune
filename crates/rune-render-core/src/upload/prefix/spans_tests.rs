@@ -820,3 +820,113 @@ fn single_pass_batch_tables_tail_matches_full_rebuild_and_incremental_resume() {
     assert_eq!(fx_inc[0].0, fx_full[0].0);
     assert!(same(&[fx_inc[0].1], &[fx_full[0].1]));
 }
+
+#[test]
+fn verify_damage_skip_ranges_preserves_spans_drops_on_len_change_and_fails_closed() {
+    use super::super::verify_damage_skip_ranges;
+
+    let held = make_scene(640);
+    let mut live = held.clone();
+    for idx in (40..64).chain(280..320).chain(500..540) {
+        live[idx].fill[0] = 0.9;
+    }
+    let (stamp, _env, mut proof) = base_fixture(DeviceKey::next(), held.len());
+    proof.strict_verify = false;
+    proof.prefix_len = 40;
+    proof.clean_spans[0] = UploadCleanSpan::new(64, 280);
+    proof.clean_spans[1] = UploadCleanSpan::new(320, 500);
+    proof.span_count = 2;
+    proof.suffix_len = 100;
+
+    let expected = [
+        UploadCleanSpan::new(0, 40),
+        UploadCleanSpan::new(64, 280),
+        UploadCleanSpan::new(320, 500),
+        UploadCleanSpan::new(540, 640),
+    ];
+    for full in [false, true] {
+        let got = verify_damage_skip_ranges(Some(proof), Some((&held, Some(7))), Some(&stamp), &live, full);
+        assert_eq!(got.as_slice(), &expected, "same-len full={full}");
+    }
+
+    // Zero-prefix proof still preserves certified interior spans and suffix.
+    let mut no_prefix = proof;
+    no_prefix.prefix_len = 0;
+    assert_eq!(
+        verify_damage_skip_ranges(Some(no_prefix), Some((&held, Some(7))), Some(&stamp), &live, true).as_slice(),
+        &expected[1..],
+    );
+
+    // Adjacent prefix + interior + suffix coalesce into one normalized span.
+    let mut coalesced = proof;
+    coalesced.prefix_len = 64;
+    coalesced.clean_spans[0] = UploadCleanSpan::new(64, 540);
+    coalesced.span_count = 1;
+    assert_eq!(
+        verify_damage_skip_ranges(Some(coalesced), Some((&held, Some(7))), Some(&stamp), &held, true).as_slice(),
+        &[UploadCleanSpan::new(0, 640)],
+    );
+
+    // Unequal length (grown and shrunk) drops interior spans and suffix, retaining only prefix.
+    let mut grown = live.clone();
+    grown.push(rect_inst(0.0, 0.0, 0.5));
+    for slice in [&grown[..], &live[..600]] {
+        assert_eq!(
+            verify_damage_skip_ranges(Some(proof), Some((&held, Some(7))), Some(&stamp), slice, true).as_slice(),
+            &[UploadCleanSpan::new(0, 40)],
+        );
+        assert_eq!(
+            verify_damage_skip_ranges(Some(no_prefix), Some((&held, Some(7))), Some(&stamp), slice, true),
+            UploadCleanSpans::EMPTY,
+        );
+    }
+
+    // Release 3-point sentinel guards fail closed to EMPTY on mismatch in prefix, interior, or suffix.
+    for &bad_idx in &[0usize, 20, 39, 64, 172, 279, 540, 590, 639] {
+        let mut corrupted = live.clone();
+        corrupted[bad_idx].fill[2] += 0.25;
+        assert_eq!(
+            verify_damage_skip_ranges(Some(proof), Some((&held, Some(7))), Some(&stamp), &corrupted, false),
+            UploadCleanSpans::EMPTY,
+            "release guard must fail closed at index {bad_idx}",
+        );
+    }
+
+    // Missing shadow/proof/stamp, mismatched metadata, or overlapping/unsorted spans fail closed.
+    assert_eq!(verify_damage_skip_ranges(None, Some((&held, Some(7))), Some(&stamp), &live, true), UploadCleanSpans::EMPTY);
+    assert_eq!(verify_damage_skip_ranges(Some(proof), None, Some(&stamp), &live, true), UploadCleanSpans::EMPTY);
+    assert_eq!(verify_damage_skip_ranges(Some(proof), Some((&held, Some(7))), None, &live, true), UploadCleanSpans::EMPTY);
+    let mutations: [fn(&mut UploadPrefixProof); 7] = [
+        |p| p.base_paint += 1,
+        |p| p.base_stream_gen = 0,
+        |p| p.base_stream_gen += 1,
+        |p| p.scale_bits ^= 1,
+        |p| p.paint_vp_bits[0] ^= 1,
+        |p| p.text_emit_key ^= 1,
+        |p| p.clean_spans[1] = UploadCleanSpan::new(270, 500),
+    ];
+    for (k, mutate) in mutations.iter().enumerate() {
+        let mut bad = proof;
+        mutate(&mut bad);
+        assert_eq!(
+            verify_damage_skip_ranges(Some(bad), Some((&held, Some(7))), Some(&stamp), &live, true),
+            UploadCleanSpans::EMPTY,
+            "mutation {k} must fail closed",
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "verified upload clean_span mismatch")]
+fn verify_damage_skip_ranges_strict_panics_on_interior_span_mismatch() {
+    use super::super::verify_damage_skip_ranges;
+
+    let held = make_scene(256);
+    let mut live = held.clone();
+    live[100].fill[0] = 0.99;
+    let (stamp, _env, mut proof) = base_fixture(DeviceKey::next(), held.len());
+    proof.prefix_len = 16;
+    proof.clean_spans[0] = UploadCleanSpan::new(32, 200);
+    proof.span_count = 1;
+    let _ = verify_damage_skip_ranges(Some(proof), Some((&held, Some(7))), Some(&stamp), &live, true);
+}

@@ -379,3 +379,111 @@ fn plan_with_images_inline_matches_vec_plan_across_unchanged_partial_and_many() 
     let many_vec = dmg_vec.plan_with_images_and_whole_prefix(Some(&moved), &many, size, clear, 1, atlas, [0.0; 2], true, false, &[], 0);
     assert_eq!(many_inline.plan.into_plan(), many_vec.plan);
 }
+
+#[test]
+fn trim_and_fast_diff_with_clean_spans_match_general_path_bit_for_bit() {
+    use crate::render::upload::prefix::{UploadCleanSpan, UploadCleanSpans};
+
+    let size = (1600u32, 1000u32);
+    let n = 1024usize;
+    let base: Vec<Instance> = (0..n)
+        .map(|i| mk_glyph(80.0 + (i % 64) as f32 * 8.0, 60.0 + (i / 64) as f32 * 12.0, i as f32))
+        .collect();
+
+    // 1. `trim_common_edges_with_suffix` matches unskipped trim for identical, overlapping, and
+    //    unequal-length slices (where `skip_suffix` must be ignored).
+    for &(sp, ss) in &[(0, 0), (0, n), (n, 0), (64, 128), (600, 600), (n + 10, n + 10)] {
+        assert_eq!(trim::trim_common_edges_with_suffix(&base, &base, sp, ss), (n, 0));
+    }
+    let mut grown = base.clone();
+    grown.insert(200, mk_rect(10.0, 10.0, 8.0, 8.0, 9000.0));
+    assert_eq!(
+        trim::trim_common_edges_with_suffix(&base, &grown, 128, n),
+        trim::trim_common_edges(&base, &grown, 0),
+        "unequal-length trim must ignore skip_suffix",
+    );
+
+    // 2. Early spinner + mid edit + late caret: interior spans cover most of [20..991) across both
+    //    block-aligned and sub-block boundaries, staying on the zero-HashMap fast path.
+    let mut edited = base.clone();
+    edited[20] = mk_rect(12.0, 20.0, 14.0, 14.0, 9001.0);
+    edited[25] = mk_rect(32.0, 20.0, 14.0, 14.0, 9002.0);
+    edited[520] = mk_rect(500.0, 420.0, 18.0, 14.0, 9003.0);
+    edited[990] = mk_rect(1420.0, 920.0, 2.0, 18.0, 9004.0);
+    assert_eq!(
+        trim::trim_common_edges_with_suffix(&base, &edited, 20, 33),
+        trim::trim_common_edges(&base, &edited, 0),
+    );
+    let span_sets = [
+        UploadCleanSpans::from_edges_and_spans(
+            20,
+            &[UploadCleanSpan::new(26, 515), UploadCleanSpan::new(530, 985)],
+            33,
+            n,
+            true,
+        ),
+        UploadCleanSpans::from_edges_and_spans(
+            0,
+            &[
+                UploadCleanSpan::new(26, 40),
+                UploadCleanSpan::new(64, 192),
+                UploadCleanSpan::new(193, 515),
+                UploadCleanSpan::new(521, 990),
+            ],
+            0,
+            n,
+            true,
+        ),
+    ];
+    for (k, spans) in span_sets.into_iter().enumerate() {
+        let mut s_fast = Scratch::default();
+        let mut s_gen = Scratch::default();
+        let got = diff::changed_with_clean_spans(&base, &edited, size, &mut s_fast, spans);
+        let exp = changed_general(&base, &edited, size, &mut s_gen);
+        assert_eq!(got, exp, "span set {k} must match changed_general bit-for-bit");
+        assert_eq!(s_fast.counts_capacity(), 0, "span set {k} must stay off HashMap");
+    }
+
+    // 3. Cancelling swap outside certified clean spans still delegates cleanly to general path.
+    let mut swapped = base.clone();
+    swapped.swap(20, 520);
+    let swap_spans = UploadCleanSpans::from_edges_and_spans(
+        20,
+        &[UploadCleanSpan::new(21, 520)],
+        n - 521,
+        n,
+        true,
+    );
+    let mut s_swap = Scratch::default();
+    let mut s_swap_gen = Scratch::default();
+    assert_eq!(
+        diff::changed_with_clean_spans(&base, &swapped, size, &mut s_swap, swap_spans),
+        changed_general(&base, &swapped, size, &mut s_swap_gen),
+    );
+
+    // 4. Unequal-length diff drops suffix/interior spans and matches `changed_general`.
+    let unequal_spans = UploadCleanSpans::from_edges_and_spans(
+        100,
+        &[UploadCleanSpan::new(250, 800)],
+        100,
+        base.len(),
+        true,
+    );
+    let mut s_un = Scratch::default();
+    let mut s_un_gen = Scratch::default();
+    assert_eq!(
+        diff::changed_with_clean_spans(&base, &grown, size, &mut s_un, unequal_spans),
+        changed_general(&base, &grown, size, &mut s_un_gen),
+    );
+
+    // 5. `Damage::plan_with_images_surfaces_scroll_hint_most_and_spans_inline` matches prefix-only plan.
+    let clear = [0.1, 0.1, 0.1, 1.0];
+    let atlas = GlyphAtlas::default();
+    let mut d_spans = Damage::default();
+    let mut d_ref = Damage::default();
+    let _ = d_spans.plan_with_images_surfaces_scroll_hint_and_most_inline(None, &base, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, false, false, MOST_PCT);
+    let _ = d_ref.plan_with_images_surfaces_scroll_hint_and_most_inline(None, &base, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, false, false, MOST_PCT);
+    let p_spans = d_spans.plan_with_images_surfaces_scroll_hint_most_and_spans_inline(Some(&base), &edited, size, clear, 1, atlas, [0.0; 2], true, &[], &[], span_sets[0], false, false, MOST_PCT);
+    let p_ref = d_ref.plan_with_images_surfaces_scroll_hint_and_most_inline(Some(&base), &edited, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 20, false, false, MOST_PCT);
+    assert_eq!(p_spans.plan.into_plan(), p_ref.plan.into_plan());
+}

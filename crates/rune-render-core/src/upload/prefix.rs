@@ -536,6 +536,36 @@ impl Uploads {
     }
 }
 
+/// Validates `proof` against `Baseline::Shadow` (`held`, `held_paint`) and `shadow_stamp` for
+/// `Damage` and `CullScratch`, dropping interior spans and suffix whenever `old_len != new_len`.
+pub(crate) fn verify_damage_skip_ranges(
+    proof: Option<UploadPrefixProof>,
+    shadow: Option<(&[Instance], Option<u64>)>,
+    shadow_stamp: Option<&ShadowPrefixStamp>,
+    instances: &[Instance],
+    full_assert: bool,
+) -> UploadCleanSpans {
+    let (Some(p), Some((held, hp)), Some(st)) = (proof, shadow, shadow_stamp) else {
+        return UploadCleanSpans::EMPTY;
+    };
+    if p.base_stream_gen == 0 || hp != Some(p.base_paint) || st.stream_gen != p.base_stream_gen
+        || held.len() != p.base_len || p.scale_bits != st.scale_bits
+        || p.paint_vp_bits != st.paint_vp_bits || p.text_emit_key != st.text_emit_key
+    {
+        return UploadCleanSpans::EMPTY;
+    }
+    let same_len = held.len() == instances.len();
+    let eff = if same_len { p } else { UploadPrefixProof { suffix_len: 0, span_count: 0, ..p } };
+    if !eff.has_clean_ranges()
+        || spans::validate_clean_spans_bounds(&eff, instances.len(), held.len()).is_none()
+        || spans::verify_clean_spans_against_shadow(&eff, instances, held, full_assert).is_err()
+    {
+        return UploadCleanSpans::EMPTY;
+    }
+    let shared = instances.len().min(held.len());
+    UploadCleanSpans::from_edges_and_spans(eff.prefix_len, eff.clean_spans(), eff.suffix_len, shared, same_len)
+}
+
 impl Renderer {
     /// Tags the next `prepare` / `prepare_ui` matching `instances`'s `(ptr, len)` as live UI
     /// `paint`, attaching an optional loop-only `patched` slot list or a certified [`UploadPrefixProof`].
@@ -585,57 +615,40 @@ impl Renderer {
         self.uploads.strict_prefix_check = strict;
     }
 
+    /// Returns certified normalized, sorted, disjoint same-offset unchanged instance ranges shared
+    /// between [`Self::last_instances`] and `instances` (leading prefix, plus interior
+    /// `clean_spans` and trailing suffix when `old_len == new_len`), or empty otherwise.
+    #[inline]
+    pub fn damage_skip_ranges(&self, proof: Option<UploadPrefixProof>, instances: &[Instance]) -> UploadCleanSpans {
+        let id = (instances.as_ptr().addr(), instances.len());
+        let Some(p) = proof else {
+            self.clear_damage_verified_prefix();
+            return UploadCleanSpans::EMPTY;
+        };
+        let shadow = match &self.uploads.baseline {
+            super::Baseline::Shadow { instances: h, held_paint, .. } => Some((&h[..], *held_paint)),
+            _ => None,
+        };
+        let full = cfg!(debug_assertions) || self.uploads.strict_prefix_check || p.strict_verify;
+        let ranges = verify_damage_skip_ranges(Some(p), shadow, self.uploads.shadow_stamp.as_ref(), instances, full);
+        match ranges.as_slice() {
+            [] => self.set_damage_verified_prefix(0, p.next_stream_gen, id, 0),
+            [only] if only.start == 0 => self.set_damage_verified_prefix(p.base_stream_gen, p.next_stream_gen, id, only.end as usize),
+            _ => {
+                #[cfg(any(feature = "partial-damage", test))]
+                crate::damaged::lock(&self.damage).scratch.set_pending_verified_ranges(p.base_stream_gen, p.next_stream_gen, id, ranges);
+            }
+        }
+        ranges
+    }
+
     /// Returns the certified unchanged leading instance count `[0..skip_prefix)` shared between
     /// [`Self::last_instances`] and `instances` when `proof` matches the renderer's currently
     /// held UI shadow generation, or `0` otherwise.
     #[inline]
-    pub fn damage_skip_prefix(
-        &self,
-        proof: Option<UploadPrefixProof>,
-        instances: &[Instance],
-    ) -> usize {
-        let id = (instances.as_ptr().addr(), instances.len());
-        let Some(proof) = proof else {
-            self.clear_damage_verified_prefix();
-            return 0;
-        };
-        let verified = match (&self.uploads.baseline, self.uploads.shadow_stamp.as_ref()) {
-            (
-                super::Baseline::Shadow {
-                    instances: held,
-                    held_paint,
-                    ..
-                },
-                Some(stamp),
-            ) if proof.prefix_len > 0
-                && proof.base_stream_gen != 0
-                && *held_paint == Some(proof.base_paint)
-                && stamp.stream_gen == proof.base_stream_gen
-                && held.len() == proof.base_len
-                && proof.prefix_len <= instances.len().min(held.len())
-                && proof.scale_bits == stamp.scale_bits
-                && proof.paint_vp_bits == stamp.paint_vp_bits
-                && proof.text_emit_key == stamp.text_emit_key =>
-            {
-                if cfg!(debug_assertions) || self.uploads.strict_prefix_check || proof.strict_verify
-                {
-                    assert_prefix_matches_shadow(instances, held, proof.prefix_len);
-                    proof.prefix_len
-                } else if check_release_boundary_guard(instances, held, proof.prefix_len).0 {
-                    proof.prefix_len
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        };
-        let base_gen = if verified > 0 {
-            proof.base_stream_gen
-        } else {
-            0
-        };
-        self.set_damage_verified_prefix(base_gen, proof.next_stream_gen, id, verified);
-        verified
+    pub fn damage_skip_prefix(&self, proof: Option<UploadPrefixProof>, instances: &[Instance]) -> usize {
+        let prefix_only = proof.map(|p| UploadPrefixProof { suffix_len: 0, span_count: 0, ..p });
+        self.damage_skip_ranges(prefix_only, instances).as_slice().first().filter(|s| s.start == 0).map_or(0, |s| s.end as usize)
     }
 
     #[allow(clippy::too_many_arguments)]
