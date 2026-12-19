@@ -1,19 +1,53 @@
 //! Shared Windows UIA adapter context, COM provider cache, and MTA-safe refcount checks.
 
+use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
 use std::sync::{
-    Arc, Mutex, RwLockReadGuard, RwLockWriteGuard, Weak,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 use rune_core::com::ComResult;
 use rune_core::fx::FxHashMap;
+use rune_core::time::{Instant, now};
 use rune_win32::Win32::Foundation::HWND;
 
 use crate::{A11yTree, ActionHandler, ActionRequest, NodeId, Point, SharedA11yTree, TreeId};
 
 use super::node::{PlatformNode, PlatformNodeHandle};
 use super::util::{client_top_left, element_not_available, upgrade};
+
+static UIA_QUERY_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+thread_local! {
+    static IN_UIA_RAISE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// RAII guard suppressing [`Context::note_uia_query`] while Rune raises UIA/WinEvent
+/// notifications or disconnects providers on this thread, so self-triggered re-entrant queries
+/// never renew query recency or wake a dormant context.
+pub(crate) struct UiaRaiseGuard;
+
+impl UiaRaiseGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        IN_UIA_RAISE.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for UiaRaiseGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_UIA_RAISE.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+#[inline]
+pub(crate) fn in_uia_raise() -> bool {
+    IN_UIA_RAISE.with(|depth| depth.get() != 0)
+}
 
 /// Send + Sync wrapper around a Win32 `HWND` owned by a host window.
 #[repr(transparent)]
@@ -115,6 +149,25 @@ impl ActionBatchHandler {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ReactivateHandler(Arc<dyn Fn() + Send + Sync>);
+
+impl Debug for ReactivateHandler {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReactivateHandler")
+    }
+}
+
+impl ReactivateHandler {
+    pub(crate) fn new(handler: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handler))
+    }
+
+    pub(crate) fn call(&self) {
+        (self.0)();
+    }
+}
+
 struct PlatformNodesCache {
     nodes: FxHashMap<NodeId, PlatformNodeHandle>,
     placeholder_root: Option<PlatformNodeHandle>,
@@ -137,10 +190,13 @@ pub(crate) struct Context {
     pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
     pub(crate) scroll_offset_handler: Option<ScrollOffsetHandler>,
     pub(crate) action_batch_handler: Option<ActionBatchHandler>,
+    reactivate_handler: Option<ReactivateHandler>,
     pending_scroll_offsets: Mutex<FxHashMap<NodeId, (Option<f64>, Option<f64>)>>,
     pub(crate) is_placeholder: AtomicBool,
     disconnected: AtomicBool,
     tree_traversed: AtomicBool,
+    last_uia_query_ms: AtomicU64,
+    dormant: AtomicBool,
     platform_nodes: Mutex<PlatformNodesCache>,
 }
 
@@ -151,6 +207,7 @@ impl Debug for Context {
             .field("tree", &self.tree)
             .field("action_handler", &"ActionHandler")
             .field("is_placeholder", &self.is_placeholder)
+            .field("dormant", &self.dormant)
             .finish()
     }
 }
@@ -163,9 +220,10 @@ impl Context {
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
         is_placeholder: bool,
     ) -> Arc<Self> {
-        Self::new_with_handlers(hwnd, tree, action_handler, None, None, is_placeholder)
+        Self::new_with_all_handlers(hwnd, tree, action_handler, None, None, None, is_placeholder)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_handlers(
         hwnd: WindowHandle,
         tree: A11yTree,
@@ -174,16 +232,39 @@ impl Context {
         action_batch_handler: Option<ActionBatchHandler>,
         is_placeholder: bool,
     ) -> Arc<Self> {
+        Self::new_with_all_handlers(
+            hwnd,
+            tree,
+            action_handler,
+            scroll_offset_handler,
+            action_batch_handler,
+            None,
+            is_placeholder,
+        )
+    }
+
+    pub(crate) fn new_with_all_handlers(
+        hwnd: WindowHandle,
+        tree: A11yTree,
+        action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
+        scroll_offset_handler: Option<ScrollOffsetHandler>,
+        action_batch_handler: Option<ActionBatchHandler>,
+        reactivate_handler: Option<ReactivateHandler>,
+        is_placeholder: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             hwnd,
             tree: SharedA11yTree::new(tree),
             action_handler,
             scroll_offset_handler,
             action_batch_handler,
+            reactivate_handler,
             pending_scroll_offsets: Mutex::new(FxHashMap::default()),
             is_placeholder: AtomicBool::new(is_placeholder),
             disconnected: AtomicBool::new(false),
             tree_traversed: AtomicBool::new(false),
+            last_uia_query_ms: AtomicU64::new(0),
+            dormant: AtomicBool::new(false),
             platform_nodes: Mutex::new(PlatformNodesCache::new()),
         })
     }
@@ -222,11 +303,138 @@ impl Context {
         if strong.disconnected.load(Ordering::Acquire) {
             return Err(element_not_available());
         }
+        strong.note_uia_query();
         Ok(strong)
     }
 
     pub(crate) fn mark_disconnected(&self) {
         self.disconnected.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_dormant(&self) -> bool {
+        self.dormant.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn record_query_ms(&self) {
+        let epoch = *UIA_QUERY_EPOCH.get_or_init(now);
+        let ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64;
+        self.last_uia_query_ms.fetch_max(ms + 1, Ordering::SeqCst);
+    }
+
+    /// Stamps the monotonic external-query clock unless inside `IN_UIA_RAISE`, returning `true`
+    /// when this call atomically flips `dormant` from `true` to `false`.
+    #[inline]
+    pub(crate) fn note_uia_query(&self) -> bool {
+        if in_uia_raise() {
+            return false;
+        }
+        self.record_query_ms();
+        if self.dormant.swap(false, Ordering::SeqCst) {
+            if let Some(handler) = &self.reactivate_handler {
+                handler.call();
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn last_uia_query_elapsed_at(&self, at: Instant) -> Option<Duration> {
+        let recorded = self.last_uia_query_ms.load(Ordering::Acquire);
+        if recorded == 0 {
+            return None;
+        }
+        let epoch = UIA_QUERY_EPOCH.get()?;
+        let now_ms = at
+            .saturating_duration_since(*epoch)
+            .as_millis()
+            .min(u128::from(u64::MAX - 1)) as u64;
+        Some(Duration::from_millis(now_ms.saturating_sub(recorded - 1)))
+    }
+
+    #[inline]
+    pub(crate) fn last_uia_query_elapsed(&self) -> Option<Duration> {
+        self.last_uia_query_elapsed_at(now())
+    }
+
+    #[inline]
+    pub(crate) fn query_silence_at(&self, at: Instant, fallback_since: Instant) -> (u64, Duration) {
+        let recorded = self.last_uia_query_ms.load(Ordering::Acquire);
+        let elapsed = if recorded == 0 {
+            at.saturating_duration_since(fallback_since)
+        } else if let Some(epoch) = UIA_QUERY_EPOCH.get() {
+            let now_ms = at
+                .saturating_duration_since(*epoch)
+                .as_millis()
+                .min(u128::from(u64::MAX - 1)) as u64;
+            Duration::from_millis(now_ms.saturating_sub(recorded - 1))
+        } else {
+            at.saturating_duration_since(fallback_since)
+        };
+        (recorded, elapsed)
+    }
+
+    /// Transitions into `Dormant` iff `last_uia_query_ms` still equals `observed_ms`, preventing a
+    /// concurrent MTA query from being lost between the silence check and storing `true`.
+    pub(crate) fn try_enter_dormant(&self, observed_ms: u64) -> bool {
+        if self.is_disconnected() || self.is_dormant() {
+            return false;
+        }
+        self.dormant.store(true, Ordering::SeqCst);
+        if self.last_uia_query_ms.load(Ordering::SeqCst) != observed_ms {
+            self.dormant.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Checks silence eligibility at `at` and runs `commit` with a latch closure so the caller can
+    /// hold its inbox lock while setting `dormant = true`.
+    pub(crate) fn try_enter_dormant_at(
+        &self,
+        at: Instant,
+        fallback_since: Instant,
+        screen_reader_active: bool,
+        min_silence: Duration,
+        commit: impl FnOnce(&mut dyn FnMut() -> bool),
+    ) -> Result<bool, Duration> {
+        if screen_reader_active || !self.has_tree_traversed() || self.is_dormant() {
+            return Ok(false);
+        }
+        let (observed_ms, elapsed) = self.query_silence_at(at, fallback_since);
+        if elapsed < min_silence {
+            return Err(min_silence.saturating_sub(elapsed));
+        }
+        let (mut invoked, mut entered) = (false, false);
+        let mut latch = || {
+            invoked = true;
+            entered = self.try_enter_dormant(observed_ms);
+            entered
+        };
+        commit(&mut latch);
+        if !invoked || entered || self.is_dormant() || self.is_disconnected() {
+            Ok(entered)
+        } else {
+            Err(min_silence)
+        }
+    }
+
+    /// Wakes a dormant context without invoking `reactivate_handler` (used by host-thread paths
+    /// such as `WM_SETTINGCHANGE` that enqueue `Inbox::activate` directly).
+    #[inline]
+    pub(crate) fn wake_from_dormant(&self) -> bool {
+        if !self.dormant.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.record_query_ms();
+        true
     }
 
     /// Records that a UIA client navigated or interacted beyond bare root-only shell probes
@@ -415,5 +623,85 @@ impl Context {
             .unwrap_or_else(|e| e.into_inner())
             .nodes
             .capacity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{Node, Role, TreeInfo, TreeUpdate, UpdateKind};
+
+    use super::*;
+
+    struct NoopAction;
+    impl ActionHandlerNoMut for NoopAction {
+        fn do_action(&self, _: ActionRequest) {}
+    }
+
+    fn sample_context(wakes: &Arc<AtomicUsize>) -> Arc<Context> {
+        let update = TreeUpdate {
+            nodes: vec![(NodeId(0), Node::new(Role::Window))],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        };
+        let wakes = Arc::clone(wakes);
+        Context::new_with_all_handlers(
+            WindowHandle(ptr::null_mut()),
+            A11yTree::new(update, true),
+            Arc::new(NoopAction),
+            None,
+            None,
+            Some(ReactivateHandler::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })),
+            false,
+        )
+    }
+
+    #[test]
+    fn uia_raise_guard_nests_and_suppresses_query_stamp_and_dormant_wake() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let ctx = sample_context(&wakes);
+        assert!(!in_uia_raise());
+        assert_eq!(ctx.last_uia_query_elapsed(), None);
+        {
+            let _outer = UiaRaiseGuard::enter();
+            assert!(in_uia_raise());
+            {
+                let _inner = UiaRaiseGuard::enter();
+                assert!(!ctx.note_uia_query());
+                assert_eq!(ctx.last_uia_query_ms.load(Ordering::Acquire), 0);
+            }
+            assert!(in_uia_raise());
+            assert!(!ctx.note_uia_query());
+        }
+        assert!(!in_uia_raise());
+
+        let weak = Arc::downgrade(&ctx);
+        assert!(Context::upgrade(&weak).is_ok());
+        assert!(ctx.last_uia_query_elapsed().is_some());
+        let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
+        assert!(!ctx.try_enter_dormant(observed.wrapping_sub(1)));
+        assert!(ctx.try_enter_dormant(observed));
+        assert!(ctx.is_dormant());
+
+        // Re-entrant upgrade inside IN_UIA_RAISE stays dormant and does not wake.
+        {
+            let _guard = UiaRaiseGuard::enter();
+            assert!(Context::upgrade(&weak).is_ok());
+            assert!(ctx.is_dormant());
+            assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        }
+
+        // External upgrade wakes atomically once and fires reactivate_handler.
+        assert!(Context::upgrade(&weak).is_ok());
+        assert!(!ctx.is_dormant());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(Context::upgrade(&weak).is_ok());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 }
