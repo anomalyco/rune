@@ -2,7 +2,7 @@
 //! sync polling.
 
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}, time::Duration};
-use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, closure::Closure};
 use rune_window::event_loop::EventLoopProxy;
 use crate::time::Instant;
 use super::{Wake, gpu::GpuSide};
@@ -291,13 +291,11 @@ pub(super) fn poll_until_done(
                 GlSyncPollEffect::RequestAnimationFrame { attempt } => {
                     if super::panic_hook::is_panicked() { return; }
                     let Some(window) = web_sys::window() else { return };
-                    let lp_cb = std::panic::AssertUnwindSafe(Rc::clone(lp));
-                    let cleanup_slot: Rc<RefCell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
-                    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
-                    let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
-                        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
-                        let std::panic::AssertUnwindSafe(lp_cb) = lp_cb;
-                        let _ = cb_slot.borrow_mut().take();
+                    let lp_cb = Rc::clone(lp);
+                    let cleanup_slot: Rc<Cell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
+                    let cb_slot = Rc::clone(&cleanup_slot);
+                    match rune_core::time::web_timers::OneShotTimer::animation_frame(window.as_ref(), move || {
+                        let _ = cb_slot.take();
                         if super::panic_hook::is_panicked() { return; }
                         let event = match lp_cb.weak.upgrade() {
                             Some(flag) if !flag.get() => {
@@ -307,13 +305,11 @@ pub(super) fn poll_until_done(
                         };
                         let eff = lp_cb.state.borrow_mut().step(&mut lp_cb.seq.borrow_mut(), event);
                         apply(&lp_cb, eff);
-                    });
-                    match rune_core::time::web_timers::request_animation_frame(window.as_ref(), &cb) {
-                        Some(raf) => {
-                            *cleanup_slot.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
-                                let _ = raf.cancel();
-                            }));
+                    }) {
+                        Some(raf) if raf.is_pending() && !super::panic_hook::is_panicked() => {
+                            cleanup_slot.set(Some(super::panic_hook::register_cleanup(move || drop(raf))));
                         }
+                        Some(_) => {}
                         None => {
                             let _ = lp.state.borrow_mut().step(&mut lp.seq.borrow_mut(), GlSyncPollEvent::Cancel);
                         }

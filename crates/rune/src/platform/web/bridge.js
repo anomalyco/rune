@@ -6362,7 +6362,9 @@ export function syncTouchHandles(h, visible, sx, sy0, sy1, sVis, ex, ey0, ey1, e
 }
 
 function cancelCaptured(id, cancelFn) {
-    if (id != null && typeof cancelFn === 'function') cancelFn.call(globalThis, id);
+    if (id != null && typeof cancelFn === 'function') {
+        try { cancelFn.call(globalThis, id); } catch {}
+    }
 }
 
 export function cancelTouchHoldConfirm(h) {
@@ -6490,6 +6492,7 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLB
         ? timeoutMs
         : A11Y_IDLE_MIN_FALLBACK_MS;
     const ricFn = typeof globalThis.requestIdleCallback === 'function' ? globalThis.requestIdleCallback : null;
+    const cancelIdle = ricFn && typeof globalThis.cancelIdleCallback === 'function' ? globalThis.cancelIdleCallback : null;
     if (ricFn) {
         const backstopMs = Math.max(idleTimeoutMs + A11Y_IDLE_BACKSTOP_GRACE_MS, A11Y_IDLE_MIN_FALLBACK_MS);
         const setFn = globalThis.setTimeout;
@@ -6498,7 +6501,6 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLB
         if (h.a11yIdle !== entry) { cancelCaptured(timerId, cancelTimer); return; }
         entry.timerId = timerId;
         entry.cancelTimer = cancelTimer;
-        const cancelIdle = typeof globalThis.cancelIdleCallback === 'function' ? globalThis.cancelIdleCallback : null;
         const idleId = ricFn.call(globalThis, due, { timeout: idleTimeoutMs });
         if (h.a11yIdle !== entry) { cancelCaptured(idleId, cancelIdle); return; }
         entry.idleId = idleId;

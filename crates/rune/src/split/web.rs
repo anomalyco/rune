@@ -29,10 +29,7 @@ use super::prefetch::{
     IdlePrefetchPolicy, IdlePrefetchQueue, idle_prefetch_policy, should_skip_idle_prefetch,
 };
 
-struct IdleTimer {
-    cancel: rune_core::time::web_timers::WebTimerCancel,
-    active: std::rc::Rc<std::cell::Cell<bool>>,
-}
+type IdleTimer = rune_core::time::web_timers::OneShotTimer;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ConnectionHints {
@@ -249,7 +246,7 @@ fn has_js_split_load() -> bool {
 }
 
 fn drain_one_idle_chunk() {
-    with_runtime(|rt| rt.idle_timer = None);
+    drop(with_runtime(|rt| rt.idle_timer.take()));
     if stale_build() {
         with_runtime(|rt| rt.idle_queue.clear());
         return;
@@ -277,37 +274,28 @@ fn drain_one_idle_chunk() {
 }
 
 fn cancel_idle_timer(timer: IdleTimer) {
-    timer.active.set(false);
-    let _ = timer.cancel.cancel();
+    drop(timer);
 }
 
 fn schedule_next_idle_slice() {
     let Some(window) = web_sys::window() else {
-        with_runtime(|rt| rt.idle_timer = None);
+        drop(with_runtime(|rt| rt.idle_timer.take()));
         return;
     };
-    let active = std::rc::Rc::new(std::cell::Cell::new(true));
-    let cb_active = std::rc::Rc::clone(&active);
-    let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
-        if cb_active.get() {
-            drain_one_idle_chunk();
-        }
-    });
-    let cancel = rune_core::time::web_timers::request_idle_callback(window.as_ref(), &cb, None)
-        .or_else(|| rune_core::time::web_timers::set_timeout(window.as_ref(), &cb, 50));
-    let timer = cancel.map(|cancel| IdleTimer { cancel, active });
+    let Some(timer) = IdleTimer::idle_or_timeout(window.as_ref(), None, 50, drain_one_idle_chunk)
+        .filter(IdleTimer::is_pending)
+    else {
+        return;
+    };
     let stale = with_runtime(|rt| {
-        if rt.idle_queue.is_empty() {
-            rt.idle_timer = None;
-            timer
+        if rt.idle_queue.is_empty() || rt.idle_timer.is_some() {
+            Some(timer)
         } else {
-            rt.idle_timer = timer;
+            rt.idle_timer = Some(timer);
             None
         }
     });
-    if let Some(timer) = stale {
-        cancel_idle_timer(timer);
-    }
+    drop(stale);
 }
 
 /// Directly invokes `window.__runeSplitLoad(logical_name)` (emitted by

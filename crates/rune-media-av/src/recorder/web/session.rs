@@ -6,7 +6,7 @@ use crate::recorder::meter::Meter;
 use crate::recorder::{Recorder, Shared};
 use rune_core::machine::Attempt;
 use rune_core::time::Instant;
-use rune_core::time::web_timers::{self, WebTimerCancel};
+use rune_core::time::web_timers::{self, IntervalTimer, WebTimerCancel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak as RcWeak};
@@ -163,22 +163,6 @@ pub(super) enum StopDisposition {
 
 pub(super) type TimerEntry = (WebTimerCancel, Rc<Cell<bool>>);
 
-pub(super) fn cancel_meter(
-    meter_interval: Option<TimerEntry>,
-    on_meter_tick: Option<Closure<dyn FnMut()>>,
-) {
-    let cancelled = match meter_interval {
-        Some((timer, active)) => {
-            active.set(false);
-            timer.cancel()
-        }
-        None => true,
-    };
-    if let Some(cb) = on_meter_tick {
-        web_timers::drop_or_disarm_closure(cancelled, cb);
-    }
-}
-
 pub(super) struct WebSessionInner {
     pub(super) cancelled: bool,
     pub(super) stop_pending: bool,
@@ -187,14 +171,13 @@ pub(super) struct WebSessionInner {
     pub(super) stream: Option<JsValue>,
     pub(super) recorder: Option<JsValue>,
     pub(super) audio_ctx: Option<JsValue>,
-    pub(super) meter_interval: Option<TimerEntry>,
+    pub(super) meter_interval: Option<IntervalTimer>,
     pub(super) stop_timeout: Option<TimerEntry>,
     pub(super) chunks: Vec<JsValue>,
     pub(super) on_data: Option<Closure<dyn FnMut(JsValue)>>,
     pub(super) on_error: Option<Closure<dyn FnMut(JsValue)>>,
     pub(super) on_stop: Option<Closure<dyn FnMut(JsValue)>>,
     pub(super) on_track_ended: Option<Closure<dyn FnMut(JsValue)>>,
-    pub(super) on_meter_tick: Option<Closure<dyn FnMut()>>,
     pub(super) on_stop_timeout: Option<Closure<dyn FnMut()>>,
     pub(super) elapsed: f64,
     pub(super) active_since: Option<Instant>,
@@ -217,7 +200,6 @@ impl WebSessionInner {
             on_error: None,
             on_stop: None,
             on_track_ended: None,
-            on_meter_tick: None,
             on_stop_timeout: None,
             elapsed: 0.0,
             active_since: None,
@@ -244,25 +226,14 @@ impl WebSessionInner {
     }
 
     pub(super) fn stop_metering(&mut self) -> Option<Closure<dyn FnMut()>> {
-        let cancelled = match self.meter_interval.take() {
-            Some((timer, active)) => {
-                active.set(false);
-                timer.cancel()
-            }
-            None => true,
-        };
+        let cb = self
+            .meter_interval
+            .take()
+            .and_then(|mut timer| timer.cancel_and_take_closure());
         if let Some(ctx) = self.audio_ctx.take() {
             call_method0(&ctx, "close");
         }
-        let cb = self.on_meter_tick.take();
-        if cancelled {
-            cb
-        } else {
-            if let Some(cb) = cb {
-                web_timers::drop_or_disarm_closure(false, cb);
-            }
-            None
-        }
+        cb
     }
 
     pub(super) fn clear_stop_timeout(&mut self) -> Option<Closure<dyn FnMut()>> {
@@ -332,7 +303,7 @@ pub(super) fn start_analyser_meter(
     inner: RcWeak<RefCell<WebSessionInner>>,
     weak: ArcWeak<Shared>,
     attempt: Attempt,
-) -> (Option<JsValue>, Option<TimerEntry>, Option<Closure<dyn FnMut()>>) {
+) -> (Option<JsValue>, Option<IntervalTimer>) {
     let ctor = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("AudioContext"))
         .ok()
         .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
@@ -342,24 +313,24 @@ pub(super) fn start_analyser_meter(
                 .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
         });
     let Some(ctor) = ctor else {
-        return (None, None, None);
+        return (None, None);
     };
     let Ok(ctx) = js_sys::Reflect::construct(&ctor, &js_sys::Array::new()) else {
-        return (None, None, None);
+        return (None, None);
     };
     let Ok(create_src) = js_sys::Reflect::get(&ctx, &JsValue::from_str("createMediaStreamSource"))
         .and_then(JsCast::dyn_into::<js_sys::Function>)
     else {
         call_method0(&ctx, "close");
-        return (None, None, None);
+        return (None, None);
     };
     let Ok(source) = create_src.call1(&ctx, stream) else {
         call_method0(&ctx, "close");
-        return (None, None, None);
+        return (None, None);
     };
     let Some(analyser) = call_method0(&ctx, "createAnalyser") else {
         call_method0(&ctx, "close");
-        return (None, None, None);
+        return (None, None);
     };
     js_sys::Reflect::set(&analyser, &JsValue::from_str("fftSize"), &JsValue::from(ANALYSER_FFT_SIZE)).ok();
     if let Ok(connect) = js_sys::Reflect::get(&source, &JsValue::from_str("connect"))
@@ -371,19 +342,15 @@ pub(super) fn start_analyser_meter(
         .and_then(JsCast::dyn_into::<js_sys::Function>)
     else {
         call_method0(&ctx, "close");
-        return (None, None, None);
+        return (None, None);
     };
 
     let float_buf = js_sys::Float32Array::new_with_length(ANALYSER_FFT_SIZE);
     let mut scratch = vec![0.0f32; ANALYSER_FFT_SIZE as usize];
     let mut meter = Meter::default();
     let dt = Recorder::METER_INTERVAL.as_secs_f64();
-    let active_flag = Rc::new(Cell::new(true));
-    let cb_active = Rc::clone(&active_flag);
-    let cb = Closure::<dyn FnMut()>::new(move || {
-        if !cb_active.get() {
-            return;
-        }
+    let interval_ms = Recorder::METER_INTERVAL.as_millis() as i32;
+    let handle = IntervalTimer::start(window.as_ref(), interval_ms, move || {
         let active = inner.upgrade().is_some_and(|s| {
             s.try_borrow().is_ok_and(|g| !g.cancelled && g.active_since.is_some())
         });
@@ -399,9 +366,5 @@ pub(super) fn start_analyser_meter(
             }
         }
     });
-    let interval_ms = Recorder::METER_INTERVAL.as_millis() as i32;
-    let handle = web_timers::set_interval(window.as_ref(), cb.as_ref(), interval_ms)
-        .map(|timer| (timer, active_flag));
-    let cb = handle.is_some().then_some(cb);
-    (Some(ctx), handle, cb)
+    (Some(ctx), handle)
 }

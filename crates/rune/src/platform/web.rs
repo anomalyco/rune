@@ -672,25 +672,18 @@ fn after(delay: Duration, f: impl FnOnce() + 'static) {
     let Some(window) = web_sys::window() else {
         return;
     };
-    let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
-    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
-    let f = std::panic::AssertUnwindSafe(f);
-    let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
-        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
-        let std::panic::AssertUnwindSafe(f) = f;
-        let _ = cb_slot.borrow_mut().take();
+    let cleanup_slot: Rc<std::cell::Cell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+    let cb_slot = Rc::clone(&cleanup_slot);
+    let ms = delay.as_millis().min(i32::MAX as u128) as i32;
+    if let Some(timer) = rune_core::time::web_timers::OneShotTimer::timeout(window.as_ref(), ms, move || {
+        let _ = cb_slot.take();
         if !panic_hook::is_panicked() {
             f();
         }
-    });
-    if let Some(timer) = rune_core::time::web_timers::set_timeout(
-        window.as_ref(),
-        &callback,
-        delay.as_millis().min(i32::MAX as u128) as i32,
-    ) {
-        *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
-            let _ = timer.cancel();
-        }));
+    }) && timer.is_pending()
+        && !panic_hook::is_panicked()
+    {
+        cleanup_slot.set(Some(panic_hook::register_cleanup(move || drop(timer))));
     }
 }
 
@@ -712,23 +705,19 @@ async fn sleep_turn(delay: Duration) {
             resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             return;
         };
-        let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
-        let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
-        let done = std::panic::AssertUnwindSafe(resolve.clone());
-        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
-            let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
-            let std::panic::AssertUnwindSafe(done) = done;
-            let _ = cb_slot.borrow_mut().take();
+        let cleanup_slot: Rc<std::cell::Cell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+        let cb_slot = Rc::clone(&cleanup_slot);
+        let done = resolve.clone();
+        match rune_core::time::web_timers::OneShotTimer::timeout(window.as_ref(), ms, move || {
+            let _ = cb_slot.take();
             if !panic_hook::is_panicked() {
                 done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }
-        });
-        match rune_core::time::web_timers::set_timeout(window.as_ref(), &callback, ms) {
-            Some(timer) => {
-                *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
-                    let _ = timer.cancel();
-                }));
+        }) {
+            Some(timer) if timer.is_pending() && !panic_hook::is_panicked() => {
+                cleanup_slot.set(Some(panic_hook::register_cleanup(move || drop(timer))));
             }
+            Some(_) => {}
             None => {
                 resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }

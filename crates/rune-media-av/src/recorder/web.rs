@@ -81,7 +81,7 @@ pub(super) fn compute_time_domain_rms_peak(samples: &[f32]) -> (f64, f64) {
 mod dom {
     use super::session::{
         RetiredClosures, STOP_TIMEOUT_MS, StopDisposition, TIMESLICE_MS, WebSessionInner,
-        assemble_blob_url, call_method0, cancel_meter, clear_recorder_handlers, clear_track_ended,
+        assemble_blob_url, call_method0, clear_recorder_handlers, clear_track_ended,
         get_media_devices, get_media_recorder_ctor, is_mime_supported, js_error_name_and_message,
         recorder_state_str, retire_later, start_analyser_meter, stop_tracks,
     };
@@ -634,7 +634,7 @@ mod dom {
             }
 
             // Optional AnalyserNode metering via Web Audio API (no extra web-sys features).
-            let (audio_ctx, meter_interval, on_meter_tick) =
+            let (audio_ctx, meter_interval) =
                 start_analyser_meter(&window, &stream, Rc::downgrade(&inner_task), weak.clone(), attempt);
 
             let start_ok = js_sys::Reflect::get(&recorder, &JsValue::from_str("start"))
@@ -646,7 +646,7 @@ mod dom {
             if !start_ok {
                 clear_recorder_handlers(&recorder);
                 clear_track_ended(&stream);
-                cancel_meter(meter_interval, on_meter_tick);
+                drop(meter_interval);
                 if let Some(ctx) = audio_ctx {
                     call_method0(&ctx, "close");
                 }
@@ -663,7 +663,7 @@ mod dom {
                     drop(guard);
                     clear_recorder_handlers(&recorder);
                     clear_track_ended(&stream);
-                    cancel_meter(meter_interval, on_meter_tick);
+                    drop(meter_interval);
                     if let Some(ctx) = audio_ctx {
                         call_method0(&ctx, "close");
                     }
@@ -683,7 +683,6 @@ mod dom {
                 guard.on_data = Some(on_data);
                 guard.on_error = Some(on_error);
                 guard.on_track_ended = Some(on_track_ended);
-                guard.on_meter_tick = on_meter_tick;
                 guard.resume_clock();
             }
 

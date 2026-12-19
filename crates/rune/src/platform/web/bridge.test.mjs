@@ -16581,3 +16581,83 @@ test('scheduleA11y, scheduleA11yIdle, and scheduleTouchHoldConfirm cancel pre-in
         else delete globalThis.scheduler;
     }
 });
+
+test('scheduleA11yIdle captures requestIdleCallback and cancelIdleCallback together across a synchronous clock swap and tolerates throwing cancel functions', () => {
+    const { events, h } = setup();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true, writable: true });
+    try {
+        // 1. Synchronous clock swap inside setTimeout must not mismatch requestIdleCallback and cancelIdleCallback.
+        const cancelledFirst = [];
+        const cancelledSecond = [];
+        let firstRicCalls = 0;
+        let secondRicCalls = 0;
+        const setRic = (req, cancel) => {
+            Object.defineProperty(globalThis, 'requestIdleCallback', { value: req, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'cancelIdleCallback', { value: cancel, configurable: true, writable: true });
+        };
+        setRic(
+            () => { firstRicCalls += 1; return 41; },
+            (id) => { cancelledFirst.push(id); },
+        );
+        globalThis.setTimeout = () => {
+            setRic(
+                () => { secondRicCalls += 1; return 9_000_000_000_001; },
+                (id) => { cancelledSecond.push(id); },
+            );
+            return 7;
+        };
+        globalThis.clearTimeout = () => {};
+
+        bridge.scheduleA11yIdle(h, 1, 100);
+        assert.equal(firstRicCalls, 1);
+        assert.equal(secondRicCalls, 0);
+        bridge.cancelA11y(h);
+        assert.deepEqual(cancelledFirst, [41], 'cancels using the cancelIdleCallback paired with the captured requestIdleCallback');
+        assert.deepEqual(cancelledSecond, []);
+
+        // 2. Throwing cancel functions must not suppress a11y_idle delivery or break cancel/destroy.
+        let dueFn = null;
+        setRic(
+            (fn) => { dueFn = fn; return 55; },
+            () => { throw new Error('boom cancelIdleCallback'); },
+        );
+        globalThis.setTimeout = () => 66;
+        globalThis.clearTimeout = () => { throw new Error('boom clearTimeout'); };
+        Object.defineProperty(globalThis, 'requestAnimationFrame', { value: () => 77, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+            value: () => { throw new Error('boom cancelAnimationFrame'); },
+            configurable: true,
+            writable: true,
+        });
+
+        bridge.scheduleA11yIdle(h, 2, 100);
+        assert.doesNotThrow(() => dueFn());
+        assert.deepEqual(events.pop(), { kind: 'a11y_idle', attempt: 2 });
+
+        bridge.scheduleA11yIdle(h, 3, 100);
+        bridge.scheduleTouchHoldConfirm(h, 4);
+        assert.doesNotThrow(() => bridge.destroy(h));
+    } finally {
+        if (!h.disposed) bridge.destroy(h);
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+        if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+        else delete globalThis.scheduler;
+    }
+});
