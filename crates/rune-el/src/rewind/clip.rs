@@ -188,17 +188,28 @@ impl Clip {
         let find = |k: usize, id: u32| moved.get(k).and_then(|f| f.iter().find(|m| m.0 == id));
         let jumps = (0..n)
             .map(|k| {
+                // Without a recorded following frame (`k + 1 < n`), the final frame's move cannot
+                // be distinguished from the start or turnaround continuation of smooth motion, nor
+                // checked for a one-frame blip back.
+                if k + 1 >= n {
+                    return Vec::new();
+                }
                 moved[k]
                     .iter()
                     .filter(|&&(id, d, was, _)| {
-                        let near = k
-                            .checked_sub(1)
-                            .and_then(|p| find(p, id))
-                            .map_or(0.0, |m| m.1)
-                            .max(find(k + 1, id).map_or(0.0, |m| m.1));
+                        let next = find(k + 1, id);
+                        // Comparing against either side also needs a recorded prior frame: at
+                        // `k == 0` after eviction or a backwards clock fold, `base` stores the
+                        // prior position without its preceding displacement.
+                        let spike = k.checked_sub(1).is_some_and(|p| {
+                            let near = find(p, id)
+                                .map_or(0.0, |m| m.1)
+                                .max(next.map_or(0.0, |m| m.1));
+                            d > 2.5 * near
+                        });
                         // A blip: out in this frame and straight back in the next.
-                        let back = find(k + 1, id).is_some_and(|m| m.3.distance(&was) < 0.5);
-                        d >= 4.0 && (d > 2.5 * near || back)
+                        let back = next.is_some_and(|m| m.3.distance(&was) < 0.5);
+                        d >= 4.0 && (spike || back)
                     })
                     .map(|m| m.0)
                     .collect()
@@ -401,3 +412,7 @@ impl Clip {
         dts[mid]
     }
 }
+
+#[cfg(test)]
+#[path = "clip_tests.rs"]
+mod tests;
