@@ -1,7 +1,7 @@
 //! AT-SPI2 `Text` interface implementation over both `TextRun` ranges and shared
 //! [`crate::long_text`], plus zero-`phf` text attribute resolution.
 
-use std::collections::HashMap;
+use rune_core::fx::{FxBuildHasher, FxHashMap};
 
 use crate::geometry::{Point, Rect};
 use crate::long_text::{
@@ -210,13 +210,13 @@ impl PlatformNode {
         })
     }
 
-    pub(crate) fn text_attributes(&self, offset: i32) -> Result<(HashMap<&'static str, String>, i32, i32)> {
+    pub(crate) fn text_attributes(&self, offset: i32) -> Result<(FxHashMap<&'static str, String>, i32, i32)> {
         self.text_attribute_run(offset, false)
     }
 
-    pub(crate) fn default_text_attributes(&self) -> Result<HashMap<&'static str, String>> {
+    pub(crate) fn default_text_attributes(&self) -> Result<FxHashMap<&'static str, String>> {
         self.resolve_for_text(|node| {
-            let mut result = HashMap::with_capacity(TEXT_ATTRIBUTE_NAMES.len());
+            let mut result = FxHashMap::with_capacity_and_hasher(TEXT_ATTRIBUTE_NAMES.len(), FxBuildHasher);
             for name in TEXT_ATTRIBUTE_NAMES {
                 if let Some(value) = text_attribute_by_name(&node, name) {
                     result.insert(name, value);
@@ -367,14 +367,14 @@ impl PlatformNode {
         &self,
         offset: i32,
         include_defaults: bool,
-    ) -> Result<(HashMap<&'static str, String>, i32, i32)> {
+    ) -> Result<(FxHashMap<&'static str, String>, i32, i32)> {
         self.resolve_for_text(|node| {
             if let Some((text, _)) = long_text(&node) {
                 let key = long_content_key(&node);
                 let at = long_byte_at_offset(text, offset, key).ok_or(Error::IndexOutOfRange)?;
                 let state = long_drawn_state(&node, text);
                 let (span_a, span_b, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
-                let mut result = HashMap::new();
+                let mut result = FxHashMap::default();
                 if include_defaults {
                     for name in TEXT_ATTRIBUTE_NAMES {
                         if let Some(value) = text_attribute_by_name(&node, name) {
@@ -389,7 +389,7 @@ impl PlatformNode {
                 return Ok((result, to_atspi_offset(usv_start)?, to_atspi_offset(usv_end)?));
             }
             let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
-            let mut result = HashMap::with_capacity(TEXT_ATTRIBUTE_NAMES.len());
+            let mut result = FxHashMap::with_capacity_and_hasher(TEXT_ATTRIBUTE_NAMES.len(), FxBuildHasher);
             for name in TEXT_ATTRIBUTE_NAMES {
                 if let Some(value) = text_attribute_by_name(pos.inner_node(), name) {
                     if !include_defaults && text_attribute_by_name(&node, name).as_ref() == Some(&value) {

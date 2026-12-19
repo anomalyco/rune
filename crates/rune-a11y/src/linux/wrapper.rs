@@ -1,6 +1,6 @@
 //! Node-level AT-SPI2 role, state, attribute, interface, bounds, and change-diff mapping.
 
-use std::collections::HashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::filter::{FilterResult, VisibleClip, common_filter as filter, visible_clip_rect};
 use crate::geometry::{Affine, Point, Rect};
@@ -296,8 +296,8 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn attributes(&self) -> HashMap<&'static str, String> {
-        let mut attributes = HashMap::new();
+    pub(crate) fn attributes(&self) -> FxHashMap<&'static str, String> {
+        let mut attributes = FxHashMap::default();
         if let Some(placeholder) = self.0.placeholder() {
             attributes.insert("placeholder-text", placeholder.to_string());
         }
@@ -487,8 +487,8 @@ impl NodeWrapper<'_> {
         })
     }
 
-    pub(crate) fn document_attributes(&self) -> HashMap<&'static str, String> {
-        let mut attributes = HashMap::new();
+    pub(crate) fn document_attributes(&self) -> FxHashMap<&'static str, String> {
+        let mut attributes = FxHashMap::default();
         if let Some(title) = self.0.label() {
             attributes.insert("Title", title);
         }

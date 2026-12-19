@@ -440,3 +440,78 @@ fn document_offscreen_rows_keep_visible_and_omit_showing_until_onscreen() {
         "expected StateChanged(Showing, false)"
     );
 }
+
+#[test]
+fn fx_backed_selection_coalescing_and_dbus_encoded_maps_preserve_results() {
+    use rune_dbus::EncodedBody;
+
+    use super::super::wire::RelationType;
+
+    let mut doc = with_children(Role::Document, &[NodeId(2), NodeId(3)]);
+    doc.set_label("Spec");
+    doc.set_url("https://example.com");
+
+    let mut menu = with_children(Role::Menu, &[NodeId(4), NodeId(5)]);
+    menu.set_placeholder("pick");
+    menu.push_controlled(NodeId(3));
+
+    let mut item_a = Node::new(Role::MenuItem);
+    item_a.set_selected(false);
+    let mut item_b = Node::new(Role::MenuItem);
+    item_b.set_selected(false);
+
+    let initial = TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+            (NodeId(1), doc),
+            (NodeId(2), menu),
+            (NodeId(3), Node::new(Role::Button)),
+            (NodeId(4), item_a),
+            (NodeId(5), item_b),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    };
+    let (mut adapter, log) = build_adapter(initial);
+    log.lock().unwrap().clear();
+
+    // Selecting two items in one update must coalesce into a single `SelectionChanged` on `Menu`.
+    let mut sel_a = Node::new(Role::MenuItem);
+    sel_a.set_selected(true);
+    let mut sel_b = Node::new(Role::MenuItem);
+    sel_b.set_selected(true);
+    adapter.update(update(vec![(NodeId(4), sel_a), (NodeId(5), sel_b)]));
+    let selection_events = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|sig| {
+            matches!(
+                sig,
+                TestSignal::Event(Event::Object {
+                    target: NodeIdOrRoot::Node(NodeId(2)),
+                    event: ObjectEvent::SelectionChanged,
+                })
+            )
+        })
+        .count();
+    assert_eq!(selection_events, 1);
+
+    let doc_attrs = adapter.platform_node(NodeId(1)).document_attributes().unwrap();
+    assert_eq!(doc_attrs.get("Title").map(String::as_str), Some("Spec"));
+    assert_eq!(doc_attrs.get("URI").map(String::as_str), Some("https://example.com"));
+    assert_eq!(
+        adapter.platform_node(NodeId(1)).document_attribute_value("title").unwrap(),
+        "Spec"
+    );
+    EncodedBody::encode(&(doc_attrs,)).expect("document_attributes must encode for D-Bus");
+
+    let menu_attrs = adapter.platform_node(NodeId(2)).attributes().unwrap();
+    assert_eq!(menu_attrs.get("placeholder-text").map(String::as_str), Some("pick"));
+    EncodedBody::encode(&(menu_attrs,)).expect("attributes must encode for D-Bus");
+
+    let rels = adapter.platform_node(NodeId(2)).relation_set(|id| id).unwrap();
+    assert_eq!(rels.get(&RelationType::ControllerFor).map(Vec::as_slice), Some(&[NodeId(3)][..]));
+}

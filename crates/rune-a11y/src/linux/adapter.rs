@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use rune_core::fx::FxHashSet;
 use rune_dbus::WakeSender;
 
 use crate::filter::{FilterResult, common_filter as filter};
@@ -150,8 +151,8 @@ struct AdapterChangeHandler<'a> {
     added_nodes: HashSet<NodeId>,
     removed_nodes: HashSet<NodeId>,
     deferred_removals: Vec<(NodeId, InterfaceSet, Option<NodeId>)>,
-    checked_text_change: HashSet<NodeId>,
-    selection_changed: HashSet<NodeId>,
+    checked_text_change: FxHashSet<NodeId>,
+    selection_changed: FxHashSet<NodeId>,
     hypertext: super::hypertext::HypertextTracker,
 }
 
@@ -162,8 +163,8 @@ impl<'a> AdapterChangeHandler<'a> {
             added_nodes: HashSet::new(),
             removed_nodes: HashSet::new(),
             deferred_removals: Vec::new(),
-            checked_text_change: HashSet::new(),
-            selection_changed: HashSet::new(),
+            checked_text_change: FxHashSet::default(),
+            selection_changed: FxHashSet::default(),
             hypertext: super::hypertext::HypertextTracker::default(),
         }
     }
