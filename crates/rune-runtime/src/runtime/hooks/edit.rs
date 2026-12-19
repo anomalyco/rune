@@ -23,7 +23,7 @@
 use std::sync::OnceLock;
 
 #[doc(hidden)] pub use a11y::{
-    EditA11yHooks, InputPrepFlags, input_prep_flags, placeholder_measure_key,
+    DEFAULT_EDIT_A11Y, EditA11yHooks, InputPrepFlags, input_prep_flags, placeholder_measure_key,
     prepare_secure_input_text, register_edit_a11y, register_edit_a11y_bootstrap,
 };
 #[doc(hidden)] pub use a11y::{

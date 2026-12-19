@@ -177,3 +177,154 @@ impl Hub {
         shortcut_attach: crate::shortcuts::guard_attach,
     });
 }
+
+#[cfg(target_arch = "wasm32")]
+mod lean_web {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
+
+    use crate::app::shell_hooks::{
+        AppShellHooks, ErasedShellCore, MenuError, MenuGuard, NativeMenuGuardHost, ShortcutsCore,
+        ShortcutsGuard, ShortcutsGuardHost, ShortcutsReceiving,
+    };
+    use crate::runtime::RuntimeCore;
+
+    #[derive(Default)]
+    struct LeanMenuTitle {
+        title: Mutex<Option<String>>,
+        generation: AtomicU64,
+    }
+
+    struct LeanMenuGuard {
+        core: Weak<LeanMenuTitle>,
+        synced_generation: u64,
+    }
+
+    struct NoopShortcutsGuard;
+
+    impl NativeMenuGuardHost for LeanMenuGuard {
+        #[inline]
+        fn has_native_menubar(&self) -> bool {
+            false
+        }
+
+        fn sync_app_menu_title(&mut self, runtime_core: &mut RuntimeCore) -> bool {
+            let Some(core) = self.core.upgrade() else {
+                return false;
+            };
+            let current = core.generation.load(Ordering::Acquire);
+            if current == self.synced_generation {
+                return false;
+            }
+            let title = {
+                let guard = crate::sync::lock_unpoisoned(&core.title);
+                self.synced_generation = core.generation.load(Ordering::Acquire);
+                guard.clone()
+            };
+            let before = runtime_core.needs_commit();
+            runtime_core.set_app_menu_title(title.as_deref());
+            !before && runtime_core.needs_commit()
+        }
+
+        #[inline]
+        fn fire(&self, _selector: &str) -> Result<(), MenuError> {
+            Err(MenuError::Unsupported)
+        }
+
+        #[cfg(any(
+            feature = "tooling",
+            feature = "devtools",
+            all(debug_assertions, feature = "json"),
+            test,
+            feature = "test-hooks",
+        ))]
+        #[inline]
+        fn drain(&mut self) {}
+    }
+
+    impl ShortcutsGuardHost for NoopShortcutsGuard {
+        #[inline]
+        fn drain(&self) {}
+
+        #[inline]
+        fn receiving(&self) -> ShortcutsReceiving {
+            ShortcutsReceiving::none()
+        }
+    }
+
+    fn new_menu_core() -> ErasedShellCore {
+        Arc::new(LeanMenuTitle::default())
+    }
+
+    fn set_app_menu_title(core: &ErasedShellCore, title: Option<String>) -> bool {
+        let Some(core) = core.downcast_ref::<LeanMenuTitle>() else {
+            return false;
+        };
+        let next = rune_el::runtime_pods::native_menu::normalize_app_menu_title(title.as_deref())
+            .map(str::to_owned);
+        let mut slot = crate::sync::lock_unpoisoned(&core.title);
+        if *slot == next {
+            return false;
+        }
+        *slot = next;
+        core.generation.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    fn sync_app_menu_title(core: &ErasedShellCore, runtime_core: &mut RuntimeCore) -> bool {
+        let Some(core) = core.downcast_ref::<LeanMenuTitle>() else {
+            return false;
+        };
+        if core.generation.load(Ordering::Acquire) == 0 && runtime_core.app_menu_title().is_none() {
+            return false;
+        }
+        let title = crate::sync::lock_unpoisoned(&core.title).clone();
+        let before = runtime_core.needs_commit();
+        runtime_core.set_app_menu_title(title.as_deref());
+        !before && runtime_core.needs_commit()
+    }
+
+    fn attach_menu(core: &ErasedShellCore, _headless: bool) -> MenuGuard {
+        let weak = Arc::clone(core)
+            .downcast::<LeanMenuTitle>()
+            .map(|typed| Arc::downgrade(&typed))
+            .unwrap_or_default();
+        MenuGuard::from_host(Box::new(LeanMenuGuard { core: weak, synced_generation: 0 }))
+    }
+
+    pub(super) fn register() {
+        crate::app::shell_hooks::register(AppShellHooks {
+            #[cfg(feature = "desktop-shell")]
+            observe_desktop_pointer: |_| {
+                Err(crate::window::desktop_pointer_types::DesktopPointerError::Unsupported)
+            },
+            menu_new_core: new_menu_core,
+            menu_set_app_menu_title: set_app_menu_title,
+            menu_take_errors: |_| Vec::new(),
+            menu_sync_app_menu_title: sync_app_menu_title,
+            menu_attach: attach_menu,
+            #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
+            menu_push_playground: |_, _, _| {},
+            shortcut_new_core: ShortcutsCore::noop,
+            shortcut_new_hub: |_| Arc::new(()),
+            shortcut_pending: |_, _, _, _| {},
+            shortcut_register: |_, _, _, _| Err(rune_el::shortcuts::ShortcutError::Unsupported),
+            shortcut_unregister: |_, _| Err(rune_el::shortcuts::ShortcutError::Unsupported),
+            shortcut_allow_unmodified: |_| {},
+            shortcut_owner: |_, _| None,
+            shortcut_errors: |_| Vec::new(),
+            shortcut_attach: |_, _, _, _, _| {
+                ShortcutsGuard::from_host(Box::new(NoopShortcutsGuard))
+            },
+        });
+    }
+}
+
+/// Lean `wasm32` bootstrap for [`crate::app::shell_hooks`] that preserves
+/// `App::app_menu_title` / `AppHandle::set_app_menu_title` syncing (used by in-window fallback
+/// menu bars) while omitting `crate::native_menu` and `crate::shortcuts` when `headless` and
+/// `desktop-shell` are disabled.
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)] pub fn ensure_lean_web_app_shell_hooks() {
+    lean_web::register();
+}

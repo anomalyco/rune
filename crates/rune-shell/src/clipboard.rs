@@ -162,6 +162,7 @@ pub use web::{
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 #[doc(hidden)] pub fn clipboard_hooks() -> Option<&'static ClipboardHooks> {
     if let Some(h) = CLIPBOARD_HOOK.get() {
@@ -681,7 +682,11 @@ impl crate::overlay::runtime_hooks::shell_presenters::ClipboardClient for Client
 /// every frame, so headless runtimes write too.
 #[inline]
 #[doc(hidden)] pub fn flush_memory(rt: &mut crate::runtime::RuntimeCore) {
-    let Some(h) = clipboard_hooks() else {
+    #[cfg(target_arch = "wasm32")]
+    let h = CLIPBOARD_HOOK.get();
+    #[cfg(not(target_arch = "wasm32"))]
+    let h = clipboard_hooks();
+    let Some(h) = h else {
         return;
     };
     (h.flush_memory)(rt);

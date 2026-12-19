@@ -140,3 +140,191 @@ fn workspace_pre_main_ctors_keep_windows_on_crt_xcu() {
         "win32/event_loop.rs `.CRT$XCU` constructor must carry `#[used]`",
     );
 }
+
+/// Returns the whitespace-stripped `#[...]` attribute lines immediately preceding the statement or
+/// field at line `idx` in `lines` (ignoring `//` comment lines).
+fn preceding_attrs_compact(lines: &[&str], idx: usize) -> String {
+    let mut start = idx;
+    let mut bracket_depth: i32 = 0;
+    while start > 0 {
+        let prev = lines[start - 1].trim();
+        if prev.starts_with("//") {
+            start -= 1;
+            continue;
+        }
+        if bracket_depth == 0 && !prev.ends_with(']') {
+            break;
+        }
+        for ch in prev.chars().rev() {
+            match ch {
+                ']' => bracket_depth += 1,
+                '[' => bracket_depth -= 1,
+                _ => {}
+            }
+        }
+        start -= 1;
+    }
+    lines[start..idx]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.starts_with("//"))
+        .flat_map(|l| l.chars().filter(|ch| !ch.is_whitespace()))
+        .collect()
+}
+
+fn line_index(lines: &[&str], needle: &str) -> usize {
+    lines
+        .iter()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("expected `{needle}` in source"))
+}
+
+#[test]
+fn lean_wasm_gates_native_menu_session_lock_and_headless_hooks() {
+    const BOOT: &str = include_str!("host_hooks_bootstrap.rs");
+    const SESSION_LOCK: &str = include_str!("../../../rune-shell/src/session_lock.rs");
+    const CLIPBOARD: &str = include_str!("../../../rune-shell/src/clipboard.rs");
+    let boot_lines: Vec<&str> = BOOT.lines().collect();
+
+    for needle in [
+        "register_clipboard: crate::clipboard::register_clipboard,",
+        "url_scheme_dispatch_headless: crate::open_url::scheme::dispatch_headless,",
+    ] {
+        let attrs = preceding_attrs_compact(&boot_lines, line_index(&boot_lines, needle));
+        assert!(
+            attrs.contains("not(target_arch=\"wasm32\")") && attrs.contains("feature=\"headless\""),
+            "`{needle}` must stay gated off lean wasm32: {attrs}",
+        );
+    }
+
+    for (needle, back) in [
+        ("native_menu::ensure_dispatch_hooks", 0usize),
+        ("session_lock::ensure_app_shell_hooks", 0usize),
+        ("native_menu::register_native_menu", 1usize),
+    ] {
+        let idx = line_index(&boot_lines, needle) - back;
+        let attrs = preceding_attrs_compact(&boot_lines, idx);
+        assert!(
+            attrs.contains("not(target_arch=\"wasm32\")")
+                && attrs.contains("feature=\"headless\"")
+                && attrs.contains("feature=\"desktop-shell\""),
+            "`{needle}` must stay gated off lean wasm32: {attrs}",
+        );
+    }
+
+    let lean_idx = line_index(&boot_lines, "session_lock::ensure_lean_web_app_shell_hooks") - 1;
+    let lean_attrs = preceding_attrs_compact(&boot_lines, lean_idx);
+    assert!(
+        lean_attrs.contains("target_arch=\"wasm32\"")
+            && lean_attrs.contains("not(any(feature=\"headless\",feature=\"desktop-shell\",test))"),
+        "lean wasm32 must register `ensure_lean_web_app_shell_hooks`: {lean_attrs}",
+    );
+
+    let (_, lean_mod) = SESSION_LOCK
+        .split_once("mod lean_web {")
+        .expect("expected `mod lean_web` in session_lock.rs");
+    let lean_code: String = lean_mod
+        .lines()
+        .filter(|l| !l.trim().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !lean_code.contains("crate::native_menu") && !lean_code.contains("crate::shortcuts"),
+        "`lean_web` app-shell bootstrap must not reference `crate::native_menu` or `crate::shortcuts`",
+    );
+
+    let (_, flush_body) = CLIPBOARD
+        .split_once("pub fn flush_memory(")
+        .expect("expected `flush_memory` in clipboard.rs");
+    let flush_head = flush_body.split("pub fn flush_memory_impl(").next().unwrap_or("");
+    assert!(
+        flush_head.contains("target_arch = \"wasm32\"")
+            && flush_head.contains("CLIPBOARD_HOOK.get()"),
+        "`clipboard::flush_memory` must read `CLIPBOARD_HOOK.get()` directly on wasm32",
+    );
+}
+
+#[test]
+fn lean_wasm_gates_native_a11y_hooks_while_keeping_web_mirror_hooks() {
+    const SRC: &str = include_str!("../../../rune-runtime-a11y/src/lib.rs");
+
+    let (_, boot) = SRC
+        .split_once("mod a11y_bootstrap {")
+        .expect("expected `mod a11y_bootstrap` in rune-runtime-a11y/src/lib.rs");
+    let (edit_body, after_edit) = boot
+        .split_once("fn install_grid_a11y_hooks()")
+        .expect("expected `install_grid_a11y_hooks`");
+    let (_, a11y_body) = after_edit
+        .split_once("let mut hooks = A11yHooks {")
+        .expect("expected `A11yHooks` initializer");
+    let (base_literal, gated_tail) = a11y_body
+        .split_once("..DEFAULT_A11Y")
+        .expect("expected `..DEFAULT_A11Y` update");
+
+    assert!(
+        edit_body.contains("a11y_edit_set_value: crate::a11y::actions::edit_set_value")
+            && edit_body.contains("..DEFAULT_EDIT_A11Y")
+            && edit_body.contains("hooks.a11y_long_field_build_lines_box"),
+        "`install_edit_a11y_hooks` must keep only `a11y_edit_set_value` in the base literal",
+    );
+
+    let boot_lines: Vec<&str> = boot.lines().collect();
+    let grid_attrs = preceding_attrs_compact(&boot_lines, line_index(&boot_lines, "fn install_grid_a11y_hooks()"));
+    assert!(
+        grid_attrs.contains("not(target_arch=\"wasm32\")"),
+        "`install_grid_a11y_hooks` must be gated off lean wasm32: {grid_attrs}",
+    );
+
+    for kept in [
+        "verify_queued_fence:",
+        "action_ancestor:",
+        "queue_delegate:",
+        "run_action:",
+        "role:",
+        "role_description:",
+        "active_descendant:",
+        "related_target:",
+        "portal_owned:",
+        "modal_mask:",
+        "in_tree_visible:",
+        "keyed:",
+        "words:",
+        "help_description:",
+        "virtual_set_pos:",
+        "caret_active_descendant:",
+        "with_accessible_name_lookup:",
+        "inline_link_accessible_name:",
+    ] {
+        assert!(
+            base_literal.contains(kept),
+            "web DOM mirror hook `{kept}` must remain in lean wasm32 `A11yHooks`",
+        );
+    }
+
+    for gated in [
+        "activate:",
+        "sync_in_place:",
+        "update_with_revision:",
+        "accessibility_tree:",
+        "accessibility_json:",
+        "audit:",
+        "accessibility_action:",
+        "text_lines:",
+        "text_piece_lines:",
+        "text_geometry_lines:",
+        "covered_step:",
+    ] {
+        assert!(
+            !base_literal.contains(gated),
+            "native-only hook `{gated}` must not be populated unconditionally in lean wasm32 `A11yHooks`",
+        );
+    }
+
+    let tail_lines: Vec<&str> = gated_tail.lines().collect();
+    let json_idx = line_index(&tail_lines, "hooks.accessibility_json = crate::a11y::tree::accessibility_json;");
+    let json_attrs = preceding_attrs_compact(&tail_lines, json_idx - 1);
+    assert!(
+        json_attrs.contains("feature=\"json\"") && !json_attrs.contains("target_arch=\"wasm32\""),
+        "`accessibility_json` must be gated on `feature = \"json\"` rather than `target_arch = \"wasm32\"`: {json_attrs}",
+    );
+}
