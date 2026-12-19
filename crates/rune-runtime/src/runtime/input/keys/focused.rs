@@ -446,11 +446,9 @@ impl RuntimeCore {
     /// an offscreen virtual input).
     #[inline]
     #[doc(hidden)] pub fn focused_ime_is_secure(&self) -> bool {
-        self.focused_input()
-            .is_some_and(|i| i.edit.is_secure() || i.secure)
-            || self
-                .focused_index()
-                .is_some_and(|idx| self.tree.node_is_secure(idx))
+        self.focused_input().is_some_and(|i| i.edit.is_secure() || i.secure)
+            || self.focused_index().is_some_and(|idx| self.tree.node_is_secure(idx))
+            || self.virtual_focus_is_secure()
     }
 
     /// The active input method's cursor or preedit area in view points (`[x, y, width, height]`),

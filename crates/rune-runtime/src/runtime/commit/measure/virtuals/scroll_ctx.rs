@@ -15,6 +15,47 @@ use crate::runtime::virtual_list::enclosing_growth::{EnclosingGrowth, GrowthLink
     collect_virtual_inputs_in(el, parent, index, inert, false, false, in_secure, inputs);
 }
 
+/// Collects a culled row's focused non-input control into `out` for the commit to apply.
+#[doc(hidden)] pub fn collect_virtual_focus(
+    el: &El,
+    row_key: &crate::el::virtual_list::RowKey,
+    ctx: &crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx<'_>,
+    out: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
+) {
+    if out.is_none()
+        && let Some(vf) = crate::runtime::input::focus::virtual_focus::collect_virtual_focus(el, row_key, ctx)
+    {
+        *out = Some(Box::new(vf));
+    }
+}
+
+#[inline]
+fn cold_blocks_fixed_height(c: &crate::el::ElCold) -> bool {
+    c.memo.is_some() || c.input.is_some() || c.rare.get().is_some_and(|r| {
+        r.above.is_some() || r.portal.is_some() || r.span_y_of.is_some() || r.aspect_fit != 0.0
+            || r.ride_bottom.is_some() || r.growth.is_some() || r.sticky.is_some() || !r.live.is_empty()
+            || r.virtual_rows.is_some() || r.virtual_items.is_some() || r.on_path.is_some() || r.matched.is_some()
+    })
+}
+
+#[inline]
+#[doc(hidden)] pub fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
+    use rune_layout::prelude::{BoxSizing, CompactLength, Display};
+    let len = |r: CompactLength| (r.tag() == CompactLength::LENGTH_TAG).then(|| r.value()).filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite());
+    if row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout) || row.cold.get().is_some_and(cold_blocks_fixed_height) { return None; }
+    let s = &row.style;
+    if s.display() == Display::None || s.position().is_out_of_flow() || s.box_sizing() != BoxSizing::BorderBox
+        || s.aspect_ratio().is_some() || s.is_replaced() || s.is_compressible_replaced()
+        || !s.min_size().height.is_auto() || !s.max_size().height.is_auto()
+    { return None; }
+    let m = s.margin();
+    if len(m.top.into_raw()) != Some(0.0) || len(m.bottom.into_raw()) != Some(0.0) { return None; }
+    let h = len(s.size().height.into_raw())?;
+    let (p, b) = (s.padding(), s.border());
+    let pb_h = len(p.top.into_raw())? + len(b.top.into_raw())? + len(p.bottom.into_raw())? + len(b.bottom.into_raw())?;
+    (h >= pb_h).then_some(h)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, read_only: bool, local_only: bool, secure: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
     // Most offscreen rows hold no focused field; find that out before building any paths.

@@ -11,6 +11,7 @@ use crate::edit::Key;
 #[doc(hidden)] pub mod query;
 #[doc(hidden)] pub mod set;
 #[doc(hidden)] pub mod sync;
+#[doc(hidden)] pub mod virtual_focus;
 #[doc(hidden)] pub mod virtual_group;
 
 #[doc(hidden)] pub use keys::FocusKeyOutcome;

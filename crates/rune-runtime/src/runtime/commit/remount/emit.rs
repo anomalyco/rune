@@ -33,6 +33,30 @@ use super::*;
     #[doc(hidden)] pub keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
 }
 
+pub(super) fn build_indexed_row(
+    rows: &crate::el::virtual_rows::RowSource,
+    state: crate::states::StatesRef<'_>,
+    path: &str,
+    key: &str,
+    i: usize,
+    enclosing_region: Option<u64>,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
+) -> El {
+    let tag = crate::memo::virtual_row_tag(path, key);
+    let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+    let mut row = match enclosing_region {
+        Some(region_id) => crate::memo::in_retained_region(region_id, build_row),
+        None => build_row(),
+    }
+    .key(key.to_owned());
+    if crate::input::key_diagnostics::clean(&row) {
+        return row;
+    }
+    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
+    key_diagnostics.record_duplicates(duplicates);
+    row
+}
+
 /// Whether every node in `range` still owns a live slot in `taffy`, preventing reuse of
 /// Taffy slots freed by an earlier aborted remount pass's `finish_flatten()`.
 #[inline]

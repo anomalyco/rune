@@ -460,27 +460,38 @@ impl RuntimeCore {
             Some((focus, modals)) => (focus, Some(modals)),
             None => (None, None),
         };
+        let mounted_focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
+        let virtual_focus_host = mounted_focused
+            .is_none()
+            .then(|| self.active_virtual_focus_host())
+            .flatten();
+        let has_virtual_focus = mounted_focused.is_none() && self.active_virtual_focus().is_some();
         let pressed = pressed_path.as_deref().and_then(|p| {
-            self.live_index(p).or_else(|| {
-                let modals = press_modals
-                    .as_deref()
-                    .filter(|_| self.kbd.modal_scope.is_some())?;
-                std::iter::successors(p.rsplit_once('/').map(|(h, _)| h), |s| {
-                    s.rsplit_once('/').map(|(h, _)| h)
+            self.live_index(p)
+                .or_else(|| {
+                    virtual_focus_host
+                        .filter(|_| self.active_virtual_focus().is_some_and(|vf| vf.path == p))
                 })
-                .find_map(|anc| {
-                    self.live_index(anc)
-                        .filter(|&i| self.allowed_at_press(i, modals))
+                .or_else(|| {
+                    let modals = press_modals
+                        .as_deref()
+                        .filter(|_| self.kbd.modal_scope.is_some())?;
+                    std::iter::successors(p.rsplit_once('/').map(|(h, _)| h), |s| {
+                        s.rsplit_once('/').map(|(h, _)| h)
+                    })
+                    .find_map(|anc| {
+                        self.live_index(anc)
+                            .filter(|&i| self.allowed_at_press(i, modals))
+                    })
                 })
-            })
         });
-        let focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
+        let focused = mounted_focused.or(virtual_focus_host);
         let secure = [pressed, focused].into_iter().flatten().any(|i| {
             self.tree.node(i)
                 .input
                 .as_ref()
                 .is_some_and(|input| input.edit.is_secure())
-        });
+        }) || self.virtual_focus_is_secure();
         let is_space_release = ev.key == crate::Key::Text(" ".into())
             || tx.physical_key == Some(PhysicalKeyCode::Space);
         if app.has_on_key_up_capture()
@@ -532,9 +543,10 @@ impl RuntimeCore {
         // Nothing is focused, or focus rests on the open modal itself (where it lands on open):
         // every element that hears releases is offered this one, the deepest first, confined to
         // the modal, not only a handler on the root.
-        let at_rest = chain.is_empty()
-            || (focused.is_some_and(|f| self.is_active_modal(f))
-                && pressed.is_none_or(|p| Some(p) == focused));
+        let at_rest = !has_virtual_focus
+            && (chain.is_empty()
+                || (mounted_focused.is_some_and(|f| self.is_active_modal(f))
+                    && pressed.is_none_or(|p| Some(p) == mounted_focused)));
         if at_rest {
             let prefix_len = chain.len();
             let push_if = |chain: &mut Vec<usize>, i: usize| {
@@ -644,6 +656,7 @@ impl RuntimeCore {
     ) -> bool {
         let focus_machine::ArmedSpace::Held {
             node,
+            path,
             link_index,
             on_pressing_change,
             delivered,
@@ -654,7 +667,7 @@ impl RuntimeCore {
         self.pointer.hover_dirty = true;
         tx.by_keys = true;
         let target = self.focused_index().filter(|&i| {
-            self.tree.node(i).id == node
+            self.armed_space_matches_mounted(node, path.as_deref(), i)
                 && self.focused_link_index_on(i) == link_index
                 && self.tree.node(i).input.is_none()
                 && self.allowed(i)
@@ -663,6 +676,20 @@ impl RuntimeCore {
                 && !self.subtree_exiting(i)
                 && self.space_activates_on_release(i)
         });
+        let virtual_target = (target.is_none() && link_index.is_none())
+            .then(|| {
+                let vl = self.reachable_virtual_focus_host()?;
+                let vf = self.active_virtual_focus()?;
+                if !self.armed_space_matches_virtual(node, path.as_deref(), vf)
+                    || vf.aria_disabled
+                    || self.node_disabled(vl)
+                    || !self.virtual_space_activates_on_release(vf)
+                {
+                    return None;
+                }
+                Some((vl, vf.clone()))
+            })
+            .flatten();
         let pressing_cb = delivered
             .then(|| {
                 target
@@ -672,6 +699,13 @@ impl RuntimeCore {
                             .get()
                             .and_then(|h| h.on_pressing_change.clone())
                             .map(|f| (f, self.is_node_local_only(i)))
+                    })
+                    .or_else(|| {
+                        let (vl, vf) = virtual_target.as_ref()?;
+                        let host_local = self.is_node_local_only(*vl);
+                        vf.on_pressing_change
+                            .as_ref()
+                            .map(|(f, l)| (f.clone(), l.unwrap_or(host_local)))
                     })
                     .or(on_pressing_change)
             })
@@ -700,6 +734,15 @@ impl RuntimeCore {
                 }
                 press_ran = true;
             }
+        } else if let Some((vl, vf)) = virtual_target
+            && !(vf.press_disabled || self.node_press_disabled(vl))
+            && let Some(f) = vf.on_press
+        {
+            f(app.states(), tx);
+            if vf.local_only.unwrap_or_else(|| self.is_node_local_only(vl)) {
+                tx.local_only = true;
+            }
+            press_ran = true;
         }
         if let Some(prev) = saved {
             if press_ran {

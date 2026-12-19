@@ -300,6 +300,10 @@ impl Measurement<'_> {
             .virtual_inputs
             .keys()
             .any(|p| path_eq_or_under(p, &entry.path))
+            || self
+                .virtual_focus
+                .as_deref()
+                .is_some_and(|vf| path_eq_or_under(&vf.path, &entry.path))
         {
             return Err(RetainedFallbackReason::FocusOrIme);
         }

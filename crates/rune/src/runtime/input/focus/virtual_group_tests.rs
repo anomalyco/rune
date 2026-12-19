@@ -498,3 +498,6 @@ fn el_and_node_sizes_unchanged() {
     }
     assert!(el_size <= 160 && node_size <= 104);
 }
+
+#[path = "virtual_focus_tests.rs"]
+mod virtual_focus_tests;

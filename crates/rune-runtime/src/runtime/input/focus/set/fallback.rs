@@ -48,15 +48,18 @@ impl RuntimeCore {
             // An offscreen field had no layout node. Only a moved node lost its path, or one whose
             // rebuilt replacement took it over: a control rebuilt disabled (Send as its prompt
             // sends) still has to hand focus on, which `fallback_in_new` does from the new tree.
-            let old = self
-                .tree
-                .nodes
-                .get(*self.tree.node_index.get(self.tree.path_ids.get(gone)?)?)?;
             let disabled_here = nodes
                 .iter()
                 .enumerate()
                 .any(|(j, n)| n.path == gone && !self.can_take_focus_in(nodes, j));
-            if !old.is_moved_stub() && !disabled_here {
+            if disabled_here {
+                return self.fallback_in_new(gone, nodes, new_geom);
+            }
+            let old = self
+                .tree
+                .nodes
+                .get(*self.tree.node_index.get(self.tree.path_ids.get(gone)?)?)?;
+            if !old.is_moved_stub() {
                 return None;
             }
             return self.fallback_in_new(gone, nodes, new_geom);

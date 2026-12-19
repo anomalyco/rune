@@ -33,7 +33,7 @@ impl RuntimeCore {
         scope: ActionScope,
         tried: Option<&mut TriedKeymapHandlers>,
     ) -> bool {
-        if id.is_empty() || !self.kbd.keymap.tree_has_keymap {
+        if id.is_empty() || (!self.kbd.keymap.tree_has_keymap && !self.has_virtual_keymap()) {
             return false;
         }
         let chain = self.keymap_chain_for_scope(layer_scope, scope);
@@ -48,6 +48,56 @@ impl RuntimeCore {
         chain: &[usize],
         mut tried: Option<&mut TriedKeymapHandlers>,
     ) -> bool {
+        let virtual_handlers: Option<(usize, Vec<(NodeId, crate::el::Flow, Option<bool>, crate::el::ActionFn)>)> =
+            self.virtual_keymaps_for_chain(chain)
+                .filter(|&(vl, _)| !self.node_disabled(vl))
+                .map(|(vl, entries)| {
+                    let list = entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| !e.aria_disabled)
+                        .filter_map(|(idx, e)| {
+                            let node_id = self.virtual_keymap_node_id(&e.path, idx);
+                            if tried.as_deref().is_some_and(|t| {
+                                t.iter().any(|(tid, aid)| *tid == node_id && aid.as_str() == id)
+                            }) {
+                                return None;
+                            }
+                            let f = e.spec.handler_for(id)?.clone();
+                            Some((node_id, e.flow, e.local_only, f))
+                        })
+                        .collect();
+                    (vl, list)
+                });
+        if let Some((vl, vhandlers)) = virtual_handlers {
+            let host_local = self.is_node_local_only(vl);
+            for (node_id, flow, local_only, f) in vhandlers {
+                let mut sub = Tx {
+                    key_repeat: one.key_repeat,
+                    key_inferred: one.key_inferred,
+                    key_fallback: one.key_fallback,
+                    key_rtl: flow == crate::el::Flow::Rtl,
+                    by_keys: one.by_keys,
+                    mods: one.mods,
+                    key_modifier_state: one.key_modifier_state,
+                    physical_key: one.physical_key,
+                    key_base: one.key_base,
+                    input_time: one.input_time,
+                    clock: one.clock,
+                    ..self.transaction(app)
+                };
+                if Tx::took(f(app.states(), &mut sub), &mut sub) {
+                    if local_only.unwrap_or(host_local) {
+                        sub.local_only = true;
+                    }
+                    fold_handler_tx(one, sub, true);
+                    return true;
+                }
+                if let Some(t) = tried.as_deref_mut() {
+                    t.push((node_id, id.to_owned()));
+                }
+            }
+        }
         let handlers: Vec<(usize, NodeId, crate::el::ActionFn)> = chain
             .iter()
             .copied()
@@ -102,7 +152,7 @@ impl RuntimeCore {
 
     /// Synchronous entry point for `Runtime::dispatch_action`.
     #[doc(hidden)] pub fn dispatch_action_now(&mut self, app: &mut dyn AppDriver, id: &str) -> bool {
-        if id.is_empty() || !self.kbd.keymap.tree_has_keymap {
+        if id.is_empty() || (!self.kbd.keymap.tree_has_keymap && !self.has_virtual_keymap()) {
             return false;
         }
         let (mut one, stall) = self.begin_update(app);

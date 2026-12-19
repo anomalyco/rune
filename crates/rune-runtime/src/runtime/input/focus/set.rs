@@ -247,6 +247,9 @@ impl RuntimeCore {
         let old_path = self.kbd.focus.owned();
         let old_link = self.edit.link_focus();
         let moved = old_path.as_deref() != path.as_deref();
+        let restored_prev_vf = (moved && self.commit.virtual_focus.is_some()).then(|| {
+            std::mem::replace(&mut self.commit.prev_virtual_focus, self.commit.virtual_focus.clone())
+        });
         let changed = self.set_focus_entry(
             app,
             path,
@@ -270,6 +273,9 @@ impl RuntimeCore {
         } else {
             None
         };
+        if let Some(prev) = restored_prev_vf {
+            self.commit.prev_virtual_focus = prev;
+        }
         let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() {
             self.disarm_space_collecting(app)
         } else {
@@ -346,6 +352,7 @@ impl RuntimeCore {
                             })
                             .flatten()
                     })
+                    .or_else(|| self.find_virtual_focus_handler(path, within, allow_old, old_nodes))
             };
             let mut out = Vec::new();
             if let Some(old) = old_path {
@@ -669,6 +676,8 @@ impl RuntimeCore {
         }) {
             match effect {
                 focus_machine::FocusEffect::Moved => {
+                    self.prune_virtual_focus_if_moved();
+                    self.track_focused_rows();
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
                     self.on_focus_moved_keymap();
                     if let Some(fi) = self.focused_index()

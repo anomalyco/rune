@@ -567,14 +567,19 @@ impl Measurement<'_> {
         // preserved while dirty lists rebuild theirs below.
         if skipped.lists.is_empty() && skipped.items.is_empty() {
             self.virtual_inputs.clear();
+            *self.virtual_focus = None;
         } else {
-            self.virtual_inputs.retain(|p, _| {
+            let kept = |p: &str| {
                 skipped
                     .lists
                     .iter()
                     .chain(skipped.items.iter())
                     .any(|sp| p.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
-            });
+            };
+            self.virtual_inputs.retain(|p, _| kept(p));
+            if self.virtual_focus.as_deref().is_some_and(|vf| !kept(&vf.path)) {
+                *self.virtual_focus = None;
+            }
         }
 
         self.apply_remount_plan(text, boundary_env, plans, &skipped, allow_retry_preserve)

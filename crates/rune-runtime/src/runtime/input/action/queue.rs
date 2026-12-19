@@ -47,10 +47,8 @@ impl RuntimeCore {
         {
             return self.is_node_local_only(i);
         }
-        self.commit
-            .virtual_inputs
-            .get(path)
-            .is_some_and(|inp| inp.local_only)
+        self.commit.virtual_inputs.get(path).is_some_and(|inp| inp.local_only)
+            || self.commit.virtual_focus.as_deref().is_some_and(|vf| vf.path == path && self.virtual_focus_local_only(vf, vf.local_only))
     }
 
     #[doc(hidden)] pub fn focused_input_local_only(&self) -> bool {
