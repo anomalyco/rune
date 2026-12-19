@@ -175,8 +175,9 @@ impl VulkanBuffer {
     }
 
     pub fn begin_map(&self, mode: MapMode, range: Range<u64>) -> Result<MapGeneration, VulkanError> {
-        // Synchronize with `submit_lock` (P0-2) so `wait_serial` cannot miss an in-progress submit.
-        let _submit = lock_unpoison(&self.inner.shared.submit_lock);
+        // Flush staged queue writes before taking `submit_lock` so mapping cannot overtake or
+        // reject a pending `write_buffer` on the same buffer (P0-2).
+        let _submit = super::sync::lock_submit_after_pending_flush(&self.inner.shared)?;
         let wait_serial = self.inner.shared.sync.last_submitted_serial();
         self.begin_map_at_locked(mode, range, wait_serial)
     }
@@ -324,7 +325,13 @@ impl VulkanBuffer {
         callback: Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static>,
     ) {
         let (wait_serial, scheduled) = {
-            let _submit = lock_unpoison(&self.inner.shared.submit_lock);
+            let _submit = match super::sync::lock_submit_after_pending_flush(&self.inner.shared) {
+                Ok(guard) => guard,
+                Err(_) => {
+                    callback(Err(BufferAsyncError));
+                    return;
+                }
+            };
             let serial = self.inner.shared.sync.last_submitted_serial();
             (serial, self.schedule_map_at_locked(serial, mode, range, callback))
         };

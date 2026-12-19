@@ -121,6 +121,7 @@ pub struct VulkanDeviceShared {
     pub(crate) descriptor_arena: DescriptorArena,
     pub(crate) upload_ring: UploadRing,
     pub(crate) pending_init_textures: Mutex<Vec<Weak<VulkanTextureInner>>>,
+    pub(crate) pending_writes: super::sync::PendingWritesSlot,
     pub(crate) sync: VulkanSync,
 }
 
@@ -372,6 +373,7 @@ impl VulkanDevice {
             descriptor_arena: DescriptorArena::new(),
             upload_ring: UploadRing::new(),
             pending_init_textures: Mutex::new(Vec::new()),
+            pending_writes: super::sync::PendingWritesSlot::default(),
             sync,
         });
 
@@ -402,6 +404,7 @@ impl VulkanDevice {
     }
     pub fn destroy(&self) {
         self.shared.error_hub.destroy();
+        super::sync::discard_pending_writes_shared(&self.shared);
         self.shared.encoder_scratch.clear();
     }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
@@ -751,24 +754,18 @@ impl VulkanDevice {
         self.shared.error_hub.fire_pending_destroy_on_poll();
         match poll_type {
             PollType::Poll => {
+                if self.shared.is_hardware_lost() { super::sync::discard_pending_writes_shared(&self.shared); }
                 let completed = self.shared.sync.poll_completed(&self.shared)?;
-                if completed >= self.shared.sync.last_submitted_serial() {
+                if completed >= self.shared.sync.last_submitted_serial() && !self.shared.pending_writes.has_pending() {
                     Ok(PollStatus::QueueEmpty)
                 } else {
                     Ok(PollStatus::Poll)
                 }
             }
             PollType::Wait { submission_index, timeout } => {
-                let last = self.shared.sync.last_submitted_serial();
-                let target = match submission_index {
-                    Some(req) if req > last => {
-                        return Err(VulkanError::WrongSubmissionIndex { requested: req, last });
-                    }
-                    Some(req) => req,
-                    None => last,
-                };
+                let target = super::sync::resolve_wait_target(&self.shared, submission_index)?;
                 if self.shared.sync.wait_for_serial(&self.shared, target, timeout)? {
-                    if self.shared.sync.last_completed_serial() >= self.shared.sync.last_submitted_serial() {
+                    if self.shared.sync.last_completed_serial() >= self.shared.sync.last_submitted_serial() && !self.shared.pending_writes.has_pending() {
                         Ok(PollStatus::QueueEmpty)
                     } else {
                         Ok(PollStatus::WaitSucceeded)
