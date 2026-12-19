@@ -301,7 +301,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
         view.node_inset(n).map(f32::to_bits),
     )
         .hash(h);
-    if let Some(d) = view.drawn().get(i) {
+    if let Some(d) = view.drawn_get(i) {
         d.map(f32::to_bits).hash(h);
     }
     view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(h);
@@ -364,7 +364,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
         view.node_inset(n).map(f32::to_bits),
     )
         .hash(&mut h);
-    if let Some(&d) = view.drawn().get(i) {
+    if let Some(d) = view.drawn_get(i) {
         let r = super::super::rect(d, entering_shift);
         [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
         if is_tf || in_sticky {

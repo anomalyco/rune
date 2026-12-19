@@ -252,7 +252,7 @@ use crate::runtime::semantic::SemanticView;
             && p_role.is_some_and(scroll::is_transform_container_role);
         let entering_shift = parent.map_or([0.0, 0.0], |p| cache.child_shift[p]);
         let mut child_shift = if is_tf {
-            let d = view.drawn()[i];
+            let d = view.drawn_at(i);
             [-f64::from(d[0]), -f64::from(d[1])]
         } else {
             entering_shift
@@ -686,7 +686,11 @@ use crate::runtime::semantic::SemanticView;
     let drawn_gen = view.drawn_gen();
     if cache.prev_drawn_gen != drawn_gen || cache.prev_drawn.len() != view.drawn().len() {
         cache.prev_drawn.clear();
-        cache.prev_drawn.extend_from_slice(view.drawn());
+        if view.has_spatial_nodes() {
+            cache.prev_drawn.extend((0..view.drawn().len()).map(|i| view.drawn_at(i)));
+        } else {
+            cache.prev_drawn.extend_from_slice(view.drawn());
+        }
         cache.prev_drawn_scale.clear();
         cache.prev_drawn_scale.extend_from_slice(view.drawn_scale());
         cache.prev_drawn_gen = drawn_gen;

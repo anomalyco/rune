@@ -64,7 +64,8 @@ impl Stamp {
     let drawn_scale = view.drawn_scale();
     let has_exiting = view.has_exiting();
     let mut h = mix(drawn.len() as u64, u64::from(has_exiting));
-    for (i, (d, n)) in drawn.iter().zip(nodes.iter()).enumerate() {
+    for (i, n) in nodes.iter().take(drawn.len()).enumerate() {
+        let d = view.drawn_at(i);
         let xy = u64::from(d[0].to_bits()) | (u64::from(d[1].to_bits()) << 32);
         let wh = u64::from(d[2].to_bits()) | (u64::from(d[3].to_bits()) << 32);
         let scale_bits = drawn_scale.get(i).copied().unwrap_or(1.0).to_bits();
@@ -437,7 +438,6 @@ fn fold_urgent_a11y_prop(
         return None;
     }
     let nodes = view.nodes();
-    let drawn = view.drawn();
     let drawn_scale = view.drawn_scale();
     let mut geom = None;
     for range in ranges {
@@ -448,7 +448,7 @@ fn fold_urgent_a11y_prop(
                 scanned += 1;
             }
             let h = geom.get_or_insert(0);
-            for v in drawn[i].into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
+            for v in view.drawn_at(i).into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
                 *h = mix(*h, u64::from(v.to_bits()));
             }
             // Outside the viewport, only its ancestors' scroll transforms affect its clip.
@@ -477,7 +477,6 @@ fn fold_urgent_a11y_prop(
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn clip_geometry_full(view: SemanticView<'_>) -> Option<u64> {
     let nodes = view.nodes();
-    let drawn = view.drawn();
     let drawn_scale = view.drawn_scale();
     let mut clip_root = None;
     let mut geom = None;
@@ -491,7 +490,7 @@ fn fold_urgent_a11y_prop(
         }
         if let Some(root) = clip_root {
             let h = geom.get_or_insert(0);
-            for v in drawn[i].into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
+            for v in view.drawn_at(i).into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
                 *h = mix(*h, u64::from(v.to_bits()));
             }
             // Outside the viewport, only its ancestors' scroll transforms affect its clip.

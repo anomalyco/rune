@@ -4,8 +4,9 @@ use std::ops::ControlFlow;
 
 use super::grid::conservative_turned_bbox;
 use super::packed::{
-    HIT_CHECK_CURSOR, HIT_EXPLICIT_CURSOR, HIT_HAS_SLANT, HIT_HAS_TURN, HIT_HOVER_BELOW,
-    HIT_LINK_ONLY_PRIMARY, HIT_LIVE_ALLOWED, HIT_MAY_BE_SELECTABLE, HIT_PRIMARY_TARGET, HitEntry,
+    HIT_CHECK_CURSOR, HIT_EXPLICIT_CURSOR, HIT_HAS_SLANT, HIT_HAS_SPATIAL, HIT_HAS_TURN,
+    HIT_HOVER_BELOW, HIT_LINK_ONLY_PRIMARY, HIT_LIVE_ALLOWED, HIT_MAY_BE_SELECTABLE,
+    HIT_PRIMARY_TARGET, HitEntry,
 };
 use super::*;
 
@@ -68,6 +69,12 @@ impl RuntimeCore {
         cold.slant == 0.0 || slant_contains(self.drawn_edges(i), cold.slant, x, y)
     }
 
+    #[inline]
+    pub(super) fn slant_contains_local_node(&self, i: usize, lx: f32, ly: f32) -> bool {
+        let Some(cold) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()) else { return true };
+        cold.slant == 0.0 || self.paint.drawn.get(i).is_none_or(|d| slant_contains([d[0], d[1], d[0] + d[2], d[1] + d[3]], cold.slant, lx, ly))
+    }
+
     /// Fast point containment over a packed `24 B` [`HitEntry`]: on the upright unslanted fast
     /// path, executes 4 float comparisons with zero `NodeIndex`, `Node`, or `Cold` dereferences.
     #[inline(always)]
@@ -82,6 +89,7 @@ impl RuntimeCore {
     #[inline(never)]
     fn hit_entry_contains_slow(&self, e: HitEntry, x: f32, y: f32) -> bool {
         let i = e.node_idx as usize;
+        if (e.flags & HIT_HAS_SPATIAL) != 0 { return contains(e.rect, x, y) && self.slant_contains_local_node(i, x, y); }
         if (e.flags & HIT_HAS_TURN) != 0 {
             let turn = if e.turn_plus_one < u16::MAX {
                 self.paint
@@ -121,7 +129,7 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn hit_contains(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
-        if self.paint.turn_scratch.is_empty() {
+        if self.paint.turn_scratch.is_empty() && !self.paint.spatial.is_active() {
             return contains(r, x, y)
                 && self.tree.node_index.get(&id).is_none_or(|&i| self.slant_contains_node(i, x, y));
         }
@@ -131,6 +139,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn hit_contains_turned(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
+        if let Some(hit) = self.spatial_hit_contains(id, r, x, y) { return hit; }
         let Some(&i) = self.tree.node_index.get(&id) else { return contains(r, x, y) };
         let Some(t) = self.turn_of(i) else {
             return contains(r, x, y) && self.slant_contains_node(i, x, y);
@@ -152,10 +161,11 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn hit_screen_rect(&self, id: NodeId, r: [f32; 4]) -> [f32; 4] {
-        if self.paint.turn_scratch.is_empty() {
+        if self.paint.turn_scratch.is_empty() && !self.paint.spatial.is_active() {
             return r;
         }
         let Some(&i) = self.tree.node_index.get(&id) else { return r };
+        if let Some(win) = self.spatial_rect_to_window(i, r) { return win; }
         let Some(t) = self.turn_of(i) else {
             return r;
         };
@@ -164,6 +174,13 @@ impl RuntimeCore {
         let b = t.bbox(r.map(|v| v * s)).map(|v| v / s);
         let c = t.outer_clip.map(|v| v / s);
         intersect(b, c)
+    }
+
+    #[inline]
+    fn unscaled_drawn_edges(&self, i: usize) -> [f32; 4] {
+        if !(self.tree.has_hover_scale || self.tree.has_group_scale) { return self.drawn_edges(i); }
+        let raw = self.paint.drawn.get(i).map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]);
+        self.offset_rect_for_presented(i, self.unscale_hover_rect_from(Some(i), raw, 0))
     }
 
     #[doc(hidden)] pub fn node_contains(&self, i: usize, x: f32, y: f32) -> bool {
@@ -191,9 +208,7 @@ impl RuntimeCore {
         }
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         let s = self.env.scale;
-        let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
-            self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
-        } else { self.drawn_edges(i) };
+        let edges = self.unscaled_drawn_edges(i);
         let r = crate::runtime::paint::state::expand_text_line_layout_x(&self.tree.nodes[i], self.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
         let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / s), false);
         let shown = intersect(r, c);
@@ -223,9 +238,7 @@ impl RuntimeCore {
             return (r[0] < r[2] && r[1] < r[3]).then_some((r, false));
         }
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-        let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
-            self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
-        } else { self.drawn_edges(i) };
+        let edges = self.unscaled_drawn_edges(i);
         let r = crate::runtime::paint::state::expand_text_line_layout_x(&self.tree.nodes[i], self.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
         let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / s), false);
         let shown = intersect(r, c);
@@ -320,10 +333,10 @@ impl RuntimeCore {
     fn find_packed_flags_hit_at(&self, x: f32, y: f32, mask: u16, want: u16) -> Option<usize> {
         let check_exit = !self.scene.exiting().is_empty();
         let check_modal = self.kbd.modal_scope.is_some();
-        self.find_packed_hit_at(x, y, |e| {
+        self.find_packed_hit_at(x, y, |e, qx, qy| {
             if (e.flags & mask) != want
                 || e.node_idx == u32::MAX
-                || !self.hit_entry_contains(e, x, y)
+                || !self.hit_entry_contains(e, qx, qy)
             {
                 return None;
             }
@@ -345,10 +358,10 @@ impl RuntimeCore {
         if !self.paint.has_active_retained_layers() {
             let check_exit = !self.scene.exiting().is_empty();
             let check_modal = self.kbd.modal_scope.is_some();
-            return self.find_packed_hit_at(x, y, |e| {
+            return self.find_packed_hit_at(x, y, |e, qx, qy| {
                 if (e.flags & HIT_LIVE_ALLOWED) == 0
                     || e.node_idx == u32::MAX
-                    || !self.hit_entry_contains(e, x, y)
+                    || !self.hit_entry_contains(e, qx, qy)
                 {
                     return None;
                 }
@@ -414,12 +427,12 @@ impl RuntimeCore {
         let check_modal = self.kbd.modal_scope.is_some();
         let forbid = if reject_hover_below { HIT_HOVER_BELOW } else { 0 };
         const PRIMARY_MASK: u16 = HIT_PRIMARY_TARGET | HIT_MAY_BE_SELECTABLE | HIT_LINK_ONLY_PRIMARY;
-        self.find_packed_hit_at(x, y, |e| {
+        self.find_packed_hit_at(x, y, |e, qx, qy| {
             if (e.flags & HIT_LIVE_ALLOWED) == 0
                 || (e.flags & forbid) != 0
                 || (e.flags & PRIMARY_MASK) == 0
                 || e.node_idx == u32::MAX
-                || !self.hit_entry_contains(e, x, y)
+                || !self.hit_entry_contains(e, qx, qy)
             {
                 return None;
             }
@@ -474,10 +487,10 @@ impl RuntimeCore {
         if !self.paint.has_active_retained_layers() {
             let check_exit = !self.scene.exiting().is_empty();
             let check_modal = self.kbd.modal_scope.is_some();
-            self.for_each_packed_hit_rev_at(x, y, |e| {
+            self.for_each_packed_hit_rev_at(x, y, |e, qx, qy| {
                 if (e.flags & HIT_LIVE_ALLOWED) == 0
                     || e.node_idx == u32::MAX
-                    || !self.hit_entry_contains(e, x, y)
+                    || !self.hit_entry_contains(e, qx, qy)
                 {
                     return ControlFlow::Continue(());
                 }
@@ -630,7 +643,7 @@ impl RuntimeCore {
                 return false;
             }
             let c = self.paint.inh_cold_of(h);
-            if c.group_hidden && !contains(c.group_rect, x, y) {
+            if c.group_hidden && !contains(self.offset_rect_for_presented(i, c.group_rect), x, y) {
                 return false;
             }
         }

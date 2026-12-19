@@ -44,7 +44,11 @@ impl RuntimeCore {
             Some((x, y)) if !self.in_viewport(x, y) => return Vec::new(),
             Some((x, y)) => {
                 if self.modal_blocking_point(x, y).is_some() { return Vec::new(); }
-                self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok)
+                if self.paint.spatial.is_active() {
+                    self.top_drop_or_hit_at(x, y, ok)
+                } else {
+                    self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok)
+                }
             }
         };
         let root = at.and_then(|(x, y)| self.modal_at_point(x, y))

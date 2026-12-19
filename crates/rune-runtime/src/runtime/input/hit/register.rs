@@ -54,6 +54,10 @@ impl RuntimeCore {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
         let hits_before = self.hit.hits_len();
+        let wheel_before = self.hit.wheel_hits.len();
+        let overlay_before = self.hit.overlay_hits.len();
+        let help_before = self.hit.help_hits.len();
+        let drop_before = self.hit.drop_hits.len();
         let takes_overlay = n.vis_flags.hit();
         let takes_input_hit = !n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox");
         if (takes_overlay || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || takes_input_hit || n.window_drag() != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
@@ -125,8 +129,16 @@ impl RuntimeCore {
                     }
                 }
                 if takes_overlay && rect[2] > rect[0] && rect[3] > rect[1] {
+                    let spatial_sid = self.paint.spatial.cur_sid_of(i);
                     let screen_rect = self.hit_screen_rect(node_id, rect);
-                    self.hit.push_overlay_hit(screen_rect);
+                    if spatial_sid == 0 {
+                        self.hit.push_overlay_hit(screen_rect);
+                    } else {
+                        self.hit.has_spatial_overlay_hit = true;
+                        if screen_rect[2] > screen_rect[0] && screen_rect[3] > screen_rect[1] {
+                            self.hit.push_overlay_hit(screen_rect);
+                        }
+                    }
                 }
             }
         }
@@ -174,6 +186,10 @@ impl RuntimeCore {
             let c = if self.tree.nodes[i].parent().is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
             self.hit.push_drop_hit(self.tree.nodes[i].id, r, hits_before);
+        }
+        if self.paint.spatial.is_active_entries() {
+            let sid = self.paint.spatial.cur_sid_of(i);
+            self.hit.record_spatial_since(hits_before, wheel_before, overlay_before, help_before, drop_before, sid);
         }
     }
 

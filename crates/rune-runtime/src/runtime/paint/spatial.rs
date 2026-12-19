@@ -141,6 +141,13 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn content_hash(&self) -> u64 { if self.nodes.len() > 1 { self.content_hash } else { 0 } }
     #[inline(always)] #[doc(hidden)] pub fn has_soft_fade(&self, sid: u16) -> bool { self.entries.get(usize::from(sid)).is_some_and(|e| e.has_soft_fade) }
     #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { self.prev_node_sid.get(o).copied().unwrap_or(0) }
+    #[inline(always)] #[doc(hidden)] pub fn cur_sid_of(&self, i: usize) -> u16 { self.cur_node_sid.get(i).copied().unwrap_or(0) }
+    #[inline] #[doc(hidden)] pub fn sticky_owner_parent(&self, sid: u16, i: usize) -> Option<u16> {
+        self.entries.get(usize::from(sid)).filter(|e| e.is_sticky && e.node_idx == i).map(|e| e.parent)
+    }
+    #[inline] #[doc(hidden)] pub fn scroll_scope_owned_by(&self, i: usize) -> u16 {
+        self.entries.iter().enumerate().skip(1).find_map(|(sid, e)| (!e.is_sticky && e.node_idx == i).then_some(sid as u16)).unwrap_or(0)
+    }
 
     #[inline(always)] #[doc(hidden)] pub fn active_cull_vp(&self, default_vp: [f32; 4]) -> [f32; 4] {
         self.active_stack.last().and_then(|&(_, s)| self.entries.get(usize::from(s))).map_or(default_vp, |e| e.cull_local_rect)

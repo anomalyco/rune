@@ -339,7 +339,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let len = self.paint.spatial.entries.len();
         if len <= 1 || len > MAX_SPATIAL_NODES || !self.paint.spatial.is_active()
             || self.commit.dirty || self.paint.is_snapshot() || self.paint.has_active_retained_layers()
-            || self.paint.has_lifted_anchors() || !self.frame.queue.is_empty()
+            || self.paint.has_lifted_anchors() || self.hit.has_spatial_overlay_hit || !self.frame.queue.is_empty()
             || stamp.scale.to_bits() != s.to_bits() || stamp.vp.map(f32::to_bits) != vp.map(f32::to_bits)
             || stamp.scroll_count != self.scroll.scrolls.len() || stamp.virtual_count != self.commit.virtuals.len()
             || !self.edit.input_scroll.is_empty() || !self.scroll.requests.is_empty()
@@ -392,7 +392,14 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             if !self.paint.spatial.entries[sid].is_sticky { self.paint.spatial.entries[sid].offset_pt = next_offsets[sid]; }
         }
         for &(sid, fade) in &next_fades { self.paint.spatial.entries[sid].fade = fade; }
+        let prev_hash = self.paint.spatial.content_hash();
         if !self.paint.spatial.flatten_within_populated(s, vp) { return false; }
+        if self.paint.spatial.content_hash() != prev_hash {
+            self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
+            self.paint.bump_drawn_gen();
+            #[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
+            { self.tree.drag_hit_gen = self.tree.drag_hit_gen.wrapping_add(1); }
+        }
         let mut stuck_changed = false;
         for sid in 1..len {
             let e = self.paint.spatial.entries[sid];

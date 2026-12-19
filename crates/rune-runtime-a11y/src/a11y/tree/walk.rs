@@ -289,7 +289,7 @@ fn control_words(
     if n.scroll.is_some() && view.has_scroll(n.id) {
         out.scrollers.push((i, *w));
     } else if w.flags.has(WalkFlags::IN_STICKY) {
-        let d = view.drawn()[i];
+        let d = view.drawn_at(i);
         out.sticky_nodes.push((
             i,
             [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]],

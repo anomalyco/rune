@@ -32,6 +32,7 @@ use super::*;
 #[doc(hidden)] pub const HIT_RECT_IS_DRAWN: u16 = 1 << 11;
 /// Node lies in `0..present_len` and the tree is proven to hold no `El::data` payloads.
 #[doc(hidden)] pub const HIT_NO_EL_DATA: u16 = 1 << 12;
+#[doc(hidden)] pub const HIT_HAS_SPATIAL: u16 = 1 << 13;
 
 /// Resolved pick hit returned by packed interactive and `PickGrid` queries for `RuntimeCore::picked_fast`.
 #[derive(Clone, Copy)]
@@ -346,6 +347,7 @@ impl RuntimeCore {
         if i < self.commit.memo.present_len && self.knows_no_el_data() {
             flags |= HIT_NO_EL_DATA;
         }
+        if self.paint.spatial.cur_sid_of(i) != 0 { flags |= HIT_HAS_SPATIAL; }
         (node_idx, flags, turn_plus_one)
     }
 
@@ -424,7 +426,7 @@ impl RuntimeCore {
         &self,
         x: f32,
         y: f32,
-        mut f: impl FnMut(HitEntry) -> Option<T>,
+        mut f: impl FnMut(HitEntry, f32, f32) -> Option<T>,
     ) -> Option<T> {
         let len = self.hit.hits.len();
         if len == 0 {
@@ -442,9 +444,10 @@ impl RuntimeCore {
             }
         };
         let entries = packed_borrow.entries.as_slice();
+        if !self.hit.spatial_runs.is_empty() && self.paint.spatial.is_active() { return self.find_packed_hit_spatial_at(entries, x, y, f); }
         if !self.should_use_grid(len, x, y) {
             for &entry in entries.iter().rev() {
-                if let Some(out) = f(entry) {
+                if let Some(out) = f(entry, x, y) {
                     return Some(out);
                 }
             }
@@ -464,13 +467,13 @@ impl RuntimeCore {
         let Some(query) = grid_borrow.as_deref().and_then(|g| g.hits.query_fast(x, y)) else {
             drop(grid_borrow);
             for &entry in entries.iter().rev() {
-                if let Some(out) = f(entry) {
+                if let Some(out) = f(entry, x, y) {
                     return Some(out);
                 }
             }
             return None;
         };
-        find_rev_query(query, |idx| f(entries[idx]))
+        find_rev_query(query, |idx| f(entries[idx], x, y))
     }
 
     /// Fast packed interactive hit lookup for `Pick::interactive(true)` (`!drop_targets`,
@@ -487,10 +490,10 @@ impl RuntimeCore {
         let drawn_len = self.paint.drawn.len();
         let check_exit = !self.scene.exiting().is_empty();
         let check_modal = self.kbd.modal_scope.is_some();
-        self.find_packed_hit_at(x, y, |e| {
+        self.find_packed_hit_at(x, y, |e, qx, qy| {
             if (e.flags & HIT_LIVE_ALLOWED) == 0
                 || e.node_idx == u32::MAX
-                || !self.hit_entry_contains(e, x, y)
+                || !self.hit_entry_contains(e, qx, qy)
             {
                 return None;
             }
@@ -526,9 +529,9 @@ impl RuntimeCore {
         &self,
         x: f32,
         y: f32,
-        mut f: impl FnMut(HitEntry) -> ControlFlow<()>,
+        mut f: impl FnMut(HitEntry, f32, f32) -> ControlFlow<()>,
     ) {
-        let _ = self.find_packed_hit_at(x, y, |e| match f(e) {
+        let _ = self.find_packed_hit_at(x, y, |e, qx, qy| match f(e, qx, qy) {
             ControlFlow::Continue(()) => None,
             ControlFlow::Break(()) => Some(()),
         });
@@ -664,7 +667,7 @@ impl RuntimeCore {
         } else {
             order.len()
         };
-        if !self.should_use_grid(count, x, y) {
+        if self.paint.spatial.is_active() || !self.should_use_grid(count, x, y) {
             return None;
         }
         let stamp = self.pick_grid_stamp(order)?;
@@ -737,7 +740,7 @@ impl RuntimeCore {
         } else {
             order.len()
         };
-        if !self.should_use_grid(count, x, y) {
+        if self.paint.spatial.is_active() || !self.should_use_grid(count, x, y) {
             return false;
         }
         let Some(stamp) = self.pick_grid_stamp(order) else {

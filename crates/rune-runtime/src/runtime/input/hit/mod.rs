@@ -9,6 +9,7 @@ use super::*;
 #[doc(hidden)] pub mod presented_cursor;
 #[doc(hidden)] pub mod query;
 #[doc(hidden)] pub mod register;
+#[doc(hidden)] pub mod spatial;
 
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use grid::GRID_THRESHOLD;
@@ -52,6 +53,18 @@ pub use large_content::LargeContentItem;
     packed_hits: std::cell::RefCell<packed::PackedHits>,
     /// Lazy screen-space spatial index over drawn nodes for O(1) `Runtime::element_at`.
     pick_grid: std::cell::RefCell<Option<Box<packed::PickGrid>>>,
+    /// Coalesced non-zero `spatial_id` runs covering `hits` (`0 B` heap when unused).
+    #[doc(hidden)] pub spatial_runs: Vec<(std::ops::Range<u32>, u16)>,
+    /// Coalesced non-zero `spatial_id` runs covering `wheel_hits`.
+    #[doc(hidden)] pub wheel_spatial_runs: Vec<(std::ops::Range<u32>, u16)>,
+    /// Coalesced non-zero `spatial_id` runs covering `help_hits`.
+    #[doc(hidden)] pub help_spatial_runs: Vec<(std::ops::Range<u32>, u16)>,
+    /// Coalesced non-zero `spatial_id` runs covering `drop_hits`.
+    #[doc(hidden)] pub drop_spatial_runs: Vec<(std::ops::Range<u32>, u16)>,
+    /// Whether any `El::hit` overlay region was registered inside a non-zero spatial scope this frame.
+    #[doc(hidden)] pub has_spatial_overlay_hit: bool,
+    /// Lazy per-run content-local `SpatialGrid`s keyed by `GridStamp` (preserved across pure scroll).
+    chunk_grids: std::cell::RefCell<Option<Box<spatial::ChunkGrids>>>,
 }
 
 impl HitState {
@@ -72,6 +85,12 @@ impl HitState {
             grids: std::cell::RefCell::new(None),
             packed_hits: std::cell::RefCell::new(packed::PackedHits::default()),
             pick_grid: std::cell::RefCell::new(None),
+            spatial_runs: Vec::new(),
+            wheel_spatial_runs: Vec::new(),
+            help_spatial_runs: Vec::new(),
+            drop_spatial_runs: Vec::new(),
+            has_spatial_overlay_hit: false,
+            chunk_grids: std::cell::RefCell::new(None),
         }
     }
 
@@ -82,6 +101,12 @@ impl HitState {
     #[inline]
     #[doc(hidden)] pub fn hits_grid_rebuilds(&self) -> usize {
         self.grids.borrow().as_deref().map_or(0, |g| g.hits.rebuilds)
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn chunk_grid_rebuilds(&self) -> usize {
+        self.chunk_grids.borrow().as_deref().map_or(0, spatial::ChunkGrids::total_rebuilds)
     }
 
     #[inline]
@@ -97,6 +122,9 @@ impl HitState {
         }
         self.hits.clear();
         self.wheel_hits.clear();
+        self.spatial_runs.clear();
+        self.wheel_spatial_runs.clear();
+        self.has_spatial_overlay_hit = false;
         self.invalidate_grids();
         self.packed_hits
             .get_mut()
@@ -320,6 +348,7 @@ impl HitState {
         *self.grids.get_mut() = None;
         self.packed_hits.get_mut().clear();
         *self.pick_grid.get_mut() = None;
+        *self.chunk_grids.get_mut() = None;
     }
 
     #[doc(hidden)] pub fn clear_disabled_cursor_cache(&mut self) {
@@ -351,15 +380,26 @@ impl HitState {
             .ok()
             .and_then(|p| p.as_deref().map(packed::PickGrid::retained_bytes))
             .unwrap_or(0);
+        let chunk_bytes = self
+            .chunk_grids
+            .try_borrow()
+            .ok()
+            .and_then(|c| c.as_deref().map(spatial::ChunkGrids::retained_bytes))
+            .unwrap_or(0);
         vb(&self.hits)
             .saturating_add(vb(&self.wheel_hits))
             .saturating_add(vb(&self.overlay_hits))
             .saturating_add(vb(&self.help_hits))
             .saturating_add(vb(&self.drop_hits))
+            .saturating_add(vb(&self.spatial_runs))
+            .saturating_add(vb(&self.wheel_spatial_runs))
+            .saturating_add(vb(&self.help_spatial_runs))
+            .saturating_add(vb(&self.drop_spatial_runs))
             .saturating_add(cursor_bytes)
             .saturating_add(grid_bytes)
             .saturating_add(packed_bytes)
             .saturating_add(pick_bytes)
+            .saturating_add(chunk_bytes)
     }
 
     #[inline]
@@ -386,6 +426,7 @@ impl HitState {
     #[doc(hidden)] pub fn clear_help_hits(&mut self) {
         let had = !self.help_hits.is_empty() || self.help_held.is_some();
         self.help_hits.clear();
+        self.help_spatial_runs.clear();
         self.help_held = None;
         if had {
             self.invalidate_grids();
@@ -394,9 +435,33 @@ impl HitState {
 
     #[inline]
     #[doc(hidden)] pub fn clear_drop_hits(&mut self) {
+        self.drop_spatial_runs.clear();
         if !self.drop_hits.is_empty() {
             self.drop_hits.clear();
             self.invalidate_grids();
+        }
+    }
+
+    /// Coalesces newly appended hit ranges (from `*_before` to current lengths) under `sid`.
+    #[inline]
+    #[doc(hidden)] pub fn record_spatial_since(
+        &mut self,
+        hits_before: usize,
+        wheel_before: usize,
+        overlay_before: usize,
+        help_before: usize,
+        drop_before: usize,
+        sid: u16,
+    ) {
+        if sid == 0 {
+            return;
+        }
+        spatial::push_spatial_run(&mut self.spatial_runs, hits_before, self.hits.len(), sid);
+        spatial::push_spatial_run(&mut self.wheel_spatial_runs, wheel_before, self.wheel_hits.len(), sid);
+        spatial::push_spatial_run(&mut self.help_spatial_runs, help_before, self.help_hits.len(), sid);
+        spatial::push_spatial_run(&mut self.drop_spatial_runs, drop_before, self.drop_hits.len(), sid);
+        if self.overlay_hits.len() > overlay_before {
+            self.has_spatial_overlay_hit = true;
         }
     }
 

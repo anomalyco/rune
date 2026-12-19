@@ -401,7 +401,9 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         if slot == 0 {
             let k = rt.paint.keep.or_init();
             rt.instances.extend_from_slice(&k.instances[ilo..ihi]);
-            layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
+            if merged_plan.shift_x != 0.0 || merged_plan.shift_y != 0.0 || merged_plan.clip_changed {
+                layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
+            }
             if rt.track_marks {
                 rt.marks.resize(bases[0], 0);
                 let mhi = ihi.min(k.marks.len());
@@ -437,8 +439,11 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
                 sib_o += sib_end - sib;
                 sib = sib_end;
             }
-            layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
+            if merged_plan.shift_x != 0.0 || merged_plan.shift_y != 0.0 || merged_plan.clip_changed {
+                layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
+            }
         }
+        rt.hit.record_spatial_since(bases[1], bases[2], bases[3], bases[4], bases[5], rt.paint.spatial.cur_sid());
         if found_marker || has_marker {
             rt.paint.has_compositor_markers = true;
         }

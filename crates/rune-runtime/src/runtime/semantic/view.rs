@@ -46,6 +46,21 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn drawn_at(self, i: usize) -> [f32; 4] {
+        self.core.spatial_offset_xywh(i, self.core.paint.drawn[i])
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn drawn_get(self, i: usize) -> Option<[f32; 4]> {
+        self.core.paint.drawn.get(i).copied().map(|d| self.core.spatial_offset_xywh(i, d))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_spatial_nodes(self) -> bool {
+        self.core.paint.spatial.is_active()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn drawn_scale(self) -> &'a [f32] {
         &self.core.paint.drawn_scale
     }

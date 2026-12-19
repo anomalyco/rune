@@ -99,8 +99,11 @@ fn remap_kept_inh_cold_with_parent(
 /// count from the previous frame, applying `plan`'s translation when scroll-shifting.
 #[doc(hidden)] pub fn copy_kept_visible(rt: &mut RuntimeCore, r: PaintRec, b: KeepBases, glyph_count: &mut usize, plan: Option<&ShiftPlan>) {
     copy_prev_slices(rt, r, b[0], b[1], plan.map(|p| [p.ddx, p.ddy]));
+    rt.hit.record_spatial_since(b[1], b[2], b[3], b[4], b[5], rt.paint.spatial.cur_sid());
     if let Some(plan) = plan {
-        layers::shift_instances(&mut rt.instances[b[0]..], plan);
+        if plan.shift_x != 0.0 || plan.shift_y != 0.0 || plan.clip_changed {
+            layers::shift_instances(&mut rt.instances[b[0]..], plan);
+        }
         if plan.edge_clipped {
             for q in &mut rt.instances[b[0]..] { q.clip = intersect(q.clip, plan.outer_paint_clip); }
         }
