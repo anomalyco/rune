@@ -37,6 +37,10 @@ fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// Inline capacity for per-frame native-surface scope sorting, output, and layer-stack scratch.
+#[cfg(feature = "media")]
+const INLINE_SURFACE_SCOPES: usize = 16;
+
 /// Computes `(enclosing_layer_scope_sig, all_enclosing_layers_plain_in_place)` for each prepared
 /// surface draw (`0..surface_befores.len()`) in a single pass over `instances`, returning `None`
 /// if `Kind::Layer` / `Kind::LayerEnd` scopes are unbalanced or any `before_instance` is out of
@@ -45,24 +49,26 @@ fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
 fn compute_surface_scopes(
     instances: &[Instance],
     surface_befores: &[u32],
-) -> Option<Vec<(u64, bool)>> {
+) -> Option<rune_core::SmallVec<(u64, bool), INLINE_SURFACE_SCOPES>> {
     if surface_befores.is_empty() {
-        return Some(Vec::new());
+        return Some(rune_core::SmallVec::new());
     }
     let len_u32 = u32::try_from(instances.len()).ok()?;
     if surface_befores.iter().any(|&b| b > len_u32) {
         return None;
     }
-    let mut order: Vec<(u32, usize)> = surface_befores
+    let mut order: rune_core::SmallVec<(u32, usize), INLINE_SURFACE_SCOPES> = surface_befores
         .iter()
         .copied()
         .enumerate()
         .map(|(i, b)| (b, i))
         .collect();
-    rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
+    rune_core::sort::small_sort_unstable_by(order.as_mut_slice(), |a, b| a.0 < b.0);
 
-    let mut out = vec![(0u64, true); surface_befores.len()];
-    let mut stack: Vec<(u64, bool)> = Vec::new();
+    let mut out: rune_core::SmallVec<(u64, bool), INLINE_SURFACE_SCOPES> =
+        std::iter::repeat_n((0u64, true), surface_befores.len()).collect();
+    let mut stack: rune_core::SmallVec<(u64, bool), INLINE_SURFACE_SCOPES> =
+        rune_core::SmallVec::new();
     let mut cursor = 0usize;
 
     for (idx, inst) in instances.iter().enumerate() {
@@ -448,7 +454,8 @@ impl Renderer {
                 return SurfaceDamagePlan::Whole;
             }
             let scope_synced = if let Some(s) = &mut self.surfaces {
-                let befores: Vec<u32> = (0..s.len()).map(|i| s.before_instance(i)).collect();
+                let befores: rune_core::SmallVec<u32, INLINE_SURFACE_SCOPES> =
+                    (0..s.len()).map(|i| s.before_instance(i)).collect();
                 let Some(scopes) = compute_surface_scopes(instances, &befores) else {
                     return SurfaceDamagePlan::Whole;
                 };
