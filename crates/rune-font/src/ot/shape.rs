@@ -429,7 +429,6 @@ impl ShapePlan {
         })
     }
 
-    #[inline]
     /// True when `script`, `direction`, and compiled global `features` match this plan (matching
     /// the guard in [`crate::Shaper::try_shape`]).
     #[doc(hidden)]
@@ -470,6 +469,7 @@ impl ShapePlan {
         })
     }
 
+    #[inline]
     pub(crate) fn matches_features(&self, features: &[Feature]) -> bool {
         self.ranged.covers_ranged(features) && globals_match(&self.global_features, features)
     }

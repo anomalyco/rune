@@ -651,6 +651,7 @@ pub(super) struct ResolvedGpos {
 /// `input_len == 1`, matching `rune_font::ot::shape::ShapePlan::shape_slots`).
 const SINGLE_GLYPH_GSUB_BUDGET: u32 = 1024 + 65_536;
 const MAX_GSUB_NESTING_DEPTH: usize = 64;
+const MAX_GSUB_BUDGET_MEMO: usize = 1024;
 
 fn ctx_nested_ops(
     lookups: &rune_font::audit::GsubLookupList<'_>,
@@ -683,15 +684,16 @@ fn gsub_lookup_max_ops(
     if depth >= MAX_GSUB_NESTING_DEPTH {
         return None;
     }
-    if depth == 0 && let Some(&(_, cached)) = memo.iter().find(|&&(k, _)| k == idx) {
+    // Safe across depths: a shallower call's bound is an upper bound at any deeper depth (which
+    // can only stop earlier at `MAX_GSUB_NESTING_DEPTH`), and `None` results are never cached.
+    if let Some(&(_, cached)) = memo.iter().find(|&&(k, _)| k == idx) {
         return Some(cached);
     }
     let lookup = lookups.get(usize::from(idx)).ok()?;
     let mut total = 0_u32;
     match lookup.subtables().ok()? {
-        SubstitutionSubtables::EmptyExtension => {
-            total = 1;
-        }
+        // Conservative: an `EmptyExtension` lookup can carry multiple empty subtable entries.
+        SubstitutionSubtables::EmptyExtension => return None,
         SubstitutionSubtables::Single(subs) => {
             total = u32::try_from(subs.iter().count()).ok()?;
         }
@@ -824,16 +826,18 @@ fn gsub_lookup_max_ops(
             }
         }
     }
-    if depth == 0 {
-        memo.push((idx, total));
+    if memo.len() >= MAX_GSUB_BUDGET_MEMO {
+        return None;
     }
+    memo.push((idx, total));
     Some(total)
 }
 
 /// Encodes `plan`'s exact resolved `GSUB` and `GPOS` lookup schedules into `out` for probe-cache
-/// lookup. Multi-glyph `GSUB` `Ligature` lookups and `EmptyExtension` are omitted only when the
+/// lookup, returning `Some(has_single_gpos)`. `GSUB` `Ligature` lookups (which cannot match on a
+/// 1-glyph buffer because `apply_ligature` requires `comp_count >= 2`) are omitted only when the
 /// conservative worst-case 1-glyph `GSUB` budget stays strictly below `SINGLE_GLYPH_GSUB_BUDGET`
-/// (and no `Multiple` lookup can expand the buffer past 1 glyph). Multi-glyph `GPOS` entries are
+/// (and no `Multiple` or `EmptyExtension` lookup is present). Multi-glyph `GPOS` entries are
 /// omitted only when the plan schedules zero `Single`/`Contextual`/`ChainContextual` `GPOS` lookups
 /// (so skipping them cannot affect any subsequent `GPOS` lookup's budget).
 pub(super) fn collect_plan_probe_key(
@@ -841,7 +845,7 @@ pub(super) fn collect_plan_probe_key(
     gsub: Option<&Gsub<'_>>,
     gpos: Option<&Gpos<'_>>,
     out: &mut Vec<u64>,
-) -> Option<()> {
+) -> Option<bool> {
     out.clear();
     let gs_lookups = match gsub {
         Some(gs) => Some(gs.lookup_list().ok()?),
@@ -872,10 +876,7 @@ pub(super) fn collect_plan_probe_key(
     for (idx, value, mask, feat_mask, flags) in plan.gsub_plan_entries() {
         if gsub_budget_safe && let Some(lookups) = gs_lookups.as_ref() {
             let lk = lookups.get(usize::from(idx)).ok()?;
-            if matches!(
-                lk.subtables().ok()?,
-                SubstitutionSubtables::Ligature(_) | SubstitutionSubtables::EmptyExtension
-            ) {
+            if matches!(lk.subtables().ok()?, SubstitutionSubtables::Ligature(_)) {
                 continue;
             }
         }
@@ -917,7 +918,7 @@ pub(super) fn collect_plan_probe_key(
         }
         out[gpos_count_pos] = kept_gpos;
     }
-    Some(())
+    Some(has_single_gpos)
 }
 
 /// Returns the mask of audited bytes whose single-glyph `slot_gid` is touched by any active

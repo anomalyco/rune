@@ -653,19 +653,19 @@ fn build_inner(
         && !gpos_has_alt_rvrn
         && (gdef.is_some() || gpos.is_some())
         && shaper_plan.matches_single_glyph_plan(tags::LATN, Direction::LeftToRight, features);
-    let mut probe_key: Option<(Vec<u64>, usize)> = None;
+    let mut probe_key: Option<(Vec<u64>, usize, bool)> = None;
     let cached_probe = if can_cache_probe && let Some((blob_id, cache)) = audit_cache.as_mut() {
         let mut scratch = std::mem::take(&mut cache.probe_scratch);
         let prev_cap = scratch.capacity();
-        if audit::collect_plan_probe_key(shaper_plan, gsub.as_ref(), gpos.as_ref(), &mut scratch).is_none() {
+        let Some(has_single_gpos) = audit::collect_plan_probe_key(shaper_plan, gsub.as_ref(), gpos.as_ref(), &mut scratch) else {
             cache.restore_probe_scratch(scratch, prev_cap);
             return None;
-        }
+        };
         let hit = cache.get_probe(*blob_id, font_index, &scratch);
         if hit.is_some() {
             cache.restore_probe_scratch(scratch, prev_cap);
         } else {
-            probe_key = Some((scratch, prev_cap));
+            probe_key = Some((scratch, prev_cap, has_single_gpos));
         }
         hit
     } else {
@@ -789,11 +789,15 @@ fn build_inner(
         }
     }
     let probe_init_eligible = st.eligible;
-    if let (Some((scratch, prev_cap)), Some((blob_id, cache))) = (probe_key.take(), audit_cache.as_mut()) {
+    if let (Some((scratch, prev_cap, has_single_gpos)), Some((blob_id, cache))) = (probe_key.take(), audit_cache.as_mut()) {
         if (probe_init_eligible & PRINTABLE_MASK).count_ones() >= MIN_ELIGIBLE_PRINTABLE {
-            let gpos_mask = match gpos.as_ref() {
-                Some(gr) => audit::probe_gpos_reprobe_mask(gr, gpos_active_slice, &slot_gid).unwrap_or(ALL_AUDITED_MASK),
-                None => 0,
+            let gpos_mask = if has_single_gpos && let Some(gr) = gpos.as_ref() {
+                let mut plan_gpos: Vec<u16> = shaper_plan.gpos_plan_entries().map(|e| e.0).collect();
+                rune_core::sort::small_sort_unstable_by(&mut plan_gpos, |a, b| a < b);
+                plan_gpos.dedup();
+                audit::probe_gpos_reprobe_mask(gr, &plan_gpos, &slot_gid).unwrap_or(ALL_AUDITED_MASK)
+            } else {
+                0
             };
             // Also re-probe initially ineligible slots so a GSUB-substituted glyph rejected for a
             // variable nonzero GPOS offset at one weight is not permanently hidden at another weight.
