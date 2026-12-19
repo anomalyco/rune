@@ -473,11 +473,17 @@ impl RuntimeCore {
         if commit::retained::retained_region_active() && kind == CommitKind::Retained {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
+                let ingress_order = this.commit.retained.drain_live_order();
                 let prev_above_fit = this.commit.reuse.above_fit_styles.clone();
+                let allow_in_place = ingress_order.len() == 1
+                    && this.can_splice_retained_in_place(tx, ingress_order[0], &prev_above_fit);
                 let (m, text) = this.reused_measurement(app, true);
-                match m.splice_retained(text, tx, &prev_above_fit) {
+                match m.splice_retained(text, tx, &prev_above_fit, ingress_order, allow_in_place) {
                     commit::retained::SpliceOutcome::Measured(measured) => {
-                        this.stats.layout_total_nodes = measured.nodes.len();
+                        this.stats.layout_total_nodes = measured
+                            .in_place_retained
+                            .as_ref()
+                            .map_or(measured.nodes.len(), |p| p.total_len);
                         this.stats.layout_commit_kind = Some("retained");
                         if this.stats.layout_solver_visits == 0 {
                             this.stats.layout_solver_visits = this.stats.layout_nodes;

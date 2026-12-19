@@ -534,8 +534,174 @@ impl A11yReusedTracker {
                 );
             }
         }
+        self.finish_record(prev_nodes_gen, cur_nodes_gen, desktop_active);
+    }
+
+    /// `O(|inner_reused|)` variant of [`Self::record_commit`] for a same-size in-place retained
+    /// splice whose exterior prefixes/suffixes (`0..container_idx` and `end..present_len`) stayed
+    /// untouched in `nodes`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn record_in_place_commit(
+        &mut self,
+        prev_nodes_gen: u64,
+        cur_nodes_gen: u64,
+        old_interior: &[Node],
+        container_idx: usize,
+        start: usize,
+        end: usize,
+        nodes: &[Node],
+        present_len: usize,
+        inner_reused: &[ReusedSpan],
+        taffy: &LayoutEngine,
+        text_epoch_unchanged: bool,
+        no_reflow_widths: bool,
+        exterior_box_clean: bool,
+    ) {
+        let desktop_active =
+            self.to_nodes_gen == prev_nodes_gen && (self.identity || !self.spans.is_empty());
+        if !desktop_active && !cfg!(any(target_arch = "wasm32", any(test, feature = "test-helpers"))) {
+            self.clear_desktop();
+            return;
+        }
+        let can_box_clean =
+            boxes_clean_since_apply(taffy) && text_epoch_unchanged && no_reflow_widths;
+        let ext_clean = can_box_clean && exterior_box_clean;
+        let new_limit = present_len.min(nodes.len());
+        let cid = container_idx.min(new_limit);
+        let body_end = end.min(new_limit);
+        self.scratch.clear();
+        if cid > 0 {
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: 0,
+                    old_start: 0,
+                    len: cid as u32,
+                    box_clean: ext_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        if cid < new_limit && cid < start {
+            let cn = &nodes[cid];
+            let c_clean = can_box_clean
+                && !is_box_written(taffy, cn.taffy)
+                && cn.inset_idx != types::NodeTables::OVERFLOW
+                && !cn.text_spec().is_some_and(|t| t.cold.live.is_some());
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: cid as u32,
+                    old_start: cid as u32,
+                    len: 1,
+                    box_clean: c_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        for span in inner_reused {
+            if !span.same_path
+                || span.len == 0
+                || span.old_start < start
+                || span
+                    .old_start
+                    .checked_add(span.len)
+                    .is_none_or(|e| e > body_end || e - start > old_interior.len())
+                || span.new_start.checked_add(span.len).is_none_or(|e| e > new_limit)
+            {
+                continue;
+            }
+            let mut run_k = 0usize;
+            let mut run_clean = false;
+            let mut run_xy = false;
+            let mut in_run = false;
+            for k in 0..span.len {
+                let ni = span.new_start + k;
+                let oi = span.old_start - start + k;
+                let new_n = &nodes[ni];
+                let old_n = &old_interior[oi];
+                if new_n.id != old_n.id {
+                    if in_run {
+                        push_merged(
+                            &mut self.scratch,
+                            A11yReusedSpan {
+                                new_start: (span.new_start + run_k) as u32,
+                                old_start: (span.old_start + run_k) as u32,
+                                len: (k - run_k) as u32,
+                                box_clean: run_clean,
+                                local_xy_clean: run_xy,
+                            },
+                        );
+                        in_run = false;
+                    }
+                    continue;
+                }
+                let clean = can_box_clean
+                    && new_n.epoch() == old_n.epoch()
+                    && !is_box_written(taffy, new_n.taffy)
+                    && new_n.local.w.to_bits() == old_n.local.w.to_bits()
+                    && new_n.local.h.to_bits() == old_n.local.h.to_bits()
+                    && new_n.inset_idx == old_n.inset_idx
+                    && new_n.inset_idx != types::NodeTables::OVERFLOW
+                    && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
+                    && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
+                let xy_clean = new_n.local.x.to_bits() == old_n.local.x.to_bits()
+                    && new_n.local.y.to_bits() == old_n.local.y.to_bits();
+                if !in_run {
+                    run_k = k;
+                    run_clean = clean;
+                    run_xy = xy_clean;
+                    in_run = true;
+                } else if clean != run_clean || xy_clean != run_xy {
+                    push_merged(
+                        &mut self.scratch,
+                        A11yReusedSpan {
+                            new_start: (span.new_start + run_k) as u32,
+                            old_start: (span.old_start + run_k) as u32,
+                            len: (k - run_k) as u32,
+                            box_clean: run_clean,
+                            local_xy_clean: run_xy,
+                        },
+                    );
+                    run_k = k;
+                    run_clean = clean;
+                    run_xy = xy_clean;
+                }
+            }
+            if in_run {
+                push_merged(
+                    &mut self.scratch,
+                    A11yReusedSpan {
+                        new_start: (span.new_start + run_k) as u32,
+                        old_start: (span.old_start + run_k) as u32,
+                        len: (span.len - run_k) as u32,
+                        box_clean: run_clean,
+                        local_xy_clean: run_xy,
+                    },
+                );
+            }
+        }
+        if body_end < new_limit {
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: body_end as u32,
+                    old_start: body_end as u32,
+                    len: (new_limit - body_end) as u32,
+                    box_clean: ext_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        self.finish_record(prev_nodes_gen, cur_nodes_gen, desktop_active);
+    }
+
+    fn finish_record(&mut self, prev_nodes_gen: u64, cur_nodes_gen: u64, desktop_active: bool) {
         #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
         self.web_ring.push(prev_nodes_gen, cur_nodes_gen, &self.scratch);
+        #[cfg(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))))]
+        let _ = prev_nodes_gen;
         if !desktop_active {
             self.clear_desktop();
             self.scratch.clear();

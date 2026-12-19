@@ -12,6 +12,7 @@
 mod commit;
 #[cfg(test)]
 mod commit_tests;
+mod partial;
 mod query;
 mod slot;
 mod splice;
@@ -38,6 +39,7 @@ use crate::solver::MeasureFn;
 use crate::style::LayoutStyle;
 use crate::types::{DetailedLayoutInfo, LayoutInput, LayoutOutput};
 
+use partial::PartialCommitLog;
 use slot::reserve_quarter_octave;
 use tables::{KeyMap, PtrSet};
 
@@ -72,6 +74,7 @@ pub(super) enum CommitPhase {
     #[default]
     BetweenCommits,
     Flattening,
+    PartialFlattening,
 }
 
 /// Phase-aligned SoA retained layout store.
@@ -103,6 +106,8 @@ pub struct LayoutStore {
     pub(super) reclaim_floor: Option<u32>,
     pub(super) prev_children: Vec<u32>,
     pub(crate) curr_children: Vec<u32>,
+    pub(super) dead_children: usize,
+    pub(super) partial: PartialCommitLog,
     pub(super) child_scratch: Vec<u32>,
     pub(super) commit_dirty_slots: Vec<u32>,
     pub(super) oof_only_slots: Vec<u32>,
@@ -159,6 +164,8 @@ impl LayoutStore {
             reclaim_floor: None,
             prev_children: Vec::with_capacity(capacity),
             curr_children: Vec::with_capacity(capacity),
+            dead_children: 0,
+            partial: PartialCommitLog::default(),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
             commit_dirty_slots: Vec::new(),
             oof_only_slots: Vec::new(),
@@ -206,6 +213,8 @@ impl LayoutStore {
         self.reclaim_floor = None;
         self.prev_children.clear();
         self.curr_children.clear();
+        self.dead_children = 0;
+        self.partial.clear();
         self.child_scratch.clear();
         self.commit_dirty_slots.clear();
         self.oof_only_slots.clear();
@@ -341,7 +350,9 @@ impl LayoutStore {
             self.uniform_grids.remove(&(slot_id as u64));
         }
         let m = self.meta[idx];
-        let arena = if self.node_idx[idx] == UNMOUNTED {
+        let arena = if self.phase != CommitPhase::PartialFlattening
+            && self.node_idx[idx] == UNMOUNTED
+        {
             self.prev_children.as_slice()
         } else {
             self.curr_children.as_slice()
@@ -606,6 +617,62 @@ pub(super) fn attach_children(parents: &mut [u32], parent: u32, kids: &[u32]) {
         if let Some(p) = parents.get_mut(c as usize)
             && *p != parent
         {
+            *p = parent;
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn detach_children_logged(
+    parents: &mut [u32],
+    arena: &[u32],
+    parent: u32,
+    start: usize,
+    len: usize,
+    saved_meta_len: usize,
+    born_commit: &[u32],
+    commit_gen: u32,
+    undo: &mut Vec<(u32, u32)>,
+) {
+    if len == 0 {
+        return;
+    }
+    if let Some(end) = start.checked_add(len)
+        && let Some(kids) = arena.get(start..end)
+    {
+        for &c in kids {
+            let ci = c as usize;
+            if let Some(p) = parents.get_mut(ci)
+                && *p == parent
+            {
+                if ci < saved_meta_len && born_commit[ci] != commit_gen {
+                    undo.push((c, *p));
+                }
+                *p = UNMOUNTED;
+            }
+        }
+    }
+}
+
+#[inline]
+pub(super) fn attach_children_logged(
+    parents: &mut [u32],
+    parent: u32,
+    kids: &[u32],
+    saved_meta_len: usize,
+    born_commit: &[u32],
+    commit_gen: u32,
+    undo: &mut Vec<(u32, u32)>,
+) {
+    for &c in kids {
+        let ci = c as usize;
+        if let Some(p) = parents.get_mut(ci)
+            && *p != parent
+        {
+            if ci < saved_meta_len && born_commit[ci] != commit_gen {
+                undo.push((c, *p));
+            }
             *p = parent;
         }
     }

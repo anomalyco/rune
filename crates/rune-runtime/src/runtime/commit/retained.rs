@@ -10,6 +10,9 @@ use super::*;
 mod bounds;
 #[doc(hidden)] pub mod eligibility;
 #[doc(hidden)] pub mod expand;
+mod inplace;
+#[doc(hidden)] pub use inplace::{InPlaceApplyInfo, InPlaceRetainedPatch, restore_in_place_patch};
+use inplace::InPlaceAttempt;
 #[doc(hidden)] pub mod plan;
 #[doc(hidden)] pub mod solve;
 #[doc(hidden)] pub mod virtuals;
@@ -74,11 +77,13 @@ impl Measurement<'_> {
         text: &mut TextSystem,
         tx: &Tx,
         prev_above_fit: &[(usize, CompactStyle)],
+        ingress_order: Vec<u64>,
+        allow_in_place: bool,
     ) -> SpliceOutcome {
         if !retained_region_active() {
             return SpliceOutcome::Fallback;
         }
-        self.splice_retained_cold(text, tx, prev_above_fit)
+        self.splice_retained_cold(text, tx, prev_above_fit, ingress_order, allow_in_place)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -121,8 +126,9 @@ impl Measurement<'_> {
         text: &mut TextSystem,
         tx: &Tx,
         prev_above_fit: &[(usize, CompactStyle)],
+        ingress_order: Vec<u64>,
+        allow_in_place: bool,
     ) -> SpliceOutcome {
-        let ingress_order = self.retained.drain_live_order();
         if ingress_order.is_empty() {
             return SpliceOutcome::Fallback;
         }
@@ -401,6 +407,42 @@ impl Measurement<'_> {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
 
+        let scale = self.env.scale;
+        let prev_text_epoch = text.text_epoch();
+        text.sync_external_fonts();
+        let text_epoch = text.text_epoch();
+        let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+        let mut can_subtree = taffy.supports_subtree_layout()
+            && !self.content_sizing.fits_any()
+            && text_epoch == prev_text_epoch
+            && plans
+                .iter()
+                .all(|p| is_independent_subtree_container(&taffy, self.nodes, p.old_idx));
+        let in_place_ready = if allow_in_place
+            && can_subtree
+            && plans.len() == 1
+            && !any_dirty_virtual
+            && !has_global_fit
+        {
+            match self.try_splice_retained_inplace(text, &mut taffy, &mut plans, text_epoch, scale) {
+                InPlaceAttempt::Skip => None,
+                InPlaceAttempt::Ready(ready) => Some(ready),
+                InPlaceAttempt::Fallback(reason) => {
+                    *self.layout = taffy;
+                    if let Some(cp) = self.splice_undo.take() {
+                        cp.rollback_measurement(&mut self);
+                    }
+                    self.retained.note_fallback(reason);
+                    return SpliceOutcome::Fallback;
+                }
+            }
+        } else {
+            None
+        };
+        let (layout, nodes, pending, reused, above_fit_styles, carried_non_reused, in_place_retained) =
+            if let Some(ready) = in_place_ready {
+                (taffy, Vec::new(), ready.pending, ready.reused, Vec::new(), false, Some(ready.patch))
+            } else {
         let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
         on_spine.resize(old_len, false);
@@ -415,18 +457,6 @@ impl Measurement<'_> {
                 cur = self.nodes[p].parent();
             }
         }
-
-        let scale = self.env.scale;
-        let prev_text_epoch = text.text_epoch();
-        text.sync_external_fonts();
-        let text_epoch = text.text_epoch();
-        let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
-        let mut can_subtree = taffy.supports_subtree_layout()
-            && !self.content_sizing.fits_any()
-            && text_epoch == prev_text_epoch
-            && plans
-                .iter()
-                .all(|p| is_independent_subtree_container(&taffy, self.nodes, p.old_idx));
         let mut scan = UntouchedScan::new(text_epoch, scale.to_bits());
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
@@ -824,6 +854,8 @@ impl Measurement<'_> {
         {
             return self.rollback_splice(layout, nodes, &plans, pending, reused, can_subtree, reason);
         }
+        (layout, nodes, pending, reused, above_fit_styles, carried_non_reused, None)
+            };
 
         if let Some(read) = &mut self.a11y_view
             && (read.is_some() || extra_a11y_read)
@@ -880,6 +912,7 @@ impl Measurement<'_> {
             retained_region_reads,
             eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: self.splice_undo.take().map(Box::new),
+            in_place_retained,
             #[cfg(debug_assertions)]
             retained_snapshots,
         })

@@ -48,6 +48,7 @@ pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[doc(hidden)] pub committed_text_epoch: u64,
     #[doc(hidden)] pub pending_scratch: Vec<PendingFlat>,
     #[doc(hidden)] pub reused_scratch: Vec<ReusedSpan>,
+    #[doc(hidden)] pub retained_scratch: Vec<Node>,
     #[doc(hidden)] pub skip_scratch: Vec<CleanApplySpan>,
     #[doc(hidden)] pub split_scratch: Vec<bool>,
     #[doc(hidden)] pub remount_spine: Vec<bool>,
@@ -64,6 +65,10 @@ pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[doc(hidden)] pub last_reused_spans: usize,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub remount_last_interior_visited: usize,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub in_place_retained_splices: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub last_skip_spans_len: usize,
 }
 
 impl Default for MemoReuseCache {
@@ -79,6 +84,7 @@ impl Default for MemoReuseCache {
             committed_text_epoch: 0,
             pending_scratch: Vec::new(),
             reused_scratch: Vec::new(),
+            retained_scratch: Vec::new(),
             skip_scratch: Vec::new(),
             split_scratch: Vec::new(),
             remount_spine: Vec::new(),
@@ -94,6 +100,10 @@ impl Default for MemoReuseCache {
             last_reused_spans: 0,
             #[cfg(any(test, feature = "test-helpers"))]
             remount_last_interior_visited: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            in_place_retained_splices: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            last_skip_spans_len: 0,
         }
     }
 }
@@ -110,6 +120,7 @@ impl MemoReuseCache {
         self.park_scratch = parked::snapshot::ParkStageScratch::default();
         self.pending_scratch = Vec::new();
         self.reused_scratch = Vec::new();
+        self.retained_scratch = Vec::new();
         self.skip_scratch = Vec::new();
         self.split_scratch = Vec::new();
         self.remount_spine = Vec::new();
@@ -143,6 +154,7 @@ impl MemoReuseCache {
             .saturating_add(map_cap_bytes(&self.flattened_siblings))
             .saturating_add(vec_cap_bytes(&self.pending_scratch))
             .saturating_add(vec_cap_bytes(&self.reused_scratch))
+            .saturating_add(vec_cap_bytes(&self.retained_scratch))
             .saturating_add(vec_cap_bytes(&self.skip_scratch))
             .saturating_add(vec_cap_bytes(&self.split_scratch))
             .saturating_add(vec_cap_bytes(&self.remount_spine))
@@ -268,6 +280,7 @@ impl MemoReuseCache {
         shrink_map(&mut self.flattened_siblings, 32);
         clear_vec(&mut self.pending_scratch, 32);
         clear_vec(&mut self.reused_scratch, 32);
+        clear_vec(&mut self.retained_scratch, 32);
         clear_vec(&mut self.skip_scratch, 32);
         clear_vec(&mut self.split_scratch, 64);
         clear_vec(&mut self.remount_spine, 64);

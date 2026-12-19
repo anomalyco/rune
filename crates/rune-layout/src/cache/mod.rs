@@ -11,6 +11,7 @@ use crate::types::{
 
 use key::{CacheKey, cache_mode, compute_cache_slot};
 pub use pool::CacheOverflowPool;
+pub(crate) use pool::CacheOverflow;
 pub(crate) use pool::ParkedColdFinal;
 use pool::{ColdFinalOutput, CompactMeasureEntry};
 

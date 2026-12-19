@@ -1,0 +1,450 @@
+//! Scoped partial-commit reconciliation and bit-exact abort rollback for [`LayoutStore`].
+//!
+//! Lets isolated subtree updates (such as `RetainedRegion` splices) mark only `|dirty|` slots
+//! `UNMOUNTED` without swapping/clearing `curr_children` or `curr_live_slots` or filling
+//! `node_idx` across the full `N`-slot tree. All mutations to pre-existing slots are recorded
+//! into an undo journal (zero heap allocation when unused) so [`LayoutStore::abort_partial_commit`]
+//! restores the store to its pre-commit state on fallback.
+
+use core::mem::size_of;
+
+use crate::cache::{CacheOverflow, CompactCache, NO_OVERFLOW};
+use crate::style::LayoutStyle;
+use crate::types::DetailedLayoutInfo;
+
+use super::slot::{BoxLayout, SlotId, SlotMeta};
+use super::tables::detailed_grid_info_bytes;
+use super::trim::shrink_vec;
+use super::uniform::UniformGridCache;
+use super::{CommitPhase, LayoutStore, UNMOUNTED};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PartialSlotUndo {
+    pub(super) slot: u32,
+    pub(super) node_idx: u32,
+    pub(super) meta: SlotMeta,
+    pub(super) leaf_hash: u64,
+    pub(super) born_commit: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PartialCacheUndo {
+    pub(super) slot: u32,
+    pub(super) cache: CompactCache,
+    pub(super) overflow: u32,
+    pub(super) overflow_entry: Option<Box<CacheOverflow>>,
+    pub(super) box_layout: BoxLayout,
+}
+
+/// Reusable undo journal and scope list for [`CommitPhase::PartialFlattening`].
+///
+/// Allocates zero heap bytes when never used (all `Vec`s start empty).
+#[derive(Debug, Clone, Default)]
+pub(super) struct PartialCommitLog {
+    pub(super) saved_commit_gen: u32,
+    pub(super) commit_gen_wrapped: bool,
+    pub(super) saved_prev_live: usize,
+    pub(super) saved_visited_existing: usize,
+    pub(super) saved_curr_children_len: usize,
+    pub(super) saved_curr_live_slots_len: usize,
+    pub(super) saved_mutated_slots_len: usize,
+    pub(super) saved_dead_children: usize,
+    pub(super) saved_meta_len: usize,
+    pub(super) saved_dense_len: usize,
+    pub(super) saved_committed_free_len: usize,
+    pub(super) saved_reclaim_floor: Option<u32>,
+    pub(super) saved_zero_key_slot: Option<u32>,
+    pub(super) saved_boxes_clean: bool,
+    pub(super) saved_box_written_len: usize,
+    pub(super) box_written_undo: Vec<(usize, u64)>,
+    pub(super) scope: Vec<u32>,
+    pub(super) slot_undo: Vec<PartialSlotUndo>,
+    pub(super) parent_undo: Vec<(u32, u32)>,
+    pub(super) style_undo: Vec<(u32, LayoutStyle)>,
+    pub(super) child_undo: Vec<(u32, u32)>,
+    pub(super) cache_undo: Vec<PartialCacheUndo>,
+    pub(super) grid_info_undo: Vec<(u64, DetailedLayoutInfo)>,
+    pub(super) uniform_grid_undo: Vec<(u64, UniformGridCache)>,
+    pub(super) deferred_overflow_releases: Vec<u32>,
+    pub(super) born_slots: Vec<u32>,
+    pub(super) reused_free_slots: Vec<u32>,
+}
+
+impl PartialCommitLog {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.saved_commit_gen = 0;
+        self.commit_gen_wrapped = false;
+        self.saved_prev_live = 0;
+        self.saved_visited_existing = 0;
+        self.saved_curr_children_len = 0;
+        self.saved_curr_live_slots_len = 0;
+        self.saved_mutated_slots_len = 0;
+        self.saved_dead_children = 0;
+        self.saved_meta_len = 0;
+        self.saved_dense_len = 0;
+        self.saved_committed_free_len = 0;
+        self.saved_reclaim_floor = None;
+        self.saved_zero_key_slot = None;
+        self.saved_boxes_clean = false;
+        self.saved_box_written_len = 0;
+        self.box_written_undo.clear();
+        self.scope.clear();
+        self.slot_undo.clear();
+        self.parent_undo.clear();
+        self.style_undo.clear();
+        self.child_undo.clear();
+        self.cache_undo.clear();
+        self.grid_info_undo.clear();
+        self.uniform_grid_undo.clear();
+        self.deferred_overflow_releases.clear();
+        self.born_slots.clear();
+        self.reused_free_slots.clear();
+    }
+
+    pub(super) fn trim(&mut self, idle_rest: bool) {
+        shrink_vec(&mut self.box_written_undo, idle_rest, 16);
+        shrink_vec(&mut self.scope, idle_rest, 64);
+        shrink_vec(&mut self.slot_undo, idle_rest, 64);
+        shrink_vec(&mut self.parent_undo, idle_rest, 64);
+        shrink_vec(&mut self.style_undo, idle_rest, 32);
+        shrink_vec(&mut self.child_undo, idle_rest, 32);
+        shrink_vec(&mut self.cache_undo, idle_rest, 32);
+        shrink_vec(&mut self.grid_info_undo, idle_rest, 8);
+        shrink_vec(&mut self.uniform_grid_undo, idle_rest, 8);
+        shrink_vec(&mut self.deferred_overflow_releases, idle_rest, 16);
+        shrink_vec(&mut self.born_slots, idle_rest, 32);
+        shrink_vec(&mut self.reused_free_slots, idle_rest, 16);
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.box_written_undo.capacity() * size_of::<(usize, u64)>()
+            + (self.scope.capacity()
+                + self.deferred_overflow_releases.capacity()
+                + self.born_slots.capacity()
+                + self.reused_free_slots.capacity())
+                * size_of::<u32>()
+            + self.slot_undo.capacity() * size_of::<PartialSlotUndo>()
+            + (self.parent_undo.capacity() + self.child_undo.capacity()) * size_of::<(u32, u32)>()
+            + self.style_undo.capacity() * size_of::<(u32, LayoutStyle)>()
+            + self.cache_undo.capacity() * size_of::<PartialCacheUndo>()
+            + self
+                .cache_undo
+                .iter()
+                .filter(|u| u.overflow_entry.is_some())
+                .count()
+                * size_of::<CacheOverflow>()
+            + self.grid_info_undo.capacity() * size_of::<(u64, DetailedLayoutInfo)>()
+            + self
+                .grid_info_undo
+                .iter()
+                .map(|(_, d)| match d {
+                    DetailedLayoutInfo::Grid(info) => detailed_grid_info_bytes(info),
+                    DetailedLayoutInfo::None => 0,
+                })
+                .sum::<usize>()
+            + self.uniform_grid_undo.capacity() * size_of::<(u64, UniformGridCache)>()
+            + self
+                .uniform_grid_undo
+                .iter()
+                .map(|(_, ug)| ug.heap_bytes())
+                .sum::<usize>()
+    }
+}
+
+impl LayoutStore {
+    #[inline]
+    pub(super) fn record_partial_slot_undo(&mut self, s: u32) {
+        let idx = s as usize;
+        self.partial.slot_undo.push(PartialSlotUndo {
+            slot: s,
+            node_idx: self.node_idx[idx],
+            meta: self.meta[idx],
+            leaf_hash: self.leaf_hashes[idx],
+            born_commit: self.born_commit[idx],
+        });
+    }
+
+    #[inline]
+    pub(super) fn partial_clear_cache(&mut self, idx: usize) {
+        let old_ov = self.cache_overflow[idx];
+        if self.caches[idx].is_empty() && old_ov == NO_OVERFLOW {
+            return;
+        }
+        self.partial.cache_undo.push(PartialCacheUndo {
+            slot: idx as u32,
+            cache: self.caches[idx],
+            overflow: old_ov,
+            overflow_entry: None,
+            box_layout: self.boxes[idx],
+        });
+        if old_ov != NO_OVERFLOW {
+            self.partial.deferred_overflow_releases.push(old_ov);
+            self.cache_overflow[idx] = NO_OVERFLOW;
+        }
+        self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+    }
+
+    #[inline]
+    pub(super) fn partial_clear_cache_final(&mut self, idx: usize) {
+        let old_ov = self.cache_overflow[idx];
+        let overflow_entry = (old_ov != NO_OVERFLOW)
+            .then(|| Box::new(self.cache_overflows.entries[old_ov as usize].clone()));
+        self.partial.cache_undo.push(PartialCacheUndo {
+            slot: idx as u32,
+            cache: self.caches[idx],
+            overflow: old_ov,
+            overflow_entry,
+            box_layout: self.boxes[idx],
+        });
+        self.caches[idx].clear_final(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        if old_ov != NO_OVERFLOW && self.cache_overflow[idx] == NO_OVERFLOW {
+            let popped = self.cache_overflows.free.pop();
+            debug_assert_eq!(popped, Some(old_ov));
+            self.partial.deferred_overflow_releases.push(old_ov);
+        }
+    }
+
+    #[inline]
+    pub(super) fn partial_save_cache_for_parked(&mut self, idx: usize) {
+        let old_ov = self.cache_overflow[idx];
+        self.partial.cache_undo.push(PartialCacheUndo {
+            slot: idx as u32,
+            cache: self.caches[idx],
+            overflow: old_ov,
+            overflow_entry: None,
+            box_layout: self.boxes[idx],
+        });
+        if old_ov != NO_OVERFLOW {
+            self.partial.deferred_overflow_releases.push(old_ov);
+            self.cache_overflow[idx] = NO_OVERFLOW;
+        }
+    }
+
+    /// Number of abandoned child-slot entries in `curr_children` left behind by partial commits
+    /// that changed a slot's child count or unmounted a parent slot.
+    #[inline]
+    pub fn dead_children(&self) -> usize {
+        self.dead_children
+    }
+
+    /// Whether `curr_children` has accumulated enough dead entries (`> len / 2`) that the caller
+    /// should run a single full [`Self::begin_commit`] (or [`Self::trim_in_place`]) to compact it.
+    #[inline]
+    pub fn needs_children_compact(&self) -> bool {
+        self.dead_children > self.curr_children.len() / 2
+    }
+
+    /// Updates `slot`'s `node_idx` without re-syncing its style or children, recording undo state
+    /// when called inside [`Self::begin_partial_commit`].
+    #[inline]
+    pub fn set_node_idx(&mut self, slot: SlotId, node_idx: u32) {
+        let idx = slot.0 as usize;
+        debug_assert!(idx < self.node_idx.len());
+        if self.phase == CommitPhase::PartialFlattening
+            && self.node_idx[idx] != node_idx
+            && idx < self.partial.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen
+        {
+            self.record_partial_slot_undo(slot.0);
+        }
+        self.node_idx[idx] = node_idx;
+    }
+
+    /// Starts a scoped partial commit covering `dirty_slots` without swapping or clearing the
+    /// child arenas, live-slot lists, or untouched `node_idx` entries.
+    ///
+    /// Every live slot in `dirty_slots` is temporarily marked `UNMOUNTED` and snapshotted for
+    /// rollback; callers must close the phase with either [`Self::finish_partial_commit`] or
+    /// [`Self::abort_partial_commit`]. Batch rekeying via [`Self::rekey_and_reuse_batch`] requires
+    /// a full [`Self::begin_commit`].
+    pub fn begin_partial_commit(&mut self, dirty_slots: impl IntoIterator<Item = SlotId>) {
+        debug_assert_eq!(self.phase, CommitPhase::BetweenCommits);
+        self.clear_commit_dirty_slots();
+        self.partial.clear();
+        self.partial.saved_commit_gen = self.commit_gen;
+        self.commit_gen = self.commit_gen.wrapping_add(1);
+        if self.commit_gen == 0 {
+            self.commit_gen = 1;
+            self.partial.commit_gen_wrapped = true;
+            self.born_commit.fill(0);
+        }
+        self.partial.saved_prev_live = self.prev_live;
+        self.partial.saved_visited_existing = self.visited_existing;
+        self.partial.saved_curr_children_len = self.curr_children.len();
+        self.partial.saved_curr_live_slots_len = self.curr_live_slots.len();
+        self.partial.saved_mutated_slots_len = self.mutated_slots.len();
+        self.partial.saved_dead_children = self.dead_children;
+        self.partial.saved_meta_len = self.meta.len();
+        self.partial.saved_dense_len = self.dense_by_key.len();
+        self.partial.saved_committed_free_len = self.committed_free_len;
+        self.partial.saved_reclaim_floor = self.reclaim_floor;
+        self.partial.saved_zero_key_slot = self.zero_key_slot;
+        self.partial.saved_boxes_clean = self.boxes_clean_since_apply;
+        self.partial.saved_box_written_len = self.box_written_slots.len();
+        self.child_scratch.clear();
+        self.phase = CommitPhase::PartialFlattening;
+        for slot in dirty_slots {
+            let s = slot.0;
+            let idx = s as usize;
+            if idx >= self.meta.len() || self.node_idx[idx] == UNMOUNTED {
+                continue;
+            }
+            self.partial.slot_undo.push(PartialSlotUndo {
+                slot: s,
+                node_idx: self.node_idx[idx],
+                meta: self.meta[idx],
+                leaf_hash: self.leaf_hashes[idx],
+                born_commit: self.born_commit[idx],
+            });
+            self.partial.scope.push(s);
+            self.node_idx[idx] = UNMOUNTED;
+        }
+    }
+
+    /// Commits a partial commit started by [`Self::begin_partial_commit`], freeing any scoped slot
+    /// that remained `UNMOUNTED` in `O(|dirty|)` and discarding the undo journal.
+    pub fn finish_partial_commit(&mut self) {
+        debug_assert_eq!(self.phase, CommitPhase::PartialFlattening);
+        self.clear_commit_dirty_slots();
+        for mut ov in self.partial.deferred_overflow_releases.drain(..) {
+            self.cache_overflows.release(&mut ov);
+        }
+        // Keep `phase == PartialFlattening` during teardown so `clear_slot` detaches from
+        // `curr_children` rather than `prev_children`.
+        for i in 0..self.partial.scope.len() {
+            let s = self.partial.scope[i];
+            let idx = s as usize;
+            if self.node_idx[idx] != UNMOUNTED {
+                continue;
+            }
+            let key = self.slot_keys[idx];
+            if key == 0 && self.zero_key_slot != Some(s) {
+                continue;
+            }
+            self.dead_children = self
+                .dead_children
+                .saturating_add(self.meta[idx].child_len() as usize);
+            self.key_remove(key);
+            self.clear_slot(s);
+            self.slot_keys[idx] = 0;
+            if key == 0 {
+                self.zero_key_slot = None;
+            }
+            self.free.push(s);
+        }
+        self.partial.clear();
+        self.child_scratch.clear();
+        self.phase = CommitPhase::BetweenCommits;
+    }
+
+    /// Rolls back a partial commit started by [`Self::begin_partial_commit`], reclaiming any
+    /// newly allocated slots and restoring `node_idx`, `meta`, `curr_children`, `curr_live_slots`,
+    /// `live_count`, `free`, `parents`, `styles`, `boxes`, and `caches` (including overflow
+    /// entries) to their pre-commit state.
+    pub fn abort_partial_commit(&mut self) {
+        debug_assert_eq!(self.phase, CommitPhase::PartialFlattening);
+        let mut born = core::mem::take(&mut self.partial.born_slots);
+        for s in born.drain(..).rev() {
+            let idx = s as usize;
+            let key = self.slot_keys[idx];
+            if key != 0 || self.zero_key_slot == Some(s) {
+                self.key_remove(key);
+                if key == 0 {
+                    self.zero_key_slot = None;
+                }
+            }
+            self.slot_keys[idx] = 0;
+            self.clear_slot(s);
+            self.node_idx[idx] = UNMOUNTED;
+        }
+        self.partial.born_slots = born;
+
+        let saved_meta_len = self.partial.saved_meta_len;
+        if self.meta.len() > saved_meta_len {
+            self.meta.truncate(saved_meta_len);
+            self.styles.truncate(saved_meta_len);
+            self.caches.truncate(saved_meta_len);
+            self.boxes.truncate(saved_meta_len);
+            self.leaf_hashes.truncate(saved_meta_len);
+            self.cache_overflow.truncate(saved_meta_len);
+            self.born_commit.truncate(saved_meta_len);
+            self.node_idx.truncate(saved_meta_len);
+            self.slot_keys.truncate(saved_meta_len);
+            self.parents.truncate(saved_meta_len);
+        }
+        for s in self.partial.reused_free_slots.drain(..).rev() {
+            self.free.push(s);
+        }
+        self.committed_free_len = self.partial.saved_committed_free_len;
+        self.reclaim_floor = self.partial.saved_reclaim_floor;
+
+        self.curr_children
+            .truncate(self.partial.saved_curr_children_len);
+        for (pos, val) in self.partial.child_undo.drain(..).rev() {
+            self.curr_children[pos as usize] = val;
+        }
+        for u in self.partial.cache_undo.drain(..).rev() {
+            let idx = u.slot as usize;
+            if self.cache_overflow[idx] != NO_OVERFLOW && self.cache_overflow[idx] != u.overflow {
+                self.cache_overflows.release(&mut self.cache_overflow[idx]);
+            }
+            self.caches[idx] = u.cache;
+            self.cache_overflow[idx] = u.overflow;
+            self.boxes[idx] = u.box_layout;
+            if let Some(entry) = u.overflow_entry {
+                self.cache_overflows.entries[u.overflow as usize] = *entry;
+            }
+        }
+        for (s, style) in self.partial.style_undo.drain(..).rev() {
+            self.styles[s as usize] = style;
+        }
+        for (key, info) in self.partial.grid_info_undo.drain(..).rev() {
+            self.grid_infos.insert(key, info);
+        }
+        for (key, ug) in self.partial.uniform_grid_undo.drain(..).rev() {
+            self.uniform_grids.insert(key, ug);
+        }
+        for u in self.partial.slot_undo.drain(..).rev() {
+            let idx = u.slot as usize;
+            self.node_idx[idx] = u.node_idx;
+            self.meta[idx] = u.meta;
+            self.leaf_hashes[idx] = u.leaf_hash;
+            self.born_commit[idx] = u.born_commit;
+        }
+        for (child, prev_parent) in self.partial.parent_undo.drain(..).rev() {
+            self.parents[child as usize] = prev_parent;
+        }
+        self.zero_key_slot = self.partial.saved_zero_key_slot;
+        if self.dense_by_key.len() > self.partial.saved_dense_len {
+            debug_assert!(
+                self.dense_by_key[self.partial.saved_dense_len..]
+                    .iter()
+                    .all(|&s| s == UNMOUNTED)
+            );
+            self.dense_by_key.truncate(self.partial.saved_dense_len);
+        }
+        self.curr_live_slots
+            .truncate(self.partial.saved_curr_live_slots_len);
+        self.mutated_slots
+            .truncate(self.partial.saved_mutated_slots_len);
+        self.dead_children = self.partial.saved_dead_children;
+        self.prev_live = self.partial.saved_prev_live;
+        self.visited_existing = self.partial.saved_visited_existing;
+        if !self.partial.commit_gen_wrapped {
+            self.commit_gen = self.partial.saved_commit_gen;
+        }
+        self.box_written_slots
+            .truncate(self.partial.saved_box_written_len);
+        for (word, prev_bits) in self.partial.box_written_undo.drain(..).rev() {
+            self.box_written_slots[word] = prev_bits;
+        }
+        self.boxes_clean_since_apply = self.partial.saved_boxes_clean;
+        self.clear_commit_dirty_slots();
+        self.child_scratch.clear();
+        self.partial.clear();
+        self.phase = CommitPhase::BetweenCommits;
+        self.debug_assert_soa_len();
+    }
+}
