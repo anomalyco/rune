@@ -10,7 +10,7 @@
 use rune_motion::NodeId;
 
 use self::scroll::{DirectPanState, FastSnap};
-use super::{Glides, round};
+use super::{Glides, quantize_px, round};
 
 /// Seconds a settled rigid translation takes to ease onto the integer device pixel grid.
 #[doc(hidden)] pub const RIGID_SETTLE: f64 = 0.08;
@@ -406,7 +406,7 @@ impl Glides {
                     RigidPhase::Settling { from_corr, since } => {
                         let x = ((t - since) / RIGID_SETTLE).clamp(0.0, 1.0) as f32;
                         let smooth = x * x * (3.0 - 2.0 * x);
-                        let c = from_corr + (rc - from_corr) * smooth;
+                        let c = quantize_px(from_corr + (rc - from_corr) * smooth);
                         if x >= 1.0 || (rc - c).abs() < RIGID_EPS {
                             tr.phase[a] = RigidPhase::Rest;
                             tr.corr[a] = rc;

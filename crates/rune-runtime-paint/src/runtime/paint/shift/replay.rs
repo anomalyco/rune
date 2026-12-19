@@ -196,8 +196,7 @@ fn shifted_child_inh_keys(
     } else {
         0
     };
-    let rigid_glide_changed =
-        plan.mode == ShiftMode::Offscreen && plan.growth_bottom_base_xor != expected_gb_xor;
+    let rigid_glide_changed = plan.growth_bottom_base_xor != expected_gb_xor;
     let (new_rigid_gliding, new_rigid_corr) = if rigid_glide_changed {
         root_parent.map_or(([false; 2], [0.0; 2]), |pr| {
             let pc = rt.paint.inh_cold_of(&rt.paint.inh_scratch[pr]);

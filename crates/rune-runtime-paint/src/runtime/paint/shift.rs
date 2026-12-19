@@ -150,7 +150,7 @@ impl Default for ShiftRec {
     #[doc(hidden)] pub snap_shift_int_delta: i64,
     #[doc(hidden)] pub outer_growth_bottom: Option<f32>,
     #[doc(hidden)] pub growth_bottom_changed: bool,
-    /// XOR delta for `inh_base` (`growth_bottom`, plus `rigid_glide_mask` for `ShiftMode::Offscreen`).
+    /// XOR delta for `inh_base` (`growth_bottom`, plus `rigid_glide_mask` on allowed rigid transitions).
     #[doc(hidden)] pub growth_bottom_base_xor: u64,
 }
 
@@ -228,7 +228,7 @@ impl Default for ShiftRec {
         None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT),
     };
     let is_offscreen = (sr.flags & ANY_SEEN) == 0;
-    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor) = if is_offscreen {
+    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor) = if is_offscreen || (sr.flags & HAS_OUTLINE_GLYPH) != 0 {
         contain::match_offscreen_shift_base(
             sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom,
             (old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr),
@@ -277,7 +277,11 @@ impl Default for ShiftRec {
     let old_cold = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
     if rigid_glide_changed {
         let cur_parent_cold = cur_parent.map_or(&InhCold::DEFAULT, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]));
-        if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold) {
+        if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold)
+            || (!is_offscreen
+                && (!k.prev_dot_cycles.is_empty()
+                    || !rigid_corr_transition_safe(pcold, old_cold, old_entering_cold)))
+        {
             return None;
         }
     }
@@ -450,9 +454,19 @@ impl Default for ShiftRec {
     }
     if !is_offscreen {
         let is_int_shift = shift_x == shift_x.trunc() && shift_y == shift_y.trunc();
-        let corr_on_grid = rigid_corr_shift_safe(pcold, old_cold, old_entering_cold);
-        if !is_int_shift
-            && (!corr_on_grid || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0)
+        let corr_on_grid = if rigid_glide_changed {
+            new_rx.abs() < 131_072.0
+                && new_ry.abs() < 131_072.0
+                && old_rx.abs() < 131_072.0
+                && old_ry.abs() < 131_072.0
+                && ((old_eff_x - old_eff_x.round()).abs() >= 1.0 / 256.0
+                    || (old_eff_y - old_eff_y.round()).abs() >= 1.0 / 256.0)
+        } else {
+            rigid_corr_shift_safe(pcold, old_cold, old_entering_cold)
+        };
+        if (rigid_glide_changed && (!corr_on_grid || (sr.flags & HAS_UNBOXED_SHAPE) != 0))
+            || (!is_int_shift
+                && (!corr_on_grid || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0))
         {
             return None;
         }
@@ -484,8 +498,18 @@ impl Default for ShiftRec {
     )?;
     if rigid_glide_changed && contain_plan.contain_x_shifted { return None; }
 
+    let (eff_ddx, eff_ddy, eff_dpx_x, eff_dpx_y) = if !is_offscreen && rigid_glide_changed {
+        (
+            if ddx != 0.0 { ddx } else { shift_x },
+            if ddy != 0.0 { ddy } else { shift_y },
+            if ddx != 0.0 { ddx_px } else { shift_x },
+            if ddy != 0.0 { ddy_px } else { shift_y },
+        )
+    } else {
+        (ddx, ddy, ddx_px, ddy_px)
+    };
     // Avoid crossing 0 on a moving axis so `f32::round` half-quantum sign flips cannot occur.
-    for (axis, d, dpx) in [(1usize, ddy, ddy_px), (0, ddx, ddx_px)] {
+    for (axis, d, dpx) in [(1usize, eff_ddy, eff_dpx_y), (0, eff_ddx, eff_dpx_x)] {
         if d != 0.0 && !((sr.cull[axis] > 0.0 && sr.cull[axis] + dpx > 0.0) || (sr.cull[axis + 2] < 0.0 && sr.cull[axis + 2] + dpx < 0.0)) {
             return None;
         }
@@ -536,7 +560,7 @@ impl Default for ShiftRec {
             (pinh_clip, vis_clip),
             (old_fade_origin, old_paint_fade_origin),
             (clip_changed, fade_origin_changed, clip_edges | fade_edges | vp_edges),
-            (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
+            (eff_ddx, eff_ddy, ddx_px, ddy_px, shift_x, shift_y),
         ) {
             false
         } else if vp_edges == 0 && contain::edge_clip_flat_rect_ok(
@@ -737,4 +761,32 @@ fn offscreen_still_hidden(
         && pcold.rigid_corr[1].is_finite()
         && pixel_snap::quantize_px(pcold.rigid_corr[0]) == pcold.rigid_corr[0]
         && pixel_snap::quantize_px(pcold.rigid_corr[1]) == pcold.rigid_corr[1]
+}
+
+#[inline(always)]
+fn rigid_corr_quantized_pair(c: [f32; 2]) -> bool {
+    c[0].is_finite()
+        && c[1].is_finite()
+        && c[0].abs() <= 1.0
+        && c[1].abs() <= 1.0
+        && pixel_snap::quantize_px(c[0]) == c[0]
+        && pixel_snap::quantize_px(c[1]) == c[1]
+}
+
+/// True when previous and current `rigid_corr` values are both finite, bounded (`<= 1.0 px`),
+/// sit on the exact `1/64` px grid, share the same `rigid_gliding` mask, and match the previous
+/// entering parent state so visible `HAS_OUTLINE_GLYPH` subtrees can shift bit-identically across
+/// quantized `RIGID_SETTLE` transitions.
+#[inline(always)]
+#[doc(hidden)] pub fn rigid_corr_transition_safe(
+    pcold: &InhCold,
+    old_cold: &InhCold,
+    old_entering_cold: &InhCold,
+) -> bool {
+    pcold.rigid_gliding == old_cold.rigid_gliding
+        && pcold.rigid_gliding == old_entering_cold.rigid_gliding
+        && f32_same(old_cold.rigid_corr[0], old_entering_cold.rigid_corr[0])
+        && f32_same(old_cold.rigid_corr[1], old_entering_cold.rigid_corr[1])
+        && rigid_corr_quantized_pair(pcold.rigid_corr)
+        && rigid_corr_quantized_pair(old_cold.rigid_corr)
 }

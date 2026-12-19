@@ -8,11 +8,16 @@ use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
 use crate::text::outline::Support;
+use crate::runtime::paint::pixel_snap::{Glides, RIGID_SETTLE, quantize_px};
 use crate::{
-    Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, WheelCurve, WheelEvent, col, el, text,
+    Color, Cx, El, Env, FontSmoothing, Icon, Runtime, TextStyle, WheelCurve, WheelEvent, col, el,
+    icon, row, text,
 };
 
-use super::{HAS_ATLAS_GLYPH, HAS_OUTLINE_GLYPH, InhCold, ShiftMode, rigid_corr_shift_safe};
+use super::{
+    HAS_ATLAS_GLYPH, HAS_OUTLINE_GLYPH, InhCold, ShiftMode, rigid_corr_shift_safe,
+    rigid_corr_transition_safe,
+};
 
 fn assert_instances_byte_identical<S: 'static>(
     copied: &Runtime<S>,
@@ -320,6 +325,428 @@ fn fallback_wheel_ease_snap_and_tail_transitions_keep_bit_exact_paint_keep_parit
         assert!(
             frac_tail_frames >= 1,
             "scale={scale}: expected smooth fractional settle tail frames, got {frac_tail_frames}"
+        );
+    }
+}
+
+static TEST_ICON: Icon = Icon {
+    name: "test-shift-quote",
+    view: 16.0,
+    body: r#"<path d="M3 4h4v5H3zm6 0h4v5H9z" stroke="currentColor" stroke-width="1.5" fill="none"/>"#,
+};
+
+struct ScopedScrollPixelSnap(Option<Option<bool>>);
+
+impl ScopedScrollPixelSnap {
+    fn set(val: Option<bool>) -> Self {
+        use rune_runtime_paint::runtime::paint::build::scroll_pose::rigid::TEST_SCROLL_PIXEL_SNAP;
+        let prev = TEST_SCROLL_PIXEL_SNAP.with(|c| c.replace(Some(val)));
+        Self(prev)
+    }
+}
+
+impl Drop for ScopedScrollPixelSnap {
+    fn drop(&mut self) {
+        use rune_runtime_paint::runtime::paint::build::scroll_pose::rigid::TEST_SCROLL_PIXEL_SNAP;
+        TEST_SCROLL_PIXEL_SNAP.with(|c| c.set(self.0));
+    }
+}
+
+#[test]
+fn rigid_corr_transition_safe_and_settling_quantize_to_sixty_fourth_px() {
+    let old = InhCold {
+        rigid_gliding: [false, true],
+        rigid_corr: [0.0, 0.0],
+        ..InhCold::DEFAULT
+    };
+    let next = InhCold {
+        rigid_gliding: [false, true],
+        rigid_corr: [0.0, 0.125],
+        ..InhCold::DEFAULT
+    };
+    assert!(rigid_corr_transition_safe(&next, &old, &old));
+
+    let neg_zero = InhCold {
+        rigid_gliding: [false, true],
+        rigid_corr: [-0.0, -0.25],
+        ..InhCold::DEFAULT
+    };
+    let pos_zero = InhCold {
+        rigid_gliding: [false, true],
+        rigid_corr: [0.0, -0.25],
+        ..InhCold::DEFAULT
+    };
+    assert!(rigid_corr_transition_safe(&next, &neg_zero, &pos_zero));
+
+    let unquantized = InhCold {
+        rigid_gliding: [false, true],
+        rigid_corr: [0.0, 0.137],
+        ..InhCold::DEFAULT
+    };
+    assert!(!rigid_corr_transition_safe(&unquantized, &old, &old));
+    assert!(!rigid_corr_transition_safe(&next, &unquantized, &unquantized));
+
+    let too_large = InhCold {
+        rigid_gliding: [false, true],
+        rigid_corr: [0.0, 1.25],
+        ..InhCold::DEFAULT
+    };
+    assert!(!rigid_corr_transition_safe(&too_large, &old, &old));
+    assert!(!rigid_corr_transition_safe(&next, &too_large, &too_large));
+
+    let mismatch_enter = InhCold {
+        rigid_gliding: [false, true],
+        rigid_corr: [0.0, 0.0625],
+        ..InhCold::DEFAULT
+    };
+    assert!(!rigid_corr_transition_safe(&next, &old, &mismatch_enter));
+
+    let not_gliding = InhCold {
+        rigid_gliding: [false, false],
+        rigid_corr: [0.0, 0.125],
+        ..InhCold::DEFAULT
+    };
+    assert!(!rigid_corr_transition_safe(&not_gliding, &old, &old));
+    assert!(!rigid_corr_transition_safe(&next, &not_gliding, &old));
+
+    let non_finite = InhCold {
+        rigid_gliding: [false, true],
+        rigid_corr: [f32::NAN, 0.0],
+        ..InhCold::DEFAULT
+    };
+    assert!(!rigid_corr_transition_safe(&non_finite, &old, &old));
+
+    // Smoothstep `Settling` output must lie strictly on the 1/64 px grid on every frame.
+    let id = rune_motion::NodeId(901);
+    let mut g = Glides::default();
+    g.begin_frame(0.0, [800.0, 600.0]);
+    let _ = g.rigid_glide(id, [0.0, 0.0], [false, false], [false, false], true);
+    g.begin_frame(1.0 / 120.0, [800.0, 600.0]);
+    let (c_move, gl_move) = g.rigid_glide(id, [0.0, -12.5], [false, true], [false, false], true);
+    assert_eq!(gl_move, [false, true]);
+    assert_eq!(c_move[1], 0.0);
+
+    let mut settle_steps = 0usize;
+    let mut distinct_transitions = 0usize;
+    let mut prev_c = 0.0_f32;
+    for k in 0..=20 {
+        let t = 2.0 / 120.0 + k as f64 / 120.0;
+        g.begin_frame(t, [800.0, 600.0]);
+        let (c, gl) = g.rigid_glide(id, [0.0, -12.5], [false, false], [false, false], true);
+        assert_eq!(
+            quantize_px(c[1]),
+            c[1],
+            "settle step {k} (t={t}): corr={} not on 1/64 px grid",
+            c[1]
+        );
+        if gl[1] {
+            settle_steps += 1;
+            if k > 0 && c[1] != prev_c {
+                distinct_transitions += 1;
+            }
+            assert!(c[1] >= prev_c && c[1] <= 0.5, "non-monotone settle corr {prev_c} -> {}", c[1]);
+            prev_c = c[1];
+        } else if t >= 2.0 / 120.0 + RIGID_SETTLE {
+            break;
+        }
+    }
+    assert!(settle_steps >= 6, "expected multiple settling frames, got {settle_steps}");
+    assert!(
+        distinct_transitions >= 4,
+        "expected distinct quantized settle transitions, got {distinct_transitions}"
+    );
+    assert!(!g.easing(), "settling must return to Rest after RIGID_SETTLE");
+}
+
+#[test]
+fn svg_icon_and_outline_row_reuses_fractional_shifts_and_quantized_settle_transitions() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(280.0, 220.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24).map(|i| {
+                if i == 3 {
+                    row()
+                        .key("icon-row")
+                        .size(260.0, 28.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .fill(Color { r: 0.2, g: 0.35, b: 0.55, a: 0.85 })
+                        .border(1.0, Color::WHITE.alpha(0.35))
+                        .child(icon(&TEST_ICON, 16.0).key("icon-leaf").color(Color::WHITE))
+                        .child(
+                            text("Icon + outline row")
+                                .font(TextStyle::new(13.0, 500.0))
+                                .color(Color::WHITE),
+                        )
+                } else if i == 4 {
+                    el().key("icon-only-row")
+                        .size(260.0, 28.0)
+                        .px(8.0)
+                        .fill(Color { r: 0.25, g: 0.4, b: 0.35, a: 0.8 })
+                        .child(icon(&TEST_ICON, 16.0).key("icon-only-leaf").color(Color::WHITE))
+                } else {
+                    el().key(format!("pad-{i}"))
+                        .size(260.0, 28.0)
+                        .fill(Color::WHITE.alpha(0.15))
+                }
+            }))
+    }
+
+    let vp = (280.0, 220.0);
+    for (scale, target_y) in [(1.25_f32, 10.0_f32), (1.5_f32, 7.0_f32)] {
+        let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
+        for r in &mut rts {
+            r.set_system_reduced_motion(false);
+            r.set_font_smoothing(FontSmoothing::WindfoilChromium);
+            r.text.atlas.outlines.set_support(Support::Drawn);
+            r.frame(0.0);
+        }
+        let [mut strict, mut copy, mut fresh] = rts;
+        strict.set_paint_keep_strict(true);
+        copy.set_paint_keep_copies(true);
+
+        assert!(
+            copy.instances
+                .iter()
+                .any(|q| q.params[1] == KIND_GLYPH && q.radii[3] == 0.0 && q.uv[2] == 0.0),
+            "scale={scale}: expected unfiltered monochrome SVG icon quad at rest"
+        );
+
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|_, tx| tx.scroll_to("scroll", 0.0, target_y));
+        }
+
+        let mut saw_filtered_icon = false;
+        let mut saw_outline_glyph = false;
+        let mut saw_corr_transitions = 0usize;
+        let mut prev_corr_y: Option<f32> = None;
+        #[cfg(debug_assertions)]
+        let mut icon_row_frac_hits = 0usize;
+        #[cfg(debug_assertions)]
+        let mut icon_only_frac_hits = 0usize;
+        #[cfg(debug_assertions)]
+        let mut settle_corr_hits = 0usize;
+        #[cfg(debug_assertions)]
+        let mut s_prev_corr_y: Option<f32> = None;
+
+        for step in 1..=240 {
+            strict.frame(1.0 / 120.0);
+            let moving = copy.frame(1.0 / 120.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 120.0);
+
+            let label = format!("icon+outline scale={scale} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
+            assert_instances_byte_identical(&copy, &fresh, &label);
+
+            if copy
+                .instances
+                .iter()
+                .any(|q| q.params[1] == KIND_GLYPH && q.radii[3] == 0.0 && q.uv[2] > 0.0)
+            {
+                saw_filtered_icon = true;
+            }
+            if copy
+                .instances
+                .iter()
+                .any(|q| q.params[1] == KIND_GLYPH && q.radii[3] == 1.0)
+            {
+                saw_outline_glyph = true;
+            }
+
+            let c_idx = copy.tree.nodes.iter().position(|n| n.named("icon-row")).unwrap();
+            let c_cold = copy.paint.inh_cold_of(&copy.paint.inh_scratch[c_idx]);
+            if c_cold.rigid_gliding[1] {
+                let cy = c_cold.rigid_corr[1];
+                assert_eq!(
+                    quantize_px(cy),
+                    cy,
+                    "{label}: rigid_corr[1]={cy} must sit on 1/64 px grid"
+                );
+                if prev_corr_y.is_some_and(|pc| pc != cy) {
+                    saw_corr_transitions += 1;
+                }
+                prev_corr_y = Some(cy);
+            } else {
+                prev_corr_y = None;
+            }
+
+            #[cfg(debug_assertions)]
+            {
+                let s_row = strict.tree.nodes.iter().position(|n| n.named("icon-row")).unwrap();
+                let s_icon = strict
+                    .tree
+                    .nodes
+                    .iter()
+                    .position(|n| n.named("icon-only-row"))
+                    .unwrap();
+                let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_row]);
+                if s_cold.rigid_gliding[1] {
+                    let cy = s_cold.rigid_corr[1];
+                    let k = strict.paint.keep.or_init();
+                    if let Some(plan) = k.verify_shift[s_row]
+                        && plan.mode == ShiftMode::Visible
+                    {
+                        if plan.shift_y.fract() != 0.0
+                            && (plan.flags & HAS_ATLAS_GLYPH) == 0
+                            && (plan.flags & HAS_OUTLINE_GLYPH) != 0
+                        {
+                            icon_row_frac_hits += 1;
+                        }
+                        if s_prev_corr_y.is_some_and(|pc| pc != cy)
+                            && (plan.flags & HAS_OUTLINE_GLYPH) != 0
+                        {
+                            settle_corr_hits += 1;
+                        }
+                    }
+                    if let Some(plan) = k.verify_shift[s_icon]
+                        && plan.mode == ShiftMode::Visible
+                        && plan.shift_y.fract() != 0.0
+                        && (plan.flags & HAS_ATLAS_GLYPH) == 0
+                        && (plan.flags & HAS_OUTLINE_GLYPH) != 0
+                    {
+                        icon_only_frac_hits += 1;
+                    }
+                    s_prev_corr_y = Some(cy);
+                } else {
+                    s_prev_corr_y = None;
+                }
+            }
+
+            if !moving {
+                break;
+            }
+        }
+
+        assert!(saw_filtered_icon, "scale={scale}: expected filtered SVG icon quad while gliding");
+        assert!(saw_outline_glyph, "scale={scale}: expected Windfoil outline glyphs while gliding");
+        assert!(
+            saw_corr_transitions >= 2,
+            "scale={scale}: expected >= 2 quantized rigid_corr settle transitions, got {saw_corr_transitions}"
+        );
+        assert!(
+            copy.instances
+                .iter()
+                .any(|q| q.params[1] == KIND_GLYPH && q.radii[3] == 0.0 && q.uv[2] == 0.0),
+            "scale={scale}: expected SVG icon quad to return to unfiltered state after settling"
+        );
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                icon_row_frac_hits >= 3,
+                "scale={scale}: expected >= 3 fractional shifted-reuse hits on icon+outline row, got {icon_row_frac_hits}"
+            );
+            assert!(
+                icon_only_frac_hits >= 3,
+                "scale={scale}: expected >= 3 fractional shifted-reuse hits on icon-only row, got {icon_only_frac_hits}"
+            );
+            assert!(
+                settle_corr_hits >= 2,
+                "scale={scale}: expected >= 2 shifted-reuse hits across quantized rigid_corr transitions, got {settle_corr_hits}"
+            );
+        }
+    }
+}
+
+#[test]
+fn atlas_rasterized_text_still_misses_fractional_shifts_at_125x_and_150x() {
+    let _snap_guard = ScopedScrollPixelSnap::set(Some(false));
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(280.0, 220.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24).map(|i| {
+                if i == 3 {
+                    el().key("atlas-row")
+                        .size(260.0, 28.0)
+                        .fill(Color { r: 0.3, g: 0.3, b: 0.5, a: 0.85 })
+                        .child(
+                            text("Atlas rasterized text")
+                                .font(TextStyle::new(13.0, 500.0))
+                                .color(Color::WHITE),
+                        )
+                } else {
+                    el().key(format!("pad-{i}"))
+                        .size(260.0, 28.0)
+                        .fill(Color::WHITE.alpha(0.15))
+                }
+            }))
+    }
+
+    let vp = (280.0, 220.0);
+    for (scale, target_y) in [(1.25_f32, 10.0_f32), (1.5_f32, 7.0_f32)] {
+        let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
+        for r in &mut rts {
+            r.set_system_reduced_motion(false);
+            r.set_font_smoothing(FontSmoothing::WindfoilChromium);
+            r.text.atlas.outlines.set_support(Support::MasksOnly);
+            r.frame(0.0);
+        }
+        let [mut strict, mut copy, mut fresh] = rts;
+        strict.set_paint_keep_strict(true);
+        copy.set_paint_keep_copies(true);
+
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|_, tx| tx.scroll_to("scroll", 0.0, target_y));
+        }
+
+        let mut frac_frames = 0usize;
+        let mut saw_atlas_flag = false;
+        #[cfg(debug_assertions)]
+        let mut atlas_row_frac_hits = 0usize;
+
+        for step in 1..=240 {
+            strict.frame(1.0 / 120.0);
+            let moving = copy.frame(1.0 / 120.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 120.0);
+
+            let label = format!("atlas text scale={scale} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
+            assert_instances_byte_identical(&copy, &fresh, &label);
+
+            let s_row = strict.tree.nodes.iter().position(|n| n.named("atlas-row")).unwrap();
+            let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_row]);
+            let k = strict.paint.keep.or_init();
+            if (k.shift[s_row].flags & HAS_ATLAS_GLYPH) != 0 {
+                saw_atlas_flag = true;
+            }
+            if s_cold.rigid_gliding[1]
+                && copy.instances.iter().any(|q| {
+                    q.params[1] == KIND_RECT
+                        && (q.fill[3] - 0.85).abs() < 0.02
+                        && q.rect[1].fract() != 0.0
+                })
+            {
+                frac_frames += 1;
+            }
+            #[cfg(debug_assertions)]
+            if let Some(plan) = k.verify_shift[s_row]
+                && plan.mode == ShiftMode::Visible
+                && plan.shift_y.fract() != 0.0
+            {
+                atlas_row_frac_hits += 1;
+            }
+
+            if !moving {
+                break;
+            }
+        }
+
+        assert!(saw_atlas_flag, "scale={scale}: expected atlas text row to carry HAS_ATLAS_GLYPH");
+        assert!(
+            frac_frames >= 3,
+            "scale={scale}: expected >= 3 fractional gliding frames with atlas text, got {frac_frames}"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            atlas_row_frac_hits, 0,
+            "scale={scale}: atlas-rasterized text must still miss fractional shifts"
         );
     }
 }

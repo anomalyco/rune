@@ -150,6 +150,33 @@ impl NotePainted {
     let start = rec.inst_start as usize;
     let capture_slot = rec.capture_slot();
     let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
+    let inh_i = rt.paint.inh_scratch[i];
+    let linear_gliding_icon = shift_vis
+        && info.visible
+        && capture_slot == 0
+        && rt.instances.len() > start
+        && (info.sc - 1.0).abs() < 1e-5
+        && inh_i.scale_motion == ScaleMotion::Still
+        && !inh_i.snap_off()
+        && !inh_i.in_cache()
+        && c.cover == [0.0; 2]
+        && (c.rigid_gliding[0] || c.rigid_gliding[1])
+        && c.rigid_corr[0].is_finite()
+        && c.rigid_corr[1].is_finite()
+        && pixel_snap::quantize_px(c.rigid_corr[0]) == c.rigid_corr[0]
+        && pixel_snap::quantize_px(c.rigid_corr[1]) == c.rigid_corr[1]
+        && (info.r[2] - info.r[0]).min(info.r[3] - info.r[1]) > 1e-4
+        && (info.rect_pt[2] - info.rect_pt[0]).min(info.rect_pt[3] - info.rect_pt[1]) * s > 1.0 / 64.0
+        && n.text().is_none()
+        && n.scroll.is_none()
+        && !n.scroll_axes.x()
+        && n.looping.is_none()
+        && !n.vis_flags.no_pixel_snap()
+        && n.vis.cold.get().is_none_or(|vc| !vc.hairline && vc.growth_card.is_none())
+        && rt.text.draws_outline_glides()
+        && n.vis.icon.as_ref().is_some_and(|(ic, _)| {
+            rt.text.icon_kind_source(ic) == crate::text::IconKind::Mono
+        });
     for q in &rt.instances[start..] {
         let kind = q.params[1];
         if kind == KIND_LAYER_END {
@@ -179,7 +206,24 @@ impl NotePainted {
                     inst_keep_ok = false;
                 }
             } else {
-                has_atlas_glyph = true;
+                // Resting static monochrome SVG icons (`paint_leaf_icon` -> `icon_on_grid`) add
+                // `eff_shift` linearly without baking sub-pixel phase into their atlas entry.
+                // Once `icon_inst` emits the 1-texel filtered apron (`uv[2] > 0.0`), record them
+                // under `HAS_OUTLINE_GLYPH` (leaving `has_outlines` false) so fractional
+                // `rigid_gliding` shifts reuse the subtree while whole-pixel transitions
+                // (`!next_subpx`) still repaint cleanly onto the unfiltered quad.
+                if linear_gliding_icon
+                    && q.params[0] == 0.0
+                    && q.uv[2] > 0.0
+                    && q.rect[2] == q.uv[2]
+                    && q.rect[3] == q.uv[3]
+                    && pixel_snap::quantize_px(q.rect[0]) == q.rect[0]
+                    && pixel_snap::quantize_px(q.rect[1]) == q.rect[1]
+                {
+                    has_outline_glyph = true;
+                } else {
+                    has_atlas_glyph = true;
+                }
                 let (page, texels) = (
                     q.params[2] as u16,
                     (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32,
