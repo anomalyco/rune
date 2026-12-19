@@ -86,11 +86,13 @@ pub use ot::{
     MAX_CONTEXT_CODEPOINTS, MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS,
     MAX_NESTING_DEPTH, MAX_SYLLABLE_LEN, ShapeBuffer, ShapeOptions, ShapePlan, Shaper,
     ShaperBuilder, ShaperData, ShaperInstance, USE_TABLE_BYTES, UnicodeBuffer, UseCategory,
-    Variation, aat, compose_syllable, compute_joining_masks, decompose_syllable, glyph_mask,
+    Variation, compose_syllable, compute_joining_masks, decompose_syllable, glyph_mask,
     guess_script_direction, hebrew_combining_class, indic_category, is_default_ignorable,
     is_hangul_syllable, joining_type, lookup_flag, thai_combining_class, tibetan_combining_class,
     use_category,
 };
+#[cfg(feature = "aat")]
+pub use ot::aat;
 pub use outline::{GlyphMetrics, OutlineSink, Rect, outline_glyph, outline_glyph_scaled};
 pub use sfnt::{
     FontRef, SFNT_OPENTYPE, SFNT_TRUE, SFNT_TRUETYPE, TTCF_TAG, TableRecord, TableRecordIter,

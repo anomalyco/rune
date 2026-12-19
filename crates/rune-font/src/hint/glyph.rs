@@ -4,6 +4,10 @@ use crate::be::{
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, MAX_COMPOSITE_DEPTH};
 use crate::gvar::{Gvar, GvarInput, PHANTOM_POINTS, Point};
+#[cfg(all(
+    feature = "autohint",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use crate::hint::autohint;
 use crate::hint::math::{F26Dot6, Point26, PointI32, mul_16dot16, scale_funit};
 use crate::hint::state::{MAX_INSTRUCTIONS, Vm};
@@ -32,6 +36,10 @@ pub fn outline_glyph_hinted(
     scratch: &mut GlyphScratch,
     sink: &mut dyn OutlineSink,
 ) -> Result<GlyphMetrics, HintError> {
+    #[cfg(all(
+        feature = "autohint",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     if let Some(metrics) = instance.autohint_metrics() {
         return autohint::outline_glyph_autohinted(
             font,

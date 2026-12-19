@@ -470,3 +470,84 @@ fn key_taking_overlays_still_gate_caret_blink_on_window_focus() {
         assert_eq!(overlay.rt.wake_deadline(), None, "{keys:?}: blurred overlay schedules zero wakes");
     }
 }
+
+/// Overlay accessibility turns re-sample `system_screen_reader` only when shown and after the
+/// overlay's own accessibility adapter waker (or initial attach latch) fired, never while hidden
+/// or on idle turns.
+#[test]
+fn overlay_a11y_screen_reader_probes_only_when_shown_and_woken() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use super::super::OverlayCore;
+
+    fn reader_view(_: &(), cx: &mut Cx<()>) -> El {
+        let _ = cx.system_screen_reader();
+        el().size(20.0, 20.0)
+    }
+    fn plain_view(_: &(), _: &mut Cx<()>) -> El { el().size(20.0, 20.0) }
+
+    let app = AppSpec::new("sr-ov", (20.0, 20.0), || (), reader_view);
+    let (mut reader, _) = Overlay::new(OverlaySpec::new("sr-ov", app.size, reader_view), (), &app);
+    reader.rt.set_system_screen_reader(false);
+    reader.rt.frame(0.0);
+
+    let probes = AtomicUsize::new(0);
+    let os_sr = AtomicBool::new(true);
+    let probe = || {
+        probes.fetch_add(1, Ordering::Relaxed);
+        os_sr.load(Ordering::Relaxed)
+    };
+
+    // No adapter latch yet: never probes, hidden or shown.
+    assert!(!OverlayCore::refresh_screen_reader_if_woken(false, reader.core.a11y_woken.as_deref(), reader.rt.core_mut(), probe));
+    assert!(!OverlayCore::refresh_screen_reader_if_woken(true, reader.core.a11y_woken.as_deref(), reader.rt.core_mut(), probe));
+    assert_eq!(probes.load(Ordering::Relaxed), 0);
+
+    // Attach starts latched once, but hidden turns still skip probing until shown.
+    let base_wakes = Arc::new(AtomicUsize::new(0));
+    let bw = Arc::clone(&base_wakes);
+    let a11y_wake = reader.core.wrap_a11y_wake(Arc::new(move || { bw.fetch_add(1, Ordering::Relaxed); }));
+    assert!(!OverlayCore::refresh_screen_reader_if_woken(false, reader.core.a11y_woken.as_deref(), reader.rt.core_mut(), probe));
+    assert_eq!(probes.load(Ordering::Relaxed), 0);
+
+    // First shown turn after attach consumes the latch and wakes the reading overlay on flip.
+    assert!(OverlayCore::refresh_screen_reader_if_woken(true, reader.core.a11y_woken.as_deref(), reader.rt.core_mut(), probe));
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+    assert!(reader.rt.system_screen_reader());
+
+    // Subsequent idle turns while shown never probe until the adapter waker fires again.
+    os_sr.store(false, Ordering::Relaxed);
+    assert!(!OverlayCore::refresh_screen_reader_if_woken(true, reader.core.a11y_woken.as_deref(), reader.rt.core_mut(), probe));
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+    // Firing the wrapped waker forwards to the base waker and enables one probe.
+    a11y_wake();
+    assert_eq!(base_wakes.load(Ordering::Relaxed), 1);
+    assert!(OverlayCore::refresh_screen_reader_if_woken(true, reader.core.a11y_woken.as_deref(), reader.rt.core_mut(), probe));
+    assert_eq!(probes.load(Ordering::Relaxed), 2);
+    assert!(!reader.rt.system_screen_reader());
+
+    // Re-attaching isolates the new latch from a stale waker, and refresh_preferences_for_show clears it.
+    let new_wake = reader.core.wrap_a11y_wake(Arc::new(|| {}));
+    reader.core.refresh_preferences_for_show(reader.rt.core_mut());
+    a11y_wake();
+    assert!(!OverlayCore::refresh_screen_reader_if_woken(true, reader.core.a11y_woken.as_deref(), reader.rt.core_mut(), probe));
+    assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+    // A wake with no value change probes once and does not queue a redraw.
+    os_sr.store(reader.rt.system_screen_reader(), Ordering::Relaxed);
+    new_wake();
+    assert!(!OverlayCore::refresh_screen_reader_if_woken(true, reader.core.a11y_woken.as_deref(), reader.rt.core_mut(), probe));
+    assert_eq!(probes.load(Ordering::Relaxed), 3);
+
+    // Non-reading overlay updates cached state on wake without marking dirty or queueing a redraw.
+    let (mut plain, _) = Overlay::new(OverlaySpec::new("plain-ov", app.size, plain_view), (), &app);
+    plain.rt.set_system_screen_reader(false);
+    plain.rt.frame(0.0);
+    let _plain_wake = plain.core.wrap_a11y_wake(Arc::new(|| {}));
+    os_sr.store(true, Ordering::Relaxed);
+    assert!(!OverlayCore::refresh_screen_reader_if_woken(true, plain.core.a11y_woken.as_deref(), plain.rt.core_mut(), probe));
+    assert_eq!(probes.load(Ordering::Relaxed), 4);
+    assert!(plain.rt.system_screen_reader());
+    assert!(!plain.rt.core().stale());
+}

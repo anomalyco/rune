@@ -61,6 +61,11 @@ use crate::runtime::layout_read::{encode_user_key, scoped_key, size, window_key}
     record(|| Read::A11yActive(active));
 }
 
+/// Records a `Cx::system_screen_reader` read for the memo building, if any.
+#[doc(hidden)] pub fn read_system_screen_reader(cell: &Rc<Cell<bool>>, active: bool) {
+    record(|| Read::SystemScreenReader(Rc::clone(cell), active));
+}
+
 /// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
 /// building, if any.
 #[doc(hidden)] pub fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {

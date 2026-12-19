@@ -338,7 +338,27 @@ impl<'a> TextFlow<'a> {
     pub fn range_edge_bounds_with_cache(self, _a: usize, _b: usize, _pill_boxes: bool, _cache: Option<&mut Option<Box<RangeBoundsCache>>>) -> Option<RangeEdgeBounds> { None }
     pub fn range_boxes_with_lines(self, _a: usize, _b: usize, _pill_boxes: bool) -> Vec<(BoundingBox, f32, usize)> { Vec::new() }
     pub fn inline_range_boxes(self, _a: usize, _b: usize) -> Vec<BoundingBox> { Vec::new() }
-    pub fn extent(self) -> Option<(f32, f32)> { Some((0.0, self.height())) }
+    /// The horizontal span its lines cover across, from the leftmost line start to the rightmost
+    /// end, or `None` with no lines.
+    pub fn extent(self) -> Option<(f32, f32)> {
+        if let Self::Custom(c) = self {
+            return c.extent();
+        }
+        let (lo, hi) = self
+            .pieces()
+            .flat_map(|p| {
+                let x = p.x;
+                p.line_range().filter_map(move |li| p.layout.get(li)).map(move |l| {
+                    // `lite_api` stores each line's horizontal start in `offset` directly (and
+                    // mirrors it into `inline_min_coord`), matching `emit` and `deco::line_end`.
+                    (x + l.offset(), l.advance())
+                })
+            })
+            .fold((f32::MAX, f32::NEG_INFINITY), |(lo, hi), (start, advance)| {
+                (lo.min(start), hi.max(start + advance))
+            });
+        (lo <= hi).then_some((lo, hi))
+    }
     pub fn line_span(self, _start: usize, _end: usize, _line_px: f32) -> Option<(f32, f32)> { Some((0.0, self.height())) }
     #[doc(hidden)]
     pub fn block_lines(self, _line_px: f32) -> Vec<BlockLine> { Vec::new() }

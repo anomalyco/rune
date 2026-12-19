@@ -54,6 +54,20 @@ impl El {
         self.cold_mut().window_drag_cold = WindowDrag::DragOnly;
         self
     }
+    /// Like [`El::window_drag`], except Windows answers `HTCLIENT` instead of native `HTCAPTION`
+    /// so pointer drags wait for the system `SM_CXDRAG` / `SM_CYDRAG` threshold before moving the
+    /// window.
+    ///
+    /// Double-press zoom or minimise, secondary-click window menus, touch slop, hit targets inside
+    /// the region, and macOS, Linux, and web behaviour match [`El::window_drag`]. Use this on
+    /// dense toolbars or main titlebars where a slight miss near a button must not grab the window
+    /// immediately on Windows; keep [`El::window_drag`] when native `HTCAPTION` hit-testing is
+    /// wanted.
+    pub fn window_drag_thresholded(mut self) -> Self {
+        self.flags.set_window_drag(WindowDrag::Thresholded);
+        self.cold_mut().window_drag_cold = WindowDrag::Thresholded;
+        self
+    }
     /// A part of a `.window_drag()` or `.window_drag_only()` band that keeps its presses: a press,
     /// double press or secondary click on it, or on a bare child of it, neither moves, zooms nor
     /// opens the menu of the window. Controls (`on_press`, `on_drag`, focusable elements, text

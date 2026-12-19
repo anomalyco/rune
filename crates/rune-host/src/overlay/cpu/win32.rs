@@ -151,8 +151,11 @@ impl OverlayCore {
         let a11y = if crate::a11y::env_a11y_disabled() {
             None
         } else {
-            wake.and_then(|w| crate::a11y_host::Adapter::new(&window, w))
+            wake.and_then(|w| crate::a11y_host::Adapter::new(&window, self.wrap_a11y_wake(w)))
         };
+        if a11y.is_none() {
+            self.a11y_woken = None;
+        }
         let scale = crate::window::backing_scale(&window);
         let size = layered::bounded_layered_size(self.at.size, scale);
         let mut engine = CpuPaintEngine::new(RealLayeredSeam, cpu_overlay_threads());

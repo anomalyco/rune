@@ -1,0 +1,1 @@
+- Added `El::window_drag_thresholded()` so drag regions stay `HTCLIENT` on Windows and honor the deferred `SM_CXDRAG` / `SM_CYDRAG` drag threshold instead of immediate `HTCAPTION`, while preserving double-click zoom, secondary-click window menus, touch slop, interactive children, existing `El::window_drag()` behavior, and zero extra `El`/`Node` bytes (#9739).

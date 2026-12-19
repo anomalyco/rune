@@ -99,6 +99,7 @@ impl PrimaryPointer {
     pub current_url: Option<Rc<str>>,
     #[doc(hidden)] pub a11y_active: bool,
     pub a11y_read: std::cell::Cell<bool>,
+    #[doc(hidden)] pub system_screen_reader: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub system_screen_reader_read: std::cell::Cell<bool>,
     #[doc(hidden)] pub titlebar_inset: f32,
     pub chrome: crate::ChromeInsets,
     #[doc(hidden)] pub maximized: bool,
@@ -240,7 +241,7 @@ impl CxCore {
         self.defaults = other.defaults;
         self.note_window_read(other.window_size_read.get());
         for (dst, src) in [
-            (&self.a11y_read, &other.a11y_read),
+            (&self.a11y_read, &other.a11y_read), (&self.system_screen_reader_read, &other.system_screen_reader_read),
             (&self.caret_read, &other.caret_read),
             (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
@@ -403,8 +404,8 @@ impl<S> Cx<S> {
     pub fn absorb<T>(&mut self, other: Cx<T>) { self.core.absorb(other.core); }
 
     /// Whether accessibility is active (native adapter attached, or always `true` on `wasm32`,
-    /// matching `Tx::assistive_technology`). Check before building accessibility-only proxy
-    /// elements. Reads are tracked inside `memo`, and the view rebuilds when the state changes.
+    /// matching [`Tx::assistive_technology`](crate::Tx::assistive_technology)). Gate proxies on
+    /// this (tracked in `memo`, rebuilds on change); use [`Self::system_screen_reader`] for screen readers.
     #[inline(always)]
     pub fn a11y_active(&self) -> bool { self.core.a11y_active() }
 

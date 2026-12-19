@@ -5,7 +5,7 @@
 use super::CaretFollowCheck;
 use crate::runtime::{
     AppDriver, Commit, CommitWhy, NodeId, RuntimeCore, ScrollKeyAnchor, ScrollReveal, Tx, XMotion,
-    caret_index, element_path, requests, scroll_edge, scroll_touch, scrolled_delta_f64,
+    caret_index, element_path, scroll_edge, scroll_touch, scrolled_delta_f64,
     single_line_offset, sticky, text_height, text_width, text_x_flow,
 };
 
@@ -210,8 +210,7 @@ impl RuntimeCore {
             self.reveal_row(app, &ScrollReveal::into_view(None, snap.check.path.clone()), true, &[]);
             for vp in &snap.viewports {
                 if let Some(&v) = self.tree.node_index.get(&vp.id) {
-                    let vp_path = self.tree.nodes[v].path.clone();
-                    self.scroll.requests.step(requests::Event::CancelViewport { viewport: &vp_path });
+                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.nodes[v].path, Some(vp.id));
                 }
             }
             self.step_scroll(0.0);
@@ -253,8 +252,8 @@ impl RuntimeCore {
             {
                 continue;
             }
-            if self.scroll.requests.owns(&vp_path) {
-                self.scroll.requests.step(requests::Event::CancelViewport { viewport: &vp_path });
+            if self.scroll.requests.owns(&vp_path) || self.scroll.scoped_anchors_skipped {
+                self.scroll.cancel_viewport(&self.tree.built_ids, &vp_path, Some(vp.id));
             }
             if caret_dirty {
                 let Some(next) = self.caret_rect_f64(i) else { break };

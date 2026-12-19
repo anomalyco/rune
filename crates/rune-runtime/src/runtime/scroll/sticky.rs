@@ -191,9 +191,20 @@ impl requests::ScrollTables {
     /// Node `i`, or the header holding it, if it's drawn stuck to the top of viewport `s`.
     #[doc(hidden)] pub fn stuck_header(&self, nodes: &[Node], has_sticky: bool, i: usize, s: usize) -> Option<usize> {
         if !has_sticky || self.stuck.len() != nodes.len() { return None; }
+        self.stuck_header_shifted(nodes, i, s, s)
+    }
+
+    /// Like [`Self::stuck_header`] when `s`'s contiguous subtree starts at `old_s` in `self.stuck`.
+    #[doc(hidden)] pub fn stuck_header_shifted(&self, nodes: &[Node], i: usize, s: usize, old_s: usize) -> Option<usize> {
         std::iter::successors(Some(i), |&p| nodes[p].parent())
             .take_while(|&p| p != s)
-            .find(|&h| self.stuck[h][1] > 0.0 && self.sticky_y_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top))
+            .find(|&h| {
+                h.checked_sub(s)
+                    .and_then(|d| old_s.checked_add(d))
+                    .and_then(|oh| self.stuck.get(oh))
+                    .is_some_and(|st| st[1] > 0.0)
+                    && self.sticky_y_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top)
+            })
     }
 
     /// Node `i`'s vertical sticky constraint `(edge, inset, tail)`: a `Hold`'s, else its own.

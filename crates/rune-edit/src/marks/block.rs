@@ -39,6 +39,16 @@ impl TextEdit {
         (first..=last).any(|i| self.blocks.get(i).is_list())
     }
 
+    /// Whether at least one list item in the current selection sits above nesting level `0`.
+    #[doc(hidden)]
+    pub fn can_outdent_list(&self) -> bool {
+        if self.secure || self.is_single_line() || self.blocks.is_empty() {
+            return false;
+        }
+        let (first, last) = self.selected_line_range();
+        (first..=last).any(|i| self.blocks.get(i).list_level().is_some_and(|l| l > 0))
+    }
+
     fn commit_block_change(&mut self, first: usize, last: usize, block: Block, f: impl FnMut(Block) -> Block) {
         self.break_history_group();
         let before = self.snapshot();

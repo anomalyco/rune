@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "animated", "animated-icons", "app-drag", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
+default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -95,6 +95,18 @@ embedded-sans = ["text-full", "rune-text/embedded-sans"]
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular on browser `wasm32` without bundling Inter.
 embedded-mono = ["text-full", "rune-text/embedded-mono"]
+# Apple Advanced Typography (AAT) layout shaping (`morx`, `kerx`, `trak`, `feat`, `ankr`) in
+# `rune-font/aat`. Enabled by `default` only (not implied by `text-full` or `web-browser`); omit
+# under `default-features = false` so lean builds fall back to OpenType `GSUB`/`GPOS` and `kern`.
+aat = ["text-full", "rune-text/aat"]
+# Light vertical-only autohinting (`rune-font/autohint`) on native and WASI targets; automatically
+# compiled out on browser `wasm32-unknown-unknown`, where Rune's outline policy never selects it.
+# Enabled by `default` only (not implied by `text-full` or `web-browser`).
+autohint = ["text-full", "rune-text/autohint"]
+# TrueType v40 bytecode hinting interpreter (`rune-font/tt-hinting`). Enabled by `default` only
+# (not implied by `text-full` or `web-browser`); omit under `default-features = false` (for
+# example on lean HiDPI web builds) to emit scaled unhinted outlines instead.
+tt-hinting = ["text-full", "rune-text/tt-hinting"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
 # `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
 # `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with

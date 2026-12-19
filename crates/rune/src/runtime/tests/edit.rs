@@ -957,3 +957,42 @@ second line");
     assert!(srt.state.edit.focus > focus_before_edge, "edge autoscroll extends field selection");
     assert!(srt.state.moves.len() > moves_before_edge, "edge autoscroll fires on_input_selection");
 }
+
+#[test]
+fn shift_tab_outdents_nested_list_and_exits_focus_at_depth_zero() {
+    struct App { prev: TextEdit, ed: TextEdit, next: TextEdit }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col().size(300.0, 200.0)
+            .child(text_input(&s.prev, st).key("prev").size(280.0, 40.0).on_edit(|s: &mut App| &mut s.prev))
+            .child(text_input(&s.ed, st).key("ed").size(280.0, 100.0).on_edit(|s: &mut App| &mut s.ed))
+            .child(text_input(&s.next, st).key("next").size(280.0, 40.0).on_edit(|s: &mut App| &mut s.next))
+    }
+    let shift_tab = || KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } };
+    let mut ed = TextEdit::from_parts("one\ntwo", vec![], vec![Block::Bullet(1), Block::Bullet(0)]).rich();
+    ed.focused = true;
+    ed.set_selection(0, 3);
+    let mut rt = Runtime::new(App { prev: TextEdit::new("a"), ed, next: TextEdit::new("b") }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // At depth 1, Shift+Tab outdents to depth 0 and keeps focus in the editor.
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Bullet(0), Block::Bullet(0)]);
+    assert!(rt.state.ed.focused && !rt.state.prev.focused);
+    // At depth 0, Shift+Tab is not consumed and moves focus backwards to `prev`.
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Bullet(0), Block::Bullet(0)]);
+    assert!(rt.state.prev.focused && !rt.state.ed.focused && !rt.state.next.focused);
+    // Two Shift+Tabs in the same frame from depth 1 outdent once, then move focus out.
+    rt.key(k(Key::Tab));
+    rt.frame(0.0);
+    assert!(rt.state.ed.focused);
+    rt.update(|s, _| { s.ed.set_selection(0, 3); s.ed.set_block(Block::Numbered(1)); });
+    rt.frame(0.0);
+    rt.key(shift_tab());
+    rt.key(shift_tab());
+    rt.frame(0.0);
+    assert_eq!(rt.state.ed.blocks(), &[Block::Numbered(0), Block::Bullet(0)]);
+    assert!(rt.state.prev.focused && !rt.state.ed.focused);
+}

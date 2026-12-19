@@ -1,19 +1,26 @@
 mod common;
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+use common::{Cmd, Sink, base_tables, build_sfnt, pi16, pu16};
 use common::{
-    Cmd, Sink, base_tables, build_ext, build_layout, build_lookup, build_sfnt, classdef1, cov1,
-    cov2, gsub_multiple, gsub_single2, load_repo, pi16, pu16, pu32,
+    build_ext, build_layout, build_lookup, classdef1, cov1, cov2, gsub_multiple, gsub_single2,
+    load_repo, pu32,
 };
 use rune_font::audit::{
     AuditSubtable, ChainedSequenceContext, ClassDef, Coverage, DeviceOrVariationIndex, Gdef, Gpos,
     Gsub, KernSubtableKind, LookupFlag, MarkBasePos, PairPos, PositionSubtables, SequenceContext,
     SinglePos, SubstitutionSubtables, Subtables, ValueFormat, ValueRecord, parse_device_table,
 };
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use rune_font::hint::{AutoHintMetrics, autohint_points};
+#[cfg(all(feature = "tt-hinting", feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+use rune_font::SFNT_OPENTYPE;
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use rune_font::{
-    FontRef, GlyphClass, GlyphId, GlyphScratch, HintError, HintInstance, HintMode, HintProgram,
-    Kern, SFNT_OPENTYPE, SFNT_TRUETYPE, Tag, outline_glyph_hinted, outline_glyph_scaled, tags,
+    GlyphScratch, HintError, HintInstance, HintMode, HintProgram, SFNT_TRUETYPE,
+    outline_glyph_hinted, outline_glyph_scaled,
 };
+use rune_font::{FontRef, GlyphClass, GlyphId, Kern, Tag, tags};
 
 fn u16s(vals: &[u16]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_be_bytes()).collect()
@@ -27,6 +34,7 @@ fn with_tail(head: &[u16], parts: &[&[u8]]) -> Vec<u8> {
     o
 }
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn build_simple_glyf(contours: &[&[(i16, i16)]]) -> Vec<u8> {
     let (mut x0, mut y0, mut x1, mut y1) = (i16::MAX, i16::MAX, i16::MIN, i16::MIN);
     for &(x, y) in contours.iter().copied().flatten() {
@@ -56,6 +64,7 @@ fn build_simple_glyf(contours: &[&[(i16, i16)]]) -> Vec<u8> {
     g
 }
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn build_ttf(glyphs: &[Vec<u8>], cmap: &[(char, u16)], prog: Option<&[u8]>, os2: bool) -> Vec<u8> {
     let adv = vec![700u16; glyphs.len()];
     let mut tables = base_tables(glyphs.len() as u16, cmap, &adv);
@@ -102,6 +111,7 @@ fn build_ttf(glyphs: &[Vec<u8>], cmap: &[(char, u16)], prog: Option<&[u8]>, os2:
     build_sfnt(SFNT_TRUETYPE, tables)
 }
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn collect_xy(cmds: &[Cmd]) -> (Vec<f32>, Vec<f32>) {
     let (mut xs, mut ys) = (Vec::new(), Vec::new());
     for c in cmds {
@@ -124,6 +134,7 @@ fn collect_xy(cmds: &[Cmd]) -> (Vec<f32>, Vec<f32>) {
     (xs, ys)
 }
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn h_glyph(lo: i16, hi: i16) -> Vec<u8> {
     build_simple_glyf(&[&[
         (100, 0),
@@ -141,6 +152,7 @@ fn h_glyph(lo: i16, hi: i16) -> Vec<u8> {
     ]])
 }
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn latin_glyphs() -> Vec<Vec<u8>> {
     let o = build_simple_glyf(&[
         &[(100, -18), (100, 718), (600, 718), (600, -18)],
@@ -155,6 +167,7 @@ fn latin_glyphs() -> Vec<Vec<u8>> {
     ]
 }
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn unique_y(cmds: &[Cmd]) -> Vec<f32> {
     let (_, mut ys) = collect_xy(cmds);
     ys.sort_by(f32::total_cmp);
@@ -162,12 +175,14 @@ fn unique_y(cmds: &[Cmd]) -> Vec<f32> {
     ys
 }
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn assert_same_x(a: &[Cmd], b: &[Cmd]) {
     let xa: Vec<u32> = collect_xy(a).0.into_iter().map(f32::to_bits).collect();
     let xb: Vec<u32> = collect_xy(b).0.into_iter().map(f32::to_bits).collect();
     assert_eq!(xa, xb);
 }
 
+#[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn autohint_snaps_baseline_cap_stems_and_preserves_x() {
     let data = build_ttf(
@@ -282,6 +297,7 @@ fn autohint_snaps_baseline_cap_stems_and_preserves_x() {
     );
 }
 
+#[cfg(all(feature = "tt-hinting", feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn autohint_fallback_dispatches_and_hints_bundled_inter() {
     let glyphs = latin_glyphs();

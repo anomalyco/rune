@@ -14,9 +14,9 @@ use super::*;
 #[doc(hidden)] pub mod virtuals;
 #[doc(hidden)] pub use virtuals::VirtualSpliceCheckpoint;
 use eligibility::{
-    arr_close, el_splice_blocker, has_interior_scrollport, move_slice_preserving_inputs,
-    node_has_external_layout_dep, node_subtree_spliceable, path_eq_or_under, rect_close,
-    repair_child_keys,
+    arr_close, el_splice_blocker, extend_coalesceable_keyed_leaf_run, has_interior_scrollport,
+    move_slice_preserving_inputs, node_has_external_layout_dep, node_subtree_spliceable,
+    path_eq_or_under, rect_close, repair_child_keys,
 };
 use solve::{
     UntouchedScan, has_definite_size, is_independent_subtree_container, mark_plans_dirty_to_root,
@@ -209,6 +209,7 @@ impl Measurement<'_> {
                     plan.region_reads = crate::memo::RetainedRegionReads {
                         window_size: child_cx.window_size_read.get(),
                         window_focused: child_cx.window_focused_read.get(),
+                        system_screen_reader: child_cx.system_screen_reader_read.get(),
                         clock_generation: child_cx.clock_generation_read.get(),
                         keyboard_inset: child_cx.keyboard_inset_read.get(),
                         wall_wake: child_cx.wall_wake.get(),
@@ -546,11 +547,41 @@ impl Measurement<'_> {
                 {
                     sub_end += 1;
                 }
-                if self.nodes[old_idx].parent().is_some_and(|p| on_spine[p]) {
+                let old_parent = self.nodes[old_idx].parent();
+                let is_spine_sibling = old_parent.is_some_and(|p| on_spine[p]);
+                if is_spine_sibling {
                     if spine_siblings.len() < MAX_CHECKED_SIBLINGS {
                         spine_siblings.push((old_idx, nodes.len()));
                     } else {
                         too_many_siblings = true;
+                    }
+                }
+                if sub_end == old_idx + 1
+                    && sub_end < old_len
+                    && self.nodes[old_idx].in_flow()
+                    && let Some(old_p) = old_parent
+                {
+                    let limit = plans.get(plan_cursor).map_or(old_len, |p| p.old_idx.min(old_len));
+                    sub_end = extend_coalesceable_keyed_leaf_run(
+                        self.nodes,
+                        &nodes,
+                        &old_to_new,
+                        &on_spine,
+                        &taffy,
+                        old_idx,
+                        old_p,
+                        limit,
+                    );
+                    if is_spine_sibling && !too_many_siblings && sub_end > old_idx + 1 {
+                        let remaining = MAX_CHECKED_SIBLINGS - spine_siblings.len();
+                        let extra = sub_end - old_idx - 1;
+                        let new_base = nodes.len();
+                        for k in 1..=extra.min(remaining) {
+                            spine_siblings.push((old_idx + k, new_base + k));
+                        }
+                        if extra > remaining {
+                            too_many_siblings = true;
+                        }
                     }
                 }
                 let active_scan = if post_flatten_blocker.is_none()
@@ -741,6 +772,7 @@ impl Measurement<'_> {
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
             shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
+            system_screen_reader_read: None,
             clock_generation_read: None, keyboard_inset_read: None,
             view_wall_wake: None,
             app_drag_read: None,

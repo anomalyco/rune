@@ -223,6 +223,7 @@ fn control_words(
     let live_sig = node::live_sig(view, i, content_print, ctx.rels);
     let (node_print, text_sub_print) = node::print_with_sub(view, i, resolved_role, w, ctx.rels);
     let mut print = mix(node_print, content_print);
+    if text_sub_print != 0 && text::line_cache::text_uses_local_origin(view, i, w, false) { print = mix(print, 0x9e37_79b9_7f4a_7c15); }
     let parent_slot_idx = w.slot;
     let parent_slot = &out.slots[parent_slot_idx];
     let parent_role = parent_slot.role;
@@ -637,6 +638,7 @@ fn control_words(
         } else {
             None
         };
+        let text_walk = text::line_cache::localize_text_node(view, i, &s.walk, s.text_sub_print != 0, &mut built);
         if let Some(old_entry) = reused_old {
             // `text::text_nodes` only populates `text_selection` for editable inputs and terminal
             // grids; caret-browsing selection belongs exclusively to `node::build_node`, so a
@@ -668,7 +670,7 @@ fn control_words(
         } else {
             // Its text's lines and links come first, then its element children.
             let mut text_out = vec![(s.id, built)];
-            text::text_nodes(view, i, &s.walk, &mut text_out);
+            text::text_nodes(view, i, &text_walk, &mut text_out);
             let mut text_iter = text_out.into_iter();
             let (id, mut built) = text_iter.next().unwrap_or((s.id, AkNode::new(s.role)));
             let mut kids = built.children().to_vec();

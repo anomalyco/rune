@@ -349,6 +349,7 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
 /// `rt` into `renderer`, skipping any slice whose pending records already match.
 #[inline]
 #[doc(hidden)] pub fn sync_effect_slices(renderer: &mut Renderer, rt: &RuntimeCore) {
+    renderer.core.layers.frame_seq = renderer.core.layers.frame_seq.max(rt.frame.frame_seq);
     renderer.core.sync_effect_slices(
         rt.element_shaders(),
         rt.layer_masks(),

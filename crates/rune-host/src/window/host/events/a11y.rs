@@ -116,7 +116,11 @@ impl Host {
                 && covered
                 && self.app.rt().a11y_active()
                 && self.app.rt().needs_commit();
-            if !queued && !sr_covered_dirty { return; }
+            let sr_view_dirty = was_screen_reader != screen_reader
+                && self.life.shown()
+                && !covered
+                && self.app.rt().system_screen_reader_read();
+            if !queued && !sr_covered_dirty && !sr_view_dirty { return; }
             if covered {
                 self.covered_frame();
                 self.shell(event_loop);
@@ -184,7 +188,18 @@ impl Host {
             #[cfg(target_os = "linux")]
             self.a11y_after_frame();
             if self.app.rt().a11y_active() || a11y_owed || turn.a11y_wake {
-                self.app.rt_mut().set_system_screen_reader(crate::a11y_host::system_screen_reader_active());
+                let was_screen_reader = self.app.rt().host.system_screen_reader;
+                let screen_reader = crate::a11y_host::system_screen_reader_active();
+                self.app.rt_mut().set_system_screen_reader(screen_reader);
+                if was_screen_reader != screen_reader
+                    && self.app.rt().system_screen_reader_read()
+                    && self.life.shown()
+                    && !self.life.covered()
+                    && let Some(w) = self.win.as_mut()
+                    && !w.minimized()
+                {
+                    w.request_redraw();
+                }
             }
             let Some(adapter) = self.win.as_mut().and_then(|w| w.a11y.as_mut()) else { return };
             adapter.sync_core(self.app.rt_mut());

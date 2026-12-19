@@ -224,6 +224,27 @@ impl RuntimeCore {
         } else {
             crate::runtime::hooks::paint::clear_same_id_topo(&mut self.paint);
         }
+        let clean_prefix = if same_id_topo || kind == relayout::CommitKind::Retained {
+            let mut prefix = 0usize;
+            for span in &memo_reused {
+                if span.same_path && span.old_start == prefix && span.new_start == prefix {
+                    prefix += span.len;
+                } else if span.new_start > prefix {
+                    break;
+                }
+            }
+            prefix
+        } else {
+            0
+        };
+        self.tree.report_gates.note_commit(
+            self.commit.commit_gen,
+            self.tree.nodes_gen(),
+            same_id_topo,
+            kind == relayout::CommitKind::Rebuild,
+            kind == relayout::CommitKind::Retained,
+            clean_prefix,
+        );
         if !any_gone {
             self.tree.exit_slots.clear();
             old_nodes =

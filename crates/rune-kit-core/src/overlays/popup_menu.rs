@@ -53,6 +53,9 @@ fn map_entries<S: 'static>(
                 if let Some(shortcut) = item.key_equivalent_shortcut() {
                     row = row.shortcut(shortcut.menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" }));
                 }
+                if let Some(badge) = item.badge_text() {
+                    row = row.badge(badge);
+                }
                 let resolve = Rc::clone(on_resolve);
                 let clear_open = Rc::clone(open_path);
                 row = row.on_select_tx(move |s: &mut S, tx: &mut Tx| {
@@ -98,7 +101,7 @@ impl Menu {
     /// [`rune::App::on_popup_menu`], ready to mount into `layer` with [`.build(&kit, &mut layer)`](Self::build).
     ///
     /// Maps every [`rune::PopupEntry`] (items, separators, disabled and checked states,
-    /// shortcut hints, and arbitrarily nested submenus), anchors at `request.anchor_rect()`
+    /// shortcut hints, badges, and arbitrarily nested submenus), anchors at `request.anchor_rect()`
     /// (dropping below the element, or covering it when `request.positioned()` is set) or at
     /// `request.point()`, flips/clamps and scrolls inside small windows via `El::anchored_fit`,
     /// invokes `on_resolve(state, Some(id), tx)` on pick or `on_resolve(state, None, tx)` on

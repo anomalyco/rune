@@ -756,6 +756,9 @@ pub mod perf_warn {
     #[allow(unused_imports)]
     use std::sync::{Mutex, OnceLock};
     #[cfg(all(test, debug_assertions))]
+    #[path = "perf_warn/align_tests.rs"]
+    mod align_tests;
+    #[cfg(all(test, debug_assertions))]
     #[path = "perf_warn/commits_tests.rs"]
     mod commits_tests;
     #[cfg(all(test, debug_assertions))]

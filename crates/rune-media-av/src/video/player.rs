@@ -90,6 +90,39 @@ impl Player {
     pub fn stream(stream: impl Into<MediaStream>) -> Self {
         Self::new(MediaSource::Stream(stream.into()))
     }
+    /// On web (`wasm32`, with `web-video`), a live video player bound to a browser `MediaStream`
+    /// (for example from `navigator.mediaDevices.getUserMedia` or `RTCPeerConnection.ontrack`) via
+    /// `HTMLMediaElement.srcObject`.
+    ///
+    /// Typed as [`wasm_bindgen::JsValue`] (matching [`Player::js_element`]) so Rune's public API
+    /// does not pin callers to a specific `web-sys` version, while keeping [`MediaSource`]
+    /// unchanged. The stream must contain at least one live video track (`getVideoTracks()`
+    /// returning a track with `readyState == "live"`); passing `null`, `undefined`, a primitive, a
+    /// non-`MediaStream` value, or a `MediaStream` with zero live video tracks (such as an
+    /// audio-only, empty, or already-ended stream) yields a player in [`PlayerState::Failed`]
+    /// immediately (matching every other `Player` constructor) without waiting for the load
+    /// timeout.
+    ///
+    /// The player starts muted and paused (matching [`Player::new`]); call [`play`](Self::play) to
+    /// begin playback and [`set_muted`](Self::set_muted)`(false)` to hear remote audio. Live
+    /// streams have no finite length ([`duration`](Self::duration) returns `None`),
+    /// [`time`](Self::time) follows the underlying `<video>` element, and [`seek`](Self::seek),
+    /// [`seek_fast`](Self::seek_fast), [`step`](Self::step), and
+    /// [`set_looping`](Self::set_looping) are no-ops. Frames flow through the existing
+    /// `requestVideoFrameCallback` GPU upload path without CPU pixel readback.
+    ///
+    /// When the stream becomes inactive or all of its video tracks end, the player transitions to
+    /// [`PlayerState::Ended`] (non-restartable) and stops uploading frames. Transient
+    /// `MediaStreamTrack` `mute`/`unmute` events keep the player in [`PlayerState::Playing`]
+    /// holding the last frame so playback resumes automatically on `unmute`.
+    ///
+    /// The caller owns the `MediaStream` and its `MediaStreamTrack` lifetimes. Dropping the player
+    /// (and every element displaying it) detaches listeners and clears `video.srcObject = null`,
+    /// without calling `track.stop()` or `URL.revokeObjectURL`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn web_media_stream(stream: wasm_bindgen::JsValue) -> Self {
+        backend::create_media_stream(stream)
+    }
     /// A video-only player (no audio track opened or routed), permanently muted.
     ///
     /// Useful for silent previews, looping backgrounds, or video-only feeds where the backend
@@ -191,6 +224,9 @@ impl Player {
     }
     /// Jump to `seconds` (clamped to the clip). Keeps playing if it was playing.
     pub fn seek(&self, seconds: f64) {
+        if lock(&self.shared.ctl).live_stream {
+            return;
+        }
         self.send(Event::Seek { to: seconds, exact: true });
     }
     /// Jump to the nearest keyframe at or before `seconds` (clamped to the clip), skipping the
@@ -210,6 +246,9 @@ impl Player {
     /// clip.seek(12.5);
     /// ```
     pub fn seek_fast(&self, seconds: f64) {
+        if lock(&self.shared.ctl).live_stream {
+            return;
+        }
         self.send(Event::Seek { to: seconds, exact: false });
     }
     /// Pause playback and step by `frames` video pictures (positive moves forward, negative moves
@@ -231,7 +270,7 @@ impl Player {
     /// clip.step(-1);
     /// ```
     pub fn step(&self, frames: i32) {
-        if self.shared.kind == Kind::Audio {
+        if self.shared.kind == Kind::Audio || lock(&self.shared.ctl).live_stream {
             return;
         }
         self.send(Event::Step(frames));
@@ -243,6 +282,9 @@ impl Player {
         }
     }
     pub fn set_looping(&self, looping: bool) {
+        if lock(&self.shared.ctl).live_stream {
+            return;
+        }
         self.edit(|c| c.looping = looping);
     }
     /// Sound plays only while unmuted. Videos start muted, audio clips unmuted.

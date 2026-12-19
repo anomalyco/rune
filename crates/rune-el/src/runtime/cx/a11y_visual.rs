@@ -1,9 +1,16 @@
-//! Accessibility visual trait queries on [`Cx`] (Bold Text, Button Shapes, Differentiate
-//! Without Color, and Invert Colors / Smart Invert).
+//! Accessibility trait and screen-reader queries on [`Cx`] (screen reader, Bold Text, Button
+//! Shapes, Differentiate Without Color, and Invert Colors / Smart Invert).
 
 use super::{Cx, CxCore};
 
 impl CxCore {
+    #[inline]
+    #[doc(hidden)] pub fn system_screen_reader(&self) -> bool {
+        let active = self.system_screen_reader.get();
+        self.system_screen_reader_read.set(true);
+        crate::memo::read_system_screen_reader(&self.system_screen_reader, active);
+        active
+    }
     #[inline(always)]
     #[doc(hidden)] pub fn bold_text(&self) -> bool { self.system_bold_text }
     #[inline(always)]
@@ -15,6 +22,49 @@ impl CxCore {
 }
 
 impl<S> Cx<S> {
+    /// Whether the OS currently reports an active screen reader (cached, non-blocking; never
+    /// probes the OS on the frame thread).
+    ///
+    /// Reports macOS VoiceOver / Switch Control / `AXEnhancedUserInterface` (returning `false`
+    /// when only `AXManualAccessibility` is set), Windows `SPI_GETSCREENREADER`, and Linux
+    /// AT-SPI `org.a11y.Status.ScreenReaderEnabled` (watched off-thread when `dbus` is enabled).
+    /// Returns `false` on `wasm32`, iOS, Android, when `accessibility` is disabled, when
+    /// `RUNE_NO_A11Y` is set, and in headless runs until set via
+    /// [`Runtime::set_system_screen_reader`](crate::Runtime::set_system_screen_reader). Matches
+    /// [`Tx::system_screen_reader`](crate::Tx::system_screen_reader).
+    ///
+    /// Lazy read-tracked: views, `memo`, and `region` scopes that read this rebuild automatically
+    /// when the flag flips, while unrelated memos and non-reading views incur zero extra commits.
+    ///
+    /// # `a11y_active()` / `assistive_technology()` vs `system_screen_reader()`
+    ///
+    /// [`Self::a11y_active`] and [`Tx::assistive_technology`](crate::Tx::assistive_technology)
+    /// fire for *any* assistive, inspection, or automation client reading the tree, and are always
+    /// `true` on `wasm32`. Use them to gate accessibility-only proxy nodes or announcement text
+    /// formatting. Use `system_screen_reader()` when adapting presentation for a screen reader;
+    /// on the web, pair an explicit app-level setting with
+    /// [`Self::system_reduced_motion`] and [`Self::system_increased_contrast`].
+    ///
+    /// # Reader-mode / transcript pattern
+    ///
+    /// Keep reader mode app-level (for example an `Auto` / `On` / `Off` preference whose `Auto`
+    /// arm reads `cx.system_screen_reader()`):
+    ///
+    /// - Reduce decorative motion with `cx.reduced_motion(reader || cx.system_reduced_motion())`
+    ///   (WCAG 2.2 SC 2.2.2, 2.3.3).
+    /// - Structure long-form transcripts with [`El::role`](crate::El::role) (`"document"`,
+    ///   `"feed"`, or `"log"` containing `"article"` turns) and contiguous `"heading"`
+    ///   [`El::level`](crate::El::level) values without skipped levels (WCAG 2.2 SC 1.3.1, 2.4.6).
+    /// - Keep controls keyboard-reachable with visible focus (WCAG 2.2 SC 2.4.7), and send dynamic
+    ///   status updates through [`Tx::announce`](crate::Tx::announce) or
+    ///   [`El::live_region`](crate::El::live_region) (mapped to UIA, AT-SPI, `NSAccessibility`,
+    ///   and Web `aria-live`; WCAG 2.2 SC 4.1.3).
+    ///
+    /// See the executable reader-mode example in `rune::a11y` (hosted on the `rune` facade
+    /// crate because `rune-el` disables doctests and cannot depend on `rune`).
+    #[inline(always)]
+    pub fn system_screen_reader(&self) -> bool { self.core.system_screen_reader() }
+
     /// Whether the system requests Bold Text (iOS `UIAccessibilityIsBoldTextEnabled`; `false` on
     /// platforms without this setting and in headless runs until set via
     /// [`Runtime::set_bold_text`](crate::Runtime::set_bold_text)). A change re-runs the view and

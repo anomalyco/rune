@@ -3,8 +3,8 @@
 //! and affected long-field `lines_box_id` containers without walking regular scrolling rows.
 
 use rune_a11y::{
-    A11yTree as CanonicalTree, DetachMode, Node as AkNode, NodeId as AkId, Rect as AkRect, Role,
-    UpdateKind,
+    A11yTree as CanonicalTree, Affine, DetachMode, Node as AkNode, NodeId as AkId, Rect as AkRect,
+    Role, UpdateKind,
 };
 
 use super::super::key_index::Relations;
@@ -166,9 +166,6 @@ struct ScrollPlan {
                 .more
                 .as_deref()
                 .is_some_and(|m| m.proxy.omit_bounds);
-            let new_bounds = (!omit)
-                .then(|| w.clip_bounds(rect(d, w.shift), w.shift))
-                .flatten();
             let nid = view.nodes()[i].id;
             let id = element_id(nid);
             let lbox = lines_box_id(nid);
@@ -176,15 +173,27 @@ struct ScrollPlan {
                 *last_origin = origin;
                 continue;
             };
+            let resolved_role = old.node.role();
+            let is_tf = is_transform_container(view, i, resolved_role, &w);
+            let bounds_shift = if is_tf {
+                [-f64::from(d[0]), -f64::from(d[1])]
+            } else {
+                w.shift
+            };
+            let new_bounds = (!omit)
+                .then(|| w.clip_bounds(rect(d, bounds_shift), bounds_shift))
+                .flatten();
+            let new_tf = (is_tf && (origin[0] != 0.0 || origin[1] != 0.0))
+                .then(|| Affine::translate((origin[0], origin[1])));
             let has_text = old
                 .node
                 .children()
                 .iter()
                 .any(|&c| split_id(c).1 != 0 && c != lbox);
-            let bounds_same = old.node.bounds() == new_bounds;
+            let bounds_same =
+                old.node.bounds() == new_bounds && old.node.transform() == new_tf.as_ref();
             if !has_text {
                 if !bounds_same {
-                    let resolved_role = old.node.role();
                     let mut built = node::build_node(view, i, resolved_role, &w, &rels);
                     match new_bounds {
                         Some(b) => built.set_bounds(b),
@@ -204,7 +213,6 @@ struct ScrollPlan {
                 || origin[0].to_bits() != last_origin[0].to_bits()
                 || origin[1].to_bits() != last_origin[1].to_bits()
             {
-                let resolved_role = old.node.role();
                 sync_sticky_text(
                     view,
                     &old_tree,
@@ -537,7 +545,9 @@ fn sync_sticky_text(
 
 /// Whether emitted node `i` establishes a container-local coordinate origin via
 /// `Affine::translate((origin_x, origin_y))`, keeping descendant `WalkCache` geometry hashes,
-/// bounds, and `Role::TextRun` rects invariant across rigid translations.
+/// bounds, and `Role::TextRun` rects invariant across rigid translations. Anchored containers
+/// and emitted containers inside `WalkFlags::IN_STICKY` are eligible whenever unclipped and
+/// outside leaf controls; directly sticky-pinned nodes stay in parent space.
 #[inline]
 #[doc(hidden)] pub fn is_transform_container(
     view: SemanticView<'_>,
@@ -547,10 +557,8 @@ fn sync_sticky_text(
 ) -> bool {
     if w.flags.has(WalkFlags::GONE)
         || w.flags.has(WalkFlags::MODAL_GONE)
-        || w.flags.has(WalkFlags::IN_STICKY)
         || w.flags.has(WalkFlags::IN_LEAF_CONTROL)
         || w.clip.is_some()
-        || view.has_anchor(i)
         || (view.has_sticky() && view.has_sticky_at(i))
     {
         return false;

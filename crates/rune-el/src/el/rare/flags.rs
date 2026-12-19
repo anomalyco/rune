@@ -92,7 +92,7 @@ impl ElFlags {
             WindowDrag::None => 0,
             WindowDrag::Drag => 1,
             WindowDrag::NoDrag => 2,
-            WindowDrag::DragOnly | WindowDrag::Resize(_) => 3,
+            WindowDrag::DragOnly | WindowDrag::Thresholded | WindowDrag::Resize(_) => 3,
         };
         self.0 = (self.0 & !Self::DRAG_MASK) | (bits << Self::DRAG_SHIFT);
     }
@@ -183,7 +183,7 @@ impl crate::El {
     }
 
     /// What a press on this element does to its window (`window_drag`, `window_drag_only`,
-    /// `no_window_drag`, `window_resize`), reading `cold` only when the cold drag tag is set.
+    /// `window_drag_thresholded`, `no_window_drag`, `window_resize`), reading `cold` only when the cold drag tag is set.
     #[inline(always)]
     #[doc(hidden)] pub fn window_drag_mode(&self) -> WindowDrag {
         match self.flags.window_drag_raw() {
