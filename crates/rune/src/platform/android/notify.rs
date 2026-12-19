@@ -60,7 +60,7 @@ pub(crate) const fn should_dispatch_tap_intent(
 }
 
 #[cfg(target_os = "android")]
-pub(super) use self::jni::native_methods;
+pub(in crate::platform::android) use self::jni::native_methods;
 
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
@@ -85,7 +85,7 @@ mod jni {
 
     /// Returns the `RegisterNatives` entries on `dev.rune.RuneView` for notification lifecycle,
     /// `POST_NOTIFICATIONS` permission results, and tap-intent forwarding.
-    pub(super) fn native_methods() -> [JNINativeMethod; 4] {
+    pub(in crate::platform::android) fn native_methods() -> [JNINativeMethod; 4] {
         [
             jni_method(
                 c"nativeNotifyAttachActivity",

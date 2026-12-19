@@ -328,16 +328,11 @@ pub(super) fn ensure_host_hooks() {
     if HOOKS_REGISTERED.load(Ordering::Acquire) {
         return;
     }
-    let pending = rune_core::android_jni::register_notify_hooks(
-        rune_core::android_jni::AndroidNotifyHooks {
-            on_request_permissions_result: self::requests::on_request_permissions_result,
-            on_tap: handle_pending_tap,
-        },
-    );
+    rune_core::android_jni::register_notify_hooks(rune_core::android_jni::AndroidNotifyHooks {
+        on_request_permissions_result: self::requests::on_request_permissions_result,
+        on_tap: handle_pending_tap,
+    });
     HOOKS_REGISTERED.store(true, Ordering::Release);
-    for tap in pending {
-        let _ = handle_pending_tap(tap);
-    }
 }
 
 fn handle_pending_tap(tap: rune_core::android_jni::PendingAndroidNotifyTap) -> bool {

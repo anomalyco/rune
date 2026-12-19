@@ -246,3 +246,114 @@ fn kotlin_and_jni_host_wire_notify_lifecycle_permissions_and_tap_intents() {
     assert!(host_jni_src.contains("methods.extend(notify::native_methods());"));
     assert!(bridge_src.contains("rune_core::android_jni::set_notify_vm("));
 }
+
+#[test]
+fn tap_queue_serializes_drain_so_reentrant_tap_does_not_overtake_buffered_taps() {
+    use std::cell::RefCell;
+
+    static QUEUE: rune_core::android_jni::AndroidNotifyTapQueue =
+        rune_core::android_jni::AndroidNotifyTapQueue::new(16);
+
+    thread_local! {
+        static DELIVERED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn make_tap(id: &str) -> PendingAndroidNotifyTap {
+        PendingAndroidNotifyTap {
+            flags: 0,
+            fallback_id: Some(id.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    fn alternate_hook(_tap: PendingAndroidNotifyTap) -> bool {
+        panic!("re-entrant install_and_drain must not replace the active hook");
+    }
+
+    fn on_tap(tap: PendingAndroidNotifyTap) -> bool {
+        let id = tap.fallback_id.expect("test tap carries fallback_id");
+        DELIVERED.with(|log| log.borrow_mut().push(format!("enter:{id}")));
+        if id == "cold-1" {
+            // Re-entrant tap arriving mid-drain must queue strictly behind `cold-2` and must not
+            // execute synchronously before `cold-1` finishes.
+            assert!(QUEUE.dispatch(make_tap("warm-during-drain")));
+            // Re-entrant registration during drain must not deadlock or swap hooks.
+            QUEUE.install_and_drain(alternate_hook);
+        }
+        DELIVERED.with(|log| log.borrow_mut().push(format!("exit:{id}")));
+        true
+    }
+
+    assert!(QUEUE.dispatch(make_tap("cold-1")));
+    assert!(QUEUE.dispatch(make_tap("cold-2")));
+    QUEUE.install_and_drain(on_tap);
+    assert!(QUEUE.dispatch(make_tap("warm-after-ready")));
+
+    let events = DELIVERED.with(|log| log.borrow().clone());
+    assert_eq!(
+        events,
+        vec![
+            "enter:cold-1",
+            "exit:cold-1",
+            "enter:cold-2",
+            "exit:cold-2",
+            "enter:warm-during-drain",
+            "exit:warm-during-drain",
+            "enter:warm-after-ready",
+            "exit:warm-after-ready",
+        ],
+    );
+}
+
+#[test]
+fn tap_queue_drop_guard_unwedges_after_panic_and_enforces_fifo_capacity() {
+    use std::cell::RefCell;
+
+    static PANIC_QUEUE: rune_core::android_jni::AndroidNotifyTapQueue =
+        rune_core::android_jni::AndroidNotifyTapQueue::new(4);
+    static CAP_QUEUE: rune_core::android_jni::AndroidNotifyTapQueue =
+        rune_core::android_jni::AndroidNotifyTapQueue::new(2);
+
+    thread_local! {
+        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn make_tap(id: &str) -> PendingAndroidNotifyTap {
+        PendingAndroidNotifyTap {
+            flags: 0,
+            fallback_id: Some(id.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    fn panic_on_boom(tap: PendingAndroidNotifyTap) -> bool {
+        let id = tap.fallback_id.expect("test tap carries fallback_id");
+        if id == "boom" {
+            panic!("simulated handler unwind");
+        }
+        SEEN.with(|log| log.borrow_mut().push(id));
+        true
+    }
+
+    assert!(PANIC_QUEUE.dispatch(make_tap("boom")));
+    assert!(PANIC_QUEUE.dispatch(make_tap("skipped-after-boom")));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            PANIC_QUEUE.install_and_drain(panic_on_boom);
+        }))
+        .is_err()
+    );
+    // Future taps must still deliver immediately instead of staying wedged in `Draining`.
+    assert!(PANIC_QUEUE.dispatch(make_tap("recovered")));
+    assert_eq!(SEEN.with(|log| log.borrow().clone()), vec!["recovered"]);
+
+    SEEN.with(|log| log.borrow_mut().clear());
+    assert!(CAP_QUEUE.dispatch(make_tap("oldest")));
+    assert!(CAP_QUEUE.dispatch(make_tap("middle")));
+    assert!(CAP_QUEUE.dispatch(make_tap("newest")));
+    CAP_QUEUE.install_and_drain(panic_on_boom);
+    assert_eq!(
+        SEEN.with(|log| log.borrow().clone()),
+        vec!["middle", "newest"],
+    );
+}

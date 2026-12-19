@@ -401,16 +401,141 @@ pub fn should_accept_notify_tap(tap: &PendingAndroidNotifyTap) -> bool {
         && (tap.payload.is_some() || tap.fallback_id.is_some())
 }
 
+enum TapPhase {
+    Buffering,
+    Draining,
+    Ready(fn(PendingAndroidNotifyTap) -> bool),
+}
+
+struct TapQueueInner {
+    phase: TapPhase,
+    pending: std::collections::VecDeque<PendingAndroidNotifyTap>,
+    max_pending: usize,
+}
+
+/// Serializes buffered Android notification tap delivery during hook registration without holding
+/// its mutex across callbacks.
+///
+/// While in `Buffering` or `Draining`, incoming taps append to the back of the bounded FIFO queue
+/// so concurrent or re-entrant taps never overtake earlier cold-start taps. Once the queue is
+/// empty the state transitions to `Ready` and subsequent taps invoke
+/// the hook directly outside the mutex.
+#[doc(hidden)]
+pub struct AndroidNotifyTapQueue {
+    state: std::sync::Mutex<TapQueueInner>,
+}
+
+impl AndroidNotifyTapQueue {
+    /// Creates an empty queue in the `Buffering` phase with an upper bound of `max_pending` items.
+    pub const fn new(max_pending: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(TapQueueInner {
+                phase: TapPhase::Buffering,
+                pending: std::collections::VecDeque::new(),
+                max_pending,
+            }),
+        }
+    }
+
+    /// Installs `on_tap` once and drains all queued taps in FIFO order outside the mutex.
+    ///
+    /// Concurrent or re-entrant calls while already draining or ready return immediately without
+    /// replacing the installed hook. A `Drop` guard transitions `Draining` to `Ready` on unwind so
+    /// a panicking callback can never wedge future taps.
+    pub fn install_and_drain(&self, on_tap: fn(PendingAndroidNotifyTap) -> bool) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(guard.phase, TapPhase::Buffering) {
+                return;
+            }
+            guard.phase = TapPhase::Draining;
+        }
+
+        struct DrainGuard<'a> {
+            queue: &'a AndroidNotifyTapQueue,
+            hook: fn(PendingAndroidNotifyTap) -> bool,
+            active: bool,
+        }
+
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let mut guard = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(guard.phase, TapPhase::Draining) {
+                    guard.pending.clear();
+                    guard.phase = TapPhase::Ready(self.hook);
+                }
+            }
+        }
+
+        let mut drain_guard = DrainGuard {
+            queue: self,
+            hook: on_tap,
+            active: true,
+        };
+
+        loop {
+            let next = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.pending.pop_front() {
+                    Some(tap) => Some(tap),
+                    None => {
+                        guard.phase = TapPhase::Ready(on_tap);
+                        drain_guard.active = false;
+                        None
+                    }
+                }
+            };
+            let Some(tap) = next else {
+                return;
+            };
+            let _ = on_tap(tap);
+        }
+    }
+
+    /// Delivers `tap` directly when `Ready`, or appends it to the FIFO buffer when `Buffering` or
+    /// `Draining` (evicting the oldest entry if full). Rejects invalid/history-flagged taps.
+    pub fn dispatch(&self, tap: PendingAndroidNotifyTap) -> bool {
+        if !should_accept_notify_tap(&tap) {
+            return false;
+        }
+        let hook = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.phase {
+                TapPhase::Ready(on_tap) => Some(on_tap),
+                TapPhase::Buffering | TapPhase::Draining => {
+                    if guard.max_pending > 0 {
+                        if guard.pending.len() >= guard.max_pending {
+                            guard.pending.pop_front();
+                        }
+                        guard.pending.push_back(tap);
+                    }
+                    return true;
+                }
+            }
+        };
+        hook.is_some_and(|f| f(tap))
+    }
+}
+
 #[cfg(target_os = "android")]
 mod notify_bridge {
-    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::{Mutex, OnceLock};
 
     use crate::android_ffi::{JNI_FALSE, JNIEnv, jobject};
 
-    use super::{MAX_PENDING_NOTIFY_TAPS, PendingAndroidNotifyTap, should_accept_notify_tap};
+    use super::{
+        AndroidNotifyTapQueue, MAX_PENDING_NOTIFY_TAPS, PendingAndroidNotifyTap,
+        should_accept_notify_tap,
+    };
+
+    type PermissionResultFn = fn(i32, &[&str], &[i32]) -> bool;
+
+    static TAP_QUEUE: AndroidNotifyTapQueue = AndroidNotifyTapQueue::new(MAX_PENDING_NOTIFY_TAPS);
 
     /// Callback table installed once by `rune-notify` on Android so `dev.rune.RuneActivity` and
     /// `dev.rune.RuneView` can forward permission results and tap intents without adding a
@@ -419,8 +544,7 @@ mod notify_bridge {
     pub struct AndroidNotifyHooks {
         /// Forwards `Activity.onRequestPermissionsResult`. Returns `true` when `request_code`
         /// matches [`super::REQUEST_CODE_POST_NOTIFICATIONS`].
-        pub on_request_permissions_result:
-            fn(request_code: i32, permissions: &[&str], grant_results: &[i32]) -> bool,
+        pub on_request_permissions_result: fn(i32, &[&str], &[i32]) -> bool,
         /// Delivers or buffers a notification tap extracted from `Intent` extras. Returns `true`
         /// when the tap was accepted.
         pub on_tap: fn(PendingAndroidNotifyTap) -> bool,
@@ -430,25 +554,24 @@ mod notify_bridge {
         vm: *mut c_void,
         activity: jobject,
         launch_recreated: bool,
-        hooks: Option<AndroidNotifyHooks>,
-        pending_taps: VecDeque<PendingAndroidNotifyTap>,
+        on_request_permissions_result: Option<PermissionResultFn>,
     }
 
     // SAFETY: `vm` is a process-lifetime `JavaVM*` and `activity` is an owned JNI global reference
     // (or null) valid across all threads attached to that `JavaVM`.
     unsafe impl Send for NotifyHost {}
 
-    fn host() -> &'static Mutex<NotifyHost> {
+    fn lock_host() -> std::sync::MutexGuard<'static, NotifyHost> {
         static HOST: OnceLock<Mutex<NotifyHost>> = OnceLock::new();
-        HOST.get_or_init(|| {
+        let mutex = HOST.get_or_init(|| {
             Mutex::new(NotifyHost {
                 vm: ptr::null_mut(),
                 activity: ptr::null_mut(),
                 launch_recreated: false,
-                hooks: None,
-                pending_taps: VecDeque::new(),
+                on_request_permissions_result: None,
             })
-        })
+        });
+        mutex.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Clears any pending Java exception on `env` and reports whether one was pending.
@@ -496,17 +619,21 @@ mod notify_bridge {
     }
 
     /// Records the process `JavaVM*` supplied to `JNI_OnLoad` (null is ignored).
-    pub fn set_notify_vm(vm: *mut c_void) {
+    ///
+    /// # Safety
+    /// `vm` must be null or point to a valid, process-live `JavaVM` that never becomes dangling
+    /// while any `rune-notify` call may attach to it.
+    #[doc(hidden)]
+    pub unsafe fn set_notify_vm(vm: *mut c_void) {
         if vm.is_null() {
             return;
         }
-        let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
-        guard.vm = vm;
+        lock_host().vm = vm;
     }
 
     /// Returns the recorded process `JavaVM*`, or null if `JNI_OnLoad` has not run yet.
     pub fn notify_vm() -> *mut c_void {
-        host().lock().unwrap_or_else(|e| e.into_inner()).vm
+        lock_host().vm
     }
 
     /// Registers `activity` as the active `android.app.Activity` for `rune-notify`, replacing any
@@ -540,7 +667,7 @@ mod notify_bridge {
             g
         };
         let old = {
-            let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_host();
             guard.launch_recreated = launch_recreated;
             std::mem::replace(&mut guard.activity, global)
         };
@@ -560,7 +687,7 @@ mod notify_bridge {
             return;
         }
         let old = {
-            let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_host();
             if guard.activity.is_null() {
                 return;
             }
@@ -591,7 +718,7 @@ mod notify_bridge {
         if env.is_null() {
             return ptr::null_mut();
         }
-        let guard = host().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_host();
         if guard.activity.is_null() {
             return ptr::null_mut();
         }
@@ -621,20 +748,20 @@ mod notify_bridge {
     /// Reports whether the currently attached `Activity` was created with
     /// `savedInstanceState != null` (and has not yet received a fresh tap intent).
     pub fn notify_launch_recreated() -> bool {
-        host()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .launch_recreated
+        lock_host().launch_recreated
     }
 
-    /// Installs `rune-notify`'s Android forwarding hooks once and drains any taps buffered before
-    /// registration in FIFO order.
-    pub fn register_notify_hooks(hooks: AndroidNotifyHooks) -> Vec<PendingAndroidNotifyTap> {
-        let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
-        if guard.hooks.is_none() {
-            guard.hooks = Some(hooks);
+    /// Installs `rune-notify`'s Android forwarding hooks once and drains any buffered taps in FIFO
+    /// order outside the mutex while keeping concurrent/re-entrant taps strictly queued behind the
+    /// active drain.
+    pub fn register_notify_hooks(hooks: AndroidNotifyHooks) {
+        {
+            let mut guard = lock_host();
+            if guard.on_request_permissions_result.is_none() {
+                guard.on_request_permissions_result = Some(hooks.on_request_permissions_result);
+            }
         }
-        guard.pending_taps.drain(..).collect()
+        TAP_QUEUE.install_and_drain(hooks.on_tap);
     }
 
     /// Forwards `Activity.onRequestPermissionsResult` to `rune-notify` when registered, or returns
@@ -644,35 +771,18 @@ mod notify_bridge {
         permissions: &[&str],
         grant_results: &[i32],
     ) -> bool {
-        let hook = host()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .hooks
-            .map(|h| h.on_request_permissions_result);
+        let hook = lock_host().on_request_permissions_result;
         hook.is_some_and(|f| f(request_code, permissions, grant_results))
     }
 
-    /// Forwards a notification tap to `rune-notify` when registered, or buffers it in FIFO order
-    /// (up to [`MAX_PENDING_NOTIFY_TAPS`]) until `rune-notify` registers.
+    /// Forwards a notification tap to `rune-notify` when ready, or appends it to the FIFO buffer
+    /// (up to [`MAX_PENDING_NOTIFY_TAPS`]) while buffering or draining during registration.
     pub fn dispatch_notify_tap(tap: PendingAndroidNotifyTap) -> bool {
         if !should_accept_notify_tap(&tap) {
             return false;
         }
-        let hook = {
-            let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
-            guard.launch_recreated = false;
-            match guard.hooks {
-                Some(h) => Some(h.on_tap),
-                None => {
-                    if guard.pending_taps.len() >= MAX_PENDING_NOTIFY_TAPS {
-                        guard.pending_taps.pop_front();
-                    }
-                    guard.pending_taps.push_back(tap);
-                    return true;
-                }
-            }
-        };
-        hook.is_some_and(|f| f(tap))
+        lock_host().launch_recreated = false;
+        TAP_QUEUE.dispatch(tap)
     }
 }
 
