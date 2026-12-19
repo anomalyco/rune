@@ -290,38 +290,37 @@ impl Renderer<'_> {
                     }
                 }
                 let wrapped = self.wraps_code(n, code);
+                // Cache only the unkeyed, unwrapped card; `"card"` and any outer language group
+                // attach outside `memo::cached`, and `inline_lang` separates the `scroll_wide`
+                // inline-group card from a bare framed card.
+                let cached_card = |inline_lang: bool| match self.settled_code_card_digest(code, source, code_map, wrapped, inline_lang) {
+                    Some(digest) => rune::memo::cached(digest, || {
+                        memo::note_block_build();
+                        self.code_card(code, source, code_map, wrapped, inline_lang)
+                    }),
+                    None => self.code_card(code, source, code_map, wrapped, inline_lang),
+                };
                 match self.code_frame.as_ref().and_then(|w| w.frame.as_ref()) {
-                    Some(f) => {
-                        let card = match self.settled_code_card_digest(code, source, code_map, wrapped) {
-                            Some(digest) => rune::memo::cached(digest, || {
-                                memo::note_block_build();
-                                self.code_card(code, source, code_map, wrapped).key("card")
-                            }),
-                            None => self.code_card(code, source, code_map, wrapped).key("card"),
-                        };
-                        super::code::wrap_code_lang(
-                            f(card, &CodeFrame {
-                                index: n,
-                                source: code,
-                                language: source.and_then(|s| s.lang.as_deref()),
-                                open: source.is_some_and(|s| s.open),
-                                wrapped,
-                                digest: pre.map(|p| p.digest),
-                                font: self.s.code_block,
-                                text_width: eff_w,
-                                inset: self.flow.get().inset,
-                                pad_x: self.s.code_block_pad[0],
-                            }),
-                            source,
-                        )
-                    }
-                    None if self.code_frame.as_ref().is_some_and(|w| w.wrap.is_some()) => match self.settled_code_card_digest(code, source, code_map, wrapped) {
-                        Some(digest) => rune::memo::cached(digest, || {
-                            memo::note_block_build();
-                            self.code(code, source, code_map, wrapped)
+                    Some(f) => super::code::wrap_code_lang(
+                        f(cached_card(false).key("card"), &CodeFrame {
+                            index: n,
+                            source: code,
+                            language: source.and_then(|s| s.lang.as_deref()),
+                            open: source.is_some_and(|s| s.open),
+                            wrapped,
+                            digest: pre.map(|p| p.digest),
+                            font: self.s.code_block,
+                            text_width: eff_w,
+                            inset: self.flow.get().inset,
+                            pad_x: self.s.code_block_pad[0],
                         }),
-                        None => self.code(code, source, code_map, wrapped),
-                    },
+                        source,
+                    ),
+                    None if self.code_frame.as_ref().is_some_and(|w| w.wrap.is_some()) => {
+                        let inline_lang = self.scroll_wide && super::code::code_lang(source).is_some();
+                        let card = cached_card(inline_lang);
+                        if inline_lang { card } else { super::code::wrap_code_lang(card, source) }
+                    }
                     None => self.code(code, source, code_map, wrapped),
                 }
             }

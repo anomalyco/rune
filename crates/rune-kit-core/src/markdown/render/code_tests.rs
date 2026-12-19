@@ -886,30 +886,26 @@ fn fenced_code_blocks_wrap_trimmed_language_in_named_group_without_labeling_code
                     if *framed {
                         md = md.code_frame(|card, c| col().key(format!("code-{}", c.index)).w_full().child(card));
                     }
-                    col().w(360.0).child(md.render(style))
+                    col().w(360.0).child(md.render(style).key("md"))
                 },
                 (400.0, 300.0),
                 Env::new(true, 1.0),
             );
             rt.frame(0.0);
 
+            let els = rt.elements();
             if framed {
-                let cards: Vec<_> = rt.elements().into_iter().filter(|e| !e.exiting && e.key.as_deref() == Some("card")).collect();
+                let cards: Vec<_> = els.iter().filter(|e| !e.exiting && e.key.as_deref() == Some("card")).collect();
                 assert_eq!(cards.len(), 3);
                 assert!(cards.iter().all(|e| e.role == "code" && e.label.is_none()));
+                if scroll_wide { assert!(els.iter().any(|e| !e.exiting && e.path.ends_with("md/b0/code-0/card/scroll"))); }
+            } else if scroll_wide {
+                assert!(els.iter().any(|e| !e.exiting && e.path.ends_with("md/b0/scroll")));
             }
 
             let mut a11y = Vec::new();
             collect_code(&rt.accessibility_json(), None, &mut a11y);
-            assert_eq!(
-                a11y,
-                vec![
-                    (Some("rust".into()), None, "let x = 1;".into()),
-                    (Some("ts".into()), None, "const y = 2;".into()),
-                    (None, None, "plain".into()),
-                ],
-                "scroll_wide={scroll_wide} framed={framed}",
-            );
+            assert_eq!(a11y, vec![(Some("rust".into()), None, "let x = 1;".into()), (Some("ts".into()), None, "const y = 2;".into()), (None, None, "plain".into())], "scroll_wide={scroll_wide} framed={framed}");
 
             let items = parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
             let mut web = Vec::new();
@@ -972,12 +968,28 @@ fn fenced_code_blocks_wrap_trimmed_language_in_named_group_without_labeling_code
     rt.frame(0.0);
     let mut direct = Vec::new();
     collect_code(&rt.accessibility_json(), None, &mut direct);
-    assert_eq!(
-        direct,
-        vec![
-            (Some("py".into()), None, "x".into()),
-            (None, None, "y".into()),
-            (None, None, "z".into()),
-        ],
-    );
+    assert_eq!(direct, vec![(Some("py".into()), None, "x".into()), (None, None, "y".into()), (None, None, "z".into())]);
+
+    for scroll_wide in [false, true] {
+        let mut rt = Runtime::new(
+            (MarkdownStyle::neutral(true), scroll_wide, true),
+            |(style, wide, framed): &(MarkdownStyle, bool, bool), _: &mut Cx<(MarkdownStyle, bool, bool)>| {
+                let md = Markdown::new("```rust\nlet x = 1;\n```\n").scroll_wide(*wide);
+                let md = if *framed { md.code_frame(|card, c| col().key(format!("code-{}", c.index)).w_full().child(card)) } else { md.code_wrap(|_, _| false) };
+                col().w(360.0).child(md.render(style).key("md"))
+            },
+            (400.0, 200.0), Env::new(true, 1.0),
+        );
+        for (step, framed) in [true, false, true].into_iter().enumerate() {
+            if step > 0 { rt.update(|s, _| s.2 = framed); }
+            rt.frame(step as f64 / 60.0);
+            let els = rt.elements();
+            assert_eq!(els.iter().any(|e| !e.exiting && e.path.ends_with("md/b0/code-0/card") && e.role == "code" && e.label.is_none()), framed);
+            assert_eq!(els.iter().any(|e| !e.exiting && e.key.as_deref() == Some("card")), framed);
+            assert_eq!(els.iter().any(|e| !e.exiting && e.path.ends_with("md/b0/scroll")), !framed && scroll_wide);
+            assert_eq!(els.iter().filter(|e| !e.exiting && e.role == "group" && e.label.as_deref() == Some("rust")).count(), 1);
+            assert_eq!(els.iter().filter(|e| !e.exiting && e.role == "code" && e.label.is_none()).count(), 1);
+            assert!(rt.duplicate_keys().is_empty());
+        }
+    }
 }
