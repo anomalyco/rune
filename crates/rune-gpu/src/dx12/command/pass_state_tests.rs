@@ -991,4 +991,7 @@ fn reset_rejects_unrebound_required_vertex_slot() {
     state.clear_pipeline();
     state.set_pipeline(&pipe);
     assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && sink.take().is_empty());
+    state.set_vertex_buffer(0, 0x3000, 96).unwrap();
+    state.clear_vertex_buffer(0);
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && sink.take().is_empty());
 }

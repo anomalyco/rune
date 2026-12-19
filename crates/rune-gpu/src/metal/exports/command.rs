@@ -666,7 +666,7 @@ impl RenderPass<'_> {
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
         self.track_buffer(buffer_slice.buffer);
         if let Some(p) = &mut self.raw {
-            p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw.store), buffer_slice.offset);
+            p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw), buffer_slice.offset);
         }
     }
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {

@@ -69,6 +69,15 @@ pub(in crate::metal) fn check_vertex_slots(
     }
 }
 
+/// Validates that a vertex buffer includes [`BufferUsages::VERTEX`].
+pub(in crate::metal) fn check_vertex_usage(usage: BufferUsages) -> Result<(), String> {
+    if usage.contains(BufferUsages::VERTEX) {
+        Ok(())
+    } else {
+        Err("RenderPass::set_vertex_buffer buffer is missing BufferUsages::VERTEX".into())
+    }
+}
+
 /// Validates index-buffer device ownership, `INDEX` usage, alignment, and slice range.
 pub(in crate::metal) fn check_index_buffer(
     shared: &Shared,
@@ -228,7 +237,9 @@ impl MetalPass {
 
 #[cfg(test)]
 mod tests {
-    use super::check_vertex_slots;
+    use crate::types::BufferUsages;
+
+    use super::{check_vertex_slots, check_vertex_usage};
 
     #[test]
     fn rejects_unrebound_required_vertex_slot() {
@@ -239,5 +250,8 @@ mod tests {
         let err = check_vertex_slots("RenderPass::draw", required, 1u32 << 0).unwrap_err();
         assert!(err.contains("slot 2"), "{err}");
         assert!(check_vertex_slots("RenderPass::draw", 1u32 << 8, u32::from(u8::MAX)).is_err());
+        assert!(check_vertex_usage(BufferUsages::VERTEX).is_ok());
+        assert!(check_vertex_usage(BufferUsages::VERTEX | BufferUsages::COPY_DST).is_ok());
+        assert!(check_vertex_usage(BufferUsages::STORAGE).is_err());
     }
 }

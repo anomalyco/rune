@@ -74,6 +74,14 @@ fn validate_buffer_slice(
     Ok((addr, size_u32))
 }
 
+/// Validates that a vertex buffer includes [`types::BufferUsages::VERTEX`].
+pub(crate) fn validate_vertex_usage(usage: types::BufferUsages) -> Result<(), Dx12Error> {
+    if !usage.contains(types::BufferUsages::VERTEX) {
+        return Err(Dx12Error::InvalidArgument("vertex buffer lacks VERTEX usage".into()));
+    }
+    Ok(())
+}
+
 /// Validates a vertex buffer slice bounds, GPU VA addition, and `u32` view byte size.
 pub(crate) fn validate_vertex_slice(
     gpu_va: u64,
@@ -453,15 +461,16 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Dx12Buffer, offset: u64, size: u64) {
-        let (gpu_va, size_u32) =
-            match validate_vertex_slice(buffer.gpu_va, buffer.size(), offset, size) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.encoder.graphics_state.clear_vertex_buffer(slot);
-                    report_pass_error(&self.encoder.device.error_hub, &err);
-                    return;
-                }
-            };
+        let (gpu_va, size_u32) = match validate_vertex_usage(buffer.usage())
+            .and_then(|()| validate_vertex_slice(buffer.gpu_va, buffer.size(), offset, size))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.encoder.graphics_state.clear_vertex_buffer(slot);
+                report_pass_error(&self.encoder.device.error_hub, &err);
+                return;
+            }
+        };
         if let Err(err) = self.encoder.graphics_state.set_vertex_buffer(slot, gpu_va, size_u32) {
             self.encoder.device.error_hub.report_validation(err.to_string());
             return;

@@ -346,9 +346,16 @@ fn clamp_scissor_rect_saturates_to_i32_max() {
 
 #[test]
 fn validate_vertex_and_index_slices_enforce_bounds_alignment_and_overflow() {
-    use crate::dx12::command::pass::{validate_index_slice, validate_vertex_slice};
-    use crate::types::IndexFormat;
+    use crate::dx12::command::pass::{
+        validate_index_slice, validate_vertex_slice, validate_vertex_usage,
+    };
+    use crate::types::{BufferUsages, IndexFormat};
 
+    assert!(validate_vertex_usage(BufferUsages::VERTEX).is_ok());
+    assert!(validate_vertex_usage(BufferUsages::VERTEX | BufferUsages::COPY_DST).is_ok());
+    for bad in [BufferUsages::empty(), BufferUsages::STORAGE, BufferUsages::INDEX] {
+        assert!(matches!(validate_vertex_usage(bad), Err(Dx12Error::InvalidArgument(_))));
+    }
     assert_eq!(validate_vertex_slice(0x1000, 64, 16, 32).unwrap(), (0x1010, 32));
     assert_eq!(validate_vertex_slice(0x1000, 64, 64, 0).unwrap(), (0x1040, 0));
     assert_eq!(

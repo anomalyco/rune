@@ -558,26 +558,33 @@ impl MetalPass {
         self.index_invalid = false;
     }
 
-    pub(super) fn set_vertex_buffer_raw(&mut self, slot: u32, store: Option<&Arc<Store>>, offset: crate::types::BufferAddress) {
+    pub(super) fn set_vertex_buffer_raw(&mut self, slot: u32, buffer: Option<&MetalBuffer>, offset: crate::types::BufferAddress) {
         if self.raw.is_none() { return }
         let slot_idx = slot as usize;
         if slot_idx >= VERTEX_SLOTS {
             return super::unsupported_call!(self.rec.lock().shared_arc(), "vertex buffer slot {slot}");
         }
+        let usage_err = buffer.and_then(|b| indirect::check_vertex_usage(b.usage).err());
+        let store = if usage_err.is_some() { None } else { buffer.map(|b| &b.store) };
         let Some(enc) = &self.raw else { return };
         let bit = 1u8 << slot_idx;
         let metal_slot = vertex_slot(slot);
         let Some(store) = store else {
             self.vertex_invalid &= !bit;
-            if self.vertex[slot_idx].is_none() && (self.bind_state.vertex_clobbered & bit) == 0 { return }
-            // SAFETY: the slot is one the pipeline's vertex descriptor reads.
-            unsafe { enc.set_vertex_buffer(None, offset as usize, metal_slot) };
-            #[cfg(test)]
-            note_vertex_bind();
-            self.bind_state.slots[0].invalidate_buffer(metal_slot);
-            self.vertex[slot_idx] = None;
-            self.vertex_mask &= !bit;
-            self.bind_state.vertex_clobbered &= !bit;
+            if self.vertex[slot_idx].is_some() || (self.bind_state.vertex_clobbered & bit) != 0 {
+                let bind_offset = if usage_err.is_some() { 0 } else { offset as usize };
+                // SAFETY: the slot is one the pipeline's vertex descriptor reads.
+                unsafe { enc.set_vertex_buffer(None, bind_offset, metal_slot) };
+                #[cfg(test)]
+                note_vertex_bind();
+                self.bind_state.slots[0].invalidate_buffer(metal_slot);
+                self.vertex[slot_idx] = None;
+                self.vertex_mask &= !bit;
+                self.bind_state.vertex_clobbered &= !bit;
+            }
+            if let Some(err) = usage_err {
+                self.shared_arc().report(crate::types::ErrorFilter::Validation, err);
+            }
             return;
         };
         if (self.bind_state.vertex_clobbered & bit) == 0 && (self.vertex_invalid & bit) == 0
