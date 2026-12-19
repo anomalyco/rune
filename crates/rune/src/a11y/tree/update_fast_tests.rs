@@ -433,8 +433,12 @@ fn range_value_only_falls_back_on_combined_mutations_reparent_remount_and_delaye
     assert_eq!(mirror.by_key("bar").unwrap().1.label(), Some("Done"));
     assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(f64::from(0.7_f32)));
 
-    // Reparenting falls back cleanly.
-    rt.update(|s, _| s.wrapped = true);
+    // Reparenting falls back cleanly (instant so the old bar's default opacity exit does not
+    // stay in `scene.exiting()` across the post-remount `RangeValueOnly` check below).
+    rt.update(|s, tx| {
+        s.wrapped = true;
+        tx.instant();
+    });
     progress.set(0.8);
     rt.frame(DT);
     let u_reparent = link.service(&mut rt, "Window").expect("reparent + range");
@@ -444,7 +448,10 @@ fn range_value_only_falls_back_on_combined_mutations_reparent_remount_and_delaye
     assert_eq!(mirror.by_key("bar").unwrap().1.numeric_value(), Some(f64::from(0.8_f32)));
 
     // Unmount and same-key remount fall back, then subsequent isolated updates reuse the fast path.
-    rt.update(|s, _| s.show_bar = false);
+    rt.update(|s, tx| {
+        s.show_bar = false;
+        tx.instant();
+    });
     progress.set(0.85);
     rt.frame(DT);
     let u_unmount = link.service(&mut rt, "Window").expect("unmount");
@@ -453,12 +460,16 @@ fn range_value_only_falls_back_on_combined_mutations_reparent_remount_and_delaye
     mirror.assert_matches_full(&rt, "unmount bar");
     assert!(mirror.by_key("bar").is_none());
 
-    rt.update(|s, _| s.show_bar = true);
+    rt.update(|s, tx| {
+        s.show_bar = true;
+        tx.instant();
+    });
     rt.frame(DT);
     let u_remount = link.service(&mut rt, "Window").expect("remount");
     assert!(!last_range_value_only());
     mirror.apply(u_remount);
     mirror.assert_matches_full(&rt, "remount bar");
+    assert!(rt.core().scene.exiting().is_empty());
 
     progress.set(0.95);
     rt.frame(DT);

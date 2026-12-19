@@ -61,8 +61,8 @@ impl KeyIndexStamp {
     /// For each node `s`, exclusive end of its contiguous pre-order subtree over the present
     /// live tree. Stops at the first trailing node whose parent was already closed on the
     /// pre-order stack (such as an exiting tail whose `parent` points back into an earlier
-    /// branch), relying on trailing non-contiguous nodes being exiting and therefore excluded
-    /// from `by_key` and `by_path`.
+    /// branch), relying on trailing non-contiguous nodes being exiting or unmounted and therefore
+    /// excluded from `by_key` and `by_path`.
     pub(super) ends: Vec<u32>,
     /// True when node `i` or any of its ancestors is absent from the live scene.
     unmounted: Vec<bool>,
@@ -263,7 +263,9 @@ impl KeyIndexCache {
             if is_exit {
                 self.exiting[i] = true;
             }
-            if !view.scene_contains(n.id) || parent.is_some_and(|p| self.unmounted[p]) {
+            let is_unmounted =
+                !view.scene_contains(n.id) || parent.is_some_and(|p| self.unmounted[p]);
+            if is_unmounted {
                 self.unmounted[i] = true;
             }
             let parent_u32 = parent.map(|p| p as u32);
@@ -278,7 +280,10 @@ impl KeyIndexCache {
             if parent_u32.is_none() || self.open.last() == parent_u32.as_ref() {
                 self.open.push(i as u32);
             }
-            if !is_exit && let Some(key) = n.key.as_deref() {
+            if !is_exit
+                && !is_unmounted
+                && let Some(key) = n.key.as_deref()
+            {
                 self.pairs_scratch.push((hash_str(key), i as u32));
             }
         }
@@ -315,7 +320,7 @@ impl KeyIndexCache {
         self.pairs_scratch.clear();
         self.pairs_scratch.reserve(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
-            if has_exiting && self.exiting[i] {
+            if (has_exiting && self.exiting[i]) || self.unmounted[i] {
                 continue;
             }
             self.pairs_scratch.push((hash_str(&n.path), i as u32));
@@ -329,8 +334,9 @@ impl KeyIndexCache {
         self.paths_built = true;
     }
 
-    /// Smallest non-exiting index `j` in `start..end` (excluding `skip`, when `Some`) such that
-    /// `nodes[j].named(selector)` and `pred(j)`. Callers must invoke `prepare_selector` first.
+    /// Smallest mounted, non-exiting index `j` in `start..end` (excluding `skip`, when `Some`)
+    /// such that `nodes[j].named(selector)` and `pred(j)`. Callers must invoke `prepare_selector`
+    /// first.
     pub(super) fn first_named_in(
         &self,
         view: SemanticView<'_>,

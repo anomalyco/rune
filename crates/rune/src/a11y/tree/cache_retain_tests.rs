@@ -344,6 +344,11 @@ fn key_index_cache_reused_and_matches_relations() {
     rt.core_mut().scene.unmount(overlay_opt_id);
     assert_eq!(rt.core().tree.nodes_gen(), ng_before, "nodes_gen unchanged");
     assert_eq!(rt.core().scene.exiting().len(), exiting_len_before, "exiting_len unchanged");
+    assert_eq!(
+        rt.core().a11y_keyed(1, "title"),
+        None,
+        "unmounted tail node must not resolve via a11y_keyed"
+    );
     assert!(check_parity(&rt, &mut cache, "same-gen presence swap"));
     assert_eq!(cache.build_count(), 3);
 
