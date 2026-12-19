@@ -371,7 +371,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         let flying = !self.motion.flying.is_empty();
         let has_lifted = !flying && (self.tree.has_raise || self.paint.has_lifted_anchors());
         let shareable = !flying && self.motion.flights().is_empty() && self.paint.paint_rank.is_none()
-            && !self.commit.defaults.force_focus_rings && !disabled() && !self.paint.is_snapshot() && !self.paint.spatial.frame_enabled && !self.paint.spatial.prev_had_spatial;
+            && !self.commit.defaults.force_focus_rings && !disabled() && !self.paint.is_snapshot();
         let cur_focus = self.kbd.focus.path();
         let cur_focus_flags = (self.kbd.focus.keyboard(), self.kbd.focus.shown(), self.kbd.focus.entered_by_keys());
         let cur_default_ring = default_ring.map(|i| self.tree.nodes[i].id);
@@ -393,7 +393,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         k.cur_paint_index = usize::MAX;
         if !is_snap { k.direct_fill_slots.clear(); }
         if !retry_pass && !second && !is_snap && !flying && !has_lifted && !k.retained.has_prev() && !k.off_once
-            && let Some(share_key) = key
+            && !self.paint.spatial.frame_enabled && !self.paint.spatial.prev_had_spatial && let Some(share_key) = key
         {
             bank::maybe_swap_for_frame(k, &self.tree.nodes, share_key, atlas_stamp);
         }

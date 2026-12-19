@@ -229,7 +229,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return false;
         }
         let pc_orig = *a.pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(a.pinh));
-        if parent_sid == 0 && (pc_orig.in_scroll || pc_orig.snap_phase != 0.0 || pc_orig.snap_phase_err != 0.0 || pc_orig.rigid_gliding != [false; 2]) {
+        if pc_orig.in_scroll || pc_orig.snap_phase != 0.0 || pc_orig.snap_phase_err != 0.0 || pc_orig.rigid_gliding != [false; 2] {
             return false;
         }
         let n = &self.tree.nodes[a.i];
