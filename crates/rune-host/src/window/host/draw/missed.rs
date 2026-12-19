@@ -153,17 +153,30 @@ impl Host {
         );
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            let fb = self.app.rt().drop_feedback();
-            if l.native.drop_target.is_some() {
-                crate::platform::wayland::drop::set_feedback(&l.window, fb);
-            }
-            #[cfg(feature = "x11")]
-            if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
-                use winit::platform::x11::WindowExtX11;
-                l.window.set_x11_dnd_feedback_for_gen(
-                    !fb.accepted_operations().is_empty(),
-                    l.native.x11_dnd_gen.get(),
-                );
+            let rt = self.app.rt();
+            let publish =
+                crate::window::chrome::platform_sync::should_publish_drop_feedback(rt.files_held());
+            if !publish {
+                #[cfg(feature = "x11")]
+                let has_x11 = l.native.x11_drag_window.is_some();
+                #[cfg(not(feature = "x11"))]
+                let has_x11 = false;
+                if l.native.drop_target.is_some() || has_x11 {
+                    l.request_redraw();
+                }
+            } else {
+                let fb = rt.drop_feedback();
+                if l.native.drop_target.is_some() {
+                    crate::platform::wayland::drop::set_feedback(&l.window, fb);
+                }
+                #[cfg(feature = "x11")]
+                if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
+                    use winit::platform::x11::WindowExtX11;
+                    l.window.set_x11_dnd_feedback_for_gen(
+                        !fb.accepted_operations().is_empty(),
+                        l.native.x11_dnd_gen.get(),
+                    );
+                }
             }
         }
         for effect in effects {
@@ -242,17 +255,22 @@ impl Host {
             self.app.covered_wake();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if let Some(l) = self.win.as_ref() {
-                let fb = self.app.rt().drop_feedback();
-                if l.native.drop_target.is_some() {
-                    crate::platform::wayland::drop::set_feedback(&l.window, fb);
-                }
-                #[cfg(feature = "x11")]
-                if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
-                    use winit::platform::x11::WindowExtX11;
-                    l.window.set_x11_dnd_feedback_for_gen(
-                        !fb.accepted_operations().is_empty(),
-                        l.native.x11_dnd_gen.get(),
-                    );
+                let rt = self.app.rt();
+                if crate::window::chrome::platform_sync::should_publish_drop_feedback(
+                    rt.files_held(),
+                ) {
+                    let fb = rt.drop_feedback();
+                    if l.native.drop_target.is_some() {
+                        crate::platform::wayland::drop::set_feedback(&l.window, fb);
+                    }
+                    #[cfg(feature = "x11")]
+                    if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
+                        use winit::platform::x11::WindowExtX11;
+                        l.window.set_x11_dnd_feedback_for_gen(
+                            !fb.accepted_operations().is_empty(),
+                            l.native.x11_dnd_gen.get(),
+                        );
+                    }
                 }
             }
             let _ = self.app.rt_mut().take_hold_frame();

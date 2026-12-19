@@ -673,3 +673,106 @@ fn promised_awaiting_feedback_times_out_and_ignores_stale_timeout() {
     );
     assert_eq!(state, State::Idle);
 }
+
+#[test]
+fn dirty_tree_holds_file_move_and_defers_drop_feedback_until_next_frame() {
+    #[derive(Default)]
+    struct Model {
+        tick: u32,
+    }
+
+    fn view(m: &Model, _: &mut crate::Cx<Model>) -> crate::El {
+        let _ = m.tick;
+        crate::el()
+            .key("root")
+            .size(200.0, 200.0)
+            .child(
+                crate::el()
+                    .key("accept")
+                    .size(100.0, 100.0)
+                    .on_drop_files(|_: &mut Model, _, _| {}),
+            )
+    }
+
+    let mut rt =
+        crate::Runtime::new(Model::default(), view, (200.0, 200.0), crate::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.drag_files_with(
+        vec![PathBuf::from("secret.pdf")],
+        Some((40.0, 40.0)),
+        Mods::default(),
+        DragOperations::COPY,
+    );
+    rt.frame(0.016);
+    assert!(!rt.core().files_held());
+    assert!(rt.drop_feedback().is_some_and(|fb| !fb.accepted_operations().is_empty()));
+
+    let guard = PromisedDragGuard::register(Arc::from([PathBuf::from("secret.pdf")]));
+    let mut seq = Seq::default();
+    let mut wl_state = State::Idle;
+    let offer = make_offer(90, 3, &[URI_LIST_MIME, guard.mime()]);
+    let _ = step_vec(
+        &mut seq,
+        &mut wl_state,
+        Event::Enter { serial: 1, surface: 9, target: Some(4), x: 40.0, y: 40.0, offer: Some(offer) },
+    );
+    let _ = step_vec(
+        &mut seq,
+        &mut wl_state,
+        Event::SetFeedback {
+            surface: 9,
+            token: 4,
+            accepted: true,
+            actions: DND_ACTION_COPY,
+            preferred: DND_ACTION_COPY,
+            position_gen: 1,
+        },
+    );
+
+    // Move to the rejecting empty region while dirtying the tree, and drop before frame 1 finishes.
+    assert!(rt.drag_files_to_with(Some((180.0, 180.0)), Mods::default(), DragOperations::COPY));
+    rt.update(|m, _| m.tick += 1);
+    let _ = step_vec(&mut seq, &mut wl_state, Event::Motion { x: 180.0, y: 180.0 });
+    assert!(step_vec(&mut seq, &mut wl_state, Event::Drop).is_empty());
+
+    // Frame 1 rebuilds the dirty tree and holds the move; drop_feedback() still reports Copy.
+    rt.frame(0.016);
+    assert!(rt.core().files_held(), "move must stay held across dirty tree rebuild");
+    assert!(rt.drop_feedback().is_some_and(|fb| !fb.accepted_operations().is_empty()));
+    assert!(!crate::window::chrome::platform_sync::should_publish_drop_feedback(
+        rt.core().files_held()
+    ));
+    assert!(matches!(wl_state, State::AwaitingPromisedFeedback { .. }));
+
+    // Frame 2 drains the held move; files_held() clears and drop_feedback() flips to none().
+    rt.frame(0.016);
+    assert!(!rt.core().files_held());
+    assert!(crate::window::chrome::platform_sync::should_publish_drop_feedback(
+        rt.core().files_held()
+    ));
+    let fb = rt.drop_feedback().expect("evaluated rejecting feedback");
+    assert_eq!(fb, &crate::DropFeedback::none());
+    let (actions, preferred) = machine::wayland_actions_from_feedback(fb);
+    let fx = step_vec(
+        &mut seq,
+        &mut wl_state,
+        Event::SetFeedback {
+            surface: 9,
+            token: 4,
+            accepted: !fb.accepted_operations().is_empty(),
+            actions,
+            preferred,
+            position_gen: 2,
+        },
+    );
+    assert_eq!(
+        fx,
+        vec![
+            Effect::EnqueueStep { surface: 9, token: 4, step: FileStep::Leave },
+            Effect::DestroyOffer(90),
+            Effect::Flush,
+        ]
+    );
+    assert_eq!(wl_state, State::Idle);
+}

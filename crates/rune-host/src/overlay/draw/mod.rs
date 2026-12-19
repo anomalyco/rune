@@ -453,7 +453,7 @@ impl OverlayCore {
         self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         crate::haptics::flush_live(app.rt_mut(), true);
-        let ime_queued = self.sync_ime(app);
+        let follow_up = self.sync_ime(app) || app.rt().files_held();
         // Hit regions paint nothing, so a frame can change only them (a full-screen drawing
         // surface turning on); no presentation follows to commit them.
         let regions_changed = self.publish_regions(app.rt()) || force_regions_changed;
@@ -461,11 +461,11 @@ impl OverlayCore {
             commit_layer(self);
         }
         self.meter.redraw(true);
-        self.dirty = ime_queued;
-        self.idle = !ime_queued;
-        self.runtime_idle = !ime_queued;
-        self.meter.set_pacing(self.pacing_state(ime_queued));
-        ime_queued
+        self.dirty = follow_up;
+        self.idle = !follow_up;
+        self.runtime_idle = !follow_up;
+        self.meter.set_pacing(self.pacing_state(follow_up));
+        follow_up
     }
 
     /// Host conditions governing whether this overlay frame may take `RuntimeCore::loop_step`

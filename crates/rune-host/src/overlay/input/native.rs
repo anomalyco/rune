@@ -460,15 +460,20 @@ impl OverlayCore {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.sync_layer_drop_interest(rt);
+            let publish =
+                crate::window::chrome::platform_sync::should_publish_drop_feedback(rt.files_held());
             if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
-                layer.set_drop_feedback(rt.drop_feedback());
+                if publish {
+                    layer.set_drop_feedback(rt.drop_feedback());
+                }
                 for (_, op) in rt.take_drop_finishes() {
                     layer.finish_drop(op);
                 }
                 return;
             }
             #[cfg(feature = "x11")]
-            if self.x11_drag_window.is_some()
+            if publish
+                && self.x11_drag_window.is_some()
                 && let Some(window) = self.live_window()
                 && let Some(fb) = rt.drop_feedback()
             {

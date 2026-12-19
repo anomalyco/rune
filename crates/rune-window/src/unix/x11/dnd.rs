@@ -10,11 +10,8 @@ use rune_x11::{self as x11, xproto::{self, EventMask}};
 
 use crate::event::WindowEvent;
 use crate::platform::x11::{
-    DND_FEEDBACK_REJECTED, DeferAction, PromisedPositionStatus, advance_feedback_gen,
-    decode_xdnd_position_root, defer_pending_status, lookup_x11_promised_drag, pack_dnd_drop_root,
-    plan_dnd_enter_cleanup, store_feedback_for_gen, unpack_dnd_drop_root, unpack_dnd_feedback,
-    unpack_dnd_feedback_gen, unpack_pending_status, x11_promised_drop_accepted,
-    x11_promised_position_status,
+    PositionDecision, decode_xdnd_position_root, lookup_x11_promised_drag, pack_dnd_drop_root,
+    plan_dnd_enter_cleanup, unpack_dnd_drop_root,
 };
 
 use super::connection::XConnection;
@@ -307,12 +304,9 @@ fn decode_percent_utf8(input: &[u8]) -> Result<String, Utf8Error> {
 }
 impl X11WindowInner {
     pub(crate) fn clear_dnd_session(&self) {
-        advance_feedback_gen(&self.dnd_feedback_state);
         self.dnd_hover_root.store(0, Ordering::Release);
         self.dnd_drop_root.store(0, Ordering::Release);
-        if let Some((source, count)) =
-            unpack_pending_status(self.pending_dnd_status.swap(0, Ordering::SeqCst))
-        {
+        if let Some((source, count)) = self.dnd_feedback.clear_session() {
             send_xdnd_status_count(&self.xconn, self.xwindow, source, DndState::Rejected, count);
             self.xconn.xcb().flush().ok();
         }
@@ -320,22 +314,16 @@ impl X11WindowInner {
 
     pub(crate) fn set_dnd_feedback_managed(&self, managed: bool) {
         self.dnd_feedback_managed.store(managed, Ordering::Release);
-        if !managed
-            && let Some((source, count)) =
-                unpack_pending_status(self.pending_dnd_status.swap(0, Ordering::SeqCst))
-        {
+        if !managed && let Some((source, count)) = self.dnd_feedback.take_pending() {
             send_xdnd_status_count(&self.xconn, self.xwindow, source, DndState::Rejected, count);
             self.xconn.xcb().flush().ok();
         }
     }
 
     pub(crate) fn set_dnd_feedback(&self, accepted: bool, expected_gen: Option<u64>) {
-        if let Some((source, count)) = store_feedback_for_gen(
-            &self.dnd_feedback_state,
-            &self.pending_dnd_status,
-            accepted,
-            expected_gen,
-        ) {
+        if let Some((source, count, accepted)) =
+            self.dnd_feedback.set_feedback_for_gen(expected_gen, accepted)
+        {
             let state = if accepted { DndState::Accepted } else { DndState::Rejected };
             send_xdnd_status_count(&self.xconn, self.xwindow, source, state, count);
             self.xconn.xcb().flush().ok();
@@ -343,7 +331,7 @@ impl X11WindowInner {
     }
 
     pub(crate) fn dnd_feedback_gen(&self) -> u64 {
-        unpack_dnd_feedback_gen(self.dnd_feedback_state.load(Ordering::Acquire))
+        self.dnd_feedback.generation()
     }
 
     pub(crate) fn dnd_hover_root_position(&self) -> Option<(i32, i32)> {
@@ -500,45 +488,25 @@ impl X11EventProcessor {
                 return;
             };
             win.dnd_hover_root.store(pack_dnd_drop_root(pos.0, pos.1), Ordering::Release);
-            if pos_changed {
-                advance_feedback_gen(&win.dnd_feedback_state);
-            }
-            let feedback = unpack_dnd_feedback(win.dnd_feedback_state.load(Ordering::Acquire));
             let managed = win.dnd_feedback_managed.load(Ordering::Acquire);
-            match x11_promised_position_status(feedback, managed) {
-                PromisedPositionStatus::Accept => {
-                    self.dnd.send_status(ev.window, source, DndState::Accepted);
+            let outcome = win.dnd_feedback.on_position(source, !pos_changed, managed);
+            if let Some((old_source, old_count)) = outcome.displaced {
+                send_xdnd_status_count(
+                    &self.xconn,
+                    ev.window,
+                    old_source,
+                    DndState::Rejected,
+                    old_count,
+                );
+            }
+            match outcome.decision {
+                PositionDecision::Reply { source: reply_src, count, accepted } => {
+                    let state = if accepted { DndState::Accepted } else { DndState::Rejected };
+                    send_xdnd_status_count(&self.xconn, ev.window, reply_src, state, count);
                 }
-                PromisedPositionStatus::Reject => {
-                    self.dnd.send_status(ev.window, source, DndState::Rejected);
-                }
-                PromisedPositionStatus::Defer => {
-                    let outcome = defer_pending_status(
-                        &win.dnd_feedback_state,
-                        &win.pending_dnd_status,
-                        source,
-                    );
-                    if let Some((old_source, old_count)) = outcome.displaced {
-                        send_xdnd_status_count(
-                            &self.xconn,
-                            ev.window,
-                            old_source,
-                            DndState::Rejected,
-                            old_count,
-                        );
-                    }
-                    match outcome.action {
-                        DeferAction::SendNow { source: reply_src, count, accepted } => {
-                            let state =
-                                if accepted { DndState::Accepted } else { DndState::Rejected };
-                            send_xdnd_status_count(&self.xconn, ev.window, reply_src, state, count);
-                        }
-                        DeferAction::Deferred => {
-                            win.redraw_requested.store(true, Ordering::Release);
-                            win.wake_pipe.wake();
-                        }
-                        DeferAction::AlreadySent => {}
-                    }
+                PositionDecision::Defer => {
+                    win.redraw_requested.store(true, Ordering::Release);
+                    win.wake_pipe.wake();
                 }
             }
             self.xconn.xcb().flush().ok();
@@ -579,14 +547,12 @@ impl X11EventProcessor {
                 return;
             }
             let win = windows.get(&ev.window).and_then(Weak::upgrade);
-            let (feedback, managed) = win.as_ref().map_or((DND_FEEDBACK_REJECTED, true), |w| {
-                (
-                    unpack_dnd_feedback(w.dnd_feedback_state.load(Ordering::Acquire)),
-                    w.dnd_feedback_managed.load(Ordering::Acquire),
-                )
-            });
             let released = drop_released.load(Ordering::Acquire);
-            if !x11_promised_drop_accepted(released, feedback, managed) {
+            let accepted = win.as_ref().is_some_and(|w| {
+                let managed = w.dnd_feedback_managed.load(Ordering::Acquire);
+                w.dnd_feedback.accept_drop(released, managed)
+            });
+            if !accepted {
                 if let Some(w) = win.as_ref() {
                     w.clear_dnd_session();
                 }
@@ -602,7 +568,6 @@ impl X11EventProcessor {
                 return;
             }
             if let Some(w) = win.as_ref() {
-                w.pending_dnd_status.swap(0, Ordering::SeqCst);
                 w.dnd_hover_root.store(0, Ordering::Release);
                 if let Some((rx, ry)) = self.dnd.last_root_pos {
                     w.dnd_drop_root.store(pack_dnd_drop_root(rx, ry), Ordering::Release);

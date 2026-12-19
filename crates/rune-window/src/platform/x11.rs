@@ -20,11 +20,8 @@ macro_rules! if_x11 {
 pub use super::x11_dnd::X11PromisedDragGuard;
 #[allow(unused_imports)]
 pub(crate) use super::x11_dnd::{
-    DND_FEEDBACK_REJECTED, DeferAction, PromisedPositionStatus, advance_feedback_gen,
-    decode_xdnd_position_root, defer_pending_status, lookup_x11_promised_drag, pack_dnd_drop_root,
-    plan_dnd_enter_cleanup, store_feedback_for_gen, unpack_dnd_drop_root, unpack_dnd_feedback,
-    unpack_dnd_feedback_gen, unpack_pending_status, x11_promised_drop_accepted,
-    x11_promised_position_status,
+    PositionDecision, X11DndFeedbackState, decode_xdnd_position_root, lookup_x11_promised_drag,
+    pack_dnd_drop_root, plan_dnd_enter_cleanup, unpack_dnd_drop_root,
 };
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "x11"))]
