@@ -40,6 +40,7 @@ use crate::flags::Flag;
 use crate::flags::FlagMode;
 use crate::flags::FlagSetPool;
 use crate::flags::decode_single_flag;
+use crate::flags::is_variation_selector;
 use crate::flags::push_flag_alias;
 use crate::flags::resolve_flag_set;
 
@@ -689,9 +690,15 @@ fn push_compound_rule(
                 return Err(HunspellError::InvalidDirective { line });
             }
             match mode {
-                FlagMode::Short | FlagMode::Utf8 => {
+                FlagMode::Short => {
                     let (tok, after) = rest.split_at(first.len_utf8());
                     let flag = decode_single_flag(mode, tok, line, scratch)?;
+                    (flag, after)
+                }
+                FlagMode::Utf8 => {
+                    let (tok, after_base) = rest.split_at(first.len_utf8());
+                    let flag = decode_single_flag(mode, tok, line, scratch)?;
+                    let after = after_base.trim_start_matches(is_variation_selector);
                     (flag, after)
                 }
                 FlagMode::Long => {
