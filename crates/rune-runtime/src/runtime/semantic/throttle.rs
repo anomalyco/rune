@@ -302,19 +302,20 @@ impl State {
                 *state = State::Rest;
                 Effects::one(Effect::SyncNow)
             }
-            State::Defer { .. } | State::CommitCooldown { .. } | State::HoldingCommit { .. }
-                if urgent =>
-            {
-                *state = State::Rest;
-                Effects::one(Effect::SyncNow)
-            }
             State::Defer { cap_due, settle_due } => {
                 if now >= settle_due || now >= cap_due {
                     *state = State::SettleCooldown { last_sync: now };
                     Effects::one(Effect::SyncNow)
+                } else if urgent {
+                    *state = State::Rest;
+                    Effects::one(Effect::SyncNow)
                 } else {
                     Effects::none()
                 }
+            }
+            State::CommitCooldown { .. } | State::HoldingCommit { .. } if urgent => {
+                *state = State::Rest;
+                Effects::one(Effect::SyncNow)
             }
             State::CommitCooldown { last_sync } => {
                 if now >= last_sync + interval {

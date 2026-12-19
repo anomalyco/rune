@@ -681,13 +681,24 @@ fn intern_role_round_trips_every_canonical_role_and_rejects_invalid_and_non_cano
     assert_eq!(CONST_OPTION, Some("option"));
     assert_eq!(CONST_INVALID, None);
 
+    let intern: fn(&str) -> Option<&'static str> = intern_role;
     for (i, row) in ROLES.iter().enumerate() {
         let owned = row.name.to_owned();
-        let interned = intern_role(&owned).unwrap_or_else(|| panic!("missing role {}", row.name));
+        let interned: &'static str =
+            intern(&owned).unwrap_or_else(|| panic!("missing role {}", row.name));
         assert_eq!(interned, row.name);
+        // `ROLES` is a `const` slice in `rune-el`, so `intern_role` and this crate can observe
+        // distinct promoted copies across crates/CGUs; check it does not alias the caller buffer
+        // and returns a stable address across calls instead of leaking per call.
         assert!(
-            std::ptr::eq(interned, row.name),
-            "intern_role must return the static slice from ROLES for {}",
+            !std::ptr::eq(interned.as_ptr(), owned.as_ptr()),
+            "intern_role must not borrow the caller buffer for {}",
+            row.name
+        );
+        let again = intern(&row.name.to_owned()).expect("repeat intern");
+        assert!(
+            std::ptr::eq(interned, again),
+            "intern_role must return the same static slice across calls for {}",
             row.name
         );
         assert_eq!(index(&owned), Some(i as u8));

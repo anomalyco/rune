@@ -516,7 +516,28 @@ impl<'a> SemanticView<'a> {
     /// ambient/visual sources `CARET_PULSE | ICON_ANIM | LOOP | TEXT_FILL | VIDEO | SHADER_CLOCK`).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
-    #[doc(hidden)] pub fn spatial_non_streaming_motion_active(self) -> bool {
+    #[doc(hidden)]
+    pub fn spatial_non_streaming_motion_active(self) -> bool {
+        self.spatial_motion_ignoring(0)
+    }
+
+    /// Whether non-streaming spatial motion should defer concurrent `GROWTH | REVEAL` streaming.
+    ///
+    /// Matches [`Self::spatial_non_streaming_motion_active`] except it ignores `AnimSource::TRACKS`
+    /// because an unfolding or appending `.growth()` / `.reveal()` commit animates its own
+    /// container-height track alongside `GROWTH | REVEAL`; concurrent scroll, drag,
+    /// `live_size_springs`, window moves, and other spatial sources (`LIVE`, `SCALE_SETTLE`,
+    /// `TEXT_FLIGHT`, `VIRTUAL_FILL`) still keep streaming deferred.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn spatial_motion_blocking_streaming(self) -> bool {
+        self.spatial_motion_ignoring(crate::runtime::AnimSource::TRACKS)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    fn spatial_motion_ignoring(self, extra_ignored: u16) -> bool {
         use crate::runtime::AnimSource;
         const STREAMING: u16 = AnimSource::GROWTH | AnimSource::REVEAL;
         const NON_SPATIAL: u16 = AnimSource::CARET_PULSE
@@ -533,7 +554,7 @@ impl<'a> SemanticView<'a> {
             || self.core.host.window_motion_moving()
             || (self.core.animating && {
                 let sources = self.core.motion.anim_sources();
-                sources == 0 || (sources & !(STREAMING | NON_SPATIAL)) != 0
+                sources == 0 || (sources & !(STREAMING | NON_SPATIAL | extra_ignored)) != 0
             })
     }
 }

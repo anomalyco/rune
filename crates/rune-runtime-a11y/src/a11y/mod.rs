@@ -79,10 +79,17 @@ pub(crate) fn paced_bounds_mode(
     use crate::a11y_ext::SemanticViewA11yExt;
 
     let mut streaming = turn.live_visible && tree::streaming_active(view);
-    // Keep `motion` active when spatial non-streaming motion (scroll, drag, `live_size_springs`,
-    // layout tracks, or window move) runs concurrently with `GROWTH | REVEAL` streaming so
-    // streaming cannot break out of `State::Defer` into a mid-slide `BoundsMode::Emit`.
-    let mut motion = turn.live_visible && view.spatial_non_streaming_motion_active();
+    // Keep `motion` active when concurrent spatial non-streaming motion (scroll, drag,
+    // `live_size_springs`, window move, or non-track spatial sources) runs alongside
+    // `GROWTH | REVEAL` streaming so it cannot break out of `State::Defer` into a mid-slide
+    // `BoundsMode::Emit`, while letting a streaming stack's own container-height `TRACKS` spring
+    // take streaming pacing (Frame-0 sync and 80 ms cooldown; commit-free frames still defer).
+    let mut motion = turn.live_visible
+        && if streaming {
+            view.spatial_motion_blocking_streaming()
+        } else {
+            view.spatial_non_streaming_motion_active()
+        };
     let pending_commit = tree::has_pending_commit(view);
     let commit_free_streaming = streaming
         && !motion

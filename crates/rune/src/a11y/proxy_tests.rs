@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use rune_a11y::{
     Action as Ak, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
-    Node, NodeId, Point, Rect, TextDirection, Toggled, TreeId, TreeUpdate,
+    Node, NodeId, Point, Rect, Role, TextDirection, Toggled, TreeId, TreeUpdate,
 };
 use rune_core::fx::FxHashMap;
 
@@ -286,8 +286,12 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
         (250.0, 150.0),
     );
     let ids = ["left", "right", "out", "touch", "sibling"].map(|k| mirror.by_key(k).unwrap().0);
-    let [run_id, rtl_id, grid_id] =
+    let [text_child_id, rtl_id, grid_id] =
         ["text", "rtl", "grid"].map(|k| mirror.by_key(k).unwrap().1.children()[0]);
+    let (inline_id, inline_node) = mirror.by_key("inline").unwrap();
+    assert_eq!((text_child_id, inline_node.role()), (inline_id, Role::Link));
+    let run_id = inline_node.children()[0];
+    assert_eq!(mirror.nodes[&run_id].role(), Role::TextRun);
     let parent_tx = |mirror: &TreeMirror, mut id: NodeId| {
         let mut tx = 0.0;
         while let Some(&p) = mirror.parent.get(&id) {
@@ -305,7 +309,6 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
             + f64::from(node.character_positions().unwrap()[0])
     };
     let original_char_x = ltr_x(&mirror, run_id);
-    let (inline_id, inline_node) = mirror.by_key("inline").unwrap();
     let original_link_x0 = parent_tx(&mirror, inline_id) + inline_node.bounds().unwrap().x0;
     let rtl_x = |mirror: &TreeMirror, id: NodeId| {
         let node = &mirror.nodes[&id];
