@@ -16278,3 +16278,137 @@ test('mount marks [data-rune-a11y] with translate="no" and class="notranslate" w
         }
     }
 });
+
+test('forwardPointerToCanvas and forwardWheelToCanvas unconditionally pin offsetX/offsetY against Chromium HiDPI dispatch scaling (#10252)', () => {
+    const origPE = globalThis.PointerEvent;
+    const origWE = globalThis.WheelEvent;
+    const dpr = 2;
+
+    // Models Chromium/Blink's synthetic MouseEvent.prototype.offsetX/Y getter:
+    // before dispatch, offsetX/Y equal clientX/Y (matching canvas at 0,0 and bypassing any
+    // conditional check); during dispatch, Blink recomputes target-relative offsets divided by DPR
+    // unless own properties shadow the prototype getter.
+    class BlinkHiDpiEvent {
+        constructor(type, init = {}) {
+            this.type = type;
+            this.defaultPrevented = false;
+            Object.assign(this, init);
+            this._targetRect = null;
+        }
+        get offsetX() {
+            if (!this._targetRect) return this.clientX ?? 0;
+            return ((this.clientX ?? 0) - this._targetRect.left) / dpr;
+        }
+        get offsetY() {
+            if (!this._targetRect) return this.clientY ?? 0;
+            return ((this.clientY ?? 0) - this._targetRect.top) / dpr;
+        }
+        preventDefault() { this.defaultPrevented = true; }
+    }
+    class BlinkPointerEvent extends BlinkHiDpiEvent {}
+    class BlinkWheelEvent extends BlinkHiDpiEvent {}
+
+    Object.defineProperty(globalThis, 'PointerEvent', { value: BlinkPointerEvent, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'WheelEvent', { value: BlinkWheelEvent, configurable: true, writable: true });
+
+    try {
+        // 1. Full-viewport canvas at (0, 0) via nativeViewsShield (mouse, pen, touch, and wheel).
+        {
+            const { canvas, doc, h } = setup();
+            const origDispatch = canvas.dispatchEvent.bind(canvas);
+            canvas.dispatchEvent = ev => {
+                if (ev instanceof BlinkHiDpiEvent) ev._targetRect = canvas.getBoundingClientRect();
+                return origDispatch(ev);
+            };
+            try {
+                const clipEl = doc.createElement('div');
+                const containerEl = doc.createElement('div');
+                clipEl.append(containerEl);
+                bridge.attachNativeView(h, '1', clipEl, containerEl, true);
+                const shieldCp = "path(evenodd, 'M0 0H1400V900H0Z M20 40H320V240H20Z')";
+                const nums = new Float64Array([1, 20, 40, 300, 200, 0, 0, 300, 200, 1, 0, 0, 32]);
+                bridge.syncNativeViews(h, 1, false, nums, '', true, shieldCp);
+
+                const seen = [];
+                for (const name of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'pointerover', 'pointerout', 'wheel']) {
+                    canvas.addEventListener(name, ev => {
+                        seen.push({
+                            type: ev.type,
+                            pointerType: ev.pointerType ?? null,
+                            ox: ev.offsetX,
+                            oy: ev.offsetY,
+                            ownX: Object.prototype.hasOwnProperty.call(ev, 'offsetX'),
+                            ownY: Object.prototype.hasOwnProperty.call(ev, 'offsetY'),
+                            cfgX: Object.getOwnPropertyDescriptor(ev, 'offsetX')?.configurable ?? false,
+                            cfgY: Object.getOwnPropertyDescriptor(ev, 'offsetY')?.configurable ?? false,
+                        });
+                    });
+                }
+
+                h.nativeViewsShield.dispatchEvent({ type: 'pointerover', pointerType: 'mouse', pointerId: 1, clientX: 1234, clientY: 28 });
+                h.nativeViewsShield.dispatchEvent({ type: 'pointerdown', pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1, clientX: 1234, clientY: 28, preventDefault() {} });
+                h.nativeViewsShield.dispatchEvent({ type: 'pointermove', pointerType: 'pen', pointerId: 2, button: -1, buttons: 1, clientX: 840, clientY: 160 });
+                h.nativeViewsShield.dispatchEvent({ type: 'pointerup', pointerType: 'mouse', pointerId: 1, button: 0, buttons: 0, clientX: 1234, clientY: 28 });
+                h.nativeViewsShield.dispatchEvent({ type: 'pointercancel', pointerType: 'touch', pointerId: 7, clientX: 300, clientY: 420 });
+                h.nativeViewsShield.dispatchEvent({ type: 'pointerout', pointerType: 'mouse', pointerId: 1, clientX: 1234, clientY: 28 });
+                h.nativeViewsShield.dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: 10, clientX: 1234, clientY: 28, preventDefault() {} });
+
+                assert.deepEqual(seen, [
+                    { type: 'pointerover', pointerType: 'mouse', ox: 1234, oy: 28, ownX: true, ownY: true, cfgX: true, cfgY: true },
+                    { type: 'pointerdown', pointerType: 'mouse', ox: 1234, oy: 28, ownX: true, ownY: true, cfgX: true, cfgY: true },
+                    { type: 'pointermove', pointerType: 'pen', ox: 840, oy: 160, ownX: true, ownY: true, cfgX: true, cfgY: true },
+                    { type: 'pointerup', pointerType: 'mouse', ox: 1234, oy: 28, ownX: true, ownY: true, cfgX: true, cfgY: true },
+                    { type: 'pointercancel', pointerType: 'touch', ox: 300, oy: 420, ownX: true, ownY: true, cfgX: true, cfgY: true },
+                    { type: 'pointerout', pointerType: 'mouse', ox: 1234, oy: 28, ownX: true, ownY: true, cfgX: true, cfgY: true },
+                    { type: 'wheel', pointerType: null, ox: 1234, oy: 28, ownX: true, ownY: true, cfgX: true, cfgY: true },
+                ]);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 2. Offset + bordered embedded canvas via a11y link forwarding (pointer and wheel).
+        {
+            const { canvas, h } = setup();
+            canvas.getBoundingClientRect = () => ({ left: 40, top: 20, right: 640, bottom: 420, width: 600, height: 400 });
+            canvas.clientLeft = 2;
+            canvas.clientTop = 3;
+            const origDispatch = canvas.dispatchEvent.bind(canvas);
+            canvas.dispatchEvent = ev => {
+                if (ev instanceof BlinkHiDpiEvent) ev._targetRect = canvas.getBoundingClientRect();
+                return origDispatch(ev);
+            };
+            try {
+                const seen = [];
+                canvas.addEventListener('pointerdown', ev => seen.push({ type: ev.type, ox: ev.offsetX, oy: ev.offsetY }));
+                canvas.addEventListener('wheel', ev => seen.push({ type: ev.type, ox: ev.offsetX, oy: ev.offsetY }));
+
+                bridge.syncA11y(h, JSON.stringify([{
+                    k: 'text', p: '#0/docs', r: [20, 20, 120, 30], t: 'Docs',
+                    u: [{ t: 'Docs', h: 'https://example.com', p: '#0/docs', i: 0 }],
+                }]));
+                const link = h.a11y.querySelectorAll('a[href]')[0];
+                h.a11y.dispatchEvent({
+                    type: 'pointerdown', target: link, pointerType: 'touch', pointerId: 5,
+                    clientX: 142, clientY: 83, preventDefault() {},
+                });
+                h.a11y.dispatchEvent({
+                    type: 'wheel', target: link, deltaX: 0, deltaY: 20,
+                    clientX: 142, clientY: 83, preventDefault() {},
+                });
+
+                assert.deepEqual(seen, [
+                    { type: 'pointerdown', ox: 100, oy: 60 },
+                    { type: 'wheel', ox: 100, oy: 60 },
+                ]);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+    } finally {
+        if (origPE === undefined) delete globalThis.PointerEvent;
+        else Object.defineProperty(globalThis, 'PointerEvent', { value: origPE, configurable: true, writable: true });
+        if (origWE === undefined) delete globalThis.WheelEvent;
+        else Object.defineProperty(globalThis, 'WheelEvent', { value: origWE, configurable: true, writable: true });
+    }
+});
