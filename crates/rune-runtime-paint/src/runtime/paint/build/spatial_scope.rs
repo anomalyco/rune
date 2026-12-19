@@ -17,11 +17,14 @@ use crate::runtime::paint::soft_edges::{inherit_fade, mixed_fade_overlap_mask};
 use crate::runtime::paint::spatial::{
     self, SpatialEntry, SpatialPureScrollStamp, SpatialSticky, has_nonzero_fade,
 };
+use rune_motion::NodeId;
+
 use crate::runtime::{HashMap, types::ScrollState};
 
 use super::*;
 
 const MAX_SPATIAL_RETRIES: u8 = 32;
+const MAX_FAST_RIGID_TRACKS: usize = 32;
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 #[inline(always)] fn fx_step(acc: u64, word: u64) -> u64 { (acc.rotate_left(5) ^ word).wrapping_mul(FX_K) }
@@ -187,8 +190,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let pe = self.paint.spatial.entries[usize::from(parent_sid)];
         let entry = SpatialEntry {
             parent: parent_sid, node_id: self.tree.nodes[i].id, node_idx: i, is_sticky: true,
-            snap_int: pe.snap_int, rigid_corr_px: pe.rigid_corr_px, pixel_locked_y: pe.pixel_locked_y,
-            sticky: Some(spec), ..SpatialEntry::IDENTITY
+            snap_int: pe.snap_int, outline_glide: pe.outline_glide, rigid_corr_px: pe.rigid_corr_px,
+            pixel_locked_y: pe.pixel_locked_y, sticky: Some(spec), ..SpatialEntry::IDENTITY
         };
         let Some(sid) = self.paint.spatial.push_entry(entry, s) else { self.spill_active_spatial(); return 1.0; };
         self.paint.spatial.active_stack.push((i, sid));
@@ -231,7 +234,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return false;
         }
         let pc_orig = *a.pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(a.pinh));
-        if pc_orig.in_scroll || pc_orig.snap_phase != 0.0 || pc_orig.snap_phase_err != 0.0 || pc_orig.rigid_gliding != [false; 2] || pc_orig.group_hidden || pc_orig.group_rect != inh::DEFAULT_GROUP_RECT {
+        if pc_orig.in_scroll || pc_orig.scroll_rigid_err != 0.0 || pc_orig.snap_phase != 0.0 || pc_orig.snap_phase_err != 0.0 || pc_orig.rigid_gliding != [false; 2] || pc_orig.group_hidden || pc_orig.group_rect != inh::DEFAULT_GROUP_RECT {
             return false;
         }
         let n = &self.tree.nodes[a.i];
@@ -249,6 +252,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             || a.loop_drawn || n.looping.is_some() || n.growth.is_some()
             || self.motion.growth_active() || !self.paint.row_dy.is_empty()
             || self.scroll.requests.has_keeps() || self.paint.has_active_retained_layers()
+            || (self.tree.has_sticky && !self.commit.virtuals.is_empty() && self.scroll.sticky_frame.is_ancestor(a.i))
             || (has_edge_fade && (n.scroll_edges.fade_style.has_blur()
                 || n.scroll_edges.fade_style.below_sticky
                 || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(a.i))))
@@ -270,14 +274,15 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let drawn_x = if n.scroll_axes.x() { f64::from(st.drawn_x) } else { 0.0 };
         let locks_y = self.reduced_motion || self.snaps_scroll_y(a.s);
         let snap_int = [!nc.rigid_gliding[0], !nc.rigid_gliding[1] || locks_y];
+        let outline_glide = (!snap_int[0] || !snap_int[1]) && self.text.draws_outline_glides();
         let snap_phase_px = [0.0, f64::from(nc.snap_phase) + nc.snap_phase_err];
         let rigid_corr_px = [if !snap_int[0] { nc.rigid_corr[0] } else { 0.0 }, if !snap_int[1] { nc.rigid_corr[1] } else { 0.0 }];
         let authored_fade_pt = n.clip_axes().unwrap_or(ClipAxes::Both).mask_fade(n.vis.clip.unwrap_or([0.0; 4]));
         let entry = SpatialEntry {
             parent: parent_sid, node_id: id, node_idx: a.i, is_sticky: false,
             scroll_axes: [n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
-            has_scroll_y_state, pixel_locked_y: !a.snap_off && locks_y, has_edge_fade, snap_int,
-            offset_pt: [-drawn_x, -drawn_y], snap_phase_px, rigid_corr_px,
+            has_scroll_y_state, pixel_locked_y: !a.snap_off && locks_y, has_edge_fade, snap_int, outline_glide,
+            offset_pt: [-drawn_x, -drawn_y], pre_rigid_pt: a.pre_offset.2, snap_phase_px, rigid_corr_px,
             local_clip_px: *a.clip, own_bounds_px: a.r, authored_fade_pt,
             outer_fade: a.outer_fade, fade: (*a.fade, *a.fade_origin),
             round_clip: *a.rounded, presented_bottom_pt: a.presented_bottom_pt,
@@ -359,12 +364,15 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let commit_gen = self.commit.commit_gen();
         let mut next_offsets = [[0.0f64; 2]; MAX_SPATIAL_NODES];
         let mut next_holds = [None; MAX_SPATIAL_NODES];
-        let mut next_fades: Vec<(usize, ([f32; 4], [f32; 4]))> = Vec::new();
+        let mut next_fades = [([0.0f32; 4], [0.0f32; 4]); MAX_SPATIAL_NODES];
+        let mut next_fade_sids = [0u16; MAX_SPATIAL_NODES];
+        let mut next_fade_len = 0usize;
+        let mut offset_changed = [false; MAX_SPATIAL_NODES];
         for sid in 1..len {
             let e = self.paint.spatial.entries[sid];
             if self.tree.nodes.get(e.node_idx).is_none_or(|n| n.id != e.node_id) { return false; }
             if e.is_sticky { continue; }
-            if e.snap_int != [true, true] { return false; }
+            if always_snap && (e.snap_int != [true, true] || e.outline_glide) { return false; }
             let Some(st) = self.scroll.scrolls.get(&e.node_id) else { return false; };
             if st.slack.height() != 0.0 || (!e.scroll_axes[0] && st.x.offset != 0.0) { return false; }
             let drawn_y = if e.has_scroll_y_state {
@@ -376,10 +384,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 dy
             } else { 0.0 };
             let drawn_x = if e.scroll_axes[0] { f64::from(grid(st.x.shift() as f32, s)) } else { 0.0 };
-            if !always_snap && ((-drawn_x - e.offset_pt[0]) != 0.0 || (-drawn_y - e.offset_pt[1]) != 0.0) {
-                return false;
-            }
             next_offsets[sid] = [-drawn_x, -drawn_y];
+            offset_changed[sid] = next_offsets[sid] != e.offset_pt;
             if e.has_edge_fade {
                 if self.tree.nodes[e.node_idx].scroll_edges.fade_style.has_blur() { return false; }
                 let (own_f, own_o) = self.scroll_edge_fade(e.node_idx, e.authored_fade_pt, e.own_bounds_px, s, e.presented_bottom_pt);
@@ -388,15 +394,26 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 }
                 let (mut f, mut o) = e.outer_fade;
                 inherit_fade(&mut f, &mut o, e.local_clip_px, own_o, own_f);
-                next_fades.push((sid, (f, o)));
+                next_fade_sids[next_fade_len] = sid as u16;
+                next_fades[next_fade_len] = (f, o);
+                next_fade_len += 1;
             }
         }
-        for sid in 1..len {
-            if !self.paint.spatial.entries[sid].is_sticky { self.paint.spatial.entries[sid].offset_pt = next_offsets[sid]; }
-        }
-        for &(sid, fade) in &next_fades { self.paint.spatial.entries[sid].fade = fade; }
         let prev_hash = self.paint.spatial.content_hash();
-        if !self.paint.spatial.flatten_within_populated(s, vp) { return false; }
+        let committed = if always_snap {
+            for sid in 1..len {
+                let e = &mut self.paint.spatial.entries[sid];
+                if !e.is_sticky { e.offset_pt = next_offsets[sid]; }
+                e.rigid_corr_px = [0.0; 2];
+            }
+            for k in 0..next_fade_len {
+                self.paint.spatial.entries[usize::from(next_fade_sids[k])].fade = next_fades[k];
+            }
+            self.paint.spatial.flatten_within_populated(s, vp)
+        } else {
+            try_commit_spatial_rigid_scroll(self, len, s, vp, &next_offsets, (&next_fade_sids, &next_fades, next_fade_len))
+        };
+        if !committed { return false; }
         if self.paint.spatial.content_hash() != prev_hash {
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
             self.paint.bump_drawn_gen();
@@ -418,6 +435,12 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                     (st.held, st.drawn, st.paint_drawn_y, st.paint_exact_y, st.paint_scroll_idx) = (held, hold, dy, off, Some(e.node_idx));
                     st.snap_phase.note_still(dy, off);
                 }
+                if always_snap && offset_changed[sid]
+                    && let Some(ps) = self.paint.pixel_snap.get_mut()
+                    && ps.has_rigid_track(e.node_id)
+                {
+                    ps.advance_rigid_raw(e.node_id, spatial_rigid_raw(&e, e.offset_pt, s));
+                }
             }
         }
         if stuck_changed {
@@ -430,6 +453,101 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         { self.paint.spatial.fast_scroll_hits = self.paint.spatial.fast_scroll_hits.saturating_add(1); }
         true
     }
+}
+
+fn spatial_rigid_input(e: &SpatialEntry, offset_pt: [f64; 2]) -> ([f32; 2], InhCold) {
+    let sp = e.snap_phase_px[1] as f32;
+    let mut cold = InhCold {
+        snap_phase: sp,
+        snap_phase_err: e.snap_phase_px[1] - f64::from(sp),
+        ..InhCold::DEFAULT
+    };
+    let mut rigid = e.pre_rigid_pt;
+    if e.has_scroll_y_state {
+        let drawn_y = -offset_pt[1];
+        let drawn32 = drawn_y as f32;
+        if drawn_y != f64::from(drawn32)
+            || drawn_y.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD
+        {
+            scroll_pose::add_f64_err(&mut rigid[1], &mut cold.scroll_rigid_err, -drawn_y);
+        } else {
+            rigid[1] -= drawn32;
+        }
+        cold.in_scroll = true;
+    }
+    if e.scroll_axes[0] {
+        rigid[0] -= (-offset_pt[0]) as f32;
+    }
+    (rigid, cold)
+}
+
+fn spatial_rigid_raw(e: &SpatialEntry, offset_pt: [f64; 2], s: f32) -> [f32; 2] {
+    let (rigid, cold) = spatial_rigid_input(e, offset_pt);
+    [
+        pixel_snap::quantize_px(rigid[0] * s),
+        scroll_pose::quantize_rigid_y(rigid[1], cold.scroll_rigid_err, cold.snap_phase, cold.snap_phase_err, s),
+    ]
+}
+
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn try_commit_spatial_rigid_scroll(
+    rt: &mut RuntimeCore,
+    len: usize,
+    s: f32,
+    vp: [f32; 4],
+    next_offsets: &[[f64; 2]; MAX_SPATIAL_NODES],
+    (fade_sids, fades, fade_len): (&[u16; MAX_SPATIAL_NODES], &[([f32; 4], [f32; 4]); MAX_SPATIAL_NODES], usize),
+) -> bool {
+    let mut saved: [Option<(NodeId, Option<pixel_snap::rigid::RigidTrack>)>; MAX_FAST_RIGID_TRACKS] =
+        [None; MAX_FAST_RIGID_TRACKS];
+    let mut saved_len = 0usize;
+    let frame_snap = rt.paint.pixel_snap.or_insert().begin_rigid_frame(
+        rt.t, [vp[2], vp[3]], rt.settled, rt.reduced_motion, rt.host.renderer_kind.is_cpu(),
+    );
+    let draws_outline = rt.text.draws_outline_glides();
+    let locks_y = rt.reduced_motion || rt.snaps_scroll_y(s);
+    let mut next_rigid_corr = [[0.0f32; 2]; MAX_SPATIAL_NODES];
+    let mut ok = true;
+    for sid in 1..len {
+        let e = rt.paint.spatial.entries[sid];
+        if e.is_sticky {
+            next_rigid_corr[sid] = next_rigid_corr[usize::from(e.parent)];
+            continue;
+        }
+        if saved_len >= MAX_FAST_RIGID_TRACKS { ok = false; break; }
+        saved[saved_len] = Some((e.node_id, rt.paint.pixel_snap.or_init().rigid_track(e.node_id)));
+        saved_len += 1;
+        let (next_rigid, mut next_cold) = spatial_rigid_input(&e, next_offsets[sid]);
+        let scroll_y = (e.has_scroll_y_state.then_some(-next_offsets[sid][1]), false);
+        rt.step_node_rigid_glide(e.node_idx, &InhCold::DEFAULT, &mut next_cold, next_rigid, scroll_y, s);
+        let next_snap_int = [!next_cold.rigid_gliding[0], !next_cold.rigid_gliding[1] || locks_y];
+        let next_outline_glide = (!next_snap_int[0] || !next_snap_int[1]) && draws_outline;
+        if next_snap_int != e.snap_int || next_outline_glide != e.outline_glide { ok = false; break; }
+        next_rigid_corr[sid] = [
+            if !next_snap_int[0] { next_cold.rigid_corr[0] } else { 0.0 },
+            if !next_snap_int[1] { next_cold.rigid_corr[1] } else { 0.0 },
+        ];
+    }
+    if ok {
+        for sid in 1..len {
+            let e = &mut rt.paint.spatial.entries[sid];
+            if !e.is_sticky { e.offset_pt = next_offsets[sid]; }
+            e.rigid_corr_px = next_rigid_corr[sid];
+        }
+        for k in 0..fade_len {
+            rt.paint.spatial.entries[usize::from(fade_sids[k])].fade = fades[k];
+        }
+        ok = rt.paint.spatial.flatten_within_populated(s, vp);
+    }
+    if !ok {
+        let ps = rt.paint.pixel_snap.or_insert();
+        for k in (0..saved_len).rev() {
+            if let Some((id, prev_tr)) = saved[k] { ps.restore_rigid_track(id, prev_tr); }
+        }
+        ps.restore_rigid_frame(frame_snap);
+    }
+    ok
 }
 
 fn non_spatial_scroll_mix(scrolls: &HashMap<NodeId, ScrollState>, entries: &[SpatialEntry]) -> u64 {

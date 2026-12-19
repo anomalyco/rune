@@ -146,12 +146,13 @@ impl PaintContentTextCoreExt for RuntimeCore {
             ([0.0; 2], [0.0; 2])
         };
         let subpx_glide = glide[0] != 0.0 || glide[1] != 0.0;
+        let spatial_outline = self.paint.spatial.cur_outline_glide();
         // Reserve per-pixel Bezier `Emit::Outline` for active scale/zoom motion, rotated/skewed
         // transforms, and subpixel glides when adapter `outline_gliding` is enabled.
         let moving_outline = cover.is_none()
             && (scale_motion != ScaleMotion::Still
                 || rotated
-                || (self.text.outline_gliding() && (subpx_glide || rtl_opening || self.motion.wrap_glides.contains_key(&node_id))));
+                || (self.text.outline_gliding() && (subpx_glide || spatial_outline || rtl_opening || self.motion.wrap_glides.contains_key(&node_id))));
         // A settle can be the last frame the host paints. Resting glyphs
         // need their atlas masks now, without an outline landing frame.
         let place_masks = if has_grad || has_path || (self.settled && !moving_outline) {
