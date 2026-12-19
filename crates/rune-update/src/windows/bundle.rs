@@ -2,6 +2,7 @@
 //! tracking (with `win_disable_file_id_info` fault hook simulating FAT32/exFAT), and process exit
 //! probing.
 
+use std::io::Read as _;
 use std::os::windows::{
     fs::{MetadataExt as _, OpenOptionsExt as _},
     io::AsRawHandle as _,
