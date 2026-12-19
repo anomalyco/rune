@@ -461,7 +461,7 @@ fn loop_step_refuses_unsupported_tracks_raised_children_live_and_scroll_guards()
 }
 
 #[test]
-fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_overlays() {
+fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_overlays() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
     fn build_view(lifted: bool) -> El {
         let sidebar = col().key("sidebar").size(220.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(

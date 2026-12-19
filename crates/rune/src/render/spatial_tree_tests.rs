@@ -518,3 +518,99 @@ fn pure_scroll_syncs_sticky_index_and_paint_exact_y() {
     assert_eq!(rt.core().paint.spatial.fast_scroll_hits, hits0 + 2);
     assert_eq!(rt.core().scroll.sticky_nodes.painted_for(&rt.core().scroll.stuck), Some(&[][..]));
 }
+
+#[test]
+fn raise_and_above_scope_per_scrollport() {
+    fn rows_scroll() -> El {
+        col()
+            .key("vp")
+            .size(160.0, 100.0)
+            .shrink_by(0.0)
+            .scroll(ScrollSpec::default())
+            .children((0..24).map(|i| el().size(160.0, 24.0).shrink_by(0.0).fill(palette(i))))
+    }
+
+    // 1. Sibling `.raise()` declared before `vp` (lifted to Pass 1 via `layer_paint_order`) keeps
+    //    `vp` on `SpatialNode`, increments `fast_scroll_hits`, suppresses overlapping `ScrollBlit`,
+    //    and matches `RUNE_SPATIAL_NODES=0` with 0 pixel diff.
+    fn sibling_raise_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(160.0, 100.0)
+            .child(el().absolute(20.0, 20.0).size(40.0, 20.0).fill(rgb(0.95, 0.2, 0.2)).raise())
+            .child(rows_scroll())
+    }
+    let mut off_r = with_spatial_nodes_enabled(false, || new_rt(sibling_raise_view, (160.0, 100.0), 1.0));
+    let mut on_r = with_spatial_nodes_enabled(true, || new_rt(sibling_raise_view, (160.0, 100.0), 1.0));
+    assert!(on_r.core().tree.has_raise && !on_r.core().paint.layer_paint_order().is_empty());
+    assert_eq!(on_r.spatial_nodes().len(), 2);
+    assert_eq!(max_channel_diff(&render_cpu(&off_r, 160, 100), &render_cpu(&on_r, 160, 100)), 0);
+    let (full0, hits0) = (on_r.core().paint.spatial.full_builds, on_r.core().paint.spatial.fast_scroll_hits);
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off_r, "vp", None, Some(25.0)); let _ = off_r.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on_r, "vp", None, Some(25.0)); let _ = on_r.build(); });
+    assert_eq!(on_r.core().paint.spatial.full_builds, full0);
+    assert_eq!(on_r.core().paint.spatial.fast_scroll_hits, hits0 + 1);
+    assert!(on_r.core().paint.spatial.damage_hints.is_some_and(|h| h.scroll_blit.is_none()));
+    assert_eq!(max_channel_diff(&render_cpu(&off_r, 160, 100), &render_cpu(&on_r, 160, 100)), 0);
+
+    // 2. `.raise()` child inside `vp` spills `vp` cleanly to `sid = 0` across scrolling.
+    fn inner_raise_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(160.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(el().size(60.0, 24.0).shrink_by(0.0).fill(rgb(0.95, 0.2, 0.2)).raise())
+            .children((0..24).map(|i| el().size(160.0, 24.0).shrink_by(0.0).fill(palette(i))))
+    }
+    let mut off_i = with_spatial_nodes_enabled(false, || new_rt(inner_raise_view, (160.0, 100.0), 1.0));
+    let mut on_i = with_spatial_nodes_enabled(true, || new_rt(inner_raise_view, (160.0, 100.0), 1.0));
+    assert!(on_i.spatial_nodes().is_empty());
+    assert!(on_i.instances.iter().all(|i| i.spatial_id() == 0));
+    assert_eq!(max_channel_diff(&render_cpu(&off_i, 160, 100), &render_cpu(&on_i, 160, 100)), 0);
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off_i, "vp", None, Some(25.0)); let _ = off_i.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on_i, "vp", None, Some(25.0)); let _ = on_i.build(); });
+    assert_eq!(max_channel_diff(&render_cpu(&off_i, 160, 100), &render_cpu(&on_i, 160, 100)), 0);
+
+    // 3. Sibling `.above()` targeting an anchor outside `vp` keeps `vp` on `SpatialNode`.
+    fn sibling_above_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(160.0, 140.0)
+            .child(el().key("btn").size(80.0, 24.0).shrink_by(0.0).fill(rgb(0.2, 0.6, 0.9)))
+            .child(rows_scroll())
+            .child(el().key("pop").size(60.0, 18.0).fill(rgb(0.95, 0.75, 0.15)).above("btn", 4.0))
+    }
+    let mut off_a = with_spatial_nodes_enabled(false, || new_rt(sibling_above_view, (160.0, 140.0), 1.0));
+    let mut on_a = with_spatial_nodes_enabled(true, || new_rt(sibling_above_view, (160.0, 140.0), 1.0));
+    assert!(on_a.core().tree.has_above && !on_a.core().paint.has_lifted_anchors());
+    assert_eq!(on_a.spatial_nodes().len(), 2);
+    let (afull0, ahits0) = (on_a.core().paint.spatial.full_builds, on_a.core().paint.spatial.fast_scroll_hits);
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off_a, "vp", None, Some(25.0)); let _ = off_a.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on_a, "vp", None, Some(25.0)); let _ = on_a.build(); });
+    assert_eq!(on_a.core().paint.spatial.full_builds, afull0);
+    assert_eq!(on_a.core().paint.spatial.fast_scroll_hits, ahits0 + 1);
+    assert_eq!(max_channel_diff(&render_cpu(&off_a, 160, 140), &render_cpu(&on_a, 160, 140)), 0);
+
+    // 4. External `.above()` targeting a row inside `vp` keeps `vp` at `sid = 0` so `pop` scrolls with it.
+    fn target_inside_above_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(160.0, 100.0)
+            .child(
+                col()
+                    .key("vp")
+                    .size(160.0, 100.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..24).map(|i| {
+                        let r = el().size(160.0, 24.0).shrink_by(0.0).fill(palette(i));
+                        if i == 1 { r.key("anchor-row") } else { r }
+                    })),
+            )
+            .child(el().key("pop").size(60.0, 18.0).fill(rgb(0.95, 0.75, 0.15)).above("anchor-row", 4.0))
+    }
+    let mut off_t = with_spatial_nodes_enabled(false, || new_rt(target_inside_above_view, (160.0, 100.0), 1.0));
+    let mut on_t = with_spatial_nodes_enabled(true, || new_rt(target_inside_above_view, (160.0, 100.0), 1.0));
+    assert!(on_t.core().tree.has_above && !on_t.core().paint.has_lifted_anchors());
+    assert!(on_t.spatial_nodes().is_empty());
+    assert!(on_t.instances.iter().all(|i| i.spatial_id() == 0));
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off_t, "vp", None, Some(25.0)); let _ = off_t.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on_t, "vp", None, Some(25.0)); let _ = on_t.build(); });
+    assert_eq!(max_channel_diff(&render_cpu(&off_t, 160, 100), &render_cpu(&on_t, 160, 100)), 0);
+}

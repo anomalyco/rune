@@ -338,6 +338,7 @@ impl RuntimeCore {
         };
         if node.hidden()
             || node.above.is_some()
+            || node.vis_flags.raise()
             || self
                 .paint
                 .inh_scratch
@@ -355,7 +356,7 @@ impl RuntimeCore {
                     return sid as u16;
                 }
             }
-            if pn.above.is_some() {
+            if pn.above.is_some() || pn.vis_flags.raise() {
                 break;
             }
             cur = pn.parent();
