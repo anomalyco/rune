@@ -96,7 +96,7 @@ impl RuntimeCore {
     }
 
     fn measure_from(&mut self, app: &dyn ViewDriver, tx: &Tx, committing: bool, passes: usize) -> Measured {
-        if committing { self.commit.note_view_commit(); }
+        if committing { self.restore_scoped_anchor_keeps(); self.commit.note_view_commit(); }
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::runtime::host_hooks::scroll_bars_scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));

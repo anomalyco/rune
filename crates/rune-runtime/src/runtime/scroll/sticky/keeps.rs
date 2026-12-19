@@ -179,6 +179,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn capture_keeps_scoped(&mut self, tx: &mut Tx, scope_retained: bool) {
         // The last frame's rects describe these nodes only until a commit replaces them.
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
+            self.scroll.scoped_anchors_skipped = false;
             if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
             return;
         }

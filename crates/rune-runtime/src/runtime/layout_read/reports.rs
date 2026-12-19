@@ -22,6 +22,7 @@ struct LayoutGate {
     observer_count: usize,
     observer_sig: u64,
     has_any_above: bool,
+    has_any_sticky_or_virtual: bool,
     /// Distinct scrollports enclosing at least one observer, paired with their exact last-seen
     /// `(offset.to_bits(), x.shift().to_bits())`.
     scrollports: Vec<(NodeId, (u64, u64))>,
@@ -557,6 +558,7 @@ impl RuntimeCore {
         gate.obs_scrolls.clear();
         gate.obs_spans.clear();
         gate.has_any_above = false;
+        gate.has_any_sticky_or_virtual = false;
         for &i in observers {
             let start = gate.obs_scrolls.len() as u32;
             let mut has_above = false;
@@ -566,6 +568,7 @@ impl RuntimeCore {
                 if pn.above.is_some() {
                     has_above = true;
                 }
+                if pn.sticky.is_some() || pn.virtual_list() { gate.has_any_sticky_or_virtual = true; }
                 if p != i && (pn.scroll.is_some() || scrolls.contains_key(&pn.id)) {
                     let sp_idx = match gate.scrollports.iter().position(|&(id, _)| id == pn.id) {
                         Some(pos) => pos as u32,
@@ -725,7 +728,8 @@ impl RuntimeCore {
                 let same_topo_ok = !retained_ok
                     && gates.same_topo_only(delta, ret_delta, gate.same_topo_rebuilds, nodes_gen)
                     && gate.meta_nodes_gen == gate.nodes_gen
-                    && gate.obs_spans.len() == observers.len();
+                    && gate.obs_spans.len() == observers.len()
+                    && !gate.has_any_sticky_or_virtual;
                 let hit = no_exiting
                     && gate.no_exiting
                     && (retained_ok || same_topo_ok)

@@ -764,3 +764,99 @@ fn same_id_topo_rebuild_skips_unchanged_observer_gates_and_fires_on_move() {
     assert_eq!(rt.state.layouts.last(), Some(&10.0));
     assert_eq!(rt.state.visibles.last(), Some(&true));
 }
+
+#[test]
+fn same_id_topo_rebuild_fires_layout_and_screen_callbacks_on_sticky_removal() {
+    use crate::el::ScrollSpec;
+    use crate::{Color, Cx, El};
+
+    struct StickyState {
+        sticky: bool,
+        tick: u32,
+        layouts: Vec<f32>,
+        screens: Vec<f32>,
+    }
+
+    fn view(s: &StickyState, _: &mut Cx<StickyState>) -> El {
+        let mut hdr = col().key("hdr").w_full().h(30.0);
+        if s.sticky {
+            hdr = hdr.sticky_top(8.0);
+        }
+        let obs = el()
+            .key("obs")
+            .size(40.0, 20.0)
+            .fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK })
+            .on_layout(|st: &mut StickyState, r| st.layouts.push(r[1]))
+            .on_screen_layout(|st: &mut StickyState, r| st.screens.push(r[1]));
+        col()
+            .key("scroll")
+            .size(200.0, 120.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .w_full()
+                    .child(el().key("lead").w_full().h(20.0))
+                    .child(
+                        col()
+                            .key("sec")
+                            .w_full()
+                            .pb(10.0)
+                            .child(hdr.child(obs))
+                            .child(el().key("body").w_full().h(200.0)),
+                    )
+                    .child(el().key("tail").w_full().h(400.0)),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        StickyState { sticky: true, tick: 0, layouts: Vec::new(), screens: Vec::new() },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("scroll", 0.0, 100.0);
+        tx.instant();
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.layouts.last().copied(), Some(8.0));
+    assert_eq!(rt.state.screens.last().copied(), Some(8.0));
+
+    let commits0 = rt.core().commit.commits;
+    let same_topo0 = rt.core().tree.report_gates.same_topo_rebuilds();
+    rt.update(|s, tx| {
+        s.sticky = false;
+        tx.instant();
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.core().commit.commits, commits0 + 1);
+    assert_eq!(rt.core().tree.report_gates.same_topo_rebuilds(), same_topo0 + 1);
+    assert!(!rt.core().tree.has_sticky);
+    assert_eq!(rt.state.layouts.last().copied(), Some(-80.0));
+    assert_eq!(rt.state.screens.last().copied(), Some(-80.0));
+
+    // Once sticky is gone and the gate is refreshed, a subsequent unchanged rebuild skips again.
+    let g0 = (
+        rt.core().tree.report_gates.layout_passes,
+        rt.core().tree.report_gates.screen_layout_passes,
+    );
+    rt.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        (
+            rt.core().tree.report_gates.layout_passes,
+            rt.core().tree.report_gates.screen_layout_passes,
+        ),
+        g0
+    );
+}

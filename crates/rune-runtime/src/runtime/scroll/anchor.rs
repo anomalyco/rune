@@ -59,9 +59,12 @@ impl RuntimeCore {
     }
 
     /// Like [`Self::capture_anchor_keeps`], skipping viewports that neither enclose nor descend
-    /// from any queued live dirty `RetainedRegion` when `scope_retained` holds alongside
-    /// `!self.commit.relayout && self.commit.retained.has_pending_live()`.
+    /// from any `RetainedRegion` in a single snapshotted live batch when `scope_retained` holds
+    /// alongside `!self.commit.relayout`. Later invalidations remain queued for the next frame;
+    /// if any viewport is skipped, [`Self::restore_scoped_anchor_keeps`] recaptures it before any
+    /// non-retained commit or fallback rebuild.
     #[doc(hidden)] pub fn capture_anchor_keeps_scoped(&mut self, scope_retained: bool) {
+        self.scroll.scoped_anchors_skipped = false;
         if !self.tree.built
             || self.paint.drawn.len() != self.tree.nodes.len()
             || self.scroll.scrolls.is_empty()
@@ -74,7 +77,7 @@ impl RuntimeCore {
         }
         let scope_retained = scope_retained
             && !self.commit.relayout
-            && self.commit.retained.has_pending_live();
+            && self.commit.retained.snapshot_live_order();
         let mut candidates = AnchorCandidates::new();
         for &s in &lists.scrolls {
             {
@@ -86,8 +89,9 @@ impl RuntimeCore {
                     continue;
                 }
                 if scope_retained
-                    && !self.commit.retained.path_overlaps_pending_live(n.path.as_str())
+                    && !self.commit.retained.path_overlaps_pending_batch(n.path.as_str())
                 {
+                    self.scroll.scoped_anchors_skipped = true;
                     continue;
                 }
             }
@@ -103,6 +107,15 @@ impl RuntimeCore {
             self.scroll
                 .requests
                 .step(requests::Event::Arrive(requests::Request::Capture(keep)));
+        }
+    }
+
+    /// Captures any `El::scroll_anchor` viewports skipped by a scoped retained capture against
+    /// the intact pre-commit tree and drawn rects before a fallback rebuild or non-retained pass.
+    #[inline]
+    #[doc(hidden)] pub fn restore_scoped_anchor_keeps(&mut self) {
+        if self.scroll.scoped_anchors_skipped {
+            self.capture_anchor_keeps_scoped(false);
         }
     }
 

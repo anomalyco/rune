@@ -21,6 +21,11 @@ fn shrink_map<K: Eq + std::hash::Hash, V>(m: &mut HashMap<K, V>, floor: usize) {
     }
 }
 
+#[inline]
+fn eq_or_under(p: &str, anc: &str) -> bool {
+    p == anc || p.strip_prefix(anc).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Global tree-level flags cached by [`RetainedRegistry`] while any region is mounted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub struct RetainedNodeFlags {
@@ -95,6 +100,7 @@ static RETAINED_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.r
 #[doc(hidden)] pub struct RetainedRegistry {
     window_id: u64,
     ingress: Option<Arc<IngressQueue>>,
+    pending_batch: Vec<u64>,
     #[doc(hidden)] pub mounted: HashMap<u64, MountedRegion>,
     pub path_to_id: HashMap<String, u64>,
     staged: Vec<StagedRegion>,
@@ -117,6 +123,7 @@ impl Default for RetainedRegistry {
         Self {
             window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
             ingress: None,
+            pending_batch: Vec::new(),
             mounted: HashMap::default(),
             path_to_id: HashMap::default(),
             staged: Vec::new(),
@@ -140,12 +147,14 @@ impl Drop for RetainedRegistry {
     fn drop(&mut self) {
         if !retained_region_used()
             && self.ingress.is_none()
+            && self.pending_batch.capacity() == 0
             && self.mounted.capacity() == 0
             && self.path_to_id.capacity() == 0
             && self.staged.capacity() == 0
             && self.staged_path_to_id.capacity() == 0
         {
             std::mem::forget(self.ingress.take());
+            std::mem::forget(std::mem::take(&mut self.pending_batch));
             std::mem::forget(std::mem::take(&mut self.mounted));
             std::mem::forget(std::mem::take(&mut self.path_to_id));
             std::mem::forget(std::mem::take(&mut self.staged));
@@ -168,6 +177,7 @@ impl RetainedRegistry {
         self.staged.clear();
         self.staged_path_to_id.clear();
         self.staging_pass = false;
+        self.pending_batch.clear();
         if let Some(ingress) = self.ingress.as_ref() {
             ingress.clear();
         }
@@ -323,6 +333,14 @@ impl RetainedRegistry {
         entry.hub.upgrade().is_some_and(|hub| hub.current_generation() == generation)
     }
 
+    fn take_live_batch(&mut self) -> Vec<u64> {
+        let mut batch = std::mem::take(&mut self.pending_batch);
+        let before = batch.len();
+        batch.retain(|&id| self.mounted.get(&id).is_some_and(|e| self.is_entry_live(id, e.generation)));
+        self.stats.stale_dropped = self.stats.stale_dropped.saturating_add((before - batch.len()) as u64);
+        batch
+    }
+
     /// Whether `token` targets a live mount currently owned by this window.
     #[inline]
     #[doc(hidden)] pub fn owns_token(&self, token: &super::RegionToken) -> bool {
@@ -336,11 +354,9 @@ impl RetainedRegistry {
         self.is_entry_live(key.id(), key.generation())
     }
 
-    /// Non-mutating check for whether any queued invalidation targets a currently live mount.
-    #[inline]
-    #[doc(hidden)] pub fn has_pending_live(&self) -> bool {
-        if !retained_region_used() { return false; }
-        self.has_pending_live_cold()
+    /// Non-mutating check for whether a snapshotted or queued invalidation targets a live mount.
+    #[inline] #[doc(hidden)] pub fn has_pending_live(&self) -> bool {
+        retained_region_used() && (!self.pending_batch.is_empty() || self.has_pending_live_cold())
     }
 
     #[cold] #[inline(never)]
@@ -351,7 +367,7 @@ impl RetainedRegistry {
             .is_some_and(|ingress| ingress.has_live(|id, gen_id| self.is_entry_live(id, gen_id)))
     }
 
-    /// Whether `path` lies at or under any queued live dirty region.
+    /// Whether `path` lies at or under any snapshotted (or queued) live dirty region.
     #[inline]
     #[doc(hidden)] pub fn path_under_pending_live(&self, path: &str) -> bool {
         if !retained_region_used() { return false; }
@@ -361,38 +377,41 @@ impl RetainedRegistry {
     #[cold] #[inline(never)]
     fn path_under_pending_live_cold(&self, path: &str) -> bool {
         if self.mounted.is_empty() { return false; }
+        if !self.pending_batch.is_empty() {
+            return self.pending_batch.iter().any(|id| self.mounted.get(id).is_some_and(|e| eq_or_under(path, e.path.as_str())));
+        }
         self.ingress.as_ref().is_some_and(|ingress| {
-            ingress.has_live(|id, gen_id| {
-                self.is_entry_live(id, gen_id)
-                    && self.mounted.get(&id).is_some_and(|e| {
-                        path == e.path
-                            || path.strip_prefix(e.path.as_str()).is_some_and(|rest| rest.starts_with('/'))
-                    })
-            })
+            ingress.has_live(|id, gen_id| self.is_entry_live(id, gen_id) && self.mounted.get(&id).is_some_and(|e| eq_or_under(path, e.path.as_str())))
         })
     }
 
-    /// Whether `path` encloses, equals, or descends from any queued live dirty region.
-    #[inline]
-    #[doc(hidden)] pub fn path_overlaps_pending_live(&self, path: &str) -> bool {
-        retained_region_used() && self.path_overlaps_pending_live_cold(path)
+    /// Drains queued live invalidations once into a per-commit snapshot (reusing any unconsumed
+    /// snapshot) so scoped anchor capture and `drain_live_order` consume the exact same batch;
+    /// later invalidations stay queued in `ingress` for the next frame.
+    #[inline] #[doc(hidden)] pub fn snapshot_live_order(&mut self) -> bool {
+        retained_region_used() && self.snapshot_live_order_cold()
     }
-
     #[cold] #[inline(never)]
-    fn path_overlaps_pending_live_cold(&self, path: &str) -> bool {
-        if self.mounted.is_empty() { return false; }
-        let eq_or_under = |p: &str, anc: &str| p == anc || p.strip_prefix(anc).is_some_and(|rest| rest.starts_with('/'));
-        self.ingress.as_ref().is_some_and(|ingress| {
-            ingress.has_live(|id, gen_id| {
-                self.is_entry_live(id, gen_id) && self.mounted.get(&id).is_some_and(|e| {
-                    path.is_empty() || e.path.is_empty() || eq_or_under(path, e.path.as_str()) || eq_or_under(e.path.as_str(), path)
-                })
+    fn snapshot_live_order_cold(&mut self) -> bool {
+        if self.pending_batch.is_empty() { self.pending_batch = self.drain_live_order_cold(); }
+        !self.pending_batch.is_empty()
+    }
+
+    /// Whether `path` encloses, equals, or descends from any region in the active snapshot.
+    #[inline] #[doc(hidden)] pub fn path_overlaps_pending_batch(&self, path: &str) -> bool {
+        retained_region_used() && self.path_overlaps_pending_batch_cold(path)
+    }
+    #[cold] #[inline(never)]
+    fn path_overlaps_pending_batch_cold(&self, path: &str) -> bool {
+        self.pending_batch.iter().any(|id| {
+            self.mounted.get(id).is_none_or(|e| {
+                path.is_empty() || e.path.is_empty() || eq_or_under(path, e.path.as_str()) || eq_or_under(e.path.as_str(), path)
             })
         })
     }
 
-    /// Drops stale/unmounted entries from the ingress queue (updating `stale_dropped`) and returns
-    /// whether at least one live mount still awaits splicing.
+    /// Drops stale/unmounted entries from the active snapshot or ingress queue (updating
+    /// `stale_dropped`) and returns whether at least one live mount still awaits splicing.
     #[inline]
     #[doc(hidden)] pub fn prune_and_has_live(&mut self) -> bool {
         if !retained_region_used() { return false; }
@@ -401,6 +420,10 @@ impl RetainedRegistry {
 
     #[cold] #[inline(never)]
     fn prune_and_has_live_cold(&mut self) -> bool {
+        if !self.pending_batch.is_empty() {
+            self.pending_batch = self.take_live_batch();
+            if !self.pending_batch.is_empty() { return true; }
+        }
         let Some(ingress) = self.ingress.as_ref() else { return false; };
         let (has_live, dropped) = {
             let mounted = &self.mounted;
@@ -417,8 +440,8 @@ impl RetainedRegistry {
         has_live
     }
 
-    /// Drains queued invalidations in deterministic first-seen ingress order, discarding stale
-    /// generations and counting them in `stale_dropped`.
+    /// Drains the active snapshot (if captured) or queued invalidations in deterministic
+    /// first-seen ingress order, discarding stale generations and counting them in `stale_dropped`.
     #[inline]
     #[doc(hidden)] pub fn drain_live_order(&mut self) -> Vec<u64> {
         if !retained_region_used() { return Vec::new(); }
@@ -427,6 +450,7 @@ impl RetainedRegistry {
 
     #[cold] #[inline(never)]
     fn drain_live_order_cold(&mut self) -> Vec<u64> {
+        if !self.pending_batch.is_empty() { return self.take_live_batch(); }
         let Some(raw) = self.ingress.as_ref().map(|q| q.drain_ordered()) else { return Vec::new(); };
         let mut out = Vec::with_capacity(raw.len());
         for entry in raw {
@@ -447,6 +471,7 @@ impl RetainedRegistry {
 
     #[cold] #[inline(never)]
     fn clear_pending_cold(&mut self) {
+        self.pending_batch.clear();
         if let Some(ingress) = self.ingress.as_ref() { ingress.clear(); }
     }
 
@@ -742,57 +767,29 @@ impl RetainedRegistry {
         if self.staged.capacity() > staged_cap {
             self.staged.shrink_to(staged_cap);
         }
+        if self.pending_batch.capacity() > 8 { self.pending_batch.shrink_to(8); }
         self.sync_gauge();
     }
 
     fn sync_gauge(&mut self) {
-        if !procwatch::gauges_enabled() {
-            return;
-        }
-        let mut bytes = self.ingress.as_ref().map_or(0, |q| q.approx_bytes());
-        bytes = bytes
-            .saturating_add(
-                self.mounted
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u64, MountedRegion)>()),
-            )
-            .saturating_add(
-                self.path_to_id
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(String, u64)>()),
-            )
-            .saturating_add(
-                self.staged
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<StagedRegion>()),
-            )
-            .saturating_add(
-                self.staged_path_to_id
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(String, u64)>()),
-            );
-        for path_key in self.staged_path_to_id.keys() {
-            bytes = bytes.saturating_add(path_key.capacity());
-        }
-        for path_key in self.path_to_id.keys() {
+        if !procwatch::gauges_enabled() { return; }
+        use std::mem::size_of;
+        let mut bytes = self.ingress.as_ref().map_or(0, |q| q.approx_bytes())
+            .saturating_add(self.pending_batch.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(self.mounted.capacity().saturating_mul(size_of::<(u64, MountedRegion)>()))
+            .saturating_add(self.path_to_id.capacity().saturating_mul(size_of::<(String, u64)>()))
+            .saturating_add(self.staged.capacity().saturating_mul(size_of::<StagedRegion>()))
+            .saturating_add(self.staged_path_to_id.capacity().saturating_mul(size_of::<(String, u64)>()));
+        for path_key in self.staged_path_to_id.keys().chain(self.path_to_id.keys()) {
             bytes = bytes.saturating_add(path_key.capacity());
         }
         for entry in self.mounted.values() {
             bytes = bytes.saturating_add(entry.path.capacity());
-            if let Some(hub) = entry.hub.upgrade() {
-                bytes = bytes.saturating_add(hub.approx_bytes());
-            }
+            if let Some(hub) = entry.hub.upgrade() { bytes = bytes.saturating_add(hub.approx_bytes()); }
             #[cfg(debug_assertions)]
             {
-                bytes = bytes.saturating_add(
-                    entry
-                        .snapshot
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<String>()),
-                );
-                for line in &entry.snapshot {
-                    bytes = bytes.saturating_add(line.capacity());
-                }
+                bytes = bytes.saturating_add(entry.snapshot.capacity().saturating_mul(size_of::<String>()));
+                for line in &entry.snapshot { bytes = bytes.saturating_add(line.capacity()); }
             }
         }
         self.gauge.set(bytes);

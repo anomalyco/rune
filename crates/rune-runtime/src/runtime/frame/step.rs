@@ -391,6 +391,7 @@ impl RuntimeCore {
                     && !self.commit.reuse.read_moved
                     && !shifted
                     && retained_dirty
+                    && tx.cold().is_none_or(|c| c.scroll_releases.is_empty())
                     && self.retained_global_blocker(&tx).is_none();
                 self.capture_keeps_scoped(&mut tx, retained_scope);
             }
@@ -422,6 +423,7 @@ impl RuntimeCore {
                     | flag(ran_layout, CommitWhy::LAYOUT)
                     | flag(read_moved, CommitWhy::READ),
             );
+            self.scroll.scoped_anchors_skipped = false;
             #[cfg(debug_assertions)]
             {
                 let check = self.frame.take_live_check();

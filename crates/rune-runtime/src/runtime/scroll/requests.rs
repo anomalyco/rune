@@ -75,6 +75,7 @@ use crate::machine::{Attempt, Effects};
     #[doc(hidden)] pub clamp_pending: bool,
     #[doc(hidden)] pub has_tx_watch: bool,
     #[doc(hidden)] pub tell_followups: u8,
+    #[doc(hidden)] pub scoped_anchors_skipped: bool,
 }
 
 impl ScrollTables {
@@ -104,6 +105,7 @@ impl ScrollTables {
             clamp_pending: false,
             has_tx_watch: false,
             tell_followups: 0,
+            scoped_anchors_skipped: false,
         }
     }
 
@@ -113,10 +115,7 @@ impl ScrollTables {
         self.wheel_glide && !reduced_motion && !settled
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn wheel_glide(&self) -> bool {
-        self.wheel_glide
-    }
+    #[inline] #[doc(hidden)] pub fn wheel_glide(&self) -> bool { self.wheel_glide }
 
     #[inline]
     #[doc(hidden)] pub fn set_wheel_glide(&mut self, on: bool) {
