@@ -17,7 +17,7 @@ use super::*;
 }
 
 #[inline]
-fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+pub(super) fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
@@ -28,7 +28,7 @@ fn map_cap_bytes<K, V>(m: &HashMap<K, V>) -> usize {
 }
 
 #[inline]
-fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
+pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     s.capacity()
         .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
 }
@@ -44,6 +44,7 @@ fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[doc(hidden)] pub parked: ParkedSubtrees,
     #[doc(hidden)] pub park_staging: Vec<ParkedFlatSubtree>,
     #[doc(hidden)] pub park_staging_commit: Option<u64>,
+    #[doc(hidden)] pub park_scratch: parked::snapshot::ParkStageScratch,
     #[doc(hidden)] pub committed_text_epoch: u64,
     #[doc(hidden)] pub pending_scratch: Vec<PendingFlat>,
     #[doc(hidden)] pub reused_scratch: Vec<ReusedSpan>,
@@ -73,6 +74,7 @@ impl Default for MemoReuseCache {
             parked: ParkedSubtrees::default(),
             park_staging: Vec::new(),
             park_staging_commit: None,
+            park_scratch: parked::snapshot::ParkStageScratch::default(),
             committed_text_epoch: 0,
             pending_scratch: Vec::new(),
             reused_scratch: Vec::new(),
@@ -103,6 +105,7 @@ impl MemoReuseCache {
         self.parked.clear();
         self.park_staging = Vec::new();
         self.park_staging_commit = None;
+        self.park_scratch = parked::snapshot::ParkStageScratch::default();
         self.pending_scratch = Vec::new();
         self.reused_scratch = Vec::new();
         self.skip_scratch = Vec::new();
@@ -121,6 +124,7 @@ impl MemoReuseCache {
         self.parked.clear();
         self.park_staging = Vec::new();
         self.park_staging_commit = None;
+        self.park_scratch = parked::snapshot::ParkStageScratch::default();
     }
 
     /// Whether any parked subtree currently retains a [`crate::Pixels`] handle.
@@ -142,6 +146,7 @@ impl MemoReuseCache {
             .saturating_add(self.path_scratch.capacity())
             .saturating_add(set_cap_bytes(&self.live_ids_scratch))
             .saturating_add(vec_cap_bytes(&self.park_staging))
+            .saturating_add(self.park_scratch.capacity_bytes())
     }
 
     /// Updates the `rune.runtime.memo.live` lease covering reuse maps and scratch buffers.
@@ -271,6 +276,7 @@ impl MemoReuseCache {
         if self.live_ids_scratch.capacity() > 64 {
             self.live_ids_scratch.shrink_to(64);
         }
+        self.park_scratch.shrink_sparse();
         self.sync_tables_gauge();
     }
 }
