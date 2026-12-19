@@ -831,6 +831,7 @@ fn presented_stationary_top_down_preserves_f64_active_origin_and_fails_closed() 
     let child_off = -1023.9921875_f32;
     let build = |ox: f64| {
         let mut s = Scene::new();
+        s.set_pixel_scale(1.0);
         s.insert(NodeId(1), NodeSpec::new(Rect::new(0.0, 0.0, 100.0, 100.0)), Mount::Initial);
         s.insert_lazy_resting(
             NodeId(2),
