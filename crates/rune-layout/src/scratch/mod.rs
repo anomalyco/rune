@@ -14,6 +14,8 @@ use crate::length::Dimension;
 #[cfg(any(feature = "css-grid", test))]
 use crate::length::{CompactLength, GridPlacement, LengthPercentage, LengthPercentageAuto};
 use crate::solver::SolveFrame;
+#[cfg(any(feature = "block-layout", test))]
+use crate::solver::block::DeferredAlignChild;
 #[cfg(any(feature = "css-grid", test))]
 use crate::types::{BoxSizing, Position};
 use crate::types::{
@@ -285,6 +287,10 @@ pub(crate) struct SolverScratch {
     pub(crate) oof_list: Vec<OofCandidate>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) uniform_contribs: Vec<(u32, Rect<f32>)>,
+    #[cfg(any(feature = "block-layout", test))]
+    pub(crate) block_deferred_align: Vec<DeferredAlignChild>,
+    #[cfg(any(feature = "block-layout", test))]
+    pub(crate) block_oof_indices: Vec<u32>,
     peak_work: usize,
     peak_flex_items: usize,
     peak_flex_lines: usize,
@@ -303,6 +309,10 @@ pub(crate) struct SolverScratch {
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) peak_grid_cursors: usize,
     peak_oof: usize,
+    #[cfg(any(feature = "block-layout", test))]
+    peak_block_deferred_align: usize,
+    #[cfg(any(feature = "block-layout", test))]
+    peak_block_oof_indices: usize,
 }
 
 impl Default for SolverScratch {
@@ -329,6 +339,9 @@ impl fmt::Debug for SolverScratch {
         dbg.field("grid_cols_cap", &self.grid_cols.capacity())
             .field("grid_rows_cap", &self.grid_rows.capacity())
             .field("grid_items_cap", &self.grid_items.capacity());
+        #[cfg(any(feature = "block-layout", test))]
+        dbg.field("block_deferred_align_cap", &self.block_deferred_align.capacity())
+            .field("block_oof_indices_cap", &self.block_oof_indices.capacity());
         dbg.field("oof_list_cap", &self.oof_list.capacity())
             .field("heap_bytes", &self.heap_bytes())
             .finish()
@@ -410,6 +423,10 @@ impl SolverScratch {
             oof_list: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             uniform_contribs: Vec::new(),
+            #[cfg(any(feature = "block-layout", test))]
+            block_deferred_align: Vec::new(),
+            #[cfg(any(feature = "block-layout", test))]
+            block_oof_indices: Vec::new(),
             peak_work: 0,
             peak_flex_items: 0,
             peak_flex_lines: 0,
@@ -428,6 +445,10 @@ impl SolverScratch {
             #[cfg(any(feature = "css-grid", test))]
             peak_grid_cursors: 0,
             peak_oof: 0,
+            #[cfg(any(feature = "block-layout", test))]
+            peak_block_deferred_align: 0,
+            #[cfg(any(feature = "block-layout", test))]
+            peak_block_oof_indices: 0,
         }
     }
 
@@ -452,6 +473,11 @@ impl SolverScratch {
             self.uniform_contribs.clear();
         }
         self.oof_list.clear();
+        #[cfg(any(feature = "block-layout", test))]
+        {
+            self.block_deferred_align.clear();
+            self.block_oof_indices.clear();
+        }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -484,6 +510,15 @@ impl SolverScratch {
         self.peak_oof = self.peak_oof.max(self.oof_list.len());
     }
 
+    #[cfg(any(feature = "block-layout", test))]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn note_block_peaks(&mut self) {
+        self.peak_block_deferred_align =
+            self.peak_block_deferred_align.max(self.block_deferred_align.len());
+        self.peak_block_oof_indices =
+            self.peak_block_oof_indices.max(self.block_oof_indices.len());
+    }
+
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
         #[cfg(any(feature = "css-grid", test))]
@@ -498,6 +533,11 @@ impl SolverScratch {
             + self.uniform_contribs.capacity() * size_of::<(u32, Rect<f32>)>();
         #[cfg(not(any(feature = "css-grid", test)))]
         let grid_bytes = 0;
+        #[cfg(any(feature = "block-layout", test))]
+        let block_bytes = self.block_deferred_align.capacity() * size_of::<DeferredAlignChild>()
+            + self.block_oof_indices.capacity() * size_of::<u32>();
+        #[cfg(not(any(feature = "block-layout", test)))]
+        let block_bytes = 0;
         self.work_stack.capacity() * size_of::<SolveFrame>()
             + self.hidden_stack.capacity() * size_of::<u32>()
             + self.flex_items.capacity() * size_of::<FlexItem>()
@@ -506,6 +546,7 @@ impl SolverScratch {
             + self.order_keys.capacity() * size_of::<(u64, u32)>()
             + grid_bytes
             + self.oof_list.capacity() * size_of::<OofCandidate>()
+            + block_bytes
     }
 
     #[inline]
@@ -550,6 +591,19 @@ impl SolverScratch {
                 }
             }
             shrink_scratch_vec(&mut self.oof_list, &mut self.peak_oof, 16);
+            #[cfg(any(feature = "block-layout", test))]
+            {
+                shrink_scratch_vec(
+                    &mut self.block_deferred_align,
+                    &mut self.peak_block_deferred_align,
+                    16,
+                );
+                shrink_scratch_vec(
+                    &mut self.block_oof_indices,
+                    &mut self.peak_block_oof_indices,
+                    16,
+                );
+            }
         }
         self.sync_gauge();
     }

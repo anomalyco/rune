@@ -41,69 +41,6 @@ pub(crate) struct DeferredAlignChild {
     pub(crate) contain: Contain,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum TinyBuf<T: Copy + Default, const N: usize> {
-    Inline { buf: [T; N], len: u8 },
-    Heap(Vec<T>),
-}
-
-impl<T: Copy + Default, const N: usize> TinyBuf<T, N> {
-    #[inline]
-    pub(crate) fn new() -> Self {
-        Self::Inline {
-            buf: [T::default(); N],
-            len: 0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn push(&mut self, value: T) {
-        const { assert!(N <= u8::MAX as usize) };
-        match self {
-            Self::Inline { buf, len } => {
-                let idx = usize::from(*len);
-                if idx < N {
-                    buf[idx] = value;
-                    *len += 1;
-                } else {
-                    let mut v = Vec::with_capacity(N.saturating_mul(2).max(1));
-                    v.extend_from_slice(buf.as_slice());
-                    v.push(value);
-                    *self = Self::Heap(v);
-                }
-            }
-            Self::Heap(v) => v.push(value),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Inline { buf, len } => &buf[..usize::from(*len)],
-            Self::Heap(v) => v.as_slice(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Inline { len, .. } => usize::from(*len),
-            Self::Heap(v) => v.len(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn spilled(&self) -> bool {
-        matches!(self, Self::Heap(_))
-    }
-}
-
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn sanitize_margin_set(m: CollapsibleMarginSet) -> CollapsibleMarginSet {
     CollapsibleMarginSet {
@@ -151,8 +88,8 @@ pub(crate) struct BlockResumeState {
     pub(crate) all_collapsed_through: bool,
     pub(crate) overflow_rect: Rect<f32>,
     pub(crate) oof_candidates: OofCandidates,
-    pub(crate) deferred_align: TinyBuf<DeferredAlignChild, 4>,
-    pub(crate) direct_oof_indices: TinyBuf<u32, 8>,
+    pub(crate) deferred_base: u32,
+    pub(crate) oof_idx_base: u32,
 }
 
 pub(crate) fn enter_block(
@@ -266,8 +203,8 @@ pub(crate) fn enter_block(
         all_collapsed_through: true,
         overflow_rect: Rect::ZERO,
         oof_candidates: OofCandidates::new(),
-        deferred_align: TinyBuf::new(),
-        direct_oof_indices: TinyBuf::new(),
+        deferred_base: solver.store.scratch.block_deferred_align.len() as u32,
+        oof_idx_base: solver.store.scratch.block_oof_indices.len() as u32,
     };
     match step_block(solver, &mut state, None) {
         StepOutcome::Done(out) => (None, StepOutcome::Done(out)),
@@ -299,7 +236,7 @@ pub(crate) fn step_block(
                 let x = s.content_inset.left;
                 let y = finite_or_zero(s.y + finite_or_zero(s.active_margin.resolve()));
                 if s.inner_w.is_none() {
-                    s.direct_oof_indices.push(s.oof_candidates.len() as u32);
+                    solver.store.scratch.block_oof_indices.push(s.oof_candidates.len() as u32);
                 }
                 s.oof_candidates.push(OofCandidate {
                     node: child.to_node(),
@@ -488,7 +425,7 @@ pub(crate) fn step_block(
                 },
             );
             if s.inner_w.is_none() && let Some(align) = align {
-                s.deferred_align.push(DeferredAlignChild {
+                solver.store.scratch.block_deferred_align.push(DeferredAlignChild {
                     slot_idx: child.0,
                     align,
                     child_outer_w,
@@ -545,19 +482,26 @@ pub(crate) fn step_block(
         .unwrap_or_else(|| finite_non_neg(content_h + inset_h))
         .maybe_clamp(s.min_size.height, s.max_size.height)
         .max(s.pb_sum.height);
+    let deferred_base = s.deferred_base as usize;
+    let oof_base = s.oof_idx_base as usize;
+    let deferred_len = solver.store.scratch.block_deferred_align.len();
+    let oof_len = solver.store.scratch.block_oof_indices.len();
+    debug_assert!(deferred_len >= deferred_base);
+    debug_assert!(oof_len >= oof_base);
     if s.inner_w.is_none()
         && s.input.run_mode == RunMode::PerformLayout
-        && (!s.direct_oof_indices.is_empty() || !s.deferred_align.is_empty())
+        && (oof_len > oof_base || deferred_len > deferred_base)
     {
         let final_inner_w = (outer_w - inset_w).max(0.0);
-        if !s.direct_oof_indices.is_empty() {
+        if oof_len > oof_base {
             let end_x = finite_or_zero(s.content_inset.left + final_inner_w);
             let cands = s.oof_candidates.as_mut_slice();
-            for &oi in s.direct_oof_indices.as_slice() {
+            for &oi in &solver.store.scratch.block_oof_indices[oof_base..oof_len] {
                 cands[oi as usize].static_position.x.area.end = end_x;
             }
         }
-        for &rec in s.deferred_align.as_slice() {
+        for i in deferred_base..deferred_len {
+            let rec = solver.store.scratch.block_deferred_align[i];
             let ci = rec.slot_idx as usize;
             let final_free_x = finite_non_neg(final_inner_w - rec.child_outer_w);
             let target_extra_x = match rec.align {
@@ -598,6 +542,11 @@ pub(crate) fn step_block(
             );
             s.overflow_rect = s.overflow_rect.union(contrib);
         }
+    }
+    if deferred_len > deferred_base || oof_len > oof_base {
+        solver.store.scratch.note_block_peaks();
+        solver.store.scratch.block_deferred_align.truncate(deferred_base);
+        solver.store.scratch.block_oof_indices.truncate(oof_base);
     }
     let size = Size { width: outer_w, height: outer_h };
     let mut out = LayoutOutput::from_sizes_and_baselines(
