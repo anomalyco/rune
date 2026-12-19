@@ -328,8 +328,6 @@ impl RuntimeCore {
         paths
     }
 
-
-
     fn with_view_scopes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::runtime::host_hooks::scroll_bars_scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
@@ -367,6 +365,7 @@ impl RuntimeCore {
             .layout_seen
             .flush_cold_if_env_changed(self.viewport, self.env.scale);
         let (kind, blocker) = self.commit_kind_with_blocker(tx);
+        if kind != CommitKind::Retained || !self.tree.built { self.restore_scoped_anchor_keeps(); }
         if kind == CommitKind::Rebuild && let Some((path, blocker)) = blocker {
             blocker.warn_virtual_fallback(self.commit.watch.cause, &path);
         }
@@ -486,6 +485,7 @@ impl RuntimeCore {
                     }
                     commit::retained::SpliceOutcome::Fallback => {
                         this.commit.set_state_unchanged(false);
+                        this.restore_scoped_anchor_keeps();
                         this.refresh_layout_seen();
                         this.measure(app, tx)
                     }

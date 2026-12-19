@@ -766,8 +766,8 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
         let id1 = rt.core().tree.nodes[r1].id;
         let id2 = rt.core().tree.nodes[r2].id;
         let p3 = rt.core().tree.nodes[r3].path.to_string();
-        let p4 = rt.core().tree.nodes[r4].path.to_string();
-        let pvp = rt.core().tree.nodes[vp].path.to_string();
+        let p4 = rt.core().tree.nodes[r4].path.clone();
+        let pvp = rt.core().tree.nodes[vp].path.clone();
 
         rt.core_mut().motion.set_reveal_for_test(
             id0,

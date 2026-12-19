@@ -28,6 +28,12 @@ impl RuntimeCore {
     /// Returns whether `sync_modals` or `sync_follows` ran a focus-change callback that dirtied
     /// state (or latched a follow-up focus request), so `commit` can reflect it in the same frame.
     #[doc(hidden)] pub fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
+        // Keep deferred exterior anchor skips alive across a retained splice so a same-frame
+        // follow-up commit (focus, keymap, selection unfreeze, or mount) can still recapture them
+        // against the pre-splice `built_ids` / `paint.drawn` after `finalize_apply` clears `built`.
+        if measured.kind != relayout::CommitKind::Retained || !self.tree.built {
+            self.scroll.clear_scoped_anchor_skips();
+        }
         let _apply_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply);
         let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, shortcuts_inhibit_status_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let rebound_press = self.rebound_press_path(&nodes);

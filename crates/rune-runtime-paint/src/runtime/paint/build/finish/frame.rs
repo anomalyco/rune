@@ -246,6 +246,9 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         self.resolve_native_view_occluders();
         self.resolve_ca_dot_cycles(&mut ambient);
         self.tree.built = true;
+        if self.scroll.scoped_anchors_skipped {
+            self.scroll.clear_scoped_anchor_skips();
+        }
         self.tree.build_gen = self.tree.build_gen.wrapping_add(1);
         self.land_unseen_entrances();
         self.tree.note_built();
