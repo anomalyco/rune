@@ -9,8 +9,9 @@
 //
 // What this script fails on, in Android-eligible production `.rs` files under `crates/`:
 //   1. A direct `std::thread_local!` or `::std::thread_local!` invocation.
-//   2. A bare `thread_local!` invocation in a file that does not import
-//      `(rune_core|rune|crate)::tls::thread_local`.
+//   2. A bare `thread_local!` invocation whose enclosing inline module / block scope does not have
+//      an unaliased `(rune_core|rune|crate)::tls::thread_local` import (or a `super::*` /
+//      `super::thread_local` import resolving to one in an enclosing inline module).
 //   3. A `thread_local!` qualified through any path other than
 //      `(rune_core|rune|crate|super)::tls::thread_local`.
 //
@@ -100,8 +101,7 @@ const STD_PATHS = new Set([
     '::std::thread_local',
 ]);
 
-const TLS_IMPORT_RE =
-    /\buse\s+(?:::)?(?:rune_core|rune|crate)\s*::\s*(?:tls\s*::\s*(?:thread_local\b|\{[^}]*\bthread_local\b[^}]*\})|\{[^;]*\btls\s*::\s*(?:thread_local\b|\{[^}]*\bthread_local\b[^}]*\})[^;]*\})/;
+const TLS_IMPORT_ROOTS = new Set(['rune_core', 'rune', 'crate']);
 
 const FIX =
     'use rune_core::tls::thread_local! (or rune::tls::thread_local! in crates depending only on ' +
@@ -251,6 +251,73 @@ export function isExemptFile(rel) {
     return false;
 }
 
+function splitTopLevelCommas(inner) {
+    const out = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i];
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+        else if (ch === ',' && depth === 0) {
+            out.push(inner.slice(start, i));
+            start = i + 1;
+        }
+    }
+    out.push(inner.slice(start));
+    return out;
+}
+
+function parsePathSegments(raw) {
+    return raw
+        .split('::')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+}
+
+/**
+ * Inspects the tree after `use ` (without trailing `;`) and records any unaliased TLS-bank
+ * import or `super::...` glob/item re-import into `scope`.
+ */
+function recordUseTree(rawTree, prefix, scope) {
+    const tree = rawTree.trim();
+    if (!tree) return;
+    if (tree.startsWith('{')) {
+        if (!tree.endsWith('}')) return;
+        for (const item of splitTopLevelCommas(tree.slice(1, -1))) {
+            recordUseTree(item, prefix, scope);
+        }
+        return;
+    }
+    const braceIdx = tree.indexOf('{');
+    if (braceIdx >= 0) {
+        if (!tree.endsWith('}')) return;
+        const head = parsePathSegments(tree.slice(0, braceIdx));
+        recordUseTree(tree.slice(braceIdx), prefix.concat(head), scope);
+        return;
+    }
+    // Reject any aliased import (`thread_local as foo`, `thread_local as _`, etc.).
+    if (/\s+as\b/.test(tree)) return;
+    const segs = prefix.concat(parsePathSegments(tree));
+    if (
+        segs.length === 3 &&
+        TLS_IMPORT_ROOTS.has(segs[0]) &&
+        segs[1] === 'tls' &&
+        segs[2] === 'thread_local'
+    ) {
+        scope.hasDirect = true;
+        return;
+    }
+    if (segs.length >= 2) {
+        const last = segs[segs.length - 1];
+        if (last === '*' || last === 'thread_local') {
+            if (segs.slice(0, -1).every((s) => s === 'super')) {
+                scope.superDepths.add(segs.length - 1);
+            }
+        }
+    }
+}
+
 function readPrecedingPath(code, start) {
     let i = start;
     const segments = [];
@@ -282,19 +349,34 @@ function lineNumberAt(code, index) {
     return line;
 }
 
+function prevNonSpaceChar(code, index) {
+    let j = index - 1;
+    while (j >= 0 && /\s/.test(code[j])) j--;
+    return j >= 0 ? code[j] : '';
+}
+
+function nextNonSpaceIndex(code, index) {
+    let j = index;
+    while (j < code.length && /\s/.test(code[j])) j++;
+    return j;
+}
+
 /** 1-based line numbers and reasons for non-bank `thread_local!` invocations in `src`. */
 export function findViolations(src) {
     const code = blankNonCode(src);
     const n = code.length;
-    const activeChars = [];
     const candidates = [];
+
+    const scopes = [{ id: 0, parentId: null, isMod: true, hasDirect: false, superDepths: new Set() }];
+    const scopeStack = [0];
+    const braceStack = [];
 
     let pendingExcluded = false;
     let sawFatArrow = false;
-    const braceStack = [];
     let excludedDepth = 0;
     let parenDepth = 0;
     let bracketDepth = 0;
+    let headerTokens = [];
     let i = 0;
 
     while (i < n) {
@@ -331,7 +413,6 @@ export function findViolations(src) {
                         sawFatArrow = false;
                     }
                 }
-                for (let p = i; p < k; p++) activeChars.push(code[p] === '\n' ? '\n' : ' ');
                 i = k;
                 continue;
             }
@@ -339,74 +420,202 @@ export function findViolations(src) {
 
         if (ch === '=' && i + 1 < n && code[i + 1] === '>') {
             if (parenDepth === 0 && bracketDepth === 0 && pendingExcluded) sawFatArrow = true;
-            activeChars.push(excludedDepth > 0 || pendingExcluded ? ' ' : '=');
-            activeChars.push(excludedDepth > 0 || pendingExcluded ? ' ' : '>');
+            headerTokens = [];
             i += 2;
             continue;
         }
 
         if (ch === '(') {
             parenDepth++;
-        } else if (ch === ')') {
+            headerTokens = [];
+            i++;
+            continue;
+        }
+        if (ch === ')') {
             if (parenDepth > 0) parenDepth--;
-        } else if (ch === '[') {
+            headerTokens = [];
+            i++;
+            continue;
+        }
+        if (ch === '[') {
             bracketDepth++;
-        } else if (ch === ']') {
+            headerTokens = [];
+            i++;
+            continue;
+        }
+        if (ch === ']') {
             if (bracketDepth > 0) bracketDepth--;
-        } else if (ch === '{') {
-            const isExcl = parenDepth === 0 && bracketDepth === 0 && pendingExcluded;
+            headerTokens = [];
+            i++;
+            continue;
+        }
+        if (ch === '{') {
+            const topLevel = parenDepth === 0 && bracketDepth === 0;
+            const isExcl = topLevel && pendingExcluded;
+            const isMod = topLevel && headerTokens.length === 2 && headerTokens[0] === 'mod';
+            const parentId = scopeStack[scopeStack.length - 1];
+            const id = scopes.length;
+            scopes.push({ id, parentId, isMod, hasDirect: false, superDepths: new Set() });
+            scopeStack.push(id);
             braceStack.push(isExcl);
             if (isExcl) {
                 excludedDepth++;
                 pendingExcluded = false;
                 sawFatArrow = false;
             }
-        } else if (ch === '}') {
+            headerTokens = [];
+            i++;
+            continue;
+        }
+        if (ch === '}') {
             if (braceStack.length > 0 && braceStack.pop()) excludedDepth--;
+            if (scopeStack.length > 1) scopeStack.pop();
             if (parenDepth === 0 && bracketDepth === 0) {
                 pendingExcluded = false;
                 sawFatArrow = false;
             }
-        } else if (ch === ';' && parenDepth === 0 && bracketDepth === 0) {
+            headerTokens = [];
+            i++;
+            continue;
+        }
+        if (ch === ';' && parenDepth === 0 && bracketDepth === 0) {
             pendingExcluded = false;
             sawFatArrow = false;
-        } else if (ch === ',' && parenDepth === 0 && bracketDepth === 0 && sawFatArrow) {
+            headerTokens = [];
+            i++;
+            continue;
+        }
+        if (ch === ',' && parenDepth === 0 && bracketDepth === 0 && sawFatArrow) {
             pendingExcluded = false;
             sawFatArrow = false;
+            headerTokens = [];
+            i++;
+            continue;
         }
 
-        if (
-            ch === 't' &&
-            code.startsWith('thread_local', i) &&
-            (i === 0 || !IDENT.test(code[i - 1])) &&
-            (i + 12 >= n || !IDENT.test(code[i + 12]))
-        ) {
-            let j = i + 12;
-            while (j < n && /\s/.test(code[j])) j++;
-            if (j < n && code[j] === '!' && code[j + 1] !== '=') {
-                if (excludedDepth === 0 && !pendingExcluded) {
-                    const path = readPrecedingPath(code, i);
-                    candidates.push({ index: i, path });
+        if (IDENT_START.test(ch) && (i === 0 || !IDENT.test(code[i - 1]))) {
+            let j = i + 1;
+            let raw = false;
+            if (ch === 'r' && i + 2 < n && code[i + 1] === '#' && IDENT_START.test(code[i + 2])) {
+                raw = true;
+                j = i + 3;
+            }
+            while (j < n && IDENT.test(code[j])) j++;
+            const word = code.slice(i, j);
+            const prevCh = prevNonSpaceChar(code, i);
+            const isQualified = prevCh === ':' || prevCh === '.';
+
+            if (!raw && word === 'use' && !isQualified && parenDepth === 0 && bracketDepth === 0) {
+                const afterIdx = nextNonSpaceIndex(code, j);
+                const afterCh = afterIdx < n ? code[afterIdx] : '';
+                // Skip Rust 2024 precise-capturing bounds (`impl Trait + use<'a>`).
+                if (afterCh && (IDENT_START.test(afterCh) || afterCh === ':' || afterCh === '{')) {
+                    let k = afterIdx;
+                    let useBraces = 0;
+                    while (k < n) {
+                        const c = code[k];
+                        if (c === '{') useBraces++;
+                        else if (c === '}') {
+                            if (useBraces === 0) break;
+                            useBraces--;
+                        } else if (c === ';' && useBraces === 0) {
+                            break;
+                        }
+                        k++;
+                    }
+                    if (k < n && code[k] === ';') {
+                        if (excludedDepth === 0 && !pendingExcluded) {
+                            const curScope = scopes[scopeStack[scopeStack.length - 1]];
+                            recordUseTree(code.slice(afterIdx, k), [], curScope);
+                        }
+                        pendingExcluded = false;
+                        sawFatArrow = false;
+                        headerTokens = [];
+                        i = k + 1;
+                        continue;
+                    }
                 }
             }
+
+            if (!raw && word === 'thread_local') {
+                const bangIdx = nextNonSpaceIndex(code, j);
+                if (bangIdx < n && code[bangIdx] === '!' && code[bangIdx + 1] !== '=') {
+                    if (excludedDepth === 0 && !pendingExcluded) {
+                        const path = readPrecedingPath(code, i);
+                        candidates.push({
+                            index: i,
+                            path,
+                            scopeId: scopeStack[scopeStack.length - 1],
+                        });
+                    }
+                }
+            }
+
+            if (parenDepth === 0 && bracketDepth === 0) {
+                if (isQualified || headerTokens.length >= 2) {
+                    headerTokens = [];
+                } else if (word === 'pub' && !raw) {
+                    headerTokens = [];
+                } else if (headerTokens.length === 0) {
+                    if (word === 'mod' && !raw) headerTokens.push('mod');
+                } else if (headerTokens[0] === 'mod') {
+                    headerTokens.push(word);
+                }
+            }
+
+            i = j;
+            continue;
         }
 
-        activeChars.push(ch === '\n' ? '\n' : excludedDepth > 0 || pendingExcluded ? ' ' : ch);
+        if (!/\s/.test(ch)) headerTokens = [];
         i++;
     }
 
     if (candidates.length === 0) return [];
 
-    const activeCode = activeChars.join('');
-    const hasTlsImport = TLS_IMPORT_RE.test(activeCode);
+    function enclosingMod(scopeId) {
+        let cur = scopeId;
+        while (cur !== null && !scopes[cur].isMod) cur = scopes[cur].parentId;
+        return cur;
+    }
+
+    function scopeHasTls(scopeId) {
+        if (scopeId === null) return false;
+        const s = scopes[scopeId];
+        if (s.resolved !== undefined) return s.resolved;
+        s.resolved = false;
+        if (s.hasDirect) {
+            s.resolved = true;
+            return true;
+        }
+        const baseMod = enclosingMod(scopeId);
+        for (const depth of s.superDepths) {
+            let target = baseMod;
+            for (let d = 0; d < depth && target !== null; d++) {
+                target = enclosingMod(scopes[target].parentId);
+            }
+            if (target !== null && scopeHasTls(target)) {
+                s.resolved = true;
+                return true;
+            }
+        }
+        // Inline modules (`mod ident { ... }`) start a fresh scope and do not inherit imports;
+        // regular blocks (functions, impls, control-flow blocks) inherit their enclosing scope.
+        if (!s.isMod && scopeHasTls(s.parentId)) {
+            s.resolved = true;
+            return true;
+        }
+        return false;
+    }
+
     const violations = [];
-    for (const { index, path } of candidates) {
+    for (const { index, path, scopeId } of candidates) {
         if (ALLOWED_PATHS.has(path)) continue;
-        if (path === 'thread_local' && hasTlsImport) continue;
+        if (path === 'thread_local' && scopeHasTls(scopeId)) continue;
         const what = STD_PATHS.has(path)
             ? `calls ${path}! directly instead of the Android TLS bank`
             : path === 'thread_local'
-              ? 'uses bare thread_local! without importing (rune_core|rune|crate)::tls::thread_local'
+              ? 'uses bare thread_local! without an unaliased in-scope (rune_core|rune|crate)::tls::thread_local import'
               : `calls ${path}! instead of the Android TLS bank`;
         violations.push({ line: lineNumberAt(code, index), what });
     }
@@ -432,6 +641,23 @@ const SAMPLES = [
     ['use rune::tls::{LocalKey, thread_local};\nthread_local! { static X: u8 = 0; }', []],
     ['use crate::tls::thread_local;\nthread_local! { static X: u8 = 0; }', []],
     ['use rune_core::{fx::FxHashMap, tls::thread_local};\nthread_local! { static X: u8 = 0; }', []],
+    ['use rune_core::tls::thread_local as foo;\nthread_local! { static X: u8 = 0; }', [2]],
+    ['use rune_core::tls::{thread_local as foo};\nthread_local! { static X: u8 = 0; }', [2]],
+    ['use rune_core::tls::thread_local as _;\nthread_local! { static X: u8 = 0; }', [2]],
+    ['use rune_core::tls::{other::thread_local};\nthread_local! { static X: u8 = 0; }', [2]],
+    ['mod a { use rune_core::tls::thread_local; }\nmod b {\n    thread_local! { static X: u8 = 0; }\n}', [3]],
+    ['mod a { use rune_core::tls::thread_local; }\nthread_local! { static X: u8 = 0; }', [2]],
+    ['use rune_core::tls::thread_local;\nmod a {\n    thread_local! { static X: u8 = 0; }\n}', [3]],
+    ['use rune_core::tls::thread_local;\npub mod a {\n    use super::*;\n    thread_local! { static X: u8 = 0; }\n}', []],
+    ['use rune_core::tls::thread_local;\nmod a {\n    use super::thread_local;\n    thread_local! { static X: u8 = 0; }\n}', []],
+    ['use rune_core::tls::thread_local;\nmod a {\n    use super::{thread_local as tl};\n    thread_local! { static X: u8 = 0; }\n}', [4]],
+    ['use rune_core::tls::thread_local;\nmod a {\n    use super::{other::*};\n    thread_local! { static X: u8 = 0; }\n}', [4]],
+    ['fn f() {\n    use rune_core::tls::thread_local;\n    thread_local! { static X: u8 = 0; }\n}', []],
+    ['fn f() { use rune_core::tls::thread_local; }\nfn g() {\n    thread_local! { static X: u8 = 0; }\n}', [3]],
+    ['fn f() {\n    use rune_core::tls::thread_local;\n    mod inner { use super::*; thread_local! { static X: u8 = 0; } }\n}', [3]],
+    ['use rune_core::tls::thread_local;\nfn f() {\n    mod inner { use super::*; thread_local! { static X: u8 = 0; } }\n}', []],
+    ['use rune_core::tls::thread_local;\nfn f<T>() -> impl Copy + use<T> {\n    thread_local! { static X: u8 = 0; }\n    0u8\n}', []],
+    ['fn f<T>() -> impl Copy + use<T> {\n    thread_local! { static X: u8 = 0; }\n    0u8\n}', [2]],
     ['rune_core::tls::thread_local! { static X: u8 = 0; }', []],
     ['::rune_core::tls::thread_local! { static X: u8 = 0; }', []],
     ['rune::tls::thread_local! { static X: u8 = 0; }', []],
@@ -458,6 +684,7 @@ const SAMPLES = [
     ['fn f() {\n    #[cfg(target_arch = "wasm32")]\n    { thread_local! { static X: u8 = 0; } }\n    thread_local! { static Y: u8 = 0; }\n}', [4]],
     ['#![cfg(target_os = "macos")]\nthread_local! { static X: u8 = 0; }', []],
     ['#[cfg(test)]\nuse rune_core::tls::thread_local;\nthread_local! { static X: u8 = 0; }', [3]],
+    ['#[cfg(target_os = "android")]\nuse rune_core::tls::thread_local;\nthread_local! { static X: u8 = 0; }', []],
     ['#[cfg(target_os = "windows")]\nfn f<A>() where A: Copy, B: Clone { thread_local! { static X: u8 = 0; } }', []],
     ['fn f(x: u8) { match x { #[cfg(target_os = "windows")] 0 => 1, _ => { thread_local! { static X: u8 = 0; } 2 } }; }', [1]],
     ['struct S {\n    #[cfg(target_os = "windows")]\n    a: u8,\n}\nthread_local! { static X: u8 = 0; }', [5]],

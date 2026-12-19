@@ -11,6 +11,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+#[cfg(target_os = "android")]
+use rune_core::tls::thread_local;
+
 pub(crate) use crate::steady_mem::{SteadyMemo as Memo, SteadyMemory as Memory};
 
 impl Memo {
@@ -52,7 +55,7 @@ struct Build {
     next: Memory,
 }
 
-rune_core::tls::thread_local! {
+thread_local! {
     // Scoped synchronous layout-build scratch restored on `Drop` by `build`; never persists across builds.
     static BUILD: RefCell<Option<Build>> = const { RefCell::new(None) };
 }
