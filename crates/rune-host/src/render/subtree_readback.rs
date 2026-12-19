@@ -22,19 +22,57 @@ fn oversize(args: std::fmt::Arguments<'_>) -> String {
     std::fmt::format(args)
 }
 
+/// Resolves a pending `map_async` slot with `Err` and wakes the host if the GPU backend drops the
+/// callback without invoking it (for example on device loss, shutdown, or cancellation).
+struct MapCallbackGuard<W: Fn() + Send + Sync + 'static> {
+    slot: MapStatus,
+    wake: W,
+    completed: bool,
+}
+
+impl<W: Fn() + Send + Sync + 'static> MapCallbackGuard<W> {
+    fn new(slot: MapStatus, wake: W) -> Self {
+        Self { slot, wake, completed: false }
+    }
+
+    fn finish(mut self, outcome: Result<(), String>) {
+        self.completed = true;
+        *crate::sync::lock_unpoisoned(&self.slot) = Some(outcome);
+        (self.wake)();
+    }
+}
+
+impl<W: Fn() + Send + Sync + 'static> Drop for MapCallbackGuard<W> {
+    fn drop(&mut self) {
+        if self.completed || Arc::get_mut(&mut self.slot).is_some() {
+            return;
+        }
+        let should_wake = {
+            let mut guard = crate::sync::lock_unpoisoned(&self.slot);
+            if guard.is_none() {
+                *guard = Some(Err("GPU readback callback was dropped without firing".into()));
+                true
+            } else {
+                false
+            }
+        };
+        if should_wake {
+            (self.wake)();
+        }
+    }
+}
+
 fn enqueue_readback_map(
     readback: &rune_staging::Readback,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> MapStatus {
     let status: MapStatus = Arc::new(Mutex::new(None));
-    let slot = status.clone();
+    let guard = MapCallbackGuard::new(status.clone(), wake);
     readback
         .buffer()
         .slice(..)
         .map_async(rune_gpu::MapMode::Read, move |res| {
-            let outcome = res.map_err(|e| format!("GPU readback failed: {e}"));
-            *crate::sync::lock_unpoisoned(&slot) = Some(outcome);
-            wake();
+            guard.finish(res.map_err(|e| format!("GPU readback failed: {e}")));
         });
     status
 }
@@ -305,8 +343,8 @@ impl SubtreeReadbackQueue {
                         unreachable!()
                     };
                     let outcome = match res {
-                        Ok(()) => match readback.try_take_mapped() {
-                            Some(mut rgba) => {
+                        Ok(()) => match readback.try_take_mapped_fallible() {
+                            Ok(mut rgba) => {
                                 super::surface_alpha::premul_to_straight_rgba(
                                     &mut rgba,
                                     bgra,
@@ -316,7 +354,7 @@ impl SubtreeReadbackQueue {
                                 pixels.set(readback.width(), readback.height(), rgba);
                                 Ok(pixels)
                             }
-                            None => Err("GPU readback buffer was not mapped".into()),
+                            Err(err) => Err(err.into()),
                         },
                         Err(err) => Err(err),
                     };
@@ -340,8 +378,8 @@ impl SubtreeReadbackQueue {
                         let Some(res) = ready else { continue };
                         let tile_item = slot.take().expect("tile slot present");
                         match res {
-                            Ok(()) => match tile_item.readback.try_take_mapped() {
-                                Some(mut rgba) => {
+                            Ok(()) => match tile_item.readback.try_take_mapped_fallible() {
+                                Ok(mut rgba) => {
                                     super::surface_alpha::premul_to_straight_rgba(
                                         &mut rgba,
                                         *bgra,
@@ -360,8 +398,8 @@ impl SubtreeReadbackQueue {
                                     }
                                     *remaining -= 1;
                                 }
-                                None => {
-                                    failed = Some("GPU readback buffer was not mapped".into());
+                                Err(err) => {
+                                    failed = Some(err.into());
                                     break;
                                 }
                             },
@@ -399,5 +437,114 @@ impl SubtreeReadbackQueue {
             .drain(..)
             .map(|item| (item.id(), Err(reason.to_owned())))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn dropped_map_callback_guard_resolves_slot_with_err_and_wakes() {
+        let status: MapStatus = Arc::new(Mutex::new(None));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let guard = MapCallbackGuard::new(Arc::clone(&status), move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        drop(guard);
+        let res = crate::sync::lock_unpoisoned(&status).take();
+        assert!(matches!(res, Some(Err(msg)) if msg.contains("dropped")));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn finished_map_callback_guard_unlocks_before_wake_and_does_not_refill_on_drop() {
+        let status: MapStatus = Arc::new(Mutex::new(None));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let status_cb = Arc::clone(&status);
+        let wakes_cb = Arc::clone(&wakes);
+        let guard = MapCallbackGuard::new(Arc::clone(&status), move || {
+            assert!(matches!(crate::sync::lock_unpoisoned(&status_cb).take(), Some(Ok(()))));
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        guard.finish(Ok(()));
+        assert!(crate::sync::lock_unpoisoned(&status).is_none());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dropped_map_callback_guard_skips_wake_when_receiver_gone() {
+        let status: MapStatus = Arc::new(Mutex::new(None));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let guard = MapCallbackGuard::new(status, move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        drop(guard);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn poll_resolves_pending_captures_with_err_when_callback_drops() {
+        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let make_slot = || {
+            let status: MapStatus = Arc::new(Mutex::new(None));
+            let w = Arc::clone(&wakes);
+            let guard = MapCallbackGuard::new(Arc::clone(&status), move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            });
+            (status, guard)
+        };
+        let (single_status, single_guard) = make_slot();
+        let (tile0_status, tile0_guard) = make_slot();
+        let (tile1_status, tile1_guard) = make_slot();
+        let mut queue = SubtreeReadbackQueue {
+            in_flight: vec![
+                InFlightCapture(InFlightKind::Single {
+                    id: 7,
+                    readback: rune_staging::Readback::new(&gpu.device, "test single", 4, 4, 4),
+                    bgra: false,
+                    srgb_target: true,
+                    status: single_status,
+                }),
+                InFlightCapture(InFlightKind::Tiled {
+                    id: 9,
+                    width: 4,
+                    height: 8,
+                    bgra: false,
+                    srgb_target: true,
+                    remaining: 2,
+                    stitched: vec![0u8; 4 * 8 * 4],
+                    tiles: vec![
+                        Some(InFlightTile {
+                            tile: rune_paint::CaptureTile { x: 0, y: 0, width: 4, height: 4 },
+                            readback: rune_staging::Readback::new(&gpu.device, "test t0", 4, 4, 4),
+                            status: tile0_status,
+                        }),
+                        Some(InFlightTile {
+                            tile: rune_paint::CaptureTile { x: 0, y: 4, width: 4, height: 4 },
+                            readback: rune_staging::Readback::new(&gpu.device, "test t1", 4, 4, 4),
+                            status: tile1_status,
+                        }),
+                    ],
+                }),
+            ],
+        };
+        assert!(queue.poll(None, false).is_empty());
+        drop(single_guard);
+        drop(tile0_guard);
+        let done = queue.poll(None, false);
+        assert!(queue.is_empty());
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0].0, 7);
+        assert!(matches!(&done[0].1, Err(msg) if msg.contains("dropped")));
+        assert_eq!(done[1].0, 9);
+        assert!(matches!(&done[1].1, Err(msg) if msg.contains("dropped")));
+        drop(tile1_guard);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 }

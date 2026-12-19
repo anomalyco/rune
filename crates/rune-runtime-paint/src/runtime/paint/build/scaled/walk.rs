@@ -102,15 +102,29 @@ impl CaptureTarget {
                 if !eff_scale.is_finite() || eff_scale <= 0.0 {
                     return Err(invalid(format_args!("element {key:?} has invalid capture scale {eff_scale}")));
                 }
+                if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() {
+                    return Err(invalid(format_args!("element {key:?} capture rect must have finite coordinates")));
+                }
+                if rw <= 0.0 || rh <= 0.0 {
+                    return Err(invalid(format_args!("element {key:?} capture rect must have positive width and height")));
+                }
+                let (elem_w_f, elem_h_f, scale_f) = (f64::from(elem_w), f64::from(elem_h), f64::from(eff_scale));
+                let lx0 = (f64::from(rx) * scale_f).round().clamp(0.0, elem_w_f);
+                let ly0 = (f64::from(ry) * scale_f).round().clamp(0.0, elem_h_f);
+                let lx1 = ((f64::from(rx) + f64::from(rw)) * scale_f).round().clamp(0.0, elem_w_f);
+                let ly1 = ((f64::from(ry) + f64::from(rh)) * scale_f).round().clamp(0.0, elem_h_f);
+                if lx1 <= lx0 || ly1 <= ly0 {
+                    return Err(invalid(format_args!("element {key:?} capture rect does not intersect element bounds")));
+                }
                 let (w_px, h_px) = validate_bounded_subtree_dims(
-                    (rw * eff_scale).round(),
-                    (rh * eff_scale).round(),
+                    (lx1 - lx0) as f32,
+                    (ly1 - ly0) as f32,
                     crop.max_dim,
                     crop.max_bytes,
                     key,
                 )?;
-                let ox = if rx == 0.0 { x0 } else { x0 + (rx * eff_scale).round() };
-                let oy = if ry == 0.0 { y0 } else { y0 + (ry * eff_scale).round() };
+                let ox = if lx0 == 0.0 { x0 } else { x0 + lx0 as f32 };
+                let oy = if ly0 == 0.0 { y0 } else { y0 + ly0 as f32 };
                 if !ox.is_finite()
                     || !oy.is_finite()
                     || !(ox + w_px as f32).is_finite()

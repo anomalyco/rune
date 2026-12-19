@@ -158,7 +158,7 @@ fn rect_pagination_captures_tall_element_exceeding_single_capture_dim() {
     // Uncropped legacy capture still rejects > MAX_CAPTURE_DIM (16,384).
     assert!(rt.core_mut().prepare_subtree_capture("doc").is_err());
 
-    // Page slice near the bottom of the 20,000pt element succeeds with bounded memory.
+    // Page slice extending past the 20,000pt bottom edge clamps to [0, elem_h] -> 20x50.
     crate::el::used::mark_subtree_capture();
     let tail = rt
         .core_mut()
@@ -168,10 +168,24 @@ fn rect_pagination_captures_tall_element_exceeding_single_capture_dim() {
         )
         .expect("tail page slice must succeed");
     let (w, h, rgba) = tail.to_rgba().unwrap();
-    assert_eq!((w, h), (20, 100));
-    assert_eq!(pixel_at(&rgba, w, 10, 10), [0, 0, 255, 255]);
-    // Past the 20,000pt bottom edge (local y >= 20,000 -> slice y >= 50) stays transparent.
-    assert_eq!(pixel_at(&rgba, w, 10, 75), [0, 0, 0, 0]);
+    assert_eq!((w, h), (20, 50));
+    assert_eq!(pixel_at(&rgba, w, 10, 0), [0, 0, 255, 255]);
+    assert_eq!(pixel_at(&rgba, w, 10, 49), [0, 0, 255, 255]);
+
+    // Partially negative and oversized rects clamp to the element's bounds.
+    let mut card_rt = Runtime::new((), quadrant_card_view, (100.0, 80.0), Env::new(true, 1.0));
+    card_rt.frame(0.0);
+    let neg = card_rt
+        .core_mut()
+        .capture_subtree_pixels_with_core(
+            "card",
+            SubtreeCaptureOptions::new().rect([-10.0, -5.0, 25.0, 15.0]),
+        )
+        .expect("partially negative rect must clamp to element bounds");
+    let (nw, nh, nrgba) = neg.to_rgba().unwrap();
+    assert_eq!((nw, nh), (15, 10));
+    assert_eq!(pixel_at(&nrgba, nw, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&nrgba, nw, 14, 9), [255, 0, 0, 255]);
 }
 
 #[test]
@@ -203,6 +217,11 @@ fn prepare_subtree_capture_with_rejects_invalid_scale_rect_and_max_bytes() {
         [0.0, f32::INFINITY, 10.0, 10.0],
         [0.0, 0.0, f32::INFINITY, 10.0],
         [0.0, 0.0, 0.01, 10.0],
+        [-20.0, 0.0, 10.0, 10.0],
+        [0.0, -20.0, 10.0, 10.0],
+        [40.0, 0.0, 10.0, 10.0],
+        [0.0, 30.0, 10.0, 10.0],
+        [f32::MAX, 0.0, 10.0, 10.0],
     ] {
         assert!(
             rt.core_mut()
@@ -229,17 +248,28 @@ fn prepare_subtree_capture_with_rejects_invalid_scale_rect_and_max_bytes() {
             .prepare_subtree_capture_with("card", SubtreeCaptureOptions::new().max_bytes(0))
             .is_err()
     );
-    // Hostile max_bytes(u64::MAX) is still capped at MAX_CAPTURE_BYTES (16384x16384 = 1 GiB).
-    assert!(
-        rt.core_mut()
-            .prepare_subtree_capture_with(
-                "card",
-                SubtreeCaptureOptions::new()
-                    .rect([0.0, 0.0, 16_384.0, 16_384.0])
-                    .max_bytes(u64::MAX),
-            )
-            .is_err()
-    );
+    // Giant out-of-bounds rect on a 40x30 element clamps to its bounds rather than allocating
+    // a huge transparent buffer.
+    let clamped = rt
+        .core_mut()
+        .prepare_subtree_capture_with(
+            "card",
+            SubtreeCaptureOptions::new()
+                .rect([-100.0, -100.0, 16_384.0, 16_384.0])
+                .max_bytes(u64::MAX),
+        )
+        .expect("oversized rect clamps to card bounds");
+    assert_eq!(clamped.size, (40, 30));
+    // Hostile max_bytes(u64::MAX) is still capped at MAX_CAPTURE_BYTES (16000x12000 = 768 MiB).
+    let over_cap = rt
+        .core_mut()
+        .prepare_subtree_capture_with(
+            "card",
+            SubtreeCaptureOptions::new().scale(400.0).max_bytes(u64::MAX),
+        )
+        .err()
+        .expect("max_bytes(u64::MAX) must remain capped at MAX_CAPTURE_BYTES");
+    assert!(over_cap.contains("exceeding capture limit"), "unexpected error: {over_cap}");
     // Overflow and tile-count guards in `rune_paint`.
     assert_eq!(checked_capture_bytes(0, 10, MAX_SUBTREE_CAPTURE_BYTES), None);
     assert_eq!(checked_capture_bytes(u32::MAX, u32::MAX, u64::MAX), None);
@@ -304,45 +334,88 @@ fn hosted_prepare_allows_tiling_for_with_and_preserves_legacy_rejection() {
 
 #[test]
 fn tiled_shift_and_blit_stitch_seam_free_matching_untiled_cpu_capture() {
-    let mut rt = Runtime::new((), quadrant_card_view, (100.0, 80.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    let mut painter = CpuPainter::new(1);
-    let capture = rt
-        .core_mut()
-        .prepare_subtree_capture_with("card", SubtreeCaptureOptions::default())
-        .expect("prepare full card");
-    let expected = {
-        let core = rt.core_mut();
-        painter
-            .capture_prepared_subtree(&capture, "card", &mut core.text.atlas, &core.images)
-            .expect("untiled CPU capture")
-            .to_rgba()
-            .unwrap()
-            .2
-    };
-
-    // Test both vertical-band tiling (width fits, height split) and 2D non-divisible grid tiling,
-    // stitching in reverse order to verify order independence.
-    for (tile_dim, expected_count) in [(16, 6), (40, 2), (17, 6)] {
-        let (tiles, total_bytes) = plan_capture_tiles(40, 30, tile_dim, MAX_SUBTREE_CAPTURE_BYTES)
-            .expect("plan tiles");
-        assert_eq!(tiles.len(), expected_count, "tile_dim={tile_dim}");
-        let mut stitched = vec![0u8; total_bytes];
-        for tile in tiles.into_iter().rev() {
-            let shifted = capture.shifted_tile(tile.x, tile.y, tile.width, tile.height);
-            let tile_rgba = {
-                let core = rt.core_mut();
-                painter
-                    .capture_prepared_subtree(&shifted, "card", &mut core.text.atlas, &core.images)
-                    .expect("tile CPU capture")
-                    .to_rgba()
-                    .unwrap()
-                    .2
-            };
-            assert!(blit_capture_tile(&mut stitched, 40, 30, tile, &tile_rgba));
+    fn assert_tiled_matches(
+        view: fn(&(), &mut Cx<()>) -> El,
+        viewport: (f32, f32),
+        key: &str,
+        expected_size: (u32, u32),
+        cases: &[(u32, usize, bool)],
+    ) {
+        let mut rt = Runtime::new((), view, viewport, Env::new(true, 1.0));
+        rt.frame(0.0);
+        let mut painter = CpuPainter::new(1);
+        let capture = rt
+            .core_mut()
+            .prepare_subtree_capture_with(key, SubtreeCaptureOptions::default())
+            .expect("prepare full subtree");
+        assert_eq!(capture.size, expected_size, "key={key}");
+        let expected = {
+            let core = rt.core_mut();
+            painter
+                .capture_prepared_subtree(&capture, key, &mut core.text.atlas, &core.images)
+                .expect("untiled CPU capture")
+                .to_rgba()
+                .unwrap()
+                .2
+        };
+        let (w, h) = expected_size;
+        for &(tile_dim, expected_count, expect_full_width_bands) in cases {
+            let (tiles, total_bytes) =
+                plan_capture_tiles(w, h, tile_dim, MAX_SUBTREE_CAPTURE_BYTES).expect("plan tiles");
+            assert!(tiles.len() > 1, "key={key} tile_dim={tile_dim} must emit multiple tiles");
+            assert_eq!(tiles.len(), expected_count, "key={key} tile_dim={tile_dim}");
+            if expect_full_width_bands {
+                assert!(
+                    tiles.iter().all(|t| t.x == 0 && t.width == w),
+                    "key={key} tile_dim={tile_dim} must emit full-width vertical bands"
+                );
+            }
+            let mut stitched = vec![0u8; total_bytes];
+            for tile in tiles.into_iter().rev() {
+                let shifted = capture.shifted_tile(tile.x, tile.y, tile.width, tile.height);
+                let tile_rgba = {
+                    let core = rt.core_mut();
+                    painter
+                        .capture_prepared_subtree(&shifted, key, &mut core.text.atlas, &core.images)
+                        .expect("tile CPU capture")
+                        .to_rgba()
+                        .unwrap()
+                        .2
+                };
+                assert!(blit_capture_tile(&mut stitched, w, h, tile, &tile_rgba));
+            }
+            assert_eq!(
+                stitched, expected,
+                "stitched pixels must match untiled for key={key} tile_dim={tile_dim}"
+            );
         }
-        assert_eq!(stitched, expected, "stitched pixels must match untiled for tile_dim={tile_dim}");
     }
+
+    fn tall_card_view(_: &(), _: &mut Cx<()>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 })
+            .child(
+                el().key("tall")
+                    .absolute(20.0, 10.0)
+                    .size(40.0, 90.0)
+                    .child(el().absolute(0.0, 0.0).size(40.0, 30.0).fill(RED))
+                    .child(el().absolute(0.0, 30.0).size(40.0, 30.0).fill(GREEN))
+                    .child(el().absolute(0.0, 60.0).size(20.0, 30.0).fill(BLUE))
+                    .child(el().absolute(20.0, 60.0).size(20.0, 30.0).fill(YELLOW)),
+            )
+    }
+
+    // 2D non-divisible grid tiling on 40x30 (3x2 = 6 tiles) and genuine full-width vertical-band
+    // tiling on tall 40x90 (tile_dim=40 -> 3 bands, tile_dim=45 -> 2 bands), stitched in reverse.
+    assert_tiled_matches(quadrant_card_view, (100.0, 80.0), "card", (40, 30), &[
+        (16, 6, false),
+        (17, 6, false),
+    ]);
+    assert_tiled_matches(tall_card_view, (100.0, 120.0), "tall", (40, 90), &[
+        (40, 3, true),
+        (45, 2, true),
+    ]);
 
     // Out-of-bounds and mismatched lengths are rejected without panicking.
     let mut dst = vec![0u8; 4 * 4 * 4];
@@ -393,6 +466,101 @@ fn capture_subtree_with_preserves_secure_text_masking_and_cache_isolation() {
     assert_eq!(long_rgba, short_rgba, ".secure() text must mask content and length identically");
     assert_eq!(long_cached, 0, ".secure() text must not populate isolated_text_quads");
     assert_eq!(short_cached, 0, ".secure() text must not populate isolated_text_quads");
+}
+
+#[test]
+fn tiled_capture_masks_secure_node_crossing_tile_boundary() {
+    fn render_tiled_and_sliced(secret: &'static str) -> (Vec<u8>, Vec<u8>, usize) {
+        let mut rt = Runtime::new(
+            secret,
+            |s: &&'static str, _| {
+                el().w_full().h_full().child(
+                    el().key("sec")
+                        .size(120.0, 60.0)
+                        .child(
+                            text(*s)
+                                .absolute(8.0, 14.0)
+                                .size(104.0, 24.0)
+                                .font(TextStyle::new(16.0, 400.0))
+                                .color(Color::WHITE)
+                                .secure(),
+                        )
+                        .child(
+                            el().absolute(8.0, 40.0).size(104.0, 20.0).secure().child(
+                                text(*s).font(TextStyle::new(16.0, 400.0)).color(Color::WHITE),
+                            ),
+                        ),
+                )
+            },
+            (140.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let mut painter = CpuPainter::new(1);
+        let capture = rt
+            .core_mut()
+            .prepare_subtree_capture_with("sec", SubtreeCaptureOptions::new().scale(2.0))
+            .expect("prepare secure subtree");
+        assert_eq!(capture.size, (240, 120));
+        let untiled = {
+            let core = rt.core_mut();
+            painter
+                .capture_prepared_subtree(&capture, "sec", &mut core.text.atlas, &core.images)
+                .expect("untiled secure capture")
+                .to_rgba()
+                .unwrap()
+                .2
+        };
+        // tile_dim=48 splits 240x120 into 5x3=15 tiles so seams at x=48..192 and y=48, 96 cut
+        // directly through both the direct `.secure()` text and inherited `.secure()` container.
+        let (tiles, total_bytes) =
+            plan_capture_tiles(240, 120, 48, MAX_SUBTREE_CAPTURE_BYTES).expect("plan secure tiles");
+        assert_eq!(tiles.len(), 15);
+        assert!(tiles.len() > 1);
+        let mut stitched = vec![0u8; total_bytes];
+        for tile in tiles.into_iter().rev() {
+            let shifted = capture.shifted_tile(tile.x, tile.y, tile.width, tile.height);
+            let tile_rgba = {
+                let core = rt.core_mut();
+                painter
+                    .capture_prepared_subtree(&shifted, "sec", &mut core.text.atlas, &core.images)
+                    .expect("secure tile capture")
+                    .to_rgba()
+                    .unwrap()
+                    .2
+            };
+            assert!(blit_capture_tile(&mut stitched, 240, 120, tile, &tile_rgba));
+        }
+        assert_eq!(stitched, untiled, "tiled .secure() capture must match untiled capture");
+
+        let sliced_cap = rt
+            .core_mut()
+            .prepare_subtree_capture_with(
+                "sec",
+                SubtreeCaptureOptions::new().scale(2.0).rect([24.0, 20.0, 60.0, 32.0]),
+            )
+            .expect("prepare cropped secure subtree");
+        assert_eq!(sliced_cap.size, (120, 64));
+        let sliced = {
+            let core = rt.core_mut();
+            painter
+                .capture_prepared_subtree(&sliced_cap, "sec", &mut core.text.atlas, &core.images)
+                .expect("cropped secure capture")
+                .to_rgba()
+                .unwrap()
+                .2
+        };
+        let cached = rt.core().paint.isolated_text_quads.or_init().len();
+        (stitched, sliced, cached)
+    }
+
+    let (long_tiled, long_sliced, long_cached) =
+        render_tiled_and_sliced("super-secret-passphrase-12345");
+    let (short_tiled, short_sliced, short_cached) = render_tiled_and_sliced("x");
+    assert_eq!(long_tiled, short_tiled, ".secure() across tile seams must mask identically");
+    assert_eq!(long_sliced, short_sliced, ".secure() across crop seams must mask identically");
+    assert_eq!(long_cached, 0, "tiled .secure() capture must not populate isolated_text_quads");
+    assert_eq!(short_cached, 0, "tiled .secure() capture must not populate isolated_text_quads");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

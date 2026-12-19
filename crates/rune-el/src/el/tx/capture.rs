@@ -14,8 +14,8 @@ pub const DEFAULT_SUBTREE_CAPTURE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// - [`Self::scale`]: render at a caller-chosen device-pixel-per-view-point density instead of the
 ///   window's physical scale (for example `2.0` or `300.0 / 72.0`), switching subpixel RGB font
 ///   smoothing to its grayscale twin.
-/// - [`Self::rect`]: capture a slice `[x, y, width, height]` in element-local points relative to
-///   the keyed element's top-left corner so long documents can be captured page-by-page.
+/// - [`Self::rect`]: capture a slice `[x, y, width, height]` in element-local points (clamped to
+///   the element's bounds; `Err` if empty) so long documents can be captured page-by-page.
 /// - [`Self::max_bytes`]: cap the output RGBA8 buffer (`width * height * 4`), defaulting to
 ///   [`DEFAULT_SUBTREE_CAPTURE_MAX_BYTES`] (`256 MiB`) and strictly bounded by that ceiling so
 ///   oversized exports return an error instead of exhausting memory.
@@ -29,7 +29,7 @@ pub struct SubtreeCaptureOptions {
     /// Target scale in device pixels per view point, or `None` to use the window's scale.
     pub scale: Option<f32>,
     /// Optional crop rectangle `[x, y, width, height]` in element-local points from the keyed
-    /// element's top-left corner.
+    /// element's top-left corner, clamped to the element's bounds.
     pub rect: Option<[f32; 4]>,
     /// Maximum raw RGBA8 byte budget (`width * height * 4`) for the captured image (capped at
     /// [`DEFAULT_SUBTREE_CAPTURE_MAX_BYTES`]).
@@ -60,7 +60,7 @@ impl SubtreeCaptureOptions {
     }
 
     /// Restricts the capture to `[x, y, width, height]` in element-local points from the keyed
-    /// element's top-left corner (must have finite coordinates and positive width and height).
+    /// element's top-left corner (finite, positive size; clamped to bounds, `Err` if empty).
     #[inline]
     pub const fn rect(mut self, rect: [f32; 4]) -> Self {
         self.rect = Some(rect);
