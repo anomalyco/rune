@@ -35,9 +35,18 @@
 //!   callers to call `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` on their own
 //!   windows, and passing a non-empty [`ScreenCaptureConfig::exclude_window_numbers`] for a
 //!   Windows display target fails closed with [`ScreenCaptureError::Unsupported`].
-//! - **Linux / iOS / Android / disabled features:** [`MediaPermission::Restricted`],
-//!   empty source list, and [`ScreenCaptureError::Unsupported`] (the Linux Wayland portal/PipeWire
-//!   backend follows in a separate PR).
+//! - **Linux:** [`ScreenPickerKind::SystemOwned`], [`MediaPermission::Undetermined`] (granted
+//!   per session in the OS picker), empty source list, and `None` thumbnails. Runs
+//!   `org.freedesktop.portal.ScreenCast` (`CreateSession` -> `SelectSources` -> `Start` ->
+//!   `OpenPipeWireRemote` with `SCM_RIGHTS` FD passing) over `rune-dbus` and streams
+//!   runtime-loaded GStreamer 1.0 `pipewiresrc` -> `appsink` frames into [`NativeSurface`] via
+//!   zero-copy `memory:DMABuf` (with pooled CPU fallback) on a dedicated background thread.
+//!   Because `org.freedesktop.portal.ScreenCast.SelectSources` does not support excluding
+//!   individual windows or this app's own windows, [`ScreenCaptureConfig::exclude_self`] is
+//!   ignored by the portal and a non-empty [`ScreenCaptureConfig::exclude_window_numbers`] fails
+//!   closed with [`ScreenCaptureError::Unsupported`].
+//! - **iOS / Android / disabled features:** [`MediaPermission::Restricted`], empty source list,
+//!   and [`ScreenCaptureError::Unsupported`].
 //!
 //! When a [`FakeScreenCapture`] is installed on the current thread (via
 //! [`FakeScreenCapture::install`]), it overrides the platform backend until its
@@ -55,10 +64,16 @@
 )]
 mod apple;
 mod fake;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod linux;
+#[cfg(test)]
+mod linux_tests;
 #[cfg(test)]
 mod tests;
 mod types;
 #[cfg(not(any(
+    target_os = "linux",
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "windows", feature = "windows-media"),
     all(
@@ -97,6 +112,8 @@ mod windows;
 #[cfg(test)]
 mod windows_tests;
 
+#[cfg(target_os = "linux")]
+use self::linux as backend;
 #[cfg(all(
     target_arch = "wasm32",
     target_os = "unknown",
@@ -109,6 +126,7 @@ use self::windows as backend;
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 use apple as backend;
 #[cfg(not(any(
+    target_os = "linux",
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "windows", feature = "windows-media"),
     all(
@@ -240,6 +258,8 @@ impl CaptureState {
 
 enum ActiveBackend {
     Fake(#[allow(dead_code)] fake::FakeSessionHandle),
+    #[cfg(target_os = "linux")]
+    Linux(#[allow(dead_code)] linux::LinuxSession),
     #[cfg(all(target_os = "macos", feature = "macos-media"))]
     Apple(#[allow(dead_code)] apple::AppleSession),
     #[cfg(all(target_os = "windows", feature = "windows-media"))]
@@ -344,7 +364,8 @@ impl ScreenCapture {
     /// `navigator.mediaDevices.getDisplayMedia` is unavailable and otherwise returns the last
     /// observed state (starting at [`MediaPermission::Undetermined`]). On Windows, desktop
     /// capture does not require a system consent prompt, so this reports
-    /// [`MediaPermission::Granted`].
+    /// [`MediaPermission::Granted`]. On Linux, `org.freedesktop.portal.ScreenCast` grants access
+    /// per session inside its picker dialog, so this reports [`MediaPermission::Undetermined`].
     pub fn permission() -> MediaPermission {
         if let Some(perm) = fake::installed_permission() {
             return perm;
@@ -363,7 +384,9 @@ impl ScreenCapture {
     /// absent). On web, browsers combine permission with the picker dialog shown by
     /// [`start`](Self::start), so this returns the current permission state without opening an
     /// extra picker. On Windows, invokes `callback` immediately with
-    /// [`MediaPermission::Granted`].
+    /// [`MediaPermission::Granted`]. On Linux, the ScreenCast portal ties consent to its
+    /// per-session picker, so this invokes `callback` immediately with
+    /// [`MediaPermission::Undetermined`].
     pub fn request_permission(callback: impl FnOnce(MediaPermission) + Send + 'static) {
         if let Some(perm) = fake::request_installed_permission() {
             callback(perm);
@@ -388,6 +411,11 @@ impl ScreenCapture {
     /// `IGraphicsCaptureItemInterop::CreateForMonitor` does not take an exclusion list, and a
     /// non-empty [`ScreenCaptureConfig::exclude_window_numbers`] on a display target fails closed
     /// with [`ScreenCaptureError::Unsupported`] rather than silently capturing excluded windows.
+    /// On Linux, only [`ScreenTarget::SystemPicker`] is supported; the portal handshake and
+    /// GStreamer `pipewiresrc` pipeline run on a background worker thread,
+    /// [`ScreenCaptureConfig::exclude_self`] is ignored because `SelectSources` exposes no
+    /// exclusion option, and a non-empty [`ScreenCaptureConfig::exclude_window_numbers`] fails
+    /// closed with [`ScreenCaptureError::Unsupported`].
     pub fn start(
         target: ScreenTarget,
         config: ScreenCaptureConfig,

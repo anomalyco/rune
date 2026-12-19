@@ -318,14 +318,14 @@ pub(super) fn normalize_duration_ns(dur_ns: Option<i64>) -> f64 {
 /// Cross-platform stand-in payload for [`DecodedFrame::Dmabuf`] so `LinuxMediaHost` turn tests
 /// exercise both delivery variants on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
-pub(super) struct StubDmabuf {
+pub(crate) struct StubDmabuf {
     pub(super) size: [u32; 2],
     pub(super) fourcc: u32,
     pub(super) modifier: u64,
 }
 
 /// One decoded video frame ready to push into [`NativeSurface`](crate::NativeSurface).
-pub(super) enum DecodedFrame {
+pub(crate) enum DecodedFrame {
     /// System-memory frame unpacked on CPU (`push_bytes`).
     #[cfg_attr(not(test), allow(dead_code))]
     Bytes(ByteFrame),

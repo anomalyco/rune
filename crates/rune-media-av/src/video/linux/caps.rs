@@ -14,22 +14,22 @@ use std::sync::Arc;
 pub(super) const VIDEO_APPSINK_CAPS: &str = "video/x-raw,format=(string){NV12,BGRA,RGBA}";
 
 /// DRM fourcc `NV12` (8-bit 4:2:0 biplanar Y + interleaved CbCr).
-pub(super) const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+pub(crate) const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 /// DRM fourcc `P010` (10-bit 4:2:0 biplanar left-aligned in `u16`).
-pub(super) const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
+pub(crate) const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
 /// DRM fourcc `AR24` (`DRM_FORMAT_ARGB8888`, `[B, G, R, A]` bytes in memory / GStreamer `BGRA`).
-pub(super) const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+pub(crate) const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 /// DRM fourcc `XR24` (`DRM_FORMAT_XRGB8888`, `[B, G, R, x]` bytes in memory / GStreamer `BGRx`).
-pub(super) const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+pub(crate) const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 /// DRM fourcc `AB24` (`DRM_FORMAT_ABGR8888`, `[R, G, B, A]` bytes in memory / GStreamer `RGBA`).
-pub(super) const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+pub(crate) const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 /// DRM fourcc `XB24` (`DRM_FORMAT_XBGR8888`, `[R, G, B, x]` bytes in memory / GStreamer `RGBx`).
-pub(super) const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+pub(crate) const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 /// Explicit linear DRM format modifier (`0`).
-pub(super) const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub(crate) const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 /// Implicit/invalid DRM format modifier sentinel (`0x00ff_ffff_ffff_ffff`), forbidden under
 /// `VK_EXT_image_drm_format_modifier`.
-pub(super) const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+pub(crate) const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 #[cfg(target_os = "linux")]
 const _: () = {
@@ -264,7 +264,7 @@ impl GstPixelFormat {
 
 /// Parsed video stream caps negotiated on the `appsink` pad.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct NegotiatedCaps {
+pub(crate) struct NegotiatedCaps {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) format: GstPixelFormat,
