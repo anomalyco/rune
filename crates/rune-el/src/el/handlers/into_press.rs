@@ -100,7 +100,10 @@ impl<S: 'static, F: Fn(&mut S) + 'static> IntoPressHandler<sealed::StateOnly<S>>
     #[inline]
     fn into_tx_handler(self) -> TxHandler {
         rune_core::render_used::mark_layer_isolation();
-        TxHandler(Rc::new(move |s, _tx| self(downcast::<S>(s))))
+        TxHandler(super::zst_cache::cached_press::<super::zst_cache::PressStateOnly, S, F>(
+            self,
+            |f| -> PressFn { Rc::new(move |s, _tx| f(downcast::<S>(s))) },
+        ))
     }
 }
 
