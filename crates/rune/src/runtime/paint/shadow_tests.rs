@@ -471,7 +471,7 @@ fn rtl_mirrors_sticky_left_stuck_shadow_inward_unless_unmirrored() {
         rt.frame(0.0);
         let lead = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("lead")).unwrap();
         let pose = rt.presented_pose("lead").unwrap().shadows().to_vec();
-        let out_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_SHADOW).into_iter().copied().collect();
+        let sn = rt.spatial_nodes(); let out_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_SHADOW).into_iter().copied().map(|mut j| { let o = sn.get(usize::from(j.spatial_id())).map_or([0.0; 2], |n| n.offset); j.rect[0] += o[0]; j.rect[1] += o[1]; j }).collect();
         let in_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_INSET).into_iter().copied().collect();
         (lead.rect, lead.stuck_xy, pose, out_sh, in_sh)
     };

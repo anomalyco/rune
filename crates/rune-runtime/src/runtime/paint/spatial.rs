@@ -98,6 +98,7 @@ impl Drop for SpatialNodesGuard { fn drop(&mut self) { TEST_SPATIAL_NODES.with(|
     #[doc(hidden)] pub scroll_axes: [bool; 2], #[doc(hidden)] pub anc_scroll: [bool; 2],
     #[doc(hidden)] pub has_edge_fade: bool, #[doc(hidden)] pub has_soft_fade: bool,
     #[doc(hidden)] pub has_potential_fade: bool, #[doc(hidden)] pub has_active_growth: bool,
+    #[doc(hidden)] pub has_stuck_shadow: bool,
     #[doc(hidden)] pub snap_int: [bool; 2], #[doc(hidden)] pub outline_glide: bool, #[doc(hidden)] pub max_chain_depth: u8,
     /// Relative translation `[dx, dy]` (points, `f64`), inherited pre-scroll rigid origin (points, `f32`),
     /// snap phase (px, `f64`), and rigid glide corr (px, `f32`).
@@ -108,6 +109,7 @@ impl Drop for SpatialNodesGuard { fn drop(&mut self) { TEST_SPATIAL_NODES.with(|
     #[doc(hidden)] pub outer_fade: ([f32; 4], [f32; 4]), #[doc(hidden)] pub fade: ([f32; 4], [f32; 4]),
     #[doc(hidden)] pub round_clip: Option<([f32; 4], [f32; 4])>,
     #[doc(hidden)] pub presented_bottom_pt: f32, #[doc(hidden)] pub opacity: f32, #[doc(hidden)] pub flags: u32,
+    #[doc(hidden)] pub shadow_alpha_baked: f32,
     #[doc(hidden)] pub populated_local_rect: [f32; 4], #[doc(hidden)] pub cull_local_rect: [f32; 4],
     #[doc(hidden)] pub sticky: Option<SpatialSticky>,
 }
@@ -117,11 +119,13 @@ impl SpatialEntry {
         parent: 0, node_id: NodeId(0), node_idx: 0, is_sticky: false, scroll_axes: [false; 2],
         has_scroll_y_state: false, pixel_locked_y: false, anc_scroll: [false; 2], has_edge_fade: false,
         has_soft_fade: false, has_potential_fade: false, has_active_growth: false,
+        has_stuck_shadow: false,
         snap_int: [true; 2], outline_glide: false, max_chain_depth: 0, offset_pt: [0.0; 2],
         pre_rigid_pt: [0.0; 2], snap_phase_px: [0.0; 2], rigid_corr_px: [0.0; 2],
         local_clip_px: NO_CLIP, own_bounds_px: NO_CLIP,
         authored_fade_pt: [0.0; 4], outer_fade: ([0.0; 4], NO_CLIP), fade: ([0.0; 4], NO_CLIP),
         round_clip: None, presented_bottom_pt: 0.0, opacity: 1.0, flags: 0,
+        shadow_alpha_baked: 0.0,
         populated_local_rect: [0.0; 4], cull_local_rect: [0.0; 4], sticky: None,
     };
 }
@@ -446,27 +450,32 @@ impl SpatialTree {
     }
 
     /// Flattens `entries` and returns `true` iff every visible local window stays inside its
-    /// `populated_local_rect` (validating the pure-scroll fast path).
+    /// `populated_local_rect` and every sticky entry with `stuck_shadow` keeps its baked alpha
+    /// (validating the pure-scroll fast path).
     #[doc(hidden)] pub fn flatten_within_populated(&mut self, scale: f32, vp: [f32; 4]) -> bool {
         let len = self.entries.len().min(MAX_SPATIAL_NODES);
         if len <= 1 { return false; }
         self.prepare_flatten(len, vp);
-        let mut saved = [(SpatialNode::IDENTITY, [0.0f32; 2]); MAX_SPATIAL_NODES];
+        let mut saved = [(SpatialNode::IDENTITY, [0.0f32; 2], [0.0f64; 2]); MAX_SPATIAL_NODES];
         for sid in 1..len {
-            saved[sid] = (self.nodes[sid], self.offsets_pt[sid]);
+            saved[sid] = (self.nodes[sid], self.offsets_pt[sid], self.entries[sid].offset_pt);
             self.flatten_one(sid, scale);
+            let e = &self.entries[sid];
+            let shadow_changed = e.has_stuck_shadow
+                && sticky::shadow_alpha([e.offset_pt[0] as f32, e.offset_pt[1] as f32]).to_bits()
+                    != e.shadow_alpha_baked.to_bits();
             let vw = self.scratch[sid].vis_win;
-            if vw[2] > vw[0] && vw[3] > vw[1] {
-                let (off, pop) = (self.nodes[sid].offset, self.entries[sid].populated_local_rect);
-                if vw[0] - off[0] < pop[0] || vw[1] - off[1] < pop[1]
+            let outside = vw[2] > vw[0] && vw[3] > vw[1] && {
+                let (off, pop) = (self.nodes[sid].offset, e.populated_local_rect);
+                vw[0] - off[0] < pop[0] || vw[1] - off[1] < pop[1]
                     || vw[2] - off[0] > pop[2] || vw[3] - off[1] > pop[3]
-                {
-                    for k in 1..=sid {
-                        (self.nodes[k], self.offsets_pt[k]) = saved[k];
-                    }
-                    self.pure_scroll_stamp = None;
-                    return false;
+            };
+            if shadow_changed || outside {
+                for k in 1..=sid {
+                    (self.nodes[k], self.offsets_pt[k], self.entries[k].offset_pt) = saved[k];
                 }
+                self.pure_scroll_stamp = None;
+                return false;
             }
         }
         self.recompute_hash(len);
