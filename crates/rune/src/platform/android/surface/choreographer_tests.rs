@@ -240,7 +240,7 @@ fn pacing_code_preserves_tick_when_expected_present_is_none() {
     assert_eq!(legacy.pacing_code(), FramePacingCode::Tick);
     assert_eq!(modern.pacing_code(), FramePacingCode::Tick);
     assert_eq!(unpaced.pacing_code(), FramePacingCode::Unknown);
-    assert_eq!(expected_only.pacing_code(), FramePacingCode::Unknown);
+    assert_eq!(expected_only.pacing_code(), FramePacingCode::Tick);
 
     let seen = Rc::new(RefCell::new(
         Vec::<(FrameOutcome, bool, FramePacingCode)>::new(),
