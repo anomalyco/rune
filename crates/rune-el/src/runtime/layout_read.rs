@@ -26,6 +26,7 @@
 //! moves or a commit runs the view again, so movement below a read's threshold adds up until
 //! it counts.
 use std::any::TypeId;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use super::{HashMap, cx, selection_rects, touch_ui};
 
@@ -202,12 +203,183 @@ impl std::ops::DerefMut for LayoutRects {
 }
 
 
+/// Committed-tree geometry metadata captured for one pass-0 measurement fallback session.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct FallbackConfig {
+    pub present_len: usize,
+    pub has_sticky: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FallbackSlot {
+    rects: *const HashMap<String, Option<[f32; 4]>>,
+    ctx: *const (),
+    lookup: unsafe fn(*const (), &str) -> Option<[f32; 4]>,
+}
+
+thread_local! {
+    static SEEN_RECT_FALLBACK: Cell<Option<FallbackSlot>> = const { Cell::new(None) };
+    static FALLBACK_CONFIG: Cell<Option<FallbackConfig>> = const { Cell::new(None) };
+    static FALLBACK_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+    static FALLBACK_SEEDED: RefCell<Vec<(String, Option<[f32; 4]>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with committed-tree fallback lookup suppressed (used for `settle_layout_reads` retries).
+#[doc(hidden)] pub fn without_layout_fallback<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) { FALLBACK_SUPPRESSED.set(self.0); }
+    }
+    let _guard = Guard(FALLBACK_SUPPRESSED.replace(true));
+    f()
+}
+
+/// Returns whether a committed-tree fallback session is currently active on this thread.
+#[inline]
+#[doc(hidden)] pub fn layout_fallback_active() -> bool {
+    FALLBACK_CONFIG.get().is_some()
+}
+
+/// Runs `f` inside a stack-scoped fallback session and returns any entries resolved on miss.
+/// Always clears or restores enclosing TLS state on return or unwind so nothing leaks across runs.
+#[doc(hidden)] pub fn with_fallback_session<R>(
+    config: Option<FallbackConfig>,
+    f: impl FnOnce() -> R,
+) -> (R, Vec<(String, Option<[f32; 4]>)>) {
+    let effective = if FALLBACK_SUPPRESSED.get() { None } else { config };
+    let prev_cfg = FALLBACK_CONFIG.get();
+    if effective.is_none() && prev_cfg.is_none() {
+        return (f(), Vec::new());
+    }
+    struct Guard {
+        prev_cfg: Option<FallbackConfig>,
+        prev_seeded: Option<Vec<(String, Option<[f32; 4]>)>>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FALLBACK_CONFIG.set(self.prev_cfg);
+            if let Some(prev) = self.prev_seeded.take() {
+                FALLBACK_SEEDED.with_borrow_mut(|s| *s = prev);
+            }
+        }
+    }
+    FALLBACK_CONFIG.set(effective);
+    let prev_seeded = FALLBACK_SEEDED.with_borrow_mut(std::mem::take);
+    let mut guard = Guard { prev_cfg, prev_seeded: Some(prev_seeded) };
+    let out = f();
+    let seeded = if effective.is_some() {
+        let prev = guard.prev_seeded.take().unwrap_or_default();
+        FALLBACK_SEEDED.with_borrow_mut(|s| std::mem::replace(s, prev))
+    } else {
+        Vec::new()
+    };
+    drop(guard);
+    (out, seeded)
+}
+
+/// Scopes one root build attempt: resets prior retry entries, discards entries on unwind so panic
+/// recovery cannot match them, and keeps entries resolved during `root_view` readable by `seen_rect`
+/// while `build_tree` runs without holding any borrow of `Measurement`.
+#[doc(hidden)] pub fn with_fallback_build<R>(rects: &LayoutRects, f: impl FnOnce() -> R) -> R {
+    if FALLBACK_CONFIG.get().is_none() {
+        return f();
+    }
+    struct ClearOnUnwind(bool);
+    impl Drop for ClearOnUnwind {
+        fn drop(&mut self) {
+            if self.0 { FALLBACK_SEEDED.with_borrow_mut(Vec::clear); }
+        }
+    }
+    fn lookup_seeded(key: &str) -> Option<[f32; 4]> {
+        FALLBACK_SEEDED.with_borrow(|seeded| {
+            seeded.iter().find(|(k, _)| k == key).and_then(|(_, rect)| *rect)
+        })
+    }
+    FALLBACK_SEEDED.with_borrow_mut(Vec::clear);
+    let mut clear = ClearOnUnwind(true);
+    let out = with_seen_rect_fallback(rects, &lookup_seeded, f);
+    clear.0 = false;
+    out
+}
+
+/// Runs `f` with `resolve` answering first-time `seen_rect` misses against `rects` and caching each
+/// seedable result (`Some(rect)`) for the enclosing session; `None` skips sentinel keys.
+#[doc(hidden)] pub fn with_committed_fallback<R>(
+    rects: &LayoutRects,
+    resolve: impl Fn(FallbackConfig, usize, &str) -> Option<Option<[f32; 4]>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let Some(cfg) = FALLBACK_CONFIG.get() else {
+        return f();
+    };
+    let lookup = |key: &str| {
+        let mut misses = 0;
+        if let Some(hit) = FALLBACK_SEEDED.with_borrow(|seeded| {
+            misses = seeded.len();
+            seeded.iter().find(|(k, _)| k == key).map(|(_, rect)| *rect)
+        }) {
+            return hit;
+        }
+        let rect = resolve(cfg, misses, key)?;
+        FALLBACK_SEEDED.with_borrow_mut(|seeded| seeded.push((key.to_owned(), rect)));
+        rect
+    };
+    with_seen_rect_fallback(rects, &lookup, f)
+}
+
+/// Installs a stack-scoped fallback for `seen_rect` misses on `rects` (matched by `Rc::as_ptr`).
+/// Closure scoping ensures the local `Drop` guard cannot be leaked with `mem::forget`.
+fn with_seen_rect_fallback<F, R>(rects: &LayoutRects, lookup: &F, f: impl FnOnce() -> R) -> R
+where
+    F: Fn(&str) -> Option<[f32; 4]>,
+{
+    #[allow(unsafe_code)]
+    unsafe fn call<F: Fn(&str) -> Option<[f32; 4]>>(ctx: *const (), key: &str) -> Option<[f32; 4]> {
+        // SAFETY: Only invoked while the enclosing `with_seen_rect_fallback` frame holds `lookup: &F`
+        // alive on this thread; `Guard::drop` restores the slot before returning or unwinding.
+        unsafe { (&*ctx.cast::<F>())(key) }
+    }
+    struct Guard(Option<FallbackSlot>);
+    impl Drop for Guard {
+        fn drop(&mut self) { SEEN_RECT_FALLBACK.set(self.0); }
+    }
+    let prev = SEEN_RECT_FALLBACK.replace(Some(FallbackSlot {
+        rects: Rc::as_ptr(&rects.rects),
+        ctx: std::ptr::from_ref(lookup).cast::<()>(),
+        lookup: call::<F>,
+    }));
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cold]
+#[inline(never)]
+#[allow(unsafe_code)]
+fn fallback_rect(rects: &LayoutRects, key: &str) -> Option<[f32; 4]> {
+    let slot = SEEN_RECT_FALLBACK.get()?;
+    if !std::ptr::eq(slot.rects, Rc::as_ptr(&rects.rects)) {
+        return None;
+    }
+    struct Restore(FallbackSlot);
+    impl Drop for Restore {
+        fn drop(&mut self) { SEEN_RECT_FALLBACK.set(Some(self.0)); }
+    }
+    SEEN_RECT_FALLBACK.set(None);
+    let _restore = Restore(slot);
+    // SAFETY: `slot` was installed by an active `with_seen_rect_fallback` call on this thread whose
+    // `lookup` borrow remains valid for shared access until its `Guard::drop` runs.
+    unsafe { (slot.lookup)(slot.ctx, key) }
+}
+
 /// The rect `rects` holds for an encoded layout-read `key`, when the view read it.
 #[doc(hidden)] pub fn seen_rect(rects: &LayoutRects, key: &str) -> Option<[f32; 4]> {
     if let Some(field_key) = field_selection_bounds_read_key(key) {
         return seen_field_selection_bounds_for(rects, field_key);
     }
-    rects.get(key).copied().flatten()
+    if let Some(rect) = rects.get(key) {
+        return *rect;
+    }
+    fallback_rect(rects, key)
 }
 
 /// The resolved anchor placement `rects` holds for `key`, when the view read it.
@@ -350,6 +522,21 @@ pub(crate) fn encode_user_key(key: &str) -> std::borrow::Cow<'_, str> {
         let (scope, target) = split_scoped_key(key);
         let target = if scope.is_some() { target } else { decode_user_key(target) };
         (scope, target)
+    }
+}
+
+/// Parses an encoded layout-read `key` into `(scope, target_key, scrolled)`, returning `None` for
+/// non-element sentinel keys (`SELECTION`, `TOUCH_SELECTION`, `ANCHOR`, and field-selection keys).
+#[doc(hidden)] pub fn parse_layout_key(key: &str) -> Option<(Option<&str>, &str, bool)> {
+    if key == SELECTION || key == TOUCH_SELECTION || key.starts_with(ANCHOR) || is_field_selection_read_key(key) {
+        return None;
+    }
+    if let Some(rest) = key.strip_prefix(WINDOW) {
+        let (scope, key) = split_scoped_key(rest);
+        Some((scope, key, true))
+    } else {
+        let (scope, key) = split_scoped_key(key);
+        Some((scope, if scope.is_some() { key } else { decode_user_key(key) }, false))
     }
 }
 
