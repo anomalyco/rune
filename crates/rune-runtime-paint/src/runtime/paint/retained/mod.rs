@@ -345,14 +345,15 @@ impl PaintRetainedCoreExt for RuntimeCore {
             (None, false)
         };
         if let Some((traits, reason)) = close_memo
-            && fallback::traits::can_skip_traits_for_close_memo(
-                self, &spec, args, stationary_scrollport, baked.is_some(), duplicate_id,
-            )
+            && stationary_scrollport && baked.is_none() && !duplicate_id
         {
-            self.ensure_present_bridge_inner(false).frame_captures.push(CapturedLayer::Fallback {
-                id: spec.id, traits, reason, pose: passthrough::IDENTITY_FALLBACK_POSE, duplicate_id: false,
-            });
-            return;
+            let flags = fallback::traits::ensure_close_ineligible_memo_flags(self, spec.id, i);
+            if fallback::traits::can_skip_traits_for_close_memo(self, root_node, &spec, args, flags) {
+                self.ensure_present_bridge_inner(false).frame_captures.push(CapturedLayer::Fallback {
+                    id: spec.id, traits, reason, pose: passthrough::IDENTITY_FALLBACK_POSE, duplicate_id: false,
+                });
+                return;
+            }
         }
 
         let (subtree_traits, has_pose_blocking_descendants) = self.detect_subtree_traits(i, args);

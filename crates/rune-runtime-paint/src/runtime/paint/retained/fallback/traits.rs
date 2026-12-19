@@ -58,35 +58,154 @@ pub(super) fn has_blocking_scroll_fade(
     }
 }
 
-/// Returns `true` when open-time `args`, `spec`, and presenter state carry no unsupported
-/// early-fallback trait that could override a cached `close_ineligible_memo` fallback without
-/// bumping `nodes_gen` or `close_ineligible_memo_env`.
+pub(in crate::runtime::paint::retained) const MEMO_FLAG_HAS_INNER_SCROLL_FADE: u8 = 1 << 0;
+pub(in crate::runtime::paint::retained) const MEMO_FLAG_HAS_LIVE_3D: u8 = 1 << 1;
+pub(in crate::runtime::paint::retained) const MEMO_FLAG_UNSCANNED: u8 = 1 << 2;
+
+/// Scans `root_idx`'s subtree for features whose `detect_subtree_traits` outcome can change
+/// without bumping `nodes_gen` or `close_ineligible_memo_env`:
+/// - `MEMO_FLAG_HAS_INNER_SCROLL_FADE`: a blur-free same-axis descendant scrollport with
+///   `scroll_edges.fade != 0.0` (flips from allowed to `NonRectangularClip` once active).
+/// - `MEMO_FLAG_HAS_LIVE_3D`: any node with a `Property::RotateX` / `Property::RotateY` live
+///   binding, an active/delayed `P_ROTATE_X` / `P_ROTATE_Y` track, or `has_presented_3d`.
+pub(in crate::runtime::paint::retained) fn scan_close_ineligible_memo_flags(
+    rt: &RuntimeCore,
+    root_idx: usize,
+) -> u8 {
+    let n_nodes = rt.tree.nodes.len();
+    let Some(root) = rt.tree.nodes.get(root_idx) else {
+        return 0;
+    };
+    let root_scroll_axes = root.scroll.map(|_| root.scroll_axes);
+    let store = rt.scene.store();
+    let active_scene = store.active_len() > 0;
+    let mut flags = 0u8;
+    for j in root_idx..n_nodes {
+        let node = &rt.tree.nodes[j];
+        if j > root_idx && node.parent().is_none_or(|p| p < root_idx) {
+            break;
+        }
+        if (flags & MEMO_FLAG_HAS_INNER_SCROLL_FADE) == 0
+            && j > root_idx
+            && node.scroll.is_some()
+            && node.scroll_edges.fade != 0.0
+            && !node.scroll_edges.fade_style.has_blur()
+            && let Some(axes) = root_scroll_axes
+            && ((axes.x() && node.scroll_axes.x()) || (axes.y() && node.scroll_axes.y()))
+        {
+            flags |= MEMO_FLAG_HAS_INNER_SCROLL_FADE;
+        }
+        if (flags & MEMO_FLAG_HAS_LIVE_3D) == 0 {
+            let has_live_3d = node.cold.get().is_some_and(|c| {
+                c.live.iter().any(|b| {
+                    matches!(
+                        b.property,
+                        crate::live::Property::RotateX | crate::live::Property::RotateY
+                    )
+                })
+            });
+            let has_anim_3d = active_scene
+                && (store.is_animating(node.id, crate::runtime::motion::props::P_ROTATE_X)
+                    || store.is_animating(node.id, crate::runtime::motion::props::P_ROTATE_Y));
+            if has_live_3d || has_anim_3d || crate::runtime::has_presented_3d(&rt.scene, node) {
+                flags |= MEMO_FLAG_HAS_LIVE_3D;
+            }
+        }
+        if flags == (MEMO_FLAG_HAS_INNER_SCROLL_FADE | MEMO_FLAG_HAS_LIVE_3D) {
+            break;
+        }
+    }
+    flags
+}
+
+/// Populates `CloseIneligibleMemo::flags` for `id` by scanning `node_index`'s subtree.
+#[inline]
+pub(in crate::runtime::paint::retained) fn set_close_ineligible_memo_flags(
+    rt: &mut RuntimeCore,
+    id: crate::present::RetainedLayerId,
+    node_index: usize,
+) {
+    let flags = scan_close_ineligible_memo_flags(rt, node_index);
+    for slot in &mut rt.paint.keep.or_insert().retained.close_ineligible {
+        if let Some(m) = slot
+            && m.id == id
+        {
+            m.flags = flags;
+        }
+    }
+}
+
+/// Returns cached `CloseIneligibleMemo::flags` for `id`, scanning `node_index` once if the slot is
+/// still marked `MEMO_FLAG_UNSCANNED` (e.g. after a `nodes_gen` digest refresh or a direct
+/// `record_close_ineligible_memo` call).
+#[inline]
+pub(in crate::runtime::paint::retained) fn ensure_close_ineligible_memo_flags(
+    rt: &mut RuntimeCore,
+    id: crate::present::RetainedLayerId,
+    node_index: usize,
+) -> u8 {
+    let cur = rt
+        .paint
+        .keep
+        .get()
+        .and_then(|k| k.retained.close_ineligible.iter().flatten().find(|m| m.id == id))
+        .map_or(MEMO_FLAG_UNSCANNED, |m| m.flags);
+    if (cur & MEMO_FLAG_UNSCANNED) == 0 {
+        return cur;
+    }
+    let flags = scan_close_ineligible_memo_flags(rt, node_index);
+    for slot in &mut rt.paint.keep.or_insert().retained.close_ineligible {
+        if let Some(m) = slot
+            && m.id == id
+        {
+            m.flags = flags;
+        }
+    }
+    flags
+}
+
+/// Returns `true` when a stationary, non-baked, non-duplicate scrollport's open-time `args`,
+/// `spec`, presenter state, root mask feather, and cached `memo_flags` carry no unsupported trait
+/// that could override a cached `close_ineligible_memo` fallback without bumping `nodes_gen` or
+/// `close_ineligible_memo_env`.
 #[inline]
 pub(in crate::runtime::paint::retained) fn can_skip_traits_for_close_memo(
     rt: &RuntimeCore,
+    vp_id: NodeId,
     spec: &crate::present::RetainedLayerSpec,
     args: RetainedOpenArgs,
-    stationary_scrollport: bool,
-    has_baked: bool,
-    duplicate_id: bool,
+    memo_flags: u8,
 ) -> bool {
-    stationary_scrollport
-        && !has_baked
-        && !duplicate_id
-        && spec.traits.first_unsupported().is_none()
-        && args.blur <= 0.0
-        && !args.has_rounded_clip
-        && args.fade == [0.0; 4]
-        && !args.is_turned
-        && !args.in_cache
-        && !args.lifted
-        && !rt.edit.app_ime_composing()
-        && rt.retained_presenter_scroll_idle(spec)
-        && rt
+    if (memo_flags & (MEMO_FLAG_HAS_LIVE_3D | MEMO_FLAG_UNSCANNED)) != 0
+        || spec.traits.first_unsupported().is_some()
+        || args.blur > 0.0
+        || !args.blur.is_finite()
+        || args.has_rounded_clip
+        || args.fade != [0.0; 4]
+        || args.is_turned
+        || args.in_cache
+        || args.lifted
+        || rt.edit.app_ime_composing()
+        || rt
+            .scene
+            .presented(vp_id)
+            .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4])
+        || !rt.retained_presenter_scroll_idle(spec)
+        || rt
             .paint
             .present
             .as_deref()
-            .is_none_or(|b| b.fallback_pose_for(spec).scroll_delta == rune_motion::Vec2::ZERO)
+            .is_some_and(|b| b.fallback_pose_for(spec).scroll_delta != rune_motion::Vec2::ZERO)
+    {
+        return false;
+    }
+    if (memo_flags & MEMO_FLAG_HAS_INNER_SCROLL_FADE) != 0
+        && (rt.pointer.touch_scroll().is_some_and(|t| t.id() != vp_id)
+            || rt.scroll.scrolls.keys().any(|&id| id != vp_id && rt.inner_scroller_active(id)))
+    {
+        return false;
+    }
+    true
 }
 
 impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {

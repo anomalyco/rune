@@ -688,7 +688,7 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
         }
         self.invalidate_retained_keep_capture(&cap);
         let node_index = cap.node_index;
-        if memoize {
+        if memoize && !self.subtree_has_transient_layer_motion(node_index) {
             let cur_scroll = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
             let half_span = [cap.base_bounds.w.max(1.0), cap.base_bounds.h.max(1.0)];
             let digest = memo_with_digest.then(|| {
@@ -704,6 +704,7 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                 traits,
                 reason,
             );
+            super::fallback::traits::set_close_ineligible_memo_flags(self, cap.spec.id, node_index);
             if let Some((env, d)) = digest {
                 self.record_close_memo_digest(cap.spec.id, env, d);
             }

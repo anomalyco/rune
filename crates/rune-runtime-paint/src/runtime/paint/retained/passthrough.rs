@@ -559,11 +559,9 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                 self.clear_chrome_memo_key(id);
                 return None;
             }
-            if m.nodes_gen != nodes_gen
-                && let Some(entry) =
-                    &mut self.paint.keep.or_insert().retained.close_ineligible[slot_idx]
-            {
+            if m.nodes_gen != nodes_gen && let Some(entry) = &mut self.paint.keep.or_insert().retained.close_ineligible[slot_idx] {
                 entry.nodes_gen = nodes_gen;
+                entry.flags = super::fallback::traits::MEMO_FLAG_UNSCANNED;
             }
         } else if m.nodes_gen != nodes_gen {
             return None;
@@ -608,6 +606,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             half_span,
             traits,
             reason,
+            flags: super::fallback::traits::MEMO_FLAG_UNSCANNED,
         });
         let stale_slot = self
             .paint
@@ -664,6 +663,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                     || store.is_animating(id, prop::BLUR)
                     || store.is_animating(id, prop::PRESENCE)
                     || store.is_animating(id, prop::PRESENCE_OPACITY)
+                    || store.is_animating(id, P_ROTATE_X)
+                    || store.is_animating(id, P_ROTATE_Y)
                 {
                     return true;
                 }
@@ -768,13 +769,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             let half_span = [cap.base_bounds.w.max(1.0), cap.base_bounds.h.max(1.0)];
             let memo_env = self.close_ineligible_memo_env(node_index);
             let memo_digest = self.close_ineligible_memo_digest(node_index);
-            self.record_close_ineligible_memo(
-                cap.spec.id,
-                [cur_scroll.x, cur_scroll.y],
-                half_span,
-                traits,
-                reason,
-            );
+            self.record_close_ineligible_memo(cap.spec.id, [cur_scroll.x, cur_scroll.y], half_span, traits, reason);
+            super::fallback::traits::set_close_ineligible_memo_flags(self, cap.spec.id, node_index);
             self.record_close_memo_digest(cap.spec.id, memo_env, memo_digest);
         }
         let inst_len_before = self.instances.len();

@@ -490,4 +490,86 @@ fn close_ineligible_memo_fast_path_skips_detect_subtree_traits() {
     );
     assert!(!has_close_memo(&rt, ID_MEMO));
     assert!(rt.present_layer_content(ID_MEMO).is_some());
+
+    // Activating a same-axis inner faded scroller must bypass the memo skip (without evicting it).
+    const ID_INNER: RetainedLayerId = RetainedLayerId(904);
+    let mut rt_inner = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let spec = RetainedLayerSpec::new(ID_INNER).with_scroll(ScrollConfig::vertical(
+                PopulatedRange::vertical(0.0, 380.0),
+                0.0,
+            ));
+            el().w_full().h_full().fill(BG).child(
+                col()
+                    .key("outer-inner")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 160.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("inner-fade")
+                            .size(180.0, 80.0)
+                            .scroll(ScrollSpec::default())
+                            .scroll_edge_fade(24.0)
+                            .child(el().size(180.0, 260.0).fill(BOX_BG)),
+                    )
+                    .child(el().size(180.0, 300.0).fill(THUMB_C))
+                    .retained_layer(spec),
+            )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_inner.set_system_reduced_motion(false);
+    let _ = rt_inner.frame(0.0);
+    for _ in 0..40 {
+        if !rt_inner.frame(1.0 / 120.0) && rt_inner.wake_deadline().is_none() {
+            break;
+        }
+    }
+    let outer_idx = rt_inner
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("outer-inner"))
+        .expect("outer-inner");
+    let inner_id = rt_inner
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("inner-fade"))
+        .expect("inner-fade")
+        .id;
+    let env = rt_inner.core().close_ineligible_memo_env(outer_idx);
+    let digest = rt_inner.core().close_ineligible_memo_digest(outer_idx);
+    rt_inner.core_mut().record_close_ineligible_memo(
+        ID_INNER,
+        [0.0, 0.0],
+        [200.0, 160.0],
+        LayerTraits::SUPPORTED_2D,
+        FallbackReason::StickyOverlap,
+    );
+    rt_inner.core().record_close_memo_digest(ID_INNER, env, digest);
+
+    let before_still = detect_subtree_traits_calls();
+    rt_inner.core_mut().build();
+    assert_eq!(
+        detect_subtree_traits_calls(),
+        before_still,
+        "stationary inner faded scroller must still skip detect_subtree_traits"
+    );
+
+    rt_inner.update(|_, tx| tx.scroll_to("inner-fade", 0.0, 80.0));
+    let _ = rt_inner.frame(1.0 / 120.0);
+    assert!(rt_inner.core().inner_scroller_active(inner_id));
+    assert!(has_close_memo(&rt_inner, ID_INNER));
+    let before_active = detect_subtree_traits_calls();
+    rt_inner.core_mut().build();
+    assert!(
+        detect_subtree_traits_calls() > before_active,
+        "active same-axis inner faded scroller must fall through to detect_subtree_traits"
+    );
 }
