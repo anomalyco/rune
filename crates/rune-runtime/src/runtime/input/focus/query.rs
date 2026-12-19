@@ -331,16 +331,7 @@ impl RuntimeCore {
 
     /// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
     #[doc(hidden)] pub fn takes_focus(&self, n: &Node) -> bool {
-        if n.focus.disabled || n.focus.opt_out {
-            return false;
-        }
-        n.focus.enabled
-            || n.native_view
-                .as_ref()
-                .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
-            || (self.commit.defaults.web_focus
-                && n.handlers.on_press.is_some()
-                && PRESSABLE_ROLES.binary_search(&n.role()).is_ok())
+        node_takes_focus(n, self.commit.defaults.web_focus)
     }
 
     /// Whether a pointer press may focus non-textbox node `n`: false when marked
@@ -469,21 +460,7 @@ impl RuntimeCore {
     /// In `nodes`, the focus group `j` is an item of, as [`Self::focus_group`] finds it in the
     /// committed tree.
     #[doc(hidden)] pub fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        let node = nodes.get(j)?;
-        if node.focus.group_opt_out {
-            return None;
-        }
-        for i in ancestor_indices(nodes, node.parent()) {
-            #[cfg(any(test, feature = "test-helpers"))]
-            FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
-            if nodes[i].focus.group {
-                return Some(i);
-            }
-            if self.takes_focus(&nodes[i]) {
-                return None;
-            }
-        }
-        None
+        node_focus_group(nodes, j, self.commit.defaults.web_focus)
     }
 
     /// In `nodes`, the nearest roving focus group around `j`: the one it is an item of, or the one
@@ -581,6 +558,26 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn input_shows_selection(&self, i: usize) -> bool {
         self.menu_held_input() == Some(i)
     }
+}
+
+/// In `nodes`, the focus group `j` is an item of (`None` when opted out or nested inside another
+/// focusable control such as a tab's close button).
+pub(crate) fn node_focus_group(nodes: &[Node], j: usize, web_focus: bool) -> Option<usize> {
+    let node = nodes.get(j)?;
+    if node.focus.group_opt_out {
+        return None;
+    }
+    for i in ancestor_indices(nodes, node.parent()) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
+        if nodes[i].focus.group {
+            return Some(i);
+        }
+        if node_takes_focus(&nodes[i], web_focus) {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

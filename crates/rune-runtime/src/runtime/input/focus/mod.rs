@@ -148,8 +148,22 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     .take(len)
 }
 
+/// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
+pub(crate) fn node_takes_focus(n: &Node, web_focus: bool) -> bool {
+    if n.focus.disabled || n.focus.opt_out {
+        return false;
+    }
+    n.focus.enabled
+        || n.native_view
+            .as_ref()
+            .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
+        || (web_focus
+            && n.handlers.on_press.is_some()
+            && PRESSABLE_ROLES.binary_search(&n.role()).is_ok())
+}
+
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
-fn node_visible(nodes: &[Node], i: usize) -> bool {
+pub(crate) fn node_visible(nodes: &[Node], i: usize) -> bool {
     #[cfg(any(test, feature = "test-helpers"))]
     note_ancestor_walk();
     let Some(n) = nodes.get(i) else { return false };
@@ -167,7 +181,7 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
 }
 
 /// Whether node `i` in `nodes` has a non-zero laid-out box.
-fn node_sized(nodes: &[Node], i: usize) -> bool {
+pub(crate) fn node_sized(nodes: &[Node], i: usize) -> bool {
     nodes[i].local.w > 0.0 && nodes[i].local.h > 0.0
 }
 
