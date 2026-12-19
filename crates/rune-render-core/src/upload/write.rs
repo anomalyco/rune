@@ -277,10 +277,12 @@ impl Renderer {
             if diff.invalidate_occlusion && !keep_empty_occ {
                 self.invalidate_occlusion_tracked(occ_valid, prev_len, instances.len(), tracked);
             }
-            if (
-                self.uploads.promoted.capacity(),
-                self.uploads.dirty_spans.capacity(),
-            ) != prev_scratch_caps
+            let shadow_shrunk = self.uploads.record_shadow_usage(instances.len());
+            if !shadow_shrunk
+                && (
+                    self.uploads.promoted.capacity(),
+                    self.uploads.dirty_spans.capacity(),
+                ) != prev_scratch_caps
             {
                 self.uploads.sync_gauge();
             }
@@ -613,12 +615,18 @@ impl Renderer {
         } else if occ_empty_valid {
             self.uploads.occlusion.keep_empty_for(instances.len());
         }
+        let shadow_shrunk = if shadow_prev_len.is_some() {
+            self.uploads.record_shadow_usage(instances.len())
+        } else {
+            self.uploads.reset_shadow_hysteresis();
+            false
+        };
         let now_bytes = (
             self.uploads.baseline.heap_bytes(),
             self.uploads.promoted.capacity(),
             self.uploads.dirty_spans.capacity(),
         );
-        if now_bytes != prev_bytes {
+        if !shadow_shrunk && now_bytes != prev_bytes {
             self.uploads.sync_gauge();
         }
         if let Some(before) = before_staging {

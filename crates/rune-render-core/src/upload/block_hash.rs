@@ -160,6 +160,14 @@ pub fn index_in_scopes(idx: u32, scopes: &[(u32, u32)]) -> bool {
 /// `Baseline::Shadow` (`128 B/instance`) to compact `Baseline::Hashes` (`24 B` / 64 instances).
 pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Minimum `Baseline::Shadow` capacity (in instances) above which active-frame hysteresis shrinks
+/// unused slack, matching `Damage::Scratch` (`SCRATCH_MIN_CAP`).
+pub(super) const SHADOW_SHRINK_MIN_CAP: usize = 2_048;
+
+/// Consecutive active UI frames with `len * 4 < capacity` (above [`SHADOW_SHRINK_MIN_CAP`])
+/// required before shrinking an oversized `Baseline::Shadow` in place, matching `Damage::Scratch`.
+pub(super) const SHADOW_SHRINK_FRAMES: u8 = 64;
+
 /// Explicit CPU tracking state for what the GPU instance buffer currently holds.
 ///
 /// Active UI frames stay in [`Baseline::Shadow`] (zero block hashing per frame; exact per-instance
@@ -232,26 +240,39 @@ impl Baseline {
         true
     }
 
+    /// Shrinks active `Shadow` in place toward `min_capacity` (at least `instances.len()`),
+    /// preserving live elements, `held_paint`, and `last_used`. Returns `true` when capacity
+    /// strictly decreased.
+    pub(super) fn shrink_shadow_to(&mut self, min_capacity: usize) -> bool {
+        let Self::Shadow { instances, .. } = self else {
+            return false;
+        };
+        let before = instances.capacity();
+        let target = min_capacity.max(instances.len());
+        if before <= target {
+            return false;
+        }
+        instances.shrink_to(target);
+        instances.capacity() < before
+    }
+
     /// Shrinks active `Shadow`/`Hashes` during sustained drawing: frees empty vecs and trims
     /// shadow slack past 15% over `len.max(256)` down to 6.25% (`1.0625×`) warm headroom.
     pub fn shrink_if_oversized(&mut self) -> bool {
-        match self {
+        let shadow_target = match self {
             Self::Shadow { instances, .. } if instances.is_empty() && instances.capacity() > 0 => {
                 *instances = Vec::new();
-                true
+                return true;
             }
             Self::Shadow { instances, .. } if !instances.is_empty() => {
                 let target = instances.len().max(256);
                 let max_cap = target.saturating_add(target.saturating_mul(3) / 20);
-                if instances.capacity() <= max_cap {
-                    return false;
-                }
-                instances.shrink_to(target.saturating_add(target >> 4));
-                true
+                (instances.capacity() > max_cap).then_some(target.saturating_add(target >> 4))
             }
-            Self::Hashes { .. } => self.shrink_digests(),
-            _ => false,
-        }
+            Self::Hashes { .. } => return self.shrink_digests(),
+            _ => None,
+        };
+        shadow_target.is_some_and(|min_cap| self.shrink_shadow_to(min_cap))
     }
 
     /// Demotes `Shadow` -> `Hashes` when no UI upload has touched the shadow for at least
