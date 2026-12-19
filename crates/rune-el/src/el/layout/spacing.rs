@@ -28,37 +28,43 @@ impl El {
         [style(set_margin_left)] ml / set_ml(m: f32) => m;
         [style(set_margin_right)] mr / set_mr(m: f32) => m;
         [style(set_gap)] gap / set_gap(g: f32) => g, g;
-        /// Centre children on the cross axis.
+        /// Centre children on the cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-items: center`, same as [`El::items_center`]).
         [style(set_align_items)] center_y / set_center_y() => AlignItems::CENTER;
+        /// Centre children on both axes in `row()`/`el()` and `col()` (sets `align-items: center` and `justify-content: center`).
         [fn(e)] center / set_center() => {
             e.style.set_align_items(AlignItems::CENTER);
             e.style.set_justify_content(JustifyContent::CENTER);
         };
+        /// Space children evenly along the main axis with flush ends (horizontal in `row()`/`el()`, vertical in `col()`; CSS `justify-content: space-between`).
         [style(set_justify_content)] justify_between / set_justify_between() => JustifyContent::SPACE_BETWEEN;
+        /// Pack children at the end of the main axis (horizontal in `row()`/`el()`, vertical in `col()`; CSS `justify-content: flex-end`).
         [style(set_justify_content)] justify_end / set_justify_end() => JustifyContent::FLEX_END;
         /// Wrap children onto new lines (CSS `flex-wrap: wrap`).
         [style(set_flex_wrap)] flex_wrap / set_flex_wrap() => FlexWrap::Wrap;
-        /// Align children to the start of the cross axis (CSS `align-items: flex-start`).
+        /// Align children to the start of the cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-items: flex-start`).
         [style(set_align_items)] items_start / set_items_start() => AlignItems::FLEX_START;
-        /// Align children to the end of the cross axis (CSS `align-items: flex-end`).
+        /// Align children to the end of the cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-items: flex-end`).
         [style(set_align_items)] items_end / set_items_end() => AlignItems::FLEX_END;
-        /// Centre children on the cross axis (CSS `align-items: center`; same as `center_y`).
+        /// Centre children on the cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-items: center`, same as [`El::center_y`]).
         [style(set_align_items)] items_center / set_items_center() => AlignItems::CENTER;
-        /// Stretch children across the cross axis (CSS `align-items: stretch`).
+        /// Stretch children across the cross axis (vertical in `row()`/`el()`, horizontal in `col()`; default CSS `align-items: stretch`).
         [style(set_align_items)] items_stretch / set_items_stretch() => AlignItems::STRETCH;
-        /// Align children on their first baselines along the cross axis (CSS `align-items: baseline`).
+        /// Align children on their first baselines along the cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-items: baseline`).
         ///
         /// On a horizontal row, text, rich text, and text input leaves align by their first line's
         /// alphabetic baseline, containers synthesize their first baseline from their startmost
         /// baseline-aligned (or first in-flow) child per CSS Flexbox, and elements without text fall
         /// back to their bottom edge.
         [style(set_align_items)] items_baseline / set_items_baseline() => AlignItems::BASELINE;
-        /// This element's own cross-axis alignment (CSS `align-self`).
+        /// Align this child to the start of the parent's cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-self: flex-start`).
         [style(set_align_self)] self_start / set_self_start() => Some(AlignSelf::FLEX_START);
+        /// Centre this child on the parent's cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-self: center`).
         [style(set_align_self)] self_center / set_self_center() => Some(AlignSelf::CENTER);
+        /// Align this child to the end of the parent's cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-self: flex-end`).
         [style(set_align_self)] self_end / set_self_end() => Some(AlignSelf::FLEX_END);
+        /// Stretch this child across the parent's cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-self: stretch`).
         [style(set_align_self)] self_stretch / set_self_stretch() => Some(AlignSelf::STRETCH);
-        /// This element's own cross-axis alignment on its first baseline (CSS `align-self: baseline`).
+        /// Align this child on its first baseline along the parent's cross axis (vertical in `row()`/`el()`, horizontal in `col()`; CSS `align-self: baseline`).
         [style(set_align_self)] self_baseline / set_self_baseline() => Some(AlignSelf::BASELINE);
         /// Reset this element's cross-axis alignment to defer to the parent's `align-items`
         /// (CSS `align-self: auto`).
@@ -79,9 +85,9 @@ impl El {
         /// control.set_self_auto();
         /// ```
         set_self_auto() => None;
-        /// Pack children at the start of the main axis (CSS `justify-content: flex-start`).
+        /// Pack children at the start of the main axis (horizontal in `row()`/`el()`, vertical in `col()`; default CSS `justify-content: flex-start`).
         [style(set_justify_content)] justify_start / set_justify_start() => JustifyContent::FLEX_START;
-        /// Centre children on the main axis (CSS `justify-content: center`).
+        /// Centre children on the main axis (horizontal in `row()`/`el()`, vertical in `col()`; CSS `justify-content: center`).
         [style(set_justify_content)] justify_center / set_justify_center() => JustifyContent::CENTER;
         /// Initial main-axis size of a flex item in points before growing or shrinking (CSS
         /// `flex-basis: <points>px`). Non-finite or negative values clamp to `0.0`.
@@ -151,9 +157,9 @@ impl El {
     }
 
     el_cold_setters! {
-        /// CSS `justify-content: space-around`.
+        /// Space children along the main axis with half-size outer gaps (horizontal in `row()`/`el()`, vertical in `col()`; CSS `justify-content: space-around`).
         [style(set_justify_content)] justify_around() => JustifyContent::SPACE_AROUND;
-        /// CSS `justify-content: space-evenly`.
+        /// Space children along the main axis with equal gaps including edges (horizontal in `row()`/`el()`, vertical in `col()`; CSS `justify-content: space-evenly`).
         [style(set_justify_content)] justify_evenly() => JustifyContent::SPACE_EVENLY;
     }
 }

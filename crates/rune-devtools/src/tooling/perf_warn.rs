@@ -328,6 +328,21 @@ impl Drop for FakeStallClock {
     });
 }
 
+/// `.align(..)`, `.set_align(..)`, `.align_y(..)`, or `.set_align_y(..)`, called at `site`, was
+/// ignored because the element has no text (text alignment does not propagate to or align child
+/// elements).
+#[cfg(debug_assertions)]
+#[doc(hidden)] pub fn text_align_ignored(method: &str, site: &std::panic::Location) {
+    warn_once(format!("text_align {method} {site}"), || {
+        format!(
+            "`{method}` at {site} was ignored because this element has no text: `{method}` aligns \
+             text inside `text(..)`, `rich(..)`, or `text_input(..)` and does not propagate to \
+             children; to align flex children, use `.items_center()` (cross axis), \
+             `.justify_center()` (main axis), `.center()` (both), or `.self_center()` on the child"
+        )
+    });
+}
+
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub enum Stamp {
     Real(Instant, crate::frame::profile::ThreadCpuMark, Option<u64>),
