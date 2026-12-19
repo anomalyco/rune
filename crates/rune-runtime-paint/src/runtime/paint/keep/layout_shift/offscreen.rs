@@ -408,6 +408,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 self.scroll.sticky_frame.set_from_parent_band(j, n.parent());
             }
             self.paint.set_drawn_scale(j, 1.0, n_nodes);
+            let sid = self.paint.spatial.cur_sid();
+            self.paint.spatial.record_node_sid(j, n_nodes, sid);
             self.paint.seen.set(j, false);
             let cull = [sr[0] - 2.0, sr[1] - 2.0, sr[2] + 2.0, sr[3] + 2.0];
             let bounds = shift::union_bounds(cull, rect_pt.map(|v| v * s));
@@ -699,6 +701,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         self.paint.drawn[run_start..valid_end]
             .copy_from_slice(&self.paint.keep.or_init().drawn[run_start..valid_end]);
         self.paint.copy_kept_drawn_scale(run_start, run_start, len);
+        self.paint.spatial.copy_kept_node_sids(run_start, run_start, len);
         if same_parent_inh {
             self.paint.inh_scratch[run_start..valid_end]
                 .copy_from_slice(&self.paint.keep.or_init().inh[run_start..valid_end]);

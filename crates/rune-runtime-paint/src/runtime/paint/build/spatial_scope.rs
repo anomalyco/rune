@@ -344,6 +344,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let Some(stamp) = self.paint.spatial.pure_scroll_stamp else { return false; };
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let len = self.paint.spatial.entries.len();
+        #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
+        if crate::app_drag::peek_global().is_some() { return false; }
         if len <= 1 || len > MAX_SPATIAL_NODES || !self.paint.spatial.is_active()
             || self.commit.dirty || self.paint.is_snapshot() || self.paint.has_active_retained_layers()
             || self.paint.has_lifted_anchors() || self.hit.has_spatial_overlay_hit || !self.frame.queue.is_empty()
@@ -453,6 +455,26 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         #[cfg(any(test, feature = "test-helpers"))]
         { self.paint.spatial.fast_scroll_hits = self.paint.spatial.fast_scroll_hits.saturating_add(1); }
         true
+    }
+
+    fn finish_spatial_pure_scroll_interaction(&mut self, hit_changed: bool) -> bool {
+        let skip = !hit_changed && !self.needs_build_interaction();
+        let queued = self.frame.queue.len();
+        let held = if skip { None } else { self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y)) };
+        if !skip {
+            self.frame.queue.observe_since(queued);
+            self.update_help();
+        }
+        let interaction = !skip
+            && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || self.kbd.armed_space.is_held() || !self.pointer.active_tracks_empty() || self.pointer.captured())
+            && self.update_interaction(held);
+        let build_changed = self.frame.queue.len() > queued || interaction;
+        if build_changed {
+            self.paint.fast.or_insert().last_build_interaction = true;
+        } else if let Some(fast) = self.paint.fast.get_mut() {
+            fast.last_build_interaction = false;
+        }
+        build_changed
     }
 }
 
@@ -575,4 +597,5 @@ fn non_spatial_scroll_mix(scrolls: &HashMap<NodeId, ScrollState>, entries: &[Spa
     fn abort_spatial_pass_for_retry(&mut self, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>) -> bool;
     fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool);
     fn try_spatial_pure_scroll(&mut self, s: f32) -> bool;
+    fn finish_spatial_pure_scroll_interaction(&mut self, hit_changed: bool) -> bool;
 }

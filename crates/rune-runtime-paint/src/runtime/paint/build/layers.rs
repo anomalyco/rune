@@ -225,7 +225,10 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         let mut skip_paint = pinh.skip_paint();
         let mut in_cache = pinh.in_cache();
         let has_own_shader = n.vis.cold.get().is_some_and(|vc| vc.shader.is_some());
-        let mut open_cache = if allow_cache && n.vis_flags.cache() {
+        if allow_cache && n.vis_flags.cache() && self.paint.spatial.has_open() {
+            self.spill_active_spatial();
+        }
+        let mut open_cache = if allow_cache && n.vis_flags.cache() && !self.paint.spatial.needs_retry {
             self.check_node_cache_cold(
                 i, s, now, p.blur, pinh_clips, r, w, h, sc, scale_target, m, effective_opacity,
                 dissolve, is_flight, has_own_shader, has_screen_units, own_turn.is_none(),
